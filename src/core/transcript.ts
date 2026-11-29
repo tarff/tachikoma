@@ -94,9 +94,13 @@ export type Line<M = SavedMessage> =
   // rewind cuts, and every prompt stays listed. An older Tachikoma skips it as a damaged line, and so reads the
   // conversation as if not summarized.
   | { t: "summarized"; at: string; side: "from" | "up to"; n: number; message: M }
-  // The line before this one was cut short: mend writes it after the line break it adds, so a rewound or summarized line
-  // just before it reads as not saved, as the window was told (Q21 (a)). An older Tachikoma skips both kinds as damaged
-  // lines, and so reads the conversation as if not rewound.
+  // File copies are incomplete up to here (release 9 plan, step 8; Q12 (a)): a branch's copy ends with one, as it holds
+  // none of the original's copies, and the list of copies failing writes one (step 12). Restore code is not offered for a
+  // prompt whose line comes before it (step 11). An older Tachikoma skips it as a damaged line, and offers no rewinding.
+  | { t: "copies-incomplete"; at: string }
+  // The line before this one was cut short: mend writes it after the line break it adds, so a rewound, summarized or
+  // copies-incomplete line just before it reads as not saved, as the window was told (Q21 (a)). An older Tachikoma skips
+  // these kinds as damaged lines, and so reads the conversation as if not rewound.
   | { t: "cut-short"; at: string };
 
 // Omit on a union keeps only the shared fields, so each variant is omitted on its own, as boxWorkspace.ts:106 does.
@@ -208,6 +212,9 @@ export interface Read {
   numbers: number[]; // each prompt's number, beside `prompts` (release 9 plan, step 3)
   listed: Prompt[]; // the prompts `prompts` and `numbers` come from: the conversation's as it stands, oldest first (step 4)
   accepted: Prompt[]; // every prompt typed, in file order, those a rewind took away too (steps 3 and 4)
+  // Each copies-incomplete line's place among the file's lines, as a prompt's `at` is, in file order, whatever rewinds came
+  // after it, as files follow time; one the cut-short mark follows was not saved and is left out (step 8; Q21 (a)).
+  incomplete: number[];
   calls: { name: string; input: unknown }[];
   nextPicture: number; // choice 5
   nextTask: number; // choice 4
@@ -561,6 +568,7 @@ export function readTranscript(file: string, pictures: string): Read | { problem
       numbers: listed.map((p) => p.n),
       listed,
       accepted,
+      incomplete: rows.flatMap((l, row) => (l?.t === "copies-incomplete" && rows[row + 1]?.t !== "cut-short" ? [row] : [])),
       calls,
       nextPicture,
       nextTask,
@@ -729,6 +737,7 @@ function valid(l: unknown): l is Line {
   }
   // A summarized line's side, prompt number and summary (release 9 plan, step 6).
   if (r.t === "summarized") return (r.side === "from" || r.side === "up to") && Number.isInteger(r.n) && (r.n as number) >= 1 && isMessage(r.message);
+  if (r.t === "copies-incomplete") return true; // release 9 plan, step 8
   if (r.t === "cut-short") return true;
   return false;
 }

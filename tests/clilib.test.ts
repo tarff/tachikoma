@@ -1377,6 +1377,22 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect([read(path.join(dir, "held.jsonl")), read(path.join(dir, "forked.jsonl"))]).toEqual(before);
     });
 
+    // Release 9 plan, step 8: --fork-session's copy leaves the file copies out and says so in a line of its own.
+    it("gives --fork-session a copy without the file copies, the safety copies or the copies-incomplete file, with a copies-incomplete line", () => {
+      saved(dir, "forkcopies", talk("forkcopies", "one"));
+      const own = path.join(dir, "forkcopies");
+      for (const folder of ["pictures", "checkpoints", path.join("restores", "r1")]) mkdirSync(path.join(own, folder), { recursive: true });
+      writeFileSync(path.join(own, "copies-incomplete"), "1");
+      const fork = open("forkcopies", { fork: true });
+      expect(readdirSync(path.join(dir, fork.conversation.id))).toEqual(["pictures"]);
+      const file = fork.conversation.transcript!.file;
+      const r = readTranscript(file, sessionPaths(dir, fork.conversation.id).pictures);
+      if ("problem" in r) throw new Error(r.problem);
+      expect(r.incomplete).toEqual([lines(file).findIndex((l) => l.t === "copies-incomplete")]);
+      expect(r.incomplete).toEqual([3]);
+      expect(readdirSync(own).sort()).toEqual(["checkpoints", "copies-incomplete", "pictures", "restores"]);
+    });
+
     // Release 8a plan, choice 4 (Task 6 spec review): the lead a resume brings is recorded. Its tools are not: the session's
     // first request writes its tools line, holding tool_search and the MCP tools too (release 8c plan, Task 9; choice 46).
     it("writes a lead line for another lead, and no tools line for other tools, and nothing for the same ones", () => {
@@ -2172,6 +2188,24 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect(copy.conversation.messages).toEqual([prompt("one"), said("Done.")]);
       expect(lines(copy.conversation.transcript!.file).at(-1)).toMatchObject({ t: "name", name: "side" });
       expect(read(file)).toBe(talk("w3", "one").map((l) => `${JSON.stringify(l)}\n`).join(""));
+    });
+
+    // Release 9 plan, step 8: /branch's copy leaves the file copies out and says so in a line of its own, before its name.
+    it("branches a copy without the file copies, the safety copies or the copies-incomplete file, with a copies-incomplete line", () => {
+      saved(dir, "w5", talk("w5", "one"));
+      const own = path.join(dir, "w5");
+      for (const folder of ["pictures", "subagents", "checkpoints", path.join("restores", "r1")]) mkdirSync(path.join(own, folder), { recursive: true });
+      writeFileSync(path.join(own, "copies-incomplete"), "1");
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED);
+      const copy = w.branch("w5", "fake:a", "side");
+      if ("problem" in copy) throw new Error(copy.problem);
+      onTestFinished(copy.release);
+      expect(readdirSync(path.join(dir, copy.conversation.id)).sort()).toEqual(["pictures", "subagents"]);
+      const file = copy.conversation.transcript!.file;
+      expect(lines(file).slice(3).map((l) => l.t)).toEqual(["copies-incomplete", "name"]);
+      const r = readTranscript(file, sessionPaths(dir, copy.conversation.id).pictures);
+      if ("problem" in r) throw new Error(r.problem);
+      expect(r.incomplete).toEqual([3]);
     });
   });
 

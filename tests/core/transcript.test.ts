@@ -1872,4 +1872,40 @@ describe("transcript", { timeout: 15_000 }, () => {
       expect([r.messages, r.prompts, r.damaged]).toEqual([talk("one", "two"), ["one", "two"], 0]);
     });
   });
+
+  // Release 9 plan, step 8 (Q12 (a)): a "file copies are incomplete up to here" line, which a branch's copy ends with and
+  // step 12 writes when the list of copies cannot be, is given by its place among the file's lines, as a prompt's is.
+  describe("a copies-incomplete line", () => {
+    it("gives the place of each copies-incomplete line among the file's lines, a rewind after it changing nothing, and changes nothing else", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one") });
+      t.write({ t: "message", message: said("first") });
+      t.write({ t: "copies-incomplete" });
+      t.write({ t: "message", message: prompt("two") });
+      t.write({ t: "message", message: said("second") });
+      t.write({ t: "rewound", n: 2 });
+      expect(t.failed).toBeNull();
+      const r = read(p);
+      expect(r.incomplete).toEqual([3]);
+      expect(r.accepted.map((q) => q.at)).toEqual([1, 4]);
+      expect([r.messages, r.prompts, r.damaged]).toEqual([[prompt("one"), said("first")], ["one"], 0]);
+    });
+
+    // Q21 (a): a whole marker line with no line break after it was not saved, as step 12's caller was told.
+    it("leaves out a copies-incomplete line left without its line break, once mended, and skips one with no time as damaged", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one") });
+      t.write({ t: "message", message: said("first") });
+      appendFileSync(p.file, `${JSON.stringify({ t: "copies-incomplete" })}\n`);
+      appendFileSync(p.file, JSON.stringify({ t: "copies-incomplete", at: "2026-11-30T00:00:00.000Z" }));
+      new Transcript(p.file, p.pictures).mend();
+      const r = read(p);
+      expect([r.incomplete, r.damaged]).toEqual([[], 1]);
+      expect(r.messages).toEqual([prompt("one"), said("first")]);
+    });
+  });
 });

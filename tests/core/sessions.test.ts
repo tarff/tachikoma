@@ -4,7 +4,7 @@ import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { privateDir } from "../../src/auth/private.js";
 import { projectFile } from "../../src/core/datadir.js";
-import { copySession, findSession, listSessions, openSession, sessionPaths, sessionsDir, sweep } from "../../src/core/sessions.js";
+import { copySession, findSession, listSessions, openSession, removeSession, sessionPaths, sessionsDir, sweep } from "../../src/core/sessions.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message } from "../../src/core/types.js";
 import { fileTempDir } from "../helpers.js";
@@ -202,6 +202,40 @@ describe("sessions", { timeout: 15_000 }, () => {
       expect(readdirSync(outside)).toEqual(["secret.txt"]);
     });
 
+    // Release 9 plan, step 8: the file copies, the safety copies and the marker file belong to the place the session's
+    // own edits were made in, so a copy leaves them out (review finding 7) and says so in its last line (Q12 (a), Q20 (a)).
+    it("leaves the file copies, the safety copies and the copies-incomplete file out of a copy, which ends with a copies-incomplete line", () => {
+      const file = path.join(shared, "kept.jsonl");
+      const pictures = path.join(shared, "kept", "pictures");
+      const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 255]);
+      const look: Message = { role: "user", parts: [{ type: "text", text: "look at " }, { type: "image", id: 1, mediaType: "image/png", data: bytes }] };
+      const t = new Transcript(file, pictures);
+      t.write(startLine("kept"));
+      t.write({ t: "message", message: look, n: 1, copies: "real" });
+      t.write({ t: "message", message: said("Seen.") });
+      expect(t.failed).toBeNull();
+      const own = path.join(shared, "kept");
+      for (const [folder, name] of [["subagents", "t1.jsonl"], ["checkpoints", "list.jsonl"], ["restores", path.join("r1", "a.txt")]] as const) {
+        mkdirSync(path.dirname(path.join(own, folder, name)), { recursive: true });
+        writeFileSync(path.join(own, folder, name), `${JSON.stringify({ ...startLine("t1"), at })}\n`);
+      }
+      writeFileSync(path.join(own, "copies-incomplete"), "5");
+      const before = readFileSync(file, "utf8");
+
+      const id = copySession(shared, "kept");
+      expect(readdirSync(path.join(shared, id)).sort()).toEqual(["pictures", "subagents"]);
+      const copy = path.join(shared, `${id}.jsonl`);
+      const r = read(copy, path.join(shared, id, "pictures"));
+      expect(r.messages).toEqual([look, said("Seen.")]);
+      const rows = readFileSync(copy, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(rows.at(-1)).toEqual({ t: "copies-incomplete", at: expect.any(String) });
+      expect(r.incomplete).toEqual([rows.length - 1]);
+      expect(r.accepted).toEqual([{ n: 1, words: "look at [Image #1]", copies: "real", at: 1 }]);
+      // The original keeps all of it.
+      expect(readFileSync(file, "utf8")).toBe(before);
+      expect(readdirSync(own).sort()).toEqual(["checkpoints", "copies-incomplete", "pictures", "restores", "subagents"]);
+    });
+
     // Release 8a plan, Task 6: a copy that fails partway leaves nothing of its own behind, its folder removed before its
     // transcript, as the sweep removes them, and nothing it did not make. The failure is a file standing where the
     // copy's folder goes, which survives.
@@ -254,6 +288,27 @@ describe("sessions", { timeout: 15_000 }, () => {
       expect(sweep(data, 30, now)).toEqual([]);
       expect(readdirSync(dir)).toEqual(["new.jsonl"]);
       expect(readdirSync(other)).toEqual([]);
+    });
+
+    // Release 9 plan, step 8: the sweep and removeSession take the session's whole folder, so the new folders and the
+    // marker file go with it, with no code of their own.
+    it("deletes an old session holding file copies, safety copies and the copies-incomplete file, as removeSession does", () => {
+      const { data, dir } = place();
+      const fill = (id: string) => {
+        for (const name of [path.join("checkpoints", "list.jsonl"), path.join("restores", "r1", "a.txt")]) {
+          mkdirSync(path.dirname(path.join(dir, id, name)), { recursive: true });
+          writeFileSync(path.join(dir, id, name), "bytes");
+        }
+        writeFileSync(path.join(dir, id, "copies-incomplete"), "5");
+      };
+      age(session(dir, "old", { prompt: "hi" }), old);
+      fill("old");
+      session(dir, "gone", { prompt: "hi" });
+      fill("gone");
+      removeSession(dir, "gone");
+      expect(readdirSync(dir).sort()).toEqual(["old", "old.jsonl"]);
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect(readdirSync(dir)).toEqual([]);
     });
 
     it("keeps an old session whose lock another window holds", () => {
