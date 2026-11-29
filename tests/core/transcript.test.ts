@@ -1247,5 +1247,49 @@ describe("transcript", { timeout: 15_000 }, () => {
       expect(r.numbers).toEqual([1]);
       expect(r.lastTurn).toBe(4);
     });
+
+    // Fix 3 narrowed (the user's rule, "bump only if cut before the number"): a line cut before its number's place may
+    // have been the next prompt's, so that number counts as used.
+    it.each([
+      ["inside its kind", '{"t":"mes'],
+      ["inside its time", '{"t":"message","at":"2026-11-29T0'],
+      ["just before its number", '{"t":"message","at":"2026-11-29T00:00:00.000Z","n'],
+      ["inside its number", '{"t":"message","at":"2026-11-29T00:00:00.000Z","n":2'],
+    ])("counts a line cut %s as holding the next number", async (_where, torn) => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      t.write({ t: "message", message: said("first") });
+      appendFileSync(p.file, torn);
+      const r = read(p);
+      expect(r.damaged).toBe(1);
+      expect(r.lastTurn).toBe(2);
+    });
+
+    it("counts no number for a reply's line torn after its time, which shows it holds none", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      appendFileSync(p.file, '{"t":"message","at":"2026-11-29T00:00:00.000Z","message":{"role":"assi');
+      const r = read(p);
+      expect(r.damaged).toBe(1);
+      expect(r.lastTurn).toBe(1);
+    });
+
+    it("counts no number for whole lines that are not valid, in the middle of a file", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      const at = "2026-11-29T00:00:00.000Z";
+      appendFileSync(p.file, `${JSON.stringify({ t: "later-kind", at, n: 5 })}\nnot a line\n`);
+      appendFileSync(p.file, `${JSON.stringify({ t: "message", at, message: "not a message" })}\n`);
+      t.write({ t: "message", message: said("first") });
+      const r = read(p);
+      expect(r.damaged).toBe(3);
+      expect(r.lastTurn).toBe(1);
+    });
   });
 });

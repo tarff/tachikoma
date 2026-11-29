@@ -360,15 +360,15 @@ export function readTranscript(file: string, pictures: string): Read | { problem
     };
     // In a loop: a spread of every turn and saved line into one call can pass Node's limit on its arguments (PR #26
     // Codex review 5).
-    // The prompts' numbers count too, and so does a line that cannot be read, which may have held the next number (release
-    // 9 plan, step 3; the review's fix 3): it counts as one past every number before it, or as the whole number it shows
-    // when that is higher. Numbers go on from the highest before, so a crash's torn prompt line held exactly the next one.
+    // The prompts' numbers count too, and so does a line that cannot be read but may have held a number (release 9 plan,
+    // step 3; the review's fix 3, narrowed): the number it shows, or the next one when it was cut before its number
+    // (lostNumber).
     let lastTurn = 0;
     const raw = text.split("\n");
     const promptAt = new Map(accepted.map((p) => [p.at, p.n]));
     for (const [i, l] of rows.entries()) {
       const n =
-        l === undefined ? Math.max(lastTurn + 1, lostNumber(raw[i]!)) : l.t === "turn" || l.t === "saved" ? l.n : (promptAt.get(i) ?? 0);
+        l === undefined ? lostNumber(raw[i]!, lastTurn) : l.t === "turn" || l.t === "saved" ? l.n : (promptAt.get(i) ?? 0);
       if (n > lastTurn) lastTurn = n;
     }
     return {
@@ -496,11 +496,17 @@ function fieldsKept(l: Line): Line {
   return l;
 }
 
-// The number a line that cannot be read shows whole at its start, as a prompt's, turn or saved line is written with its
-// number before anything else (Session's #push), or 0 (release 9 plan, step 3; the review's fix 3).
-function lostNumber(row: string): number {
-  const n = Number(/^\{"t":"(?:message|turn|saved)","at":"[^"]*","n":(\d+)[,}]/.exec(row)?.[1] ?? 0);
-  return Number.isSafeInteger(n) ? n : 0;
+// The number a line that cannot be read may have held, given the highest before it (release 9 plan, step 3; the review's
+// fix 3, narrowed by the user's rule, "bump only if cut before the number"). A prompt's, turn or saved line is written
+// with its number straight after its time (Session's #push). One that shows its number whole counts it; one cut before
+// its number is whole, its kind not yet shown among them, counts the next number, as numbers go on from the highest
+// before; any other, such as a reply's line torn after its time or a whole line that is not valid, counts none.
+function lostNumber(row: string, last: number): number {
+  const shown = /^\{"t":"(?:message|turn|saved)","at":"[^"]*","n":(\d+)[,}]/.exec(row);
+  if (shown) return Number.isSafeInteger(Number(shown[1])) ? Number(shown[1]) : 0;
+  const kind = row !== "" && ["message", "turn", "saved"].some((k) => `{"t":"${k}","at":"`.startsWith(row));
+  const cut = kind || /^\{"t":"(?:message|turn|saved)","at":"[^"]*(?:"(?:,(?:"(?:n(?:"(?::\d*)?)?)?)?)?)?$/.test(row);
+  return cut ? last + 1 : 0;
 }
 
 const isMessage = (m: unknown): m is SavedMessage => {
