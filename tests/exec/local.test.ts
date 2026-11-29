@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, linkSync, readFileSync, realpathSync } from "node:fs";
+import { copyFileSync, createReadStream, existsSync, linkSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, mkdir, open, readdir, readFile, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
@@ -315,6 +315,78 @@ describe("LocalWorkspace's exact-byte jobs", () => {
     expect(await ws.look(path.join(outside, "b.txt"))).toMatchObject({ kind: "file", sha256: sha("far"), names: 1 });
   });
 
+  it("refuses a junction outside the project, on the walk from the drive's root", async (ctx) => {
+    const { store, ws } = await project({});
+    const outside = realpathSync.native(tempDir("tachi-bytes-outside-"));
+    await mkdir(path.join(outside, "real"));
+    await writeFile(path.join(outside, "real", "b.txt"), "far");
+    await folderLink(ctx, path.join(outside, "real"), path.join(outside, "through"));
+    const through = path.join(outside, "through");
+    expect(await ws.look(path.join(through, "b.txt"))).toEqual({ kind: "link", at: through });
+    const copy = path.join(store, "copy");
+    expect(await ws.copyOut(path.join(through, "b.txt"), copy)).toEqual({ kind: "skipped", why: "link", at: through });
+    expect(existsSync(copy)).toBe(false);
+    expect(await ws.swapIn(path.join(through, "b.txt"), await copyOf(store, "new", "new"), {})).toEqual({ kind: "skipped", why: "link", at: through });
+    expect(await readFile(path.join(outside, "real", "b.txt"), "utf8")).toBe("far");
+    expect(await leftovers(path.join(outside, "real"))).toEqual([]);
+  });
+
+  it("tidies a path with .. in it once, and answers and acts on that one path", async (ctx) => {
+    const { store, at, ws } = await project({ "src/a.txt": "x", "a.txt": "top" });
+    await folderLink(ctx, at("src"), at("through"));
+    const dotted = (p: string) => `${at("src")}${path.sep}..${path.sep}${p}`;
+    // The link is named by its tidied path.
+    expect(await ws.look(dotted("through"))).toEqual({ kind: "link", at: at("through") });
+    expect(await ws.copyOut(dotted("through"), path.join(store, "c"))).toEqual({ kind: "skipped", why: "link", at: at("through") });
+    expect(await ws.swapIn(dotted("through"), await copyOf(store, "n1", "new"), {})).toEqual({ kind: "skipped", why: "link", at: at("through") });
+    const seen = await ws.look(dotted("a.txt"));
+    expect(seen).toEqual(await ws.look(at("a.txt")));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    expect(await ws.swapIn(dotted("a.txt"), await copyOf(store, "n2", "back"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).toEqual({
+      kind: "done",
+    });
+    expect(await readFile(at("a.txt"), "utf8")).toBe("back");
+  });
+
+  // On Linux and macOS the system takes `link/..` through the link, so a path checked by its text and opened as given
+  // would reach another file. Windows takes `..` off by the text before it opens anything, so there it cannot differ.
+  it.skipIf(windows)("checks and replaces the same file when a link comes before .. in the path", async () => {
+    const { store, at, ws } = await project({ "a.txt": "top", "real/deep/x.txt": "x", "real/a.txt": "deep" });
+    await symlink(at("real/deep"), at("through"));
+    const dotted = `${at("through")}/../a.txt`;
+    const seen = await ws.look(dotted);
+    expect(seen).toMatchObject({ kind: "file", sha256: sha("top") });
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    expect(await ws.swapIn(dotted, await copyOf(store, "new", "back"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).toEqual({ kind: "done" });
+    expect(await readFile(at("a.txt"), "utf8")).toBe("back");
+    expect(await readFile(at("real/a.txt"), "utf8")).toBe("deep");
+  });
+
+  it("removes what a copy out wrote when it fails part way", async () => {
+    const { store, at, ws } = await project({});
+    // More than one stream chunk, by Node's own chunk size, so the copy fails with some bytes written.
+    const probe = createReadStream(__filename);
+    const chunk = probe.readableHighWaterMark;
+    probe.destroy();
+    await writeFile(at("big.bin"), Buffer.alloc(chunk * 2 + 1, 7));
+    // A stand-in disk that fills up after the first write.
+    const h = await open(path.join(store, "probe"), "w");
+    const proto = Object.getPrototypeOf(h) as { write: (...args: unknown[]) => Promise<unknown> };
+    await h.close();
+    const write = proto.write;
+    let writes = 0;
+    const spy = vi.spyOn(proto, "write").mockImplementation(function (this: unknown, ...args: unknown[]) {
+      if (++writes > 1) return Promise.reject(Object.assign(new Error("no space left (stand-in)"), { code: "ENOSPC" }));
+      return write.apply(this, args);
+    });
+    onTestFinished(() => spy.mockRestore());
+    const copy = path.join(store, "copy");
+    await expect(ws.copyOut(at("big.bin"), copy)).rejects.toMatchObject({ code: "ENOSPC" });
+    spy.mockRestore();
+    expect(writes).toBeGreaterThan(1);
+    expect(existsSync(copy)).toBe(false);
+  });
+
   it("copies out and swaps back a file that is not UTF-8 byte for byte, and keeps CRLF endings", async () => {
     const bytes = Buffer.concat([Buffer.from(Array.from({ length: 256 }, (_, i) => i)), Buffer.from("\r\nend\r\n")]);
     const crlf = "first\r\nsecond\r\n\r\n";
@@ -508,6 +580,38 @@ describe("LocalWorkspace's exact-byte jobs", () => {
     expect(await ws.swapIn(at("new/deeper/b.txt"), await copyOf(store, "b", "back"), { folder: there.folder })).toEqual({ kind: "skipped", why: "changed" });
     expect(await readFile(at("new/deeper/b.txt"), "utf8")).toBe("the user's");
     expect(await leftovers(at("new/deeper"))).toEqual([]);
+  });
+
+  it("removes the empty folders a skipped put-back made, newest first, and only those", async () => {
+    const { store, at, ws } = await project({ "keep/old.txt": "kept" });
+    const short = { ...(await copyOf(store, "new", "par")), sha256: sha("partial") };
+    // The new file is staged in the folders the job makes, then found not to hold the bytes expected.
+    expect(await ws.swapIn(at("keep/new/deeper/a.txt"), short, {})).toEqual({ kind: "skipped", why: "staged" });
+    expect(existsSync(at("keep/new"))).toBe(false);
+    expect(await readdir(at("keep"))).toEqual(["old.txt"]);
+  });
+
+  it("keeps a folder a skipped put-back made once something appears in it, and one put in its place", async () => {
+    const { store, at, ws } = await project({});
+    let seenMade = false;
+    // A file appears where the put-back was to go, after its folders were made.
+    const got = await ws.swapIn(at("new/deeper/a.txt"), await copyOf(store, "a", "back"), {}, async (step) => {
+      if (step !== "staged") return;
+      seenMade = existsSync(at("new/deeper"));
+      await writeFile(at("new/deeper/a.txt"), "the user's");
+    });
+    expect(seenMade).toBe(true);
+    expect(got).toEqual({ kind: "skipped", why: "changed" });
+    expect(await readFile(at("new/deeper/a.txt"), "utf8")).toBe("the user's");
+    expect(await readdir(at("new/deeper"))).toEqual(["a.txt"]);
+    // A made folder swapped for another, empty one of the same name: not the job's own, so kept.
+    const again = await ws.swapIn(at("other/inner/a.txt"), await copyOf(store, "b", "back"), {}, async (step) => {
+      if (step !== "staged") return;
+      await rename(at("other/inner"), at("moved"));
+      await mkdir(at("other/inner"));
+    });
+    expect(again).toEqual({ kind: "skipped", why: "folder" });
+    expect(await readdir(at("other/inner"))).toEqual([]);
   });
 
   it("skips a new file whose bytes are not the ones it was told to expect, and removes it", async () => {
