@@ -9341,6 +9341,23 @@ describe("App's live settings", () => {
     await sees(a.app, '"fileCheckpointingEnabled" changes in settings.json take effect at the next launch');
   });
 
+  // Release 9 plan, step 2's review (the user's choice): no entry already means on, so going between it and true says
+  // nothing; going to false, or back from it, still says the line. theme's own line shows each edit was read.
+  it("says nothing when fileCheckpointingEnabled goes between no entry and true, and the line to or from false", async () => {
+    const line = '"fileCheckpointingEnabled" changes in settings.json take effect at the next launch';
+    const edit = async (from: Settings, to: Settings) => {
+      const a = await watching([], from);
+      a.write({ ...to, theme: "dark" });
+      await sees(a.app, '"theme" changes in settings.json');
+      return flat(a.app);
+    };
+    expect(await edit({}, { fileCheckpointingEnabled: true })).not.toContain(line);
+    expect(await edit({ fileCheckpointingEnabled: true }, {})).not.toContain(line);
+    expect(await edit({ fileCheckpointingEnabled: true }, { fileCheckpointingEnabled: false })).toContain(line);
+    expect(await edit({ fileCheckpointingEnabled: false }, {})).toContain(line);
+    expect(await edit({ fileCheckpointingEnabled: false }, { fileCheckpointingEnabled: true })).toContain(line);
+  });
+
   // Release 8a plan, choice 26: "autoCompactWindow" is LIVE, set as /autocompact sets it; a bad one keeps the last good.
   it("sets the /autocompact size from a live autoCompactWindow, off when removed, and says a bad one", async () => {
     const { app, session, write } = await watching([], {});

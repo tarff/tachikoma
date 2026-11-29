@@ -21,9 +21,12 @@ const same = (a: unknown, b: unknown) => {
   return text(a) === text(b);
 };
 // An entry's value as compared: the allowed sites as a set, so the same sites in another order are no change, and no
-// list is the same as an empty one (8c-2b plan, Step 3's review).
+// list is the same as an empty one (8c-2b plan, Step 3's review). File copies as on or off, so no entry, which is on,
+// is the same as true (release 9 plan, step 2's review, the user's choice).
 const compared = (s: Settings, key: (typeof LIVE)[number]) =>
-  key === "allowedSites" ? (s.allowedSites ?? []).map(rules.siteText).sort() : s[key];
+  key === "allowedSites" ? (s.allowedSites ?? []).map(rules.siteText).sort()
+  : key === "fileCheckpointingEnabled" ? s.fileCheckpointingEnabled !== false
+  : s[key];
 // What fixed an entry for this session, a flag or a variable, so an edit of it is left as that set it (onSettings).
 // VISUAL and EDITOR come before the file's editor, as a flag comes before an entry (external.ts, editorCommand).
 const fixedBy = (ui: UI, key: (typeof LIVE)[number]) =>
