@@ -1603,4 +1603,194 @@ describe("transcript", { timeout: 15_000 }, () => {
       expect([r.messages, r.prompts, r.damaged]).toEqual([[prompt("one"), said("first")], ["one"], 0]);
     });
   });
+
+  // Release 9 plan, step 6 (design, "Summarize from here", "Summarize up to here"; Q8 (a), Q16 (a), Q21 (a); assumption
+  // 17): a summarized line puts its summary in place of one side of a prompt, by the split a rewind cuts by.
+  describe("a summarized line", () => {
+    const thought = (text: string, provider = "anthropic"): Message => ({ ...said(text), native: { provider, content: [{ type: "thinking", thinking: text }] } });
+    const bare = (m: Message): Message => {
+      const { native: _, ...rest } = m;
+      return rest;
+    };
+    const talked = (...words: string[]) => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      for (const [i, w] of words.entries()) {
+        t.write({ t: "message", message: prompt(w), n: i + 1 });
+        t.write({ t: "message", message: said(`about ${w}`) });
+        t.write({ t: "turn", n: i + 1 });
+      }
+      return { p, t };
+    };
+    const talk = (...words: string[]) => words.flatMap((w) => [prompt(w), said(`about ${w}`)]);
+    const summary = prompt("the summary");
+    // Twenty prompts, each with a reply holding its provider's own content, all folded into one /compact summary.
+    const compacted = () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      for (let n = 1; n <= 20; n++) {
+        t.write({ t: "message", message: prompt(`p${n}`), n });
+        t.write({ t: "message", message: thought(`r${n}`) });
+        t.write({ t: "turn", n });
+      }
+      t.write({ t: "shortened", system: "Be brief.", message: prompt("summary of all twenty") });
+      return { p, t };
+    };
+    const saved = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => [prompt(`p${from + i}`), bare(thought(`r${from + i}`))]).flat();
+    const all = Array.from({ length: 20 }, (_, i) => `p${i + 1}`);
+
+    it("puts the summary after the part before the prompt, from it on summarized, every prompt still listed", async () => {
+      const { p, t } = talked("one", "two", "three");
+      t.write({ t: "summarized", side: "from", n: 2, message: summary });
+      const r = read(p);
+      expect(r.messages).toEqual([...talk("one"), summary]);
+      expect([r.prompts, r.numbers, r.system]).toEqual([["one", "two", "three"], [1, 2, 3], "Be brief."]);
+      expect(r.unsaved.map((u) => u.n)).toEqual([1, 2, 3]);
+    });
+
+    it("puts the summary before the part from the prompt on, the part before it summarized, every prompt still listed", async () => {
+      const { p, t } = talked("one", "two", "three");
+      t.write({ t: "summarized", side: "up to", n: 2, message: summary });
+      const r = read(p);
+      expect(r.messages).toEqual([summary, ...talk("two", "three")]);
+      expect([r.prompts, r.numbers, r.system]).toEqual([["one", "two", "three"], [1, 2, 3], "Be brief."]);
+    });
+
+    it("summarizes from prompt 10 of 20 inside one /compact summary, 1 to 9 coming back as saved and without their own content", async () => {
+      const { p, t } = compacted();
+      t.write({ t: "summarized", side: "from", n: 10, message: summary });
+      const r = read(p);
+      expect(r.messages).toEqual([...saved(1, 9), summary]);
+      expect(r.prompts).toEqual(all);
+    });
+
+    it("summarizes up to prompt 10 of 20 inside one /compact summary, 10 to 20 coming back as saved and without their own content", async () => {
+      const { p, t } = compacted();
+      t.write({ t: "summarized", side: "up to", n: 10, message: summary });
+      const r = read(p);
+      expect(r.messages).toEqual([summary, ...saved(10, 20)]);
+      expect(r.prompts).toEqual(all);
+    });
+
+    it("keeps the replies' own content before a plain split summarized from the prompt on", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      t.write({ t: "message", message: thought("first") });
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: thought("second", "chatgpt") });
+      t.write({ t: "summarized", side: "from", n: 2, message: summary });
+      const r = read(p);
+      expect(r.messages).toEqual([prompt("one"), thought("first"), summary]);
+      expect(r.withTools(start.tools, start.system).messages).toEqual([prompt("one"), thought("first"), summary]);
+    });
+
+    it("gives the kept Anthropic and ChatGPT replies back without their own content after summarizing up to a prompt, a reply made after the line keeping its own", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      t.write({ t: "message", message: thought("first") });
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: thought("second") });
+      t.write({ t: "message", message: prompt("three"), n: 3 });
+      t.write({ t: "message", message: thought("third", "chatgpt") });
+      t.write({ t: "summarized", side: "up to", n: 2, message: summary });
+      t.write({ t: "message", message: prompt("four"), n: 4 });
+      t.write({ t: "message", message: thought("fourth") });
+      const r = read(p);
+      const kept = [summary, prompt("two"), bare(thought("second")), prompt("three"), bare(thought("third", "chatgpt"))];
+      expect(r.messages).toEqual([...kept, prompt("four"), thought("fourth")]);
+      expect(r.withTools(start.tools, start.system).messages.at(-1)).toEqual(thought("fourth"));
+    });
+
+    it("rewinds after a summarized line, cutting plainly at a kept prompt and rebuilding at a folded one", async () => {
+      const { p, t } = talked("one", "two", "three");
+      t.write({ t: "summarized", side: "up to", n: 3, message: summary });
+      t.write({ t: "rewound", n: 3 });
+      let r = read(p);
+      expect([r.messages, r.prompts]).toEqual([[summary], ["one", "two"]]);
+      t.write({ t: "rewound", n: 2 });
+      r = read(p);
+      expect([r.messages, r.prompts, r.unsaved.map((u) => u.n)]).toEqual([talk("one"), ["one"], [1]]);
+    });
+
+    it("summarizes after a rewind the conversation as it stands, a rewound-away prompt's line changing nothing", async () => {
+      const { p, t } = talked("one", "two", "three");
+      t.write({ t: "rewound", n: 3 });
+      t.write({ t: "summarized", side: "up to", n: 3, message: prompt("not taken") });
+      let r = read(p);
+      expect([r.messages, r.prompts, r.damaged]).toEqual([talk("one", "two"), ["one", "two"], 0]);
+      t.write({ t: "summarized", side: "from", n: 2, message: summary });
+      r = read(p);
+      expect([r.messages, r.prompts]).toEqual([[...talk("one"), summary], ["one", "two"]]);
+    });
+
+    it("works out what was told again over the messages left, a note only in the summarized part counting as not told", async () => {
+      const OFF: Setup = { sandbox: "off", git: "repo" };
+      const COPY_ON: Setup = { sandbox: "copy", network: "on", git: "copy" };
+      const noted: Message = { role: "user", parts: [{ type: "text", text: "one" }, { type: "text", text: "Another setup.", from: "note", note: { setup: COPY_ON } }] };
+      const told = (side: "from" | "up to") => {
+        const p = place();
+        const t = new Transcript(p.file, p.pictures);
+        t.write({ ...start, box: false, date: "2026-11-17", setup: OFF });
+        t.write({ t: "message", message: noted, n: 1 });
+        t.write({ t: "message", message: said("first") });
+        t.write({ t: "message", message: prompt("two"), n: 2 });
+        t.write({ t: "message", message: said("second") });
+        expect(read(p).told).toEqual({ date: "2026-11-17", setup: COPY_ON });
+        t.write({ t: "summarized", side, n: 2, message: summary });
+        return read(p);
+      };
+      let r = told("from");
+      expect([r.messages, r.setup, r.told]).toEqual([[noted, said("first"), summary], OFF, { date: "2026-11-17", setup: COPY_ON }]);
+      r = told("up to");
+      expect([r.messages, r.setup, r.told]).toEqual([[summary, prompt("two"), said("second")], OFF, { date: "2026-11-17", setup: OFF }]);
+    });
+
+    it("splits the conversation at a prompt plainly or through an earlier summary, saying which, for the session", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      t.write({ t: "message", message: thought("first") });
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: thought("second") });
+      t.write({ t: "shortened", system: "Be brief.", message: prompt("summary of two") });
+      t.write({ t: "message", message: prompt("three"), n: 3 });
+      t.write({ t: "message", message: thought("third") });
+      const r = read(p);
+      expect(r.splitAt(3)).toEqual({ before: [prompt("summary of two")], from: [prompt("three"), thought("third")], through: false });
+      expect(r.splitAt(2)).toEqual({
+        before: [prompt("one"), bare(thought("first"))],
+        from: [prompt("two"), bare(thought("second")), prompt("three"), bare(thought("third"))],
+        through: true,
+      });
+      expect(r.splitAt(4)).toBeUndefined();
+    });
+
+    it("skips a summarized line whose side, number or message is not one as damaged, and ignores one naming a number not listed", async () => {
+      const { p, t } = talked("one", "two");
+      const at = "2026-11-29T00:00:00.000Z";
+      for (const bad of [{ side: "after", n: 2, message: summary }, { side: "from", n: 0, message: summary }, { side: "up to", n: 2 }]) {
+        appendFileSync(p.file, `${JSON.stringify({ t: "summarized", at, ...bad })}\n`);
+      }
+      t.write({ t: "summarized", side: "from", n: 9, message: summary });
+      const r = read(p);
+      expect([r.messages, r.prompts, r.damaged]).toEqual([talk("one", "two"), ["one", "two"], 3]);
+    });
+
+    // Q21 (a): a whole summarized line with no line break after it was not saved, as the window was told.
+    it("changes nothing for a whole summarized line left without its line break, once mended", async () => {
+      const { p } = talked("one", "two");
+      appendFileSync(p.file, JSON.stringify({ t: "summarized", at: "2026-11-29T00:00:00.000Z", side: "up to", n: 2, message: summary }));
+      new Transcript(p.file, p.pictures).mend();
+      const r = read(p);
+      expect([r.messages, r.prompts, r.damaged]).toEqual([talk("one", "two"), ["one", "two"], 0]);
+    });
+  });
 });

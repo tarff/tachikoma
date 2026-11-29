@@ -89,9 +89,14 @@ export type Line<M = SavedMessage> =
   // on, when the rewound conversation's would differ from it, as a shortened line carries its own, so a rewind is one
   // line (assumption 18). `id` and `skipped`: a combined restore's, and the files it did not put back (step 15).
   | { t: "rewound"; at: string; n: number; system?: string; date?: string; setup?: Setup; id?: string; skipped?: string[] }
-  // The line before this one was cut short: mend writes it after the line break it adds, so a rewound line just before
-  // it reads as not saved, as the window was told (Q21 (a)). An older Tachikoma skips both kinds as damaged lines, and so
-  // reads the conversation as if not rewound.
+  // A summary in place of one side of prompt `n` (release 9 plan, step 6; design, "Summarize from here", "Summarize up
+  // to here"): `from`, the prompt and everything after it, or `up to`, everything before it. A read splits there as a
+  // rewind cuts, and every prompt stays listed. An older Tachikoma skips it as a damaged line, and so reads the
+  // conversation as if not summarized.
+  | { t: "summarized"; at: string; side: "from" | "up to"; n: number; message: M }
+  // The line before this one was cut short: mend writes it after the line break it adds, so a rewound or summarized line
+  // just before it reads as not saved, as the window was told (Q21 (a)). An older Tachikoma skips both kinds as damaged
+  // lines, and so reads the conversation as if not rewound.
   | { t: "cut-short"; at: string };
 
 // Omit on a union keeps only the shared fields, so each variant is omitted on its own, as boxWorkspace.ts:106 does.
@@ -163,7 +168,8 @@ export class Transcript {
 
   // A file not ending in a line break gets one before anything is added, so a torn last line stays one skipped line,
   // never joined to the next. Nothing is ever cut (release 8a design, "When something goes wrong"). The cut-short mark
-  // follows it, so a whole rewound line that lost only its break reads as not saved (release 9 plan, step 4; Q21 (a)).
+  // follows it, so a whole rewound or summarized line that lost only its break reads as not saved (release 9 plan, steps
+  // 4 and 6; Q21 (a)).
   mend(): void {
     if (this.#failed !== null) return;
     try {
@@ -226,6 +232,11 @@ export interface Read {
   // puts back (release 9 plan, step 5, for the window's check of the setup before the line is written); undefined for a
   // number not listed.
   inForce(n: number): { system: string; setup: Known } | undefined;
+  // The conversation as it stands split at a listed prompt, by the rule a summarized line is read by (splitAt), each
+  // part's pictures read back and its calls paired, and whether the split went `through` an earlier summary (release 9
+  // plan, step 6, for step 7's Summarize choices); undefined for a number not listed. After "up to" the reader gives the
+  // part from the prompt on back without its replies' own content, in either case.
+  splitAt(n: number): { before: Message[]; from: Message[]; through: boolean } | undefined;
 }
 
 // The result given to a call left without one (release 8a design, "Resuming"; approved as worded).
@@ -300,20 +311,25 @@ interface Cut {
 // The rewinds a file's lines make, and the prompts of the conversation as it stands after them (release 9 plan, step 4).
 // A rewound line takes effect only when its number is a prompt of the conversation as it stands there, and not when the
 // cut-short mark follows it (Q21 (a)); every reader goes by these, so one that names any other number is ignored by all.
-function cutsOf(rows: (Line | undefined)[], accepted: Prompt[]): { cuts: Cut[]; listed: Prompt[] } {
+// A summarized line takes effect by the same rule and leaves every prompt listed (step 6). `named`: the prompt each
+// rewound or summarized line that takes effect names, by its line's place.
+function cutsOf(rows: (Line | undefined)[], accepted: Prompt[]): { cuts: Cut[]; listed: Prompt[]; named: Map<number, Prompt> } {
   const prompts = new Map(accepted.map((p) => [p.at, p]));
   const listed: Prompt[] = [];
   const cuts: Cut[] = [];
+  const named = new Map<number, Prompt>();
   for (const [row, l] of rows.entries()) {
     const p = prompts.get(row);
     if (p) listed.push(p);
-    if (l?.t !== "rewound" || rows[row + 1]?.t === "cut-short") continue;
+    if ((l?.t !== "rewound" && l?.t !== "summarized") || rows[row + 1]?.t === "cut-short") continue;
     const k = listed.findIndex((q) => q.n === l.n);
     if (k < 0) continue;
+    named.set(row, listed[k]!);
+    if (l.t === "summarized") continue;
     cuts.push({ to: listed[k]!, row });
     listed.length = k;
   }
-  return { cuts, listed };
+  return { cuts, listed, named };
 }
 
 // Whether a line is one a rewind took away, by its place, not by comparing numbers: from the prompt's line up to the
@@ -326,6 +342,22 @@ function unmade(m: SavedMessage): SavedMessage {
   if (m.native === undefined) return m;
   const { native: _, ...rest } = m;
   return rest;
+}
+
+// A saved message line with the tools and system prompt it was saved under, and its line's place among the file's lines,
+// as the rewinds go by (release 9 plan, step 4).
+type Entry = { m: SavedMessage; tools: ToolSpec[]; system: string; row: number };
+
+// The conversation split at a prompt: the one rule a rewound line cuts by and a summarized line puts its summary in by
+// (release 9 plan, step 6; review point 10). When the prompt's own message is in the conversation as itself, the part
+// before it and the part from it on, both as they stand, an earlier summary kept; else, `through` an earlier summary,
+// the saved messages before it and from it on that no rewind before `here` took away, every summary dropped and each
+// reply without its provider's own content (Q16 (a); assumption 17).
+function splitAt(history: Entry[], saved: Entry[], cuts: Cut[], to: Prompt, here: number): { before: Entry[]; from: Entry[]; through: boolean } {
+  const k = history.findIndex((h) => h.row === to.at);
+  if (k >= 0) return { before: history.slice(0, k), from: history.slice(k), through: false };
+  const kept = saved.filter((h) => !cutAway(cuts, h.row, here)).map((h) => ({ ...h, m: unmade(h.m) }));
+  return { before: kept.filter((h) => h.row < to.at), from: kept.filter((h) => h.row >= to.at), through: true };
 }
 
 export function readTranscript(file: string, pictures: string): Read | { problem: string } {
@@ -344,21 +376,20 @@ export function readTranscript(file: string, pictures: string): Read | { problem
     // A resume's system line tells the model nothing by itself, as the replies before it were made under the old prompt
     // (design, "What the model was told"); a shortening's prompt begins again.
     let told: Told = start.date === undefined ? { setup } : { date: start.date, setup };
+    // What was told at the line that began it, which a summarized line works it out again from (release 9 plan, step 6).
+    let base = told;
     let name: string | undefined;
     let loaded: string[] = [];
     // A call's mark goes with a later message's call of its id, as a provider may use an id again (release 8c plan, Task 15).
     const asked = new Set<string>();
-    // `row`: the line's place among the file's lines, as the rewinds go by (release 9 plan, step 4).
-    type Entry = { m: SavedMessage; tools: ToolSpec[]; system: string; row: number };
     let history: Entry[] = [];
     const saved: Entry[] = []; // every message line as saved, across the shortenings, for a rewind that rebuilds
     const accepted = acceptedOf(rows);
-    const { cuts, listed } = cutsOf(rows, accepted);
-    const cutTo = new Map(cuts.map((c) => [c.row, c.to]));
+    const { cuts, listed, named } = cutsOf(rows, accepted);
     const prompts = listed.map((p) => p.words);
     // What was in force just before each prompt's line, by its place, for a rewind to it.
     const promptRows = new Set(accepted.map((p) => p.at));
-    const before = new Map<number, { system: string; setup: Known; told: Told }>();
+    const before = new Map<number, { system: string; setup: Known; told: Told; base: Told }>();
     const calls: { name: string; input: unknown }[] = [];
     const subagents: Extract<Line, { t: "subagent" }>[] = [];
     const commands: Extract<Line, { t: "command" }>[] = [];
@@ -385,7 +416,7 @@ export function readTranscript(file: string, pictures: string): Read | { problem
     }
     for (const [i, l] of lines.entries()) {
       const row = places[i]!;
-      if (promptRows.has(row)) before.set(row, { system, setup, told });
+      if (promptRows.has(row)) before.set(row, { system, setup, told, base });
       if (l.t === "tools") tools = l.tools;
       if (l.t === "system") {
         system = l.system;
@@ -404,28 +435,39 @@ export function readTranscript(file: string, pictures: string): Read | { problem
         history = [{ m: l.message, tools, system, row }];
         // Its message can carry a due setup note (system prompt plan, Task 9), as the session reads it.
         setup = l.setup ?? setup;
-        told = toldAfter(l.date === undefined ? { setup } : { date: l.date, setup }, l.message.parts);
+        base = l.date === undefined ? { setup } : { date: l.date, setup };
+        told = toldAfter(base, l.message.parts);
       }
       // A rewind that takes effect (cutsOf) leaves the conversation before its prompt (release 9 plan, step 4; design,
       // "The conversation side"): as it stands, an earlier summary kept, when the prompt's own message is still in it;
       // else rebuilt from the saved messages before the prompt that no rewind took away, every summary dropped and each
       // reply without its provider's own content (Q16 (a); assumption 17). The system prompt, setup and what the model was
       // told are those in force just before the prompt's line, or the line's own, what was told starting again from them,
-      // as at a shortening (assumption 18).
-      const to = l.t === "rewound" ? cutTo.get(row) : undefined;
+      // as at a shortening (assumption 18). The cut is the part before the prompt by the split (splitAt; step 6).
+      const to = named.get(row);
       if (l.t === "rewound" && to) {
-        const k = history.findIndex((h) => h.row === to.at);
-        if (k >= 0) history = history.slice(0, k);
-        else history = saved.filter((h) => h.row < to.at && !cutAway(cuts, h.row, row)).map((h) => ({ ...h, m: unmade(h.m) }));
+        history = splitAt(history, saved, cuts, to, row).before;
         const was = before.get(to.at)!;
         system = was.system;
         setup = was.setup;
         told = was.told;
+        base = was.base;
         if (l.system !== undefined) {
           system = l.system;
           setup = l.setup ?? setup;
-          told = l.date === undefined ? { setup } : { date: l.date, setup };
+          base = told = l.date === undefined ? { setup } : { date: l.date, setup };
         }
+      }
+      // A summarized line that takes effect (cutsOf) puts its summary in place of one side of its prompt (release 9 plan,
+      // step 6): "from" after the part before the prompt, "up to" before the part from it on, whose replies no longer
+      // follow what they were made after and so lose their provider's own content, as the part before does when the split
+      // went through an earlier summary (splitAt; Q16 (a); assumption 17). The system prompt stays; what was told is worked
+      // out again from the line that began it, over the messages left, so a note only in the summarized part was not told.
+      if (l.t === "summarized" && to) {
+        const split = splitAt(history, saved, cuts, to, row);
+        const summary = { m: l.message, tools, system, row };
+        history = l.side === "from" ? [...split.before, summary] : [summary, ...split.from.map((h) => ({ ...h, m: unmade(h.m) }))];
+        told = history.reduce((was, h) => toldAfter(was, h.m.parts), base);
       }
       if (l.t === "lead") lead = l.lead;
       if (l.t === "name") name = l.name;
@@ -461,6 +503,13 @@ export function readTranscript(file: string, pictures: string): Read | { problem
     const inForce = (n: number) => {
       const was = before.get(listed.find((p) => p.n === n)?.at ?? -1);
       return was && { system: was.system, setup: was.setup };
+    };
+    const splitOf = (n: number) => {
+      const to = listed.find((p) => p.n === n);
+      if (!to) return undefined;
+      const { before, from, through } = splitAt(history, saved, cuts, to, rows.length);
+      const back = (part: Entry[]) => pair(part.map((h) => restore(h.m, pictures)));
+      return { before: back(before), from: back(from), through };
     };
     // In a loop: a spread of every turn and saved line into one call can pass Node's limit on its arguments (PR #26
     // Codex review 5).
@@ -507,6 +556,7 @@ export function readTranscript(file: string, pictures: string): Read | { problem
       withTools,
       typedOf,
       inForce,
+      splitAt: splitOf,
     };
   } catch (err) {
     return { problem: `${file} could not be read as a session (${errorText(err)}).` };
@@ -658,6 +708,8 @@ function valid(l: unknown): l is Line {
     const skipped = r.skipped === undefined || (Array.isArray(r.skipped) && r.skipped.every((s) => typeof s === "string"));
     return Number.isInteger(r.n) && (r.n as number) >= 1 && text("system") && text("id") && date && setup && skipped;
   }
+  // A summarized line's side, prompt number and summary (release 9 plan, step 6).
+  if (r.t === "summarized") return (r.side === "from" || r.side === "up to") && Number.isInteger(r.n) && (r.n as number) >= 1 && isMessage(r.message);
   if (r.t === "cut-short") return true;
   return false;
 }
