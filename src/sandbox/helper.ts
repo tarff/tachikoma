@@ -297,7 +297,8 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
   };
   // The rest of local.ts's swapIn, after the raw program's write: the new file's bits set outright (not on Windows), its
   // fingerprint checked against the one expected of the bytes sent, after making sure it is the very file that program
-  // made; then the last check, with the folder the check before staging saw; then the rename, or the delete. Any failed
+  // made. The raw program made it readable by its owner, so it opens whatever the bits; they are set on that open handle
+  // before it is read, which they no longer bar (step 10's review). Then the last check, with the folder the check before staging saw; then the rename, or the delete. Any failed
   // check removes the new file and the folders the start made, as there.
   const swapEnd = async (r: Extract<Request, { op: "swapEnd" }>): Promise<{ kind: "done" } | Skipped> => {
     let done = false;

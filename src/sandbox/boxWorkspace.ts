@@ -22,8 +22,11 @@ export const LOADER =
 
 // The raw-byte program (release 9 plan, step 10, Q19 (a)), what `node -e` runs in the box for the bytes of a copy out or
 // a swap: `node -e RAW out <file>` streams the file's bytes to stdout; `node -e RAW in <file> <bits>` makes the new file
-// (never one already there) with those bits asked for, as local.ts's swapIn makes it, and writes stdin's bytes into it,
-// flushed to disk. Its instructions are its arguments alone, and its pipes carry the bytes alone. It opens the one file
+// (never one already there) with those bits asked for, as local.ts's swapIn makes it, but with the owner's read and write
+// added, so the helper's finish can open it to check it whatever the bits are (step 10's review: 0o200 or 0o000 would
+// refuse that open, where the host checks through the handle it wrote with); the finish then sets the bits outright, on
+// the handle it opened, before it reads. It writes stdin's bytes into it, flushed to disk. Its instructions are its
+// arguments alone, and its pipes carry the bytes alone. It opens the one file
 // with no link followed and checks nothing else: the walk and every check are the helper's. Its result is one JSON line on
 // stderr, the identity of the file it opened and the SHA-256 of the bytes, {file, sha256}, or its error, {error, code},
 // with exit code 1.
@@ -33,7 +36,7 @@ export const RAW =
   'const id=(fd)=>{const s=fs.fstatSync(fd,{bigint:true});return s.dev+":"+s.ino};' +
   'try{if(way==="out"){const fd=fs.openSync(file,k.O_RDONLY|(k.O_NOFOLLOW||0)),at=id(fd);' +
   'fs.createReadStream("",{fd}).on("error",no).on("data",(d)=>h.update(d)).on("end",()=>bad||say({file:at,sha256:h.digest("hex")})).pipe(process.stdout)}' +
-  'else{const fd=fs.openSync(file,k.O_WRONLY|k.O_CREAT|k.O_EXCL|(k.O_NOFOLLOW||0),process.platform==="win32"?undefined:Number(mode));' +
+  'else{const fd=fs.openSync(file,k.O_WRONLY|k.O_CREAT|k.O_EXCL|(k.O_NOFOLLOW||0),process.platform==="win32"?undefined:Number(mode)|k.S_IRUSR|k.S_IWUSR);' +
   'process.stdin.on("data",(d)=>{if(bad)return;try{h.update(d);for(let o=0;o<d.length;)o+=fs.writeSync(fd,d,o)}catch(e){no(e);process.stdin.destroy()}})' +
   '.on("end",()=>{if(bad)return;try{fs.fsyncSync(fd);const at=id(fd);fs.closeSync(fd);say({file:at,sha256:h.digest("hex")})}catch(e){no(e)}})}}catch(e){no(e)}';
 

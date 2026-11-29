@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, linkSync, readFileSync, realpathSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
 import { LocalWorkspace, type Looked, type Seen, type Skipped } from "../../src/exec/local.js";
@@ -19,25 +19,32 @@ const LEFTOVER = /^.+\.tachikoma-restore\.\d+\.[0-9a-f]{8}\.tmp$/;
 const leftovers = async (folder: string) => (await readdir(folder)).filter((n) => LEFTOVER.test(n));
 const stopped = (words: string) => `The sandbox stopped working: ${words}. Shell and file tools are off until Tachikoma is launched again.`;
 
-// One call into the box, as the stand-in saw it: its arguments, the bytes given for its input pipe, the bytes of the
-// host file sent down it, and the bytes its output pipe wrote into a host file.
+// One call into the box, as the stand-in saw it: its arguments, the bytes given for its input pipe, the bytes that came
+// down that pipe into a raw run's program (none: nothing came), and the bytes its output pipe wrote into a host file.
 type Call = { args: string[]; input?: Buffer; sent?: Buffer; got?: Buffer };
 
 // The host's Node in Docker's place. A call into the box (`exec -i`) runs what follows the wrapper's "_" as `node -e`
 // (the helper's loader, or the raw-byte program and its arguments), through the runner's own pipes (docker.ts, launch),
 // and is recorded. `raw` is told each raw run's arguments before it starts, and may give another program to run in its
-// place. Any other docker command (Esc's kill) is answered with exit 0, and the box is said to run.
+// place. A raw run's program first gets a line of the stand-in's own that writes every piece reaching its stdin into a
+// file of the test's, so `sent` is what really came down the pipe, not the host file it was read from. Any other docker
+// command (Esc's kill) is answered with exit 0, and the box is said to run.
 function standIn(opts: { raw?: (args: string[]) => Promise<string | void> | string | void } = {}) {
   const calls: Call[] = [];
+  const pipes = tempDir("tachi-boxbytes-pipe-");
   const run: DockerRun = async (args, o = {}) => {
     const call: Call = { args, input: o.input };
     calls.push(call);
     if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
     if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
     const rest = args.slice(args.indexOf("_") + 1);
-    if (rest[0] === RAW) rest[0] = (await opts.raw?.(rest.slice(1))) || RAW;
-    if (o.from !== undefined && existsSync(o.from)) call.sent = readFileSync(o.from);
+    const tee = path.join(pipes, `${calls.length}.bin`);
+    if (rest[0] === RAW) {
+      const program = (await opts.raw?.(rest.slice(1))) || RAW;
+      rest[0] = `process.stdin.on("data",(d)=>require("node:fs").appendFileSync(${JSON.stringify(tee)},d));${program}`;
+    }
     const got = await launch(process.execPath, ["-e", ...rest], o);
+    if (existsSync(tee)) call.sent = readFileSync(tee);
     if (o.to !== undefined) call.got = readFileSync(o.to);
     return got;
   };
@@ -353,6 +360,19 @@ describe("the box's exact-byte jobs give the host's answers (release 9 plan, ste
     });
   });
 
+  // Permission bits mean nothing on Windows (release 9 plan, section 7): this runs on Linux and macOS only. Bits that
+  // deny the owner reading must not stop the box's finish from checking the new file it reads back (the step's review).
+  it.skipIf(process.platform === "win32")("puts a file back with recorded bits that deny the owner reading, giving it exactly those bits", async () => {
+    await same({}, async ({ store, at }, ws) => {
+      const out: unknown[] = [];
+      for (const mode of [0o200, 0o000]) {
+        const p = at(`bits-${mode}.txt`);
+        out.push(await settled(ws.swapIn(p, await copyOf(store, `copy-${mode}`, "back", mode), {})), (await stat(p)).mode & 0o777);
+      }
+      return out;
+    });
+  });
+
   it("rejects a copy out whose new file cannot be written, and never writes over a file already there", async () => {
     await same({ "a.txt": "mine" }, async ({ store, at }, ws) => {
       await writeFile(path.join(store, "taken"), "someone's");
@@ -457,12 +477,18 @@ describe("the box's exact-byte jobs alone", () => {
     await expect(copying).rejects.toThrow("Cancelled");
     expect(fake.calls.some((c) => c.args[1] !== "-i" && c.args.at(-1)!.startsWith("touch /tmp/tachikoma-"))).toBe(true);
     expect(await readdir(store)).toEqual([]);
+    // The swap: a raw program that makes the new file, as the real one does, then never ends. The stop comes once the
+    // new file is there, so the stopped write's clean-up is what removes it.
     const seen = await box.look(at("a.txt"));
     if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const making = new BoxWorkspace(
+      "box1",
+      standIn({ raw: () => 'require("node:fs").writeFileSync(process.argv[2],"part",{flag:"wx"});setInterval(() => {})' }).run,
+      root,
+    );
     const again = new AbortController();
-    const swapBegun = new Promise<void>((resolve) => (begin = resolve));
-    const swapping = box.swapIn(at("a.txt"), await copyOf(store, "new", "y"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, { signal: again.signal });
-    await swapBegun;
+    const swapping = making.swapIn(at("a.txt"), await copyOf(store, "new", "y"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, { signal: again.signal });
+    while ((await leftovers(root)).length === 0) await new Promise((resolve) => setTimeout(resolve));
     again.abort();
     await expect(swapping).rejects.toThrow("Cancelled");
     expect(await readFile(at("a.txt"), "utf8")).toBe("x");
@@ -510,17 +536,18 @@ describe("the box's exact-byte jobs alone", () => {
     const seen = await box.look(at("a.txt"));
     if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
     const back = await copyOf(store, "back", "the earlier bytes");
-    expect(await box.swapIn(at("a.txt"), back, { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).toEqual({ kind: "done" });
+    const swapped = await box.swapIn(at("a.txt"), back, { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } });
     const [out, into] = fake.raws();
     // The copy out: nothing in, exactly the file's bytes out; which way and which file only among its arguments.
     expect(out!.input).toBeUndefined();
     expect(out!.sent).toBeUndefined();
     expect(out!.got).toEqual(body);
     expect(out!.args.slice(out!.args.indexOf(RAW) + 1)).toEqual(["out", at("a.txt")]);
-    // The swap in: exactly the copy's bytes in, given as the host file, never as a buffer of its own.
+    // The swap in: exactly the copy's bytes came down the pipe, sent from the host file, never as a buffer of its own.
     expect(into!.input).toBeUndefined();
     expect(into!.sent).toEqual(Buffer.from("the earlier bytes"));
     expect(into!.got).toBeUndefined();
+    expect(swapped).toEqual({ kind: "done" });
     const [way, staged, mode] = into!.args.slice(into!.args.indexOf(RAW) + 1);
     expect([way, path.dirname(staged!), LEFTOVER.test(path.basename(staged!)), mode]).toEqual(["in", root, true, String(seen.mode)]);
   });
@@ -541,7 +568,13 @@ describe("the box's exact-byte jobs alone", () => {
 
   it("still gives a shell command its exit code after a failed raw job, through the same stand-in", async () => {
     const { root, store, at } = await project({ "a.txt": "x" });
-    const inner = standIn();
+    // The real raw program runs and fails: the file is made a folder between the check and its open.
+    const inner = standIn({
+      raw: async () => {
+        await unlink(at("a.txt"));
+        await mkdir(at("a.txt"));
+      },
+    });
     const run: DockerRun = async (args, o) => {
       if (args[0] === "run") return { code: 0, out: "box1\n", err: "" };
       if (args[0] === "exec" && args[1] === "-w") return { code: 3, out: "", err: "" };
@@ -554,7 +587,11 @@ describe("the box's exact-byte jobs alone", () => {
     // Removed through the stand-in at once, so a failed assertion cannot leave the exit handler a real `docker rm -f`.
     onTestFinished(() => shell.stop());
     const box = new BoxWorkspace(shell.id, run, root, shell.state);
-    await expect(box.copyOut(at("a.txt"), path.join(store, "missing", "copy"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(box.copyOut(at("a.txt"), path.join(store, "copy"))).rejects.toMatchObject({ code: "EISDIR" });
+    expect(inner.raws()).toHaveLength(1);
+    expect(inner.raws()[0]!.args.slice(-2)).toEqual(["out", at("a.txt")]);
+    expect(await readdir(store)).toEqual([]);
+    expect(shell.state.broken).toBeUndefined();
     expect(await shell.exec("exit 3", "/work")).toMatchObject({ code: 3 });
   });
 });
