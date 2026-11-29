@@ -236,8 +236,10 @@ export interface Read {
   // part's pictures read back and its calls paired, and whether the split went `through` an earlier summary (release 9
   // plan, step 6, for step 7's Summarize choices); undefined for a number not listed. After "up to" the reader gives the
   // part from the prompt on back without its replies' own content; on a plain split `from` still holds it, so the caller
-  // takes it out there for "up to" (through an earlier summary both parts are already without it).
-  splitAt(n: number): { before: Message[]; from: Message[]; through: boolean } | undefined;
+  // takes it out there for "up to" (through an earlier summary both parts are already without it). `now`: each part's
+  // replies keep their own content by withTools's rule under these tools and system prompt, taken over that part alone,
+  // as the reader gives a summarized line's kept part back (step 7, for the session's fit check).
+  splitAt(n: number, now?: { tools: ToolSpec[]; system: string }): { before: Message[]; from: Message[]; through: boolean } | undefined;
 }
 
 // The result given to a call left without one (release 8a design, "Resuming"; approved as worded).
@@ -516,11 +518,16 @@ export function readTranscript(file: string, pictures: string): Read | { problem
       const was = before.get(listed.find((p) => p.n === n)?.at ?? -1);
       return was && { system: was.system, setup: was.setup };
     };
-    const splitOf = (n: number) => {
+    const splitOf = (n: number, now?: { tools: ToolSpec[]; system: string }) => {
       const to = listed.find((p) => p.n === n);
       if (!to) return undefined;
       const { before, from, through } = splitAt(history, saved, cuts, to, rows.length);
-      const back = (part: Entry[]) => pair(part.map((h) => restore(h.m, pictures)));
+      const back = (part: Entry[]) => {
+        const made = part.map((h) => ({ m: restore(h.m, pictures), under: madeUnder(h.system, h.tools) }));
+        const under = new Map(made.map((h) => [h.m, h.under]));
+        const paired = pair(made.map((h) => h.m));
+        return now ? keepThinking(paired, (m) => under.get(m), madeUnder(now.system, now.tools)) : paired;
+      };
       return { before: back(before), from: back(from), through };
     };
     // In a loop: a spread of every turn and saved line into one call can pass Node's limit on its arguments (PR #26

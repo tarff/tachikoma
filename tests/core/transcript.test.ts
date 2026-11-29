@@ -1821,6 +1821,37 @@ describe("transcript", { timeout: 15_000 }, () => {
       expect(r.splitAt(4)).toBeUndefined();
     });
 
+    // Release 9 plan, step 7: the session measures the conversation a summarized line will leave as the reader gives it
+    // back, so each part keeps its replies' own content by withTools's rule, taken over that part alone.
+    it("keeps each part's replies' own content by withTools's rule over that part alone, under the tools and system prompt given", async () => {
+      const other = [{ name: "edit_file", description: "Edits a file", inputSchema: { type: "object" } }];
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      t.write({ t: "message", message: thought("first") });
+      t.write({ t: "tools", tools: other });
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: thought("second") });
+      t.write({ t: "tools", tools: start.tools });
+      t.write({ t: "message", message: prompt("three"), n: 3 });
+      t.write({ t: "message", message: thought("third") });
+      const r = read(p);
+      const now = { tools: start.tools, system: start.system };
+      expect(r.splitAt(3, now)).toEqual({
+        before: [prompt("one"), bare(thought("first")), prompt("two"), bare(thought("second"))],
+        from: [prompt("three"), thought("third")],
+        through: false,
+      });
+      expect(r.splitAt(2, now)).toEqual({
+        before: [prompt("one"), thought("first")],
+        from: [prompt("two"), bare(thought("second")), prompt("three"), thought("third")],
+        through: false,
+      });
+      expect(r.splitAt(2)?.before).toEqual([prompt("one"), thought("first")]);
+      expect(r.splitAt(2)?.from[1]).toEqual(thought("second"));
+    });
+
     it("skips a summarized line whose side, number or message is not one as damaged, and ignores one naming a number not listed", async () => {
       const { p, t } = talked("one", "two");
       const at = "2026-11-29T00:00:00.000Z";

@@ -1,12 +1,14 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { type BetaMessage, Messages } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { Models } from "@anthropic-ai/sdk/resources/models";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Session } from "../../src/core/session.js";
-import type { Message, Picture, Prepared } from "../../src/core/types.js";
+import { readTranscript, Transcript } from "../../src/core/transcript.js";
+import type { Message, Picture, Prepared, Turn } from "../../src/core/types.js";
 import { AnthropicProvider, fromAnthropic, toAnthropic } from "../../src/providers/anthropic.js";
 import { judge } from "../../src/safety/judge.js";
-import { Bus, collectErrors, tempContext } from "../helpers.js";
+import { Bus, collectErrors, FakeProvider, reply, tempContext, tempDir } from "../helpers.js";
 
 // Shaped like a real response; only the fields the adapter reads are filled in.
 function message(fields: Partial<BetaMessage>): BetaMessage {
@@ -424,5 +426,56 @@ describe("AnthropicProvider", () => {
     expect(retrieve.mock.calls[0]![2]?.signal).toBe(turn.signal);
     expect(await provider.contextWindow()).toBe(1_000_000);
     expect(retrieve).toHaveBeenCalledTimes(2);
+  });
+});
+
+// Release 9 plan, step 7 (Q16 (a); assumption 17): replies kept after a Summarize choice that no longer follow what they
+// were made after go to Anthropic without their thinking. A stand-in leads, so no request leaves the machine; the payload
+// is what toAnthropic makes of what the session sends.
+describe("after a Summarize choice", () => {
+  // A saved session whose file reads back as a resume reads it, for the session's Summarize choices.
+  async function summarizing(lead: FakeProvider) {
+    const dir = tempDir("tachi-summarize-");
+    const t = new Transcript(path.join(dir, "s.jsonl"), path.join(dir, "s", "pictures"), { inherits: true });
+    t.write({ t: "start", v: 1, id: "s", project: dir, lead: lead.id, version: "0.9.0", print: false, system: "s", tools: [] });
+    const reread = (tt: Transcript) => {
+      const r = readTranscript(tt.file, tt.pictures);
+      if ("problem" in r) return { reason: r.problem };
+      return { id: "s", messages: r.withTools(r.tools, r.system).messages, system: r.system, transcript: tt, prompts: r.prompts,
+        numbers: r.numbers, calls: r.calls, nextPicture: r.nextPicture, nextTask: r.nextTask, tools: r.tools, told: r.told };
+    };
+    return new Session({ lead, tools: [], system: "s", ctx: await tempContext(), bus: new Bus(), transcript: t,
+      rewinding: { rewindPrompt: () => undefined, reread } });
+  }
+  const thought = (text: string): Turn => ({
+    ...reply(text),
+    native: { provider: "anthropic", content: [{ type: "thinking", thinking: "", signature: "sig" }, { type: "text", text }] },
+  });
+  const blocks = (messages: Message[]) => toAnthropic(messages).flatMap((m) => (typeof m.content === "string" ? [] : m.content.map((b) => b.type)));
+  const replies = (messages: Message[]) => toAnthropic(messages).flatMap((m) => (m.role === "assistant" ? [m.content] : []));
+
+  it("sends the replies kept after Summarize up to here without their thinking", async () => {
+    const lead = new FakeProvider("a", [thought("One."), thought("Two."), thought("Three."), reply("Summary."), reply("Next.")]);
+    const session = await summarizing(lead);
+    for (const words of ["one", "two", "three"]) await session.send(words);
+    expect(blocks(lead.seen[2]!)).toContain("thinking"); // sent with it until then
+    expect(await session.summarize(2, "up to")).toEqual({ summary: "Summary." });
+    await session.send("next");
+    expect(blocks(lead.seen.at(-1)!)).not.toContain("thinking");
+    expect(replies(lead.seen.at(-1)!)).toEqual([[{ type: "text", text: "Two." }], [{ type: "text", text: "Three." }]]);
+  });
+
+  it("sends the replies of the part rebuilt after Summarize from here, split through an earlier /compact, without their thinking", async () => {
+    const turns = [thought("One."), thought("Two."), thought("Three."), reply("Compacted."), thought("Four."), reply("Summary."), reply("Next.")];
+    const lead = new FakeProvider("a", turns);
+    const session = await summarizing(lead);
+    for (const words of ["one", "two", "three"]) await session.send(words);
+    expect(blocks(lead.seen[2]!)).toContain("thinking");
+    expect(await session.compact("")).toBeUndefined();
+    await session.send("four");
+    expect(await session.summarize(2, "from")).toEqual({ summary: "Summary." });
+    await session.send("next");
+    expect(blocks(lead.seen.at(-1)!)).not.toContain("thinking");
+    expect(replies(lead.seen.at(-1)!)).toEqual([[{ type: "text", text: "One." }]]);
   });
 });

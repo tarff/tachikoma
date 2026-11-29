@@ -13,7 +13,7 @@ import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { type Conversation, Session, truncateLeaving, UNSAVED } from "../../src/core/session.js";
 import { copySession } from "../../src/core/sessions.js";
 import { localDate, setupNote, type Told } from "../../src/core/setup.js";
-import { CANCELLED, INSTRUCTIONS, STILL_TOO_BIG } from "../../src/core/shorten.js";
+import { CANCELLED, INSTRUCTIONS, LATER_PART, STILL_TOO_BIG } from "../../src/core/shorten.js";
 import { Stats } from "../../src/core/stats.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, pathsOf, type Read, readTranscript, Transcript } from "../../src/core/transcript.js";
@@ -2613,6 +2613,279 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       session.instructionsLoaded(files().slice(1, 2), "session_start");
       await vi.waitFor(() => expect(errors.map((e) => [e.kind, e.attempted])).toEqual([["hook", "InstructionsLoaded hook"]]));
       expect(errors[0]!.message).toContain("notes is not running");
+    });
+  });
+
+  // Release 9 plan, step 7 (design, "Summarize from here", "Summarize up to here"; Q6 (b), Q8 (a), Q14 (a), Q16 (a),
+  // Q21 (a)): one side of a prompt summarised between turns, the conversation the file then reads back taken in place.
+  describe("the Summarize choices", () => {
+    // The conversation the file reads back, as a resume builds it (clilib.ts, WindowSessions).
+    const conversation = (t: Transcript): Conversation => {
+      const r = readTranscript(t.file, t.pictures);
+      if ("problem" in r) throw new Error(r.problem);
+      return { id: "s1", messages: r.withTools(r.tools, r.system).messages, system: r.system, transcript: t, prompts: r.prompts,
+        numbers: r.numbers, calls: r.calls, nextPicture: r.nextPicture, nextTask: r.nextTask, tools: r.tools, asked: r.asked,
+        told: r.told, lastTurn: r.lastTurn };
+    };
+    // The window's two reads; the read back fails with `fails`.
+    const rereads = (fails?: string) => ({
+      rewindPrompt: (): undefined => undefined,
+      reread: (t: Transcript): Conversation | { reason: string } => (fails ? { reason: fails } : conversation(t)),
+    });
+    // A saved session whose file has its start line, under the session's own tools and system prompt (`system`), so its
+    // file reads back; `resumed`, a resume's system line after it, the session then under that prompt.
+    async function started(lead: Provider, more: Partial<ConstructorParameters<typeof Session>[0]> = {}, said?: Said[], resumed?: string) {
+      const set = await setup(lead, { rewinding: rereads(), ...(resumed ? { system: resumed } : {}), ...more }, said);
+      const t = set.session.transcript!;
+      t.write({ t: "start", v: 1, id: "s1", project: top, lead: lead.id, version: "0.9.0", print: false, system: "t", tools: [echo.spec] });
+      if (resumed) t.write({ t: "system", system: resumed, box: true, setup: { sandbox: "live", network: "off", git: "repo" } });
+      return { ...set, transcript: t };
+    }
+    const saidBy = (text: string): Message => ({ role: "assistant", parts: [{ type: "text", text }], lead: "fake:a" });
+    const sent = (text: string): Message => ({ role: "assistant", parts: [{ type: "text", text }] });
+    const after = (summary: string) => typed(`${REWIND_WORDS.summaryAfter}\n\n${summary}`);
+    const before = (summary: string) => typed(`${REWIND_WORDS.summaryBefore}\n\n${summary}`);
+    const talk = async (session: Session, ...words: string[]) => {
+      for (const w of words) await session.send(w);
+    };
+    const three = () => [reply("One."), reply("Two."), reply("Three.")];
+    const asked = (lead: Lead) => lead.seen.map(({ system, messages, tools }) => ({ system, messages, tools }));
+
+    it.each([
+      ["from", [typed("one"), saidBy("One."), after("S")], [{ role: "user", parts: [{ type: "text", text: LATER_PART }, { type: "text", text: "two" }] }, sent("Two."), typed("three"), sent("Three.")]],
+      ["up to", [before("S"), typed("two"), saidBy("Two."), typed("three"), saidBy("Three.")], [typed("one"), sent("One.")]],
+    ] as const)("summarizes %s a prompt into the kept messages and one summary message, writing one line, as a resume of the file then sends", async (side, messages, part) => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("S"), reply("Next.")], 1_000_000);
+      const { session, transcript, summaries, errors } = await started(lead);
+      await talk(session, "one", "two", "three");
+      const lines = savedLines(transcript).length;
+      expect(await session.summarize(2, side)).toEqual({ summary: "S" });
+      const message = side === "from" ? after("S") : before("S");
+      expect(savedLines(transcript).slice(lines)).toEqual([{ t: "summarized", at: expect.any(String), side, n: 2, message }]);
+      expect(session.messages).toEqual(messages);
+      expect([session.prompts, session.numbers, session.system]).toEqual([["one", "two", "three"], [1, 2, 3], "t"]);
+      expect(lead.seen[3]!.messages).toEqual([...part, { role: "user", parts: [{ type: "text", text: INSTRUCTIONS }] }]);
+      expect([summaries, errors]).toEqual([[], []]); // no "shortened" event: the window says its own line (Q6 (b))
+      // A resume of the file, in a session of its own writing nothing, sends the same next request.
+      const again = new Lead("fake:a", [reply("Next.")], 1_000_000);
+      const resumed = new Session({ lead: again, tools: [echo], system: "t", ctx: await tempContext(), bus: new Bus() });
+      const { transcript: _, ...unsaved } = conversation(transcript);
+      resumed.load(unsaved);
+      await session.send("next");
+      await resumed.send("next");
+      expect(asked(again)).toEqual([asked(lead).at(-1)]);
+    });
+
+    it("fires PreCompact and PostCompact with the manual trigger, and no SessionStart or InstructionsLoaded", async () => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
+      const said: Said[] = [
+        { event: "PreCompact", names: ["manual"] },
+        { event: "PreCompact", names: ["auto"], stdout: "not this one" },
+        { event: "PostCompact", names: ["manual"] },
+        { event: "SessionStart" },
+        { event: "InstructionsLoaded" },
+      ];
+      const { session, inputs, errors } = await started(lead, {}, said);
+      await talk(session, "one", "two", "three");
+      expect(await session.summarize(2, "up to")).toEqual({ summary: "S" });
+      expect(inputs()).toEqual([
+        expect.objectContaining({ hook_event_name: "PreCompact", trigger: "manual", custom_instructions: null }),
+        expect.objectContaining({ hook_event_name: "PostCompact", trigger: "manual", compact_summary: "S" }),
+      ]);
+      expect(errors).toEqual([]);
+    });
+
+    it("changes nothing at a PreCompact hook's block, asking for no summary and writing no line", async () => {
+      const lead = new Lead("fake:a", three(), 1_000_000);
+      const block = JSON.stringify({ decision: "block", reason: "not now" });
+      const { session, transcript } = await started(lead, {}, [{ event: "PreCompact", stdout: block }]);
+      await talk(session, "one", "two", "three");
+      const messages = [...session.messages];
+      expect(await session.summarize(2, "from")).toEqual({ problem: "a PreCompact hook blocked it: not now", through: false });
+      expect([session.messages, lead.seen.length]).toEqual([messages, 3]);
+      expect(savedLines(transcript).some((l) => l.t === "summarized")).toBe(false);
+    });
+
+    it("changes nothing and writes no line when the summary fits the window alone but not with the part it keeps", async () => {
+      const lead = new Lead("fake:a", [measured("One."), measured("Two."), summaryOf("S")], 1_000_000);
+      const { session, transcript } = await started(lead);
+      await talk(session, big, "two");
+      const messages = [...session.messages];
+      const window = 500;
+      Object.assign(lead, { contextWindow: async () => window }); // the ratio is 1 token a character
+      expect(characters("t", [after("S")], [echo.spec])).toBeLessThan(window);
+      expect(characters("t", [typed(big), sent("One."), after("S")], [echo.spec])).toBeGreaterThan(window);
+      expect(await session.summarize(2, "from")).toEqual({ problem: REWIND_WORDS.tooBig, through: false });
+      expect([session.messages, lead.seen.length]).toEqual([messages, 3]);
+      expect(savedLines(transcript).some((l) => l.t === "summarized")).toBe(false);
+    });
+
+    it("goes ahead when the size of what it leaves cannot be told", async () => {
+      const unmeasured = (text: string) => ({ ...reply(text), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+      const lead = new Lead("fake:a", [unmeasured("One."), unmeasured("Two."), summaryOf("S")], 1);
+      const { session } = await started(lead);
+      await talk(session, big, "two");
+      expect(await session.summarize(2, "from")).toEqual({ summary: "S" });
+      expect(session.messages).toEqual([typed(big), saidBy("One."), after("S")]);
+    });
+
+    it("asks for nothing and says there is nothing before the first prompt to summarize", async () => {
+      const lead = new Lead("fake:a", three(), 1_000_000);
+      const { session, transcript } = await started(lead);
+      await talk(session, "one", "two");
+      const messages = [...session.messages];
+      expect(await session.summarize(1, "up to")).toEqual({ problem: REWIND_WORDS.nothingBefore, through: false });
+      expect([session.messages, lead.seen.length]).toEqual([messages, 2]);
+      expect(savedLines(transcript).some((l) => l.t === "summarized")).toBe(false);
+    });
+
+    // Review point 10: a prompt folded into an earlier summary is split from the saved messages, the summary dropped.
+    it.each([
+      ["from", [typed("one"), saidBy("One."), after("S")], [LATER_PART, "two", "Two.", "three", "Three.", "four", "Four."]],
+      ["up to", [before("S"), typed("two"), saidBy("Two."), typed("three"), saidBy("Three."), typed("four"), saidBy("Four.")], ["one", "One."]],
+    ] as const)("summarizes %s a prompt folded into an earlier /compact summary from the saved messages, saying the split went through it", async (side, messages, part) => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("C"), reply("Four."), summaryOf("S")], 1_000_000);
+      const { session } = await started(lead);
+      await talk(session, "one", "two", "three");
+      expect(await session.compact("")).toBeUndefined();
+      await talk(session, "four");
+      expect(await session.summarize(2, side)).toEqual({ summary: "S" });
+      expect(session.messages).toEqual(messages);
+      expect(session.prompts).toEqual(["one", "two", "three", "four"]);
+      expect(lead.seen.at(-1)!.messages.flatMap(texts)).toEqual([...part, INSTRUCTIONS]);
+    });
+
+    it("says the split went through an earlier summary when what it leaves does not fit", async () => {
+      const lead = new Lead("fake:a", [measured("One."), measured("Two."), summaryOf("C"), measured("Three."), summaryOf("S")], 1_000_000);
+      const { session } = await started(lead);
+      await talk(session, big, "two");
+      expect(await session.compact("")).toBeUndefined();
+      await talk(session, "three");
+      Object.assign(lead, { contextWindow: async () => 500 });
+      expect(await session.summarize(2, "from")).toEqual({ problem: REWIND_WORDS.tooBig, through: true });
+    });
+
+    it("makes the split requests and the joining one for a part too long for one request, as /compact does", async () => {
+      const lead = new Lead("fake:a", [...three(), new TooLong("prompt is too long"), summaryOf("FIRST"), summaryOf("SECOND"), summaryOf("BOTH")], 1_000_000);
+      const { session, usages } = await started(lead);
+      await talk(session, "one", "two", "three");
+      expect(await session.summarize(3, "up to")).toEqual({ summary: "BOTH" });
+      expect(lead.seen.slice(3).map(isSummary)).toEqual([true, true, true, true]);
+      expect(session.messages[0]).toEqual(before("BOTH"));
+      // Each request that answered is counted as summary usage, apart from the conversation's context (stats.ts).
+      expect(usages.filter((u) => u.summary)).toEqual(Array(3).fill({ provider: "fake:a", usage, summary: true }));
+    });
+
+    it("changes nothing when it is stopped during the summary request", async () => {
+      const stop = new AbortController();
+      const stopped = () => {
+        stop.abort();
+        throw new Error("Request was aborted.");
+      };
+      const lead = new Lead("fake:a", [...three(), stopped], 1_000_000);
+      const { session, transcript, errors } = await started(lead);
+      await talk(session, "one", "two", "three");
+      const messages = [...session.messages];
+      expect(await session.summarize(2, "from", stop.signal)).toEqual({ problem: CANCELLED, through: false });
+      expect([session.messages, errors]).toEqual([messages, []]);
+      expect(savedLines(transcript).some((l) => l.t === "summarized")).toBe(false);
+    });
+
+    // Rev 3 (assumption 12): the fit check measures the request the session sends next, a kept part ending in a user
+    // message joining the summary's as sentAll joins them.
+    // "up to": the kept reply is measured without its own content, as the file reads it back (Q16 (a)).
+    const own = { provider: "anthropic", content: [{ type: "thinking", thinking: "", signature: "sig" }] };
+    it.each([
+      ["from", [{ role: "user", parts: [{ type: "text", text: "one" }, ...after("S").parts] }]],
+      ["up to", [{ role: "user", parts: [...before("S").parts, { type: "text", text: "two" }] }, sent("Two.")]],
+    ] as const)("measures for its fit check the very request the session builds next, summarizing %s, the summary joining a kept user message", async (side, messages) => {
+      const unmeasured = (text: string) => ({ ...reply(text), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+      const lead = new Lead("fake:a", [new Error("declined"), { ...unmeasured("Two."), native: own }, summaryOf("S")], 1_000_000);
+      const counted: CompletionRequest[] = [];
+      Object.assign(lead, { countTokens: async (req: CompletionRequest) => (counted.push(structuredClone({ ...req, signal: undefined, shrunk: undefined })), 10) });
+      const { session } = await started(lead);
+      await talk(session, "one", "two");
+      expect(session.messages).toEqual([typed("one"), typed("two"), { ...saidBy("Two."), native: own }]);
+      counted.length = 0;
+      expect(await session.summarize(2, side)).toEqual({ summary: "S" });
+      const next = { id: "fake:b", complete: async (): Promise<Turn> => reply("not asked"), contextWindow: async () => 500_000 };
+      expect(await session.makeRoom(next)).toBeUndefined(); // it asks the size of the request the session would send now
+      expect(counted).toHaveLength(2);
+      const [checked, sentNext] = counted.map(({ system, messages, tools }) => ({ system, messages, tools }));
+      expect(checked).toEqual(sentNext);
+      expect(checked!.messages).toEqual(messages);
+    });
+
+    it("writes no line but the summarized one, also in a session resumed under another setup", async () => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
+      const { session, transcript } = await started(lead, {}, undefined, "t in the box");
+      await talk(session, "one", "two", "three");
+      const lines = savedLines(transcript).length;
+      expect(await session.summarize(3, "up to")).toEqual({ summary: "S" });
+      expect(savedLines(transcript).slice(lines).map((l) => l.t)).toEqual(["summarized"]);
+      expect(session.system).toBe("t in the box");
+    });
+
+    it("changes nothing when its line cannot be written, saying the saving line once", async () => {
+      class FailsSummarized extends Transcript {
+        #broken: string | null = null;
+        override get failed(): string | null {
+          return this.#broken ?? super.failed;
+        }
+        override write(line: Parameters<Transcript["write"]>[0]): void {
+          if (line.t === "summarized") this.#broken = "the disk is full";
+          else super.write(line);
+        }
+      }
+      const s = saving();
+      const t = new FailsSummarized(s.file, s.pictures, { inherits: true });
+      const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
+      const { session, errors } = await started(lead, { transcript: t });
+      await talk(session, "one", "two", "three");
+      const messages = [...session.messages];
+      expect(await session.summarize(2, "up to")).toBe("unsaved");
+      expect(session.messages).toEqual(messages);
+      expect(errors.map((e) => e.kind)).toEqual(["saving"]);
+      expect(await session.summarize(2, "up to")).toBe("unsaved");
+      expect([errors.length, lead.seen.length]).toEqual([1, 4]);
+    });
+
+    // Q14 (a): the line is saved, but the file cannot be read back.
+    it("says Q14's line when its saved line cannot be read back, refusing every later prompt, rewind and summary with it", async () => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
+      const { session, transcript, errors } = await started(lead, { rewinding: rereads("it could not be opened") });
+      await talk(session, "one", "two", "three");
+      const messages = [...session.messages];
+      const line = REWIND_WORDS.unreadable("it could not be opened");
+      expect(await session.summarize(2, "up to")).toBe("unreadable");
+      expect(savedLines(transcript).at(-1)).toMatchObject({ t: "summarized", side: "up to", n: 2 });
+      expect(errors).toEqual([{ kind: "saving", attempted: transcript.file, message: line, lead: "fake:a" }]);
+      expect(session.messages).toEqual(messages);
+      await expect(session.send("more")).rejects.toThrow(line);
+      expect(() => session.rewind(1)).toThrow(line);
+      await expect(session.summarize(3, "from")).rejects.toThrow(line);
+      expect(lead.seen).toHaveLength(4);
+    });
+
+    it("refuses while a turn runs, and holds the session busy while its summary is asked for", async () => {
+      const held = new Held("fake:a");
+      const { session } = await started(held);
+      const turn = session.send("one");
+      await sleep(20);
+      await expect(session.summarize(1, "from")).rejects.toThrow("A turn is already running");
+      held.answer("One.");
+      await turn;
+      const summary = session.summarize(1, "from");
+      await vi.waitFor(() => expect(held.asked).toHaveLength(2));
+      await expect(session.send("meanwhile")).rejects.toThrow("A turn is already running");
+      held.answer("S");
+      expect(await summary).toEqual({ summary: "S" });
+    });
+
+    it("names the missing option when a session not given the window's reads is asked to summarize", async () => {
+      const { session, transcript } = await setup(new Lead("fake:a", []));
+      await expect(session.summarize(1, "from")).rejects.toThrow(/^Session\.summarize needs the rewinding option$/);
+      expect(existsSync(transcript.file)).toBe(false);
     });
   });
 });

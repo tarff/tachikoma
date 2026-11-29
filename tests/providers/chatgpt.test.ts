@@ -1,13 +1,17 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
 import type { ResponseStreamEvent } from "openai/resources/responses/responses";
 import sharp from "sharp";
 import { describe, expect, it, onTestFinished } from "vitest";
+import { z } from "zod";
 import type { ChatGPTAuth } from "../../src/auth/access.js";
 import { Session } from "../../src/core/session.js";
-import { type Message, type Picture, type Prepared, ProviderError, type ToolSpec } from "../../src/core/types.js";
+import { readTranscript, Transcript } from "../../src/core/transcript.js";
+import { type Message, type Picture, type Prepared, ProviderError, type ToolSpec, type Turn } from "../../src/core/types.js";
 import { ChatGPTProvider, fromStream, toolsFor, toResponses, USAGE_LIMIT } from "../../src/providers/chatgpt.js";
-import { Bus, collectErrors, tempContext, twoFrameGif } from "../helpers.js";
+import { defineTool } from "../../src/tools/tool.js";
+import { Bus, callTool, collectErrors, FakeProvider, reply, tempContext, tempDir, twoFrameGif } from "../helpers.js";
 
 const tools: ToolSpec[] = [{ name: "read_file", description: "Read a file", inputSchema: { type: "object", properties: { path: { type: "string" } } } }];
 const usage = { input_tokens: 100, input_tokens_details: { cached_tokens: 30, cache_write_tokens: 10 }, output_tokens: 20, output_tokens_details: { reasoning_tokens: 5 }, total_tokens: 120 };
@@ -493,5 +497,58 @@ describe("ChatGPTProvider", () => {
   it("is refused at once when signed out", () => {
     const out = { check: () => { throw new Error("Not signed in to ChatGPT."); } } as unknown as ChatGPTAuth;
     expect(() => new ChatGPTProvider("gpt-6.1-sol", out)).toThrow("Not signed in to ChatGPT.");
+  });
+});
+
+// Release 9 plan, step 7 (Q16 (a); assumption 17): replies kept after a Summarize choice that no longer follow what they
+// were made after go to ChatGPT rebuilt from their text and calls, without the items it gave back. A stand-in leads, so
+// no request leaves the machine; the items are what toResponses makes of what the session sends.
+describe("after a Summarize choice", () => {
+  const echo = defineTool("echo", "Echo text back", z.object({ text: z.string() }), async ({ text }) => text);
+  // A saved session whose file reads back as a resume reads it, for the session's Summarize choices.
+  async function summarizing(lead: FakeProvider) {
+    const dir = tempDir("tachi-summarize-");
+    const t = new Transcript(path.join(dir, "s.jsonl"), path.join(dir, "s", "pictures"), { inherits: true });
+    t.write({ t: "start", v: 1, id: "s", project: dir, lead: lead.id, version: "0.9.0", print: false, system: "s", tools: [echo.spec] });
+    const reread = (tt: Transcript) => {
+      const r = readTranscript(tt.file, tt.pictures);
+      if ("problem" in r) return { reason: r.problem };
+      return { id: "s", messages: r.withTools(r.tools, r.system).messages, system: r.system, transcript: tt, prompts: r.prompts,
+        numbers: r.numbers, calls: r.calls, nextPicture: r.nextPicture, nextTask: r.nextTask, tools: r.tools, told: r.told };
+    };
+    return new Session({ lead, tools: [echo], system: "s", ctx: await tempContext(), bus: new Bus(), transcript: t,
+      rewinding: { rewindPrompt: () => undefined, reread } });
+  }
+  const own = (...items: unknown[]) => ({ provider: "chatgpt", content: items });
+  const said = (words: string): Turn => ({ ...reply(words), native: own(reasoning, { ...text, content: [{ type: "output_text", text: words, annotations: [] }] }) });
+  // The items of the model's own turns: its words and its calls.
+  const replies = (messages: Message[]) =>
+    (toResponses(messages) as unknown as Record<string, unknown>[]).filter((i) => i.role === "assistant" || i.type === "function_call" || i.type === "reasoning");
+
+  it("sends the replies kept after Summarize up to here rebuilt from their text and calls, without their saved items", async () => {
+    const calls = { ...callTool("call_2", "echo", { text: "x" }), native: own(reasoning, call) };
+    const lead = new FakeProvider("a", [said("One."), calls, said("Two."), said("Three."), reply("Summary."), reply("Next.")]);
+    const session = await summarizing(lead);
+    for (const words of ["one", "two", "three"]) await session.send(words);
+    expect(toResponses(lead.seen[3]!)).toContainEqual(reasoning); // sent with them until then
+    expect(await session.summarize(2, "up to")).toEqual({ summary: "Summary." });
+    await session.send("next");
+    expect(replies(lead.seen.at(-1)!)).toEqual([
+      { type: "function_call", call_id: "call_2", name: "echo", namespace: "tachikoma", arguments: '{"text":"x"}' },
+      { role: "assistant", content: "Two." },
+      { role: "assistant", content: "Three." },
+    ]);
+  });
+
+  it("sends the replies of the part rebuilt after Summarize from here, split through an earlier /compact, without their saved items", async () => {
+    const lead = new FakeProvider("a", [said("One."), said("Two."), said("Three."), reply("Compacted."), said("Four."), reply("Summary."), reply("Next.")]);
+    const session = await summarizing(lead);
+    for (const words of ["one", "two", "three"]) await session.send(words);
+    expect(toResponses(lead.seen[2]!)).toContainEqual(reasoning);
+    expect(await session.compact("")).toBeUndefined();
+    await session.send("four");
+    expect(await session.summarize(2, "from")).toEqual({ summary: "Summary." });
+    await session.send("next");
+    expect(replies(lead.seen.at(-1)!)).toEqual([{ role: "assistant", content: "One." }]);
   });
 });

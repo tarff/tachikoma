@@ -22,9 +22,9 @@ import type { InstructionFile } from "./instructions.js";
 import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
 import { REWIND_WORDS } from "./rewindWords.js";
 import { dueNotes, isSetupNote, localDate, type Told, toldAfter } from "./setup.js";
-import { CANCELLED, fit, type Shortening, shorten, type When } from "./shorten.js";
+import { CANCELLED, fit, type Shortening, type Side, shorten, summarizePart, type When } from "./shorten.js";
 import type { Task } from "./tasks.js";
-import { CUT_OFF, type Transcript, type Unsaved } from "./transcript.js";
+import { CUT_OFF, readTranscript, type Transcript, type Unsaved } from "./transcript.js";
 import {
   type CompletionRequest,
   errorText,
@@ -42,6 +42,7 @@ import {
   type ToolResult,
   type ToolSpec,
   type Turn,
+  type Usage,
 } from "./types.js";
 
 // Why /lead could not shorten the conversation when its transcript is not saved, for its refusal's line (release 8a
@@ -180,6 +181,17 @@ interface Round {
   stopped?: { event: Event; reason: string };
   pictures: Image[];
 }
+
+// A history and what each of its replies was made under (types.ts, madeUnder), for a request made with it (#req).
+interface History {
+  messages: Message[];
+  under: (m: Message) => string | undefined;
+}
+
+// A Summarize choice's outcome (release 9 plan, step 7): its summary, for Ctrl+O; or why nothing changed, `through` when
+// the split went through an earlier summary, so the window adds its /compact sentence; or, as a rewind's, "unsaved" (the
+// saving line said) or "unreadable" (Q14's line said).
+export type Summarized = { summary: string } | { problem: string; through: boolean } | "unsaved" | "unreadable";
 
 // A lead switch's PostModelSwitch hooks (Session.#switched; release 8e plan, step 14): `answered` once they have, and
 // `done` then, their text for the model and when they finished.
@@ -728,17 +740,102 @@ export class Session {
       // (Q15 (a)); a turn already being saved goes on (saver.ts).
       const k = this.numbers.indexOf(n);
       if (k >= 0) this.opts.memory?.drop?.(this.id, this.numbers.slice(k));
-      const c = reads.reread(t);
-      if ("reason" in c) {
-        this.#unreadable = REWIND_WORDS.unreadable(c.reason);
-        this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message: this.#unreadable, lead: this.#lead.id });
-        return "unreadable";
-      }
-      this.#refill(c);
-      return "done";
+      return this.#takeBack(t, reads);
     } finally {
       this.#running = false;
     }
+  }
+
+  // Summarize from here, Summarize up to here (release 9 design; plan, step 7; Q8 (a)): one side of prompt `n` summarised
+  // between turns, as /compact is, holding the session busy while it works, the conversation split by the reader's rule
+  // (Read.splitAt; review point 10) on its file read afresh. Only the memory save, PreCompact and PostCompact go with it,
+  // their trigger "manual", a block changing nothing: no fresh system prompt, SessionStart, InstructionsLoaded or files
+  // section. The conversation it leaves is measured as the next request will send it (#req), and must fit the lead's
+  // window, a size that cannot be told fitting (assumption 14); then its one summarized line is written and the
+  // conversation the file reads back taken in place, by a rewind's rules for a line not saved and one not read back
+  // (Q14 (a), Q21 (a)). The summary goes back to the caller, with no "shortened" event: the window says its own line
+  // (Q6 (b)). A stop changes nothing.
+  async summarize(n: number, side: Side, signal?: AbortSignal): Promise<Summarized> {
+    if (this.#running) throw new Error("A turn is already running");
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
+    const reads = this.opts.rewinding;
+    if (!reads) throw new Error("Session.summarize needs the rewinding option");
+    this.#running = true;
+    try {
+      const t = this.#transcript;
+      if (!t || t.failed !== null) return "unsaved";
+      const read = readTranscript(t.file, t.pictures);
+      if ("problem" in read) return { problem: read.problem, through: false };
+      // Each part as the reader gives it back after the line, under this prompt and the tools the file was last saved
+      // under, which the read back marks every reply as made under (#refill); after "up to", the part kept is without its
+      // replies' own content (Q16 (a); assumption 17).
+      const split = read.splitAt(n, { tools: read.tools, system: this.system });
+      if (!split) throw new Error(`Session.summarize: prompt ${n} is not in this conversation`);
+      const { through } = split;
+      const plain = split.from.map(({ native: _, ...m }) => m);
+      const [part, kept] = side === "from" ? [split.from, split.before] : [split.before, plain];
+      const made = madeUnder(this.system, read.tools);
+      const under = (m: Message) => (m.role === "assistant" ? made : undefined);
+      this.#offer();
+      const lead = this.#lead;
+      const tools = this.#specs();
+      const window = await this.#window(lead, signal);
+      if (window === undefined) return { problem: CANCELLED, through };
+      for (const f of this.onShorten) f();
+      const { bus, hooks } = this.opts;
+      if (hooks) {
+        const c = await this.#aroundShortening(hooks, "PreCompact", { trigger: "manual", custom_instructions: null }, "manual", signal);
+        if (!c) return { problem: CANCELLED, through };
+        const reason = c.block?.trim();
+        if (reason !== undefined) return { problem: `a PreCompact hook blocked it${reason ? `: ${visible(reason, { tabs: true })}` : ""}`, through };
+      }
+      // Its requests replay the part summarised, its replies' own content as the next request would send it.
+      const asking = {
+        lead,
+        system: this.system,
+        tools,
+        ...(signal ? { signal } : {}),
+        shrunk: this.#shrunk,
+        ...(this.#refusedPictures.has(lead.id) ? { refusedBy: lead.id } : {}),
+        onUsage: (u: { provider: string; usage: Usage; priceKnown?: boolean }) => bus.emit("usage", { ...u, summary: true }),
+      };
+      const r = await summarizePart(asking, this.#kept(tools, { messages: part, under }), kept, side);
+      if ("problem" in r) return { ...r, through };
+      let room: boolean | null = null;
+      try {
+        if (window !== null) room = await fits(lead, this.#req(lead, signal, { messages: r.messages, under }), this.#sizes, window);
+      } catch (err) {
+        if (signal?.aborted) return { problem: CANCELLED, through }; // fits() lets a stop through
+        throw err;
+      }
+      if (room === false) return { problem: REWIND_WORDS.tooBig, through };
+      if (hooks && !(await this.#aroundShortening(hooks, "PostCompact", { trigger: "manual", compact_summary: r.summary }, "manual", signal))) {
+        return { problem: CANCELLED, through };
+      }
+      t.write({ t: "summarized", side, n, message: r.message });
+      // Saved only when the write returns with saving still going, as a rewound line (Q21 (a)).
+      if (t.failed !== null) {
+        this.#saving();
+        return "unsaved";
+      }
+      return this.#takeBack(t, reads) === "done" ? { summary: r.summary } : "unreadable";
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  // After a rewound or summarized line was saved, the conversation the file reads back taken in place (release 9 plan,
+  // steps 5 and 7); "unreadable" when it cannot be read back, Q14's line said, which refuses every later prompt, rewind and
+  // summary (Q14 (a)).
+  #takeBack(t: Transcript, reads: NonNullable<SessionOptions["rewinding"]>): "done" | "unreadable" {
+    const c = reads.reread(t);
+    if ("reason" in c) {
+      this.#unreadable = REWIND_WORDS.unreadable(c.reason);
+      this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message: this.#unreadable, lead: this.#lead.id });
+      return "unreadable";
+    }
+    this.#refill(c);
+    return "done";
   }
 
   get fallback(): Provider | undefined {
@@ -1267,12 +1364,14 @@ export class Session {
     }
   }
 
-  // The request the conversation makes now to `provider`, as it is sent, measured and counted.
-  #req(provider: Provider, signal?: AbortSignal): CompletionRequest {
+  // The request the conversation makes now to `provider`, as it is sent, measured and counted; with `history`, the one it
+  // would make with that history in place of its own, each reply made under what `history.under` gives (release 9 plan,
+  // step 7: a Summarize choice's fit check).
+  #req(provider: Provider, signal?: AbortSignal, history?: History): CompletionRequest {
     const tools = this.#specs();
     return {
       system: this.system,
-      messages: sentAll(this.#kept(tools)),
+      messages: sentAll(this.#kept(tools, history)),
       tools,
       signal,
       shrunk: this.#shrunk,
@@ -1288,9 +1387,9 @@ export class Session {
 
   // The history as a request under `tools` sends it: Anthropic's thinking only on the trailing run of replies made under
   // them and this system prompt (keepThinking).
-  #kept(tools: ToolSpec[]): Message[] {
+  #kept(tools: ToolSpec[], history: History = { messages: this.messages, under: (m) => this.#under.get(m) }): Message[] {
     const now = madeUnder(this.system, tools);
-    return keepThinking(this.messages, (m) => this.#under.get(m), now);
+    return keepThinking(history.messages, history.under, now);
   }
 
   // The MCP tools for the request about to be made, taken once for it (choice 9).
