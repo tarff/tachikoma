@@ -412,7 +412,9 @@ async function entryOf(folder: string, name: string): Promise<{ entry: Entry; na
   if (!there) return undefined;
   const same: Dirent[] = [];
   for (const d of listed) {
-    const st = await lstat(path.join(folder, d.name), { bigint: true }).catch(gone);
+    // Another entry that cannot be read is not the one (step 11's review, round 3): the answer is the match, or
+    // "other".
+    const st = await lstat(path.join(folder, d.name), { bigint: true }).catch(() => undefined);
     if (st && id(st) === id(there)) same.push(d);
   }
   return same.length === 1 ? { entry: typeOf(same[0]!), name: same[0]!.name } : { entry: "other", name };

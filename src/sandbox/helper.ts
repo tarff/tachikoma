@@ -151,7 +151,8 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     if (!there) return undefined;
     const same: import("node:fs").Dirent[] = [];
     for (const d of listed) {
-      const st = await fsp.lstat(path.join(folder, d.name), { bigint: true }).catch(gone);
+      // Another entry that cannot be read is not the one (step 11's review, round 3), as local.ts's.
+      const st = await fsp.lstat(path.join(folder, d.name), { bigint: true }).catch(() => undefined);
       if (st && id(st) === id(there)) same.push(d);
     }
     return same.length === 1 ? { entry: typeOf(same[0]!), name: same[0]!.name } : { entry: "other", name };
