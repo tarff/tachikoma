@@ -20,6 +20,7 @@ import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
 import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
+import { REWIND_WORDS } from "./rewindWords.js";
 import { dueNotes, isSetupNote, localDate, type Told, toldAfter } from "./setup.js";
 import { CANCELLED, fit, type Shortening, shorten, type When } from "./shorten.js";
 import type { Task } from "./tasks.js";
@@ -237,8 +238,18 @@ export interface SessionOptions {
   setup?: { now: () => Setup; today: () => string; root: string; platform: NodeJS.Platform };
   // The lead's saver of turns (8d plan, step 22), given whenever memory is not switched off: each typed turn's end is
   // written as a boundary line and the turn handed to it, never waited on; `send` starts sending the turns not yet
-  // saved, before a shortening. A subagent's session saves nothing.
-  memory?: { hand(turn: SavedTurn): void; send(): void };
+  // saved, before a shortening; `drop` takes out a rewind's turns not yet being saved (release 9 plan, step 5; Q15 (a)).
+  // A subagent's session saves nothing.
+  memory?: { hand(turn: SavedTurn): void; send(): void; drop?(session: string, turns: readonly number[]): void };
+  // The window's two reads of the session's file for a rewind (release 9 plan, step 5; clilib.ts, WindowSessions), each
+  // given the session's own transcript and writing nothing: before the rewound line, the window's system prompt and
+  // setup to go inside it, when the conversation rewound to before prompt `n` would be under another (assumption 18);
+  // after it, the conversation the file reads back, as a resume builds it, or why it could not be read. The window's
+  // session's alone, the only one that rewinds.
+  rewinding?: {
+    rewindPrompt(t: Transcript, n: number): { system: string; setup: Setup } | undefined;
+    reread(t: Transcript): Conversation | { reason: string };
+  };
   // The note from long-term memory in front of the first message after a launch, /clear or a shortening (8d plan, step
   // 24): memory, whose palace is searched while it is on (step 21), the project's room (step 16), and each search's
   // time limit, the caller's. The lead's alone.
@@ -379,6 +390,9 @@ export class Session {
   // null with no rate yet; undefined when that makeRoom shortened nothing. /lead's PostModelSwitch context_tokens after a
   // cut (release 8e plan, step 14's review; the user's choice).
   #keptSize: number | null | undefined;
+  // Q14's line, once a rewind's saved line could not be read back: every later prompt and rewind is refused with it, the
+  // conversation kept for the screen (release 9 plan, step 5; Q14 (a)).
+  #unreadable: string | undefined;
 
   constructor(private readonly opts: SessionOptions) {
     this.#lead = opts.lead;
@@ -455,17 +469,9 @@ export class Session {
     // A turn running would go on adding its messages and results to the conversation loaded.
     if (this.#running) throw new Error("A turn is already running");
     this.id = c.id;
-    this.system = c.system;
     if (c.transcript !== this.#transcript) this.#saidFailed = false;
     this.#transcript = c.transcript;
-    this.messages.splice(0, this.messages.length, ...c.messages);
-    this.#told = c.told;
-    this.prompts.splice(0, this.prompts.length, ...c.prompts);
-    this.numbers.splice(0, this.numbers.length, ...(c.numbers ?? c.prompts.map((_, i) => i + 1)));
-    this.#lastNumber = c.lastTurn ?? 0;
-    for (const n of this.numbers) if (n > this.#lastNumber) this.#lastNumber = n; // a loop, as a spread can pass Node's limit
-    this.asked.clear();
-    for (const id of c.asked ?? []) this.asked.add(id);
+    this.#refill(c);
     this.#hookText.splice(0); // the last conversation's hook text, not yet sent, is not this one's (Task 6's code review)
     this.#nextText.splice(0); // nor is the text waiting for its next request: SessionStart fires after the load (Task 10)
     this.#stopStarting(); // nor the text of SessionStart's hooks still running for it, which are stopped (Task 10's code review)
@@ -482,15 +488,10 @@ export class Session {
     // Nor the last switch's PostModelSwitch text, sent or still to come, which belongs to the conversation the switch was
     // made in, /branch's copy too (release 8e plan, step 14).
     this.#switched = undefined;
-    this.calls.splice(0, this.calls.length, ...c.calls);
     // Its MCP tools loaded through tool_search, so a resume and /branch keep them and /clear starts with none (release 8c
     // plan, choice 41).
     this.opts.mcp?.loaded.clear();
     for (const name of c.loaded ?? []) this.opts.mcp?.loaded.add(name);
-    // Its replies that kept their thinking were made under the tools it was last saved under (Task 6b's quality review).
-    const tools = c.tools ?? this.#own();
-    this.#savedTools = madeUnder("", tools);
-    for (const m of c.messages) if (m.role === "assistant") this.#under.set(m, madeUnder(c.system, tools));
     // Its copies are keyed by picture number, so kept they would send the last conversation's picture 1 for this one's.
     this.#shrunk.clear();
     this.#sizes = new Sizes();
@@ -500,6 +501,26 @@ export class Session {
     this.#saving(); // a write made before the load, such as launch's start line or mend
     // The turns its transcript shows not yet saved go to the saver (8d plan, step 22).
     for (const turn of c.unsaved ?? []) this.#hand(turn);
+  }
+
+  // The part of a load that refills the conversation itself, which a rewind uses alone to take the conversation its file
+  // reads back in place (release 9 plan, step 5): its messages, prompts and their numbers, calls, system prompt, what
+  // the model was told, the calls asked about, each reply's "made under" mark, and the next prompt number.
+  #refill(c: Conversation): void {
+    this.system = c.system;
+    this.messages.splice(0, this.messages.length, ...c.messages);
+    this.#told = c.told;
+    this.prompts.splice(0, this.prompts.length, ...c.prompts);
+    this.numbers.splice(0, this.numbers.length, ...(c.numbers ?? c.prompts.map((_, i) => i + 1)));
+    this.#lastNumber = c.lastTurn ?? 0;
+    for (const n of this.numbers) if (n > this.#lastNumber) this.#lastNumber = n; // a loop, as a spread can pass Node's limit
+    this.asked.clear();
+    for (const id of c.asked ?? []) this.asked.add(id);
+    this.calls.splice(0, this.calls.length, ...c.calls);
+    // Its replies that kept their thinking were made under the tools it was last saved under (Task 6b's quality review).
+    const tools = c.tools ?? this.#own();
+    this.#savedTools = madeUnder("", tools);
+    for (const m of c.messages) if (m.role === "assistant") this.#under.set(m, madeUnder(c.system, tools));
   }
 
   // The system prompt built afresh, for /clear and a shortening (release 8a plan, Task 7; system prompt plan, Task 8):
@@ -674,6 +695,45 @@ export class Session {
     }
   }
 
+  // Restore conversation: the conversation rewound to before prompt `n` (release 9 design, "Restore conversation"; plan,
+  // step 5), between turns, as /compact is, holding the session busy while it works. One rewound line is written, the
+  // window's prompt inside it when the conversation rewound to would be under another (assumption 18), and the
+  // conversation the file then reads back taken in place, the rest of the session kept; no SessionEnd or SessionStart
+  // fires. "unsaved": saving had stopped, or the line could not be written, said in the saving line, and nothing changed
+  // (Q21 (a)); "unreadable": the line was saved but the file could not be read back, said in Q14's line, which refuses
+  // every later prompt and rewind, the conversation kept for the screen (Q14 (a)).
+  rewind(n: number): "done" | "unsaved" | "unreadable" {
+    if (this.#running) throw new Error("A turn is already running");
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
+    this.#running = true;
+    try {
+      const t = this.#transcript;
+      if (!t || t.failed !== null) return "unsaved";
+      const reads = this.opts.rewinding!;
+      t.write({ t: "rewound", n, ...reads.rewindPrompt(t, n) });
+      // Saved only when the write returns with saving still going: whatever a failed write left in the file, a resume and
+      // a branch read it as not rewound, as the window is told here (transcript.ts, the cut-short mark).
+      if (t.failed !== null) {
+        this.#saving();
+        return "unsaved";
+      }
+      // The turns it took away, by their places among the prompts, which a launch after it never hands the saver again
+      // (Q15 (a)); a turn already being saved goes on (saver.ts).
+      const k = this.numbers.indexOf(n);
+      if (k >= 0) this.opts.memory?.drop?.(this.id, this.numbers.slice(k));
+      const c = reads.reread(t);
+      if ("reason" in c) {
+        this.#unreadable = REWIND_WORDS.unreadable(c.reason);
+        this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message: this.#unreadable, lead: this.#lead.id });
+        return "unreadable";
+      }
+      this.#refill(c);
+      return "done";
+    } finally {
+      this.#running = false;
+    }
+  }
+
   get fallback(): Provider | undefined {
     return this.#fallback;
   }
@@ -694,6 +754,8 @@ export class Session {
   async send(text: string | Part[], signal?: AbortSignal, supply?: Supply, sent?: number): Promise<Ended | void> {
     // Two turns at once would interleave their messages and tool results in the history.
     if (this.#running) throw new Error("A turn is already running");
+    // A rewind's saved line that could not be read back (Q14 (a)).
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
     this.#running = true;
     this.#called = this.opts.lessonAsk && !this.opts.subagent ? [] : undefined;
     try {

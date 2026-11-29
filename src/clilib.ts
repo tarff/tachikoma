@@ -11,7 +11,7 @@ import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/perm
 import { MEMORY_LINE, subagentPrompt } from "./core/prompt.js";
 import { type Conversation, type Ended, Session, type SessionOptions } from "./core/session.js";
 import { copySession, entryOf, findSession, listSessions, openSession, removeSession, type Row, sessionPaths, Unreadable } from "./core/sessions.js";
-import { sameSetup } from "./core/setup.js";
+import { type Known, sameSetup } from "./core/setup.js";
 import type { CommandTask, Tasks } from "./core/tasks.js";
 import { type Line, pathsOf, type Read, readTranscript, Transcript } from "./core/transcript.js";
 import { errorText, madeUnder, type Message, type Setup, type ToolSpec } from "./core/types.js";
@@ -1002,6 +1002,52 @@ export function openSaved(dir: string, id: string, o: { fork: boolean; copy?: st
   return { id: open, transcript, read, copied: open !== id && !o.fork, release: () => lock?.release() };
 }
 
+// Whether a saved conversation's prompt gives way to this launch's (resumed): its setup differs from the launch's,
+// `rebuilt`; or, the second cause, kept apart from the setup (8d plan, step 27; Q21), memory is on at this launch, its
+// prompt holding the memory line, and the saved prompt does not hold it, or the other way round, `remembered`. The saved
+// setup's format is unchanged, so a session saved before 8d counts as one without the line. A rewind's check of the
+// conversation it leaves uses the same rule (release 9 plan, step 5).
+function promptChange(
+  saved: { setup: Known; system: string },
+  prompt: { setup: Setup; full: string },
+): { rebuilt: boolean; remembered: boolean } {
+  const rebuilt = !sameSetup(saved.setup, prompt.setup);
+  const remembered = saved.system.includes(MEMORY_LINE) !== prompt.full.includes(MEMORY_LINE);
+  return { rebuilt, remembered };
+}
+
+// The conversation a saved session's lines give under `system`, as a resume and a rewind's read back take it (release 9
+// plan, step 5), with whether a reply's own content was left out under the tools saved last (`dropped`).
+function conversationOf(
+  id: string,
+  read: Read,
+  transcript: Transcript,
+  system: string,
+): { conversation: Conversation; dropped: boolean } {
+  const { messages, dropped } = read.withTools(read.tools, system);
+  const conversation: Conversation = {
+    id,
+    messages,
+    system,
+    transcript,
+    prompts: read.prompts,
+    numbers: read.numbers, // each prompt's, so the next is numbered after them (release 9 plan, step 3)
+    calls: read.calls,
+    nextPicture: read.nextPicture,
+    nextTask: read.nextTask,
+    loaded: read.loaded, // a resume's and /branch's (release 8c plan, choice 41)
+    asked: read.asked, // so its rows fold as they did live (Task 15)
+    tools: read.tools, // the tools saved last, which its replies were made under (Task 6b's quality review; choice 46)
+    told: read.told, // what the model was told, for the notes (system prompt plan, Task 6)
+    unsaved: read.unsaved, // the turns not yet saved, which the session hands to the saver (8d plan, step 22)
+    lastTurn: read.lastTurn, // so a typed turn is numbered after every turn it holds (PR #26 review, finding 2)
+  };
+  return { conversation, dropped };
+}
+
+// How readTranscript's problem names its reason: "<file> could not be read as a session (<reason>)."
+const UNREAD = " could not be read as a session (";
+
 // A saved session made this window's, once the launch's lead and tools are known (release 8a design, "Resuming"; plan,
 // choice 4). It writes `-n`'s name; a `lead` line when this launch leads with another model, so the next resume opens
 // with it; no `tools` line, which the session's first request writes when its tools differ from those the history was
@@ -1022,11 +1068,7 @@ export function resumed(
   const { read, transcript } = s;
   if (o.name) transcript.write({ t: "name", name: o.name });
   if (o.lead !== read.lead) transcript.write({ t: "lead", lead: o.lead });
-  const rebuilt = !sameSetup(read.setup, o.prompt.setup);
-  // The second cause, kept apart from the setup (8d plan, step 27; Q21): memory is on at this launch, its prompt
-  // holding the memory line, and the saved prompt does not hold it, or the other way round. The saved setup's format is
-  // unchanged, so a session saved before 8d counts as one without the line.
-  const remembered = read.system.includes(MEMORY_LINE) !== o.prompt.full.includes(MEMORY_LINE);
+  const { rebuilt, remembered } = promptChange(read, o.prompt);
   if (rebuilt || remembered) {
     const box = o.prompt.setup.sandbox !== "off";
     transcript.write({ t: "system", system: o.prompt.full, box, setup: o.prompt.setup });
@@ -1053,7 +1095,8 @@ export function resumed(
   // session's first request leaves out the rest's when its own tools differ, writing its tools line then (release 8c
   // plan, Task 9; choice 46). Its line is said only when Tachikoma's own tools changed, for a reply the session would send
   // without its thinking, Anthropic's (session.ts, #kept); a changed set of MCP tools says nothing, as servers come and go.
-  const { messages, dropped } = read.withTools(read.tools, system);
+  const { conversation, dropped } = conversationOf(s.id, read, transcript, system);
+  const { messages } = conversation;
   const own = (tools: ToolSpec[]) => madeUnder("", tools.filter((t) => t.name !== SEARCH && !t.name.startsWith("mcp__")));
   const otherTools = own(read.tools) !== own(o.tools) && messages.some((m) => m.native?.provider === "anthropic");
   // Which words say why the prompt was rebuilt (system prompt plan, choice 2): the sandbox went on or off; the box's
@@ -1081,23 +1124,7 @@ export function resumed(
         : []),
   ];
   return {
-    conversation: {
-      id: s.id,
-      messages,
-      system,
-      transcript,
-      prompts: read.prompts,
-      numbers: read.numbers, // each prompt's, so the next is numbered after them (release 9 plan, step 3)
-      calls: read.calls,
-      nextPicture: read.nextPicture,
-      nextTask: read.nextTask,
-      loaded: read.loaded, // a resume's and /branch's (release 8c plan, choice 41)
-      asked: read.asked, // so its rows fold as they did live (Task 15)
-      tools: read.tools, // the tools saved last, which its replies were made under (Task 6b's quality review; choice 46)
-      told: read.told, // what the model was told, for the notes (system prompt plan, Task 6)
-      unsaved: read.unsaved, // the turns not yet saved, which the session hands to the saver (8d plan, step 22)
-      lastTurn: read.lastTurn, // so a typed turn is numbered after every turn it holds (PR #26 review, finding 2)
-    },
+    conversation,
     lines,
     // A command cut as every first line naming one cuts it (background commands plan, choice 24).
     lost: read.unfinished.map((u) =>
@@ -1162,6 +1189,30 @@ export class WindowSessions {
   branch(id: string, lead: string, name: string): Opened | { problem: string } {
     const s = openSaved(this.dir, id, { fork: true });
     return "problem" in s ? s : resumed(s, { tools: this.start.tools, lead, name, prompt: this.prompt, interactive: true });
+  }
+
+  // A rewind's two reads of the session's file, `t` the session's own transcript (release 9 plan, step 5), writing
+  // nothing. Before its line is written: the window's system prompt and setup, to go inside the line (assumption 18),
+  // when the conversation rewound to before prompt `n` would be under a prompt a resume gives way to the window's
+  // (promptChange); none when it would not, for a number not listed, or when the file cannot be read, as the read back
+  // after the line then gives the window's prompt by the same rule.
+  rewindPrompt(t: Transcript, n: number): { system: string; setup: Setup } | undefined {
+    const read = readTranscript(t.file, t.pictures);
+    const was = "problem" in read ? undefined : read.inForce(n);
+    if (!was) return undefined;
+    const { rebuilt, remembered } = promptChange(was, this.prompt);
+    return rebuilt || remembered ? { system: this.prompt.full, setup: this.prompt.setup } : undefined;
+  }
+
+  // After it: the file read again, its conversation as a resume builds one (resumed), under the transcript `t` itself, and
+  // nothing written, no name, lead, system or interactive line, nor any "Resumed" line. `reason`: why it could not be
+  // read, for Q14's line.
+  reread(t: Transcript): Conversation | { reason: string } {
+    const read = readTranscript(t.file, t.pictures);
+    if ("problem" in read) return { reason: read.problem.slice(read.problem.indexOf(UNREAD) + UNREAD.length, -").".length) };
+    const { rebuilt, remembered } = promptChange(read, this.prompt);
+    const system = rebuilt || remembered ? this.prompt.full : read.system;
+    return conversationOf(path.basename(t.file, ".jsonl"), read, t, system).conversation;
   }
 
   // The window has switched to `next`: the last session's lock is let go (release 8a plan, choice 8).

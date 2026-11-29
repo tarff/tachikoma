@@ -13,7 +13,7 @@ import { PermissionGate, visible } from "../src/core/permissions.js";
 import { listSessions, openSession, sessionPaths, sessionsDir } from "../src/core/sessions.js";
 import { Tasks } from "../src/core/tasks.js";
 import { readTranscript } from "../src/core/transcript.js";
-import type { Message, Setup, ToolSpec, Turn } from "../src/core/types.js";
+import type { Message, Provider, Setup, ToolSpec, Turn } from "../src/core/types.js";
 import type { ExecResult, Executor } from "../src/exec/executor.js";
 import { CommandLog } from "../src/exec/log.js";
 import type { Hook } from "../src/hooks/config.js";
@@ -1670,6 +1670,71 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect(resumed.numbers).toEqual([1, 3]);
       const r = readTranscript(file, sessionPaths(dir, "torn-number").pictures);
       expect("problem" in r ? r : r.accepted.map(({ n, words }) => `${n} ${words}`)).toEqual(["1 one", "3 three"]);
+    });
+
+    // Release 9 plan, step 5: a rewind writes one line, and the window's session takes the conversation the file reads back,
+    // as a resume builds it (WindowSessions), so the live window and a resume send the same next request.
+    describe("a rewind", () => {
+      // A lead that answers every request and keeps what each was sent: the system prompt, the messages and the tools.
+      const keeping = () => {
+        const seen: { system: string; messages: Message[]; tools: ToolSpec[] }[] = [];
+        const lead: Provider = {
+          id: "fake:a",
+          complete: async (req) => (seen.push({ system: req.system, messages: structuredClone(req.messages), tools: req.tools }), reply("ok")),
+        };
+        return { seen, lead };
+      };
+      // The window's session as cli.tsx makes it, the file opened as the launch opens it under `prompt`.
+      const windowOn = async (id: string, prompt: { setup: Setup; full: string } = SAVED) => {
+        const o = open(id, { prompt });
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, prompt, o);
+        const { seen, lead } = keeping();
+        const session = new Session({ lead, tools: [], system: o.conversation.system, ctx: await tempContext(), bus: new Bus(),
+          rewinding: w });
+        session.load(o.conversation);
+        return { o, session, seen };
+      };
+
+      it("takes the conversation the file reads back, and sends the next request a quit and resume of the file would", async () => {
+        const file = saved(dir, "rw-live", [start("rw-live")]);
+        const live = await windowOn("rw-live");
+        for (const words of ["one", "two", "three"]) await live.session.send(words);
+        expect(live.session.rewind(2)).toBe("done");
+        const r = readTranscript(file, sessionPaths(dir, "rw-live").pictures);
+        if ("problem" in r) throw new Error(r.problem);
+        expect([live.session.messages, live.session.prompts, live.session.numbers]).toEqual([r.messages, r.prompts, r.numbers]);
+        expect(live.session.prompts).toEqual(["one"]);
+        // Quit, and the file resumed in a new window.
+        live.o.release();
+        const again = await windowOn("rw-live");
+        await again.session.send("four");
+        await live.session.send("four");
+        expect(live.seen.at(-1)).toEqual(again.seen.at(-1));
+        expect(live.seen.at(-1)!.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+      });
+
+      // Assumption 18: the window's prompt goes inside the one line, and no system line follows it.
+      it("puts the window's prompt inside the one line when the conversation left was under another setup, as a fresh resume then reads it", async () => {
+        const file = saved(dir, "rw-box", [start("rw-box"), { ...message(prompt("one")), n: 1 }, message(said("Done."))]);
+        const box = { setup: LIVE_OFF, full: "Box prompt." };
+        const live = await windowOn("rw-box", box);
+        expect(lines(file).at(-1)).toMatchObject({ t: "system", system: "Box prompt." }); // the resume's
+        await live.session.send("two");
+        await live.session.send("three");
+        // To a prompt typed after the resume: the box's prompt is already the conversation's.
+        let before = lines(file).length;
+        expect(live.session.rewind(3)).toBe("done");
+        expect(lines(file).slice(before)).toEqual([{ t: "rewound", at: expect.any(String), n: 3 }]);
+        // To one before it: the line holds the window's prompt and setup.
+        before = lines(file).length;
+        expect(live.session.rewind(1)).toBe("done");
+        expect(lines(file).slice(before)).toEqual([{ t: "rewound", at: expect.any(String), n: 1, system: "Box prompt.", setup: LIVE_OFF }]);
+        expect([live.session.system, live.session.messages]).toEqual(["Box prompt.", []]);
+        live.o.release();
+        const again = open("rw-box", { prompt: box });
+        expect(again.conversation.system).toBe(live.session.system);
+        expect(lines(file)).toHaveLength(before + 1); // the resume wrote no system line
+      });
     });
 
     // System prompt plan, Task 7: a resumed conversation's first request, by a lead session as cli.tsx makes it, given

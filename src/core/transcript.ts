@@ -222,6 +222,10 @@ export interface Read {
   // A listed prompt's typed parts, by its number: its text and pictures with no `from` mark, as `own` takes them, each
   // picture read back from its file (release 9 plan, step 4, for step 18); undefined for a number not listed.
   typedOf(n: number): Part[] | undefined;
+  // The system prompt and setup in force just before a listed prompt's line, which a rewound line to it without its own
+  // puts back (release 9 plan, step 5, for the window's check of the setup before the line is written); undefined for a
+  // number not listed.
+  inForce(n: number): { system: string; setup: Known } | undefined;
 }
 
 // The result given to a call left without one (release 8a design, "Resuming"; approved as worded).
@@ -454,6 +458,10 @@ export function readTranscript(file: string, pictures: string): Read | { problem
       const typed = l.message.parts.filter((p) => (p.type === "text" || p.type === "image") && p.from === undefined);
       return restore({ ...l.message, parts: typed }, pictures).parts;
     };
+    const inForce = (n: number) => {
+      const was = before.get(listed.find((p) => p.n === n)?.at ?? -1);
+      return was && { system: was.system, setup: was.setup };
+    };
     // In a loop: a spread of every turn and saved line into one call can pass Node's limit on its arguments (PR #26
     // Codex review 5).
     // The prompts' numbers count too, and so does a line that cannot be read but may have held a number (release 9 plan,
@@ -498,6 +506,7 @@ export function readTranscript(file: string, pictures: string): Read | { problem
       lastTurn,
       withTools,
       typedOf,
+      inForce,
     };
   } catch (err) {
     return { problem: `${file} could not be read as a session (${errorText(err)}).` };

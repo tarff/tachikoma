@@ -848,6 +848,8 @@ const { session, pictures } = leadSession({
   // The setup and date as found at each message, for the notes that tell the model of a change (system prompt plan,
   // Task 7); the host's folder and platform name its shell in the setup note.
   setup: { now: setupNow, today: () => localDate(), root, platform: process.platform },
+  // A rewind's two reads of the session's file, the window's alone, as only the window rewinds (release 9 plan, step 5).
+  ...(interactive && { rewinding: windowSessions }),
   // Memory, whenever it is not switched off (step 27): the saver of turns (step 22), the note on a first message (step
   // 24), the lessons on a failed call (step 25) and the lesson ask (step 26), each going ahead only while memory is on.
   ...(saver && {

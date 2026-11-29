@@ -9,7 +9,9 @@ import { callText } from "../../src/core/exportText.js";
 import { characters } from "../../src/core/fit.js";
 import type { InstructionFile } from "../../src/core/instructions.js";
 import { type Ask, Declined, type Judge, PermissionGate } from "../../src/core/permissions.js";
+import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { type Conversation, Session, truncateLeaving, UNSAVED } from "../../src/core/session.js";
+import { copySession } from "../../src/core/sessions.js";
 import { localDate, setupNote, type Told } from "../../src/core/setup.js";
 import { CANCELLED, INSTRUCTIONS, STILL_TOO_BIG } from "../../src/core/shorten.js";
 import { Stats } from "../../src/core/stats.js";
@@ -6530,5 +6532,228 @@ describe("Session, PostModelSwitch (release 8e plan, step 14)", { timeout: 15_00
     expect([s.errors, s.notes]).toEqual([[], []]);
     await s.session.send("go", undefined, undefined, Date.now());
     expect(b.seen[0]!.at(-1)!.parts).toEqual([said("go")]);
+  });
+});
+
+// Release 9 plan, step 5 (Q14 (a), Q15 (a), Q21 (a)): Restore conversation in the session. One rewound line is written,
+// and the conversation the file then reads back is taken in place, the session's other state kept.
+describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
+  let top: string;
+  let n = 0;
+  beforeAll(() => {
+    top = fileTempDir("tachi-rewind-");
+  });
+  // A session's file in a sessions folder of the test's own, its start line written; `inherits`, so no PowerShell starts.
+  const saving = (id = `r${++n}`) => {
+    const dir = path.join(top, "sessions", "project");
+    const t = new Transcript(path.join(dir, `${id}.jsonl`), path.join(dir, id, "pictures"), { inherits: true });
+    t.write({ t: "start", v: 1, id, project: top, lead: "fake:a", version: "0.9.0", print: false, system: "t", tools: [] });
+    return { t, dir, id };
+  };
+  const savedLines = (t: Transcript) =>
+    readFileSync(t.file, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Line);
+  const read = (file: string, pictures = "") => {
+    const r = readTranscript(file, pictures);
+    if ("problem" in r) throw new Error(r.problem);
+    return r;
+  };
+  // The window's two reads (clilib.ts, WindowSessions) as a resume reads the file, putting no prompt in the line; or a
+  // read back that fails with `fails`.
+  const rereads = (fails?: string) => ({
+    rewindPrompt: (): undefined => undefined,
+    reread: (t: Transcript): Conversation | { reason: string } => {
+      if (fails) return { reason: fails };
+      const r = read(t.file, t.pictures);
+      return { id: "r", messages: r.withTools(r.tools, r.system).messages, system: r.system, transcript: t, prompts: r.prompts,
+        numbers: r.numbers, calls: r.calls, nextPicture: r.nextPicture, nextTask: r.nextTask, tools: r.tools, asked: r.asked,
+        told: r.told, lastTurn: r.lastTurn };
+    },
+  });
+  // The saver's stand-in, also keeping each drop it is given.
+  const dropping = () => {
+    const drops: [string, number[]][] = [];
+    return { ...handing(), drops, drop: (session: string, turns: readonly number[]) => void drops.push([session, [...turns]]) };
+  };
+  // A transcript whose write of the rewound line fails, as `write` records a failure: without throwing. `whole`: the line
+  // reaches the file all but its line break first.
+  class FailsRewound extends Transcript {
+    #broken: string | null = null;
+    whole = false;
+    override get failed(): string | null {
+      return this.#broken ?? super.failed;
+    }
+    override write(line: Parameters<Transcript["write"]>[0]): void {
+      if (line.t !== "rewound") return super.write(line);
+      const { t, ...rest } = line;
+      if (this.whole) appendFileSync(this.file, JSON.stringify({ t, at: new Date().toISOString(), ...rest }));
+      this.#broken = "the disk is full";
+    }
+  }
+  const said = (text: string): Message => ({ role: "assistant", parts: [{ type: "text", text }], lead: "fake:a" });
+  const typed = (text: string): Message => ({ role: "user", parts: [{ type: "text", text }] });
+
+  it("cuts the conversation to before a prompt as the file reads it back, writing one rewound line", async () => {
+    const { t } = saving();
+    const session = new Session({ lead: new FakeProvider("a", [reply("One."), reply("Two."), reply("Three.")]), tools: [echo],
+      system: "t", ctx: await tempContext(), bus: new Bus(), transcript: t, rewinding: rereads() });
+    for (const words of ["one", "two", "three"]) await session.send(words);
+    const before = savedLines(t).length;
+    expect(session.rewind(2)).toBe("done");
+    expect(savedLines(t).slice(before)).toEqual([{ t: "rewound", at: expect.any(String), n: 2 }]);
+    const r = read(t.file, t.pictures);
+    expect([session.messages, session.prompts, session.numbers]).toEqual([r.messages, r.prompts, r.numbers]);
+    expect(session.messages).toEqual([typed("one"), said("One.")]);
+    expect([session.prompts, session.numbers, session.latestPrompt]).toEqual([["one"], [1], 1]);
+    expect(session.transcript).toBe(t);
+  });
+
+  it("holds its own busy guard while it reads the file, so no turn, load or shortening starts then", async () => {
+    const { t } = saving();
+    let session!: Session;
+    const refused: string[] = [];
+    const tries: Promise<unknown>[] = [];
+    const tryAll = () => {
+      try {
+        session.load({ id: "x", messages: [], system: "t", prompts: [], calls: [], nextPicture: 1, nextTask: 1 });
+      } catch (err) {
+        refused.push((err as Error).message);
+      }
+      tries.push(session.send("in the middle"), session.compact(""));
+    };
+    const base = rereads();
+    const rewinding = {
+      rewindPrompt: () => (tryAll(), undefined),
+      reread: (tt: Transcript) => (tryAll(), base.reread(tt)),
+    };
+    session = new Session({ lead: new FakeProvider("a", [reply("One."), reply("Two.")]), tools: [echo], system: "t",
+      ctx: await tempContext(), bus: new Bus(), transcript: t, rewinding });
+    await session.send("one");
+    await session.send("two");
+    expect(session.rewind(2)).toBe("done");
+    const settled = await Promise.allSettled(tries);
+    expect(settled.map((s) => (s.status === "rejected" ? (s.reason as Error).message : s.status))).toEqual(
+      Array(4).fill("A turn is already running"),
+    );
+    expect(refused).toEqual(Array(2).fill("A turn is already running"));
+    expect(session.prompts).toEqual(["one"]);
+  });
+
+  it("refuses to rewind while a turn runs, leaving the turn as it is", async () => {
+    const { t } = saving();
+    const lead = new Held("fake:a");
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), transcript: t,
+      rewinding: rereads() });
+    const turn = session.send("hi");
+    await sleep(20);
+    expect(() => session.rewind(1)).toThrow("A turn is already running");
+    lead.answer("ok");
+    await turn;
+    expect(session.prompts).toEqual(["hi"]);
+    expect(savedLines(t).some((l) => l.t === "rewound")).toBe(false);
+  });
+
+  it("drops the rewound-away turns from the saver, and a saved record handed out before still writes into the same file", async () => {
+    const { t } = saving();
+    const memory = dropping();
+    const session = new Session({ lead: new FakeProvider("a", [reply("One."), reply("Two."), reply("Three.")]), tools: [echo],
+      system: "t", ctx: await tempContext(), bus: new Bus(), id: "s1", transcript: t, memory, rewinding: rereads() });
+    for (const words of ["one", "two", "three"]) await session.send(words);
+    expect(memory.handed.map((h) => h.n)).toEqual([1, 2, 3]);
+    expect(session.rewind(2)).toBe("done");
+    expect(memory.drops).toEqual([["s1", [2, 3]]]);
+    memory.handed[0]!.record();
+    expect(savedLines(t).at(-1)).toEqual({ t: "saved", at: expect.any(String), n: 1 });
+    expect(memory.handed).toHaveLength(3); // nothing handed again
+  });
+
+  it("sends the hook text waiting before the rewind with the next prompt", async () => {
+    const { t } = saving();
+    const lead = new FakeProvider("a", [reply("One."), reply("Two."), reply("Again.")]);
+    const session = new Session({ lead, tools: [echo], system: "t", ctx: await tempContext(), bus: new Bus(), transcript: t,
+      rewinding: rereads() });
+    await session.send("one");
+    await session.send("two");
+    session.waitForNext([{ event: "SessionStart", text: "from a hook" }]);
+    expect(session.rewind(2)).toBe("done");
+    await session.send("again");
+    expect(lead.seen[2]).toEqual([
+      typed("one"),
+      { role: "assistant", parts: [{ type: "text", text: "One." }] }, // as sent, without the lead's mark
+      { role: "user", parts: [{ type: "text", text: "SessionStart hook:\nfrom a hook", from: "hooks" }, { type: "text", text: "again" }] },
+    ]);
+  });
+
+  it("changes nothing when the rewound line cannot be written, saying the saving line once", async () => {
+    const s = saving();
+    const t = new FailsRewound(s.t.file, s.t.pictures, { inherits: true });
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const memory = dropping();
+    const session = new Session({ lead: new FakeProvider("a", [reply("One."), reply("Two.")]), tools: [echo], system: "t",
+      ctx: await tempContext(), bus, id: "s1", transcript: t, memory, rewinding: rereads() });
+    await session.send("one");
+    await session.send("two");
+    const messages = [...session.messages];
+    expect(session.rewind(1)).toBe("unsaved");
+    expect([session.messages, session.prompts, session.numbers, memory.drops]).toEqual([messages, ["one", "two"], [1, 2], []]);
+    expect(errors.map((e) => [e.kind, e.message])).toEqual([
+      ["saving", `Saving this session stopped: ${t.file} could not be written (the disk is full). ` +
+        "It cannot be resumed, and a conversation too long for the model will end with an error."],
+    ]);
+    expect(session.rewind(1)).toBe("unsaved");
+    expect(errors).toHaveLength(1);
+    expect(savedLines(t).some((l) => l.t === "rewound")).toBe(false);
+  });
+
+  // Q21 (a): the live window was told the write failed; a resume, once mend has marked the cut, and a branch's copy of
+  // the file as it was, read it as not rewound too.
+  it("reads a whole rewound line its write left without its line break as not rewound, live, at a resume and in a branch", async () => {
+    const s = saving();
+    const t = new FailsRewound(s.t.file, s.t.pictures, { inherits: true });
+    t.whole = true;
+    const session = new Session({ lead: new FakeProvider("a", [reply("One."), reply("Two.")]), tools: [echo], system: "t",
+      ctx: await tempContext(), bus: new Bus(), transcript: t, rewinding: rereads() });
+    await session.send("one");
+    await session.send("two");
+    const messages = [...session.messages];
+    expect(session.rewind(1)).toBe("unsaved");
+    expect(readFileSync(t.file, "utf8")).toMatch(/\{"t":"rewound","at":"[^"]*","n":1\}$/);
+    expect([session.messages, session.prompts]).toEqual([messages, ["one", "two"]]);
+    // A branch's copy, made from the file as it was left.
+    copySession(s.dir, s.id, `${s.id}-copy`);
+    const copy = read(path.join(s.dir, `${s.id}-copy.jsonl`));
+    expect([copy.messages, copy.prompts]).toEqual([messages, ["one", "two"]]);
+    // A resume, which mends the file first.
+    new Transcript(t.file, t.pictures).mend();
+    const resumed = read(t.file, t.pictures);
+    expect(savedLines(t).at(-1)).toEqual({ t: "cut-short", at: expect.any(String) });
+    expect([resumed.messages, resumed.prompts]).toEqual([messages, ["one", "two"]]);
+  });
+
+  // Q14 (a): the line is saved, but the file cannot be read back.
+  it("says Q14's line once when the saved line cannot be read back, keeping the conversation and refusing later prompts and rewinds with it", async () => {
+    const { t } = saving();
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const memory = dropping();
+    const lead = new FakeProvider("a", [reply("One."), reply("Two.")]);
+    const session = new Session({ lead, tools: [echo], system: "t", ctx: await tempContext(), bus, id: "s1", transcript: t, memory,
+      rewinding: rereads("it could not be opened") });
+    await session.send("one");
+    await session.send("two");
+    const messages = [...session.messages];
+    const line = REWIND_WORDS.unreadable("it could not be opened");
+    expect(session.rewind(2)).toBe("unreadable");
+    expect(savedLines(t).at(-1)).toEqual({ t: "rewound", at: expect.any(String), n: 2 });
+    expect(errors).toEqual([{ kind: "saving", attempted: t.file, message: line, lead: "fake:a" }]);
+    expect([session.messages, session.prompts]).toEqual([messages, ["one", "two"]]);
+    expect(memory.drops).toEqual([["s1", [2]]]); // the line is saved, so its turns will never be handed again
+    await expect(session.send("more")).rejects.toThrow(line);
+    expect(() => session.rewind(1)).toThrow(line);
+    expect([lead.seen.length, errors.length]).toEqual([2, 1]);
+    expect(savedLines(t).filter((l) => l.t === "rewound")).toHaveLength(1);
   });
 });
