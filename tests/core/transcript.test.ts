@@ -1250,21 +1250,23 @@ describe("transcript", { timeout: 15_000 }, () => {
 
     // Fix 3 narrowed (the user's rule, "bump only if cut before the number"): a line cut before its number's place may
     // have been the next prompt's, so that number counts as used.
+    // `before`: the prompt number before the cut line. Inside its number, prompt 13's line cut after its first digit
+    // shows 1, lower than the next number, which is what counts.
     it.each([
-      ["inside its kind", '{"t":"mes'],
-      ["inside its time", '{"t":"message","at":"2026-11-29T0'],
-      ["just before its number", '{"t":"message","at":"2026-11-29T00:00:00.000Z","n'],
-      ["inside its number", '{"t":"message","at":"2026-11-29T00:00:00.000Z","n":2'],
-    ])("counts a line cut %s as holding the next number", async (_where, torn) => {
+      ["inside its kind", '{"t":"mes', 1],
+      ["inside its time", '{"t":"message","at":"2026-11-29T0', 1],
+      ["just before its number", '{"t":"message","at":"2026-11-29T00:00:00.000Z","n', 1],
+      ["inside its number", '{"t":"message","at":"2026-11-29T00:00:00.000Z","n":1', 12],
+    ])("counts a line cut %s as holding the next number", async (_where, torn, before) => {
       const p = place();
       const t = new Transcript(p.file, p.pictures);
       t.write(start);
-      t.write({ t: "message", message: prompt("one"), n: 1 });
+      t.write({ t: "message", message: prompt("one"), n: before });
       t.write({ t: "message", message: said("first") });
       appendFileSync(p.file, torn);
       const r = read(p);
       expect(r.damaged).toBe(1);
-      expect(r.lastTurn).toBe(2);
+      expect(r.lastTurn).toBe(before + 1);
     });
 
     it("counts no number for a reply's line torn after its time, which shows it holds none", async () => {
