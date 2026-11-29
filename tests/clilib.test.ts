@@ -1388,8 +1388,8 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       const file = fork.conversation.transcript!.file;
       const r = readTranscript(file, sessionPaths(dir, fork.conversation.id).pictures);
       if ("problem" in r) throw new Error(r.problem);
-      expect(r.incomplete).toEqual([lines(file).findIndex((l) => l.t === "copies-incomplete")]);
-      expect(r.incomplete).toEqual([3]);
+      expect(lines(file).findIndex((l) => l.t === "copies-incomplete")).toBe(3);
+      expect(r.incomplete).toEqual([{ at: 3, branch: true }]);
       expect(readdirSync(own).sort()).toEqual(["checkpoints", "copies-incomplete", "pictures", "restores"]);
     });
 
@@ -2205,7 +2205,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect(lines(file).slice(3).map((l) => l.t)).toEqual(["copies-incomplete", "name"]);
       const r = readTranscript(file, sessionPaths(dir, copy.conversation.id).pictures);
       if ("problem" in r) throw new Error(r.problem);
-      expect(r.incomplete).toEqual([3]);
+      expect(r.incomplete).toEqual([{ at: 3, branch: true }]);
     });
   });
 

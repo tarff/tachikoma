@@ -105,8 +105,9 @@ export function copySession(dir: string, id: string, copy: string = randomUUID()
   const at = new Date().toISOString();
   const marks = unsavedIn(text).map(({ n }) => `${JSON.stringify({ t: "saved", at, n })}\n`).join("");
   // It holds none of the original's file copies (NOT_COPIED), though its prompt lines keep their place marks, so it says
-  // the copies are incomplete up to here (release 9 plan, step 8; Q12 (a)).
-  const incomplete = `${JSON.stringify({ t: "copies-incomplete", at })}\n`;
+  // the copies are incomplete up to here (release 9 plan, step 8; Q12 (a)), as a branch's, so step 11 says why in the
+  // branch's words (step 8's review, the user's choice).
+  const incomplete = `${JSON.stringify({ t: "copies-incomplete", at, branch: true })}\n`;
   writeFileSync(to.file, `${JSON.stringify({ ...first, id: copy })}\n${text.slice(end)}${marks}${incomplete}`, {
     flag: "wx",
     mode: 0o600,

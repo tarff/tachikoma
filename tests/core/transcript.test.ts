@@ -1888,7 +1888,7 @@ describe("transcript", { timeout: 15_000 }, () => {
       t.write({ t: "rewound", n: 2 });
       expect(t.failed).toBeNull();
       const r = read(p);
-      expect(r.incomplete).toEqual([3]);
+      expect(r.incomplete).toEqual([{ at: 3, branch: false }]);
       expect(r.accepted.map((q) => q.at)).toEqual([1, 4]);
       expect([r.messages, r.prompts, r.damaged]).toEqual([[prompt("one"), said("first")], ["one"], 0]);
     });
@@ -1906,6 +1906,28 @@ describe("transcript", { timeout: 15_000 }, () => {
       const r = read(p);
       expect([r.incomplete, r.damaged]).toEqual([[], 1]);
       expect(r.messages).toEqual([prompt("one"), said("first")]);
+    });
+
+    // Step 8's review, the user's choice: a branch's own marker says so, so step 11 can tell it from a list of copies
+    // that could not be written; a bad value is left out and the line kept, as a prompt line's bad number is.
+    it("tells a branch's copies-incomplete line from another, a bad branch mark leaving the line a plain one", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "copies-incomplete", branch: true });
+      t.write({ t: "copies-incomplete" });
+      const at = "2026-11-30T00:00:00.000Z";
+      for (const bad of ["yes", 1, false, null]) appendFileSync(p.file, `${JSON.stringify({ t: "copies-incomplete", at, branch: bad })}\n`);
+      const r = read(p);
+      expect(r.damaged).toBe(0);
+      expect(r.incomplete).toEqual([
+        { at: 1, branch: true },
+        { at: 2, branch: false },
+        { at: 3, branch: false },
+        { at: 4, branch: false },
+        { at: 5, branch: false },
+        { at: 6, branch: false },
+      ]);
     });
   });
 });

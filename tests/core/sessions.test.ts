@@ -228,12 +228,27 @@ describe("sessions", { timeout: 15_000 }, () => {
       const r = read(copy, path.join(shared, id, "pictures"));
       expect(r.messages).toEqual([look, said("Seen.")]);
       const rows = readFileSync(copy, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-      expect(rows.at(-1)).toEqual({ t: "copies-incomplete", at: expect.any(String) });
-      expect(r.incomplete).toEqual([rows.length - 1]);
+      expect(rows.at(-1)).toEqual({ t: "copies-incomplete", at: expect.any(String), branch: true });
+      expect(r.incomplete).toEqual([{ at: rows.length - 1, branch: true }]);
       expect(r.accepted).toEqual([{ n: 1, words: "look at [Image #1]", copies: "real", at: 1 }]);
       // The original keeps all of it.
       expect(readFileSync(file, "utf8")).toBe(before);
       expect(readdirSync(own).sort()).toEqual(["checkpoints", "copies-incomplete", "pictures", "restores", "subagents"]);
+    });
+
+    // Release 9 plan, step 8's review: the copy's own lines come last, its saved marks first, then the marker.
+    it("ends a copy of a session with an unsaved turn with the saved marks, then the copies-incomplete line", () => {
+      const file = path.join(shared, "marked.jsonl");
+      const t = new Transcript(file, path.join(shared, "marked", "pictures"));
+      t.write(startLine("marked"));
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      t.write({ t: "message", message: said("first") });
+      t.write({ t: "turn", n: 1 });
+      expect(t.failed).toBeNull();
+      const id = copySession(shared, "marked");
+      const rows = readFileSync(path.join(shared, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(rows.slice(-2).map((l) => l.t)).toEqual(["saved", "copies-incomplete"]);
+      expect(rows.at(-2)).toMatchObject({ n: 1 });
     });
 
     // Release 8a plan, Task 6: a copy that fails partway leaves nothing of its own behind, its folder removed before its
