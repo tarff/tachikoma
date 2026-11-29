@@ -58,6 +58,11 @@ export const REWIND_WORDS = {
     `Rewinding cannot put ${file} back to before this prompt: its copy could not be kept (${reason}).`,
   listNotWritten: (reason: string) =>
     `Rewinding cannot restore code to this prompt or any before it: the list of file copies could not be written (${reason}).`,
+  // A branch's copies-incomplete line, when every one after the prompt is a branch's (release 9 plan, step 8's review:
+  // the user's words, for step 11).
+  branchCopies:
+    "Rewinding cannot restore code to this prompt or any before it: this session is a branch, and file copies are not " +
+    "copied into branches.",
   // The file tool's answer to the lead when no record could be kept anywhere (Q20 (a)).
   noRecord: (file: string, reason: string) =>
     `Not written: Tachikoma could not record that ${file} has no copy for rewinding (${reason}), so a later Restore code ` +

@@ -84,6 +84,10 @@ describe("rewind words", () => {
     expect(w.listNotWritten("disk full")).toBe(
       "Rewinding cannot restore code to this prompt or any before it: the list of file copies could not be written (disk full).",
     );
+    // A branch's copies-incomplete line (release 9 plan, step 8's review: the user's words, for step 11).
+    expect(w.branchCopies).toBe(
+      "Rewinding cannot restore code to this prompt or any before it: this session is a branch, and file copies are not copied into branches.",
+    );
     expect(w.noRecord("a.txt", "disk full")).toBe(
       'Not written: Tachikoma could not record that a.txt has no copy for rewinding (disk full), so a later Restore code could put back the wrong contents. To edit without file copies, set "fileCheckpointingEnabled": false in settings.json and start Tachikoma again.',
     );
