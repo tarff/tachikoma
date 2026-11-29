@@ -1521,7 +1521,7 @@ describe("transcript", { timeout: 15_000 }, () => {
       expect([r.prompts, numbersOf(r), r.damaged]).toEqual([["one", "two"], [1, 2], 0]);
     });
 
-    it("reads a restore's id and skipped files on the line, and skips a line with a field that is not one as damaged", async () => {
+    it("accepts or skips a restore's id and skipped files by their type", async () => {
       const { p, t } = talked("one", "two", "three");
       const at = "2026-11-29T00:00:00.000Z";
       for (const bad of [{ n: 0 }, { n: 3, system: 5 }, { n: 3, skipped: [3] }, { n: 3, id: 7 }, { n: 3, setup: { sandbox: "box" } }]) {
