@@ -202,8 +202,12 @@ describe("transcript", { timeout: 15_000 }, () => {
     // A new process resuming the session.
     const t = new Transcript(p.file, p.pictures);
     t.mend();
+    // The line break, then the mark saying the line before it was cut short (release 9 plan, step 4; Q21 (a)).
+    const mended = readFileSync(p.file, "utf8");
+    expect(mended.startsWith(`${before}\n`)).toBe(true);
+    expect(JSON.parse(mended.slice(before.length + 1))).toEqual({ t: "cut-short", at: expect.any(String) });
     t.mend(); // the second finds the line break the first added, and adds nothing
-    expect(readFileSync(p.file, "utf8")).toBe(`${before}\n`);
+    expect(readFileSync(p.file, "utf8")).toBe(mended);
     t.write({ t: "message", message: said("two") });
     const r = read(p);
     expect(r.messages).toEqual([prompt("one"), said("two")]);
@@ -1292,6 +1296,295 @@ describe("transcript", { timeout: 15_000 }, () => {
       const r = read(p);
       expect(r.damaged).toBe(3);
       expect(r.lastTurn).toBe(1);
+    });
+  });
+
+  // Release 9 plan, step 4 (design, "The conversation side"; Q5 (a), Q16 (a), Q21 (a); assumptions 17 and 18): a rewound
+  // line cuts the conversation to before its prompt, and the lines after it go on from there.
+  describe("a rewound line", () => {
+    const thought = (text: string, provider = "anthropic"): Message => ({ ...said(text), native: { provider, content: [{ type: "thinking", thinking: text }] } });
+    const bare = (m: Message): Message => {
+      const { native: _, ...rest } = m;
+      return rest;
+    };
+    // Each prompt numbered on its own line, with its reply and its turn line, as the session writes them.
+    const talked = (...words: string[]) => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      for (const [i, w] of words.entries()) {
+        t.write({ t: "message", message: prompt(w), n: i + 1 });
+        t.write({ t: "message", message: said(`about ${w}`) });
+        t.write({ t: "turn", n: i + 1 });
+      }
+      return { p, t };
+    };
+    const talk = (...words: string[]) => words.flatMap((w) => [prompt(w), said(`about ${w}`)]);
+    const numbersOf = (r: { unsaved: { n: number }[] }) => r.unsaved.map((u) => u.n);
+
+    it("cuts the conversation to before the last prompt, listing the prompts left beside every prompt typed", async () => {
+      const { p, t } = talked("one", "two");
+      t.write({ t: "rewound", n: 2 });
+      const r = read(p);
+      expect(r.messages).toEqual(talk("one"));
+      expect([r.prompts, r.numbers]).toEqual([["one"], [1]]);
+      expect(r.listed).toEqual([{ n: 1, words: "one", at: 1 }]);
+      expect(r.accepted).toEqual([
+        { n: 1, words: "one", at: 1 },
+        { n: 2, words: "two", at: 4 },
+      ]);
+      expect(numbersOf(r)).toEqual([1]);
+      expect([r.damaged, r.lastTurn]).toEqual([0, 2]);
+    });
+
+    it("cuts the conversation to nothing at the first prompt, the file's first prompt still naming it", async () => {
+      const { p, t } = talked("one", "two");
+      t.write({ t: "rewound", n: 1 });
+      const r = read(p);
+      expect([r.messages, r.prompts, r.numbers, r.listed, r.unsaved]).toEqual([[], [], [], [], []]);
+      expect(r.firstPrompt).toBe("one");
+      expect(r.lastTurn).toBe(2);
+    });
+
+    it("cuts again at a second rewound line in a row", async () => {
+      const { p, t } = talked("one", "two", "three");
+      t.write({ t: "rewound", n: 3 });
+      t.write({ t: "rewound", n: 2 });
+      const r = read(p);
+      expect(r.messages).toEqual(talk("one"));
+      expect(r.prompts).toEqual(["one"]);
+      expect(numbersOf(r)).toEqual([1]);
+    });
+
+    it("goes on after the cut with the prompts typed after it, the rewound-away ones and their calls never again", async () => {
+      const { p, t } = talked("one");
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: asks("c2", { path: "gone" }) });
+      t.write({ t: "message", message: answers("c2", "G") });
+      t.write({ t: "message", message: said("gone it") });
+      t.write({ t: "turn", n: 2 });
+      t.write({ t: "rewound", n: 2 });
+      t.write({ t: "message", message: prompt("three"), n: 3 });
+      t.write({ t: "message", message: asks("c3", { path: "kept" }) });
+      t.write({ t: "message", message: answers("c3", "K") });
+      t.write({ t: "message", message: said("kept it") });
+      t.write({ t: "turn", n: 3 });
+      const now = [...talk("one"), prompt("three"), asks("c3", { path: "kept" }), answers("c3", "K"), said("kept it")];
+      const r = read(p);
+      expect(r.messages).toEqual(now);
+      expect([r.prompts, r.numbers]).toEqual([["one", "three"], [1, 3]]);
+      expect(r.accepted.map((q) => q.n)).toEqual([1, 2, 3]);
+      expect(r.calls).toEqual([{ name: "read_file", input: { path: "kept" } }]);
+      expect(numbersOf(r)).toEqual([1, 3]);
+      expect(r.lastTurn).toBe(3);
+      // A branch's copy marks saved only the turns still in the conversation.
+      const copy = copySession(shared, path.basename(p.file, ".jsonl"));
+      const copied = readFileSync(path.join(shared, `${copy}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(copied.filter((l) => l.t === "saved").map((l) => l.n)).toEqual([1, 3]);
+    });
+
+    it("keeps an earlier summary when cutting at a prompt after a /compact, the prompt it folded still listed", async () => {
+      const { p, t } = talked("one");
+      t.write({ t: "shortened", system: "Second prompt.", message: prompt("summary of one") });
+      for (const [n, w] of [[2, "two"], [3, "three"]] as const) {
+        t.write({ t: "message", message: prompt(w), n });
+        t.write({ t: "message", message: said(`about ${w}`) });
+        t.write({ t: "turn", n });
+      }
+      t.write({ t: "rewound", n: 3 });
+      const r = read(p);
+      expect(r.messages).toEqual([prompt("summary of one"), ...talk("two")]);
+      expect(r.system).toBe("Second prompt.");
+      expect(r.prompts).toEqual(["one", "two"]);
+    });
+
+    it("keeps each reply's own content at a plain cut", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      t.write({ t: "message", message: thought("first") });
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: thought("second") });
+      t.write({ t: "rewound", n: 2 });
+      const r = read(p);
+      expect(r.messages).toEqual([prompt("one"), thought("first")]);
+      expect(r.withTools(start.tools, start.system).messages).toEqual([prompt("one"), thought("first")]);
+    });
+
+    it("rebuilds from the saved messages at a prompt before a shortening, under the earlier system prompt, every reply without its own content", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      t.write({ t: "message", message: thought("first") });
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: thought("second", "kimi") });
+      t.write({ t: "message", message: prompt("three"), n: 3 });
+      t.write({ t: "message", message: thought("third") });
+      t.write({ t: "shortened", system: "Second prompt.", message: prompt("summary") });
+      t.write({ t: "message", message: prompt("four"), n: 4 });
+      t.write({ t: "message", message: thought("fourth") });
+      t.write({ t: "rewound", n: 3 });
+      let r = read(p);
+      const rebuilt = [prompt("one"), bare(thought("first")), prompt("two"), bare(thought("second", "kimi"))];
+      expect(r.messages).toEqual(rebuilt);
+      expect(r.system).toBe("Be brief.");
+      expect(r.prompts).toEqual(["one", "two"]);
+      // A reply made after the line keeps its own, on every read.
+      t.write({ t: "message", message: prompt("five"), n: 5 });
+      t.write({ t: "message", message: thought("fifth") });
+      r = read(p);
+      expect(r.messages).toEqual([...rebuilt, prompt("five"), thought("fifth")]);
+      expect(r.withTools(start.tools, "Be brief.").messages.at(-1)).toEqual(thought("fifth"));
+    });
+
+    it("cuts at a prompt of a turn a shortening was made in, keeping the summary after it and rebuilding before it", async () => {
+      const { p, t } = talked("one");
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: asks("c1", { path: "a" }) });
+      t.write({ t: "message", message: answers("c1", "A") });
+      t.write({ t: "shortened", system: "Be brief.", message: prompt("summary in turn two") });
+      t.write({ t: "message", message: said("after the shortening") });
+      t.write({ t: "turn", n: 2 });
+      t.write({ t: "message", message: prompt("three"), n: 3 });
+      t.write({ t: "message", message: said("about three") });
+      t.write({ t: "turn", n: 3 });
+      t.write({ t: "rewound", n: 3 });
+      let r = read(p);
+      expect(r.messages).toEqual([prompt("summary in turn two"), said("after the shortening")]);
+      expect(r.prompts).toEqual(["one", "two"]);
+      t.write({ t: "rewound", n: 2 });
+      r = read(p);
+      expect(r.messages).toEqual(talk("one"));
+      expect(numbersOf(r)).toEqual([1]);
+    });
+
+    it("takes the system prompt, setup and what was told from just before the prompt, or from the line itself when it holds them", async () => {
+      const OFF: Setup = { sandbox: "off", git: "repo" };
+      const LIVE_OFF: Setup = { sandbox: "live", network: "off", git: "repo" };
+      const COPY_ON: Setup = { sandbox: "copy", network: "on", git: "copy" };
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write({ ...start, box: false, date: "2026-11-17", setup: OFF });
+      const noted: Message = { role: "user", parts: [{ type: "text", text: "one" }, { type: "text", text: "Another setup.", from: "note", note: { setup: COPY_ON } }] };
+      t.write({ t: "message", message: noted, n: 1 });
+      t.write({ t: "message", message: said("first") });
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: said("second") });
+      t.write({ t: "system", system: "Box.", box: true, setup: LIVE_OFF }); // a resume under another setup
+      t.write({ t: "message", message: prompt("three"), n: 3 });
+      t.write({ t: "message", message: said("third") });
+      t.write({ t: "rewound", n: 2 });
+      let r = read(p);
+      expect([r.messages, r.system, r.setup, r.told]).toEqual([[noted, said("first")], "Be brief.", OFF, { date: "2026-11-17", setup: COPY_ON }]);
+      // The window's system prompt and setup, in the line itself (assumption 18): in force, and what was told starts again.
+      t.write({ t: "message", message: prompt("four"), n: 4 });
+      t.write({ t: "rewound", n: 4, system: "The window's.", date: "2026-11-29", setup: LIVE_OFF });
+      r = read(p);
+      expect([r.messages, r.system, r.setup, r.told]).toEqual([[noted, said("first")], "The window's.", LIVE_OFF, { date: "2026-11-29", setup: LIVE_OFF }]);
+    });
+
+    it("cuts by the readable lines when a line near the cut is damaged, a torn rewound line changing nothing", async () => {
+      const { p, t } = talked("one", "two");
+      appendFileSync(p.file, '{"t":"rewound","at":"2026-11-29T00:00:00.000Z","n"\n');
+      let r = read(p);
+      expect([r.messages, r.damaged]).toEqual([talk("one", "two"), 1]);
+      tear(p.file, 2); // the reply to prompt 1
+      t.write({ t: "rewound", n: 2 });
+      r = read(p);
+      expect([r.messages, r.prompts, r.damaged]).toEqual([[prompt("one")], ["one"], 2]);
+    });
+
+    it("keeps an unsaved turn before the cut in a file of older lines with a damaged prompt line", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      for (const [i, [w, text]] of [["one", "first"], ["two", "second"], ["three", "third"]].entries()) {
+        t.write({ t: "message", message: prompt(w!) });
+        t.write({ t: "message", message: said(text!) });
+        t.write({ t: "turn", n: i + 1 });
+      }
+      tear(p.file, 4); // prompt 2's line
+      expect(numbersOf(read(p))).toEqual([1, 3]);
+      t.write({ t: "rewound", n: 3 });
+      const r = read(p);
+      expect(r.messages).toEqual([prompt("one"), said("first"), said("second")]);
+      expect(r.unsaved).toEqual([{ n: 1, typed: "one", texts: ["first"] }]);
+    });
+
+    it("changes neither the conversation nor the unsaved turns for a number not in the conversation", async () => {
+      const { p, t } = talked("one", "two");
+      t.write({ t: "rewound", n: 99 });
+      const r = read(p);
+      expect(r.messages).toEqual(talk("one", "two"));
+      expect([r.prompts, numbersOf(r), r.damaged]).toEqual([["one", "two"], [1, 2], 0]);
+    });
+
+    it("reads a restore's id and skipped files on the line, and skips a line with a field that is not one as damaged", async () => {
+      const { p, t } = talked("one", "two", "three");
+      const at = "2026-11-29T00:00:00.000Z";
+      for (const bad of [{ n: 0 }, { n: 3, system: 5 }, { n: 3, skipped: [3] }, { n: 3, id: 7 }, { n: 3, setup: { sandbox: "box" } }]) {
+        appendFileSync(p.file, `${JSON.stringify({ t: "rewound", at, ...bad })}\n`);
+      }
+      let r = read(p);
+      expect([r.prompts, r.damaged]).toEqual([["one", "two", "three"], 5]);
+      t.write({ t: "rewound", n: 3, id: "r1", skipped: ["a.txt"] });
+      r = read(p);
+      expect([r.prompts, r.damaged]).toEqual([["one", "two"], 5]);
+    });
+
+    it("gives a listed prompt's typed parts by its number, its own words and picture alone", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      const own = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+      const message: Message = {
+        role: "user",
+        parts: [
+          { type: "text", text: "UserPromptSubmit hook:\nmore context", from: "hooks" },
+          { type: "text", text: "look at " },
+          { type: "image", id: 1, mediaType: "image/png", data: own },
+          { type: "text", text: "Resource @a:\nits text", from: "server" },
+          { type: "image", id: 2, mediaType: "image/png", data: Buffer.from("server's"), from: "server" },
+          { type: "text", text: "Background task t1 finished", from: "tasks" },
+        ],
+      };
+      t.write({ t: "message", message, n: 1 });
+      t.write({ t: "message", message: said("a picture") });
+      const r = read(p);
+      expect(r.prompts).toEqual(["look at [Image #1]"]);
+      expect(r.typedOf(1)).toEqual([
+        { type: "text", text: "look at " },
+        { type: "image", id: 1, mediaType: "image/png", data: own },
+      ]);
+      expect(r.typedOf(2)).toBeUndefined();
+    });
+
+    // Q21 (a): a whole rewound line with no line break after it was not saved, as the live window was told; mending adds
+    // the break and the cut-short mark, so a resume reads it as a branch's copy, which leaves such a tail out, does.
+    it("reads a whole rewound line left without its line break as not saved, once mended, as a copy of the file does", async () => {
+      const { p } = talked("one", "two");
+      appendFileSync(p.file, JSON.stringify({ t: "rewound", at: "2026-11-29T00:00:00.000Z", n: 2 }));
+      const copy = copySession(shared, path.basename(p.file, ".jsonl"));
+      new Transcript(p.file, p.pictures).mend();
+      const r = read(p);
+      expect(r.messages).toEqual(talk("one", "two"));
+      expect([r.prompts, numbersOf(r), r.damaged]).toEqual([["one", "two"], [1, 2], 0]);
+      expect(JSON.parse(readFileSync(p.file, "utf8").trim().split("\n").at(-1)!).t).toBe("cut-short");
+      const c = read({ file: path.join(shared, `${copy}.jsonl`), pictures: path.join(shared, copy, "pictures") });
+      expect([c.messages, c.prompts]).toEqual([r.messages, r.prompts]);
+    });
+
+    it("still reads a whole message line left without its line break, once mended, as before", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      appendFileSync(p.file, JSON.stringify({ t: "message", at: "2026-11-29T00:00:00.000Z", message: said("first") }));
+      t.mend();
+      const r = read(p);
+      expect([r.messages, r.prompts, r.damaged]).toEqual([[prompt("one"), said("first")], ["one"], 0]);
     });
   });
 });

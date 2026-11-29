@@ -1334,7 +1334,8 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       appendFileSync(file, '{"t":"message","at":"2026-11-06T00:00:00.000Z","mess');
       const o = open("torn");
       expect(read(path.join(dir, "torn.lock"))).toBe(String(process.pid));
-      expect(read(file).endsWith('"mess\n')).toBe(true);
+      // The line break, then the cut-short mark (release 9 plan, step 4; Q21 (a)).
+      expect(read(file)).toMatch(/"mess\n\{"t":"cut-short","at":"[^"]*"\}\n$/);
       expect(o.conversation).toMatchObject({ id: "torn", system: "Saved prompt.", messages: [prompt("first words"), said("Done.")], prompts: ["first words"] });
       expect(o.conversation).toMatchObject({ nextPicture: 1, nextTask: 1 });
       expect(o.lines.map((l) => l.text)).toEqual(["Resumed: first words.", "2 damaged lines of this session were skipped."]);
