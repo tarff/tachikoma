@@ -30,6 +30,20 @@ nothing, this design says so.
 - **Before a shortening:** rewinding there is allowed, the conversation rebuilt from the saved
   file (option chosen: "Yes, rebuilt from the file"). Claude Code's docs do not say what it does.
 
+An outside review of this design (2026-11-29) made seven findings; the user chose the fix offered
+for each, and the sections below include them:
+
+1. A checkpoint records where it was taken, and code is restored only there (option chosen:
+   "Fix").
+2. The promise is what is kept: each file as it was just before the lead first changed it from
+   that prompt on (option chosen: "Reword the promise").
+3. Every copy keeps the exact bytes, and a file whose safety copy fails is skipped (option chosen:
+   "Fix").
+4. Each file is checked again just before it is written (option chosen: "Fix").
+5. The list shows the conversation as it now stands (option chosen: "The current conversation").
+6. A partial summary is checked for size with what it keeps (option chosen: "Fix").
+7. Branches leave the file copies out (option chosen: "Fix").
+
 ## What the user sees
 
 **Opening it.** Esc Esc on an empty prompt, or `/rewind`, with `/undo` and `/checkpoint` as other
@@ -37,9 +51,12 @@ names (Claude Code's names, checkpointing and commands pages). Esc Esc with text
 still clears it into the history, as now. Like `/clear` and `/resume`, rewinding is refused while a
 turn, a subagent or a background command is running.
 
-**The list.** Every prompt sent in this session, newest at the bottom, in the same kind of list
-`/resume` uses (Up, Down, Enter, Esc). Prompts from before a shortening are listed too. Under each,
-a short count of the files the lead changed from that prompt on, such as `2 files changed`.
+**The list.** The prompts of the conversation as it now stands, newest at the bottom, in the same
+kind of list `/resume` uses (Up, Down, Enter, Esc) (review finding 5). Prompts folded into a
+summary, by `/compact`, an automatic shortening or either Summarize choice, are listed, and
+rewinding to one rebuilds the conversation from the saved messages. Prompts an earlier rewind took
+away are never listed again; `/branch` before rewinding keeps them. Under each, a short count of
+the files the lead changed from that prompt on, such as `2 files changed`.
 
 **The choices,** after a prompt is picked, in Claude Code's words:
 
@@ -67,6 +84,15 @@ Tachikoma keeps the file's contents, or notes that it did not exist. After each 
 writes it notes the file's new fingerprint. Only files the lead edits are copied, so a turn with no
 edits copies nothing. Subagents only read (`SUBAGENT_TOOLS`), so they change no file.
 
+Every copy, here and the safety copy below, keeps the file's exact bytes, not its text, so a file
+that is not text comes back whole (review finding 3). The file tools' reads and writes are text
+only (`readText`, `writeText`, local and in the box's helper), so a byte read and a byte write are
+added beside them.
+
+Each checkpoint also records where it was taken: the real folder, the box's live mode, or which
+copy (review finding 1). A copy is made afresh at each copy-mode launch, and a session can be
+resumed under another setup, so the place a checkpoint came from may be gone.
+
 **Where.** In the session's own folder in Tachikoma's data folder, beside its pictures. It is
 there after `-c` and `-r`, and the existing sweep deletes it with the session after
 `cleanupPeriodDays`. A session keeps the copies for its 100 most recent prompts, Claude Code's
@@ -74,21 +100,37 @@ figure ("the 100 most recent checkpoints in a session", checkpointing page). Old
 still be rewound in the conversation, but not in code.
 
 **Putting back, to before prompt N.** Each file the lead changed from prompt N on gets back what it
-held just before prompt N. A file the lead made is deleted. A folder the lead made stays (as the
-SDK's file checkpointing page says Claude Code's do). A file or folder that is a link is never
-written through: it is skipped and named in a line after.
+held just before the lead first changed it from prompt N on (review finding 2). That is what is
+kept, and Claude Code keeps the same. A change a shell command made to the file earlier in that
+turn, before the lead's first edit, is not undone. If that first copy could not be kept, the file
+is named as one that cannot be put back: a later turn's copy is never used in its place. A file the
+lead made is deleted. A folder the lead made stays (as the SDK's file checkpointing page says Claude
+Code's do).
+
+**Only where it was taken.** Restore code is offered only when the session runs in the place the
+checkpoints were taken (review finding 1). Anywhere else the code choices are left out and one
+line says why; Restore conversation and both Summarize choices stay.
 
 **The check first.** If any of those files no longer has the fingerprint the lead left, Tachikoma
 lists them and asks `Restore anyway?` (yes / no). That catches changes by the user, an editor,
 another program, or the lead's own shell commands.
 
-**A safety copy.** Before overwriting, the files' contents as they are now are kept in the
-session's folder, and the closing line names it, so a restore picked by mistake can be undone by
-hand.
+**Again just before each write** (review finding 4). An editor or an async hook can change a file
+while the question is open, so just before each file is written or deleted, Tachikoma checks again
+that it still has the fingerprint seen at the question and that its path still leads where it did,
+with no link, junction or other folder swapped in on the way. A file that fails is skipped and
+named. So is anything that is a link, a junction, not a plain file, or a file with more than one
+name (a hard link, which the file tools already flag as `linked`). Nothing is ever written
+through a link.
 
-**Which folder.** Without a sandbox, and in the box's live mode, the real folder, written the way
-the file tools write it. In copy mode only the copy: one line says that changes already applied
-through the review stay in the folder, and that the review kept backups in `.tachikoma\backups`.
+**A safety copy.** Before a file is replaced or deleted, its contents as they are now, and its path,
+are kept in the session's folder, and the closing line names it, so a restore picked by mistake can
+be undone by hand. If its safety copy cannot be saved, that file is not touched: it is skipped and
+named with the reason (review finding 3).
+
+**Which folder.** Without a sandbox, and in the box's live mode, the real folder. In copy mode only
+the copy: one line says that changes already applied through the review stay in the folder, and
+that the review kept backups in `.tachikoma\backups`.
 
 **Not tracked** (known limits, as in Claude Code): files that only a shell command, an MCP tool or a
 hook changed.
@@ -104,25 +146,30 @@ repeat: the next prompt gets a new number, so each prompt's file copies are its 
 conversation is rebuilt from the saved messages up to N, with the system prompt it had then. The
 summary is dropped.
 
-**Files follow time, not the conversation.** Restore code to a prompt means the files as they
-were when that prompt was sent. A Restore conversation alone, then a Restore code to an earlier
-prompt, still undoes the changes of the turns rewound away.
+**Files follow time, not the conversation.** Restore code to a prompt undoes every change the
+lead's file tools made from that prompt on, as above. A Restore conversation alone, then a Restore
+code to an earlier prompt, still undoes the changes of the turns rewound away.
 
 **The two Summarize choices** use `/compact`'s shortening on part of the conversation: one request
-to the lead, costing as a `/compact` does. One new line holds the summary and the part it replaced.
+to the lead, costing as a `/compact` does. Before the summary is saved, the messages kept and the
+summary are checked together against the model's window, as `/compact`'s check measures the
+summary alone (`fit`, src/core/shorten.ts); if they do not fit, it says so and changes nothing
+(review finding 6). One new line holds the summary and the part it replaced.
 As at `/compact`, the memory save before shortening runs (with MemPalace), and `PreCompact` and
 `PostCompact` fire with trigger `manual`. That hook choice is this design's: Claude Code's docs do
 not say.
 
 **Other commands.** `/branch` and `--fork-session` after a rewind copy the conversation as it
 stands. As in Claude Code, a branch does not carry the file copies, so it cannot restore code from
-before the branch (the SDK's TypeScript reference, forkSession). There are no new hook events;
+before the branch (the SDK's TypeScript reference, forkSession). Both copy the session's whole
+folder today (`copySession`, src/core/sessions.ts), so both leave the file copies and safety
+copies out and still copy the pictures (review finding 7). There are no new hook events;
 Claude Code has none for rewinding. A `-p` run has no rewinding, as the list needs the window.
 
 ## When things go wrong, a setting, tests
 
 **A file copy that cannot be kept** (a full disk, an unreadable file): the edit still goes ahead,
-and one line says rewinding cannot put that file back.
+and one line says rewinding cannot put that file back to before that prompt.
 
 **A restore that partly fails** (a locked or unwritable file): the other files are still put back,
 then each one that could not be is listed with the reason; its safety copy is there. The
@@ -136,9 +183,15 @@ Claude Code's name for it (settings reference); the code choices then never appe
 
 **Tests,** with no real model calls (the stand-in providers):
 
-- reading saved files with `rewound` and summary lines, before a shortening too;
-- the file copies: once per file per turn, made files deleted, links skipped, the fingerprint check
-  and its question, the safety copy, copy mode touching only the copy;
+- reading saved files with `rewound` and summary lines, before a shortening too, and which prompts
+  the list shows after a rewind and after each kind of summary;
+- the file copies: once per file per turn, exact bytes of a file that is not text, made files
+  deleted, a missing first copy never filled from a later turn, links, junctions and hard links
+  skipped, the fingerprint check and its question, the check again just before each write, the
+  safety copy and the file skipped when it fails, copy mode touching only the copy, and no code
+  choices after a resume in another place;
+- a partial summary that does not fit with what it keeps;
+- `/branch` and `--fork-session`: picture prompts still load, file copies and safety copies absent;
 - the window: Esc Esc on an empty prompt, `/rewind` and its other names, the list and its counts,
   each of the six choices, the prompt back in the box, the refusal while something runs.
 
@@ -154,6 +207,8 @@ date.
 - Rewinding in a `-p` run, and Claude Code's hidden `--rewind-files` flag.
 - Undoing, in the real folder, changes copy mode's review applied.
 - Removing folders the lead made.
+- Restoring code anywhere but the place its checkpoints were taken.
+- Undoing a shell command's change made in a turn before the lead's first edit of that file.
 
 ## As built
 
