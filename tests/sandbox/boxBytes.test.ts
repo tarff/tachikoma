@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, readFileSync, realpathSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { createReadStream, existsSync, linkSync, readFileSync, realpathSync } from "node:fs";
+import { mkdir, open, readdir, readFile, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
+import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { LocalWorkspace, type Looked, type Seen, type Skipped } from "../../src/exec/local.js";
 import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
-import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { type DockerRun, HostFileError, launch } from "../../src/sandbox/docker.js";
 import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
-import { tempDir } from "../helpers.js";
+import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // Release 9 plan, step 10: the three exact-byte jobs through the box's workspace, with the host's Node standing in for
 // Docker (choice 69): no Docker is run, no program is written, PATH is not changed. What these cannot show is that the
@@ -20,7 +20,8 @@ const leftovers = async (folder: string) => (await readdir(folder)).filter((n) =
 const stopped = (words: string) => `The sandbox stopped working: ${words}. Shell and file tools are off until Tachikoma is launched again.`;
 
 // One call into the box, as the stand-in saw it: its arguments, the bytes given for its input pipe, the bytes that came
-// down that pipe into a raw run's program (none: nothing came), and the bytes its output pipe wrote into a host file.
+// down that pipe into a raw run's program (empty when nothing came), and the bytes its output pipe wrote into a host
+// file.
 type Call = { args: string[]; input?: Buffer; sent?: Buffer; got?: Buffer };
 
 // The host's Node in Docker's place. A call into the box (`exec -i`) runs what follows the wrapper's "_" as `node -e`
@@ -44,7 +45,7 @@ function standIn(opts: { raw?: (args: string[]) => Promise<string | void> | stri
       rest[0] = `process.stdin.on("data",(d)=>require("node:fs").appendFileSync(${JSON.stringify(tee)},d));${program}`;
     }
     const got = await launch(process.execPath, ["-e", ...rest], o);
-    if (existsSync(tee)) call.sent = readFileSync(tee);
+    if (args.includes(RAW)) call.sent = existsSync(tee) ? readFileSync(tee) : Buffer.alloc(0);
     if (o.to !== undefined) call.got = readFileSync(o.to);
     return got;
   };
@@ -471,6 +472,8 @@ describe("the box's exact-byte jobs alone", () => {
     const fake = standIn({ raw: () => (begin(), "setInterval(() => {})") });
     const box = new BoxWorkspace("box1", fake.run, root);
     const stop = new AbortController();
+    // The stand-in's programs never end by themselves: each is stopped when the test ends, whatever happened.
+    onTestFinished(() => stop.abort());
     const copying = box.copyOut(at("a.txt"), path.join(store, "c"), undefined, stop.signal);
     await begun;
     stop.abort();
@@ -487,12 +490,95 @@ describe("the box's exact-byte jobs alone", () => {
       root,
     );
     const again = new AbortController();
+    onTestFinished(() => again.abort());
     const swapping = making.swapIn(at("a.txt"), await copyOf(store, "new", "y"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, { signal: again.signal });
-    while ((await leftovers(root)).length === 0) await new Promise((resolve) => setTimeout(resolve));
+    // Waits for the new file with the suite's own retry figures (tests/helpers.ts, RETRY_PAUSE_MS and RETRY_LIMIT_MS).
+    const until = Date.now() + RETRY_LIMIT_MS;
+    while ((await leftovers(root)).length === 0) {
+      if (Date.now() > until) throw new Error("the stand-in's raw program made no new file");
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
     again.abort();
     await expect(swapping).rejects.toThrow("Cancelled");
     expect(await readFile(at("a.txt"), "utf8")).toBe("x");
     expect(await leftovers(root)).toEqual([]);
+  });
+
+  // Step 10's review, round 2 (the user's choice): a host file failing part way stops the program in the box too, with
+  // the stop's own group kill, and only that job fails.
+  describe("a host file failing during a transfer", () => {
+    const enospc = () => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+    // The group a raw call's wrapper names, and whether a call is the kill of that group (executor.ts, killLine).
+    const groupOf = (args: string[]) => /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5]!)![1]!;
+    const kills = (calls: Call[], group: string) => calls.filter((c) => c.args[1] !== "-i" && c.args.at(-1)!.startsWith(`touch ${group}.stop;`));
+
+    it("sends the group kill for that run into the box, fails only that job with the host's error, and leaves the box on", async () => {
+      const { root, store, at } = await project({ "a.txt": "x" });
+      const inner = standIn();
+      const run: DockerRun = async (args, o) => {
+        if (args.includes(RAW)) {
+          inner.calls.push({ args });
+          throw new HostFileError(enospc());
+        }
+        return inner.run(args, o);
+      };
+      const state = new BoxState("box1", run);
+      const box = new BoxWorkspace("box1", run, root, state);
+      await expect(box.copyOut(at("a.txt"), path.join(store, "c"))).rejects.toMatchObject({ code: "ENOSPC", message: "ENOSPC: no space left on device, write" });
+      const group = groupOf(inner.raws()[0]!.args);
+      expect(kills(inner.calls, group)).toHaveLength(1);
+      expect(kills(inner.calls, group)[0]!.args).toEqual(["exec", "box1", "bash", "-c", `touch ${group}.stop; kill -KILL -- -"$(cat ${group} 2>/dev/null)" 2>/dev/null; exit 0`]);
+      expect(state.broken).toBeUndefined();
+      expect(await box.readText(at("a.txt"))).toBe("x");
+    });
+
+    it("says in the job's error when that kill could not reach the box, and still leaves the box on", async () => {
+      const { root, store, at } = await project({ "a.txt": "x" });
+      const inner = standIn();
+      const run: DockerRun = async (args, o) => {
+        if (args.includes(RAW)) throw new HostFileError(enospc());
+        if (args[0] === "exec" && args.at(-1)!.startsWith("touch /tmp/tachikoma-")) return { code: 1, out: "", err: "Error response from daemon: container box1 is not running\n" };
+        return inner.run(args, o);
+      };
+      const state = new BoxState("box1", run);
+      const box = new BoxWorkspace("box1", run, root, state);
+      await expect(box.copyOut(at("a.txt"), path.join(store, "c"))).rejects.toMatchObject({
+        code: "ENOSPC",
+        message: "ENOSPC: no space left on device, write. The stop could not reach the box (Error response from daemon: container box1 is not running)",
+      });
+      expect(state.broken).toBeUndefined();
+      expect(await box.readText(at("a.txt"))).toBe("x");
+    });
+
+    it("stops a copy out whose host file fails part way while the raw program is still sending, through the runner itself", async () => {
+      const { root, store, at } = await project({});
+      // More than one stream chunk, by Node's own chunk size, so the raw program is still sending when the host fails.
+      const probe = createReadStream(import.meta.filename);
+      const chunk = probe.readableHighWaterMark;
+      probe.destroy();
+      await writeFile(at("big.bin"), Buffer.alloc(chunk * 4 + 1, 7));
+      // A stand-in disk that fills up after the copy's first write, as tests/exec/local.test.ts makes one.
+      const h = await open(path.join(store, "probe"), "w");
+      const proto = Object.getPrototypeOf(h) as { write: (...args: unknown[]) => Promise<unknown>; writev: (...args: unknown[]) => Promise<unknown> };
+      await h.close();
+      await unlink(path.join(store, "probe"));
+      const { write, writev } = proto;
+      let writes = 0;
+      const full = (real: (...args: unknown[]) => Promise<unknown>) =>
+        function (this: unknown, ...args: unknown[]) {
+          return ++writes > 1 ? Promise.reject(enospc()) : real.apply(this, args);
+        };
+      const spies = [vi.spyOn(proto, "write").mockImplementation(full(write)), vi.spyOn(proto, "writev").mockImplementation(full(writev))];
+      onTestFinished(() => spies.forEach((s) => s.mockRestore()));
+      const fake = standIn();
+      const box = new BoxWorkspace("box1", fake.run, root);
+      await expect(box.copyOut(at("big.bin"), path.join(store, "copy"))).rejects.toMatchObject({ code: "ENOSPC" });
+      spies.forEach((s) => s.mockRestore());
+      expect(writes).toBeGreaterThan(1);
+      expect(kills(fake.calls, groupOf(fake.raws()[0]!.args))).toHaveLength(1);
+      expect(await readdir(store)).toEqual([]);
+      expect(await box.readText(at("big.bin"))).toHaveLength(chunk * 4 + 1);
+    });
   });
 
   it("switches the box off when the runner says Docker failed, as today", async () => {
@@ -540,7 +626,7 @@ describe("the box's exact-byte jobs alone", () => {
     const [out, into] = fake.raws();
     // The copy out: nothing in, exactly the file's bytes out; which way and which file only among its arguments.
     expect(out!.input).toBeUndefined();
-    expect(out!.sent).toBeUndefined();
+    expect(out!.sent).toEqual(Buffer.alloc(0));
     expect(out!.got).toEqual(body);
     expect(out!.args.slice(out!.args.indexOf(RAW) + 1)).toEqual(["out", at("a.txt")]);
     // The swap in: exactly the copy's bytes came down the pipe, sent from the host file, never as a buffer of its own.

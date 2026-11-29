@@ -471,8 +471,9 @@ export async function inGroup(
 // inGroup's twin for the raw-byte program (release 9 plan, step 10, Q19 (a)): `node -e <program> <args...>` in a group of
 // its own, as inGroup runs a command, with Esc's kill the same; its instructions only among its arguments, `from`'s bytes
 // alone on its stdin and its stdout alone into `to` (docker.ts). Its answer adds `host`, the host's file failing
-// (HostFileError), the system's error. inGroup and its answer are left as they were, so the shell's caller, which reads
-// the exit code after "unreached" and "cancelled" alone, is never handed it.
+// (HostFileError), the system's error, given once the program in the box has been sent the group kill. inGroup and its
+// answer are left as they were, so the shell's caller, which reads the exit code after "unreached" and "cancelled"
+// alone, is never handed it.
 export async function rawInGroup(
   run: DockerRun,
   id: string,
@@ -498,7 +499,15 @@ export async function rawInGroup(
       const unreached = await kill;
       return unreached !== undefined ? { unreached: `The stop could not reach the box (${unreached})` } : { cancelled: true };
     }
-    if (err instanceof HostFileError) return { host: err.error };
+    if (err instanceof HostFileError) {
+      // The runner ended only the docker exec client; the program in the box is stopped too, with the stop's own
+      // group kill, waited for (step 10's review, round 2, the user's choice). A kill that cannot reach the box is
+      // said in the job's error, in the stop's words, and the box is left on: the host's file failed, not the box.
+      const unreached = await killInBox(run, id, group);
+      if (unreached === undefined) return { host: err.error };
+      const said = err.error.message;
+      return { host: Object.assign(new Error(`${said}${said.endsWith(".") ? "" : "."} The stop could not reach the box (${unreached})`), { code: err.error.code }) };
+    }
     return { unreached: (err as Error).message };
   } finally {
     signal?.removeEventListener("abort", onAbort);
