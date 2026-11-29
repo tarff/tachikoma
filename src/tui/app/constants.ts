@@ -76,6 +76,8 @@ export const SESSION_WORDS = {
   unsaved: (command: string) => `${command} needs this session saved, and saving it stopped.`,
   closes: "close", // a plain verb, as every hint's since the TUI design pass's Task 11 (audit 8)
 };
+// Rewinding's words, the window's among them, held in core (release 9 plan, step 1).
+export { REWIND_WORDS } from "../../core/rewindWords.js";
 // Release 8a plan, Task 8's words, approved by the user on 2026-11-06: the `/` menu's note, and a file that cannot be
 // written for another reason than being there already.
 export const EXPORT_WORDS = {
