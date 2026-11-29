@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { type BigIntStats, realpathSync } from "node:fs";
+import { type BigIntStats, type Dirent, realpathSync } from "node:fs";
 import { type FileHandle, lstat, mkdir, open, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable } from "node:stream";
@@ -193,14 +193,16 @@ export class LocalWorkspace implements Workspace {
     const abs = path.resolve(given);
     const w = await walk(this.root, abs);
     if (w.kind === "link" || w.kind === "other") return w;
-    if (w.kind === "missing") return { kind: "absent", real: realOf(path.dirname(w.folder), abs) };
+    if (w.kind === "missing") return { kind: "absent", real: realOf(path.dirname(w.folder), w.path) };
     const folder = await idOf(w.folder);
-    const real = realOf(w.folder, abs);
+    // The file as its folder lists it (walk), from here on.
+    const file = path.join(w.folder, w.name);
+    const real = realOf(w.folder, file);
     if (w.entry === undefined) return { kind: "absent", real, folder };
-    if (w.entry !== "file") return { kind: w.entry === "link" ? "link" : "other", at: abs };
-    const seen = await opened(abs);
+    if (w.entry !== "file") return { kind: w.entry === "link" ? "link" : "other", at: file };
+    const seen = await opened(file);
     // Replaced by something else between the walk and the open.
-    if (!seen) return { kind: "other", at: abs };
+    if (!seen) return { kind: "other", at: file };
     try {
       return seenFile(real, folder, seen.st, await streamed(seen.handle));
     } finally {
@@ -215,13 +217,14 @@ export class LocalWorkspace implements Workspace {
     const abs = path.resolve(given);
     const w = await walk(this.root, abs);
     if (w.kind === "link" || w.kind === "other") return { kind: "skipped", why: w.kind, at: w.at };
-    if (w.kind === "missing") return expect ? { kind: "skipped", why: "folder" } : { kind: "absent", real: realOf(path.dirname(w.folder), abs) };
+    if (w.kind === "missing") return expect ? { kind: "skipped", why: "folder" } : { kind: "absent", real: realOf(path.dirname(w.folder), w.path) };
     const folder = await idOf(w.folder);
     if (expect && folder !== expect.folder) return { kind: "skipped", why: "folder" };
-    const real = realOf(w.folder, abs);
+    const file = path.join(w.folder, w.name);
+    const real = realOf(w.folder, file);
     if (w.entry === undefined) return { kind: "absent", real, folder };
-    if (w.entry !== "file") return { kind: "skipped", why: w.entry === "link" ? "link" : "other", at: abs };
-    const seen = await opened(abs);
+    if (w.entry !== "file") return { kind: "skipped", why: w.entry === "link" ? "link" : "other", at: file };
+    const seen = await opened(file);
     if (!seen) return { kind: "skipped", why: "replaced" };
     try {
       if (expect && id(seen.st) !== expect.file) return { kind: "skipped", why: "replaced" };
@@ -286,13 +289,16 @@ export class LocalWorkspace implements Workspace {
         if (sha256 !== bytes.sha256) return { kind: "skipped", why: "staged" };
       }
       await step?.("staged");
-      const last = await judge(await walk(this.root, abs), expect, was.folder, true);
+      const again = await walk(this.root, abs);
+      const last = await judge(again, expect, was.folder, true);
       if (last.kind === "skipped") return last;
       await step?.("checked");
+      // The target as its folder lists it, so the rename keeps the listed name (step 11's review, round 2).
+      const target = again.kind === "here" ? path.join(again.folder, again.name) : abs;
       if (staged) {
-        await rename(staged, abs);
+        await rename(staged, target);
         staged = undefined;
-      } else if (last.present) await unlink(abs);
+      } else if (last.present) await unlink(target);
       done = true;
       return { kind: "done" };
     } finally {
@@ -332,12 +338,13 @@ const realOf = (folder: string, abs: string) => path.join(realpathSync.native(fo
 type Entry = "file" | "folder" | "link" | "other";
 // A folder a swap's walk made, and its identity.
 type Made = { folder: string; id: string };
-// What a walk finds. `missing`: a folder on the way is not there, `folder` the first one, whose own folder is. `here`: the file's own folder,
-// with no link on its way, and what its entry for the file is, none when there is none.
+// What a walk finds. `missing`: a folder on the way is not there, `folder` the first one, whose own folder is, and
+// `path` the whole path with each part found named as its folder lists it. `here`: the file's own folder, with no link
+// on its way, the file's name as that folder lists it, and what its entry for the file is, none when there is none.
 type Walked =
   | { kind: "link"; at: string }
   | { kind: "other"; at: string }
-  | { kind: "missing"; folder: string }
+  | { kind: "missing"; folder: string; path: string }
   | { kind: "here"; folder: string; name: string; entry?: Entry };
 
 // The path walked one part at a time from the root, or from the drive's root for a path outside it, each part judged by
@@ -350,12 +357,12 @@ async function walk(root: string, abs: string, make?: Made[]): Promise<Walked> {
   if (parts.length === 0) return { kind: "other", at: abs };
   let folder = start;
   for (const [i, name] of parts.entries()) {
-    let entry = await entryOf(folder, name);
-    if (i === parts.length - 1) return { kind: "here", folder, name, entry };
-    const at = path.join(folder, name);
+    let found = await entryOf(folder, name);
+    if (i === parts.length - 1) return { kind: "here", folder, name: found?.name ?? name, entry: found?.entry };
     let ours = false;
-    if (entry === undefined) {
-      if (!make) return { kind: "missing", folder: at };
+    if (found === undefined) {
+      const at = path.join(folder, name);
+      if (!make) return { kind: "missing", folder: at, path: path.join(at, ...parts.slice(i + 1)) };
       ours = await mkdir(at).then(
         () => true,
         (err: NodeJS.ErrnoException) => {
@@ -363,8 +370,10 @@ async function walk(root: string, abs: string, make?: Made[]): Promise<Walked> {
           return false;
         },
       );
-      entry = await entryOf(folder, name);
+      found = await entryOf(folder, name);
     }
+    const entry = found?.entry;
+    const at = path.join(folder, found?.name ?? name);
     if (entry === "link") return { kind: "link", at };
     if (entry !== "folder") return { kind: "other", at };
     if (ours) make!.push({ folder: at, id: await idOf(at) });
@@ -379,7 +388,7 @@ async function walk(root: string, abs: string, make?: Made[]): Promise<Walked> {
 async function unmake(made: Made[]): Promise<void> {
   for (const m of [...made].reverse()) {
     try {
-      if ((await entryOf(path.dirname(m.folder), path.basename(m.folder))) !== "folder" || (await idOf(m.folder)) !== m.id) return;
+      if ((await entryOf(path.dirname(m.folder), path.basename(m.folder)))?.entry !== "folder" || (await idOf(m.folder)) !== m.id) return;
       await rmdir(m.folder);
     } catch {
       return;
@@ -387,12 +396,26 @@ async function unmake(made: Made[]): Promise<void> {
   }
 }
 
-// The folder's entry named exactly `name`. None is listed but something is there (a short name, another letter case):
-// it is never taken for nothing there.
-async function entryOf(folder: string, name: string): Promise<Entry | undefined> {
-  const e = (await readdir(folder, { withFileTypes: true })).find((d) => d.name === name);
-  if (e) return e.isSymbolicLink() ? "link" : e.isDirectory() ? "folder" : e.isFile() ? "file" : "other";
-  return (await stat(path.join(folder, name)).catch(gone)) ? "other" : undefined;
+// The folder's entry for `name`, judged by its type as the folder lists it, and its name there. One listed exactly is
+// that one. None is listed but something is there (another letter case, a short name): the one listed entry that is
+// that same thing, by identity, named as the folder lists it, so a file is known by one name whatever spelling reached
+// it (step 11's review, round 2, the user's choice). The identities are lstat's, which reads an entry itself (on
+// Windows it follows a junction to a drive named by its ID, sessions.ts, for the name given and the listed one alike);
+// only the type, the listed entry's, says what it is. Something no one entry is (two listed names of one file) is
+// "other", never nothing there.
+async function entryOf(folder: string, name: string): Promise<{ entry: Entry; name: string } | undefined> {
+  const listed = await readdir(folder, { withFileTypes: true });
+  const typeOf = (e: Dirent): Entry => (e.isSymbolicLink() ? "link" : e.isDirectory() ? "folder" : e.isFile() ? "file" : "other");
+  const e = listed.find((d) => d.name === name);
+  if (e) return { entry: typeOf(e), name };
+  const there = await lstat(path.join(folder, name), { bigint: true }).catch(gone);
+  if (!there) return undefined;
+  const same: Dirent[] = [];
+  for (const d of listed) {
+    const st = await lstat(path.join(folder, d.name), { bigint: true }).catch(gone);
+    if (st && id(st) === id(there)) same.push(d);
+  }
+  return same.length === 1 ? { entry: typeOf(same[0]!), name: same[0]!.name } : { entry: "other", name };
 }
 
 // The file at `file`, which a walk found plain, opened, and its stats, the handle's own; none when what was opened is

@@ -131,7 +131,7 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
   // (boxWorkspace.ts, RAW): the walk and every check are here. Each tidies its path once, as local.ts's do.
   const fsp = fs.promises;
   type Entry = "file" | "folder" | "link" | "other";
-  type Walked = { kind: "link"; at: string } | { kind: "other"; at: string } | { kind: "missing"; folder: string } | { kind: "here"; folder: string; name: string; entry?: Entry };
+  type Walked = { kind: "link"; at: string } | { kind: "other"; at: string } | { kind: "missing"; folder: string; path: string } | { kind: "here"; folder: string; name: string; entry?: Entry };
   const id = (st: import("node:fs").BigIntStats) => `${st.dev}:${st.ino}`;
   const idOf = async (p: string) => id(await fsp.stat(p, { bigint: true }));
   const realOf = (folder: string, abs: string) => path.join(fs.realpathSync.native(folder), path.relative(folder, abs));
@@ -140,10 +140,21 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     throw err;
   };
   const leftover = (name: string) => `${name}.tachikoma-restore.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  const entryOf = async (folder: string, name: string): Promise<Entry | undefined> => {
-    const e = (await fsp.readdir(folder, { withFileTypes: true })).find((d) => d.name === name);
-    if (e) return e.isSymbolicLink() ? "link" : e.isDirectory() ? "folder" : e.isFile() ? "file" : "other";
-    return (await fsp.stat(path.join(folder, name)).catch(gone)) ? "other" : undefined;
+  // local.ts's entryOf: a name not listed exactly, where something is there, is the one listed entry that is that same
+  // thing, by lstat's identity, named as the folder lists it (step 11's review, round 2); else "other", never nothing.
+  const entryOf = async (folder: string, name: string): Promise<{ entry: Entry; name: string } | undefined> => {
+    const listed = await fsp.readdir(folder, { withFileTypes: true });
+    const typeOf = (e: import("node:fs").Dirent): Entry => (e.isSymbolicLink() ? "link" : e.isDirectory() ? "folder" : e.isFile() ? "file" : "other");
+    const e = listed.find((d) => d.name === name);
+    if (e) return { entry: typeOf(e), name };
+    const there = await fsp.lstat(path.join(folder, name), { bigint: true }).catch(gone);
+    if (!there) return undefined;
+    const same: import("node:fs").Dirent[] = [];
+    for (const d of listed) {
+      const st = await fsp.lstat(path.join(folder, d.name), { bigint: true }).catch(gone);
+      if (st && id(st) === id(there)) same.push(d);
+    }
+    return same.length === 1 ? { entry: typeOf(same[0]!), name: same[0]!.name } : { entry: "other", name };
   };
   // local.ts's walk, from the root only.
   const walkTo = async (abs: string, make?: Made[]): Promise<Walked> => {
@@ -152,12 +163,12 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     if (parts.length === 0) return { kind: "other", at: abs };
     let folder = root;
     for (const [i, name] of parts.entries()) {
-      let entry = await entryOf(folder, name);
-      if (i === parts.length - 1) return { kind: "here", folder, name, entry };
-      const at = path.join(folder, name);
+      let found = await entryOf(folder, name);
+      if (i === parts.length - 1) return { kind: "here", folder, name: found?.name ?? name, entry: found?.entry };
       let ours = false;
-      if (entry === undefined) {
-        if (!make) return { kind: "missing", folder: at };
+      if (found === undefined) {
+        const at = path.join(folder, name);
+        if (!make) return { kind: "missing", folder: at, path: path.join(at, ...parts.slice(i + 1)) };
         ours = await fsp.mkdir(at).then(
           () => true,
           (err: NodeJS.ErrnoException) => {
@@ -165,8 +176,10 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
             return false;
           },
         );
-        entry = await entryOf(folder, name);
+        found = await entryOf(folder, name);
       }
+      const entry = found?.entry;
+      const at = path.join(folder, found?.name ?? name);
       if (entry === "link") return { kind: "link", at };
       if (entry !== "folder") return { kind: "other", at };
       if (ours) make!.push({ folder: at, id: await idOf(at) });
@@ -177,7 +190,7 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
   const unmake = async (made: Made[]): Promise<void> => {
     for (const m of [...made].reverse()) {
       try {
-        if ((await entryOf(path.dirname(m.folder), path.basename(m.folder))) !== "folder" || (await idOf(m.folder)) !== m.id) return;
+        if ((await entryOf(path.dirname(m.folder), path.basename(m.folder)))?.entry !== "folder" || (await idOf(m.folder)) !== m.id) return;
         await fsp.rmdir(m.folder);
       } catch {
         return;
@@ -242,13 +255,14 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     const abs = path.resolve(given);
     const w = await walkTo(abs);
     if (w.kind === "link" || w.kind === "other") return w;
-    if (w.kind === "missing") return { kind: "absent", real: realOf(path.dirname(w.folder), abs) };
+    if (w.kind === "missing") return { kind: "absent", real: realOf(path.dirname(w.folder), w.path) };
     const folder = await idOf(w.folder);
-    const real = realOf(w.folder, abs);
+    const file = path.join(w.folder, w.name); // as its folder lists it, from here on
+    const real = realOf(w.folder, file);
     if (w.entry === undefined) return { kind: "absent", real, folder };
-    if (w.entry !== "file") return { kind: w.entry === "link" ? "link" : "other", at: abs };
-    const seen = await opened(abs);
-    if (!seen) return { kind: "other", at: abs };
+    if (w.entry !== "file") return { kind: w.entry === "link" ? "link" : "other", at: file };
+    const seen = await opened(file);
+    if (!seen) return { kind: "other", at: file };
     try {
       return seenFile(real, folder, seen.st, await streamed(seen.handle));
     } finally {
@@ -262,18 +276,20 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     const abs = path.resolve(given);
     const w = await walkTo(abs);
     if (w.kind === "link" || w.kind === "other") return { kind: "skipped", why: w.kind, at: w.at };
-    if (w.kind === "missing") return expect ? { kind: "skipped", why: "folder" } : { kind: "absent", real: realOf(path.dirname(w.folder), abs) };
+    if (w.kind === "missing") return expect ? { kind: "skipped", why: "folder" } : { kind: "absent", real: realOf(path.dirname(w.folder), w.path) };
     const folder = await idOf(w.folder);
     if (expect && folder !== expect.folder) return { kind: "skipped", why: "folder" };
-    const real = realOf(w.folder, abs);
+    // As its folder lists it, which the raw program then opens.
+    const listed = path.join(w.folder, w.name);
+    const real = realOf(w.folder, listed);
     if (w.entry === undefined) return { kind: "absent", real, folder };
-    if (w.entry !== "file") return { kind: "skipped", why: w.entry === "link" ? "link" : "other", at: abs };
-    const seen = await opened(abs);
+    if (w.entry !== "file") return { kind: "skipped", why: w.entry === "link" ? "link" : "other", at: listed };
+    const seen = await opened(listed);
     if (!seen) return { kind: "skipped", why: "replaced" };
     try {
       if (expect && id(seen.st) !== expect.file) return { kind: "skipped", why: "replaced" };
       const { file, names, mode } = seenFile(real, folder, seen.st, "") as Extract<Seen, { kind: "file" }>;
-      return { kind: "open", abs, real, folder, file, names, mode };
+      return { kind: "open", abs: listed, real, folder, file, names, mode };
     } finally {
       await seen.handle.close();
     }
@@ -323,10 +339,13 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
           await seen.handle.close();
         }
       }
-      const last = await judge(await walkTo(r.path), r.expect, r.folder, true);
+      const again = await walkTo(r.path);
+      const last = await judge(again, r.expect, r.folder, true);
       if (last.kind === "skipped") return last;
-      if (r.staged) await fsp.rename(r.staged.path, r.path);
-      else if (last.present) await fsp.unlink(r.path);
+      // The target as its folder lists it, so the rename keeps the listed name (step 11's review, round 2).
+      const target = again.kind === "here" ? path.join(again.folder, again.name) : r.path;
+      if (r.staged) await fsp.rename(r.staged.path, target);
+      else if (last.present) await fsp.unlink(target);
       done = true;
       return { kind: "done" };
     } finally {

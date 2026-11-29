@@ -23,11 +23,11 @@ const COPY_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 // A file's first change under a prompt holds its copy, or notes that it did not exist, or that its copy failed.
 type Copy = { name: string; sha256: string; mode: number } | "absent" | "failed";
-// The rows, each about one file (`path`, as the file tools resolved it) in one place: a change announced before the
-// write, its fingerprint after it, a write that never began (which takes the announcement back), and a restore's
-// result (`sha256` null: no file is there).
+// The rows, each about one file (`path`, its key: its real place, before) in one place: a change announced before the
+// write (`abs`: the path the file tool gave), its fingerprint after it, a write that never began (which takes the
+// announcement back), and a restore's result (`sha256` null: no file is there).
 type Row =
-  | { t: "about"; id: string; n: number; place: string; path: string; copy?: Copy }
+  | { t: "about"; id: string; n: number; place: string; path: string; abs: string; copy?: Copy }
   | { t: "ended"; id: string; place: string; path: string; sha256: string }
   | { t: "never"; id: string; place: string; path: string }
   | { t: "restored"; place: string; path: string; sha256: string | null };
@@ -89,24 +89,33 @@ export class Checkpoints {
   // row names is removed again. Never throws: a failed copy or row is said in the answer, and the edit goes ahead. The
   // path is kept as the file tool gave it; only a host path is tidied, as the box's are not the host's (on Windows
   // path.resolve makes /work/a.txt C:\work\a.txt: step 11's review).
+  //
+  // Each file is keyed by its real place as the workspace finds it, each part named as its folder lists it, so a file
+  // reached by two spellings (another letter case, a short name) is one file with one first copy under a prompt (step
+  // 11's review, round 2, the user's choice). A spelling seen already under the prompt names its key at once; any other
+  // is keyed by what the copy found, or, when the copy found no file, by a look; failing both, by the path given.
   async before(folder: string, n: number, given: string): Promise<Announced> {
     const abs = this.workspace instanceof LocalWorkspace ? path.resolve(given) : given;
     const dir = path.join(folder, CHECKPOINTS);
     const { rows } = rowsOf(dir);
     const id = randomUUID();
-    const first = !counted(rows).some((r) => r.copy !== undefined && r.n === n && r.place === this.place && r.path === abs);
+    const firsts = counted(rows).filter((r) => r.copy !== undefined && r.n === n && r.place === this.place);
+    let file = firsts.find((r) => r.abs === abs || r.path === abs)?.path;
     let copy: Copy | undefined;
     let name: string | undefined;
     let failed: Announced["failed"];
-    if (first) {
+    if (file === undefined) {
       try {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         prune(dir, rows, n);
         name = randomUUID();
         const seen = await this.workspace.copyOut(abs, path.join(dir, name));
-        if (seen.kind === "file") copy = { name, sha256: seen.sha256, mode: seen.mode };
-        else {
+        if (seen.kind === "file") {
+          file = seen.real;
+          copy = { name, sha256: seen.sha256, mode: seen.mode };
+        } else {
           name = undefined;
+          if (seen.kind === "absent") file = seen.real;
           copy = seen.kind === "absent" ? "absent" : "failed";
           if (seen.kind === "skipped") failed = seen;
         }
@@ -115,13 +124,22 @@ export class Checkpoints {
         copy = "failed";
         failed = { error: errorText(err) };
       }
+      file ??= await this.workspace.look(abs).then(
+        (l) => (l.kind === "file" || l.kind === "absent" ? l.real : abs),
+        () => abs,
+      );
+      // Another spelling of a file already changed under this prompt: not its first change.
+      if (firsts.some((r) => r.path === file)) {
+        drop(dir, name);
+        [name, copy, failed] = [undefined, undefined, undefined];
+      }
     }
-    const unwritten = append(dir, { t: "about", id, n, place: this.place, path: abs, ...(copy !== undefined && { copy }) });
+    const unwritten = append(dir, { t: "about", id, n, place: this.place, path: file, abs, ...(copy !== undefined && { copy }) });
     if (unwritten !== null) {
       drop(dir, name);
-      return { change: { id, path: abs }, unwritten, ...(failed && { failed }) };
+      return { change: { id, path: file }, unwritten, ...(failed && { failed }) };
     }
-    return { change: { id, path: abs, ...(name !== undefined && { copy: name }) }, ...(failed && { failed }) };
+    return { change: { id, path: file, ...(name !== undefined && { copy: name }) }, ...(failed && { failed }) };
   }
 
   // After a write that worked: the fingerprint of the bytes written, which makes the file trusted again. A write that
@@ -212,10 +230,12 @@ export class Checkpoints {
         const branch = unread === undefined && !file && lines.every((e) => e.branch);
         // The reason is the latest plain marker's: a list that cannot be read now; else the marker file, written only
         // once a marker line could not be, unless a later line came after a newer prompt than it names; else the last
-        // plain line.
+        // plain line. One of these with no reason, or a blank one, gives way to the next that applies (step 11's
+        // review, round 2, the user's choice); with none, the line without brackets is said.
         const plain = lines.filter((e) => !e.branch).at(-1);
-        const reason =
-          unread ?? (file && (plain === undefined || newestBefore(plain.at) <= marked.n) ? marked.reason : plain?.reason);
+        const fileFirst = file && (plain === undefined || newestBefore(plain.at) <= marked.n);
+        const reasons = fileFirst ? [unread, marked?.reason, plain?.reason] : [unread, plain?.reason, file ? marked?.reason : undefined];
+        const reason = reasons.find((r) => r !== undefined && r !== "");
         return { why: "incomplete", branch, ...(reason !== undefined && { reason }) };
       },
       // The different files changed from the prompt on, in any place; none for a prompt not among the 100 most recent.
@@ -276,7 +296,7 @@ function valid(r: unknown): r is Row {
   if (typeof o.id !== "string") return false;
   if (o.t === "ended") return sha(o.sha256);
   if (o.t === "never") return true;
-  if (o.t !== "about" || !Number.isSafeInteger(o.n)) return false;
+  if (o.t !== "about" || !Number.isSafeInteger(o.n) || typeof o.abs !== "string") return false;
   const c = o.copy as Record<string, unknown> | string | undefined | null;
   if (c === undefined || c === "absent" || c === "failed") return true;
   return typeof c === "object" && c !== null && typeof c.name === "string" && COPY_NAME.test(c.name) && sha(c.sha256) && Number.isSafeInteger(c.mode);

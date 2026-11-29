@@ -385,6 +385,37 @@ describe("the box's exact-byte jobs give the host's answers (release 9 plan, ste
       ];
     });
   });
+
+  // Step 11's review, round 2 (the user's choice): a name in another letter case is the file its folder lists, found by
+  // its identity, in the box as on the host.
+  it("finds a file named in another letter case as the one its folder lists, and copies, swaps and deletes it under that name", async (ctx) => {
+    const probe = await project({ "a.txt": "x" });
+    if (!existsSync(probe.at("A.TXT"))) ctx.skip("this machine's temporary folder minds letter case, so the two names are two files");
+    const got = await same({ "src/a.txt": "one", "two/b.txt": "b" }, async ({ store, at }, ws) => {
+      const given = at("SRC/A.TXT");
+      const looked = await ws.look(given);
+      const copy = path.join(store, "copy");
+      const copied = await ws.copyOut(given, copy);
+      const { expect: e } = await lookFile(ws, given);
+      const swapped = await ws.swapIn(given, await copyOf(store, "new", "two"), e);
+      const after = [await readdir(at("src")), await readFile(at("src/a.txt"), "utf8")];
+      const { expect: e2 } = await lookFile(ws, given);
+      const deleted = await ws.swapIn(given, undefined, e2);
+      // Two names of one file: no one listed entry is it, so the other spelling is something, never nothing.
+      linkSync(at("two/b.txt"), at("two/c.txt"));
+      return [looked, copied, await readFile(copy, "utf8"), swapped, after, deleted, await readdir(at("src")), await ws.look(at("two/B.TXT"))];
+    });
+    expect(got).toMatchObject([
+      { kind: "file", real: path.join("<root>", "src", "a.txt") },
+      { kind: "file", real: path.join("<root>", "src", "a.txt") },
+      "one",
+      { kind: "done" },
+      [["a.txt"], "two"],
+      { kind: "done" },
+      [],
+      { kind: "other", at: path.join("<root>", "two", "B.TXT") },
+    ]);
+  });
 });
 
 describe("the box's exact-byte jobs alone", () => {

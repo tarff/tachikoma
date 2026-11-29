@@ -6,7 +6,7 @@ import { describe, expect, it, onTestFinished, type TestContext, vi } from "vite
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { system32 } from "../../src/exec/env.js";
 import { LocalExecutor, LocalWorkspace, shellFor } from "../../src/exec/local.js";
-import { tempContext, tempDir } from "../helpers.js";
+import { shortName, tempContext, tempDir } from "../helpers.js";
 
 const alive = (pid: number) => {
   try {
@@ -633,6 +633,63 @@ describe("LocalWorkspace's exact-byte jobs", () => {
     await writeFile(path.join(store, "taken"), "someone's");
     await expect(ws.copyOut(at("a.txt"), path.join(store, "taken"))).rejects.toMatchObject({ code: "EEXIST" });
     expect(await readFile(path.join(store, "taken"), "utf8")).toBe("someone's");
+  });
+
+  // Step 11's review, round 2 (the user's choice): a name its folder does not list exactly, where something is there
+  // (another letter case, a short name), is the one listed entry that is that same thing, by its identity, named as the
+  // folder lists it; never nothing, and still judged by the listed entry's type.
+  describe("a name the folder lists another way", () => {
+    it("finds a file named in another letter case, on the way and at the file, and copies, swaps and deletes it under its listed name", async (ctx) => {
+      const { root, store, at, ws } = await project({ "src/a.txt": "one" });
+      if (!existsSync(at("SRC/A.TXT"))) ctx.skip("this machine's temporary folder minds letter case, so the two names are two files");
+      const real = realpathSync.native(root);
+      const given = at("SRC/A.TXT");
+      expect(await ws.look(given)).toMatchObject({ kind: "file", real: path.join(real, "src", "a.txt"), sha256: sha("one") });
+      expect(await ws.look(at("SRC/none.txt"))).toMatchObject({ kind: "absent", real: path.join(real, "src", "none.txt") });
+      expect(await ws.look(at("SRC/new/none.txt"))).toEqual({ kind: "absent", real: path.join(real, "src", "new", "none.txt") });
+      const copy = path.join(store, "copy");
+      expect(await ws.copyOut(given, copy)).toMatchObject({ kind: "file", real: path.join(real, "src", "a.txt") });
+      expect(await readFile(copy, "utf8")).toBe("one");
+      const seen = await ws.look(given);
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      const expected = { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } };
+      expect(await ws.swapIn(given, await copyOf(store, "new", "two"), expected)).toEqual({ kind: "done" });
+      expect([await readdir(root), await readdir(at("src")), await readFile(at("src/a.txt"), "utf8")]).toEqual([["src"], ["a.txt"], "two"]);
+      const now = await ws.look(given);
+      if (now.kind !== "file") throw new Error(`expected a file, got ${now.kind}`);
+      expect(await ws.swapIn(given, undefined, { folder: now.folder, file: { id: now.file, sha256: now.sha256 } })).toEqual({ kind: "done" });
+      expect(await readdir(at("src"))).toEqual([]);
+    });
+
+    it("takes a name for something there, not nothing, when two listed names are that same file", async (ctx) => {
+      const { store, at, ws } = await project({ "a.txt": "one" });
+      linkSync(at("a.txt"), at("b.txt"));
+      if (!existsSync(at("A.TXT"))) ctx.skip("this machine's temporary folder minds letter case, so the name is not there");
+      expect(await ws.look(at("A.TXT"))).toEqual({ kind: "other", at: at("A.TXT") });
+      expect(await ws.copyOut(at("A.TXT"), path.join(store, "copy"))).toEqual({ kind: "skipped", why: "other", at: at("A.TXT") });
+      expect(await ws.swapIn(at("A.TXT"), await copyOf(store, "new", "two"), {})).toEqual({ kind: "skipped", why: "other", at: at("A.TXT") });
+      expect([await readFile(at("a.txt"), "utf8"), existsSync(path.join(store, "copy"))]).toEqual(["one", false]);
+    });
+
+    it("judges a link named in another letter case as the link its folder lists, never following it", async (ctx) => {
+      const { root, store, at, ws } = await project({ "real/b.txt": "far" });
+      await folderLink(ctx, at("real"), at("through"));
+      if (!existsSync(at("THROUGH"))) ctx.skip("this machine's temporary folder minds letter case, so the name is not there");
+      expect(await ws.look(at("THROUGH/b.txt"))).toEqual({ kind: "link", at: path.join(root, "through") });
+      expect(await ws.swapIn(at("THROUGH/b.txt"), await copyOf(store, "new", "new"), {})).toEqual({ kind: "skipped", why: "link", at: path.join(root, "through") });
+      expect(await readFile(at("real/b.txt"), "utf8")).toBe("far");
+    });
+
+    it("finds a folder named by its short name as the folder it names", async (ctx) => {
+      const { root, at, ws } = await project({ "a long folder name/a.txt": "one" });
+      const short = shortName(root, "a long folder name");
+      if (short === undefined) ctx.skip("this system or volume makes no short names");
+      expect(await ws.look(path.join(root, short!, "a.txt"))).toMatchObject({
+        kind: "file",
+        real: path.join(realpathSync.native(root), "a long folder name", "a.txt"),
+        file: await idOf(at("a long folder name/a.txt")),
+      });
+    });
   });
 
   // Permission bits mean nothing on Windows (release 9 plan, section 7): these run on Linux and macOS only.

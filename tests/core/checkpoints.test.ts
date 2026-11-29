@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
@@ -19,12 +19,23 @@ class Failing extends LocalWorkspace {
   }
 }
 
-// A project and a session's own folder, both in the test's own folder.
+// One whose first copy fails, and the others are made.
+class FailingOnce extends LocalWorkspace {
+  #failed = false;
+  override async copyOut(abs: string, to: string, expect?: { folder: string; file: string }) {
+    if (this.#failed) return super.copyOut(abs, to, expect);
+    this.#failed = true;
+    throw new Error("disk full");
+  }
+}
+
+// A project and a session's own folder, both in the test's own folder. The project is named by its real place, as the
+// store keys a file by the real place the workspace gives (step 11's review, round 2), so `at` names each key.
 function setup() {
   const top = tempDir("tachi-ckpt-");
-  const root = path.join(top, "project");
   const folder = path.join(top, "sessions", "s1");
-  mkdirSync(root, { recursive: true });
+  mkdirSync(path.join(top, "project"), { recursive: true });
+  const root = realpathSync.native(path.join(top, "project"));
   const ws = new LocalWorkspace(root);
   const at = (name: string) => path.join(root, name);
   const kept = path.join(folder, CHECKPOINTS);
@@ -245,6 +256,64 @@ describe("the store of file copies", () => {
     writeFileSync(path.join(folder, INCOMPLETE), '4\n"cut');
     expect(refused(4)).toStrictEqual({ why: "incomplete", branch: false });
     expect(refused(5)).toBeUndefined();
+  });
+
+  // Step 11's review, round 2 (the user's choice): a marker file that applies with no reason of its own gives the
+  // latest plain line's that applies.
+  it("gives the latest plain marker line's reason when the marker file that applies holds none", async () => {
+    const { folder, ws } = setup();
+    const store = new Checkpoints(ws, "A");
+    const incomplete = [{ at: after(2), branch: false, reason: "disk full" }];
+    const refused = (n: number) => store.open(folder, { accepted: all("A", 3), incomplete }).refused(n);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, INCOMPLETE), "1"); // cut short: it names every prompt
+    expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "disk full" });
+    writeFileSync(path.join(folder, INCOMPLETE), "2\n"); // the older form, its number alone, which wins the tie
+    expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "disk full" });
+  });
+
+  // Step 11's review, round 2 (the user's choice): a blank reason is none, so the line without brackets is said.
+  it("counts a blank reason as none", async () => {
+    const { folder, ws } = setup();
+    const store = new Checkpoints(ws, "A");
+    const refused = (incomplete: { at: number; branch: boolean; reason?: string }[]) =>
+      store.open(folder, { accepted: all("A", 3), incomplete }).refused(1);
+    expect(refused([{ at: after(2), branch: false, reason: "" }])).toStrictEqual({ why: "incomplete", branch: false });
+    store.mark(folder, 2, "");
+    expect(refused([{ at: after(1), branch: false, reason: "disk full" }])).toEqual({ why: "incomplete", branch: false, reason: "disk full" });
+    expect(refused([])).toStrictEqual({ why: "incomplete", branch: false });
+  });
+
+  // Step 11's review, round 2 (the user's choice): a file named in another letter case is the file the folder lists
+  // (by its identity), so one prompt keeps one first copy of it, whichever spelling came first.
+  it.for([
+    ["the other spelling first", "A.TXT", "a.txt"],
+    ["the listed spelling first", "a.txt", "A.TXT"],
+  ])("keeps one first copy of a file written in two letter cases under one prompt, %s", async ([, first, second], ctx) => {
+    const { folder, ws, at, copies } = setup();
+    writeFileSync(at("a.txt"), "v0");
+    if (!existsSync(at("A.TXT"))) ctx.skip("this machine's temporary folder minds letter case, so the two names are two files");
+    const store = new Checkpoints(ws, "A");
+    await write(store, folder, 1, at(first!), "v1");
+    await write(store, folder, 1, at(second!), "v2");
+    expect(copies()).toHaveLength(1);
+    expect(readdirSync(path.dirname(at("a.txt")))).toEqual(["a.txt"]);
+    const k = store.open(folder, { accepted: all("A", 1), incomplete: [] });
+    expect(k.count(1)).toBe(1);
+    const list = k.list(1);
+    expect(list).toEqual([{ path: at("a.txt"), put: { from: expect.any(String), sha256: sha("v0"), mode: expect.any(Number) }, last: { sha256: sha("v2") } }]);
+    expect(readFileSync((list[0]!.put as { from: string }).from, "utf8")).toBe("v0");
+  });
+
+  it("keys a file whose first copy failed under another letter case by the file a look finds, so the listed spelling takes no first copy after it", async (ctx) => {
+    const { root, folder, at, copies } = setup();
+    writeFileSync(at("a.txt"), "v0");
+    if (!existsSync(at("A.TXT"))) ctx.skip("this machine's temporary folder minds letter case, so the two names are two files");
+    const store = new Checkpoints(new FailingOnce(root), "A");
+    expect((await write(store, folder, 1, at("A.TXT"), "v1")).failed).toEqual({ error: "disk full" });
+    await write(store, folder, 1, at("a.txt"), "v2");
+    expect(copies()).toEqual([]);
+    expect(store.open(folder, { accepted: all("A", 1), incomplete: [] }).list(1)).toEqual([{ path: at("a.txt"), put: "cannot", last: { sha256: sha("v2") } }]);
   });
 
   it("refuses every prompt while the list of copies cannot be read, saying why, and none while there is no list", async () => {
