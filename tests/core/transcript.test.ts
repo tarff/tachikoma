@@ -1929,5 +1929,23 @@ describe("transcript", { timeout: 15_000 }, () => {
         { at: 6, branch: false },
       ]);
     });
+
+    // Step 11's review, the user's choice: the line holds why the list of copies could not be written, for the line
+    // that says Restore code is not offered; a reason that is not text is left out and the line kept.
+    it("carries a copies-incomplete line's reason, one that is not text left out and the line kept", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "copies-incomplete", reason: "disk full" });
+      const at = "2026-11-30T00:00:00.000Z";
+      for (const bad of [5, null]) appendFileSync(p.file, `${JSON.stringify({ t: "copies-incomplete", at, reason: bad })}\n`);
+      const r = read(p);
+      expect(r.damaged).toBe(0);
+      expect(r.incomplete).toStrictEqual([
+        { at: 1, branch: false, reason: "disk full" },
+        { at: 2, branch: false },
+        { at: 3, branch: false },
+      ]);
+    });
   });
 });

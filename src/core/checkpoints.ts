@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import path from "node:path";
-import type { Skipped } from "../exec/local.js";
+import { LocalWorkspace, type Skipped } from "../exec/local.js";
 import type { Workspace } from "../exec/workspace.js";
 import { CHECKPOINTS, INCOMPLETE } from "./sessions.js";
 import type { Read } from "./transcript.js";
@@ -62,8 +62,14 @@ export interface PutBack {
 
 // Why code cannot be restored to a prompt here: older than the 100 most recent; some prompt from it on was typed in
 // another place (`places`, in file order), or with no copies taken; or a copies-incomplete marker after it (`branch`
-// only when every such marker is a branch's line: step 8's review, the user's choice).
-export type Refusal = { why: "old" } | { why: "place"; places: string[] } | { why: "gaps" } | { why: "incomplete"; branch: boolean };
+// only when every such marker is a branch's line: step 8's review, the user's choice), or a list of copies that cannot
+// be read. `reason`: why the list could not be written, or read, from the latest such marker that is not a branch's
+// (step 11's review, the user's choice); none when that marker holds none.
+export type Refusal =
+  | { why: "old" }
+  | { why: "place"; places: string[] }
+  | { why: "gaps" }
+  | { why: "incomplete"; branch: boolean; reason?: string };
 
 // The list as it stood when it was read, judged against the conversation file's prompts and marker lines.
 export interface Kept {
@@ -80,11 +86,13 @@ export class Checkpoints {
 
   // Before the lead writes `given` under prompt `n`: a row saying so. The file's first change under the prompt also
   // takes its copy, first removing the copies of prompts no longer among the 100 most recent, by exact name. A copy no
-  // row names is removed again. Never throws: a failed copy or row is said in the answer, and the edit goes ahead.
+  // row names is removed again. Never throws: a failed copy or row is said in the answer, and the edit goes ahead. The
+  // path is kept as the file tool gave it; only a host path is tidied, as the box's are not the host's (on Windows
+  // path.resolve makes /work/a.txt C:\work\a.txt: step 11's review).
   async before(folder: string, n: number, given: string): Promise<Announced> {
-    const abs = path.resolve(given);
+    const abs = this.workspace instanceof LocalWorkspace ? path.resolve(given) : given;
     const dir = path.join(folder, CHECKPOINTS);
-    const rows = rowsOf(dir);
+    const { rows } = rowsOf(dir);
     const id = randomUUID();
     const first = !counted(rows).some((r) => r.copy !== undefined && r.n === n && r.place === this.place && r.path === abs);
     let copy: Copy | undefined;
@@ -142,13 +150,14 @@ export class Checkpoints {
     return failed;
   }
 
-  // The marker file (Q20 (a)): copies are incomplete for prompt `n` and every one before it. Written afresh at each
-  // call, its number then a line break, so an earlier failure does not stop a later try and a file cut short reads as
-  // one that names every prompt. Answers the error, or null.
-  mark(folder: string, n: number): string | null {
+  // The marker file (Q20 (a)): copies are incomplete for prompt `n` and every one before it, as the list could not be
+  // written for `reason`. Written afresh at each call, its number then a line break, then the reason as JSON on a line
+  // of its own (step 11's review), so an earlier failure does not stop a later try and a file cut short before its
+  // number's line break reads as one that names every prompt. Answers the error, or null.
+  mark(folder: string, n: number, reason: string): string | null {
     try {
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      writeFileSync(path.join(folder, INCOMPLETE), `${n}\n`, { mode: 0o600 });
+      writeFileSync(path.join(folder, INCOMPLETE), `${n}\n${JSON.stringify(reason)}\n`, { mode: 0o600 });
       return null;
     } catch (err) {
       return errorText(err);
@@ -158,12 +167,18 @@ export class Checkpoints {
   // The list read once, judged against the conversation file's prompts: every prompt typed, with its place mark, and
   // its copies-incomplete lines (steps 3, 4 and 8).
   open(folder: string, read: Pick<Read, "accepted" | "incomplete">): Kept {
-    const rows = rowsOf(path.join(folder, CHECKPOINTS));
+    const { rows, unread } = rowsOf(path.join(folder, CHECKPOINTS));
     const changes = counted(rows);
     const marked = markOf(folder);
     let newest = 0;
     for (const p of read.accepted) if (p.n > newest) newest = p.n; // a loop, as a spread can pass Node's limit
     const old = (n: number) => n <= newest - KEPT;
+    // The newest prompt whose line comes before a marker line's place.
+    const newestBefore = (at: number) => {
+      let n = 0;
+      for (const p of read.accepted) if (p.at < at && p.n > n) n = p.n;
+      return n;
+    };
     // What a restore or the lead last left on a file in this place.
     const last = (file: string): Last => {
       let state: Last = "unknown";
@@ -192,9 +207,16 @@ export class Checkpoints {
         if (places.length) return { why: "place", places };
         if (from.some((p) => p.copies === undefined)) return { why: "gaps" };
         const lines = read.incomplete.filter((e) => e.at > read.accepted[k]!.at);
-        const file = marked !== undefined && marked >= n;
-        if (lines.length || file) return { why: "incomplete", branch: !file && lines.every((e) => e.branch) };
-        return undefined;
+        const file = marked !== undefined && marked.n >= n;
+        if (unread === undefined && !lines.length && !file) return undefined;
+        const branch = unread === undefined && !file && lines.every((e) => e.branch);
+        // The reason is the latest plain marker's: a list that cannot be read now; else the marker file, written only
+        // once a marker line could not be, unless a later line came after a newer prompt than it names; else the last
+        // plain line.
+        const plain = lines.filter((e) => !e.branch).at(-1);
+        const reason =
+          unread ?? (file && (plain === undefined || newestBefore(plain.at) <= marked.n) ? marked.reason : plain?.reason);
+        return { why: "incomplete", branch, ...(reason !== undefined && { reason }) };
       },
       // The different files changed from the prompt on, in any place; none for a prompt not among the 100 most recent.
       count: (n) => (old(n) ? 0 : new Set(changes.filter((r) => r.n >= n).map((r) => JSON.stringify([r.place, r.path]))).size),
@@ -226,15 +248,16 @@ function counted(rows: Row[]): About[] {
   return rows.filter((r): r is About => r.t === "about" && !never.has(r.id));
 }
 
-// The list's rows, a torn or damaged line skipped; none when there is no list, or it cannot be read.
-function rowsOf(dir: string): Row[] {
+// The list's rows, a torn or damaged line skipped; none when there is no list. One that is there but cannot be read
+// gives none too, and `unread`, why, which refuses Restore code to every prompt (step 11's review, the user's choice).
+function rowsOf(dir: string): { rows: Row[]; unread?: string } {
   let text: string;
   try {
     text = readFileSync(path.join(dir, LIST), "utf8");
-  } catch {
-    return [];
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? { rows: [] } : { rows: [], unread: errorText(err) };
   }
-  return text.split("\n").flatMap((line) => {
+  const rows = text.split("\n").flatMap((line) => {
     try {
       const r: unknown = JSON.parse(line);
       return valid(r) ? [r] : [];
@@ -242,6 +265,7 @@ function rowsOf(dir: string): Row[] {
       return [];
     }
   });
+  return { rows };
 }
 
 function valid(r: unknown): r is Row {
@@ -297,15 +321,21 @@ function prune(dir: string, rows: Row[], n: number): void {
   } catch {}
 }
 
-// The prompt the marker file names; undefined when there is none. One that cannot be read, or is cut short (no line
-// break after its number), names every prompt.
-function markOf(folder: string): number | undefined {
+// The prompt the marker file names, and its reason; undefined when there is none. One that cannot be read names every
+// prompt, its reason why; one cut short before its number's line break names every prompt, with no reason; one whose
+// reason line is cut short or not JSON text names its prompt, with no reason.
+function markOf(folder: string): { n: number; reason?: string } | undefined {
   let text: string;
   try {
     text = readFileSync(path.join(folder, INCOMPLETE), "utf8");
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : Number.POSITIVE_INFINITY;
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : { n: Number.POSITIVE_INFINITY, reason: errorText(err) };
   }
-  const m = /^(\d+)\n$/.exec(text);
-  return m ? Number(m[1]) : Number.POSITIVE_INFINITY;
+  const m = /^(\d+)\n(?:(.*)\n)?/.exec(text);
+  if (!m) return { n: Number.POSITIVE_INFINITY };
+  let reason: unknown;
+  try {
+    reason = m[2] === undefined ? undefined : JSON.parse(m[2]);
+  } catch {}
+  return { n: Number(m[1]), ...(typeof reason === "string" && { reason }) };
 }

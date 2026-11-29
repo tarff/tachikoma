@@ -98,8 +98,9 @@ export type Line<M = SavedMessage> =
   // none of the original's copies, and the list of copies failing writes one (step 12). Restore code is not offered for a
   // prompt whose line comes before it (step 11). An older Tachikoma skips it as a damaged line, and offers no rewinding.
   // `branch`: a branch's own, so step 11 says why in the branch's words, not as a list that could not be written (step
-  // 8's review, the user's choice).
-  | { t: "copies-incomplete"; at: string; branch?: true }
+  // 8's review, the user's choice). `reason`: why the list of copies could not be written, for the line that says
+  // Restore code is not offered (step 11's review, the user's choice); a branch's has none.
+  | { t: "copies-incomplete"; at: string; branch?: true; reason?: string }
   // The line before this one was cut short: mend writes it after the line break it adds, so a rewound, summarized or
   // copies-incomplete line just before it reads as not saved, as the window was told (Q21 (a)). An older Tachikoma skips
   // these kinds as damaged lines, and so reads the conversation as if not rewound.
@@ -216,8 +217,9 @@ export interface Read {
   accepted: Prompt[]; // every prompt typed, in file order, those a rewind took away too (steps 3 and 4)
   // Each copies-incomplete line's place among the file's lines, as a prompt's `at` is, in file order, whatever rewinds came
   // after it, as files follow time; one the cut-short mark follows was not saved and is left out (step 8; Q21 (a)).
-  // `branch`: the line a branch's copy ended with (step 8's review).
-  incomplete: { at: number; branch: boolean }[];
+  // `branch`: the line a branch's copy ended with (step 8's review). `reason`: the line's own, when it has one (step
+  // 11's review).
+  incomplete: { at: number; branch: boolean; reason?: string }[];
   calls: { name: string; input: unknown }[];
   nextPicture: number; // choice 5
   nextTask: number; // choice 4
@@ -572,7 +574,9 @@ export function readTranscript(file: string, pictures: string): Read | { problem
       listed,
       accepted,
       incomplete: rows.flatMap((l, row) =>
-        l?.t === "copies-incomplete" && rows[row + 1]?.t !== "cut-short" ? [{ at: row, branch: l.branch === true }] : [],
+        l?.t === "copies-incomplete" && rows[row + 1]?.t !== "cut-short"
+          ? [{ at: row, branch: l.branch === true, ...(l.reason !== undefined && { reason: l.reason }) }]
+          : [],
       ),
       calls,
       nextPicture,
@@ -681,9 +685,11 @@ function parse(text: string): (Line | undefined)[] {
 
 // A message line's number that is not a whole number of 1 or more, or place mark that is not text, is left out and the
 // message kept, its prompt numbered as an older line's is (release 9 plan, step 3; the review's fix 2). A copies-incomplete
-// line's branch mark that is not true is left out the same way, the line kept as a plain one (step 8's review).
+// line's branch mark that is not true is left out the same way, the line kept as a plain one (step 8's review), and so
+// is its reason when that is not text (step 11's review).
 function fieldsKept(l: Line): Line {
   if (l.t === "copies-incomplete" && l.branch !== true) delete l.branch;
+  if (l.t === "copies-incomplete" && typeof l.reason !== "string") delete l.reason;
   if (l.t !== "message") return l;
   if (!Number.isInteger(l.n) || (l.n as number) < 1) delete l.n;
   if (typeof l.copies !== "string") delete l.copies;

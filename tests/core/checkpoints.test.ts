@@ -6,7 +6,7 @@ import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
 import { CHECKPOINTS, INCOMPLETE } from "../../src/core/sessions.js";
 import type { Prompt } from "../../src/core/transcript.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
-import { tempDir } from "../helpers.js";
+import { fakeWorkspace, tempDir } from "../helpers.js";
 
 // Release 9 plan, step 11: the store of file copies, over the host's files in the test's own folder.
 
@@ -191,10 +191,10 @@ describe("the store of file copies", () => {
     const { folder, ws, at } = setup();
     const store = new Checkpoints(ws, "A");
     for (const n of [1, 2, 3, 4, 5]) await write(store, folder, n, at("a.txt"), `v${n}`);
-    expect(store.mark(folder, 5)).toBeNull();
+    expect(store.mark(folder, 5, "disk full")).toBeNull();
     const read = { accepted: all("A", 6), incomplete: [] };
     const refused = (s: Checkpoints) => [1, 2, 3, 4, 5, 6].map((n) => s.open(folder, read).refused(n));
-    const firstFive = Array.from({ length: 5 }, () => ({ why: "incomplete", branch: false }));
+    const firstFive = Array.from({ length: 5 }, () => ({ why: "incomplete", branch: false, reason: "disk full" }));
     expect(refused(store)).toEqual([...firstFive, undefined]);
     await write(store, folder, 6, at("a.txt"), "v6");
     expect(refused(store)).toEqual([...firstFive, undefined]);
@@ -205,12 +205,70 @@ describe("the store of file copies", () => {
     const { folder, ws } = setup();
     const store = new Checkpoints(ws, "A");
     mkdirSync(path.join(folder, INCOMPLETE), { recursive: true });
-    expect(store.mark(folder, 2)).toEqual(expect.any(String));
-    expect(store.open(folder, { accepted: all("A", 3), incomplete: [] }).refused(3)).toEqual({ why: "incomplete", branch: false });
-    // A marker file cut short, with no line break after its number, may have lost digits.
+    expect(store.mark(folder, 2, "disk full")).toEqual(expect.any(String));
+    // The reason is why the marker file cannot be read.
+    expect(store.open(folder, { accepted: all("A", 3), incomplete: [] }).refused(3)).toEqual({
+      why: "incomplete",
+      branch: false,
+      reason: expect.stringContaining("EISDIR"),
+    });
+    // A marker file cut short, with no line break after its number, may have lost digits; it holds no reason.
     rmdirSync(path.join(folder, INCOMPLETE));
     writeFileSync(path.join(folder, INCOMPLETE), "1");
-    expect(store.open(folder, { accepted: all("A", 3), incomplete: [] }).refused(3)).toEqual({ why: "incomplete", branch: false });
+    expect(store.open(folder, { accepted: all("A", 3), incomplete: [] }).refused(3)).toStrictEqual({ why: "incomplete", branch: false });
+  });
+
+  it("gives the reason of the latest marker that applies: a marker line's, or the marker file's", async () => {
+    const { folder, ws } = setup();
+    const store = new Checkpoints(ws, "A");
+    const lines = [
+      { at: after(1), branch: false, reason: "first" },
+      { at: after(2), branch: false, reason: "second" },
+      { at: after(3), branch: true },
+    ];
+    const refused = (n: number) => store.open(folder, { accepted: all("A", 5), incomplete: lines }).refused(n);
+    // A branch's line holds no reason: the latest line that is not a branch's gives it.
+    expect([1, 2, 3].map(refused)).toEqual([
+      { why: "incomplete", branch: false, reason: "second" },
+      { why: "incomplete", branch: false, reason: "second" },
+      { why: "incomplete", branch: true },
+    ]);
+    // The marker file naming prompt 3 came after the line that follows prompt 2; naming prompt 2, it came after it too,
+    // as the file is written only once that line could not be.
+    store.mark(folder, 3, "saving stopped");
+    expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "saving stopped" });
+    store.mark(folder, 2, "saving stopped");
+    expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "saving stopped" });
+    store.mark(folder, 1, "saving stopped");
+    expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "second" });
+    // A marker file whose reason line was cut short still names its prompt, with no reason.
+    writeFileSync(path.join(folder, INCOMPLETE), '4\n"cut');
+    expect(refused(4)).toStrictEqual({ why: "incomplete", branch: false });
+    expect(refused(5)).toBeUndefined();
+  });
+
+  it("refuses every prompt while the list of copies cannot be read, saying why, and none while there is no list", async () => {
+    const { folder, ws, kept } = setup();
+    const store = new Checkpoints(ws, "A");
+    const read = { accepted: all("A", 2), incomplete: [] };
+    expect([1, 2].map((n) => store.open(folder, read).refused(n))).toEqual([undefined, undefined]);
+    mkdirSync(path.join(kept, LIST), { recursive: true }); // a folder where the list should be
+    expect([1, 2].map((n) => store.open(folder, read).refused(n))).toEqual(
+      Array.from({ length: 2 }, () => ({ why: "incomplete", branch: false, reason: expect.stringContaining("EISDIR") })),
+    );
+  });
+
+  it("keys a file in the box by the box's own path, as the file tool gave it", async () => {
+    const top = tempDir("tachi-ckpt-");
+    const folder = path.join(top, "sessions", "s1");
+    const { workspace, calls } = fakeWorkspace("/work", { "/work/a.txt": "v0" });
+    const store = new Checkpoints(workspace, "live");
+    const a = await store.before(folder, 1, "/work/a.txt");
+    store.ended(folder, a.change, sha("v1"));
+    expect(calls[0]).toMatch(/^copyOut \/work\/a\.txt /);
+    expect(store.open(folder, { accepted: all("live", 1), incomplete: [] }).list(1)).toEqual([
+      { path: "/work/a.txt", put: { from: expect.any(String), sha256: sha("v0"), mode: 0 }, last: { sha256: sha("v1") } },
+    ]);
   });
 
   it("calls a refusal a branch's only when every marker after the prompt is a branch's", async () => {
@@ -227,8 +285,8 @@ describe("the store of file copies", () => {
       { why: "incomplete", branch: true },
       undefined,
     ]);
-    store.mark(folder, 2);
-    expect(store.open(folder, { accepted: all("A", 4), incomplete }).refused(2)).toEqual({ why: "incomplete", branch: false });
+    store.mark(folder, 2, "disk full");
+    expect(store.open(folder, { accepted: all("A", 4), incomplete }).refused(2)).toEqual({ why: "incomplete", branch: false, reason: "disk full" });
   });
 
   it("refuses a prompt that edited a file once 100 prompts that edited none came after it, and removes its copies the next time one is taken, nothing else", async () => {
