@@ -1752,6 +1752,34 @@ describe("transcript", { timeout: 15_000 }, () => {
       expect([r.messages, r.setup, r.told]).toEqual([[summary, prompt("two"), said("second")], OFF, { date: "2026-11-17", setup: OFF }]);
     });
 
+    // The step's review, fix 1: a split through an earlier summary keeps messages from before the line what was told
+    // starts from; their notes were told before it, so they count no more than at a resume of the shortened file.
+    const throughCompact = (note: Part) => {
+      const LIVE_OFF: Setup = { sandbox: "live", network: "off", git: "repo" };
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write({ ...start, box: false, date: "2026-11-17", setup: { sandbox: "off", git: "repo" } });
+      t.write({ t: "message", message: { role: "user", parts: [{ type: "text", text: "one" }, note] }, n: 1 });
+      t.write({ t: "message", message: said("first") });
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: said("second") });
+      t.write({ t: "shortened", system: "Be brief.", date: "2026-11-20", setup: LIVE_OFF, message: prompt("summary of one and two") });
+      t.write({ t: "summarized", side: "from", n: 2, message: summary });
+      return { r: read(p), told: { date: "2026-11-20", setup: LIVE_OFF } };
+    };
+
+    it("leaves out a setup note from before an earlier summary the split went through, when working out what was told", async () => {
+      const COPY_ON: Setup = { sandbox: "copy", network: "on", git: "copy" };
+      const { r, told } = throughCompact({ type: "text", text: "Another setup.", from: "note", note: { setup: COPY_ON } });
+      expect(r.messages.map((m) => m.parts[0])).toEqual([{ type: "text", text: "one" }, ...said("first").parts, ...summary.parts]);
+      expect(r.told).toEqual(told);
+    });
+
+    it("leaves out a date note from before an earlier summary the split went through, when working out what was told", async () => {
+      const { r, told } = throughCompact({ type: "text", text: "Today is 2026-11-01.", from: "note", note: { date: "2026-11-01" } });
+      expect(r.told).toEqual(told);
+    });
+
     it("splits the conversation at a prompt plainly or through an earlier summary, saying which, for the session", async () => {
       const p = place();
       const t = new Transcript(p.file, p.pictures);

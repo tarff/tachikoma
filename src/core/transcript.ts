@@ -235,7 +235,8 @@ export interface Read {
   // The conversation as it stands split at a listed prompt, by the rule a summarized line is read by (splitAt), each
   // part's pictures read back and its calls paired, and whether the split went `through` an earlier summary (release 9
   // plan, step 6, for step 7's Summarize choices); undefined for a number not listed. After "up to" the reader gives the
-  // part from the prompt on back without its replies' own content, in either case.
+  // part from the prompt on back without its replies' own content; on a plain split `from` still holds it, so the caller
+  // takes it out there for "up to" (through an earlier summary both parts are already without it).
   splitAt(n: number): { before: Message[]; from: Message[]; through: boolean } | undefined;
 }
 
@@ -376,8 +377,10 @@ export function readTranscript(file: string, pictures: string): Read | { problem
     // A resume's system line tells the model nothing by itself, as the replies before it were made under the old prompt
     // (design, "What the model was told"); a shortening's prompt begins again.
     let told: Told = start.date === undefined ? { setup } : { date: start.date, setup };
-    // What was told at the line that began it, which a summarized line works it out again from (release 9 plan, step 6).
+    // What was told at the line that began it, and that line's place, which a summarized line works it out again from,
+    // over the messages from that place on (release 9 plan, step 6; its review, fix 1).
     let base = told;
+    let baseRow = 0;
     let name: string | undefined;
     let loaded: string[] = [];
     // A call's mark goes with a later message's call of its id, as a provider may use an id again (release 8c plan, Task 15).
@@ -389,7 +392,7 @@ export function readTranscript(file: string, pictures: string): Read | { problem
     const prompts = listed.map((p) => p.words);
     // What was in force just before each prompt's line, by its place, for a rewind to it.
     const promptRows = new Set(accepted.map((p) => p.at));
-    const before = new Map<number, { system: string; setup: Known; told: Told; base: Told }>();
+    const before = new Map<number, { system: string; setup: Known; told: Told; base: Told; baseRow: number }>();
     const calls: { name: string; input: unknown }[] = [];
     const subagents: Extract<Line, { t: "subagent" }>[] = [];
     const commands: Extract<Line, { t: "command" }>[] = [];
@@ -416,7 +419,7 @@ export function readTranscript(file: string, pictures: string): Read | { problem
     }
     for (const [i, l] of lines.entries()) {
       const row = places[i]!;
-      if (promptRows.has(row)) before.set(row, { system, setup, told, base });
+      if (promptRows.has(row)) before.set(row, { system, setup, told, base, baseRow });
       if (l.t === "tools") tools = l.tools;
       if (l.t === "system") {
         system = l.system;
@@ -436,6 +439,7 @@ export function readTranscript(file: string, pictures: string): Read | { problem
         // Its message can carry a due setup note (system prompt plan, Task 9), as the session reads it.
         setup = l.setup ?? setup;
         base = l.date === undefined ? { setup } : { date: l.date, setup };
+        baseRow = row;
         told = toldAfter(base, l.message.parts);
       }
       // A rewind that takes effect (cutsOf) leaves the conversation before its prompt (release 9 plan, step 4; design,
@@ -452,10 +456,12 @@ export function readTranscript(file: string, pictures: string): Read | { problem
         setup = was.setup;
         told = was.told;
         base = was.base;
+        baseRow = was.baseRow;
         if (l.system !== undefined) {
           system = l.system;
           setup = l.setup ?? setup;
           base = told = l.date === undefined ? { setup } : { date: l.date, setup };
+          baseRow = row;
         }
       }
       // A summarized line that takes effect (cutsOf) puts its summary in place of one side of its prompt (release 9 plan,
@@ -463,11 +469,13 @@ export function readTranscript(file: string, pictures: string): Read | { problem
       // follow what they were made after and so lose their provider's own content, as the part before does when the split
       // went through an earlier summary (splitAt; Q16 (a); assumption 17). The system prompt stays; what was told is worked
       // out again from the line that began it, over the messages left, so a note only in the summarized part was not told.
+      // A message from before that line, kept by a split through an earlier summary, adds nothing: its notes were told
+      // before the line began what was told again (the step's review, fix 1).
       if (l.t === "summarized" && to) {
         const split = splitAt(history, saved, cuts, to, row);
         const summary = { m: l.message, tools, system, row };
         history = l.side === "from" ? [...split.before, summary] : [summary, ...split.from.map((h) => ({ ...h, m: unmade(h.m) }))];
-        told = history.reduce((was, h) => toldAfter(was, h.m.parts), base);
+        told = history.filter((h) => h.row >= baseRow).reduce((was, h) => toldAfter(was, h.m.parts), base);
       }
       if (l.t === "lead") lead = l.lead;
       if (l.t === "name") name = l.name;
