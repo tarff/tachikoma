@@ -749,8 +749,8 @@ export class Session {
   // Summarize from here, Summarize up to here (release 9 design; plan, step 7; Q8 (a)): one side of prompt `n` summarised
   // between turns, as /compact is, holding the session busy while it works, the conversation split by the reader's rule
   // (Read.splitAt; review point 10) on its file read afresh. Only the memory save, PreCompact and PostCompact go with it,
-  // their trigger "manual", a block changing nothing: no fresh system prompt, SessionStart, InstructionsLoaded or files
-  // section. The conversation it leaves is measured as the next request will send it (#req), and must fit the lead's
+  // their trigger "manual", PreCompact's block changing nothing and its text joining the instructions, as at /compact: no
+  // fresh system prompt, SessionStart, InstructionsLoaded or files section. The conversation it leaves is measured as the next request will send it (#req), and must fit the lead's
   // window, a size that cannot be told fitting (assumption 14); then its one summarized line is written and the
   // conversation the file reads back taken in place, by a rewind's rules for a line not saved and one not read back
   // (Q14 (a), Q21 (a)). The summary goes back to the caller, with no "shortened" event: the window says its own line
@@ -783,12 +783,16 @@ export class Session {
       if (window === undefined) return { problem: CANCELLED, through };
       for (const f of this.onShorten) f();
       const { bus, hooks } = this.opts;
+      // Its plain text joins the summary's instructions, as at /compact (the step's review, the user's choice).
+      let instructions: string[] = [];
       if (hooks) {
         const c = await this.#aroundShortening(hooks, "PreCompact", { trigger: "manual", custom_instructions: null }, "manual", signal);
         if (!c) return { problem: CANCELLED, through };
         const reason = c.block?.trim();
         if (reason !== undefined) return { problem: `a PreCompact hook blocked it${reason ? `: ${visible(reason, { tabs: true })}` : ""}`, through };
+        instructions = c.instructions;
       }
+      const focus = instructions.filter(Boolean).join("\n\n");
       // Its requests replay the part summarised, its replies' own content as the next request would send it.
       const asking = {
         lead,
@@ -797,9 +801,10 @@ export class Session {
         ...(signal ? { signal } : {}),
         shrunk: this.#shrunk,
         ...(this.#refusedPictures.has(lead.id) ? { refusedBy: lead.id } : {}),
+        ...(focus ? { focus } : {}),
         onUsage: (u: { provider: string; usage: Usage; priceKnown?: boolean }) => bus.emit("usage", { ...u, summary: true }),
       };
-      const r = await summarizePart(asking, this.#kept(tools, { messages: part, under }), kept, side);
+      const r = await summarizePart(asking, this.#kept(tools, { messages: part, under }), kept, side, n);
       if ("problem" in r) return { ...r, through };
       let room: boolean | null = null;
       try {

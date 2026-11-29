@@ -37,7 +37,8 @@ export const REWIND_WORDS = {
   putBack: (n: number, prompt: number) => `Put ${files(n)} back as ${n === 1 ? "it was" : "they were"} before prompt ${prompt}.`,
   summarizedFrom: (prompt: number) => `Summarized prompt ${prompt} and everything after it (Ctrl+O shows the summary).`,
   summarizedUpTo: (prompt: number) => `Summarized everything before prompt ${prompt} (Ctrl+O shows the summary).`,
-  nothingBefore: "There is nothing before prompt 1 to summarize.",
+  // The chosen prompt's, which need not be prompt 1 (release 9 plan, step 7's review: the user's wording).
+  nothingBefore: (prompt: number) => `There is nothing before prompt ${prompt} to summarize.`,
   safetyCopies: (folder: string) => `The files as they were just now are kept in ${folder}.`,
   notPutBack: (file: string, reason: string) => `${file} was not put back: ${reason}.`,
   noFirstCopy: (file: string, prompt: number) => `${file} cannot be put back to before prompt ${prompt}: its copy could not be kept.`,

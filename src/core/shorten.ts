@@ -136,18 +136,20 @@ export async function fit(s: Shortening, message: Message): Promise<boolean> {
 export type Side = "from" | "up to";
 
 // A Summarize choice's summary (release 9 plan, step 7): `part`, the side summarised, made into one summary by /compact's
-// requests, with the same instructions and no focus words, in pieces only when /compact's would be (assumption 15);
+// requests, with the same instructions and no typed focus, in pieces only when /compact's would be (assumption 15);
 // "from" sends it as a later piece, as it does not start where the conversation does. The summary's message opens with
 // the approved first line for its side, and goes after `kept` ("from") or before it ("up to"): `messages`, the
 // conversation it leaves, which the caller measures as its next request will be sent. Nothing is changed here. An empty
-// part, "up to" the first prompt, asks for nothing (assumption 6).
+// part, "up to" the first prompt, asks for nothing (assumption 6), its line naming that prompt, `n`. `focus`: a PreCompact
+// hook's plain text, as at /compact (the step's review, the user's choice).
 export async function summarizePart(
-  s: Pick<Asking, "lead" | "system" | "tools" | "signal" | "shrunk" | "refusedBy" | "onUsage">,
+  s: Pick<Asking, "lead" | "system" | "tools" | "signal" | "shrunk" | "refusedBy" | "onUsage" | "focus">,
   part: Message[],
   kept: Message[],
   side: Side,
+  n: number,
 ): Promise<{ messages: Message[]; message: Message; summary: string } | { problem: string }> {
-  if (!part.length) return { problem: REWIND_WORDS.nothingBefore };
+  if (!part.length) return { problem: REWIND_WORDS.nothingBefore(n) };
   try {
     const summary = await summarise(s, part, side === "from");
     const line = side === "from" ? REWIND_WORDS.summaryAfter : REWIND_WORDS.summaryBefore;

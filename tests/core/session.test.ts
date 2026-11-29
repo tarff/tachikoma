@@ -2695,6 +2695,16 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       expect(errors).toEqual([]);
     });
 
+    // The step's review (the user's choice): a PreCompact hook's plain text joins the summary's instructions, as at /compact.
+    it("adds a PreCompact hook's plain text to the summary request's instructions, as /compact does", async () => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
+      const { session, errors } = await started(lead, {}, [{ event: "PreCompact", names: ["manual"], stdout: "keep the file names" }]);
+      await talk(session, "one", "two", "three");
+      expect(await session.summarize(2, "up to")).toEqual({ summary: "S" });
+      expect(texts(lead.seen[3]!.messages.at(-1)!).at(-1)).toBe(`${INSTRUCTIONS}\n\nFocus on: keep the file names`);
+      expect(errors).toEqual([]);
+    });
+
     it("changes nothing at a PreCompact hook's block, asking for no summary and writing no line", async () => {
       const lead = new Lead("fake:a", three(), 1_000_000);
       const block = JSON.stringify({ decision: "block", reason: "not now" });
@@ -2734,8 +2744,21 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       const { session, transcript } = await started(lead);
       await talk(session, "one", "two");
       const messages = [...session.messages];
-      expect(await session.summarize(1, "up to")).toEqual({ problem: REWIND_WORDS.nothingBefore, through: false });
+      expect(await session.summarize(1, "up to")).toEqual({ problem: REWIND_WORDS.nothingBefore(1), through: false });
       expect([session.messages, lead.seen.length]).toEqual([messages, 2]);
+      expect(savedLines(transcript).some((l) => l.t === "summarized")).toBe(false);
+    });
+
+    // The step's review (the user's wording): the line names the chosen prompt, which need not be prompt 1.
+    it("names the chosen prompt when there is nothing before it, the first listed after a rewind to before prompt 1", async () => {
+      const lead = new Lead("fake:a", [...three(), reply("Four.")], 1_000_000);
+      const { session, transcript } = await started(lead);
+      await talk(session, "one", "two", "three");
+      expect(session.rewind(1)).toBe("done");
+      await talk(session, "four");
+      expect([session.prompts, session.numbers]).toEqual([["four"], [4]]);
+      expect(await session.summarize(4, "up to")).toEqual({ problem: "There is nothing before prompt 4 to summarize.", through: false });
+      expect(lead.seen).toHaveLength(4);
       expect(savedLines(transcript).some((l) => l.t === "summarized")).toBe(false);
     });
 
@@ -2814,6 +2837,29 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       const [checked, sentNext] = counted.map(({ system, messages, tools }) => ({ system, messages, tools }));
       expect(checked).toEqual(sentNext);
       expect(checked!.messages).toEqual(messages);
+    });
+
+    // The step's review: the same, the split going through an earlier /compact summary, the part before rebuilt from the
+    // saved messages without its replies' own content, and ending in a user message the summary joins.
+    it("measures for its fit check the very request the session builds next, summarizing from a prompt folded into an earlier /compact summary", async () => {
+      const unmeasured = (text: string) => ({ ...reply(text), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+      const turns = [{ ...unmeasured("One."), native: own }, new Error("declined"), unmeasured("Three."), summaryOf("C"), unmeasured("Four."), summaryOf("S")];
+      const lead = new Lead("fake:a", turns, 1_000_000);
+      const counted: CompletionRequest[] = [];
+      Object.assign(lead, { countTokens: async (req: CompletionRequest) => (counted.push(structuredClone({ ...req, signal: undefined, shrunk: undefined })), 10) });
+      const { session } = await started(lead);
+      await talk(session, "one", "two", "three");
+      expect(await session.compact("")).toBeUndefined();
+      await talk(session, "four");
+      counted.length = 0;
+      expect(await session.summarize(3, "from")).toEqual({ summary: "S" });
+      const next = { id: "fake:b", complete: async (): Promise<Turn> => reply("not asked"), contextWindow: async () => 500_000 };
+      expect(await session.makeRoom(next)).toBeUndefined();
+      expect(counted).toHaveLength(2);
+      const [checked, sentNext] = counted.map(({ system, messages, tools }) => ({ system, messages, tools }));
+      expect(checked).toEqual(sentNext);
+      expect(checked!.system).toBe("t, read again"); // the /compact's prompt, in force after the summary too
+      expect(checked!.messages).toEqual([typed("one"), sent("One."), { role: "user", parts: [{ type: "text", text: "two" }, ...after("S").parts] }]);
     });
 
     it("writes no line but the summarized one, also in a session resumed under another setup", async () => {

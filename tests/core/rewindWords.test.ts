@@ -54,7 +54,10 @@ describe("rewind words", () => {
     expect(w.copyMode).toBe(
       "Only the sandbox's copy is changed. Changes already applied through the review stay in the folder; the review kept backups in .tachikoma\\backups.",
     );
-    expect(w.nothingBefore).toBe("There is nothing before prompt 1 to summarize.");
+    // The chosen prompt's number (release 9 plan, step 7's review: the user's wording), as the first listed prompt need
+    // not be prompt 1.
+    expect(w.nothingBefore(1)).toBe("There is nothing before prompt 1 to summarize.");
+    expect(w.nothingBefore(4)).toBe("There is nothing before prompt 4 to summarize.");
     expect(w.safetyCopies("C:\\s\\restore")).toBe("The files as they were just now are kept in C:\\s\\restore.");
     expect(w.notPutBack("a.txt", "it is a link")).toBe("a.txt was not put back: it is a link.");
     expect(w.noFirstCopy("a.txt", 7)).toBe("a.txt cannot be put back to before prompt 7: its copy could not be kept.");
