@@ -502,7 +502,10 @@ export async function rawInGroup(
     if (err instanceof HostFileError) {
       // The runner ended only the docker exec client; the program in the box is stopped too, with the stop's own
       // group kill, waited for (step 10's review, round 2, the user's choice). A kill that cannot reach the box is
-      // said in the job's error, in the stop's words, and the box is left on: the host's file failed, not the box.
+      // said in the job's error, in the stop's words, and the box is left on: the host's file failed, not the box. A
+      // host file that could not even be opened started nothing, so nothing is killed and no stop file is written,
+      // which no wrapper would ever remove (round 3).
+      if (!err.started) return { host: err.error };
       const unreached = await killInBox(run, id, group);
       if (unreached === undefined) return { host: err.error };
       const said = err.error.message;

@@ -532,6 +532,21 @@ describe("the box's exact-byte jobs alone", () => {
       expect(await box.readText(at("a.txt"))).toBe("x");
     });
 
+    // Step 10's review, round 3: a host file that cannot even be opened starts no program in the box, so no kill is
+    // sent, and no stop file of the kill's is left in the box with no wrapper ever to remove it.
+    it("sends no kill when the host file fails before the program in the box has started", async () => {
+      const { root, store, at } = await project({ "a.txt": "x" });
+      const fake = standIn();
+      const box = new BoxWorkspace("box1", fake.run, root);
+      await expect(box.copyOut(at("a.txt"), path.join(store, "missing", "copy"))).rejects.toMatchObject({ code: "ENOENT" });
+      const seen = await box.look(at("a.txt"));
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      const missing = { from: path.join(store, "none"), sha256: sha("y"), mode: 0o644 };
+      await expect(box.swapIn(at("a.txt"), missing, { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).rejects.toMatchObject({ code: "ENOENT" });
+      expect(fake.raws()).toHaveLength(2);
+      expect(fake.calls.filter((c) => c.args[1] !== "-i" && c.args.at(-1)!.startsWith("touch /tmp/tachikoma-"))).toEqual([]);
+    });
+
     it("says in the job's error when that kill could not reach the box, and still leaves the box on", async () => {
       const { root, store, at } = await project({ "a.txt": "x" });
       const inner = standIn();

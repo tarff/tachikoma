@@ -34,9 +34,13 @@ export interface RunOptions {
 }
 export type DockerRun = (args: string[], opts?: RunOptions) => Promise<{ code: number; out: string; err: string; sha256?: string } | "missing">;
 
-// The host's own file failing on the raw-byte route, with the system's error.
+// The host's own file failing on the raw-byte route, with the system's error. `started`: whether the program had been
+// started by then; a host file that cannot even be opened starts none (step 10's review, round 3).
 export class HostFileError extends Error {
-  constructor(readonly error: NodeJS.ErrnoException) {
+  constructor(
+    readonly error: NodeJS.ErrnoException,
+    readonly started = true,
+  ) {
     super(error.message);
   }
 }
@@ -56,14 +60,14 @@ export const docker: DockerRun = (args, opts = {}) => {
 export async function launch(exe: string, args: string[], opts: RunOptions = {}): Promise<{ code: number; out: string; err: string; sha256?: string }> {
   const tree = opts.tree === true && process.platform === "win32";
   if (tree && opts.signal?.aborted) throw new Error("docker was stopped");
-  const hostFile = (e: unknown) => new HostFileError(e as NodeJS.ErrnoException);
-  const from = opts.from === undefined ? undefined : await open(opts.from, "r").catch((e) => Promise.reject(hostFile(e)));
+  const hostFile = (e: unknown, started = true) => new HostFileError(e as NodeJS.ErrnoException, started);
+  const from = opts.from === undefined ? undefined : await open(opts.from, "r").catch((e) => Promise.reject(hostFile(e, false)));
   let to: FileHandle | undefined;
   try {
     to = opts.to === undefined ? undefined : await open(opts.to, "wx");
   } catch (e) {
     await from?.close();
-    throw hostFile(e);
+    throw hostFile(e, false);
   }
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, {
