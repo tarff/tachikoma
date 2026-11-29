@@ -334,6 +334,23 @@ describe("readSettings", () => {
     });
   });
 
+  // Release 9 plan, step 2: file copies for rewinding, true or false, as disableAllHooks is; no entry leaves it unset (on).
+  describe("fileCheckpointingEnabled", () => {
+    it("reads false and true, and leaves it unset when absent", () => {
+      expect(read({ fileCheckpointingEnabled: false })).toEqual({ settings: { fileCheckpointingEnabled: false }, warnings: [] });
+      expect(read({ fileCheckpointingEnabled: true })).toEqual({ settings: { fileCheckpointingEnabled: true }, warnings: [] });
+      expect(read({})).toEqual({ settings: {}, warnings: [] });
+    });
+
+    it("refuses a value that is not true or false, with disableAllHooks's words", () => {
+      for (const bad of ["no", "true", 0, null]) {
+        expect(problem({ fileCheckpointingEnabled: bad })).toBe(
+          `settings.json: "fileCheckpointingEnabled" must be true or false, without quotes (got ${JSON.stringify(bad)})`,
+        );
+      }
+    });
+  });
+
   // Release 8b plan, Task 1: the hooks themselves are read in src/hooks/config.ts (tests/hooks/config.test.ts).
   describe("hooks and disableAllHooks", () => {
     it("applies the other entries when hooks holds only events Tachikoma does not run", () => {

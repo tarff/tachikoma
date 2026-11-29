@@ -69,6 +69,9 @@ export interface Settings {
   // the user's own MemPalace program by its full path. Read at the launch only, so a live edit says it waits for the
   // next one.
   memory?: boolean | { use: string };
+  // File copies for rewinding (release 9 design): false is off; true, as no entry, on. Read at the launch only, so a live
+  // edit says it waits for the next one (release 9 plan, step 2 and question Q3).
+  fileCheckpointingEnabled?: boolean;
 }
 
 // The box's limits as the user wrote them (release 7 plan, Task 12): memory in Docker's own units, g or m. Each one
@@ -129,9 +132,9 @@ export function readSettings(text: string, env: NodeJS.ProcessEnv = process.env)
         settings.allowedSites = read.sites;
       }
       else if (name === "hooks") settings.hooks = readHooks(entry, value, warnings, (hooksLeftOut = []));
-      else if (name === "disableAllHooks") {
+      else if (name === "disableAllHooks" || name === "fileCheckpointingEnabled") {
         if (typeof value !== "boolean") throw wrongType(entry, "true or false, without quotes", value);
-        settings.disableAllHooks = value;
+        settings[name] = value;
       } else if (name === "mcpServers") settings.mcpServers = readServers(SETTINGS, value, env, warnings);
       else if (name === "memory") settings.memory = memory(entry, value, warnings);
       else warnings.push(`${entry} is not a setting; it was left out`);

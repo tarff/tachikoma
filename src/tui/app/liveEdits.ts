@@ -29,7 +29,7 @@ const compared = (s: Settings, key: (typeof LIVE)[number]) =>
 const fixedBy = (ui: UI, key: (typeof LIVE)[number]) =>
   key === "editor" ? (process.env.VISUAL ? "VISUAL" : process.env.EDITOR ? "EDITOR" : undefined) : ui.live?.given[key];
 // The entries whose edit only says it takes effect at the next launch (applyEntry).
-const NEXT_LAUNCH: readonly (typeof LIVE)[number][] = ["mode", "sandbox", "network", "judge", "allowedSites", "memory", "theme"];
+const NEXT_LAUNCH: readonly (typeof LIVE)[number][] = ["mode", "sandbox", "network", "judge", "allowedSites", "memory", "fileCheckpointingEnabled", "theme"];
 
 // ConfigChange before a read of the settings file applies (release 8e plan, step 16; design, "Notification,
 // InstructionsLoaded, ConfigChange"), `fns` the latest drawing's (App.tsx). Its hooks in force decide, sent the source and
@@ -187,6 +187,9 @@ export const liveEdits = (ui: UI, fns: Fns) => {
     } else if (key === "memory") {
       // Read at the launch only, with the same line (8d plan, step 15 and question Q20).
       fns.note(gray(`"memory" changes in ${SETTINGS} take effect at the next launch`));
+    } else if (key === "fileCheckpointingEnabled") {
+      // Read at the launch only, with the same line (release 9 plan, step 2 and question Q3).
+      fns.note(gray(`"fileCheckpointingEnabled" changes in ${SETTINGS} take effect at the next launch`));
     } else if (key === "theme") {
       // Read at the launch only (TUI design pass, Task 1), with the same line; auto unless the launch's file set it.
       fns.note(gray(`"theme" changes in ${SETTINGS} take effect at the next launch; it stays ${ui.live?.loaded.settings.theme ?? "auto"}`));

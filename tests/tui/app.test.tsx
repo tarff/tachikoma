@@ -9334,6 +9334,13 @@ describe("App's live settings", () => {
     await sees(a.app, '"memory" changes in settings.json take effect at the next launch');
   });
 
+  // Release 9 plan, step 2 and question Q3 (a): file copies for rewinding are read at the launch only, so a live edit says so.
+  it("says an edit to fileCheckpointingEnabled waits for the next launch", async () => {
+    const a = await watching([], {});
+    a.write({ fileCheckpointingEnabled: false });
+    await sees(a.app, '"fileCheckpointingEnabled" changes in settings.json take effect at the next launch');
+  });
+
   // Release 8a plan, choice 26: "autoCompactWindow" is LIVE, set as /autocompact sets it; a bad one keeps the last good.
   it("sets the /autocompact size from a live autoCompactWindow, off when removed, and says a bad one", async () => {
     const { app, session, write } = await watching([], {});
