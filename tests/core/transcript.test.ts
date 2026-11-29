@@ -1118,4 +1118,87 @@ describe("transcript", { timeout: 15_000 }, () => {
       expect(read(copied).unsaved).toEqual([{ n: 2, typed: "two", texts: ["second"] }]);
     });
   });
+
+  // Release 9 plan, step 3: each accepted prompt's number, from its own line, else its turn line, else the next one.
+  describe("prompt numbers", () => {
+    it("numbers the prompts of a file with no numbers 1, 2, 3", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      for (const words of ["one", "two", "three"]) {
+        t.write({ t: "message", message: prompt(words) });
+        t.write({ t: "message", message: said(`about ${words}`) });
+      }
+      const r = read(p);
+      expect(r.prompts).toEqual(["one", "two", "three"]);
+      expect(r.numbers).toEqual([1, 2, 3]);
+      expect(r.lastTurn).toBe(3);
+    });
+
+    it("numbers each prompt as its turn line does when a damaged prompt line put the turn lines ahead of the prompts read", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      for (const [n, words] of ["one", "two", "three"].entries()) {
+        t.write({ t: "message", message: prompt(words) });
+        t.write({ t: "message", message: said(`about ${words}`) });
+        t.write({ t: "turn", n: n + 1 });
+      }
+      // A prompt with no turn line, as with memory off: the number after the last one seen.
+      t.write({ t: "message", message: prompt("four") });
+      tear(p.file, 1);
+      const r = read(p);
+      expect(r.prompts).toEqual(["two", "three", "four"]);
+      expect(r.numbers).toEqual([2, 3, 4]);
+      expect(r.accepted.map(({ n, words }) => ({ n, words }))).toEqual([
+        { n: 2, words: "two" },
+        { n: 3, words: "three" },
+        { n: 4, words: "four" },
+      ]);
+    });
+
+    it("numbers a file mixing old prompt lines without numbers and new ones with them, giving each its place mark and line", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one") });
+      t.write({ t: "message", message: said("first") });
+      t.write({ t: "turn", n: 1 });
+      t.write({ t: "message", message: prompt("two") });
+      t.write({ t: "message", message: said("second") });
+      t.write({ t: "turn", n: 2 });
+      tear(p.file, 4);
+      // Resumed by release 9, which numbers on from the highest and marks where file copies were taken.
+      t.write({ t: "message", message: prompt("three"), n: 3, copies: "folder" });
+      t.write({ t: "message", message: said("third") });
+      t.write({ t: "turn", n: 3 });
+      // A new prompt line torn, then one whose own number goes past it.
+      t.write({ t: "message", message: prompt("lost"), n: 4 });
+      t.write({ t: "message", message: prompt("four"), n: 5 });
+      tear(p.file, 10);
+      const r = read(p);
+      expect(r.prompts).toEqual(["one", "three", "four"]);
+      expect(r.numbers).toEqual([1, 3, 5]);
+      expect(r.accepted).toEqual([
+        { n: 1, words: "one", at: 1 },
+        { n: 3, words: "three", copies: "folder", at: 7 },
+        { n: 5, words: "four", at: 11 },
+      ]);
+      expect(r.lastTurn).toBe(5);
+    });
+
+    it("skips a message line whose number or place mark is not one as damaged", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      const at = "2026-11-29T00:00:00.000Z";
+      appendFileSync(p.file, `${JSON.stringify({ t: "message", at, message: prompt("one"), n: "1" })}\n`);
+      appendFileSync(p.file, `${JSON.stringify({ t: "message", at, message: prompt("two"), n: 2, copies: 1 })}\n`);
+      t.write({ t: "message", message: prompt("three"), n: 3 });
+      const r = read(p);
+      expect(r.damaged).toBe(2);
+      expect(r.prompts).toEqual(["three"]);
+      expect(r.numbers).toEqual([3]);
+    });
+  });
 });

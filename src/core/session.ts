@@ -214,6 +214,9 @@ export interface SessionOptions {
   // A subagent's session: the text it is sent is its brief, which the lead wrote, not the user's own words, so it is not
   // kept as a prompt (release 7 plan, choice 6).
   subagent?: boolean;
+  // The place the lead's file copies are being taken in, marked on each typed prompt's line; none, none are (release 9
+  // plan, step 3; step 12 gives it). A subagent's session marks nothing.
+  copies?: string;
   // The user's hooks (release 8b plan, Task 6): the window's, or a subagent's from hooks.for. `paths` turns a tool's paths
   // into the ones hooks are sent and back (hooks/tools.ts, pathsFor): the launch's, from the project's real root and the
   // sandbox's mode, as ctx.root is the box's /work there; without it, ctx.root's on the host.
@@ -271,6 +274,7 @@ export interface Conversation {
   system: string;
   transcript?: Transcript;
   prompts: string[];
+  numbers?: number[]; // each prompt's number, beside `prompts`; 1, 2, 3 and on when absent (release 9 plan, step 3)
   calls: { name: string; input: unknown }[];
   nextPicture: number;
   nextTask: number;
@@ -279,7 +283,7 @@ export interface Conversation {
   asked?: string[]; // the calls the user was asked about, read back from the transcript (release 8c plan, Task 15)
   told?: Told; // what the model was told, for the notes (system prompt plan, Task 7); none, no notes
   unsaved?: Unsaved[]; // the turns its transcript shows not yet saved, for the saver (8d plan, step 22)
-  lastTurn?: number; // the highest turn number its transcript holds, 0 when absent (PR #26 review, finding 2)
+  lastTurn?: number; // the highest turn or prompt number its transcript holds, 0 when absent (PR #26 review, finding 2)
 }
 
 export class Session {
@@ -295,6 +299,8 @@ export class Session {
   // each picture as its marker, never the tool results or waiting text that also travel in user messages; and each call
   // of a reply that is run, in the reply's order, by name and input, never its result.
   readonly prompts: string[] = [];
+  // Each prompt's number, beside `prompts`: never handed out twice in a conversation's file (release 9 plan, step 3).
+  readonly numbers: number[] = [];
   readonly calls: { name: string; input: unknown }[] = [];
   // The calls of the conversation the user was asked about, by id, each saved as an asked line when its question opened,
   // so the window keeps their rows unfolded, live and once resumed (release 8c plan, Task 15). Refilled in place by a load.
@@ -353,10 +359,10 @@ export class Session {
   // The typed turn under way, for the saver (8d plan, step 22; Q4, Q5): its number, its typed words and the model's
   // text, gathered as each reply is stored, never read back from the history, which a shortening replaces.
   #turnNow: Unsaved | undefined;
-  // How far the loaded conversation's highest turn number is past its prompts read back, which a damaged line can make
-  // fewer than were numbered live, so a typed turn is numbered after every number its transcript holds and never takes
-  // a saved turn's label (PR #26 review, finding 2); 0 for a transcript without damage.
-  #skipped = 0;
+  // The highest prompt or turn number the conversation holds, so a typed prompt is numbered after every number its
+  // transcript holds, which a damaged line can put past its prompts read back, and never takes a saved turn's label (PR
+  // #26 review, finding 2; release 9 plan, step 3).
+  #lastNumber = 0;
   // Whether the next typed message is the first of a launch's or /clear's new conversation, or the first after a
   // shortening, which the note from long-term memory goes in front of once memory is on (8d plan, step 24; Q9).
   #recallDue = false;
@@ -415,6 +421,11 @@ export class Session {
     return this.#keptSize;
   }
 
+  // The latest typed prompt's number, none before the first (release 9 plan, step 3).
+  get latestPrompt(): number | undefined {
+    return this.numbers.at(-1);
+  }
+
   // `switched`: the switch's fields, which a caller that switched the lead hands in, worked out before the change, so
   // PostModelSwitch fires, not waited for, matched as PreModelSwitch is: on the new model's canonical name, every hook
   // running for a model with none (release 8e plan, step 14; Q12). Without them nothing fires, as the lead is also set
@@ -450,7 +461,9 @@ export class Session {
     this.messages.splice(0, this.messages.length, ...c.messages);
     this.#told = c.told;
     this.prompts.splice(0, this.prompts.length, ...c.prompts);
-    this.#skipped = Math.max(0, (c.lastTurn ?? 0) - c.prompts.length);
+    this.numbers.splice(0, this.numbers.length, ...(c.numbers ?? c.prompts.map((_, i) => i + 1)));
+    this.#lastNumber = c.lastTurn ?? 0;
+    for (const n of this.numbers) if (n > this.#lastNumber) this.#lastNumber = n; // a loop, as a spread can pass Node's limit
     this.asked.clear();
     for (const id of c.asked ?? []) this.asked.add(id);
     this.#hookText.splice(0); // the last conversation's hook text, not yet sent, is not this one's (Task 6's code review)
@@ -806,11 +819,16 @@ export class Session {
       this.#recallDue = due;
       return;
     }
-    if (words && !this.opts.subagent) this.prompts.push(words);
-    // A typed turn, numbered by its prompt's place among the session's prompts (Q4), for the saver (8d plan, step 22).
-    if (words && !this.opts.subagent && this.opts.memory) {
-      this.#turnNow = { n: this.prompts.length + this.#skipped, typed: words, texts: [] };
+    // A typed prompt of the lead's, numbered after every number its conversation holds, memory on or off, the number and
+    // the place file copies are taken in saved on its line (release 9 plan, step 3).
+    const copies = this.opts.copies;
+    const prompt = words && !this.opts.subagent ? { n: ++this.#lastNumber, ...(copies !== undefined && { copies }) } : undefined;
+    if (prompt) {
+      this.prompts.push(words);
+      this.numbers.push(prompt.n);
     }
+    // A typed turn, under its prompt's number (Q4), for the saver (8d plan, step 22).
+    if (prompt && this.opts.memory) this.#turnNow = { n: prompt.n, typed: words, texts: [] };
     const own: Part[] = [...typed, ...(supplied ?? []), ...prompted, ...this.#waiting()];
     if (!own.length) return;
     // The text waiting for the next request goes first (Task 8), taken so it goes into exactly one message, a switch's
@@ -818,7 +836,7 @@ export class Session {
     const parts: Part[] = [...this.#hookParts(this.#nextText), ...this.#switchParts(by), ...recalled, ...own, ...this.#notes()];
     // The turn's request, kept for a shortening during the turn: after a first one it is no longer in the history.
     const asked: Message = { role: "user", parts };
-    this.#push(asked);
+    this.#push(asked, true, prompt);
 
     // Where the turn is, for a shortening: at its start until its first round of calls, during it after (release 8a
     // design, "How shortening works", step 4). `shortened`: this request was shortened for once, so a "too long" answer to
@@ -1903,12 +1921,13 @@ export class Session {
 
   // The line is written before the event, so every message is on disk before anything else sees it (release 8a plan,
   // choice 4). A failed write stops saving and never the turn (transcript.ts).
-  // `tell`: false when the caller tells of it once the parts joined to it are in (the PostToolBatch round).
-  #push(message: Message, tell = true): void {
+  // `tell`: false when the caller tells of it once the parts joined to it are in (the PostToolBatch round). `prompt`: a
+  // typed prompt's number and place mark, for its line (release 9 plan, step 3).
+  #push(message: Message, tell = true, prompt?: { n: number; copies?: string }): void {
     for (const p of message.parts) if (p.type === "image") this.#lastPicture = Math.max(this.#lastPicture, p.id);
     this.messages.push(message);
     if (this.#told) this.#told = toldAfter(this.#told, message.parts);
-    this.#transcript?.write({ t: "message", message });
+    this.#transcript?.write({ t: "message", message, ...prompt });
     if (tell) this.opts.bus.emit("message", message);
     this.#saving();
   }

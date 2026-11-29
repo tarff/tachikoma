@@ -934,6 +934,7 @@ export function newSaved(
     system: start.system,
     transcript,
     prompts: [],
+    numbers: [],
     calls: [],
     nextPicture: 1,
     nextTask: 1,
@@ -1086,6 +1087,7 @@ export function resumed(
       system,
       transcript,
       prompts: read.prompts,
+      numbers: read.numbers, // each prompt's, so the next is numbered after them (release 9 plan, step 3)
       calls: read.calls,
       nextPicture: read.nextPicture,
       nextTask: read.nextTask,

@@ -714,7 +714,8 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
     const session = new Session({ lead, tools: [echo], system: "test", ctx: await tempContext(), bus, transcript: new Transcript(p.file, p.pictures) });
     await session.send("go");
     expect(session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
-    expect(seen).toEqual(session.messages.map((m) => [{ t: "message", at: expect.any(String), message: m }, m]));
+    // The typed prompt's line holds its number (release 9 plan, step 3).
+    expect(seen).toEqual(session.messages.map((m, i) => [{ t: "message", at: expect.any(String), message: m, ...(i === 0 && { n: 1 }) }, m]));
     expect(lines(p.file).map((l) => (l.t === "message" ? l.message : l))).toEqual(session.messages);
   });
 
@@ -724,7 +725,44 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
     const transcript = new Transcript(p.file, p.pictures);
     const session = new Session({ lead: new FakeProvider("a", [refused]), tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), transcript });
     await session.send("go");
-    expect(lines(p.file)).toEqual([{ t: "message", at: expect.any(String), message: typed("go") }]);
+    expect(lines(p.file)).toEqual([{ t: "message", at: expect.any(String), message: typed("go"), n: 1 }]);
+  });
+
+  // Release 9 plan, step 3: every typed prompt of the lead's session is numbered on its own line, memory on or off.
+  it("numbers each typed prompt on its own line with no memory given, and no other line", async () => {
+    const p = place();
+    const lead = new FakeProvider("a", [callTool("c1", "echo", { text: "ping" }), reply("done"), reply("again")]);
+    const session = new Session({ lead, tools: [echo], system: "test", ctx: await tempContext(), bus: new Bus(), transcript: new Transcript(p.file, p.pictures) });
+    await session.send("go");
+    await session.send("more");
+    const saved = lines(p.file).flatMap((l) => (l.t === "message" ? [l] : []));
+    expect(saved.map((l) => l.n)).toEqual([1, undefined, undefined, undefined, 2, undefined]);
+    expect(saved.some((l) => "copies" in l)).toBe(false);
+    expect(session.numbers).toEqual([1, 2]);
+    expect(session.latestPrompt).toBe(2);
+  });
+
+  it("marks each typed prompt's line with the place file copies are taken in when given one, and reads it back", async () => {
+    const p = place();
+    const transcript = new Transcript(p.file, p.pictures);
+    transcript.write(start(p.id));
+    const session = new Session({ lead: new FakeProvider("a", [reply("done")]), tools: [], system: "test", ctx: await tempContext(), bus: new Bus(),
+      transcript, copies: "the copy of launch L1" });
+    await session.send("go");
+    const saved = lines(p.file);
+    expect(saved[1]).toEqual({ t: "message", at: expect.any(String), message: typed("go"), n: 1, copies: "the copy of launch L1" });
+    expect(saved[2]).not.toHaveProperty("copies");
+    expect(read(p).accepted).toEqual([{ n: 1, words: "go", copies: "the copy of launch L1", at: 1 }]);
+  });
+
+  it("writes no number or place mark on a subagent's lines", async () => {
+    const p = place();
+    const session = new Session({ lead: new FakeProvider("t1", [reply("done")]), tools: [], system: "test", ctx: await tempContext(), bus: new Bus(),
+      transcript: new Transcript(p.file, p.pictures), subagent: true, id: "t1", copies: "the real folder" });
+    await session.send("the brief");
+    expect(lines(p.file).map((l) => Object.keys(l).filter((k) => k === "n" || k === "copies"))).toEqual([[], []]);
+    expect(session.numbers).toEqual([]);
+    expect(session.latestPrompt).toBeUndefined();
   });
 
   // Release 8c plan, Task 15 (the plan review, finding 1): a call the user was asked about keeps its own row, live and once
@@ -5101,6 +5139,16 @@ describe("Session, saving turns", { timeout: 15_000 }, () => {
     memory.handed[0]!.record();
     expect(savedLines(transcript).at(-1)).toEqual({ t: "saved", at: expect.any(String), n: 1 });
     expect(read(transcript).unsaved).toEqual([]);
+  });
+
+  // Release 9 plan, step 3: one number per typed prompt, on its own line and on its turn's boundary line.
+  it("writes a typed prompt's number on its own line and on its turn line alike", async () => {
+    const { session, transcript } = await setup([reply("One."), reply("Two.")]);
+    await session.send("one");
+    await session.send("two");
+    const numbered = savedLines(transcript).flatMap((l) =>
+      l.t === "turn" ? [`turn ${l.n}`] : l.t === "message" && l.n !== undefined ? [`prompt ${l.n}`] : []);
+    expect(numbered).toEqual(["prompt 1", "turn 1", "prompt 2", "turn 2"]);
   });
 
   it("writes no boundary for a turn with no typed words, handing neither it nor one with no model text", async () => {

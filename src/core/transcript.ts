@@ -51,7 +51,10 @@ export type Line<M = SavedMessage> =
       setup?: Setup;
       tools: ToolSpec[];
     }
-  | { t: "message"; at: string; message: M }
+  // A typed prompt of the lead's session carries its number, `n`, and the place file copies were being taken in for it,
+  // `copies`, absent when none were (release 9 plan, step 3; assumption 3). A subagent's lines carry neither. An older
+  // Tachikoma reads both as nothing, as its check of the line looks at the message alone.
+  | { t: "message"; at: string; message: M; n?: number; copies?: string }
   | { t: "lead"; at: string; lead: string }
   | { t: "tools"; at: string; tools: ToolSpec[] }
   | { t: "system"; at: string; system: string; box: boolean; setup?: Setup }
@@ -183,6 +186,8 @@ export interface Read {
   unfinished: ({ kind?: undefined; id: string; description: string } | { kind: "command"; id: string; command: string })[];
   // From the whole file, before and after its shortenings (release 8a plan, choice 6).
   prompts: string[];
+  numbers: number[]; // each prompt's number, beside `prompts` (release 9 plan, step 3)
+  accepted: Prompt[]; // the prompts `prompts` and `numbers` come from, in file order (step 3)
   calls: { name: string; input: unknown }[];
   nextPicture: number; // choice 5
   nextTask: number; // choice 4
@@ -194,7 +199,7 @@ export interface Read {
   loaded: string[]; // the MCP tools loaded through tool_search: the last loaded line's, kept by a shortening (release 8c plan, choice 41)
   asked: string[]; // the calls the user was asked about, from the whole file (release 8c plan, Task 15)
   unsaved: Unsaved[]; // the turns not yet saved, for a resumed session's saver (8d plan, step 22)
-  lastTurn: number; // the highest number on a turn or saved line, 0 with none, so a resume never numbers one again
+  lastTurn: number; // the highest number on a turn or saved line or of a prompt, 0 with none, so a resume never numbers one again
   // The history for a launch with these tools and system prompt: an Anthropic reply keeps its own content only when the
   // tools and system prompt it was saved under are these, as Anthropic refuses a thinking block once either changed
   // before it (release 8a design, "Before the build", check 2; plan, choice 4); other providers' replies keep theirs
@@ -229,6 +234,42 @@ function cutOff(reply: SavedMessage, next: SavedMessage | undefined): boolean {
 const own = (p: SavedMessage["parts"][number]) =>
   p.type === "image" && p.from === undefined ? [marker(p.id)] : p.type === "text" && p.from === undefined ? [p.text] : [];
 
+// An accepted prompt (release 9 plan, step 3): a user message line with words of the user's own, its number, the place
+// its file copies were taken in, and its line's place among the file's lines, from 0 (the start line).
+export interface Prompt {
+  n: number;
+  words: string;
+  copies?: string;
+  at: number;
+}
+
+// The one list of accepted prompts everything else is cut by (release 9 plan, step 3). A prompt's number is its line's
+// own; for a line saved before release 9, the number on its turn's own boundary line, so it agrees with what long-term
+// memory was told (unsavedOf); else the number after the highest seen before it. Its turn's boundary line is the first
+// one after it, before the next prompt, with no damaged line between, as unsavedOf pairs them.
+function acceptedOf(rows: (Line | undefined)[]): Prompt[] {
+  // A line's typed words: a user message's own parts, "" for any other line.
+  const typed = (l: Line) => (l.t === "message" && l.message.role === "user" ? l.message.parts.flatMap(own).join("") : "");
+  const accepted: Prompt[] = [];
+  let seen = 0;
+  for (const [at, l] of rows.entries()) {
+    if (l === undefined) continue;
+    if ((l.t === "turn" || l.t === "saved") && l.n > seen) seen = l.n;
+    const words = typed(l);
+    if (l.t !== "message" || !words) continue;
+    let n = l.n;
+    for (let i = at + 1; n === undefined && i < rows.length; i++) {
+      const next = rows[i];
+      if (next === undefined || typed(next)) break;
+      if (next.t === "turn") n = next.n;
+    }
+    n ??= seen + 1;
+    if (n > seen) seen = n;
+    accepted.push({ n, words, ...(l.copies !== undefined && { copies: l.copies }), at });
+  }
+  return accepted;
+}
+
 export function readTranscript(file: string, pictures: string): Read | { problem: string } {
   try {
     const rows = parse(readFileSync(file, "utf8"));
@@ -249,7 +290,8 @@ export function readTranscript(file: string, pictures: string): Read | { problem
     // A call's mark goes with a later message's call of its id, as a provider may use an id again (release 8c plan, Task 15).
     const asked = new Set<string>();
     let history: { m: SavedMessage; tools: ToolSpec[]; system: string }[] = [];
-    const prompts: string[] = [];
+    const accepted = acceptedOf(rows);
+    const prompts = accepted.map((p) => p.words);
     const calls: { name: string; input: unknown }[] = [];
     const subagents: Extract<Line, { t: "subagent" }>[] = [];
     const commands: Extract<Line, { t: "command" }>[] = [];
@@ -265,12 +307,10 @@ export function readTranscript(file: string, pictures: string): Read | { problem
       else if (l.t === "rewritten" && at >= 0) (rewrites[at] ??= new Map()).set(l.id, l.input);
     }
     for (const [i, m] of said.entries()) {
-      // As session.ts keeps them for the judge: the user's own words, each picture as its marker, and the calls of each
-      // reply that was run. A shortening's message is never one of them, so a summary never stands in for what the user
-      // typed. A cut-off reply's calls are never run (session.ts's "Not run" results); a reply a crash left without
-      // results cannot be told from one that ran, so its calls count.
-      const words = m.parts.flatMap(own).join("");
-      if (m.role === "user" && words) prompts.push(words);
+      // As session.ts keeps them for the judge: the calls of each reply that was run, as the prompts are the user's own
+      // words, each picture as its marker (acceptedOf). A shortening's message is never one of them, so a summary never
+      // stands in for what the user typed. A cut-off reply's calls are never run (session.ts's "Not run" results); a reply
+      // a crash left without results cannot be told from one that ran, so its calls count.
       if (!cutOff(m, said[i + 1])) {
         for (const p of m.parts) if (p.type === "tool_call") calls.push({ name: p.name, input: rewrites[i]?.has(p.id) ? rewrites[i].get(p.id) : p.input });
       }
@@ -321,6 +361,7 @@ export function readTranscript(file: string, pictures: string): Read | { problem
     // Codex review 5).
     let lastTurn = 0;
     for (const l of lines) if ((l.t === "turn" || l.t === "saved") && l.n > lastTurn) lastTurn = l.n;
+    for (const p of accepted) if (p.n > lastTurn) lastTurn = p.n; // the prompts' numbers too (release 9 plan, step 3)
     return {
       start,
       messages,
@@ -336,6 +377,8 @@ export function readTranscript(file: string, pictures: string): Read | { problem
         ...commands.filter((c) => !ended.has(c.id)).map(({ id, command }) => ({ kind: "command" as const, id, command })),
       ],
       prompts,
+      numbers: accepted.map((p) => p.n),
+      accepted,
       calls,
       nextPicture,
       nextTask,
@@ -452,7 +495,11 @@ function valid(l: unknown): l is Line {
     const fields = strings("id", "project", "lead", "version", "system") && typeof r.print === "boolean";
     return r.v === 1 && fields && box && date && setup && Array.isArray(r.tools);
   }
-  if (r.t === "message") return isMessage(r.message);
+  // A prompt's number and place mark, when there (release 9 plan, step 3).
+  if (r.t === "message") {
+    const n = r.n === undefined || (Number.isInteger(r.n) && (r.n as number) >= 1);
+    return isMessage(r.message) && n && (r.copies === undefined || typeof r.copies === "string");
+  }
   if (r.t === "lead") return strings("lead");
   if (r.t === "tools") return Array.isArray(r.tools);
   if (r.t === "system") return strings("system") && typeof r.box === "boolean" && setup;
@@ -489,15 +536,17 @@ export interface Unsaved {
 function unsavedOf(rows: (Line | undefined)[]): Unsaved[] {
   const ended: Unsaved[] = [];
   const saved = new Set<number>();
+  // Each turn begins at an accepted prompt, the readers' one boundary (release 9 plan, step 3).
+  const starts = new Map(acceptedOf(rows).map((p) => [p.at, p.words]));
   let now: Omit<Unsaved, "n"> | undefined;
-  for (const l of rows) {
+  for (const [at, l] of rows.entries()) {
     if (l === undefined) {
       now = undefined;
       continue;
     }
     if (l.t === "message") {
-      const words = l.message.role === "user" ? l.message.parts.flatMap(own).join("") : "";
-      if (words) now = { typed: words, texts: [] };
+      const words = starts.get(at);
+      if (words !== undefined) now = { typed: words, texts: [] };
       else if (l.message.role === "assistant") {
         for (const p of l.message.parts) if (p.type === "text" && p.text) now?.texts.push(p.text);
       }

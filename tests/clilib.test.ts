@@ -1626,6 +1626,25 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect(open("legacy").conversation.told).toEqual(told("legacy"));
     });
 
+    // Release 9 plan, step 3: the prompts' numbers go with the conversation, and the next typed prompt is numbered after
+    // the highest number in the file, a prompt line's or a turn line's.
+    it("gives the conversation its prompts' numbers, and numbers the next prompt after the highest in its file", async () => {
+      const numbered = (words: string, n?: number) => ({ ...message(prompt(words)), ...(n !== undefined && { n }) });
+      saved(dir, "numbered", [start("numbered"), numbered("one"), message(said("Done.")), numbered("two", 4), message(said("Done.")),
+        { t: "turn", at, n: 6 }]);
+      const o = open("numbered");
+      expect(o.conversation.prompts).toEqual(["one", "two"]);
+      expect(o.conversation.numbers).toEqual([1, 4]);
+      const session = new Session({ lead: new FakeProvider("a", [reply("ok")]), tools: [], system: o.conversation.system, ctx: await tempContext(),
+        bus: new Bus() });
+      session.load(o.conversation);
+      expect(session.numbers).toEqual([1, 4]);
+      await session.send("three");
+      expect(session.numbers).toEqual([1, 4, 7]);
+      const last = lines(sessionPaths(dir, "numbered").file).filter((l) => l.t === "message" && l.message.role === "user").at(-1);
+      expect(last).toMatchObject({ n: 7, message: prompt("three") });
+    });
+
     // System prompt plan, Task 7: a resumed conversation's first request, by a lead session as cli.tsx makes it, given
     // the launch's setup `now` and today's date; the notes it sent.
     const TODAY = "2026-11-17";
