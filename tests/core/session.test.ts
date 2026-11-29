@@ -1440,6 +1440,34 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect(a.seen).toHaveLength(1); // no summary request
   });
 
+  // Release 9 plan, step 5's review (the user's choice): once a rewind's saved line could not be read back (Q14 (a)), a
+  // shortening of the conversation still on screen would save a conversation the file does not hold, so /compact and a
+  // switch's shortening are refused with Q14's line, writing nothing.
+  const unreadable = { rewindPrompt: () => undefined, reread: () => ({ reason: "it could not be opened" }) };
+  const Q14 = REWIND_WORDS.unreadable("it could not be opened");
+
+  it("refuses /compact with Q14's line after a rewind's line could not be read back, writing nothing", async () => {
+    const a = new Lead("fake:a", [measured("noted")], 10_000);
+    const { session, transcript, summaries } = await setup(a, { rewinding: unreadable });
+    await session.send(big);
+    expect(session.rewind(1)).toBe("unreadable");
+    const before = readFileSync(transcript.file, "utf8");
+    await expect(session.compact("")).rejects.toThrow(Q14);
+    expect([readFileSync(transcript.file, "utf8"), a.seen.length, summaries]).toEqual([before, 1, []]);
+  });
+
+  it("refuses a switch's shortening with Q14's line after a rewind's line could not be read back, writing nothing", async () => {
+    const a = new Lead("fake:a", [measured("noted")], 10_000);
+    const { session, transcript, summaries } = await setup(a, { rewinding: unreadable });
+    await session.send(big);
+    expect(session.rewind(1)).toBe("unreadable");
+    const before = readFileSync(transcript.file, "utf8");
+    await expect(session.makeRoom(new Lead("fake:b", [], 500))).rejects.toThrow(Q14);
+    expect([readFileSync(transcript.file, "utf8"), a.seen.length, summaries]).toEqual([before, 1, []]);
+    // A switch that needs no shortening is not one.
+    expect(await session.makeRoom(new Lead("fake:c", [], 10_000))).toBeUndefined();
+  });
+
   it("refuses a switch while a turn runs, as it would shorten the history under it", async () => {
     const lead = new Held("fake:a");
     const { session } = await setup(lead);
@@ -6639,6 +6667,14 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
     );
     expect(refused).toEqual(Array(2).fill("A turn is already running"));
     expect(session.prompts).toEqual(["one"]);
+  });
+
+  it("names the missing option when a session not given the window's reads is asked to rewind", async () => {
+    const { t } = saving();
+    const session = new Session({ lead: new FakeProvider("a", []), tools: [], system: "t", ctx: await tempContext(), bus: new Bus(),
+      transcript: t });
+    expect(() => session.rewind(1)).toThrow(/^Session\.rewind needs the rewinding option$/);
+    expect(savedLines(t).some((l) => l.t === "rewound")).toBe(false);
   });
 
   it("refuses to rewind while a turn runs, leaving the turn as it is", async () => {

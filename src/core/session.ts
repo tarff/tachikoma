@@ -664,6 +664,9 @@ export class Session {
       const over = await this.#over(lead, then, signal);
       if (over === undefined) return CANCELLED;
       if (!over) return;
+      // A shortening after a rewind's saved line that could not be read back, as /compact's (Q14 (a); release 9 plan, step
+      // 5's review, the user's choice), so the switch is not made, as when a shortening cannot be made.
+      if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
       // SessionStart compact's model is `next`, the lead that reads its text once the switch is made (Task 11's code review).
       const r = await this.#shorten(lead, "between", then, signal, undefined, undefined, next.id);
       // The kept request's size as its fit check worked it out (fit.ts, fits): the same request, the new prompt, the one
@@ -681,6 +684,9 @@ export class Session {
   async compact(focus: string, signal?: AbortSignal): Promise<string | undefined> {
     // As makeRoom: a turn running would go on with the history shortened under it.
     if (this.#running) throw new Error("A turn is already running");
+    // After a rewind's saved line that could not be read back, the history here is not the file's (Q14 (a); release 9
+    // plan, step 5's review, the user's choice).
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
     this.#running = true;
     try {
       this.#offer();
@@ -705,11 +711,12 @@ export class Session {
   rewind(n: number): "done" | "unsaved" | "unreadable" {
     if (this.#running) throw new Error("A turn is already running");
     if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
+    const reads = this.opts.rewinding;
+    if (!reads) throw new Error("Session.rewind needs the rewinding option");
     this.#running = true;
     try {
       const t = this.#transcript;
       if (!t || t.failed !== null) return "unsaved";
-      const reads = this.opts.rewinding!;
       t.write({ t: "rewound", n, ...reads.rewindPrompt(t, n) });
       // Saved only when the write returns with saving still going: whatever a failed write left in the file, a resume and
       // a branch read it as not rewound, as the window is told here (transcript.ts, the cut-short mark).

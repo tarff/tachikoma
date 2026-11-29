@@ -1337,6 +1337,22 @@ describe("transcript", { timeout: 15_000 }, () => {
       expect([r.damaged, r.lastTurn]).toEqual([0, 2]);
     });
 
+    // Release 9 plan, step 5 (its review): what a rewound line without its own prompt puts back, for the window's check.
+    it("gives the system prompt and setup in force just before a listed prompt, and none for one not listed", async () => {
+      const live: Setup = { sandbox: "live", network: "off", git: "repo" };
+      const { p, t } = talked("one");
+      t.write({ t: "system", system: "Box prompt.", box: true, setup: live });
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: said("about two") });
+      let r = read(p);
+      expect(r.inForce(1)).toEqual({ system: "Be brief.", setup: { sandbox: "off" } });
+      expect(r.inForce(2)).toEqual({ system: "Box prompt.", setup: live });
+      expect(r.inForce(3)).toBeUndefined();
+      t.write({ t: "rewound", n: 2 });
+      r = read(p);
+      expect([r.inForce(1), r.inForce(2)]).toEqual([{ system: "Be brief.", setup: { sandbox: "off" } }, undefined]);
+    });
+
     it("cuts the conversation to nothing at the first prompt, the file's first prompt still naming it", async () => {
       const { p, t } = talked("one", "two");
       t.write({ t: "rewound", n: 1 });

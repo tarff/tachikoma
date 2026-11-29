@@ -12,7 +12,7 @@ import { MEMORY_LINE } from "../src/core/prompt.js";
 import { PermissionGate, visible } from "../src/core/permissions.js";
 import { listSessions, openSession, sessionPaths, sessionsDir } from "../src/core/sessions.js";
 import { Tasks } from "../src/core/tasks.js";
-import { readTranscript } from "../src/core/transcript.js";
+import { readTranscript, Transcript } from "../src/core/transcript.js";
 import type { Message, Provider, Setup, ToolSpec, Turn } from "../src/core/types.js";
 import type { ExecResult, Executor } from "../src/exec/executor.js";
 import { CommandLog } from "../src/exec/log.js";
@@ -62,6 +62,7 @@ import {
   turnAnswer,
   systemAgain,
   tilde,
+  unreadReason,
   waitForBackground,
   WindowSessions,
 } from "../src/clilib.js";
@@ -1734,6 +1735,20 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
         const again = open("rw-box", { prompt: box });
         expect(again.conversation.system).toBe(live.session.system);
         expect(lines(file)).toHaveLength(before + 1); // the resume wrote no system line
+      });
+
+      // Q14's line holds the reader's own reason, not its whole sentence; a problem worded otherwise is given whole
+      // (step 5's review).
+      it("gives the reason a file could not be read back for, or the whole problem when it names none", () => {
+        const file = path.join(dir, "rw-broken.jsonl");
+        writeFileSync(file, "not a start line\n");
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED);
+        expect(w.reread(new Transcript(file, sessionPaths(dir, "rw-broken").pictures))).toEqual({ reason: "its first line is missing or damaged" });
+        const odd = "C:\\Program Files (x86)\\s.jsonl";
+        expect(unreadReason(`${odd} could not be read as a session (EBUSY: resource busy or locked, open '${odd}').`)).toBe(
+          `EBUSY: resource busy or locked, open '${odd}'`,
+        );
+        expect(unreadReason("The disk went away.")).toBe("The disk went away.");
       });
     });
 

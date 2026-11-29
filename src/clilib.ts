@@ -1047,6 +1047,11 @@ function conversationOf(
 
 // How readTranscript's problem names its reason: "<file> could not be read as a session (<reason>)."
 const UNREAD = " could not be read as a session (";
+// The reason in readTranscript's problem, for Q14's line (release 9 plan, step 5); a problem worded otherwise, whole.
+export const unreadReason = (problem: string): string => {
+  const at = problem.indexOf(UNREAD);
+  return at < 0 || !problem.endsWith(").") ? problem : problem.slice(at + UNREAD.length, -").".length);
+};
 
 // A saved session made this window's, once the launch's lead and tools are known (release 8a design, "Resuming"; plan,
 // choice 4). It writes `-n`'s name; a `lead` line when this launch leads with another model, so the next resume opens
@@ -1209,7 +1214,7 @@ export class WindowSessions {
   // read, for Q14's line.
   reread(t: Transcript): Conversation | { reason: string } {
     const read = readTranscript(t.file, t.pictures);
-    if ("problem" in read) return { reason: read.problem.slice(read.problem.indexOf(UNREAD) + UNREAD.length, -").".length) };
+    if ("problem" in read) return { reason: unreadReason(read.problem) };
     const { rebuilt, remembered } = promptChange(read, this.prompt);
     const system = rebuilt || remembered ? this.prompt.full : read.system;
     return conversationOf(path.basename(t.file, ".jsonl"), read, t, system).conversation;
