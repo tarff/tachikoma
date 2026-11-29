@@ -4,8 +4,10 @@
 // window adds "? [y/n]" itself (App.tsx).
 
 const files = (n: number) => `${n} file${n === 1 ? "" : "s"}`;
-// Names as the lines list them: "a", "a and b", "a, b and c", as constants.ts's `listed` does for ids.
-const listed = (names: string[]) => (names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0]);
+// Names as the lines list them: "a", "a and b", "a, b and c", as constants.ts's `listed` does for ids. At least one, by
+// its type, as an empty list would print "undefined" (release 9 plan, step 1's review).
+type Names = [string, ...string[]];
+const listed = (names: Names) => (names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0]);
 const TOO_BIG = "The summary and what it keeps do not fit the model's window; nothing was changed.";
 
 export const REWIND_WORDS = {
@@ -29,7 +31,7 @@ export const REWIND_WORDS = {
   copyMode:
     "Only the sandbox's copy is changed. Changes already applied through the review stay in the folder; the review kept " +
     "backups in .tachikoma\\backups.",
-  changedSince: (names: string[]) => `These files changed since the lead last wrote them: ${listed(names)}. Restore anyway`,
+  changedSince: (names: Names) => `These files changed since the lead last wrote them: ${listed(names)}. Restore anyway`,
   rewoundBoth: (n: number, prompt: number) => `Rewound the conversation and ${files(n)} to before prompt ${prompt}.`,
   rewoundConversation: (prompt: number) => `Rewound the conversation to before prompt ${prompt}.`,
   putBack: (n: number, prompt: number) => `Put ${files(n)} back as ${n === 1 ? "it was" : "they were"} before prompt ${prompt}.`,
@@ -61,7 +63,7 @@ export const REWIND_WORDS = {
     'could put back the wrong contents. To edit without file copies, set "fileCheckpointingEnabled": false in ' +
     "settings.json and start Tachikoma again.",
   // A resume's line after a restore was interrupted.
-  interrupted: (prompt: number, names: string[], folder: string) =>
+  interrupted: (prompt: number, names: Names, folder: string) =>
     `A restore to before prompt ${prompt} was interrupted. These files may be partly put back: ${listed(names)}. Their ` +
     `copies from just before are in ${folder}.`,
   // The summary message's first line, to the model: Summarize up to here's is shorten.ts's (newHistory).

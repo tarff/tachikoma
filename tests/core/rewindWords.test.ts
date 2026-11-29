@@ -107,6 +107,15 @@ describe("rewind words", () => {
     expect(r.notWhole("EPIPE")).toBe("the copy did not arrive whole (EPIPE)");
   });
 
+  // Release 9 plan, step 1's review: an empty list would print "undefined", so the types take at least one name.
+  it("takes a list of names only with at least one name in it, against the types", () => {
+    // @ts-expect-error: an empty list of names is refused.
+    const question = () => REWIND_WORDS.changedSince([]);
+    // @ts-expect-error: an empty list of names is refused.
+    const resume = () => REWIND_WORDS.interrupted(7, [], "C:\\s\\restore");
+    expect([question, resume]).toHaveLength(2);
+  });
+
   it("is the same object in the window's constants", () => {
     expect(WINDOW_WORDS).toBe(REWIND_WORDS);
   });
