@@ -1,5 +1,10 @@
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { type DockerRun, dockerState, lineSplitter } from "../../src/sandbox/docker.js";
+import { type DockerRun, dockerState, HostFileError, launch, lineSplitter } from "../../src/sandbox/docker.js";
+import { tempDir } from "../helpers.js";
 
 // A stand-in for Docker (release 7 plan, choice 69): it records each call's arguments and gives a set answer. No file is
 // written or run, and PATH is not changed.
@@ -36,6 +41,37 @@ describe("dockerState", () => {
     const err = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n";
     const docker = fakeDocker({ code: 1, out: "\n", err });
     expect(await dockerState(docker.run)).toBe("stopped");
+  });
+});
+
+// Release 9 plan, step 10 (Q1 (a)): the part of `docker` that starts a program and wires its pipes, given Node's own
+// program in Docker's place, so a host file's raw bytes go to the program and its raw output to a host file.
+describe("launch, the runner's raw-byte route", () => {
+  // A program that copies its input to its output.
+  const echo = ["-e", "process.stdin.pipe(process.stdout)"];
+
+  it("passes a file with every byte value, larger than one stream chunk, to the program and back unchanged", async () => {
+    // More than one stream chunk, by Node's own chunk size.
+    const probe = createReadStream(import.meta.filename);
+    const chunk = probe.readableHighWaterMark;
+    probe.destroy();
+    const dir = tempDir("tachi-raw-");
+    const bytes = Buffer.from(Array.from({ length: chunk * 2 + 1 }, (_, i) => i % 256));
+    await writeFile(path.join(dir, "in.bin"), bytes);
+    const got = await launch(process.execPath, echo, { from: path.join(dir, "in.bin"), to: path.join(dir, "out.bin") });
+    expect(got).toEqual({ code: 0, out: "", err: "", sha256: createHash("sha256").update(bytes).digest("hex") });
+    expect(await readFile(path.join(dir, "out.bin"))).toEqual(bytes);
+  });
+
+  it("rejects with the host-file kind of error when the output file's folder is missing, and when the input cannot be read", async () => {
+    const dir = tempDir("tachi-raw-");
+    await writeFile(path.join(dir, "in.bin"), "x");
+    const noFolder = launch(process.execPath, echo, { from: path.join(dir, "in.bin"), to: path.join(dir, "missing", "out.bin") });
+    await expect(noFolder).rejects.toBeInstanceOf(HostFileError);
+    await expect(noFolder).rejects.toMatchObject({ error: { code: "ENOENT" } });
+    const noInput = launch(process.execPath, echo, { from: path.join(dir, "none.bin"), to: path.join(dir, "out.bin") });
+    await expect(noInput).rejects.toBeInstanceOf(HostFileError);
+    expect(existsSync(path.join(dir, "out.bin"))).toBe(false);
   });
 });
 

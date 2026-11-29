@@ -1,0 +1,560 @@
+import { createHash } from "node:crypto";
+import { existsSync, linkSync, readFileSync, realpathSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, symlink, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
+import { LocalWorkspace, type Looked, type Seen, type Skipped } from "../../src/exec/local.js";
+import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
+import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
+import { tempDir } from "../helpers.js";
+
+// Release 9 plan, step 10: the three exact-byte jobs through the box's workspace, with the host's Node standing in for
+// Docker (choice 69): no Docker is run, no program is written, PATH is not changed. What these cannot show is that the
+// real `docker exec` passes raw bytes on a real box (the user's checklist, plan section 7).
+
+const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+// The new file a swap stages beside its target (step 9, the user's choice of name).
+const LEFTOVER = /^.+\.tachikoma-restore\.\d+\.[0-9a-f]{8}\.tmp$/;
+const leftovers = async (folder: string) => (await readdir(folder)).filter((n) => LEFTOVER.test(n));
+const stopped = (words: string) => `The sandbox stopped working: ${words}. Shell and file tools are off until Tachikoma is launched again.`;
+
+// One call into the box, as the stand-in saw it: its arguments, the bytes given for its input pipe, the bytes of the
+// host file sent down it, and the bytes its output pipe wrote into a host file.
+type Call = { args: string[]; input?: Buffer; sent?: Buffer; got?: Buffer };
+
+// The host's Node in Docker's place. A call into the box (`exec -i`) runs what follows the wrapper's "_" as `node -e`
+// (the helper's loader, or the raw-byte program and its arguments), through the runner's own pipes (docker.ts, launch),
+// and is recorded. `raw` is told each raw run's arguments before it starts, and may give another program to run in its
+// place. Any other docker command (Esc's kill) is answered with exit 0, and the box is said to run.
+function standIn(opts: { raw?: (args: string[]) => Promise<string | void> | string | void } = {}) {
+  const calls: Call[] = [];
+  const run: DockerRun = async (args, o = {}) => {
+    const call: Call = { args, input: o.input };
+    calls.push(call);
+    if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
+    if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
+    const rest = args.slice(args.indexOf("_") + 1);
+    if (rest[0] === RAW) rest[0] = (await opts.raw?.(rest.slice(1))) || RAW;
+    if (o.from !== undefined && existsSync(o.from)) call.sent = readFileSync(o.from);
+    const got = await launch(process.execPath, ["-e", ...rest], o);
+    if (o.to !== undefined) call.got = readFileSync(o.to);
+    return got;
+  };
+  return { run, calls, raws: () => calls.filter((c) => c.args.includes(RAW)) };
+}
+
+// A test project holding `tree`, a folder of the test's own for copies (`store`), and `at`, a project path's place.
+async function project(tree: Record<string, string | Buffer>) {
+  const root = tempDir("tachi-boxbytes-");
+  const store = tempDir("tachi-boxbytes-store-");
+  const at = (p: string) => path.join(root, ...p.split("/"));
+  for (const [p, body] of Object.entries(tree)) {
+    await mkdir(path.dirname(at(p)), { recursive: true });
+    await writeFile(at(p), body);
+  }
+  return { root, store, at };
+}
+type Project = Awaited<ReturnType<typeof project>>;
+
+// A file `name` in `store` holding `body`, as the store keeps a copy, with what swapIn is told of it.
+async function copyOf(store: string, name: string, body: Buffer | string, mode = 0o644) {
+  const from = path.join(store, name);
+  await writeFile(from, body);
+  return { from, sha256: sha(body), mode };
+}
+
+// As tests/sandbox/helper.test.ts makes one: a junction on Windows, a symbolic link elsewhere, inside the test's own
+// folder; the test is skipped where none can be made.
+async function folderLink(ctx: TestContext, target: string, link: string): Promise<void> {
+  const made = await symlink(target, link, "junction").then(
+    () => true,
+    (err: NodeJS.ErrnoException) => {
+      if (err.code !== "EPERM" && err.code !== "EACCES") throw err;
+      return false;
+    },
+  );
+  if (!made) ctx.skip("this system cannot make a link here without more rights");
+}
+
+type Expect = { folder?: string; file?: { id: string; sha256: string } };
+// The three jobs, as each workspace takes them; the host's test hook passed on only at "staged", the one step the box's
+// can stop at (between the raw write and the finish).
+interface Jobs {
+  look(abs: string): Promise<Looked>;
+  copyOut(abs: string, to: string, expect?: { folder: string; file: string }): Promise<Seen | Skipped>;
+  swapIn(abs: string, bytes: { from: string; sha256: string; mode: number } | undefined, expect: Expect, step?: () => Promise<void>): Promise<{ kind: "done" } | Skipped>;
+}
+function jobs(ws: LocalWorkspace | BoxWorkspace): Jobs {
+  if (ws instanceof LocalWorkspace) {
+    return {
+      look: (abs) => ws.look(abs),
+      copyOut: (abs, to, expect) => ws.copyOut(abs, to, expect),
+      swapIn: (abs, bytes, expect, step) => ws.swapIn(abs, bytes, expect, step && (async (at) => (at === "staged" ? step() : undefined))),
+    };
+  }
+  return {
+    look: (abs) => ws.look(abs),
+    copyOut: (abs, to, expect) => ws.copyOut(abs, to, expect),
+    swapIn: (abs, bytes, expect, step) => ws.swapIn(abs, bytes, expect, { step }),
+  };
+}
+
+// What a promise gave, or the code of what it rejected with.
+const settled = (p: Promise<unknown>) => p.then((ok) => ok, (err: NodeJS.ErrnoException) => ({ rejected: err.code ?? err.message }));
+
+// `value` with the project's own folders put as <root> and <store>, and each identity as id1, id2, ... by first
+// appearance, so what two projects with the same files saw can be compared.
+function named(value: unknown, p: Project): unknown {
+  const ids = new Map<string, string>();
+  const places = [realpathSync.native(p.root), p.root, realpathSync.native(p.store), p.store];
+  const names = ["<root>", "<root>", "<store>", "<store>"];
+  const walk = (v: unknown): unknown => {
+    if (typeof v === "string") {
+      if (/^\d+:\d+$/.test(v)) return ids.get(v) ?? (ids.set(v, `id${ids.size + 1}`), ids.get(v));
+      return places.reduce((s, place, i) => s.split(place).join(names[i]!), v);
+    }
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
+    return v;
+  };
+  return walk(value);
+}
+
+// `scenario` run on a project holding `tree` through LocalWorkspace, and on another holding the same through the box's
+// workspace: what each saw must be the same. Gives what the box's saw.
+async function same(tree: Record<string, string | Buffer>, scenario: (p: Project, ws: Jobs) => Promise<unknown>): Promise<unknown> {
+  const seen: unknown[] = [];
+  for (const box of [false, true]) {
+    const p = await project(tree);
+    const ws = jobs(box ? new BoxWorkspace("box1", standIn().run, p.root) : new LocalWorkspace(p.root));
+    seen.push(named(await scenario(p, ws), p));
+  }
+  expect(seen[1]).toEqual(seen[0]);
+  return seen[1];
+}
+
+// A look that must find a file, and what a swap is told to expect of it.
+async function lookFile(ws: Jobs, abs: string) {
+  const seen = await ws.look(abs);
+  if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+  return { seen, expect: { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } } };
+}
+
+describe("the box's exact-byte jobs give the host's answers (release 9 plan, step 10)", () => {
+  it("looks at a file, a file not there, a folder not there, a folder and a path through a file", async () => {
+    const got = await same({ "src/a.txt": "one\r\ntwo\r\n" }, async ({ at }, ws) => [
+      await ws.look(at("src/a.txt")),
+      await ws.look(at("src/none.txt")),
+      await ws.look(at("new/deeper/none.txt")),
+      await ws.look(at("src")),
+      await ws.look(at("src/a.txt/below")),
+    ]);
+    expect(got).toMatchObject([{ kind: "file", names: 1, sha256: sha("one\r\ntwo\r\n") }, { kind: "absent" }, { kind: "absent" }, { kind: "other" }, { kind: "other" }]);
+  });
+
+  it("copies out and swaps back a file that is not UTF-8 byte for byte, and keeps CRLF endings", async () => {
+    const bytes = Buffer.concat([Buffer.from(Array.from({ length: 256 }, (_, i) => i)), Buffer.from("\r\nend\r\n")]);
+    const crlf = Buffer.from("first\r\nsecond\r\n\r\n");
+    await same({ "bin.dat": bytes, "text.txt": crlf }, async ({ store, at }, ws) => {
+      const out: unknown[] = [];
+      for (const [p, body] of [["bin.dat", bytes], ["text.txt", crlf]] as const) {
+        const copy = path.join(store, `${p}.copy`);
+        out.push(await ws.copyOut(at(p), copy));
+        out.push((await readFile(copy)).equals(body));
+        await writeFile(at(p), "the lead's edit");
+        const { expect: was } = await lookFile(ws, at(p));
+        out.push(await ws.swapIn(at(p), { from: copy, sha256: sha(body), mode: 0o644 }, was));
+        out.push((await readFile(at(p))).equals(body));
+      }
+      out.push(await leftovers(path.dirname(at("bin.dat"))));
+      return out;
+    });
+  });
+
+  it("gives absent for a copy out of a file that is not there, and makes no copy", async () => {
+    await same({ "src/a.txt": "x" }, async ({ store, at }, ws) => [await ws.copyOut(at("src/none.txt"), path.join(store, "copy")), existsSync(path.join(store, "copy"))]);
+  });
+
+  it("refuses a junction on the path and a junction as the file, one leading inside the project", async (ctx) => {
+    const got = await same({ "real/a.txt": "kept" }, async ({ store, at }, ws) => {
+      await folderLink(ctx, at("real"), at("through"));
+      const { expect: was } = await lookFile(ws, at("real/a.txt"));
+      const bytes = await copyOf(store, "new", "new");
+      return [
+        await ws.look(at("through/a.txt")),
+        await ws.look(at("through")),
+        await ws.copyOut(at("through/a.txt"), path.join(store, "copy")),
+        existsSync(path.join(store, "copy")),
+        await ws.swapIn(at("through/a.txt"), bytes, was),
+        await ws.swapIn(at("through"), bytes, {}),
+        await ws.swapIn(at("through/a.txt"), undefined, was),
+        await readFile(at("real/a.txt"), "utf8"),
+        await leftovers(at("real")),
+      ];
+    });
+    expect((got as unknown[])[0]).toEqual({ kind: "link", at: path.join("<root>", "through") });
+  });
+
+  it("tidies a path with .. in it once, and answers and acts on that one path", async (ctx) => {
+    await same({ "src/a.txt": "x", "a.txt": "top" }, async ({ store, at }, ws) => {
+      await folderLink(ctx, at("src"), at("through"));
+      const dotted = (p: string) => `${at("src")}${path.sep}..${path.sep}${p}`;
+      const { expect: was } = await lookFile(ws, dotted("a.txt"));
+      return [
+        await ws.look(dotted("through")),
+        await ws.copyOut(dotted("through"), path.join(store, "c")),
+        await ws.swapIn(dotted("through"), await copyOf(store, "n1", "new"), {}),
+        await ws.swapIn(dotted("a.txt"), await copyOf(store, "n2", "back"), was),
+        await readFile(at("a.txt"), "utf8"),
+      ];
+    });
+  });
+
+  it("skips a file with another name (a hard link) as 'names', leaving it untouched", async () => {
+    await same({ "a.txt": "mine" }, async ({ store, at }, ws) => {
+      const { expect: was } = await lookFile(ws, at("a.txt"));
+      linkSync(at("a.txt"), at("b.txt"));
+      return [
+        await ws.look(at("a.txt")),
+        await ws.swapIn(at("a.txt"), await copyOf(store, "new", "new"), was),
+        await ws.swapIn(at("a.txt"), undefined, was),
+        await readFile(at("a.txt"), "utf8"),
+        await leftovers(path.dirname(at("a.txt"))),
+      ];
+    });
+  });
+
+  it("skips a file whose fingerprint no longer matches, leaving it untouched", async () => {
+    await same({ "a.txt": "the lead's" }, async ({ store, at }, ws) => {
+      const { expect: was } = await lookFile(ws, at("a.txt"));
+      await writeFile(at("a.txt"), "the user's");
+      return [await ws.swapIn(at("a.txt"), await copyOf(store, "new", "old"), was), await readFile(at("a.txt"), "utf8"), await leftovers(path.dirname(at("a.txt")))];
+    });
+  });
+
+  it("skips a file changed after the new file is staged and before the last check, and removes the new file", async () => {
+    await same({ "src/a.txt": "the lead's" }, async ({ store, at }, ws) => {
+      const { expect: was } = await lookFile(ws, at("src/a.txt"));
+      let staged: unknown;
+      const got = await ws.swapIn(at("src/a.txt"), await copyOf(store, "new", "old"), was, async () => {
+        const names = await leftovers(at("src"));
+        staged = [names.length, names[0]!.startsWith("a.txt.tachikoma-restore."), await readFile(path.join(at("src"), names[0]!), "utf8")];
+        await writeFile(at("src/a.txt"), "the user's");
+      });
+      return [got, staged, await readFile(at("src/a.txt"), "utf8"), await leftovers(at("src"))];
+    });
+  });
+
+  it("skips a swap when the parent folder is replaced, after staging, by another holding a file with the same bytes", async () => {
+    await same({ "src/a.txt": "same" }, async ({ store, at }, ws) => {
+      const { expect: was } = await lookFile(ws, at("src/a.txt"));
+      const got = await ws.swapIn(at("src/a.txt"), await copyOf(store, "new", "old"), was, async () => {
+        await rename(at("src"), at("moved"));
+        await mkdir(at("src"));
+        await writeFile(at("src/a.txt"), "same");
+      });
+      return [got, await readFile(at("src/a.txt"), "utf8"), await leftovers(at("src"))];
+    });
+  });
+
+  it("given an earlier look's identities, skips a swap and refuses a copy out of a replaced folder or file", async () => {
+    await same({ "src/a.txt": "same", "b.txt": "same" }, async ({ store, at }, ws) => {
+      const inFolder = await lookFile(ws, at("src/a.txt"));
+      const file = await lookFile(ws, at("b.txt"));
+      await rename(at("src"), at("moved"));
+      await mkdir(at("src"));
+      await writeFile(at("src/a.txt"), "same");
+      await writeFile(at("b.new"), "same");
+      await rename(at("b.new"), at("b.txt"));
+      const bytes = await copyOf(store, "new", "old");
+      const copy = path.join(store, "copy");
+      const out = [
+        await ws.swapIn(at("src/a.txt"), bytes, inFolder.expect),
+        await ws.swapIn(at("b.txt"), bytes, file.expect),
+        await ws.copyOut(at("src/a.txt"), copy, { folder: inFolder.seen.folder, file: inFolder.seen.file }),
+        await ws.copyOut(at("b.txt"), copy, { folder: file.seen.folder, file: file.seen.file }),
+        existsSync(copy),
+        await readFile(at("src/a.txt"), "utf8"),
+        await readFile(at("b.txt"), "utf8"),
+        [...(await leftovers(at("src"))), ...(await leftovers(path.dirname(at("b.txt"))))],
+      ];
+      const again = await lookFile(ws, at("b.txt"));
+      out.push(await ws.copyOut(at("b.txt"), copy, { folder: again.seen.folder, file: again.seen.file }));
+      return out;
+    });
+  });
+
+  it("leaves the target whole and no new file when the source file is missing", async () => {
+    await same({ "a.txt": "mine" }, async ({ store, at }, ws) => {
+      const { expect: was } = await lookFile(ws, at("a.txt"));
+      const missing = { from: path.join(store, "none"), sha256: sha("x"), mode: 0o644 };
+      return [await settled(ws.swapIn(at("a.txt"), missing, was)), await readFile(at("a.txt"), "utf8"), await leftovers(path.dirname(at("a.txt")))];
+    });
+  });
+
+  it("makes no folders for a put-back where none is whose source file is missing", async () => {
+    await same({ "keep/old.txt": "kept" }, async ({ store, at }, ws) => {
+      const missing = { from: path.join(store, "none"), sha256: sha("x"), mode: 0o644 };
+      return [await settled(ws.swapIn(at("keep/new/deeper/a.txt"), missing, {})), await readdir(at("keep"))];
+    });
+  });
+
+  it("deletes a file still as the look saw it, and skips a delete of a file already gone", async () => {
+    await same({ "a.txt": "made by the lead", "b.txt": "made by the lead" }, async ({ at }, ws) => {
+      const out: unknown[] = [];
+      for (const p of ["a.txt", "b.txt"]) {
+        const { expect: was } = await lookFile(ws, at(p));
+        if (p === "b.txt") await unlink(at(p));
+        out.push(await ws.swapIn(at(p), undefined, was), existsSync(at(p)));
+      }
+      return out;
+    });
+  });
+
+  it("puts a file back where none is, making its folders, and skips one where a file has appeared", async () => {
+    await same({}, async ({ store, at }, ws) => {
+      const out: unknown[] = [await ws.look(at("new/deeper/a.txt"))];
+      out.push(await ws.swapIn(at("new/deeper/a.txt"), await copyOf(store, "a", "back"), {}), await readFile(at("new/deeper/a.txt"), "utf8"));
+      const there = await ws.look(at("new/deeper/b.txt"));
+      if (there.kind !== "absent") throw new Error(`expected absent, got ${there.kind}`);
+      await writeFile(at("new/deeper/b.txt"), "the user's");
+      out.push(await ws.swapIn(at("new/deeper/b.txt"), await copyOf(store, "b", "back"), { folder: there.folder }));
+      out.push(await readFile(at("new/deeper/b.txt"), "utf8"), await leftovers(at("new/deeper")));
+      return out;
+    });
+  });
+
+  it("removes the empty folders a skipped put-back made, and only those", async () => {
+    await same({ "keep/old.txt": "kept" }, async ({ store, at }, ws) => {
+      const short = { ...(await copyOf(store, "new", "par")), sha256: sha("partial") };
+      return [await ws.swapIn(at("keep/new/deeper/a.txt"), short, {}), existsSync(at("keep/new")), await readdir(at("keep"))];
+    });
+  });
+
+  it("keeps a folder a skipped put-back made once something appears in it, and one put in its place", async () => {
+    await same({}, async ({ store, at }, ws) => {
+      const first = await ws.swapIn(at("new/deeper/a.txt"), await copyOf(store, "a", "back"), {}, async () => {
+        await writeFile(at("new/deeper/a.txt"), "the user's");
+      });
+      const second = await ws.swapIn(at("other/inner/a.txt"), await copyOf(store, "b", "back"), {}, async () => {
+        await rename(at("other/inner"), at("moved"));
+        await mkdir(at("other/inner"));
+      });
+      return [first, await readFile(at("new/deeper/a.txt"), "utf8"), await readdir(at("new/deeper")), second, await readdir(at("other/inner"))];
+    });
+  });
+
+  it("skips a new file whose bytes are not the ones it was told to expect, and removes it", async () => {
+    await same({ "a.txt": "mine" }, async ({ store, at }, ws) => {
+      const { expect: was } = await lookFile(ws, at("a.txt"));
+      const short = { ...(await copyOf(store, "new", "par")), sha256: sha("partial") };
+      return [await ws.swapIn(at("a.txt"), short, was), await readFile(at("a.txt"), "utf8"), await leftovers(path.dirname(at("a.txt")))];
+    });
+  });
+
+  it("rejects a copy out whose new file cannot be written, and never writes over a file already there", async () => {
+    await same({ "a.txt": "mine" }, async ({ store, at }, ws) => {
+      await writeFile(path.join(store, "taken"), "someone's");
+      return [
+        await settled(ws.copyOut(at("a.txt"), path.join(store, "missing", "copy"))),
+        existsSync(path.join(store, "missing")),
+        await settled(ws.copyOut(at("a.txt"), path.join(store, "taken"))),
+        await readFile(path.join(store, "taken"), "utf8"),
+      ];
+    });
+  });
+});
+
+describe("the box's exact-byte jobs alone", () => {
+  it("refuses a path leaving the root, and a link that stays inside it", async (ctx) => {
+    const { root, store, at } = await project({ "real/a.txt": "kept" });
+    const box = new BoxWorkspace("box1", standIn().run, root);
+    const outside = path.resolve(root, "..", "other.txt");
+    const refused = `${outside} is outside the project, which the sandbox never opens`;
+    await expect(box.look(outside)).rejects.toThrow(refused);
+    await expect(box.copyOut(outside, path.join(store, "c"))).rejects.toThrow(refused);
+    await expect(box.swapIn(outside, await copyOf(store, "n", "x"), {})).rejects.toThrow(refused);
+    expect(existsSync(outside)).toBe(false);
+    expect(existsSync(path.join(store, "c"))).toBe(false);
+    await folderLink(ctx, at("real"), at("through"));
+    expect(await box.look(at("through/a.txt"))).toEqual({ kind: "link", at: at("through") });
+  });
+
+  it("throws the stopped error for each job once the box has stopped, without Docker", async () => {
+    const { root, store, at } = await project({ "a.txt": "x" });
+    const fake = standIn();
+    const state = new BoxState("box1", fake.run);
+    state.fail("the box stopped");
+    const box = new BoxWorkspace("box1", fake.run, root, state);
+    await expect(box.look(at("a.txt"))).rejects.toThrow(stopped("the box stopped"));
+    await expect(box.copyOut(at("a.txt"), path.join(store, "c"))).rejects.toThrow(stopped("the box stopped"));
+    await expect(box.swapIn(at("a.txt"), await copyOf(store, "n", "y"), {})).rejects.toThrow(stopped("the box stopped"));
+    expect(fake.calls).toEqual([]);
+  });
+
+  it("fails only a copy out whose host file cannot be written, and the box stays on", async () => {
+    const { root, store, at } = await project({ "a.txt": "x" });
+    const box = new BoxWorkspace("box1", standIn().run, root);
+    await expect(box.copyOut(at("a.txt"), path.join(store, "missing", "copy"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await box.readText(at("a.txt"))).toBe("x");
+  });
+
+  it("fails only a swap in whose host source cannot be read, and the box stays on", async () => {
+    const { root, store, at } = await project({ "a.txt": "x" });
+    const box = new BoxWorkspace("box1", standIn().run, root);
+    const seen = await box.look(at("a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const missing = { from: path.join(store, "none"), sha256: sha("y"), mode: 0o644 };
+    await expect(box.swapIn(at("a.txt"), missing, { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await box.readText(at("a.txt"))).toBe("x");
+    expect(await leftovers(root)).toEqual([]);
+  });
+
+  // Stand-ins for a transfer that ends early: the raw program's own, cut. `out` sends half the file but reports the
+  // whole one's fingerprint; `in` writes half of what it is sent into the new file and reports what it wrote; `quit`
+  // writes half and ends with no result.
+  const CUT = {
+    out:
+      'const fs=require("node:fs"),[,file]=process.argv.slice(1),b=fs.readFileSync(file),s=fs.statSync(file,{bigint:true});' +
+      'process.stdout.write(b.subarray(0,b.length>>1));process.stderr.write(JSON.stringify({file:s.dev+":"+s.ino,sha256:require("node:crypto").createHash("sha256").update(b).digest("hex")})+"\\n")',
+    in:
+      'const fs=require("node:fs"),[,file]=process.argv.slice(1),parts=[];process.stdin.on("data",(d)=>parts.push(d)).on("end",()=>{' +
+      'const b=Buffer.concat(parts),half=b.subarray(0,b.length>>1);fs.writeFileSync(file,half,{flag:"wx"});const s=fs.statSync(file,{bigint:true});' +
+      'process.stderr.write(JSON.stringify({file:s.dev+":"+s.ino,sha256:require("node:crypto").createHash("sha256").update(half).digest("hex")})+"\\n")})',
+    quit:
+      'const fs=require("node:fs"),[way,file]=process.argv.slice(1);if(way==="out")process.stdout.write(fs.readFileSync(file).subarray(0,1));' +
+      'else fs.writeFileSync(file,"x",{flag:"wx"});process.exitCode=1',
+  };
+
+  it("does not accept a transfer cut short: no host file is left, and no file is swapped", async () => {
+    const { root, store, at } = await project({ "a.txt": "the lead's bytes", "b.txt": "the lead's" });
+    const cut = (program: string) => new BoxWorkspace("box1", standIn({ raw: () => program }).run, root);
+    await expect(cut(CUT.out).copyOut(at("a.txt"), path.join(store, "c1"))).rejects.toThrow("the copy did not arrive whole");
+    await expect(cut(CUT.quit).copyOut(at("a.txt"), path.join(store, "c2"))).rejects.toThrow("The file tool stopped in the box before it answered: exit code 1.");
+    expect(await readdir(store)).toEqual([]);
+    const seen = await new BoxWorkspace("box1", standIn().run, root).look(at("b.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const was = { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } };
+    const bytes = await copyOf(store, "new", "the earlier bytes");
+    expect(await cut(CUT.in).swapIn(at("b.txt"), bytes, was)).toEqual({ kind: "skipped", why: "staged" });
+    await expect(cut(CUT.quit).swapIn(at("b.txt"), bytes, was)).rejects.toThrow("The file tool stopped in the box before it answered: exit code 1.");
+    expect(await readFile(at("b.txt"), "utf8")).toBe("the lead's");
+    expect(await leftovers(root)).toEqual([]);
+  });
+
+  it("answers a stop during a transfer with Cancelled, sends the group kill, and leaves nothing", async () => {
+    const { root, store, at } = await project({ "a.txt": "x" });
+    let begin!: () => void;
+    const begun = new Promise<void>((resolve) => (begin = resolve));
+    // A raw program that never ends.
+    const fake = standIn({ raw: () => (begin(), "setInterval(() => {})") });
+    const box = new BoxWorkspace("box1", fake.run, root);
+    const stop = new AbortController();
+    const copying = box.copyOut(at("a.txt"), path.join(store, "c"), undefined, stop.signal);
+    await begun;
+    stop.abort();
+    await expect(copying).rejects.toThrow("Cancelled");
+    expect(fake.calls.some((c) => c.args[1] !== "-i" && c.args.at(-1)!.startsWith("touch /tmp/tachikoma-"))).toBe(true);
+    expect(await readdir(store)).toEqual([]);
+    const seen = await box.look(at("a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const again = new AbortController();
+    const swapBegun = new Promise<void>((resolve) => (begin = resolve));
+    const swapping = box.swapIn(at("a.txt"), await copyOf(store, "new", "y"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, { signal: again.signal });
+    await swapBegun;
+    again.abort();
+    await expect(swapping).rejects.toThrow("Cancelled");
+    expect(await readFile(at("a.txt"), "utf8")).toBe("x");
+    expect(await leftovers(root)).toEqual([]);
+  });
+
+  it("switches the box off when the runner says Docker failed, as today", async () => {
+    const { root, store, at } = await project({ "a.txt": "x" });
+    const inner = standIn();
+    const run: DockerRun = async (args, o) => (args.includes(RAW) ? "missing" : inner.run(args, o));
+    const box = new BoxWorkspace("box1", run, root);
+    await expect(box.copyOut(at("a.txt"), path.join(store, "c"))).rejects.toThrow(stopped("no docker program is on PATH any more"));
+    await expect(box.readText(at("a.txt"))).rejects.toThrow(stopped("no docker program is on PATH any more"));
+    expect(existsSync(path.join(store, "c"))).toBe(false);
+  });
+
+  it("copies out and swaps in a file whose bytes are themselves an instruction, byte for byte, never acting on it", async () => {
+    const { root, store, at } = await project({});
+    const pwned = at("pwned.txt");
+    // The text of a helper request (LOADER's input), then the text of a raw program's result line.
+    const request = JSON.stringify({ code: `require("node:fs").writeFileSync(${JSON.stringify(pwned)}, "x"); return 1;`, request: { op: "writeText", root, path: pwned, content: "x" } });
+    const body = Buffer.from(`${request}\n${JSON.stringify({ file: "1:1", sha256: sha("") })}\n`);
+    await writeFile(at("a.txt"), body);
+    const fake = standIn();
+    const box = new BoxWorkspace("box1", fake.run, root);
+    const copy = path.join(store, "copy");
+    expect(await box.copyOut(at("a.txt"), copy)).toMatchObject({ kind: "file", sha256: sha(body) });
+    expect(await readFile(copy)).toEqual(body);
+    await writeFile(at("a.txt"), "the lead's edit");
+    const seen = await box.look(at("a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    expect(await box.swapIn(at("a.txt"), { from: copy, sha256: sha(body), mode: 0o644 }, { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).toEqual({ kind: "done" });
+    expect(await readFile(at("a.txt"))).toEqual(body);
+    expect(existsSync(pwned)).toBe(false);
+  });
+
+  it("sends only the file's bytes down each pipe, the instructions only among the arguments", async () => {
+    const { root, store, at } = await project({ "a.txt": "the lead's" });
+    const body = Buffer.from("caf\xe9\r\n\x00bytes");
+    await writeFile(at("a.txt"), body);
+    const fake = standIn();
+    const box = new BoxWorkspace("box1", fake.run, root);
+    const copy = path.join(store, "copy");
+    await box.copyOut(at("a.txt"), copy);
+    const seen = await box.look(at("a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const back = await copyOf(store, "back", "the earlier bytes");
+    expect(await box.swapIn(at("a.txt"), back, { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).toEqual({ kind: "done" });
+    const [out, into] = fake.raws();
+    // The copy out: nothing in, exactly the file's bytes out; which way and which file only among its arguments.
+    expect(out!.input).toBeUndefined();
+    expect(out!.sent).toBeUndefined();
+    expect(out!.got).toEqual(body);
+    expect(out!.args.slice(out!.args.indexOf(RAW) + 1)).toEqual(["out", at("a.txt")]);
+    // The swap in: exactly the copy's bytes in, given as the host file, never as a buffer of its own.
+    expect(into!.input).toBeUndefined();
+    expect(into!.sent).toEqual(Buffer.from("the earlier bytes"));
+    expect(into!.got).toBeUndefined();
+    const [way, staged, mode] = into!.args.slice(into!.args.indexOf(RAW) + 1);
+    expect([way, path.dirname(staged!), LEFTOVER.test(path.basename(staged!)), mode]).toEqual(["in", root, true, String(seen.mode)]);
+  });
+
+  it("does not accept a copy out when the raw program opened another file than the one the check saw", async () => {
+    const { root, store, at } = await project({ "a.txt": "same" });
+    // The file swapped for another with the very same bytes, between the check and the raw program's open.
+    const fake = standIn({
+      raw: async () => {
+        await writeFile(at("a.new"), "same");
+        await rename(at("a.new"), at("a.txt"));
+      },
+    });
+    const box = new BoxWorkspace("box1", fake.run, root);
+    expect(await box.copyOut(at("a.txt"), path.join(store, "copy"))).toEqual({ kind: "skipped", why: "replaced" });
+    expect(await readdir(store)).toEqual([]);
+  });
+
+  it("still gives a shell command its exit code after a failed raw job, through the same stand-in", async () => {
+    const { root, store, at } = await project({ "a.txt": "x" });
+    const inner = standIn();
+    const run: DockerRun = async (args, o) => {
+      if (args[0] === "run") return { code: 0, out: "box1\n", err: "" };
+      if (args[0] === "exec" && args[1] === "-w") return { code: 3, out: "", err: "" };
+      return inner.run(args, o);
+    };
+    const shell = await DockerExecutor.start(
+      { image: "tachikoma-sandbox:0123456789ab", folder: root, network: "off", limits: { memory: 512 * 2 ** 20, cpus: 1, pids: 64 }, mounts: [], session: "s1", user: "1000:1000" },
+      run,
+    );
+    // Removed through the stand-in at once, so a failed assertion cannot leave the exit handler a real `docker rm -f`.
+    onTestFinished(() => shell.stop());
+    const box = new BoxWorkspace(shell.id, run, root, shell.state);
+    await expect(box.copyOut(at("a.txt"), path.join(store, "missing", "copy"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await shell.exec("exit 3", "/work")).toMatchObject({ code: 3 });
+  });
+});

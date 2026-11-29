@@ -8,7 +8,7 @@ import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import { BoxWorkspace, helperCode, LOADER } from "../../src/sandbox/boxWorkspace.js";
-import type { DockerRun } from "../../src/sandbox/docker.js";
+import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
 import { tempDir, TREE } from "../helpers.js";
 
@@ -26,15 +26,16 @@ function node(args: string[], input: Buffer | undefined, signal?: AbortSignal): 
   });
 }
 
-// The host's Node in place of Docker (choice 69): a call (`exec -i`) runs its loader, the last argument, with the call's
-// input; any other docker command (Esc's kill) is recorded and answered with exit 0. No file is written or run, and PATH
-// is not changed. `started` is told when a call's node starts.
+// The host's Node in place of Docker (choice 69): a call (`exec -i`) runs what follows the wrapper's "_" as `node -e`
+// (its loader, or release 9's raw-byte program and its arguments), through the runner's own pipes (docker.ts, launch),
+// so a host file's bytes go in and out as a box's would; any other docker command (Esc's kill) is recorded and
+// answered with exit 0. No file is written or run, and PATH is not changed. `started` is told when a call's node starts.
 function hostNode(started?: () => void) {
   const calls: string[][] = [];
   const run: DockerRun = async (args, opts = {}) => {
     calls.push(args);
     if (args[1] !== "-i") return { code: 0, out: "", err: "" };
-    const ran = node(["-e", args.at(-1)!], opts.input, opts.signal);
+    const ran = launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], opts);
     started?.();
     return ran;
   };

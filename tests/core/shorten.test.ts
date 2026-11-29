@@ -67,6 +67,9 @@ function workspace(files: Record<string, string>): Workspace {
     find: no,
     search: no,
     branch: no,
+    look: no,
+    copyOut: no,
+    swapIn: no,
   };
 }
 
