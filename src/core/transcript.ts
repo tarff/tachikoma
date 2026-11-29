@@ -424,6 +424,10 @@ export function readTranscript(file: string, pictures: string): Read | { problem
       if (l.t === "system") {
         system = l.system;
         setup = known(l);
+        // For a summarized line alone, it begins what was told again, from what was told just before it (release 9 plan,
+        // step 6's review, fix 3, the user's choice (a)); what was told itself goes on as before.
+        base = told;
+        baseRow = row;
       }
       if (l.t === "interactive") print = false;
       if (l.t === "message") {

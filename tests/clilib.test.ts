@@ -1782,6 +1782,26 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect(await sendAfter(open("moved", { prompt: inBox }), LIVE_ON)).toEqual([]);
     });
 
+    // Release 9 plan, step 6's review, fix 3 (the user's choice (a)): a summarized line that takes away the setup note sent
+    // after a resume under another setup counts it as not told, so the next request sends it again; the conversation a
+    // rewind or Summarize takes in place (reread) and a fresh resume agree.
+    it("sends the setup note again once a summary takes away the one sent after a resume under another setup", async () => {
+      const file = savedOn("moved-summed", OFF);
+      const first = open("moved-summed", { prompt: inBox });
+      expect(await sendAfter(first, LIVE_ON)).toEqual([setupNote(OFF, LIVE_ON, host)]);
+      first.release();
+      const summary: Message = { role: "user", parts: [{ type: "text", text: "the summary" }] };
+      appendFileSync(file, `${JSON.stringify({ t: "summarized", at, side: "from", n: 2, message: summary })}\n`);
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, inBox);
+      const live = w.reread(new Transcript(file, sessionPaths(dir, "moved-summed").pictures));
+      if ("reason" in live) throw new Error(live.reason);
+      const again = open("moved-summed", { prompt: inBox });
+      expect(lines(file).filter((l) => l.t === "system")).toHaveLength(1);
+      expect([live.messages, live.system, live.told]).toEqual([again.conversation.messages, again.conversation.system, again.conversation.told]);
+      expect(again.conversation.told?.setup).toEqual(OFF);
+      expect(await sendAfter(again, LIVE_ON)).toEqual([setupNote(OFF, LIVE_ON, host)]);
+    });
+
     it("sends no setup note to a conversation resumed under its first setup again", async () => {
       const file = savedOn("back", OFF);
       open("back", { prompt: inBox }).release();

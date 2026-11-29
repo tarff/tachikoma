@@ -1780,6 +1780,26 @@ describe("transcript", { timeout: 15_000 }, () => {
       expect(r.told).toEqual(told);
     });
 
+    // The step's review, fix 3 (the user's choice (a)): a resume's system line begins what was told again, from what was
+    // told just before it, so a note before it still counts once summarized away, and only the notes after it are counted.
+    it("works out what was told again from just before a resume's system line, a note before it still counting once summarized away", async () => {
+      const OFF: Setup = { sandbox: "off", git: "repo" };
+      const COPY_ON: Setup = { sandbox: "copy", network: "on", git: "copy" };
+      const LIVE_OFF: Setup = { sandbox: "live", network: "off", git: "repo" };
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write({ ...start, box: false, date: "2026-11-17", setup: OFF });
+      const noted: Message = { role: "user", parts: [{ type: "text", text: "one" }, { type: "text", text: "Another setup.", from: "note", note: { setup: COPY_ON } }] };
+      t.write({ t: "message", message: noted, n: 1 });
+      t.write({ t: "message", message: said("first") });
+      t.write({ t: "system", system: "Box.", box: true, setup: LIVE_OFF });
+      t.write({ t: "message", message: prompt("two"), n: 2 });
+      t.write({ t: "message", message: said("second") });
+      t.write({ t: "summarized", side: "up to", n: 2, message: summary });
+      const r = read(p);
+      expect([r.messages, r.system, r.setup, r.told]).toEqual([[summary, prompt("two"), said("second")], "Box.", LIVE_OFF, { date: "2026-11-17", setup: COPY_ON }]);
+    });
+
     it("splits the conversation at a prompt plainly or through an earlier summary, saying which, for the session", async () => {
       const p = place();
       const t = new Transcript(p.file, p.pictures);
