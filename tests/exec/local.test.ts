@@ -1,11 +1,12 @@
-import { copyFileSync, existsSync, readFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, linkSync, readFileSync, realpathSync } from "node:fs";
+import { chmod, mkdir, open, readdir, readFile, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { system32 } from "../../src/exec/env.js";
-import { LocalExecutor, shellFor } from "../../src/exec/local.js";
-import { tempContext } from "../helpers.js";
+import { LocalExecutor, LocalWorkspace, shellFor } from "../../src/exec/local.js";
+import { tempContext, tempDir } from "../helpers.js";
 
 const alive = (pid: number) => {
   try {
@@ -239,4 +240,337 @@ describe("LocalExecutor.start", () => {
     run.stop();
     expect(alive(pid)).toBe(true);
   }, 15_000);
+});
+
+// Release 9 plan, step 9: the three exact-byte jobs on the host, which Restore code and the store of file copies use.
+describe("LocalWorkspace's exact-byte jobs", () => {
+  const windows = process.platform === "win32";
+  const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+  const idOf = async (p: string) => {
+    const st = await stat(p, { bigint: true });
+    return `${st.dev}:${st.ino}`;
+  };
+  // The new file a swap stages beside its target (the user's choice of name, step 9).
+  const LEFTOVER = /^.+\.tachikoma-restore\.\d+\.[0-9a-f]{8}\.tmp$/;
+  const leftovers = async (folder: string) => (await readdir(folder)).filter((n) => LEFTOVER.test(n));
+
+  // A test project holding `tree`, a folder of the test's own for copies (`store`), and `at`, a project path's place.
+  async function project(tree: Record<string, string | Buffer>) {
+    const root = tempDir("tachi-bytes-");
+    const store = tempDir("tachi-bytes-store-");
+    const at = (p: string) => path.join(root, ...p.split("/"));
+    for (const [p, body] of Object.entries(tree)) {
+      await mkdir(path.dirname(at(p)), { recursive: true });
+      await writeFile(at(p), body);
+    }
+    return { root, store, at, ws: new LocalWorkspace(root) };
+  }
+
+  // As tests/sandbox/helper.test.ts makes one: a junction on Windows, a symbolic link elsewhere, inside the test's own
+  // folder; the test is skipped where none can be made.
+  async function folderLink(ctx: TestContext, target: string, link: string): Promise<void> {
+    const made = await symlink(target, link, "junction").then(
+      () => true,
+      (err: NodeJS.ErrnoException) => {
+        if (err.code !== "EPERM" && err.code !== "EACCES") throw err;
+        return false;
+      },
+    );
+    if (!made) ctx.skip("this system cannot make a link here without more rights");
+  }
+
+  // A file `name` in `store` holding `body`, as the store keeps a copy, with what swapIn is told of it.
+  async function copyOf(store: string, name: string, body: Buffer | string, mode = 0o644) {
+    const from = path.join(store, name);
+    await writeFile(from, body);
+    return { from, sha256: sha(body), mode };
+  }
+
+  it("looks at a file following no link: its fingerprint, names, identities, real place and bits", async () => {
+    const { root, at, ws } = await project({ "src/a.txt": "one\r\ntwo\r\n" });
+    const real = realpathSync.native(root);
+    const st = await stat(at("src/a.txt"));
+    expect(await ws.look(at("src/a.txt"))).toEqual({
+      kind: "file",
+      real: path.join(real, "src", "a.txt"),
+      folder: await idOf(at("src")),
+      file: await idOf(at("src/a.txt")),
+      names: 1,
+      sha256: sha("one\r\ntwo\r\n"),
+      mode: st.mode & 0o777,
+    });
+    expect(await ws.look(at("src/none.txt"))).toEqual({ kind: "absent", real: path.join(real, "src", "none.txt"), folder: await idOf(at("src")) });
+    // No folder to name when the file's own folder is not there.
+    expect(await ws.look(at("new/deeper/none.txt"))).toEqual({ kind: "absent", real: path.join(real, "new", "deeper", "none.txt") });
+    expect(await ws.look(at("src"))).toEqual({ kind: "other", at: at("src") });
+    expect(await ws.look(at("src/a.txt/below"))).toEqual({ kind: "other", at: at("src/a.txt") });
+  });
+
+  it("looks at a file outside the project, walked from the drive's root", async () => {
+    const { ws } = await project({});
+    // Its real place, as the store records one: Temp may be named by a short name (CI's RUNNER~1), which the walk does
+    // not take for the folder it names.
+    const outside = realpathSync.native(tempDir("tachi-bytes-outside-"));
+    await writeFile(path.join(outside, "b.txt"), "far");
+    expect(await ws.look(path.join(outside, "b.txt"))).toMatchObject({ kind: "file", sha256: sha("far"), names: 1 });
+  });
+
+  it("copies out and swaps back a file that is not UTF-8 byte for byte, and keeps CRLF endings", async () => {
+    const bytes = Buffer.concat([Buffer.from(Array.from({ length: 256 }, (_, i) => i)), Buffer.from("\r\nend\r\n")]);
+    const crlf = "first\r\nsecond\r\n\r\n";
+    const { store, at, ws } = await project({ "bin.dat": bytes, "text.txt": crlf });
+    for (const [p, body] of [["bin.dat", bytes], ["text.txt", Buffer.from(crlf)]] as const) {
+      const copy = path.join(store, `${p}.copy`);
+      const out = await ws.copyOut(at(p), copy);
+      expect(out).toMatchObject({ kind: "file", sha256: sha(body), names: 1 });
+      expect(await readFile(copy)).toEqual(body);
+      await writeFile(at(p), "the lead's edit");
+      const seen = await ws.look(at(p));
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      expect(await ws.swapIn(at(p), { from: copy, sha256: sha(body), mode: 0o644 }, { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).toEqual({
+        kind: "done",
+      });
+      expect(await readFile(at(p))).toEqual(body);
+    }
+    expect(await leftovers(path.dirname(at("bin.dat")))).toEqual([]);
+  });
+
+  it("gives absent for a copy out of a file that is not there, and makes no copy", async () => {
+    const { store, at, ws } = await project({ "src/a.txt": "x" });
+    const copy = path.join(store, "copy");
+    expect(await ws.copyOut(at("src/none.txt"), copy)).toEqual({ kind: "absent", real: path.join(realpathSync.native(path.dirname(at("src/a.txt"))), "none.txt"), folder: await idOf(at("src")) });
+    expect(existsSync(copy)).toBe(false);
+  });
+
+  it("refuses a junction on the path and a junction as the file, also one leading inside the project", async (ctx) => {
+    const { store, at, ws } = await project({ "real/a.txt": "kept" });
+    await folderLink(ctx, at("real"), at("through"));
+    expect(await ws.look(at("through/a.txt"))).toEqual({ kind: "link", at: at("through") });
+    expect(await ws.look(at("through"))).toEqual({ kind: "link", at: at("through") });
+    const copy = path.join(store, "copy");
+    expect(await ws.copyOut(at("through/a.txt"), copy)).toEqual({ kind: "skipped", why: "link", at: at("through") });
+    expect(existsSync(copy)).toBe(false);
+    const seen = await ws.look(at("real/a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const bytes = await copyOf(store, "new", "new");
+    const expect1 = { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } };
+    expect(await ws.swapIn(at("through/a.txt"), bytes, expect1)).toEqual({ kind: "skipped", why: "link", at: at("through") });
+    expect(await ws.swapIn(at("through"), bytes, {})).toEqual({ kind: "skipped", why: "link", at: at("through") });
+    expect(await ws.swapIn(at("through/a.txt"), undefined, expect1)).toEqual({ kind: "skipped", why: "link", at: at("through") });
+    expect(await readFile(at("real/a.txt"), "utf8")).toBe("kept");
+    expect(await leftovers(at("real"))).toEqual([]);
+    expect(await leftovers(path.dirname(at("real")))).toEqual([]);
+  });
+
+  it("skips a file with another name (a hard link) as 'names', leaving it untouched", async () => {
+    const { store, at, ws } = await project({ "a.txt": "mine" });
+    const seen = await ws.look(at("a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    linkSync(at("a.txt"), at("b.txt"));
+    expect(await ws.look(at("a.txt"))).toMatchObject({ kind: "file", names: 2 });
+    const expected = { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } };
+    expect(await ws.swapIn(at("a.txt"), await copyOf(store, "new", "new"), expected)).toEqual({ kind: "skipped", why: "names" });
+    expect(await ws.swapIn(at("a.txt"), undefined, expected)).toEqual({ kind: "skipped", why: "names" });
+    expect(await readFile(at("a.txt"), "utf8")).toBe("mine");
+    expect(await leftovers(path.dirname(at("a.txt")))).toEqual([]);
+  });
+
+  it("skips a file whose fingerprint no longer matches, leaving it untouched", async () => {
+    const { store, at, ws } = await project({ "a.txt": "the lead's" });
+    const seen = await ws.look(at("a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    await writeFile(at("a.txt"), "the user's");
+    expect(await ws.swapIn(at("a.txt"), await copyOf(store, "new", "old"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).toEqual({
+      kind: "skipped",
+      why: "changed",
+    });
+    expect(await readFile(at("a.txt"), "utf8")).toBe("the user's");
+    expect(await leftovers(path.dirname(at("a.txt")))).toEqual([]);
+  });
+
+  it("skips a file changed after the new file is staged and before the last check, and removes the new file", async () => {
+    const { store, at, ws } = await project({ "src/a.txt": "the lead's" });
+    const seen = await ws.look(at("src/a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const steps: string[] = [];
+    const got = await ws.swapIn(at("src/a.txt"), await copyOf(store, "new", "old"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, async (step) => {
+      steps.push(step);
+      if (step !== "staged") return;
+      // The new file is there, named as Tachikoma's restore leftover, beside its target.
+      const staged = await leftovers(at("src"));
+      expect(staged).toHaveLength(1);
+      expect(staged[0]!.startsWith("a.txt.tachikoma-restore.")).toBe(true);
+      expect(await readFile(path.join(at("src"), staged[0]!), "utf8")).toBe("old");
+      await writeFile(at("src/a.txt"), "the user's");
+    });
+    expect(got).toEqual({ kind: "skipped", why: "changed" });
+    expect(steps).toEqual(["staged"]);
+    expect(await readFile(at("src/a.txt"), "utf8")).toBe("the user's");
+    expect(await leftovers(at("src"))).toEqual([]);
+  });
+
+  it("calls the test hook after staging and after the last check, then renames", async () => {
+    const { store, at, ws } = await project({ "a.txt": "the lead's" });
+    const seen = await ws.look(at("a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const steps: string[] = [];
+    const got = await ws.swapIn(at("a.txt"), await copyOf(store, "new", "old"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, async (step) => {
+      steps.push(step);
+      // Not yet renamed at either step.
+      expect(await readFile(at("a.txt"), "utf8")).toBe("the lead's");
+    });
+    expect(got).toEqual({ kind: "done" });
+    expect(steps).toEqual(["staged", "checked"]);
+    expect(await readFile(at("a.txt"), "utf8")).toBe("old");
+  });
+
+  it("skips a swap when the parent folder is replaced, after staging, by another holding a file with the same bytes", async () => {
+    const { store, at, ws } = await project({ "src/a.txt": "same" });
+    const seen = await ws.look(at("src/a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const got = await ws.swapIn(at("src/a.txt"), await copyOf(store, "new", "old"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, async (step) => {
+      if (step !== "staged") return;
+      await rename(at("src"), at("moved"));
+      await mkdir(at("src"));
+      await writeFile(at("src/a.txt"), "same");
+    });
+    expect(got).toEqual({ kind: "skipped", why: "folder" });
+    expect(await readFile(at("src/a.txt"), "utf8")).toBe("same");
+    expect(await leftovers(at("src"))).toEqual([]);
+  });
+
+  it("given an earlier look's identities, skips a swap and refuses a copy out of a replaced folder or file", async () => {
+    const { store, at, ws } = await project({ "src/a.txt": "same", "b.txt": "same" });
+    const look = async (p: string) => {
+      const seen = await ws.look(at(p));
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      return seen;
+    };
+    const inFolder = await look("src/a.txt");
+    const file = await look("b.txt");
+    // The folder swapped for another holding a file with the very same bytes, before either job is called.
+    await rename(at("src"), at("moved"));
+    await mkdir(at("src"));
+    await writeFile(at("src/a.txt"), "same");
+    // The file swapped for another with the same bytes, made before the first goes, so it is another file.
+    await writeFile(at("b.new"), "same");
+    await rename(at("b.new"), at("b.txt"));
+    const bytes = await copyOf(store, "new", "old");
+    expect(await ws.swapIn(at("src/a.txt"), bytes, { folder: inFolder.folder, file: { id: inFolder.file, sha256: inFolder.sha256 } })).toEqual({
+      kind: "skipped",
+      why: "folder",
+    });
+    expect(await ws.swapIn(at("b.txt"), bytes, { folder: file.folder, file: { id: file.file, sha256: file.sha256 } })).toEqual({ kind: "skipped", why: "replaced" });
+    const copy = path.join(store, "copy");
+    expect(await ws.copyOut(at("src/a.txt"), copy, { folder: inFolder.folder, file: inFolder.file })).toEqual({ kind: "skipped", why: "folder" });
+    expect(await ws.copyOut(at("b.txt"), copy, { folder: file.folder, file: file.file })).toEqual({ kind: "skipped", why: "replaced" });
+    expect(existsSync(copy)).toBe(false);
+    expect(await readFile(at("src/a.txt"), "utf8")).toBe("same");
+    expect(await readFile(at("b.txt"), "utf8")).toBe("same");
+    expect([...(await leftovers(at("src"))), ...(await leftovers(path.dirname(at("b.txt"))))]).toEqual([]);
+    // The same identities, with nothing replaced, copy out as asked.
+    const again = await look("b.txt");
+    expect(await ws.copyOut(at("b.txt"), copy, { folder: again.folder, file: again.file })).toMatchObject({ kind: "file", file: again.file });
+  });
+
+  it("leaves the target whole and no new file when the source file is missing", async () => {
+    const { store, at, ws } = await project({ "a.txt": "mine" });
+    const seen = await ws.look(at("a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const missing = { from: path.join(store, "none"), sha256: sha("x"), mode: 0o644 };
+    await expect(ws.swapIn(at("a.txt"), missing, { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(at("a.txt"), "utf8")).toBe("mine");
+    expect(await leftovers(path.dirname(at("a.txt")))).toEqual([]);
+  });
+
+  it("deletes a file still as the look saw it, and skips a delete of a file already gone", async () => {
+    const { at, ws } = await project({ "a.txt": "made by the lead", "b.txt": "made by the lead" });
+    for (const p of ["a.txt", "b.txt"]) {
+      const seen = await ws.look(at(p));
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      if (p === "b.txt") await unlink(at(p));
+      const got = await ws.swapIn(at(p), undefined, { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } });
+      expect(got).toEqual(p === "a.txt" ? { kind: "done" } : { kind: "skipped", why: "changed" });
+      expect(existsSync(at(p))).toBe(false);
+    }
+  });
+
+  it("puts a file back where none is, making its folders, and skips one where a file has appeared", async () => {
+    const { store, at, ws } = await project({});
+    const seen = await ws.look(at("new/deeper/a.txt"));
+    expect(seen).toMatchObject({ kind: "absent" });
+    expect(await ws.swapIn(at("new/deeper/a.txt"), await copyOf(store, "a", "back"), {})).toEqual({ kind: "done" });
+    expect(await readFile(at("new/deeper/a.txt"), "utf8")).toBe("back");
+    // The folder there now is expected; a file in it where none was is not.
+    const there = await ws.look(at("new/deeper/b.txt"));
+    if (there.kind !== "absent") throw new Error(`expected absent, got ${there.kind}`);
+    await writeFile(at("new/deeper/b.txt"), "the user's");
+    expect(await ws.swapIn(at("new/deeper/b.txt"), await copyOf(store, "b", "back"), { folder: there.folder })).toEqual({ kind: "skipped", why: "changed" });
+    expect(await readFile(at("new/deeper/b.txt"), "utf8")).toBe("the user's");
+    expect(await leftovers(at("new/deeper"))).toEqual([]);
+  });
+
+  it("skips a new file whose bytes are not the ones it was told to expect, and removes it", async () => {
+    const { store, at, ws } = await project({ "a.txt": "mine" });
+    const seen = await ws.look(at("a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    // A copy cut short: the store recorded the fingerprint of more than is there.
+    const short = { ...(await copyOf(store, "new", "par")), sha256: sha("partial") };
+    expect(await ws.swapIn(at("a.txt"), short, { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).toEqual({ kind: "skipped", why: "staged" });
+    expect(await readFile(at("a.txt"), "utf8")).toBe("mine");
+    expect(await leftovers(path.dirname(at("a.txt")))).toEqual([]);
+  });
+
+  it("throws when a copy out's new file cannot be written, and leaves nothing", async () => {
+    const { store, at, ws } = await project({ "a.txt": "mine" });
+    await expect(ws.copyOut(at("a.txt"), path.join(store, "missing", "copy"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(existsSync(path.join(store, "missing"))).toBe(false);
+    // A copy is never written over a file already there.
+    await writeFile(path.join(store, "taken"), "someone's");
+    await expect(ws.copyOut(at("a.txt"), path.join(store, "taken"))).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await readFile(path.join(store, "taken"), "utf8")).toBe("someone's");
+  });
+
+  // Permission bits mean nothing on Windows (release 9 plan, section 7): these run on Linux and macOS only.
+  describe.skipIf(windows)("permission bits (Q11 (a))", () => {
+    it("keeps an executable file's flag after a swap", async () => {
+      const { store, at, ws } = await project({ "run.sh": "echo lead" });
+      await chmod(at("run.sh"), 0o755);
+      const seen = await ws.look(at("run.sh"));
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      expect(seen.mode).toBe(0o755);
+      expect(await ws.swapIn(at("run.sh"), await copyOf(store, "new", "echo old", 0o644), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).toEqual({
+        kind: "done",
+      });
+      expect((await stat(at("run.sh"))).mode & 0o777).toBe(0o755);
+    });
+
+    it("gives a file put back where none is the bits recorded with its copy", async () => {
+      const { store, at, ws } = await project({});
+      expect(await ws.swapIn(at("tool.sh"), await copyOf(store, "new", "echo", 0o750), {})).toEqual({ kind: "done" });
+      expect((await stat(at("tool.sh"))).mode & 0o777).toBe(0o750);
+    });
+
+    it("sets exactly the bits even when the process's own mask would take one away", async (ctx) => {
+      const { store, at, ws } = await project({ "shared.txt": "lead" });
+      // The mask, read from a file made asking for every bit.
+      const probe = await open(path.join(store, "probe"), "wx", 0o777);
+      const given = (await probe.stat()).mode & 0o777;
+      await probe.close();
+      const mask = 0o777 & ~given;
+      if (mask === 0) ctx.skip("this process's mask takes no bit away");
+      const bit = mask & -mask;
+      const wanted = 0o600 | bit;
+      await chmod(at("shared.txt"), wanted);
+      const seen = await ws.look(at("shared.txt"));
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      expect(await ws.swapIn(at("shared.txt"), await copyOf(store, "new", "old"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } })).toEqual({
+        kind: "done",
+      });
+      expect((await stat(at("shared.txt"))).mode & 0o777).toBe(wanted);
+      // And a file put back where none is.
+      expect(await ws.swapIn(at("fresh.txt"), await copyOf(store, "fresh", "fresh", wanted), {})).toEqual({ kind: "done" });
+      expect((await stat(at("fresh.txt"))).mode & 0o777).toBe(wanted);
+    });
+  });
 });
