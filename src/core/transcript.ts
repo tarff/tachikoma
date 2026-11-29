@@ -272,7 +272,8 @@ function acceptedOf(rows: (Line | undefined)[]): Prompt[] {
 
 export function readTranscript(file: string, pictures: string): Read | { problem: string } {
   try {
-    const rows = parse(readFileSync(file, "utf8"));
+    const text = readFileSync(file, "utf8");
+    const rows = parse(text);
     const { lines, dropped } = joinedIn(rows);
     const damaged = rows.filter((l) => l === undefined).length + dropped;
     // The start line is written first, once (choice 4); without it there is no system prompt or tool list to go on.
@@ -359,9 +360,17 @@ export function readTranscript(file: string, pictures: string): Read | { problem
     };
     // In a loop: a spread of every turn and saved line into one call can pass Node's limit on its arguments (PR #26
     // Codex review 5).
+    // The prompts' numbers count too, and so does a line that cannot be read, which may have held the next number (release
+    // 9 plan, step 3; the review's fix 3): it counts as one past every number before it, or as the whole number it shows
+    // when that is higher. Numbers go on from the highest before, so a crash's torn prompt line held exactly the next one.
     let lastTurn = 0;
-    for (const l of lines) if ((l.t === "turn" || l.t === "saved") && l.n > lastTurn) lastTurn = l.n;
-    for (const p of accepted) if (p.n > lastTurn) lastTurn = p.n; // the prompts' numbers too (release 9 plan, step 3)
+    const raw = text.split("\n");
+    const promptAt = new Map(accepted.map((p) => [p.at, p.n]));
+    for (const [i, l] of rows.entries()) {
+      const n =
+        l === undefined ? Math.max(lastTurn + 1, lostNumber(raw[i]!)) : l.t === "turn" || l.t === "saved" ? l.n : (promptAt.get(i) ?? 0);
+      if (n > lastTurn) lastTurn = n;
+    }
     return {
       start,
       messages,
@@ -471,11 +480,27 @@ function parse(text: string): (Line | undefined)[] {
   return rows.map((row) => {
     try {
       const l = JSON.parse(row);
-      return valid(l) ? l : undefined;
+      return valid(l) ? fieldsKept(l) : undefined;
     } catch {
       return undefined;
     }
   });
+}
+
+// A message line's number that is not a whole number of 1 or more, or place mark that is not text, is left out and the
+// message kept, its prompt numbered as an older line's is (release 9 plan, step 3; the review's fix 2).
+function fieldsKept(l: Line): Line {
+  if (l.t !== "message") return l;
+  if (!Number.isInteger(l.n) || (l.n as number) < 1) delete l.n;
+  if (typeof l.copies !== "string") delete l.copies;
+  return l;
+}
+
+// The number a line that cannot be read shows whole at its start, as a prompt's, turn or saved line is written with its
+// number before anything else (Session's #push), or 0 (release 9 plan, step 3; the review's fix 3).
+function lostNumber(row: string): number {
+  const n = Number(/^\{"t":"(?:message|turn|saved)","at":"[^"]*","n":(\d+)[,}]/.exec(row)?.[1] ?? 0);
+  return Number.isSafeInteger(n) ? n : 0;
 }
 
 const isMessage = (m: unknown): m is SavedMessage => {
@@ -495,11 +520,7 @@ function valid(l: unknown): l is Line {
     const fields = strings("id", "project", "lead", "version", "system") && typeof r.print === "boolean";
     return r.v === 1 && fields && box && date && setup && Array.isArray(r.tools);
   }
-  // A prompt's number and place mark, when there (release 9 plan, step 3).
-  if (r.t === "message") {
-    const n = r.n === undefined || (Number.isInteger(r.n) && (r.n as number) >= 1);
-    return isMessage(r.message) && n && (r.copies === undefined || typeof r.copies === "string");
-  }
+  if (r.t === "message") return isMessage(r.message);
   if (r.t === "lead") return strings("lead");
   if (r.t === "tools") return Array.isArray(r.tools);
   if (r.t === "system") return strings("system") && typeof r.box === "boolean" && setup;

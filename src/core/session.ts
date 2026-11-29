@@ -1922,12 +1922,13 @@ export class Session {
   // The line is written before the event, so every message is on disk before anything else sees it (release 8a plan,
   // choice 4). A failed write stops saving and never the turn (transcript.ts).
   // `tell`: false when the caller tells of it once the parts joined to it are in (the PostToolBatch round). `prompt`: a
-  // typed prompt's number and place mark, for its line (release 9 plan, step 3).
+  // typed prompt's number and place mark, for its line, written before the message, so a line torn after its start still
+  // shows its number to a resume (release 9 plan, step 3; the review's fix 3).
   #push(message: Message, tell = true, prompt?: { n: number; copies?: string }): void {
     for (const p of message.parts) if (p.type === "image") this.#lastPicture = Math.max(this.#lastPicture, p.id);
     this.messages.push(message);
     if (this.#told) this.#told = toldAfter(this.#told, message.parts);
-    this.#transcript?.write({ t: "message", message, ...prompt });
+    this.#transcript?.write({ t: "message", ...prompt, message });
     if (tell) this.opts.bus.emit("message", message);
     this.#saving();
   }

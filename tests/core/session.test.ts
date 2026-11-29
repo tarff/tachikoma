@@ -742,6 +742,15 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
     expect(session.latestPrompt).toBe(2);
   });
 
+  // The review of step 3, fix 3: a line torn after its first part still holds its prompt's number for a resume.
+  it("writes a typed prompt's number and place mark before its message on the line", async () => {
+    const p = place();
+    const session = new Session({ lead: new FakeProvider("a", [reply("done")]), tools: [], system: "test", ctx: await tempContext(), bus: new Bus(),
+      transcript: new Transcript(p.file, p.pictures), copies: "the real folder" });
+    await session.send("go");
+    expect(readFileSync(p.file, "utf8").split("\n")[0]).toMatch(/^\{"t":"message","at":"[^"]*","n":1,"copies":"the real folder","message":/);
+  });
+
   it("marks each typed prompt's line with the place file copies are taken in when given one, and reads it back", async () => {
     const p = place();
     const transcript = new Transcript(p.file, p.pictures);
@@ -5276,7 +5285,9 @@ describe("Session, saving turns", { timeout: 15_000 }, () => {
     const memory = handing();
     const again = await loading(memory);
     again.load(conversation("a3", resumed, read(resumed)));
-    expect(memory.handed.map(bare)).toEqual([{ session: "a3", n: 2, typed: "two", texts: ["Second."] }]);
+    // Numbered 3: the torn line may have held prompt 2's number, which is never handed out again (release 9 plan, step 3;
+    // the review's fix 3).
+    expect(memory.handed.map(bare)).toEqual([{ session: "a3", n: 3, typed: "two", texts: ["Second."] }]);
   });
 
   it("gives a long turn the same parts and labels live and read back", async () => {

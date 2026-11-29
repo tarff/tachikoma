@@ -1187,18 +1187,65 @@ describe("transcript", { timeout: 15_000 }, () => {
       expect(r.lastTurn).toBe(5);
     });
 
-    it("skips a message line whose number or place mark is not one as damaged", async () => {
+    // The review of step 3, fix 1: a damaged line between an old prompt and a turn line may have been another prompt, so
+    // the turn line is not taken as the old prompt's, and memory's unsaved turns give none of it either.
+    it("numbers an old prompt after the highest seen, not by a turn line a damaged line comes before, as the unsaved turns do", async () => {
       const p = place();
       const t = new Transcript(p.file, p.pictures);
       t.write(start);
-      const at = "2026-11-29T00:00:00.000Z";
-      appendFileSync(p.file, `${JSON.stringify({ t: "message", at, message: prompt("one"), n: "1" })}\n`);
-      appendFileSync(p.file, `${JSON.stringify({ t: "message", at, message: prompt("two"), n: 2, copies: 1 })}\n`);
-      t.write({ t: "message", message: prompt("three"), n: 3 });
+      t.write({ t: "message", message: prompt("one") });
+      t.write({ t: "message", message: said("first") });
+      t.write({ t: "turn", n: 1 });
+      // Prompt 2 with memory off, so no turn line; then prompt 3's line, torn, its reply and its turn line.
+      t.write({ t: "message", message: prompt("two") });
+      t.write({ t: "message", message: said("second") });
+      t.write({ t: "message", message: prompt("three") });
+      t.write({ t: "message", message: said("third") });
+      t.write({ t: "turn", n: 3 });
+      tear(p.file, 6);
       const r = read(p);
-      expect(r.damaged).toBe(2);
-      expect(r.prompts).toEqual(["three"]);
-      expect(r.numbers).toEqual([3]);
+      expect(r.damaged).toBe(1);
+      expect(r.prompts).toEqual(["one", "two"]);
+      expect(r.numbers).toEqual([1, 2]);
+      expect(r.unsaved).toEqual([{ n: 1, typed: "one", texts: ["first"] }]);
+      expect(r.lastTurn).toBe(3);
+    });
+
+    // The review of step 3, fix 2: a bad number or place mark is left out, the message kept, numbered as an old line is.
+    it.each<[string, Record<string, unknown>]>([
+      ["a number of 0", { n: 0 }],
+      ["a number of 1.5", { n: 1.5 }],
+      ["a place mark that is not text", { n: 9, copies: 7 }],
+    ])("keeps a message line with %s, leaving out the bad field and numbering the prompt", async (_how, fields) => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      t.write({ t: "message", message: said("first") });
+      appendFileSync(p.file, `${JSON.stringify({ t: "message", at: "2026-11-29T00:00:00.000Z", message: prompt("two"), ...fields })}\n`);
+      t.write({ t: "message", message: said("second") });
+      const r = read(p);
+      expect(r.damaged).toBe(0);
+      expect(r.messages).toEqual([prompt("one"), said("first"), prompt("two"), said("second")]);
+      expect(r.prompts).toEqual(["one", "two"]);
+      // A whole number of 1 or more is kept beside a bad place mark; a bad number leaves the next one after the highest.
+      expect(r.accepted[1]).toEqual({ n: fields.copies === undefined ? 2 : 9, words: "two", at: 3 });
+    });
+
+    // The review of step 3, fix 3: a number only an unreadable line holds is never handed out again.
+    it("counts the number a torn prompt line begins with as used, reading the readable lines as before", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      t.write({ t: "message", message: said("first") });
+      // The window died writing prompt 4's line, the number written before the message, as the session writes it.
+      appendFileSync(p.file, '{"t":"message","at":"2026-11-29T00:00:00.000Z","n":4,"message":{"role":"us');
+      const r = read(p);
+      expect(r.damaged).toBe(1);
+      expect(r.prompts).toEqual(["one"]);
+      expect(r.numbers).toEqual([1]);
+      expect(r.lastTurn).toBe(4);
     });
   });
 });

@@ -1645,6 +1645,32 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect(last).toMatchObject({ n: 7, message: prompt("three") });
     });
 
+    // The review of step 3, fix 3: a crash tears the line of prompt 2, which held its number alone; the resumed session
+    // never numbers a prompt 2 again.
+    it("numbers the next prompt after one whose line a crash tore, its number written nowhere else", async () => {
+      saved(dir, "torn-number", [start("torn-number"), { ...message(prompt("one")), n: 1 }, message(said("Done."))]);
+      const first = open("torn-number");
+      const live = new Session({ lead: new FakeProvider("a", [reply("ok")]), tools: [], system: first.conversation.system,
+        ctx: await tempContext(), bus: new Bus() });
+      live.load(first.conversation);
+      await live.send(`two ${"x".repeat(300)}`);
+      first.release();
+      // The window died writing prompt 2's line: only its first 80 characters reached the disk.
+      const file = sessionPaths(dir, "torn-number").file;
+      const text = read(file);
+      const line = text.indexOf('{"t":"message","at":', text.indexOf('"Done."'));
+      writeFileSync(file, text.slice(0, line + 80));
+      const again = open("torn-number");
+      expect(again.conversation.prompts).toEqual(["one"]);
+      const resumed = new Session({ lead: new FakeProvider("a", [reply("ok")]), tools: [], system: again.conversation.system,
+        ctx: await tempContext(), bus: new Bus() });
+      resumed.load(again.conversation);
+      await resumed.send("three");
+      expect(resumed.numbers).toEqual([1, 3]);
+      const r = readTranscript(file, sessionPaths(dir, "torn-number").pictures);
+      expect("problem" in r ? r : r.accepted.map(({ n, words }) => `${n} ${words}`)).toEqual(["1 one", "3 three"]);
+    });
+
     // System prompt plan, Task 7: a resumed conversation's first request, by a lead session as cli.tsx makes it, given
     // the launch's setup `now` and today's date; the notes it sent.
     const TODAY = "2026-11-17";
