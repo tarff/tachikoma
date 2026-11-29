@@ -44,6 +44,20 @@ for each, and the sections below include them:
 6. A partial summary is checked for size with what it keeps (option chosen: "Fix").
 7. Branches leave the file copies out (option chosen: "Fix").
 
+A second outside review (2026-11-29, at 772ab79) made five more points; again the user chose the
+answer offered first for each:
+
+8. An interrupted Restore code and conversation: a start line, the files, an end line (option
+   chosen: "Start line, files, end line").
+9. The safety copy, the last check and the write follow one order, and the write swaps a new file
+   into place (option chosen: "Yes, this order").
+10. A Summarize choice inside an earlier summary works from the saved messages (option chosen:
+    "Work from the saved messages").
+11. Long-term memory: turns rewound away and not yet saved are never saved; saved ones stay
+    (option chosen: "Skip unsaved, keep saved").
+12. Big files: no byte limit; copies stream and fail cleanly (option chosen: "No byte limit;
+    stream, fail cleanly"). No measured figure for a limit exists, so none is set.
+
 ## What the user sees
 
 **Opening it.** Esc Esc on an empty prompt, or `/rewind`, with `/undo` and `/checkpoint` as other
@@ -99,6 +113,13 @@ there after `-c` and `-r`, and the existing sweep deletes it with the session af
 figure ("the 100 most recent checkpoints in a session", checkpointing page). Older prompts can
 still be rewound in the conversation, but not in code.
 
+**Big files** (review point 12). There is no byte limit, as no measured figure for one exists.
+Copies go file to file, with the fingerprint worked out while reading, so no file is ever held
+whole in memory. A copy that fails, a full disk among the causes, marks that file as one that
+cannot be put back, and the edit goes ahead; a safety copy that fails skips the file, as below.
+Known limit, said in the README: copies of big files can take a lot of disk until the session is
+cleaned up.
+
 **Putting back, to before prompt N.** Each file the lead changed from prompt N on gets back what it
 held just before the lead first changed it from prompt N on (review finding 2). That is what is
 kept, and Claude Code keeps the same. A change a shell command made to the file earlier in that
@@ -126,7 +147,22 @@ through a link.
 **A safety copy.** Before a file is replaced or deleted, its contents as they are now, and its path,
 are kept in the session's folder, and the closing line names it, so a restore picked by mistake can
 be undone by hand. If its safety copy cannot be saved, that file is not touched: it is skipped and
-named with the reason (review finding 3).
+named with the reason (review finding 3). Safety copies are kept with the session, and the sweep
+deletes them with it.
+
+**The order, for each file** (review point 9), so the safety copy, the last check and the write
+are about the same version of the file:
+
+1. Its bytes are read once, into the safety copy, the fingerprint worked out on the way.
+2. That fingerprint must be the one approved at the question; if not, the safety copy is removed
+   and the file skipped and named.
+3. The path is checked again, as above, and the file's fingerprint once more.
+4. The old contents are written to a new file beside it, and that file is swapped into place in
+   one step (a rename), so a failed write never leaves a file cut short. A file to delete is
+   deleted at this step instead.
+
+The short gap between step 3 and the swap is a known limit. A new file a crash leaves beside the
+original has a name that says what it is, so it can be removed by hand.
 
 **Which folder.** Without a sandbox, and in the box's live mode, the real folder. In copy mode only
 the copy: one line says that changes already applied through the review stay in the folder, and
@@ -146,6 +182,25 @@ repeat: the next prompt gets a new number, so each prompt's file copies are its 
 conversation is rebuilt from the saved messages up to N, with the system prompt it had then. The
 summary is dropped.
 
+**Restore code and conversation together** (review point 8). The files and the conversation are
+written separately, so the order is fixed:
+
+1. A `restoring` line, naming the prompt and the files, is saved before any file is touched. If it
+   cannot be saved (the session's saving has stopped), nothing is done and one line says so.
+2. The files, as above.
+3. The `rewound` line, naming any file skipped.
+
+Success is said only once step 3 is saved. If step 3 fails, the line says the files were put back
+but the conversation could not be rewound, and the conversation stays as it was. A resume that
+finds a `restoring` line with no `rewound` line after it, as a crash between files leaves, does not
+rewind the conversation, and one line names the files that may be partly put back and the folder of
+their safety copies.
+
+**Long-term memory** (review point 11). With MemPalace, the saver looks for turns not yet saved in
+the saved file (src/core/transcript.ts, `unsavedOf`). Turns a rewind took away that were not yet
+saved are never saved. Turns already saved stay in long-term memory and can still be recalled; the
+README says so, and removing them is left to MemPalace's own tools.
+
 **Files follow time, not the conversation.** Restore code to a prompt undoes every change the
 lead's file tools made from that prompt on, as above. A Restore conversation alone, then a Restore
 code to an earlier prompt, still undoes the changes of the turns rewound away.
@@ -155,6 +210,13 @@ to the lead, costing as a `/compact` does. Before the summary is saved, the mess
 summary are checked together against the model's window, as `/compact`'s check measures the
 summary alone (`fit`, src/core/shorten.ts); if they do not fit, it says so and changes nothing
 (review finding 6). One new line holds the summary and the part it replaced.
+
+A Summarize choice on a prompt inside an earlier summary (review point 10) works from the saved
+messages, not from earlier summaries. With prompts 1 to 20 in one summary and prompt 10 picked,
+Summarize from here keeps 1 to 9 as saved and summarizes 10 onwards afresh; Summarize up to here
+summarizes 1 to 9 afresh and keeps 10 onwards as saved. The earlier summary is dropped either way.
+The size check above then applies; if the result does not fit, nothing changes and the line
+suggests `/compact`.
 As at `/compact`, the memory save before shortening runs (with MemPalace), and `PreCompact` and
 `PostCompact` fire with trigger `manual`. That hook choice is this design's: Claude Code's docs do
 not say.
@@ -190,7 +252,14 @@ Claude Code's name for it (settings reference); the code choices then never appe
   skipped, the fingerprint check and its question, the check again just before each write, the
   safety copy and the file skipped when it fails, copy mode touching only the copy, and no code
   choices after a resume in another place;
-- a partial summary that does not fit with what it keeps;
+- a partial summary that does not fit with what it keeps, and both Summarize choices split through
+  an existing summary;
+- Restore code and conversation: a failed save of the `restoring` line (nothing done), a failed
+  save of the `rewound` line, and a crash between files, with the line a resume then shows;
+- the order for each file: a file changed between the safety copy and the last check is skipped,
+  and a failed write leaves the original whole;
+- a file copy that fails part way (as on a full disk) marks the file as one that cannot be put back;
+- the memory saver skipping turns rewound away;
 - `/branch` and `--fork-session`: picture prompts still load, file copies and safety copies absent;
 - the window: Esc Esc on an empty prompt, `/rewind` and its other names, the list and its counts,
   each of the six choices, the prompt back in the box, the refusal while something runs.
@@ -209,6 +278,7 @@ date.
 - Removing folders the lead made.
 - Restoring code anywhere but the place its checkpoints were taken.
 - Undoing a shell command's change made in a turn before the lead's first edit of that file.
+- A byte limit for file copies (no measured figure); removing saved turns from long-term memory.
 
 ## As built
 
