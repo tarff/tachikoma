@@ -297,6 +297,23 @@ describe("the store of file copies", () => {
     expect(refused([{ ...listLine, cause: "unsaved" }])).toStrictEqual({ why: "incomplete", branch: false, reason: "disk full", cause: "unsaved" });
   });
 
+  // Step 12's review, round 2 (the user's choice): a marker file whose cause line is there but cannot be read, as one
+  // cut inside it, may have been saving's, so its reason is not given under the list's words: it refuses with no
+  // reason. An older file, with no cause line at all, keeps its reason as the list's.
+  it.for([
+    ["cut inside its cause line", '3\n"the conversation file is gone"\n"unsa'],
+    ["whose cause line is neither cause", '3\n"the conversation file is gone"\n"other"\n'],
+  ])("gives no reason for a marker file %s", async ([, text]) => {
+    const { folder, ws } = setup();
+    const store = new Checkpoints(ws, "A");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, INCOMPLETE), text!);
+    const refused = () => store.open(folder, { accepted: all("A", 4), incomplete: [] }).refused(1);
+    expect(refused()).toStrictEqual({ why: "incomplete", branch: false });
+    writeFileSync(path.join(folder, INCOMPLETE), '3\n"disk full"\n');
+    expect(refused()).toStrictEqual({ why: "incomplete", branch: false, reason: "disk full" });
+  });
+
   // Step 11's review, round 2 (the user's choice): a blank reason is none, so the line without brackets is said.
   it("counts a blank reason as none", async () => {
     const { folder, ws } = setup();

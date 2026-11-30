@@ -352,8 +352,9 @@ function prune(dir: string, rows: Row[], n: number): void {
 
 // The prompt the marker file names, its reason and its cause; undefined when there is none. One that cannot be read
 // names every prompt, its reason why; one cut short before its number's line break names every prompt, with no reason;
-// one whose reason line is cut short or not JSON text names its prompt, with no reason; one whose cause line is cut
-// short, missing (the older form) or neither cause has none, which is the list's.
+// one whose reason line is cut short or not JSON text names its prompt, with no reason; one with no cause line (the
+// older form) has no cause, which is the list's; one whose cause line is cut short or neither cause names its prompt,
+// with no reason and no cause.
 function markOf(folder: string): { n: number; reason?: string; cause?: Cause } | undefined {
   let text: string;
   try {
@@ -361,7 +362,7 @@ function markOf(folder: string): { n: number; reason?: string; cause?: Cause } |
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : { n: Number.POSITIVE_INFINITY, reason: errorText(err) };
   }
-  const m = /^(\d+)\n(?:(.*)\n(?:(.*)\n)?)?/.exec(text);
+  const m = /^(\d+)\n(?:(.*)\n([\s\S]*))?/.exec(text);
   if (!m) return { n: Number.POSITIVE_INFINITY };
   const json = (s: string | undefined): unknown => {
     try {
@@ -370,6 +371,14 @@ function markOf(folder: string): { n: number; reason?: string; cause?: Cause } |
       return undefined;
     }
   };
-  const [reason, cause] = [json(m[2]), json(m[3])];
-  return { n: Number(m[1]), ...(typeof reason === "string" && { reason }), ...((cause === "list" || cause === "unsaved") && { cause }) };
+  const reason = json(m[2]);
+  // What follows the reason line: nothing in the older form, the list's; else the cause line, which, cut short or
+  // neither cause, may have been saving's, so the reason is not given under the list's words (step 12's review, round
+  // 2, the user's choice).
+  const rest = m[3] ?? "";
+  const line = /^(.*)\n$/.exec(rest);
+  const cause = line ? json(line[1]) : undefined;
+  const known = cause === "list" || cause === "unsaved";
+  if (rest !== "" && !known) return { n: Number(m[1]) };
+  return { n: Number(m[1]), ...(typeof reason === "string" && { reason }), ...(known && { cause }) };
 }
