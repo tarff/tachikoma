@@ -90,6 +90,8 @@ describe("rewind words", () => {
     );
     // The same with no reason recorded (step 12's review, round 2: the user's words, for step 19).
     expect(w.notSavedNoReason).toBe("Rewinding cannot restore code to this prompt or any before it: the conversation could not be saved.");
+    // A marker whose cause cannot be read (step 12's review, round 3: the user's words, for step 19).
+    expect(w.recordDamaged).toBe("Rewinding cannot restore code to this prompt or any before it: the record of its file copies is damaged.");
     // A branch's copies-incomplete line (release 9 plan, step 8's review: the user's words, for step 11).
     expect(w.branchCopies).toBe(
       "Rewinding cannot restore code to this prompt or any before it: this session is a branch, and file copies are not copied into branches.",

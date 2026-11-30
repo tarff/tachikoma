@@ -64,6 +64,9 @@ export const REWIND_WORDS = {
     `Rewinding cannot restore code to this prompt or any before it: the conversation could not be saved (${reason}).`,
   // The same when the marker holds no reason (step 12's review, round 2: the user's words, for step 19).
   notSavedNoReason: "Rewinding cannot restore code to this prompt or any before it: the conversation could not be saved.",
+  // A marker whose cause cannot be read, so neither of the two above can be said (step 12's review, round 3: the
+  // user's words, for step 19).
+  recordDamaged: "Rewinding cannot restore code to this prompt or any before it: the record of its file copies is damaged.",
   // A branch's copies-incomplete line, when every one after the prompt is a branch's (release 9 plan, step 8's review:
   // the user's words, for step 11).
   branchCopies:
