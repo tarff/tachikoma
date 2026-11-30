@@ -834,11 +834,16 @@ const said = [...opened.lines, ...opened.interrupted.map((text) => ({ text })), 
 // store is, as the notice is marked said there and no later opening would (step 15's review, the user's choice). A
 // copy's folder holds no restores, so nothing of the original's is touched. Started now; Restore code waits for it, as
 // two clean-ups of one record at once can fail inside (restore.test.ts), and -p before its prompt, as the run may end
-// before a clean-up left running.
+// before a clean-up left running. Esc during Restore code's wait stops it, as a box call in it can hang (step 15's
+// re-check, the user's choice (a)).
+const stopLeftovers = new AbortController();
 const leftovers =
   opened.interrupted.length === 0
-    ? Promise.resolve()
-    : clearLeftovers(path.dirname(sessionPaths(sessions, opened.conversation.id).pictures), placeOf(sandbox, sessionId), workspace);
+    ? undefined
+    : {
+        ended: clearLeftovers(path.dirname(sessionPaths(sessions, opened.conversation.id).pictures), placeOf(sandbox, sessionId), workspace, stopLeftovers.signal),
+        stop: () => stopLeftovers.abort(),
+      };
 // The subagents a crash cut short, and the background commands that had not ended (background commands plan, choice 15),
 // reach the model with its next request, as waiting answers do (release 8a design, "Resuming"), and are marked reported
 // once handed out: the window's session's, which /clear, /resume and /branch switch (release 8a plan, Task 7).
@@ -879,7 +884,7 @@ const { session, pictures } = leadSession({
   ...(interactive && { rewinding: windowSessions }),
   // The lead's file copies, and the place marked on each typed prompt's line (release 9 plan, step 12).
   ...(checkpoints && { checkpoints, copies: checkpoints.place }),
-  leftovers, // the interrupted restore's clean-up, which Restore code waits for (step 15's review)
+  ...(leftovers && { leftovers }), // the interrupted restore's clean-up, which Restore code waits for (step 15's review)
   // Memory, whenever it is not switched off (step 27): the saver of turns (step 22), the note on a first message (step
   // 24), the lessons on a failed call (step 25) and the lesson ask (step 26), each going ahead only while memory is on.
   ...(saver && {
@@ -939,7 +944,14 @@ if (parsed.print !== undefined) {
   // Loaded once the error listeners are on, so a start line or mend that failed is said now, not at the first write.
   for (const line of said) console.error(gray(line.text));
   opened.shown(); // before the load, which says a write that failed (release 9 plan, step 15)
-  await leftovers; // the interrupted restore's clean-up (step 15's review)
+  // The interrupted restore's clean-up (step 15's review). Ctrl-C during it ends the launch as Ctrl-C does before the
+  // box has started (quit), through process.exit, so the exit handlers stop the box; -p's own Ctrl-C comes only below
+  // (step 15's re-check).
+  if (leftovers) {
+    process.on("SIGINT", quit);
+    await leftovers.ended;
+    process.off("SIGINT", quit);
+  }
   session.load(opened.conversation);
   // The launch's instruction files, when the conversation's prompt is the one just built from them (release 8e plan, step
   // 15; Q26), before SessionStart, so their mcp_tool hooks are skipped as the launch's SessionStart's are (Q14).

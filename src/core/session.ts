@@ -252,8 +252,10 @@ export interface SessionOptions {
   // subagent's session takes none, nor one with no transcript, which has no folder.
   checkpoints?: Checkpoints;
   // The launch's clean-up of an interrupted restore's leftovers (cli.tsx), which Restore code waits for before its own,
-  // as two clean-ups of one record at once can fail inside (release 9 plan, step 15's review, the user's choice).
-  leftovers?: Promise<void>;
+  // as two clean-ups of one record at once can fail inside (release 9 plan, step 15's review, the user's choice):
+  // `ended` once it has, and `stop`, which Esc during the wait calls, as a box call in it can hang (step 15's re-check,
+  // the user's choice (a)).
+  leftovers?: { ended: Promise<void>; stop: () => void };
   // The user's hooks (release 8b plan, Task 6): the window's, or a subagent's from hooks.for. `paths` turns a tool's paths
   // into the ones hooks are sent and back (hooks/tools.ts, pathsFor): the launch's, from the project's real root and the
   // sandbox's mode, as ctx.root is the box's /work there; without it, ctx.root's on the host.
@@ -804,7 +806,7 @@ export class Session {
     if (!reads || !store || !t) throw new Error("Session.restoreBoth needs the rewinding option, the store of file copies and a saved session");
     this.#running = true;
     try {
-      await this.opts.leftovers; // the launch's clean-up first (step 15's review, the user's choice)
+      if (!(await this.#cleaned(signal))) return { kind: "declined" };
       if (t.failed !== null) return { kind: "unsaved" };
       const read = readTranscript(t.file, t.pictures);
       if ("problem" in read) return { kind: "unread", problem: read.problem };
@@ -856,7 +858,7 @@ export class Session {
     if (!store || !t) throw new Error("Session.restoreCode needs the store of file copies and a saved session");
     this.#running = true;
     try {
-      await this.opts.leftovers; // the launch's clean-up first (step 15's review, the user's choice)
+      if (!(await this.#cleaned(signal))) return { kind: "declined" };
       const read = readTranscript(t.file, t.pictures);
       if ("problem" in read) return { kind: "unread", problem: read.problem };
       const folder = path.dirname(pathsOf(t.file).pictures);
@@ -864,6 +866,27 @@ export class Session {
     } finally {
       this.#running = false;
     }
+  }
+
+  // The launch's clean-up of an interrupted restore waited for before a restore's own (step 15's review), or the user's
+  // stop, whichever comes first: false when the stop came first, which stops the clean-up too, so a box call in it that
+  // hangs ends and the next restore need not wait on it again. Nothing has been done then, as after a no, so the
+  // restore answers "declined" (step 15's re-check, the user's choice (a)).
+  #cleaned(signal: AbortSignal | undefined): Promise<boolean> {
+    const leftovers = this.opts.leftovers;
+    if (!leftovers) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const stop = () => {
+        leftovers.stop();
+        resolve(false);
+      };
+      if (signal?.aborted) return stop();
+      signal?.addEventListener("abort", stop, { once: true });
+      void leftovers.ended.then(() => {
+        signal?.removeEventListener("abort", stop);
+        resolve(true);
+      });
+    });
   }
 
   // Summarize from here, Summarize up to here (release 9 design; plan, step 7; Q8 (a)): one side of prompt `n` summarised

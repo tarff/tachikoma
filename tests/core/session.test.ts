@@ -7548,7 +7548,14 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
       }
     }
     const both = async (
-      o: { fails?: string; whole?: boolean; reads?: ReturnType<typeof rereads>; live?: boolean; losing?: boolean; leftovers?: Promise<void> } = {},
+      o: {
+        fails?: string;
+        whole?: boolean;
+        reads?: ReturnType<typeof rereads>;
+        live?: boolean;
+        losing?: boolean;
+        leftovers?: { ended: Promise<void>; stop: () => void };
+      } = {},
     ) => {
       const s = saving();
       const t = o.fails ? Object.assign(new FailsOn(s.t.file, s.t.pictures, { inherits: true }), { kind: o.fails, whole: o.whole ?? false }) : s.t;
@@ -7621,7 +7628,7 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
     // not run at once (restore.test.ts), so either restore waits for the launch's before it looks at a file.
     it("waits for the launch's clean-up of leftovers before Restore code, or Restore code and conversation, looks at a file", async () => {
       let cleaned!: () => void;
-      const c = await both({ leftovers: new Promise<void>((resolve) => (cleaned = resolve)) });
+      const c = await both({ leftovers: { ended: new Promise<void>((resolve) => (cleaned = resolve)), stop: () => {} } });
       const ws = c.workspace as Counting;
       ws.looks = 0;
       const code = c.session.restoreCode(2, async () => true);
@@ -7634,6 +7641,27 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
       expect(ws.looks).toBe(0);
       expect(await combined).toMatchObject({ kind: "done", put: 2, conversation: "done" });
       expect(c.contents()).toEqual(["a0", "b0"]);
+    });
+
+    // Step 15's re-check (the user's choice (a)): Esc ends a wait for a clean-up that hangs, nothing done, and stops
+    // that clean-up, so the next restore need not wait for it again.
+    it("ends a hung wait for the launch's clean-up on Esc, doing nothing, and stops the clean-up itself", async () => {
+      let ended!: () => void;
+      const stops: string[] = [];
+      const leftovers = { ended: new Promise<void>((resolve) => (ended = resolve)), stop: () => (stops.push("stop"), ended()) };
+      const c = await both({ leftovers });
+      const ws = c.workspace as Counting;
+      ws.looks = 0;
+      const before = savedLines(c.t).length;
+      for (const restore of [(s: AbortSignal) => c.session.restoreCode(2, async () => true, s), (s: AbortSignal) => c.session.restoreBoth(2, async () => true, s)]) {
+        const esc = new AbortController();
+        const got = restore(esc.signal);
+        esc.abort();
+        expect(await got).toEqual({ kind: "declined" });
+      }
+      expect([stops, ws.looks, existsSync(c.restores), savedLines(c.t).length, c.contents()]).toEqual([["stop", "stop"], 0, false, before, ["a2", "b2"]]);
+      // The clean-up ended, so a restore after it goes ahead.
+      expect(await c.session.restoreBoth(2, async () => true)).toMatchObject({ kind: "done", put: 2, conversation: "done" });
     });
 
     // Step 13's review (the user's choice): a stop during the code part still rewinds the conversation.

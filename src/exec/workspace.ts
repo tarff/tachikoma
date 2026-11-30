@@ -37,7 +37,8 @@ export interface Workspace {
     expect: { folder?: string; file?: { id: string; sha256: string } },
     opts?: { flight?: Flight; signal?: AbortSignal },
   ): Promise<{ kind: "done" } | Skipped | Unknown>;
-  unstage(left: Left): Promise<void>;
+  // `signal`: the box's takes it, as copyOut's (release 9 plan, step 15's re-check).
+  unstage(left: Left, signal?: AbortSignal): Promise<void>;
 }
 
 // A swap whose last step was sent but whose answer was lost, so whether it was done cannot be known: the box's, when

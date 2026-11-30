@@ -200,8 +200,10 @@ export class BoxWorkspace implements Workspace {
   }
 
   // local.ts's unstage, in the box: what a record of a swap in flight holds removed by the helper's own checks.
-  async unstage(left: Left): Promise<void> {
-    await this.#call({ op: "unstage", ...left });
+  // `signal`: the user's stop, which ends a call that hangs (release 9 plan, step 15's re-check, the user's choice
+  // (a)).
+  async unstage(left: Left, signal?: AbortSignal): Promise<void> {
+    await this.#call({ op: "unstage", ...left }, signal);
   }
 
   // One call, in a process group of its own, as DockerExecutor.exec runs a command (executor.ts, inGroup), so an abort

@@ -578,6 +578,61 @@ describe("Restore code's record of a put-back in flight", () => {
     });
   }
 
+  // Step 15's re-check (the user's choice (a)): Esc stops a clean-up whose box call hangs. A stand-in that runs, for
+  // the box's unstage, a program that never ends, killed by the call's stop or at the test's end; `seen`: each unstage
+  // call's stop.
+  const hanging = () => {
+    const end = new AbortController();
+    onTestFinished(() => end.abort());
+    const seen: (AbortSignal | undefined)[] = [];
+    const inner = standIn();
+    const run: DockerRun = async (args, o = {}) => {
+      if (!o.input || JSON.parse(o.input.toString("utf8")).request.op !== "unstage") return inner(args, o);
+      seen.push(o.signal);
+      const signal = o.signal ? AbortSignal.any([o.signal, end.signal]) : end.signal;
+      return launch(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { ...o, signal });
+    };
+    return { run, seen };
+  };
+  // A put-back's leftovers and their record, Docker having stopped before its finish.
+  const leftBehind = async (s: Setup) => {
+    put(s, "d/deeper/a.txt", "a0");
+    await write(s, 1, "d/deeper/a.txt", "a1");
+    rmSync(s.at("d"), { recursive: true });
+    const r = done((await restore(s, 1, { ws: new BoxWorkspace("box1", standIn("swapEnd"), s.root) })).got);
+    return path.join(r.folder, IN_FLIGHT);
+  };
+
+  it("passes the box's unstage its stop, which ends a call that hangs", async () => {
+    const s = setup("live", (root) => new BoxWorkspace("box1", standIn(), root));
+    const flight = await leftBehind(s);
+    const [start] = rows(flight);
+    const h = hanging();
+    const esc = new AbortController();
+    const left = { staged: start!.staged as string, made: start!.made as { folder: string; id: string }[] };
+    const got = new BoxWorkspace("box1", h.run, s.root).unstage(left, esc.signal);
+    await vi.waitFor(() => expect(h.seen).toHaveLength(1), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+    expect(h.seen[0]).toBe(esc.signal);
+    esc.abort();
+    await expect(got).rejects.toThrow();
+  });
+
+  it("stops at Esc a restore whose own clean-up of earlier leftovers hangs, touching no file and leaving the record open", async () => {
+    const s = setup("live", (root) => new BoxWorkspace("box1", standIn(), root));
+    const flight = await leftBehind(s);
+    put(s, "e.txt", "e0");
+    await write(s, 2, "e.txt", "e1");
+    const h = hanging();
+    const esc = new AbortController();
+    const got = restore(s, 2, { ws: new BoxWorkspace("box1", h.run, s.root), signal: esc.signal });
+    await vi.waitFor(() => expect(h.seen).toHaveLength(1), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+    esc.abort();
+    expect(done((await got).got)).toMatchObject({ put: 0, notPut: [], stopped: [s.at("e.txt")] });
+    expect(text(s, "e.txt")).toBe("e1");
+    expect(leftovers(s.at("d/deeper"))).toHaveLength(1);
+    expect(rows(flight).map((x) => x.t)).toEqual(["start", "wrote"]);
+  });
+
   it("closes the record of each put-back that ended, so the next restore has nothing to remove", async () => {
     const s = setup();
     put(s, "a.txt", "a0");

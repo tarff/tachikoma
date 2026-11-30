@@ -165,8 +165,9 @@ export function begin(folder: string): Begun {
 }
 
 // Parts 5 to 7: first the leftovers of earlier swaps in this place removed, only now that the user has said yes (step
-// 13's review, the user's choice); then each file in turn, one that fails not stopping the others; then the store told
-// the new state of each put back, so the next check compares against it. A state that cannot be recorded leaves the
+// 13's review, the user's choice), the stop given to it too (step 15's re-check); then each file in turn, one that
+// fails not stopping the others; then the store told the new state of each put back, so the next check compares
+// against it. A state that cannot be recorded leaves the
 // lead's: the next restore then asks about those files, which is the safe side. A stop is looked for before each
 // file, and passed to the workspace's jobs, the box's taking it (step 10): a file is put back whole, or left whole, and
 // a box swap the stop cuts off removes its new file, or leaves its record for the next clean-up.
@@ -179,7 +180,7 @@ export async function putBack(
   hooks: RestoreHooks = {},
   signal?: AbortSignal,
 ): Promise<Restored> {
-  await clearLeftovers(folder, store.place, workspace);
+  await clearLeftovers(folder, store.place, workspace, signal);
   const notPut = [...checked.notPut];
   const now: { path: string; sha256: string | null }[] = [];
   const unknown: { path: string; error: string }[] = [];
@@ -295,8 +296,9 @@ function flight(file: string, key: number, place: string): Flight {
 
 // The leftovers of the session's swaps still in flight in `place` removed, through that place's workspace, each record
 // then closed; one the workspace cannot reach now (the box stopped) stays for a later run, as does another place's.
-// Step 15's opening of an interrupted restore calls this too.
-export async function clearLeftovers(folder: string, place: string, workspace: Workspace): Promise<void> {
+// Step 15's opening of an interrupted restore calls this too. `signal`: the user's stop, given to the box's calls,
+// which leaves the records not yet closed for a later run (step 15's re-check, the user's choice (a)).
+export async function clearLeftovers(folder: string, place: string, workspace: Workspace, signal?: AbortSignal): Promise<void> {
   const top = path.join(folder, RESTORES);
   let found: Dirent[];
   try {
@@ -308,8 +310,9 @@ export async function clearLeftovers(folder: string, place: string, workspace: W
     if (!d.isDirectory()) continue;
     const file = path.join(top, d.name, IN_FLIGHT);
     for (const [key, left] of inFlight(file, place)) {
+      if (signal?.aborted) return;
       try {
-        await workspace.unstage(left);
+        await workspace.unstage(left, signal);
       } catch {
         continue;
       }
