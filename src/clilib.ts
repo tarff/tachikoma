@@ -6,6 +6,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { privateDir } from "./auth/private.js";
 import type { Bus } from "./core/bus.js";
+import { Checkpoints } from "./core/checkpoints.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt } from "./core/prompt.js";
@@ -18,6 +19,7 @@ import { errorText, madeUnder, type Message, type Setup, type ToolSpec } from ".
 import { gitBash } from "./exec/env.js";
 import type { Executor } from "./exec/executor.js";
 import { headCommand } from "./exec/log.js";
+import type { Workspace } from "./exec/workspace.js";
 import type { Answers } from "./mcp/answers.js";
 import { type ServerConfig, variables } from "./mcp/config.js";
 import { answerSetup, HOST_OFF, helperRuns, type McpSandbox, starts } from "./mcp/place.js";
@@ -1253,6 +1255,17 @@ export function systemAgain(
 // The lead's session and the window's pictures, made together, so the session's loads raise the one counter the screen
 // numbers pictures by: with two, a picture made after a resume could take a saved one's number, and its line would then
 // point at the old picture's file (release 8a plan, choice 5).
+// The store of the lead's file copies (release 9 plan, step 12), over the launch's workspace: the window's alone (Q7
+// (a)), and only while fileCheckpointingEnabled, read at the launch (Q3 (a)), is not false (step 2). Its place, which
+// each prompt's line is marked with and step 11 compares exactly, is the launch's: "off" (the real folder), "live" (the
+// box's live mode) or copy mode's copy, by the launch's id, as a copy is made afresh at each launch (release 9 design,
+// "What is kept"). The marks are kept as these short names; the words the window shows for them are step 19's.
+export function checkpointsOf(o: { interactive: boolean; enabled: boolean | undefined; sandbox: Sandbox; launch: string; workspace: Workspace }):
+  Checkpoints | undefined {
+  if (!o.interactive || o.enabled === false) return undefined;
+  return new Checkpoints(o.workspace, o.sandbox === "copy" ? `copy ${o.launch}` : o.sandbox);
+}
+
 export function leadSession(opts: Omit<SessionOptions, "pictures">): { session: Session; pictures: Pictures } {
   const pictures = new Pictures();
   return { session: new Session({ ...opts, pictures }), pictures };

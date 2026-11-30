@@ -12,6 +12,7 @@ import {
   approvalQuestion,
   askServers,
   checkOffLine,
+  checkpointsOf,
   chooseSession,
   dropOnExit,
   endOnEpipe,
@@ -684,6 +685,15 @@ if (ready) {
   if (!interactive) for (const line of box.lines) console.error(line);
 }
 const where = box ?? { root, executor: new LocalExecutor(), workspace: new LocalWorkspace(root) };
+// The store of the lead's file copies and the place they are taken in: the window's, with the setting as the launch
+// read it (release 9 plan, step 12).
+const checkpoints = checkpointsOf({
+  interactive,
+  enabled: loaded.settings.fileCheckpointingEnabled,
+  sandbox,
+  launch: sessionId,
+  workspace: where.workspace,
+});
 // The launch's setup and date (system prompt plan, Tasks 1-2): the prompt is built with them, and the start line and
 // a resume's compare record them (Tasks 5-6). The lead's prompt is built where its commands run, /work in the box.
 const setupNow = () => setupOf(root, sandbox, options.network);
@@ -850,6 +860,8 @@ const { session, pictures } = leadSession({
   setup: { now: setupNow, today: () => localDate(), root, platform: process.platform },
   // A rewind's two reads of the session's file, the window's alone, as only the window rewinds (release 9 plan, step 5).
   ...(interactive && { rewinding: windowSessions }),
+  // The lead's file copies, and the place marked on each typed prompt's line (release 9 plan, step 12).
+  ...(checkpoints && { checkpoints, copies: checkpoints.place }),
   // Memory, whenever it is not switched off (step 27): the saver of turns (step 22), the note on a first message (step
   // 24), the lessons on a failed call (step 25) and the lesson ask (step 26), each going ahead only while memory is on.
   ...(saver && {

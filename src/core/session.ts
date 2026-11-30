@@ -1,4 +1,6 @@
+import path from "node:path";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
+import type { Skipped } from "../exec/local.js";
 import { HEAD_COMMAND, headCommand } from "../exec/log.js";
 import { type Combined, commandOf } from "../hooks/answer.js";
 import type { Event } from "../hooks/config.js";
@@ -15,16 +17,18 @@ import type { Turn as SavedTurn } from "../memory/saver.js";
 import type { Cache } from "../providers/pictures.js";
 import { canonicalName, type LastReply } from "../providers/switching.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
-import { InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
+import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
+import { type Checkpoints, LIST } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
 import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
 import { REWIND_WORDS } from "./rewindWords.js";
+import { CHECKPOINTS } from "./sessions.js";
 import { dueNotes, isSetupNote, localDate, type Told, toldAfter } from "./setup.js";
 import { CANCELLED, fit, type Shortening, type Side, shorten, summarizePart, type When } from "./shorten.js";
 import type { Task } from "./tasks.js";
-import { CUT_OFF, readTranscript, type Transcript, type Unsaved } from "./transcript.js";
+import { CUT_OFF, pathsOf, readTranscript, type Transcript, type Unsaved } from "./transcript.js";
 import {
   type CompletionRequest,
   errorText,
@@ -230,6 +234,11 @@ export interface SessionOptions {
   // The place the lead's file copies are being taken in, marked on each typed prompt's line; none, none are (release 9
   // plan, step 3; step 12 gives it). A subagent's session marks nothing.
   copies?: string;
+  // The window's store of the lead's file copies, taken in the place `copies` names (release 9 plan, step 12; Q2 (a)):
+  // write_file and edit_file take a copy through it before each write, under the latest typed prompt (assumption 9),
+  // told the session's own folder at each call. None in -p (Q7 (a)) or with fileCheckpointingEnabled false; a
+  // subagent's session takes none, nor one with no transcript, which has no folder.
+  checkpoints?: Checkpoints;
   // The user's hooks (release 8b plan, Task 6): the window's, or a subagent's from hooks.for. `paths` turns a tool's paths
   // into the ones hooks are sent and back (hooks/tools.ts, pathsFor): the launch's, from the project's real root and the
   // sandbox's mode, as ctx.root is the box's /work there; without it, ctx.root's on the host.
@@ -405,6 +414,12 @@ export class Session {
   // Q14's line, once a rewind's saved line could not be read back: every later prompt and rewind is refused with it, the
   // conversation kept for the screen (release 9 plan, step 5; Q14 (a)).
   #unreadable: string | undefined;
+  // The lead's file copies (release 9 plan, step 12), each set keyed by the session's folder and the prompt's number:
+  // the prompts whose gap in the copies is already recorded, by the marker line or the marker file; those whose "list
+  // could not be written" line was said; and, with the file's key, each copy whose "could not be kept" line was said.
+  #gaps = new Set<string>();
+  #listSaid = new Set<string>();
+  #copySaid = new Set<string>();
 
   constructor(private readonly opts: SessionOptions) {
     this.#lead = opts.lead;
@@ -1668,7 +1683,8 @@ export class Session {
       if (signal.aborted) return stopped(NOT_RUN);
       started = Date.now();
       const running = (passed?: () => boolean) => void (called.running = () => !passed?.());
-      const ran = await tool.run(pre.input, { ...this.opts.ctx, gate: pre.gate, signal, ...report, running });
+      const changing = this.#changing();
+      const ran = await tool.run(pre.input, { ...this.opts.ctx, gate: pre.gate, signal, ...report, running, ...(changing && { changing }) });
       const before = round.pictures.length; // #pictured adds this call's at once, so those after `before` are its own
       text = typeof ran === "string" ? truncate(ran) : this.#pictured(ran, round);
       pictures = round.pictures.slice(before);
@@ -1721,6 +1737,71 @@ export class Session {
     const output = mcp ?? (c && "output" in c ? outputFrom(call.name, c.output) : null);
     if (output !== null) round.pictures = round.pictures.filter((p) => !pictures.includes(p));
     return [result(call, output === null ? text : truncate(output), false), "ok"];
+  }
+
+  // The lead's file copies around one write (release 9 plan, step 12): only with a store and a saved session, never a
+  // subagent's, under the latest typed prompt (assumption 9), none before the first.
+  #changing(): ToolContext["changing"] {
+    const store = this.opts.checkpoints;
+    const t = this.#transcript;
+    const n = this.latestPrompt;
+    if (!store || !t || this.opts.subagent || n === undefined) return undefined;
+    return (abs) => this.#change(store, t, n, abs);
+  }
+
+  // Before the write: the store's row and, for the file's first change under the prompt, its copy. A copy that could
+  // not be kept is said once per file and prompt, and the edit goes ahead; a row that could not be written is recorded
+  // elsewhere (#recorded), and only when no record could be kept anywhere is the write refused, with nothing kept (Q20
+  // (a)). After it: the fingerprint written, or the announcement taken back when the write never began, a row that
+  // fails then recorded as any is; a write that threw gets no row, leaving the fingerprint not known (assumption 16).
+  async #change(store: Checkpoints, t: Transcript, n: number, abs: string): Promise<Changing> {
+    const folder = path.dirname(pathsOf(t.file).pictures);
+    const a = await store.before(folder, n, abs);
+    const lost = this.#recorded(store, t, folder, n, a.unwritten);
+    if (lost !== undefined) {
+      if (a.unwritten === undefined) store.never(folder, a.change);
+      return { refused: REWIND_WORDS.noRecord(abs, lost), ended: () => {} };
+    }
+    const copy = JSON.stringify([folder, n, a.change.path]);
+    if (a.failed && !this.#copySaid.has(copy)) {
+      this.#copySaid.add(copy);
+      const why = "error" in a.failed ? a.failed.error : skipped(a.failed);
+      this.opts.bus.emit("error", { kind: "saving", attempted: abs, message: REWIND_WORDS.copyNotKept(abs, why), lead: this.#lead.id });
+    }
+    return {
+      ended: (how) => {
+        if (how === "threw") return;
+        const failed = how === "never" ? store.never(folder, a.change) : store.ended(folder, a.change, how.sha256);
+        if (failed !== null) this.#recorded(store, t, folder, n, failed);
+      },
+    };
+  }
+
+  // A gap in the file copies under prompt `n` recorded where it lasts (Q12 (a), Q20 (a)): a row that could not be
+  // written (`row`, its error), or any edit while saving has stopped, as a later launch can hand that prompt's number
+  // out again (assumption 7). Once per prompt: the marker line while the conversation file is saved, else the marker
+  // file, written afresh with the prompt's number. A row's failure is said once per prompt, once recorded. Undefined
+  // when recorded or nothing needs it; else the marker file's error.
+  #recorded(store: Checkpoints, t: Transcript, folder: string, n: number, row: string | undefined): string | undefined {
+    if (row === undefined && t.failed === null) return undefined;
+    const key = JSON.stringify([folder, n]);
+    if (!this.#gaps.has(key)) {
+      if (t.failed === null) {
+        t.write({ t: "copies-incomplete", ...(row !== undefined && { reason: row }) });
+        this.#saving();
+      }
+      if (t.failed !== null) {
+        const failed = store.mark(folder, n, row ?? t.failed);
+        if (failed !== null) return failed;
+      }
+      this.#gaps.add(key);
+    }
+    if (row !== undefined && !this.#listSaid.has(key)) {
+      this.#listSaid.add(key);
+      const list = path.join(folder, CHECKPOINTS, LIST);
+      this.opts.bus.emit("error", { kind: "saving", attempted: list, message: REWIND_WORDS.listNotWritten(row), lead: this.#lead.id });
+    }
+    return undefined;
   }
 
   // PostToolUse or PostToolUseFailure after a call that ran (release 8b plan, Task 7; design, "Tool hooks"), sent the input
@@ -2132,6 +2213,12 @@ export class Session {
     this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message, lead: this.#lead.id });
   }
 }
+
+// Why a copy out did nothing, for the "could not be kept" line (release 9 plan, step 12), in section 3's words for a
+// file skipped: a link on the way or at the file, something not a plain file, or the file at the path no longer the
+// one looked at, the three a copy out with nothing expected gives (exec/local.ts, copyOut).
+const skipped = (s: Skipped): string =>
+  s.why === "link" ? REWIND_WORDS.reasons.link : s.why === "other" ? REWIND_WORDS.reasons.notPlain : REWIND_WORDS.reasons.elsewhere;
 
 // The approved line for a shortening that failed (release 8a plan, "Lines this plan adds"); /compact's stop says it too.
 export const cannot = (reason: string) => `The conversation could not be shortened (${reason}); it is unchanged.`;

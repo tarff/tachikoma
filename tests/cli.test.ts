@@ -1499,6 +1499,87 @@ setInterval(() => {}, 1000);`,
     expect(r.stderr).toContain(dir);
   });
 
+  // Release 9 plan, step 12: a stand-in model whose first answer has the lead write "new" into a.txt, which project
+  // mode lets it do in the project unasked, and whose next is "done"; `asked`, how many requests it has had.
+  async function writesThenDone() {
+    let asked = 0;
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        asked++;
+        const first = !(JSON.parse(body) as Sent).messages.some((m) => m.role === "tool");
+        const call = { id: "c1", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "a.txt", content: "new" }) } };
+        const message = first ? { role: "assistant", content: null, tool_calls: [call] } : { role: "assistant", content: "done" };
+        const choice = { index: 0, finish_reason: first ? "tool_calls" : "stop", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, asked: () => asked };
+  }
+  // The one session a case's launch saved: its id, and its file as read back.
+  const savedOne = (dir: string) => {
+    const [file, ...more] = readdirSync(dir).filter((n) => n.endsWith(".jsonl"));
+    expect(more).toEqual([]);
+    const id = path.basename(file!, ".jsonl");
+    const read = readTranscript(path.join(dir, file!), sessionPaths(dir, id).pictures);
+    if ("problem" in read) throw new Error(read.problem);
+    return { id, read };
+  };
+
+  // Release 9 plan, step 12 (Q7 (a)): -p takes no file copies: the saved session has no copies folder, and its prompt
+  // line no place mark.
+  it("with -p, takes no file copies of an edit and marks no place on its prompt's line", async () => {
+    const { proj, data, dir } = place();
+    writeFileSync(path.join(proj, "a.txt"), "old");
+    const { url } = await writesThenDone();
+    const r = await tachiLater("--mode", "project", "-p", "write it", where(proj, data, url));
+    expect(r).toEqual({ code: 0, stdout: "done\n", stderr: "" });
+    expect(readFileSync(path.join(proj, "a.txt"), "utf8")).toBe("new");
+    const { id, read } = savedOne(dir);
+    expect(existsSync(path.join(dir, id, "checkpoints"))).toBe(false);
+    expect(read.accepted).toEqual([{ n: 1, words: "write it", at: 1 }]);
+  });
+
+  // Release 9 plan, step 12 (rev 3): the window launched for real on the stand-in terminal (windowLater) hands its lead
+  // session the store. The prompt is typed as the memory cases type one (words, then Enter as a key of its own); the
+  // case waits until the reply is saved, then exits, and looks on disk. With "fileCheckpointingEnabled": false in the
+  // settings file the launch takes no copy and marks no place. 60 s and a 15 s wait, as the window's other cases have.
+  it.each<[string, string | undefined, boolean]>([
+    ["takes a copy of a file the lead edits and marks its place on the prompt's line", undefined, true],
+    ['takes no copy and marks no place with "fileCheckpointingEnabled": false', '{"fileCheckpointingEnabled": false}', false],
+  ])("in the window, %s", { timeout: 60_000 }, async (_name, settings, taken) => {
+    const { proj, data, dir } = place();
+    writeFileSync(path.join(proj, "a.txt"), "old");
+    const model = await writesThenDone();
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    const w = windowLater("--mode", "project", { ...where(proj, data, model.url), ...(settings && homeWith(settings)) });
+    await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain(`Tachikoma ${version}`), { timeout: 15_000 });
+    w.write("write it");
+    await sleep(200);
+    w.write("\r");
+    // The reply's line is the last the turn saves.
+    await vi.waitFor(() => {
+      expect(model.asked()).toBe(2);
+      expect(savedOne(dir).read.messages.at(-1)).toMatchObject({ role: "assistant", parts: [{ type: "text", text: "done" }] });
+    }, { timeout: 15_000 });
+    expect(await w.exit()).toBe(0);
+    expect(readFileSync(path.join(proj, "a.txt"), "utf8")).toBe("new");
+    const { id, read } = savedOne(dir);
+    const folder = path.join(dir, id, "checkpoints");
+    const copies = existsSync(folder) ? readdirSync(folder).filter((n) => n !== "list.jsonl") : [];
+    expect(copies.map((n) => readFileSync(path.join(folder, n), "utf8"))).toEqual(taken ? ["old"] : []);
+    expect(existsSync(folder)).toBe(taken);
+    expect(read.accepted).toEqual([{ n: 1, words: "write it", at: 1, ...(taken && { copies: "off" }) }]);
+  });
+
   it("lists -c, -r, -n and --fork-session in the help", () => {
     expect(tachi("--help").stdout).toContain(HELP_SESSIONS);
   });

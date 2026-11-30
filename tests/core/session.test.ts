@@ -1,17 +1,19 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import { privateDir } from "../../src/auth/private.js";
-import type { Events } from "../../src/core/bus.js";
+import type { ErrorEvent, Events } from "../../src/core/bus.js";
+import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
 import { callText } from "../../src/core/exportText.js";
 import { characters } from "../../src/core/fit.js";
 import type { InstructionFile } from "../../src/core/instructions.js";
 import { type Ask, Declined, type Judge, PermissionGate } from "../../src/core/permissions.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { type Conversation, Session, truncateLeaving, UNSAVED } from "../../src/core/session.js";
-import { copySession } from "../../src/core/sessions.js";
+import { CHECKPOINTS, copySession, INCOMPLETE } from "../../src/core/sessions.js";
 import { localDate, setupNote, type Told } from "../../src/core/setup.js";
 import { CANCELLED, INSTRUCTIONS, LATER_PART, STILL_TOO_BIG } from "../../src/core/shorten.js";
 import { Stats } from "../../src/core/stats.js";
@@ -19,6 +21,7 @@ import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, pathsOf, type Read, readTranscript, Transcript } from "../../src/core/transcript.js";
 import {
   type CompletionRequest,
+  errorText,
   type Message,
   type Part,
   type Provider,
@@ -1059,6 +1062,308 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
     expect(JSON.parse(asked[1]!)).toEqual(["ping it", "thanks", "write it"]);
     expect(JSON.parse(asked[4]!).map((c: { name: string }) => c.name)).toEqual(["echo", "write_file"]);
     expect(JSON.parse(asked[4]!)[0]).toEqual({ name: "echo", input: { text: "ping" } });
+  });
+
+  // Release 9 plan, step 12: the window's lead session takes a copy of each file before the lead first changes it under
+  // a prompt, through the store it is given (step 11), told the session's own folder, here in the place "off". A row
+  // that cannot be written is recorded by the marker line, else the marker file; with neither, the edit is refused (Q12
+  // (a), Q20 (a)).
+  describe("the lead's file copies", () => {
+    const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+    // The copies a session's folder holds, by their random names; the list is not one.
+    const copiesIn = (folder: string) =>
+      existsSync(path.join(folder, CHECKPOINTS)) ? readdirSync(path.join(folder, CHECKPOINTS)).filter((n) => n !== LIST) : [];
+    const rows = (folder: string) => lines(path.join(folder, CHECKPOINTS, LIST)) as unknown as { t: string; n?: number }[];
+    // The error a write of `file` gives, as the system words it, for a folder the test put in its place.
+    const failing = (file: string) => {
+      try {
+        writeFileSync(file, "");
+      } catch (err) {
+        return errorText(err);
+      }
+      throw new Error(`${file} could be written`);
+    };
+    const said = (errors: ErrorEvent[]) => errors.filter((e) => e.kind === "saving").map((e) => e.message);
+    const resultOf = (session: Session, id: string) =>
+      session.messages.flatMap((m) => m.parts).find((x) => x.type === "tool_result" && x.callId === id) as
+        { output: string; isError: boolean } | undefined;
+    // A saved session of its own and a project of its own holding a.txt; the lead's session over both takes copies in
+    // "off" through `workspace`, the project's own unless a case stands one in. `before` arranges the session's place
+    // before its transcript writes its start line.
+    async function copying(
+      turns: (Turn | Error)[],
+      o: {
+        answers?: boolean[];
+        workspace?: (root: string) => LocalWorkspace;
+        before?: (p: ReturnType<typeof place>, folder: string) => void;
+        more?: Partial<ConstructorParameters<typeof Session>[0]>;
+      } = {},
+    ) {
+      const p = place();
+      const folder = path.join(shared, p.id);
+      const ctx = await tempContext(o.answers ? "ask" : "never", o.answers);
+      const workspace = o.workspace?.(ctx.root) ?? ctx.workspace;
+      const a = path.join(ctx.root, "a.txt");
+      writeFileSync(a, "old");
+      o.before?.(p, folder);
+      const transcript = new Transcript(p.file, p.pictures);
+      transcript.write(start(p.id));
+      const bus = new Bus();
+      const errors = collectErrors(bus);
+      const made = (lead: Turn[], t: Transcript | undefined) =>
+        new Session({ lead: new FakeProvider("a", lead), tools: [writeFileTool, editFileTool], system: "t", ctx: { ...ctx, workspace }, bus,
+          id: p.id, ...(t && { transcript: t }), copies: "off", checkpoints: new Checkpoints(workspace, "off"), ...o.more });
+      const session = made(turns as Turn[], transcript);
+      const kept = () => new Checkpoints(workspace, "off").open(folder, read(p));
+      return { p, folder, root: ctx.root, a, session, errors, transcript, kept, made };
+    }
+
+    it("keeps a file's old bytes under the prompt's number before write_file overwrites it", async () => {
+      const c = await copying([reply("nothing yet"), callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")]);
+      await c.session.send("look");
+      await c.session.send("write it");
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+      const listed = c.kept().list(2);
+      expect(listed).toEqual([
+        { path: realpathSync.native(c.a), put: { from: expect.any(String), sha256: sha("old"), mode: expect.any(Number) }, last: { sha256: sha("new") } },
+      ]);
+      expect(readFileSync((listed[0]!.put as { from: string }).from, "utf8")).toBe("old");
+      expect(rows(c.folder).filter((r) => r.t === "about").map((r) => r.n)).toEqual([2]);
+      expect(c.kept().refused(2)).toBeUndefined();
+      expect(c.errors).toEqual([]);
+    });
+
+    it("keeps one copy of a file the lead changes twice in one turn", async () => {
+      const c = await copying([
+        callTool("c1", "write_file", { path: "a.txt", content: "one" }),
+        callTool("c2", "edit_file", { path: "a.txt", old_text: "one", new_text: "two" }),
+        reply("done"),
+      ]);
+      await c.session.send("go");
+      expect(readFileSync(c.a, "utf8")).toBe("two");
+      expect(copiesIn(c.folder)).toHaveLength(1);
+      expect(c.kept().list(1)).toEqual([
+        { path: realpathSync.native(c.a), put: { from: expect.any(String), sha256: sha("old"), mode: expect.any(Number) }, last: { sha256: sha("two") } },
+      ]);
+    });
+
+    it("notes a file the lead makes as one that did not exist", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "b.txt", content: "made" }), reply("done")]);
+      await c.session.send("go");
+      expect(c.kept().list(1)).toEqual([{ path: path.join(realpathSync.native(c.root), "b.txt"), put: "delete", last: { sha256: sha("made") } }]);
+      expect(copiesIn(c.folder)).toEqual([]);
+    });
+
+    it("keeps nothing for a write the user declines", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], { answers: [false] });
+      await c.session.send("go");
+      expect(readFileSync(c.a, "utf8")).toBe("old");
+      expect(existsSync(path.join(c.folder, CHECKPOINTS))).toBe(false);
+    });
+
+    it("never takes a copy for a subagent's session", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], { more: { subagent: true } });
+      await c.session.send("the brief");
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+      expect(existsSync(path.join(c.folder, CHECKPOINTS))).toBe(false);
+    });
+
+    // Rev 3: the stop comes while the copy is taken, a workspace holding the copy until the test lets it go. A stop
+    // ends the turn, so the later change under the same prompt is made in a turn of background answers alone
+    // (assumption 9).
+    it("writes nothing when a stop comes while the copy is taken, keeping no copy and the file trusted, and a later change under that prompt copies it as it is then", async () => {
+      class Holding extends LocalWorkspace {
+        hold = false;
+        waiting: (() => void) | undefined;
+        override async copyOut(...args: Parameters<LocalWorkspace["copyOut"]>) {
+          const seen = await super.copyOut(...args);
+          if (this.hold) {
+            this.hold = false;
+            await new Promise<void>((resolve) => (this.waiting = resolve));
+          }
+          return seen;
+        }
+      }
+      let held: Holding | undefined;
+      const box: string[] = [];
+      const c = await copying(
+        [
+          callTool("c1", "write_file", { path: "a.txt", content: "one" }),
+          reply("done"),
+          callTool("c2", "write_file", { path: "a.txt", content: "two" }),
+          callTool("c3", "edit_file", { path: "a.txt", old_text: "outside", new_text: "three" }),
+          reply("done"),
+        ],
+        { workspace: (root) => (held = new Holding(root)), more: { inbox: () => box.splice(0) } },
+      );
+      await c.session.send("first");
+      held!.hold = true;
+      const stop = new AbortController();
+      const sent = c.session.send("second", stop.signal);
+      await vi.waitFor(() => expect(held!.waiting).toBeDefined());
+      stop.abort();
+      held!.waiting!();
+      await sent;
+      expect(readFileSync(c.a, "utf8")).toBe("one");
+      expect(c.kept().list(2)).toEqual([]);
+      expect(c.kept().list(1)).toEqual([
+        { path: realpathSync.native(c.a), put: { from: expect.any(String), sha256: sha("old"), mode: expect.any(Number) }, last: { sha256: sha("one") } },
+      ]);
+      expect(copiesIn(c.folder)).toHaveLength(1);
+      writeFileSync(c.a, "outside");
+      box.push("t1 finished: go on");
+      await c.session.send("");
+      expect(readFileSync(c.a, "utf8")).toBe("three");
+      const later = c.kept().list(2);
+      expect(later).toHaveLength(1);
+      expect(readFileSync((later[0]!.put as { from: string }).from, "utf8")).toBe("outside");
+    });
+
+    it("reports an edit whose result cannot be recorded as done, leaving the file's fingerprint not known", async () => {
+      class Breaking extends LocalWorkspace {
+        folder = "";
+        override async writeText(abs: string, content: string) {
+          await super.writeText(abs, content);
+          renameSync(path.join(this.folder, CHECKPOINTS), path.join(this.folder, "held"));
+          writeFileSync(path.join(this.folder, CHECKPOINTS), "");
+        }
+      }
+      let breaking: Breaking | undefined;
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], {
+        workspace: (root) => (breaking = new Breaking(root)),
+      });
+      breaking!.folder = c.folder;
+      await c.session.send("go");
+      expect(resultOf(c.session, "c1")).toMatchObject({ output: "Wrote 3 characters to a.txt", isError: false });
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+      rmSync(path.join(c.folder, CHECKPOINTS));
+      renameSync(path.join(c.folder, "held"), path.join(c.folder, CHECKPOINTS));
+      expect(c.kept().list(1).map((f) => f.last)).toEqual(["unknown"]);
+      // The row that failed is recorded as any is, by the marker line, with its line said.
+      const marks = lines(c.p.file).flatMap((l) => (l.t === "copies-incomplete" ? [l] : []));
+      expect(marks).toEqual([{ t: "copies-incomplete", at: expect.any(String), reason: expect.any(String) }]);
+      expect(said(c.errors)).toEqual([REWIND_WORDS.listNotWritten(marks[0]!.reason!)]);
+    });
+
+    it("says a copy that could not be kept once for each file, and the edits still land", async () => {
+      class Failing extends LocalWorkspace {
+        override async copyOut(): Promise<never> {
+          throw new Error("the disk is full");
+        }
+      }
+      const c = await copying(
+        [
+          callTool("c1", "write_file", { path: "a.txt", content: "one" }),
+          callTool("c2", "edit_file", { path: "a.txt", old_text: "one", new_text: "two" }),
+          callTool("c3", "write_file", { path: "b.txt", content: "made" }),
+          reply("done"),
+        ],
+        { workspace: (root) => new Failing(root) },
+      );
+      await c.session.send("go");
+      const b = path.join(c.root, "b.txt");
+      expect([readFileSync(c.a, "utf8"), readFileSync(b, "utf8")]).toEqual(["two", "made"]);
+      expect(c.errors).toEqual([
+        { kind: "saving", attempted: c.a, message: REWIND_WORDS.copyNotKept(c.a, "the disk is full"), lead: "fake:a" },
+        { kind: "saving", attempted: b, message: REWIND_WORDS.copyNotKept(b, "the disk is full"), lead: "fake:a" },
+      ]);
+      expect(c.kept().list(1).map((f) => f.put)).toEqual(["cannot", "cannot"]);
+    });
+
+    it("writes the marker line and says its line once when the list of copies cannot be written, and the edits land", async () => {
+      const c = await copying(
+        [
+          callTool("c1", "write_file", { path: "a.txt", content: "one" }),
+          callTool("c2", "edit_file", { path: "a.txt", old_text: "one", new_text: "two" }),
+          reply("done"),
+        ],
+        { before: (_p, folder) => mkdirSync(path.join(folder, CHECKPOINTS, LIST), { recursive: true }) },
+      );
+      await c.session.send("go");
+      expect(readFileSync(c.a, "utf8")).toBe("two");
+      const marks = lines(c.p.file).flatMap((l) => (l.t === "copies-incomplete" ? [l] : []));
+      expect(marks).toEqual([{ t: "copies-incomplete", at: expect.any(String), reason: expect.stringContaining("EISDIR") }]);
+      expect(said(c.errors)).toEqual([REWIND_WORDS.listNotWritten(marks[0]!.reason!)]);
+      expect(copiesIn(c.folder)).toEqual([]); // each copy taken went again, as no row names it
+    });
+
+    // Rev 3, Q20 (a): the conversation file is swapped for a folder while the copy is taken, so the marker line fails
+    // after the row did; the marker file is the record that is left.
+    it("writes the marker file when the list and the marker line both fail, and the edit lands; after a restart a later good copy does not open the earlier prompt", async () => {
+      class Swapping extends LocalWorkspace {
+        file = "";
+        override async copyOut(...args: Parameters<LocalWorkspace["copyOut"]>) {
+          const seen = await super.copyOut(...args);
+          if (this.file) {
+            renameSync(this.file, `${this.file}.held`);
+            mkdirSync(this.file);
+            this.file = "";
+          }
+          return seen;
+        }
+      }
+      let swapping: Swapping | undefined;
+      const list = (folder: string) => path.join(folder, CHECKPOINTS, LIST);
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], {
+        workspace: (root) => (swapping = new Swapping(root)),
+        before: (_p, folder) => mkdirSync(list(folder), { recursive: true }),
+      });
+      swapping!.file = c.p.file;
+      await c.session.send("go");
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+      const [number, reason, ...rest] = readFileSync(path.join(c.folder, INCOMPLETE), "utf8").split("\n");
+      const row = JSON.parse(reason!) as string;
+      expect([number, row, rest]).toEqual(["1", expect.stringContaining("EISDIR"), [""]]);
+      expect(said(c.errors)).toEqual([expect.stringMatching(/^Saving this session stopped: /), REWIND_WORDS.listNotWritten(row)]);
+      // As after a restart: the file back, the list writable, the session read afresh from disk with a new Transcript.
+      rmSync(c.p.file, { recursive: true });
+      renameSync(`${c.p.file}.held`, c.p.file);
+      rmSync(list(c.folder), { recursive: true });
+      const r = read(c.p);
+      const again = c.made([callTool("c2", "write_file", { path: "a.txt", content: "newer" }), reply("done")], undefined);
+      again.load({ ...loaded(r, new Transcript(c.p.file, c.p.pictures)), numbers: r.numbers, lastTurn: r.lastTurn });
+      await again.send("again");
+      expect(again.latestPrompt).toBe(2);
+      expect(c.kept().list(2).map((f) => f.put)).toEqual([{ from: expect.any(String), sha256: sha("new"), mode: expect.any(Number) }]);
+      expect([c.kept().refused(1), c.kept().refused(2)]).toEqual([{ why: "incomplete", branch: false, reason: row }, undefined]);
+    });
+
+    it("refuses an edit with its line when no record can be kept anywhere, changing nothing, and the next edit lands once one can", async () => {
+      const marker = (folder: string) => path.join(folder, INCOMPLETE);
+      const c = await copying(
+        [callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done"), callTool("c2", "write_file", { path: "a.txt", content: "newer" }), reply("done")],
+        {
+          before: (p, folder) => {
+            mkdirSync(p.file); // saving stops at the start line
+            mkdirSync(path.join(folder, CHECKPOINTS, LIST), { recursive: true });
+            mkdirSync(marker(folder));
+          },
+        },
+      );
+      await c.session.send("go");
+      const why = failing(marker(c.folder));
+      expect(resultOf(c.session, "c1")).toMatchObject({ output: REWIND_WORDS.noRecord(c.a, why), isError: true });
+      expect(readFileSync(c.a, "utf8")).toBe("old");
+      expect(readdirSync(path.join(c.folder, CHECKPOINTS))).toEqual([LIST]);
+      expect(readdirSync(marker(c.folder))).toEqual([]);
+      expect(said(c.errors)).toEqual([expect.stringMatching(/^Saving this session stopped: /)]);
+      expect(c.errors.filter((e) => e.kind === "tool").map((e) => e.message)).toEqual([REWIND_WORDS.noRecord(c.a, why)]);
+      rmSync(marker(c.folder), { recursive: true });
+      await c.session.send("again");
+      expect(readFileSync(c.a, "utf8")).toBe("newer");
+      expect(readFileSync(marker(c.folder), "utf8")).toMatch(/^2\n/);
+    });
+
+    it("writes the marker file for an edit made after saving stopped, and the edit lands", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], {
+        before: (p) => mkdirSync(p.file),
+      });
+      await c.session.send("go");
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+      expect(readFileSync(path.join(c.folder, INCOMPLETE), "utf8")).toBe(`1\n${JSON.stringify(c.transcript.failed)}\n`);
+      expect(copiesIn(c.folder)).toHaveLength(1);
+      expect(said(c.errors)).toEqual([expect.stringMatching(/^Saving this session stopped: /)]);
+    });
   });
 });
 

@@ -1,12 +1,13 @@
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, linkSync, readdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Mode } from "../../src/core/permissions.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
-import type { ToolContext } from "../../src/tools/tool.js";
+import type { Changing, ToolContext } from "../../src/tools/tool.js";
 import { editFileTool, programEnvironment, readFileTool, inData, inSettings, resolveIn, sameIgnoringCase, writeFileTool } from "../../src/tools/files.js";
 import { fakeWorkspace, shortName, tempContext, tempDir } from "../helpers.js";
 
@@ -588,6 +589,88 @@ describe("the file tools through the Workspace", () => {
       `Not allowed: ${notes} is a protected path (a file with another name), which other programs run or read as settings.`,
     );
     expect(await writeFileTool.run({ path: "notes.txt", content: "new" }, { ...ctx, workspace: said(false) })).toBe("Wrote 3 characters to notes.txt");
+  });
+});
+
+// Release 9 plan, step 12: the lead's file copies, through the tool context's pair of calls. "About to change" comes
+// after the answer and the stop check, just before the write; "how it ended" gets the fingerprint of the bytes written,
+// "threw", or "never" when a stop came while the copy was taken. A refusal from the first writes nothing (Q20 (a)).
+describe("the file tools' copies for rewinding", () => {
+  const sha = (text: string) => createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+  // A made-up project holding a.txt, and the pair, which keeps what it is told in `heard`, as the workspace keeps its
+  // calls in `calls`, in one list.
+  async function pair(answers: boolean[] = [], changing: (abs: string) => Promise<Changing | undefined> | undefined = () => undefined) {
+    const root = path.resolve("/made/up/project");
+    const a = path.join(root, "a.txt");
+    const made = fakeWorkspace(root, { [a]: "old é" });
+    const heard = made.calls;
+    const ctx = {
+      ...(await tempContext("ask", answers)),
+      root,
+      workspace: made.workspace,
+      changing: async (abs: string) => {
+        heard.push(`changing ${abs}`);
+        return (await changing(abs)) ?? { ended: (how: Parameters<Changing["ended"]>[0]) => void heard.push(`ended ${JSON.stringify(how)}`) };
+      },
+    };
+    return { a, ctx, heard, files: made.files };
+  }
+
+  it("calls the first after the yes and just before the write, and tells the second the written bytes' fingerprint", async () => {
+    const { a, ctx, heard, files } = await pair([true, true]);
+    expect(await writeFileTool.run({ path: "a.txt", content: "new é" }, ctx)).toBe("Wrote 5 characters to a.txt");
+    expect(await editFileTool.run({ path: "a.txt", old_text: "new", new_text: "newer" }, ctx)).toBe("Edited a.txt");
+    expect(files[a]).toBe("newer é");
+    expect(heard).toEqual([
+      "resolve a.txt",
+      `changing ${a}`,
+      `writeText ${a}`,
+      `ended ${JSON.stringify({ sha256: sha("new é") })}`,
+      "resolve a.txt",
+      `readText ${a}`,
+      `readText ${a}`,
+      `changing ${a}`,
+      `writeText ${a}`,
+      `ended ${JSON.stringify({ sha256: sha("newer é") })}`,
+    ]);
+    expect(ctx.asked).toEqual([`write ${a}`, `edit ${a}`]);
+  });
+
+  it("is not called for a write the user declines", async () => {
+    const { ctx, heard } = await pair([false]);
+    await expect(writeFileTool.run({ path: "a.txt", content: "new" }, ctx)).rejects.toThrow("The user declined");
+    expect(heard).toEqual(["resolve a.txt"]);
+  });
+
+  it.each<[string, (ctx: ToolContext) => Promise<string>]>([
+    ["write_file", (ctx) => writeFileTool.run({ path: "a.txt", content: "new" }, ctx)],
+    ["edit_file", (ctx) => editFileTool.run({ path: "a.txt", old_text: "old", new_text: "new" }, ctx)],
+  ])("%s writes nothing and fails with the first call's refusal", async (_name, run) => {
+    const { a, ctx, heard, files } = await pair([true], async () => ({ refused: "no record", ended: () => void heard.push("ended") }));
+    await expect(run(ctx)).rejects.toThrow("no record");
+    expect(files[a]).toBe("old é");
+    expect(heard.filter((c) => c.startsWith("writeText") || c.startsWith("ended"))).toEqual([]);
+  });
+
+  it.each<[string, (ctx: ToolContext) => Promise<string>]>([
+    ["write_file", (ctx) => writeFileTool.run({ path: "a.txt", content: "new" }, ctx)],
+    ["edit_file", (ctx) => editFileTool.run({ path: "a.txt", old_text: "old", new_text: "new" }, ctx)],
+  ])("%s writes nothing, and says it never began, when a stop comes while the copy is taken", async (_name, run) => {
+    const stop = new AbortController();
+    const { a, ctx, heard, files } = await pair([true], async () => {
+      stop.abort();
+      return undefined;
+    });
+    await expect(run({ ...ctx, signal: stop.signal })).rejects.toHaveProperty("name", "AbortError");
+    expect(files[a]).toBe("old é");
+    expect(heard.filter((c) => c.startsWith("writeText") || c.startsWith("ended"))).toEqual(['ended "never"']);
+  });
+
+  it("says a write that threw, and fails as it did", async () => {
+    const { ctx, heard } = await pair([true]);
+    const broken = { ...ctx.workspace, writeText: async () => Promise.reject(new Error("the disk is full")) };
+    await expect(writeFileTool.run({ path: "a.txt", content: "new" }, { ...ctx, workspace: broken })).rejects.toThrow("the disk is full");
+    expect(heard.filter((c) => c.startsWith("ended"))).toEqual(['ended "threw"']);
   });
 });
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { type BigIntStats, existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -333,7 +334,7 @@ export const writeFileTool = defineTool(
     // sent it, and through the workspace, as the box's files are never opened on the host (release 7 design).
     const created = ctx.report && (await ctx.workspace.readText(abs).then(() => false, (err) => (err as NodeJS.ErrnoException).code === "ENOENT"));
     ctx.signal?.throwIfAborted(); // a stop during the read, such as a hook's continue: false, writes nothing (Task 7's re-check)
-    await ctx.workspace.writeText(abs, content);
+    await written(ctx, abs, content);
     ctx.report?.({ path: abs, created });
     return `Wrote ${content.length} characters to ${p}`;
   },
@@ -354,10 +355,30 @@ export const editFileTool = defineTool(
     await ctx.gate.require({ kind: "write", outside, summary: `edit ${shown}`, detail, ...(part ? { protectedPart: part, path: shown } : {}) }, ctx.signal);
     const text = edited(await ctx.workspace.readText(abs), p, old_text, new_text);
     ctx.signal?.throwIfAborted(); // as write_file's
-    await ctx.workspace.writeText(abs, text);
+    await written(ctx, abs, text);
     return `Edited ${p}`;
   },
 );
+
+// The write, between the lead's file copies' two calls when the session takes copies (release 9 plan, step 12): the
+// first may refuse it (Q20 (a)); taking the copy can take long enough for a stop to come, so the stop is checked again
+// after it, and a stop then writes nothing and says the write never began (rev 3); the second is told the fingerprint
+// of the bytes written, as the workspace writes the text as UTF-8, or that the write threw.
+async function written(ctx: ToolContext, abs: string, text: string): Promise<void> {
+  const c = await ctx.changing?.(abs);
+  if (c?.refused !== undefined) throw new Error(c.refused);
+  if (ctx.signal?.aborted) {
+    c?.ended("never");
+    ctx.signal.throwIfAborted();
+  }
+  try {
+    await ctx.workspace.writeText(abs, text);
+  } catch (err) {
+    c?.ended("threw");
+    throw err;
+  }
+  c?.ended({ sha256: createHash("sha256").update(text, "utf8").digest("hex") });
+}
 
 // The file with the edit made, or why it cannot be. read_file hides \r, so when the text as sent is not
 // found in a file with Windows line endings, its \n is tried as \r\n.

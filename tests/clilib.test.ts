@@ -26,6 +26,7 @@ import { Servers } from "../src/mcp/servers.js";
 import {
   approvalQuestion,
   askServers,
+  checkpointsOf,
   chooseSession,
   exitOn,
   exitSignals,
@@ -51,6 +52,7 @@ import {
   resumed,
   resumeArgs,
   type Ready,
+  type Sandbox,
   sandboxStart,
   screenMode,
   SITES_NOTE,
@@ -70,7 +72,7 @@ import { type Ended, Session } from "../src/core/session.js";
 import { setupNote } from "../src/core/setup.js";
 import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "../src/tools/commands.js";
 import { SEGMENTS } from "../src/tui/segments.js";
-import { callTool, FakeProvider, fileTempDir, reply, standInRun, tempContext, tempDir, usage } from "./helpers.js";
+import { callTool, FakeProvider, fakeWorkspace, fileTempDir, reply, standInRun, tempContext, tempDir, usage } from "./helpers.js";
 import { standinBox } from "./mcp/fake.js";
 
 describe("the instruction files on screen", () => {
@@ -843,6 +845,27 @@ describe("gitBashLine", () => {
 });
 
 // System prompt plan, Task 1 (decision 3): git as found where the model's commands run, from the files alone.
+// Release 9 plan, step 12: the window's store of the lead's file copies and the place its prompts are marked with, over
+// the launch's workspace; none in -p (Q7 (a)) or with fileCheckpointingEnabled false (step 2), no entry being on.
+describe("checkpointsOf", () => {
+  const root = path.resolve("/made/up/project");
+  const a = path.join(root, "a.txt");
+  const made = fakeWorkspace(root, { [a]: "old" });
+  const of = (interactive: boolean, enabled: boolean | undefined, sandbox: Sandbox) =>
+    checkpointsOf({ interactive, enabled, sandbox, launch: "L1", workspace: made.workspace });
+
+  it("gives the window a store in each sandbox mode, in the launch's place, taking copies through its workspace", async () => {
+    const stores = [of(true, undefined, "off"), of(true, true, "live"), of(true, undefined, "copy")];
+    expect(stores.map((s) => s?.place)).toEqual(["off", "live", "copy L1"]);
+    await stores[1]!.before(tempDir("tachi-copies-"), 1, a);
+    expect(made.calls.filter((c) => c.startsWith("copyOut"))).toEqual([expect.stringMatching(/^copyOut \S+a\.txt /)]);
+  });
+
+  it("gives none to -p, nor with fileCheckpointingEnabled false", () => {
+    expect([of(false, undefined, "off"), of(false, true, "copy"), of(true, false, "off"), of(true, false, "copy")]).toEqual([undefined, undefined, undefined, undefined]);
+  });
+});
+
 describe("setupOf", () => {
   let top: string;
   beforeAll(() => {
