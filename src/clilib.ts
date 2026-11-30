@@ -1173,6 +1173,9 @@ export const leadGone = (saved: string, err: unknown, instead: string) =>
 export class WindowSessions {
   #open: Opened | undefined;
   #lost: string[];
+  // The window's clean-ups of interrupted restores still running, by session folder, the launch's among them, so a
+  // later one of the same folder reuses it (tidyOpened; release 9 plan, step 18's round 3 re-check).
+  readonly tidying = new Map<string, Tidying>();
 
   // `place`: the launch's, as the store marks it (placeOf), where /resume and /branch clear the leftovers of a session
   // they open with an interrupted restore, as the launch clears its own (release 9 plan, step 18: the user's answer).
@@ -1288,22 +1291,49 @@ export function checkpointsOf(o: { interactive: boolean; enabled: boolean | unde
 // the setting off (release 9 plan, step 15's review, the user's choice).
 export const placeOf = (sandbox: Sandbox, launch: string) => (sandbox === "copy" ? `copy ${launch}` : sandbox);
 
+// A clean-up of the leftovers in a session's folder, as tidyOpened gives one.
+export type Tidying = { ended: Promise<void>; stop: () => void };
+
 // The clean-up of an opened session's interrupted restore (release 9 plan, step 15's review; step 18): the leftovers of
 // its swaps still in flight in `place` removed through the workspace (step 10's proposal (a); restore.ts), started at
 // once, with a stop for Esc (step 15's re-check, the user's choice (a)); none without a notice. A copy made by
 // --fork-session or /branch is given its `original`, whose leftovers are removed too, as its notice names the
-// original's restore and the copy's own folder holds none (step 18's review, the user's choice; a clash with the
-// original open in another window at that moment is a known limit). `stop` stops all of it.
+// original's restore and the copy's own folder holds none (step 18's review, the user's choice). `lock`: the launch's
+// --fork-session, whose copy holds no lock on the original, so the original's are removed only under its lock, taken
+// for the clean-up and let go when it ends, and left to a window that holds it, as a plain -r leaves them (step 18's
+// round 3 re-check, the user's choice); /branch's original is the window's own. `running`: the window's clean-ups by
+// folder, one still running for a folder being reused, so one runs per record (the same re-check). `stop` stops all
+// of it.
 export function tidyOpened(
   opened: Opened,
-  o: { dir: string; place: string; workspace: Workspace; original?: string },
-): { ended: Promise<void>; stop: () => void } | undefined {
+  o: { dir: string; place: string; workspace: Workspace; original?: string; lock?: boolean; running?: Map<string, Tidying> },
+): Tidying | undefined {
   if (!opened.interrupted.length) return undefined;
-  const stop = new AbortController();
-  const ids = [opened.conversation.id, ...(o.original !== undefined && o.original !== opened.conversation.id ? [o.original] : [])];
-  const folder = (id: string) => path.dirname(sessionPaths(o.dir, id).pictures);
-  const ended = Promise.all(ids.map((id) => clearLeftovers(folder(id), o.place, o.workspace, stop.signal))).then(() => {});
-  return { ended, stop: () => stop.abort() };
+  const tidy = (id: string): Tidying => {
+    const folder = path.dirname(sessionPaths(o.dir, id).pictures);
+    const was = o.running?.get(folder);
+    if (was) return was;
+    const stop = new AbortController();
+    const now: Tidying = { ended: clearLeftovers(folder, o.place, o.workspace, stop.signal), stop: () => stop.abort() };
+    o.running?.set(folder, now);
+    void now.ended.then(() => o.running?.get(folder) === now && o.running.delete(folder));
+    return now;
+  };
+  const parts = [tidy(opened.conversation.id)];
+  if (o.original !== undefined && o.original !== opened.conversation.id) {
+    let lock: { release: () => void } | null = null;
+    try {
+      lock = o.lock ? openSession(o.dir, o.original) : null;
+    } catch {} // a lock that cannot be taken counts as held
+    if (!o.lock) parts.push(tidy(o.original));
+    else if (lock) {
+      const held = lock;
+      const part = tidy(o.original);
+      void part.ended.then(held.release);
+      parts.push(part);
+    }
+  }
+  return { ended: Promise.all(parts.map((p) => p.ended)).then(() => {}), stop: () => parts.forEach((p) => p.stop()) };
 }
 
 export function leadSession(opts: Omit<SessionOptions, "pictures">): { session: Session; pictures: Pictures } {

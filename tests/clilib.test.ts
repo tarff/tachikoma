@@ -1916,6 +1916,65 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
         expect(tidyOpened(open(fork.conversation.id), { dir, place: "off", workspace: ctx.workspace, original: "ir-tidy" })).toBeUndefined();
       });
 
+      // An interrupted restore of `id`'s with a swap in flight in "off", its staged leftover in a project of its own,
+      // and a copy of it, as --fork-session makes one.
+      const forked = async (id: string) => {
+        const ctx = await tempContext();
+        const staged = path.join(ctx.root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+        const folder = path.join(dir, id, RESTORES, "r1");
+        const flight = path.join(folder, "in-flight.jsonl");
+        const restoring = { t: "restoring", at, id: "r1", n: 2, files: [path.join(ctx.root, "a.txt")], folder };
+        saved(dir, id, [start(id), message(prompt("one")), message(said("Done.")), message(prompt("two")), restoring]);
+        writeFileSync(staged, "new");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+        const ends = () => readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t);
+        return { ctx, staged, ends, fork: open(id, { fork: true }) };
+      };
+
+      // Step 18's round 3 re-check (the user's choice): the launch's --fork-session copy holds no lock on the original,
+      // so it tidies the original only under the original's lock, and leaves it to a window that holds it.
+      it("tidies a --fork-session copy's original only under the original's lock, letting it go after, and not while another holds it", async () => {
+        const f = await forked("ir-locked");
+        const other = openSession(dir, "ir-locked")!; // another window's
+        await tidyOpened(f.fork, { dir, place: "off", workspace: f.ctx.workspace, original: "ir-locked", lock: true })!.ended;
+        expect([existsSync(f.staged), f.ends()]).toEqual([true, ["start"]]);
+        other.release();
+        await tidyOpened(f.fork, { dir, place: "off", workspace: f.ctx.workspace, original: "ir-locked", lock: true })!.ended;
+        expect([existsSync(f.staged), f.ends()]).toEqual([false, ["start", "end"]]);
+        const again = openSession(dir, "ir-locked"); // the tidy-up's lock let go
+        expect(again).not.toBeNull();
+        again!.release();
+      });
+
+      // Step 18's round 3 re-check (the user's choice): a folder already being tidied in this window is not tidied a
+      // second time at once; the running clean-up is reused.
+      it("reuses a clean-up of the same folder still running in this window, so one runs per record", async () => {
+        const f = await forked("ir-twice");
+        let unstaged = 0;
+        let go!: () => void;
+        const held = new Promise<void>((resolve) => (go = resolve));
+        const unstage = f.ctx.workspace.unstage.bind(f.ctx.workspace);
+        f.ctx.workspace.unstage = async (...args) => {
+          unstaged++;
+          await held;
+          return unstage(...args);
+        };
+        const running = new Map();
+        const o = { dir, place: "off", workspace: f.ctx.workspace, original: "ir-twice", running };
+        const first = tidyOpened(f.fork, o)!;
+        await vi.waitFor(() => expect(unstaged).toBe(1));
+        const second = tidyOpened(f.fork, o)!;
+        let done = false;
+        void second.ended.then(() => (done = true));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect([unstaged, done]).toEqual([1, false]); // the second waits for the first's, starting none
+        go();
+        await Promise.all([first.ended, second.ended]);
+        expect([unstaged, existsSync(f.staged), f.ends()]).toEqual([1, false, ["start", "end"]]);
+        expect(running.size).toBe(0); // each let go once it ended
+      });
+
       // Q21 (a): a line that lost its line break was not saved.
       it("gives no notice for a restoring line left without its line break, and gives one, with no rewind, for a rewound line so left", () => {
         const restoring = { t: "restoring", at, id: "r1", n: 2, files: ["a.txt"], folder: "F1" };

@@ -829,20 +829,6 @@ const said = [...opened.lines, ...opened.interrupted.map((text) => ({ text })), 
   ...l,
   text: visible(l.text),
 }));
-// An interrupted restore's opening removes the leftovers of this session's swaps still in flight in this place, through
-// its workspace (step 10's proposal (a), the user's choice; restore.ts), in -p too, and with file copies off, where no
-// store is, as the notice is marked said there and no later opening would (step 15's review, the user's choice). A
-// --fork-session copy's folder holds no restores, so the original's leftovers in this place are removed too (step 18's
-// review, the user's choice; clilib.ts, tidyOpened); a copy made because another window holds the session leaves the
-// original's to that window. Started now; Restore code waits for it, as two clean-ups of one record at once can fail
-// inside (restore.test.ts), and -p before its prompt, as the run may end before a clean-up left running. Esc during
-// Restore code's wait stops it, as a box call in it can hang (step 15's re-check, the user's choice (a)).
-const leftovers = tidyOpened(opened, {
-  dir: sessions,
-  place: placeOf(sandbox, sessionId),
-  workspace,
-  ...(parsed["fork-session"] && chosen !== undefined && { original: chosen }),
-});
 // The subagents a crash cut short, and the background commands that had not ended (background commands plan, choice 15),
 // reach the model with its next request, as waiting answers do (release 8a design, "Resuming"), and are marked reported
 // once handed out: the window's session's, which /clear, /resume and /branch switch (release 8a plan, Task 7).
@@ -853,6 +839,23 @@ const windowSessions = new WindowSessions(
   opened,
   placeOf(sandbox, sessionId), // where /resume and /branch clear a session's leftovers (release 9 plan, step 18)
 );
+// An interrupted restore's opening removes the leftovers of this session's swaps still in flight in this place, through
+// its workspace (step 10's proposal (a), the user's choice; restore.ts), in -p too, and with file copies off, where no
+// store is, as the notice is marked said there and no later opening would (step 15's review, the user's choice). A
+// --fork-session copy's folder holds no restores, so the original's leftovers in this place are removed too (step 18's
+// review, the user's choice; clilib.ts, tidyOpened), only under the original's lock, taken for it, and not while
+// another window holds the original, whose leftovers are then that window's, as a copy made because another window
+// holds the session leaves them (step 18's round 3 re-check, the user's choice). Started now, as one of the window's
+// clean-ups, which a later one of the same folder reuses; Restore code waits for it, as two clean-ups of one record at
+// once can fail inside (restore.test.ts), and -p before its prompt, as the run may end before a clean-up left running.
+// Esc during Restore code's wait stops it, as a box call in it can hang (step 15's re-check, the user's choice (a)).
+const leftovers = tidyOpened(opened, {
+  dir: sessions,
+  place: placeOf(sandbox, sessionId),
+  workspace,
+  running: windowSessions.tidying,
+  ...(parsed["fork-session"] && chosen !== undefined && { original: chosen, lock: true }),
+});
 const { session, pictures } = leadSession({
   lead,
   fallback,

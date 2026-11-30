@@ -1058,12 +1058,15 @@ export const queue = (ui: UI, fns: Fns) => {
   // flight in this window's place are cleared through the workspace, as the launch clears them (cli.tsx), and the
   // session is handed the clean-up, which Restore code waits for and Esc can stop (the user's answer to step 18's open
   // question), beside any still running (step 18's review, the user's choice). /branch's copy holds no restores of its
-  // own, so it is given the `original`, whose leftovers here are cleared too (the same review; clilib.ts, tidyOpened).
+  // own, so it is given the `original`, whose leftovers here are cleared too (the same review; clilib.ts, tidyOpened);
+  // it is this window's own session, so no lock is taken for it. A folder already being tidied in this window reuses
+  // that clean-up (step 18's round 3 re-check, the user's choice).
   const opened = (next: Opened, original?: string) => {
     next.shown();
     const place = ui.saved.place;
     if (place === undefined) return;
-    const tidy = tidyOpened(next, { dir: ui.saved.dir, place, workspace: ui.workspace, ...(original !== undefined && { original }) });
+    const { dir, tidying: running } = ui.saved;
+    const tidy = tidyOpened(next, { dir, place, workspace: ui.workspace, running, ...(original !== undefined && { original }) });
     if (tidy) ui.session.addLeftovers(tidy);
   };
   // /rename <name> names this session in its transcript, as the lists then show it (design, "Names, branches and export").
