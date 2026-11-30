@@ -122,7 +122,10 @@ export const rewind = (ui: UI, fns: Fns) => {
     if (got.kind === "declined") return signal.aborted ? fns.say({ ...gray(REWIND_WORDS.stoppedWaiting), block: true }) : undefined;
     if (got.kind === "unread") return red(REWIND_WORDS.unread(unreadReason(got.problem)));
     if (got.kind === "refused") {
-      const now = ui.session.rewindList(); // the store changed since the pick
+      // The store changed since the pick. Another place's line names this window's, read again with the file; when the
+      // file cannot be read then, the Q-B line is said instead (step 19's review, the user's choice).
+      const now = ui.session.rewindList();
+      if ("problem" in now && got.refusal.why === "place") return red(REWIND_WORDS.unread(unreadReason(now.problem)));
       return red(refusalLine(got.refusal, "problem" in now ? "" : (now.place ?? "")));
     }
     if (got.kind === "boxStopped") return red(REWIND_WORDS.boxStopped);

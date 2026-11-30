@@ -61,8 +61,9 @@ import type { ModelGroup } from "../../src/providers/models.js";
 import { OpenAIProvider } from "../../src/providers/openai.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { dangers, NO_RULES } from "../../src/safety/rules.js";
-import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
+import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { BoxState } from "../../src/sandbox/executor.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { type Loaded, readSettings, type Settings, settingsDir, shownFile } from "../../src/settings.js";
 import { App, type AppProps } from "../../src/tui/App.js";
@@ -12721,6 +12722,116 @@ describe("App's /rewind code choices", () => {
     const frame = bare(app.lastFrame()!);
     expect(frame.indexOf(bare(R.copyMode))).toBeGreaterThan(-1);
     expect(frame.indexOf(bare(R.copyMode))).toBeLessThan(frame.indexOf(bare(R.putBack(1, 1))));
+  });
+
+  // Step 19's review (the user's choice): the three red lines of a restore through the box, with the host's Node
+  // standing in for Docker (as tests/core/restore.test.ts's): live mode's box stopped, a finish that loses its answer,
+  // and a stop. `hold` keeps a raw copy out of the box (a safety copy) waiting until the stop, `held` said as it
+  // starts; `loses`, a helper call that runs and then loses its answer, Docker gone from then on.
+  const hostBox = (o: { hold?: () => boolean; held?: () => void; loses?: string } = {}): DockerRun => {
+    let gone = false;
+    return async (args, opts = {}) => {
+      if (gone) return "missing";
+      if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "true\n", err: "" };
+      const rest = args.slice(args.indexOf("_") + 1);
+      if (rest[0] === RAW && rest[1] === "out" && o.hold?.()) {
+        o.held?.();
+        return new Promise((_, reject) => opts.signal?.addEventListener("abort", () => reject(new Error("docker was stopped")), { once: true }));
+      }
+      const op = opts.input ? JSON.parse(opts.input.toString("utf8")).request?.op : undefined;
+      const got = await launch(process.execPath, ["-e", ...rest], opts);
+      if (op === undefined || op !== o.loses) return got;
+      gone = true;
+      return { code: 1, out: "", err: "Error response from daemon: container box1 is not running" };
+    };
+  };
+  // A window in live mode over the box, its state `state`, with a.txt and b.txt ("a0", "b0") written by the lead at
+  // prompt 1 ("a1", "b1"), as the file tools record a write (step 12).
+  const live = async (run: DockerRun) => {
+    let state!: BoxState;
+    const m = await mount([reply("Seen.")], {
+      save: true,
+      copies: "live",
+      workspace: (root) => {
+        state = new BoxState("box1", run);
+        return Object.assign(new BoxWorkspace("box1", run, root, state), { branch: async () => null });
+      },
+    });
+    const files = ["a.txt", "b.txt"].map((name) => path.join(m.ctx.root, name));
+    for (const [i, file] of files.entries()) writeFileSync(file, `${"ab"[i]}0`);
+    await type(m.app, "look");
+    await until(m.app, "Seen.");
+    const folder = path.join(path.dirname(m.session.transcript!.file), m.session.id);
+    const store = new Checkpoints(m.ctx.workspace, "live");
+    for (const [i, file] of files.entries()) {
+      const change = await store.before(folder, 1, realpathSync.native(file));
+      writeFileSync(file, `${"ab"[i]}1`);
+      store.ended(folder, change.change, sha(`${"ab"[i]}1`));
+    }
+    return { ...m, state, files };
+  };
+
+  it("says in red that the sandbox has stopped on Restore code in live mode with the box stopped, changing nothing", async () => {
+    await inColour(1, async () => {
+      const { app, state, files } = await live(hostBox());
+      await open(app);
+      state.fail("the box stopped");
+      await choose(app, 2);
+      await waitFor(() => shows(app, R.boxStopped));
+      red(app, R.boxStopped);
+      expect(files.map((f) => readFileSync(f, "utf8"))).toEqual(["a1", "b1"]);
+    });
+  });
+
+  it("says in red each file that may or may not have been put back when the box's finish loses its answer, with the safety folder", async () => {
+    await inColour(1, async () => {
+      const { app, session } = await live(hostBox({ loses: "swapEnd" }));
+      await open(app);
+      await choose(app, 2);
+      const line = "a.txt may or may not have been put back: The sandbox stopped working:";
+      await waitFor(() => shows(app, line));
+      red(app, line);
+      const folder = path.join(path.dirname(session.transcript!.file), session.id, RESTORES);
+      const [id] = readdirSync(folder);
+      expect(shows(app, R.safetyCopies(path.join(folder, id!)))).toBe(true);
+      expect(app.lastFrame()).not.toContain("Put 1 file");
+    });
+  });
+
+  it("says in red which files a stop on Esc left untouched while Restore code worked, with no count", async () => {
+    await inColour(1, async () => {
+      let hold = false;
+      let held = false;
+      const { app, files } = await live(hostBox({ hold: () => hold, held: () => (held = true) }));
+      await open(app);
+      hold = true;
+      await choose(app, 2);
+      await waitFor(() => held);
+      await press(app, ESC);
+      const line = R.stoppedBefore(["a.txt", "b.txt"]);
+      await waitFor(() => shows(app, line));
+      red(app, line);
+      expect(files.map((f) => readFileSync(f, "utf8"))).toEqual(["a1", "b1"]);
+      expect(app.lastFrame()).not.toContain("Put 0 files");
+    });
+  });
+
+  // Step 19's review (the user's choice): a refusal found only as Restore code starts names this window's place, which
+  // the conversation file read again gives; when that file cannot be read then, the Q-B line is said instead. The two
+  // reads are a moment apart with nothing between them a test can reach, so the session's two answers are stood in for.
+  it("says the conversation file could not be read when a place refusal found as Restore code starts cannot name this window's place", async () => {
+    await inColour(1, async () => {
+      const { app, session } = await edited({}, "a0");
+      await open(app, 1);
+      const sentence = `${session.transcript!.file} could not be read as a session (its first line is missing or damaged).`;
+      vi.spyOn(session, "rewindList").mockReturnValue({ problem: sentence });
+      vi.spyOn(session, "restoreCode").mockResolvedValue({ kind: "refused", refusal: { why: "place", places: ["live"] } });
+      await choose(app, 2);
+      const line = R.unread("its first line is missing or damaged");
+      await waitFor(() => shows(app, line));
+      red(app, line);
+      expect(app.lastFrame()).not.toContain("this window works in");
+    });
   });
 
   // Q-E 4: the rewind's line saved but the file not read back after the files were put back (Q14): the session's line,
