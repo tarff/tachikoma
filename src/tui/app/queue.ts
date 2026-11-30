@@ -7,10 +7,12 @@ import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
 import { type Protection, visible } from "../../core/permissions.js";
+import { clearLeftovers } from "../../core/restore.js";
 import { cannot, truncate } from "../../core/session.js";
 import { listSessions } from "../../core/sessions.js";
 import { CANCELLED } from "../../core/shorten.js";
 import type { CommandTask, Task } from "../../core/tasks.js";
+import { sessionPaths } from "../../core/transcript.js";
 import { errorText, type Part, type Picture, type Provider } from "../../core/types.js";
 import { droppedNote } from "../../exec/log.js";
 import { type Combined, hookName } from "../../hooks/answer.js";
@@ -1019,8 +1021,11 @@ export const queue = (ui: UI, fns: Fns) => {
       // pick runs with no command's mark on (perform's ended with the list's opening), so the gap is not doubled.
       if ("problem" in next) fns.say({ text: next.problem, color: "error", block: true });
       else {
-        const lines = asBlock([...next.lines, ...(gone ? [{ text: gone }] : [])].map((l) => ({ ...l, color: "muted" as const })));
+        // Its interrupted restores after its lines, as the launch says them (release 9 plan, step 18; Q17 (a)).
+        const interrupted = next.interrupted.map((text) => ({ text }));
+        const lines = asBlock([...next.lines, ...interrupted, ...(gone ? [{ text: gone }] : [])].map((l) => ({ ...l, color: "muted" as const })));
         await switchTo(next, lines, { end: "resume", start: "resume", ...(made ? { lead: made } : {}) });
+        opened(next);
       }
     } catch (err) {
       fns.say({ text: errorText(err), color: "error", block: true });
@@ -1045,7 +1050,23 @@ export const queue = (ui: UI, fns: Fns) => {
     const named = name || first;
     const next = ui.saved.branch(original, ui.session.lead.id, named);
     if ("problem" in next) return fns.say({ text: next.problem, color: "error" });
-    await switchTo(next, [gray(`Branched: this window is now ${named}; the original is kept as ${original}.`)], { end: "other", start: "fork" });
+    // An interrupted restore the copy carries is said under the "Branched" line (release 9 plan, step 18; Q17 (a)).
+    const branched = gray(`Branched: this window is now ${named}; the original is kept as ${original}.`);
+    await switchTo(next, [branched, ...next.interrupted.map(gray)], { end: "other", start: "fork" });
+    opened(next);
+  };
+  // After /resume or /branch has switched to `next` (release 9 plan, step 18): its interrupted restores, said with its
+  // lines, are marked said at once in its own file (Q17 (a)). When it has one, the leftovers of its swaps still in
+  // flight in this window's place are cleared through the workspace, as the launch clears them (cli.tsx), and the
+  // session is handed the clean-up, which Restore code waits for and Esc can stop (the user's answer to step 18's open
+  // question). A copy's folder holds no restores, so nothing of the original's is touched.
+  const opened = (next: Opened) => {
+    next.shown();
+    const place = ui.saved.place;
+    if (!next.interrupted.length || place === undefined) return;
+    const stop = new AbortController();
+    const folder = path.dirname(sessionPaths(ui.saved.dir, next.conversation.id).pictures);
+    ui.session.leftovers = { ended: clearLeftovers(folder, place, ui.workspace, stop.signal), stop: () => stop.abort() };
   };
   // /rename <name> names this session in its transcript, as the lists then show it (design, "Names, branches and export").
   const rename = (name: string) => {

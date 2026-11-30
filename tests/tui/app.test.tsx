@@ -25,7 +25,7 @@ import { system32 } from "../../src/exec/env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "../../src/exec/executor.js";
 import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
-import { Session, type SessionOptions } from "../../src/core/session.js";
+import { cannot, Session, type SessionOptions } from "../../src/core/session.js";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { DOUBLE_PRESS_MS } from "../../src/tui/app/constants.js";
@@ -35,8 +35,8 @@ import { exportText } from "../../src/core/exportText.js";
 import { characters } from "../../src/core/fit.js";
 import type { InstructionFile } from "../../src/core/instructions.js";
 import { MEMORY_LINE } from "../../src/core/prompt.js";
-import { listSessions, openSession } from "../../src/core/sessions.js";
-import { INSTRUCTIONS } from "../../src/core/shorten.js";
+import { listSessions, openSession, RESTORES } from "../../src/core/sessions.js";
+import { CANCELLED, INSTRUCTIONS } from "../../src/core/shorten.js";
 import { Stats } from "../../src/core/stats.js";
 import { readTranscript, sessionPaths, Transcript } from "../../src/core/transcript.js";
 import type { CompletionRequest, Message, Provider, Setup, Turn } from "../../src/core/types.js";
@@ -277,7 +277,9 @@ async function mount(
   const start = { project: ctx.root, version: "test", tools: tools.map((t) => t.spec) };
   const begin = { ...start, lead: lead.id, print: false, system: "t", date: "2026-11-17", setup: OFF };
   const opened = opts.save ? newSaved(sessions, { id: randomUUID(), ...begin }) : undefined;
-  const windowSessions = new WindowSessions(sessions, start, { setup: OFF, full: opts.prompt ?? "t" }, opened);
+  // The launch's place "off", as cli.tsx gives it with no sandbox, where an opened session's leftovers are cleared
+  // (release 9 plan, step 18: the user's answer).
+  const windowSessions = new WindowSessions(sessions, start, { setup: OFF, full: opts.prompt ?? "t" }, opened, "off");
   const mcp = opts.mcp && { project: [], ...opts.mcp(bus) };
   if (mcp) onTestFinished(() => mcp.servers.stopAll());
   if (mcp && hooks) mcp.servers.forms.useHooks(hooks); // as cli.tsx gives the servers' forms the hooks (release 8c plan, Task 12)
@@ -297,6 +299,8 @@ async function mount(
     ...(opts.servers ? { servers: opts.servers } : {}),
     ...(mcp ? { servers: mcp.servers, mcp: mcpTools(mcp.servers, bus, approveOf(mcp.servers)) } : {}),
     ...(opts.copies ? { copies: "off", checkpoints: new Checkpoints(ctx.workspace, "off") } : {}),
+    // A rewind's two reads of the session's file, as cli.tsx gives the window's (release 9 plan, step 5).
+    rewinding: windowSessions,
   });
   const historyFile = opts.historyFile ?? path.join(histories, `${nextHistory++}.jsonl`);
   if (opts.past) writeFileSync(historyFile, opts.past.map((p) => `${JSON.stringify(p)}\n`).join(""));
@@ -11864,12 +11868,11 @@ describe("App's /rewind", () => {
     await until(app, REWIND_WORDS.heading);
   });
 
-  // Held behind the list in the queue, a prompt goes once the flow ends: by Esc, by "Never mind", or, in this step, by
-  // any other choice, which does nothing yet (steps 18 and 19).
+  // Held behind the list in the queue, a prompt goes once the flow ends: by Esc, or by "Never mind" (the choices that
+  // act are step 18's, below).
   it.each([
     ["Esc in the prompts", ["\u001b"]],
     ["Never mind", ["\r", DOWN, DOWN, DOWN, DOWN, DOWN, "\r"]],
-    ["Restore conversation, which does nothing yet", ["\r", DOWN, "\r"]],
   ])("holds a queued prompt while the list is open, and sends it once %s ends the flow, nothing said", async (_, keys) => {
     const { app, lead, session } = await answered();
     await type(app, "second");
@@ -11941,6 +11944,375 @@ describe("App's /rewind", () => {
     expect(app.lastFrame()).toContain(HINT);
     await press(app, "\u001b");
     await gone(app, REWIND_WORDS.heading);
+  });
+});
+
+// Release 9 plan, step 18: the conversation choices. Restore conversation rewinds, each Summarize choice summarizes one
+// side of the picked prompt, and the screen then shows the conversation as it now stands with one completion line (Q6
+// (b), Q18 (a)); the two code choices are not offered yet (step 19). Q14's line stops what follows. The in-window
+// /resume and /branch of a session with an interrupted restore say it, mark it said and clear its leftovers (Q17 (a);
+// the user's answer to step 18's open question).
+describe("App's /rewind choices", () => {
+  const UP = "\u001b[A";
+  const DOWN = "\u001b[B";
+  const CTRL_O = "\u000f";
+  const PICTURE = process.platform === "win32" ? "\u001bv" : "\u0016"; // chat:imagePaste: Alt+V on Windows, else Ctrl+V
+  const PNG = { mediaType: "image/png" as const, data: Buffer.from([0x89, 0x50, 0x4e, 0x47]) }; // a stand-in, never read from disk
+  const SUMMARY = "The summary the conversation was shortened to:";
+  // The reader's reason for a file whose first line is not a session's.
+  const UNREAD = "its first line is missing or damaged";
+  // A line that may wrap at the screen's width: its words whole, without colours, blanks and line breaks.
+  const bare = (s: string) => stripVTControlCharacters(s).replace(/\s/g, "");
+  const times = (app: ReturnType<typeof render>, line: string) => bare(app.lastFrame()!).split(bare(line)).length - 1;
+  const emptyPrompt = (app: ReturnType<typeof render>) => expect(app.lastFrame()).toMatch(/^›$/m);
+  const said = (messages: Message[]) => messages.flatMap(texts);
+  // /rewind, then the choice at `choice` (0 Restore conversation, 1 Summarize from here, 2 Summarize up to here, 3
+  // Never mind) for the prompt `up` rows above the newest.
+  const pick = async (app: ReturnType<typeof render>, choice: number, up = 0) => {
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, ...Array<string>(up).fill(UP), "\r", ...Array<string>(choice).fill(DOWN), "\r");
+  };
+  // A saved window that has sent "one", "two" and "three", answered "One.", "Two." and "Three.", then `turns`.
+  const talked = async (turns: ConstructorParameters<typeof FakeProvider>[1], opts: Parameters<typeof mount>[1] = {}) => {
+    const lead = new FakeProvider("a", [reply("One."), reply("Two."), reply("Three."), ...turns]);
+    const m = await mount([], { lead, save: true, ...opts });
+    for (const [prompt, answer] of [["one", "One."], ["two", "Two."], ["three", "Three."]] as const) {
+      await type(m.app, prompt);
+      await until(m.app, answer);
+    }
+    return { ...m, lead };
+  };
+
+  it("offers Restore conversation, the two Summarize choices and Never mind, and not the two code choices", async () => {
+    const { app } = await talked([]);
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\r");
+    await until(app, "Never mind");
+    expect(app.lastFrame()).toContain("Restore conversation\nSummarize from here\nSummarize up to here\nNever mind\n");
+    expect(app.lastFrame()).not.toContain("Restore code");
+  });
+
+  it("rewinds on Restore conversation in full screen, showing the conversation as it now stands and the completion line once, the prompt back in the box", async () => {
+    const { app, session, lead } = await talked([reply("Two again.")], { full: true });
+    await pick(app, 0, 1);
+    await until(app, REWIND_WORDS.rewoundConversation(2));
+    expect(said(session.messages)).toEqual(["one", "One."]);
+    const frame = app.lastFrame()!;
+    expect(frame).not.toContain("Two.");
+    expect(frame).not.toContain("Three.");
+    expect(frame).not.toContain("three");
+    expect(frame).toContain("One.");
+    expect(times(app, REWIND_WORDS.rewoundConversation(2))).toBe(1);
+    expect(frame).toMatch(/^› two$/m); // the picked prompt back in the box
+    await press(app, "\r");
+    await until(app, "Two again.");
+    expect(said(lead.seen.at(-1)!)).toEqual(["one", "One.", "two"]);
+  });
+
+  it("prints the divider, the conversation as it now stands and the completion line below what was printed in classic, and clears Ctrl+O's summary", async () => {
+    const { app, session } = await talked([reply("C.")]);
+    await type(app, "/compact");
+    await until(app, "Conversation shortened");
+    await pick(app, 0, 1);
+    await until(app, REWIND_WORDS.rewoundConversation(2));
+    expect(said(session.messages)).toEqual(["one", "One."]);
+    const frame = app.lastFrame()!;
+    const divider = frame.indexOf(REWIND_WORDS.divider);
+    expect(divider).toBeGreaterThan(frame.indexOf("Three."));
+    expect(frame.slice(divider)).toMatch(new RegExp(`^${esc(REWIND_WORDS.divider)}\\n+› one\\n+● One\\.\\n+${esc(REWIND_WORDS.rewoundConversation(2))}\\n`));
+    await press(app, CTRL_O);
+    await until(app, "Last turn: 0 tool calls");
+    expect(app.lastFrame()).not.toContain(SUMMARY);
+  });
+
+  it.each([
+    ["Summarize from here", 1, ["one", "One.", `${REWIND_WORDS.summaryAfter}\n\nS.`], REWIND_WORDS.summarizedFrom(2)],
+    ["Summarize up to here", 2, [`${REWIND_WORDS.summaryBefore}\n\nS.`, "two", "Two.", "three", "Three."], REWIND_WORDS.summarizedUpTo(2)],
+  ] as const)("summarizes on %s, saying its line once and not the shortening notice, Ctrl+O showing the summary", async (choice, at, after, line) => {
+    const { app, session, lead } = await talked([reply("S."), reply("Sent.")]);
+    await pick(app, at, 1);
+    await until(app, line);
+    expect(said(session.messages)).toEqual(after);
+    expect(times(app, line)).toBe(1);
+    expect(app.lastFrame()).not.toContain("Conversation shortened");
+    const frame = app.lastFrame()!;
+    expect(frame.slice(frame.indexOf(REWIND_WORDS.divider))).toMatch(new RegExp(`\\n+${esc(line)}\\n`));
+    // The picked prompt back in the box after Summarize from here; the box empty after Summarize up to here.
+    if (choice === "Summarize from here") expect(app.lastFrame()).toMatch(/^› two$/m);
+    else emptyPrompt(app);
+    await press(app, CTRL_O);
+    await until(app, `${SUMMARY}\nS.\n`);
+    if (choice === "Summarize from here") await press(app, "\r");
+    else await type(app, "next");
+    await until(app, "Sent.");
+    expect(said(lead.seen.at(-1)!)).toEqual([...after, choice === "Summarize from here" ? "two" : "next"]);
+  });
+
+  it("puts the picked prompt's words and picture back in the box, and sends the picture again but none of a hook's parts", { timeout: 60_000 }, async () => {
+    const dir = tempDir("tachi-app-hook-");
+    const script = path.join(dir, "hook.cjs");
+    // A UserPromptSubmit hook whose text joins the first prompt only.
+    writeFileSync(
+      script,
+      `const fs = require("fs");
+const at = require("path").join(${JSON.stringify(dir)}, "ran");
+process.stdin.resume().on("end", () => {
+  if (fs.existsSync(at)) return;
+  fs.writeFileSync(at, "");
+  process.stdout.write("hook words");
+});`,
+    );
+    const hooks: Hook[] = [{ event: "UserPromptSubmit", matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" }];
+    const pictures = new Pictures();
+    const lead = new FakeProvider("a", [reply("seen"), reply("seen again")]);
+    const { app, session } = await mount([], { lead, pictures, hooks, save: true });
+    await press(app, "look at ", PICTURE);
+    pictures.set(1, PNG);
+    await press(app, "\r");
+    // A hook's process may be slow to start.
+    for (let i = 0; i < 200 && !app.lastFrame()?.includes("seen"); i++) await tick();
+    expect(app.lastFrame()).toContain("seen");
+    expect(session.messages[0]!.parts.some((p) => p.type === "text" && p.from === "hooks")).toBe(true);
+    await pick(app, 0);
+    await until(app, REWIND_WORDS.rewoundConversation(1));
+    expect(app.lastFrame()).toMatch(/^› look at \[Image #2\]$/m);
+    await press(app, "\r");
+    for (let i = 0; i < 200 && !app.lastFrame()?.includes("seen again"); i++) await tick();
+    expect(app.lastFrame()).toContain("seen again");
+    expect(session.messages[0]!.parts).toEqual([{ type: "text", text: "look at " }, { type: "image", id: 2, ...PNG }]);
+  });
+
+  it.each([
+    ["Never mind", [DOWN, DOWN, DOWN, "\r"]],
+    ["Esc", ["\u001b", "\u001b"]],
+  ])("changes nothing and says nothing on %s in the choices", async (_, keys) => {
+    const { app, session, lead } = await talked([]);
+    const messages = [...session.messages];
+    const file = readFileSync(session.transcript!.file, "utf8");
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\r");
+    await until(app, "Never mind");
+    await press(app, ...keys);
+    await gone(app, "Never mind");
+    await gone(app, REWIND_WORDS.heading);
+    expect(session.messages).toEqual(messages);
+    expect(readFileSync(session.transcript!.file, "utf8")).toBe(file);
+    expect(lead.seen).toHaveLength(3);
+    expect(app.lastFrame()).not.toContain("Rewound");
+    expect(app.lastFrame()).not.toContain("Summarized");
+  });
+
+  // Section 3's line, and with /compact's sentence when the split goes through an earlier summary (step 7).
+  it.each([false, true])("says in red that the summary does not fit and changes nothing, through an earlier summary: %s", async (through) => {
+    await inColour(1, async () => {
+      let window = 1_000_000;
+      let limit = 0;
+      // One token a character, so the ratio is 1; `limit` holds the tools and the summary, not the long prompt.
+      const measured = (text: string) => (req: CompletionRequest): Turn => {
+        limit = characters(req.system, [], req.tools) + 1000;
+        return { ...reply(text), usage: { ...usage, input: characters(req.system, req.messages, req.tools) } };
+      };
+      const turns = [measured("One."), measured("Two."), ...(through ? [() => reply("C."), measured("Three.")] : []), () => reply("S.")];
+      const lead: Provider = { id: "fake:a", complete: async (req) => turns.shift()!(req), contextWindow: async () => window };
+      const { app, session } = await mount([], { lead, save: true });
+      await session.send("x".repeat(2000));
+      await type(app, "two");
+      await until(app, "Two.");
+      if (through) {
+        await type(app, "/compact");
+        await until(app, "Conversation shortened");
+        await type(app, "three");
+        await until(app, "Three.");
+      }
+      const messages = [...session.messages];
+      window = limit;
+      await pick(app, 1, through ? 1 : 0); // prompt 2: Summarize from here
+      const line = through ? REWIND_WORDS.tooBigSplit : REWIND_WORDS.tooBig;
+      await waitFor(() => bare(app.lastFrame()!).includes(bare(line)));
+      expect(app.lastFrame()).toContain(`\u001b[31m${line.slice(0, 10)}`);
+      expect(session.messages).toEqual(messages);
+      expect(readFileSync(session.transcript!.file, "utf8")).not.toContain('"t":"summarized"');
+    });
+  });
+
+  // The user's choices at step 7's review: Summarize's failures that the session does not say show /compact's line, a
+  // file that cannot be read with the reader's short reason only; the first prompt has nothing before it.
+  it.each([
+    ["a provider's error", [new Error("overloaded")], 2, 0, `✗ ${cannot("overloaded")}`],
+    ["nothing before the first prompt", [], 2, 1, REWIND_WORDS.nothingBefore(1)],
+    ["a conversation file that cannot be read", [], 1, 0, `✗ ${cannot(UNREAD)}`],
+  ] as const)("says in red why a Summarize choice changed nothing: %s", async (name, turns, choice, up, line) => {
+    await inColour(1, async () => {
+      const lead = new FakeProvider("a", [reply("One."), reply("Two."), ...turns]);
+      const { app, session } = await mount([], { lead, save: true });
+      await type(app, "one");
+      await until(app, "One.");
+      await type(app, "two");
+      await until(app, "Two.");
+      const messages = [...session.messages];
+      await type(app, "/rewind");
+      await until(app, REWIND_WORDS.heading);
+      if (name === "a conversation file that cannot be read") writeFileSync(session.transcript!.file, "not a session\n");
+      await press(app, ...Array<string>(up).fill(UP), "\r", ...Array<string>(choice).fill(DOWN), "\r");
+      await waitFor(() => bare(app.lastFrame()!).includes(bare(line)));
+      expect(app.lastFrame()).toContain(`\u001b[31m${line.slice(0, 10)}`);
+      // The short reason, not the reader's sentence.
+      expect(bare(app.lastFrame()!)).not.toContain(bare(session.transcript!.file));
+      expect(session.messages).toEqual(messages);
+    });
+  });
+
+  it("stops a Summarize request on Esc, saying /compact's cancelled line, the conversation unchanged", async () => {
+    const lead = new Held("fake:a");
+    const { app, session } = await mount([], { lead, save: true });
+    for (const [prompt, answer] of [["one", "One."], ["two", "Two."]]) {
+      await type(app, prompt!);
+      lead.answer(answer!);
+      await until(app, answer!);
+    }
+    const messages = [...session.messages];
+    await pick(app, 2); // two: Summarize up to here
+    await waitFor(() => lead.asked.length === 3);
+    await press(app, "\u001b");
+    const line = `✗ ${cannot(CANCELLED)}`;
+    await waitFor(() => bare(app.lastFrame()!).includes(bare(line)));
+    expect(session.messages).toEqual(messages);
+    expect(readFileSync(session.transcript!.file, "utf8")).not.toContain('"t":"summarized"');
+  });
+
+  it("holds a prompt typed while a Summarize request is held, and sends it after the completion line", async () => {
+    const lead = new Held("fake:a");
+    const { app } = await mount([], { lead, save: true });
+    for (const [prompt, answer] of [["one", "One."], ["two", "Two."]]) {
+      await type(app, prompt!);
+      lead.answer(answer!);
+      await until(app, answer!);
+    }
+    await pick(app, 2); // two: Summarize up to here
+    await waitFor(() => lead.asked.length === 3);
+    await type(app, "next");
+    await tick();
+    expect(lead.asked).toHaveLength(3);
+    lead.answer("S.");
+    await waitFor(() => lead.asked.length === 4);
+    const frame = app.lastFrame()!;
+    const done = frame.indexOf(REWIND_WORDS.summarizedUpTo(2));
+    expect(done).toBeGreaterThan(-1);
+    expect(frame.indexOf("› next")).toBeGreaterThan(done);
+    expect(said(lead.asked[3]!.messages)).toEqual([`${REWIND_WORDS.summaryBefore}\n\nS.`, "two", "Two.", "next"]);
+  });
+
+  // Q14 (a): the rewind's line saved but the file not read back; every later prompt is answered with the same line.
+  it("says Q14's line when the rewound conversation cannot be read back, and answers each later prompt with it", async () => {
+    await inColour(1, async () => {
+      const { app, session, lead } = await talked([]);
+      await type(app, "/rewind");
+      await until(app, REWIND_WORDS.heading);
+      writeFileSync(session.transcript!.file, "not a session\n");
+      await press(app, UP, "\r", "\r"); // two: Restore conversation
+      const line = REWIND_WORDS.unreadable(UNREAD);
+      await waitFor(() => times(app, line) === 1);
+      expect(app.lastFrame()).toContain(`\u001b[31m✗ ${line.slice(0, 10)}`);
+      expect(app.lastFrame()).not.toContain(REWIND_WORDS.rewoundConversation(2));
+      await type(app, "four");
+      await waitFor(() => times(app, line) === 2);
+      expect(lead.seen).toHaveLength(3);
+    });
+  });
+
+  // The user's choice at step 5's fixes: after Q14, a /lead switch that needs shortening is refused with Q14's line in
+  // red, and the lead stays.
+  it("refuses /lead after Q14's line when the switch needs shortening, saying the line in red, the lead staying", async () => {
+    await inColour(1, async () => {
+      let window = 0;
+      const turns: ((req: CompletionRequest) => Turn)[] = [
+        // One token a character, so the ratio is 1; the new lead's window then holds the tools, not the prompt.
+        (req) => {
+          window = characters(req.system, [], req.tools) + 1000;
+          return { ...reply("noted"), usage: { ...usage, input: characters(req.system, req.messages, req.tools) } };
+        },
+      ];
+      const lead: Provider = { id: "fake:a", complete: async (req) => turns.shift()!(req) };
+      const newLead: Provider = { id: "fake:b", complete: async () => reply("hi"), contextWindow: async () => window };
+      const { app, session } = await mount([], { lead, newLead, save: true });
+      await session.send("x".repeat(2000));
+      await type(app, "/rewind");
+      await until(app, REWIND_WORDS.heading);
+      writeFileSync(session.transcript!.file, "not a session\n");
+      await press(app, "\r", "\r"); // the one prompt: Restore conversation
+      const line = REWIND_WORDS.unreadable(UNREAD);
+      await waitFor(() => times(app, line) === 1);
+      await type(app, "/lead fake:b");
+      await waitFor(() => times(app, line) === 2);
+      expect(app.lastFrame()).toContain(`\u001b[31m${line.slice(0, 10)}`);
+      expect(session.lead.id).toBe("fake:a");
+    });
+  });
+
+  it("says an interrupted restore under /branch's line, marks it said in the branch's file before any prompt, and says nothing at a second /branch", async () => {
+    const lead = new FakeProvider("a", [reply("one")]);
+    const { app, session, ctx } = await mount([], { lead, save: true });
+    await type(app, "first");
+    await until(app, "one");
+    const original = session.id;
+    const folder = path.join(path.dirname(session.transcript!.file), original, RESTORES, "r1");
+    const file = path.join(ctx.root, "a.txt");
+    session.transcript!.write({ t: "restoring", id: "r1", n: 1, files: [file], folder });
+    await type(app, "/branch");
+    await until(app, "Branched:");
+    const notice = REWIND_WORDS.interrupted(1, [file], folder);
+    const branched = `Branched: this window is now first; the original is kept as ${original}.`;
+    await waitFor(() => bare(app.lastFrame()!).includes(bare(branched) + bare(notice)));
+    expect(session.id).not.toBe(original);
+    expect(readFileSync(session.transcript!.file, "utf8")).toContain('"t":"restore-reported"');
+    expect(readFileSync(path.join(path.dirname(session.transcript!.file), `${original}.jsonl`), "utf8")).not.toContain('"t":"restore-reported"');
+    expect(lead.seen).toHaveLength(1); // no prompt sent
+    await type(app, "/branch");
+    await waitFor(() => times(app, "Branched:") === 2);
+    expect(times(app, notice)).toBe(1);
+  });
+
+  it("says an interrupted restore on /resume, marks it said, clears its leftovers in this place, and hands Restore code the wait; said once", async () => {
+    const sessions = path.join(tempDir("tachi-app-data-"), "data", "sessions");
+    const earlier = await mount([reply("one")], { save: true, sessions });
+    await type(earlier.app, "first");
+    await until(earlier.app, "one");
+    const id = earlier.session.id;
+    const folder = path.join(sessions, id, RESTORES, "r1");
+    const file = path.join(earlier.ctx.root, "a.txt");
+    earlier.session.transcript!.write({ t: "restoring", id: "r1", n: 1, files: [file], folder });
+    earlier.app.unmount();
+    const { app, session, ctx } = await mount([], { save: true, sessions, copies: true });
+    // A swap in flight in this place, as a put-back cut off leaves it: its staged file in this window's project.
+    const staged = path.join(ctx.root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+    writeFileSync(staged, "new");
+    mkdirSync(folder, { recursive: true });
+    const flight = path.join(folder, "in-flight.jsonl");
+    writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+    await type(app, "/resume");
+    await until(app, "Saved sessions in this folder, newest first:");
+    await press(app, "\r");
+    await until(app, "Resumed:");
+    const notice = REWIND_WORDS.interrupted(1, [file], folder);
+    await waitFor(() => bare(app.lastFrame()!).includes(bare(notice)));
+    expect(readFileSync(path.join(sessions, `${id}.jsonl`), "utf8")).toContain('"t":"restore-reported"');
+    await waitFor(() => !existsSync(staged));
+    expect(readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t)).toEqual(["start", "end"]);
+    // The clean-up handed to the opened session: Restore code waits for it, and a stop then does nothing.
+    const stop = new AbortController();
+    stop.abort();
+    expect(await session.restoreCode(1, async () => true, stop.signal)).toEqual({ kind: "declined" });
+    app.unmount();
+    const later = await mount([], { save: true, sessions });
+    await type(later.app, "/resume");
+    await until(later.app, "Saved sessions in this folder, newest first:");
+    await press(later.app, "\r");
+    await until(later.app, "Resumed:");
+    await tick();
+    expect(later.app.lastFrame()).not.toContain("was interrupted");
   });
 });
 

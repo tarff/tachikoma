@@ -852,6 +852,7 @@ const windowSessions = new WindowSessions(
   { project: root, version: VERSION, tools: specs },
   launchPrompt,
   opened,
+  placeOf(sandbox, sessionId), // where /resume and /branch clear a session's leftovers (release 9 plan, step 18)
 );
 const { session, pictures } = leadSession({
   lead,

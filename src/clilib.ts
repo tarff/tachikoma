@@ -1173,11 +1173,14 @@ export class WindowSessions {
   #open: Opened | undefined;
   #lost: string[];
 
+  // `place`: the launch's, as the store marks it (placeOf), where /resume and /branch clear the leftovers of a session
+  // they open with an interrupted restore, as the launch clears its own (release 9 plan, step 18: the user's answer).
   constructor(
     readonly dir: string,
     readonly start: { project: string; version: string; tools: ToolSpec[] },
     readonly prompt: { setup: Setup; full: string },
     open?: Opened,
+    readonly place?: string,
   ) {
     this.#open = open;
     this.#lost = [...(open?.lost ?? [])];

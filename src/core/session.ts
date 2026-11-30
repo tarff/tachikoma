@@ -445,8 +445,12 @@ export class Session {
   #gaps = new Set<string>();
   #listSaid = new Set<string>();
   #copySaid = new Set<string>();
+  // The clean-up of an interrupted restore's leftovers Restore code waits for: the launch's (SessionOptions), or the
+  // one the window's /resume or /branch started for the session it opened (release 9 plan, step 18: the user's answer).
+  #leftovers: SessionOptions["leftovers"];
 
   constructor(private readonly opts: SessionOptions) {
+    this.#leftovers = opts.leftovers;
     this.#lead = opts.lead;
     this.#fallback = opts.fallback;
     this.id = opts.id ?? "";
@@ -490,6 +494,12 @@ export class Session {
   // The latest typed prompt's number, none before the first (release 9 plan, step 3).
   get latestPrompt(): number | undefined {
     return this.numbers.at(-1);
+  }
+
+  // The clean-up the window's /resume or /branch started for the session it opened, in place of the launch's, handed
+  // over as the launch hands its own (release 9 plan, step 18: the user's answer).
+  set leftovers(leftovers: NonNullable<SessionOptions["leftovers"]>) {
+    this.#leftovers = leftovers;
   }
 
   // `switched`: the switch's fields, which a caller that switched the lead hands in, worked out before the change, so
@@ -893,7 +903,7 @@ export class Session {
   // hangs ends and the next restore need not wait on it again. Nothing has been done then, as after a no, so the
   // restore answers "declined" (step 15's re-check, the user's choice (a)).
   #cleaned(signal: AbortSignal | undefined): Promise<boolean> {
-    const leftovers = this.opts.leftovers;
+    const leftovers = this.#leftovers;
     if (!leftovers) return Promise.resolve(true);
     return new Promise((resolve) => {
       const stop = () => {
