@@ -12318,6 +12318,27 @@ process.stdin.resume().on("end", () => {
     expect(times(app, notice)).toBe(1);
   });
 
+  // Step 18's review (the user's choice): the copy tidies the original's leftovers in this place too.
+  it("clears the original session's leftovers in this place on /branch, as the branch names its restore", async () => {
+    const { app, session, ctx } = await mount([reply("one")], { save: true });
+    await type(app, "first");
+    await until(app, "one");
+    const original = session.id;
+    const folder = path.join(path.dirname(session.transcript!.file), original, RESTORES, "r1");
+    const file = path.join(ctx.root, "a.txt");
+    session.transcript!.write({ t: "restoring", id: "r1", n: 1, files: [file], folder });
+    const staged = path.join(ctx.root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+    writeFileSync(staged, "new");
+    mkdirSync(folder, { recursive: true });
+    const flight = path.join(folder, "in-flight.jsonl");
+    writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+    await type(app, "/branch");
+    await until(app, "Branched:");
+    await waitFor(() => !existsSync(staged));
+    expect(readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t)).toEqual(["start", "end"]);
+    expect(session.id).not.toBe(original);
+  });
+
   it("says an interrupted restore on /resume, marks it said, clears its leftovers in this place, and hands Restore code the wait; said once", async () => {
     const sessions = path.join(tempDir("tachi-app-data-"), "data", "sessions");
     const earlier = await mount([reply("one")], { save: true, sessions });

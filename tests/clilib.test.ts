@@ -65,6 +65,7 @@ import {
   stopSoon,
   turnAnswer,
   systemAgain,
+  tidyOpened,
   tilde,
   unreadReason,
   waitForBackground,
@@ -1883,6 +1884,36 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
         expect(lines(copy.conversation.transcript!.file)).toEqual([...before, { t: "restore-reported", at: expect.any(String), id: r.id }]);
         expect(lost).not.toHaveBeenCalled();
         expect(lines(c.file).some((l) => l.t === "restore-reported")).toBe(false); // the original's is its own
+      });
+
+      // Release 9 plan, step 18's review (the user's choice): a --fork-session copy, or /branch's, tidies the
+      // original's leftovers in this place too, as its notice names the original's restore; a session opened as it is,
+      // its own.
+      it("clears the original's leftovers in this place too for a copy given the original, and only its own otherwise", async () => {
+        const ctx = await tempContext();
+        const staged = path.join(ctx.root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+        const folder = path.join(dir, "ir-tidy", RESTORES, "r1");
+        const flight = path.join(folder, "in-flight.jsonl");
+        const restoring = { t: "restoring", at, id: "r1", n: 2, files: [path.join(ctx.root, "a.txt")], folder };
+        saved(dir, "ir-tidy", [start("ir-tidy"), message(prompt("one")), message(said("Done.")), message(prompt("two")), restoring]);
+        writeFileSync(staged, "new");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+        const ends = () => readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t);
+        const fork = open("ir-tidy", { fork: true });
+        expect(fork.interrupted).toHaveLength(1);
+        // Not given the original: the copy's own folder only, which holds no restores.
+        await tidyOpened(fork, { dir, place: "off", workspace: ctx.workspace })!.ended;
+        expect([existsSync(staged), ends()]).toEqual([true, ["start"]]);
+        // Another place's record is not this one's.
+        await tidyOpened(fork, { dir, place: "live", workspace: ctx.workspace, original: "ir-tidy" })!.ended;
+        expect([existsSync(staged), ends()]).toEqual([true, ["start"]]);
+        await tidyOpened(fork, { dir, place: "off", workspace: ctx.workspace, original: "ir-tidy" })!.ended;
+        expect([existsSync(staged), ends()]).toEqual([false, ["start", "end"]]);
+        // No notice, no clean-up.
+        fork.shown();
+        fork.release();
+        expect(tidyOpened(open(fork.conversation.id), { dir, place: "off", workspace: ctx.workspace, original: "ir-tidy" })).toBeUndefined();
       });
 
       // Q21 (a): a line that lost its line break was not saved.

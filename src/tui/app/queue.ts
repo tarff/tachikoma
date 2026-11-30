@@ -2,17 +2,15 @@ import { lstat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Prompt } from "@modelcontextprotocol/client";
 import { withLock } from "../../auth/lock.js";
-import { leadGone, type Opened } from "../../clilib.js";
+import { leadGone, type Opened, tidyOpened } from "../../clilib.js";
 import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
 import { type Protection, visible } from "../../core/permissions.js";
-import { clearLeftovers } from "../../core/restore.js";
 import { cannot, truncate } from "../../core/session.js";
 import { listSessions } from "../../core/sessions.js";
 import { CANCELLED } from "../../core/shorten.js";
 import type { CommandTask, Task } from "../../core/tasks.js";
-import { sessionPaths } from "../../core/transcript.js";
 import { errorText, type Part, type Picture, type Provider } from "../../core/types.js";
 import { droppedNote } from "../../exec/log.js";
 import { type Combined, hookName } from "../../hooks/answer.js";
@@ -1053,20 +1051,20 @@ export const queue = (ui: UI, fns: Fns) => {
     // An interrupted restore the copy carries is said under the "Branched" line (release 9 plan, step 18; Q17 (a)).
     const branched = gray(`Branched: this window is now ${named}; the original is kept as ${original}.`);
     await switchTo(next, [branched, ...next.interrupted.map(gray)], { end: "other", start: "fork" });
-    opened(next);
+    opened(next, original);
   };
   // After /resume or /branch has switched to `next` (release 9 plan, step 18): its interrupted restores, said with its
   // lines, are marked said at once in its own file (Q17 (a)). When it has one, the leftovers of its swaps still in
   // flight in this window's place are cleared through the workspace, as the launch clears them (cli.tsx), and the
   // session is handed the clean-up, which Restore code waits for and Esc can stop (the user's answer to step 18's open
-  // question). A copy's folder holds no restores, so nothing of the original's is touched.
-  const opened = (next: Opened) => {
+  // question), beside any still running (step 18's review, the user's choice). /branch's copy holds no restores of its
+  // own, so it is given the `original`, whose leftovers here are cleared too (the same review; clilib.ts, tidyOpened).
+  const opened = (next: Opened, original?: string) => {
     next.shown();
     const place = ui.saved.place;
-    if (!next.interrupted.length || place === undefined) return;
-    const stop = new AbortController();
-    const folder = path.dirname(sessionPaths(ui.saved.dir, next.conversation.id).pictures);
-    ui.session.leftovers = { ended: clearLeftovers(folder, place, ui.workspace, stop.signal), stop: () => stop.abort() };
+    if (place === undefined) return;
+    const tidy = tidyOpened(next, { dir: ui.saved.dir, place, workspace: ui.workspace, ...(original !== undefined && { original }) });
+    if (tidy) ui.session.addLeftovers(tidy);
   };
   // /rename <name> names this session in its transcript, as the lists then show it (design, "Names, branches and export").
   const rename = (name: string) => {

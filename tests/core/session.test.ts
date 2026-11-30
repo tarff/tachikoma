@@ -7711,6 +7711,38 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
       expect(await c.session.restoreBoth(2, async () => true)).toMatchObject({ kind: "done", put: 2, conversation: "done" });
     });
 
+    // Release 9 plan, step 18's review (the user's choice): a clean-up handed over by the window's /resume or /branch
+    // replaces none still running. Restore code waits for every one, and Esc stops every one.
+    it("waits for every clean-up still running, one handed over later replacing none, and stops each on Esc", async () => {
+      const held = (name: string, stops: string[] = []) => {
+        let end!: () => void;
+        const ended = new Promise<void>((resolve) => (end = resolve));
+        return { end, leftovers: { ended, stop: () => (stops.push(name), end()) } };
+      };
+      const first = held("first");
+      const c = await both({ leftovers: first.leftovers });
+      const second = held("second");
+      c.session.addLeftovers(second.leftovers);
+      second.end();
+      const ws = c.workspace as Counting;
+      ws.looks = 0;
+      const code = c.session.restoreCode(2, async () => true);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(ws.looks).toBe(0); // the second has ended; the first has not
+      first.end();
+      expect(await code).toMatchObject({ kind: "done", put: 2 });
+      // Two still running: Esc stops both, and nothing is done.
+      const stops: string[] = [];
+      const one = held("one", stops);
+      const d = await both({ leftovers: one.leftovers });
+      d.session.addLeftovers(held("two", stops).leftovers);
+      const esc = new AbortController();
+      const got = d.session.restoreCode(2, async () => true, esc.signal);
+      esc.abort();
+      expect(await got).toEqual({ kind: "declined" });
+      expect(stops).toEqual(["one", "two"]);
+    });
+
     // Step 13's review (the user's choice): a stop during the code part still rewinds the conversation.
     it("still rewinds the conversation after a stop, naming the files the stop left in its rewound line", async () => {
       const c = await both();

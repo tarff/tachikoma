@@ -52,6 +52,7 @@ import {
   type Started,
   stopSoon,
   systemAgain,
+  tidyOpened,
   tilde,
   turnAnswer,
   waitForBackground,
@@ -63,8 +64,7 @@ import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
-import { clearLeftovers } from "./core/restore.js";
-import { sessionPaths, sessionsDir, sweep } from "./core/sessions.js";
+import { sessionsDir, sweep } from "./core/sessions.js";
 import { localDate } from "./core/setup.js";
 import { Stats } from "./core/stats.js";
 import { Tasks } from "./core/tasks.js";
@@ -832,18 +832,17 @@ const said = [...opened.lines, ...opened.interrupted.map((text) => ({ text })), 
 // An interrupted restore's opening removes the leftovers of this session's swaps still in flight in this place, through
 // its workspace (step 10's proposal (a), the user's choice; restore.ts), in -p too, and with file copies off, where no
 // store is, as the notice is marked said there and no later opening would (step 15's review, the user's choice). A
-// copy's folder holds no restores, so nothing of the original's is touched. Started now; Restore code waits for it, as
-// two clean-ups of one record at once can fail inside (restore.test.ts), and -p before its prompt, as the run may end
-// before a clean-up left running. Esc during Restore code's wait stops it, as a box call in it can hang (step 15's
-// re-check, the user's choice (a)).
-const stopLeftovers = new AbortController();
-const leftovers =
-  opened.interrupted.length === 0
-    ? undefined
-    : {
-        ended: clearLeftovers(path.dirname(sessionPaths(sessions, opened.conversation.id).pictures), placeOf(sandbox, sessionId), workspace, stopLeftovers.signal),
-        stop: () => stopLeftovers.abort(),
-      };
+// --fork-session copy's folder holds no restores, so the original's leftovers in this place are removed too (step 18's
+// review, the user's choice; clilib.ts, tidyOpened); a copy made because another window holds the session leaves the
+// original's to that window. Started now; Restore code waits for it, as two clean-ups of one record at once can fail
+// inside (restore.test.ts), and -p before its prompt, as the run may end before a clean-up left running. Esc during
+// Restore code's wait stops it, as a box call in it can hang (step 15's re-check, the user's choice (a)).
+const leftovers = tidyOpened(opened, {
+  dir: sessions,
+  place: placeOf(sandbox, sessionId),
+  workspace,
+  ...(parsed["fork-session"] && chosen !== undefined && { original: chosen }),
+});
 // The subagents a crash cut short, and the background commands that had not ended (background commands plan, choice 15),
 // reach the model with its next request, as waiting answers do (release 8a design, "Resuming"), and are marked reported
 // once handed out: the window's session's, which /clear, /resume and /branch switch (release 8a plan, Task 7).

@@ -445,12 +445,13 @@ export class Session {
   #gaps = new Set<string>();
   #listSaid = new Set<string>();
   #copySaid = new Set<string>();
-  // The clean-up of an interrupted restore's leftovers Restore code waits for: the launch's (SessionOptions), or the
-  // one the window's /resume or /branch started for the session it opened (release 9 plan, step 18: the user's answer).
-  #leftovers: SessionOptions["leftovers"];
+  // The clean-ups of an interrupted restore's leftovers, which Restore code waits for: the launch's (SessionOptions),
+  // and each the window's /resume or /branch started for a session it opened (release 9 plan, step 18: the user's
+  // answer); one handed over later replaces none (step 18's review, the user's choice).
+  #leftovers: NonNullable<SessionOptions["leftovers"]>[] = [];
 
   constructor(private readonly opts: SessionOptions) {
-    this.#leftovers = opts.leftovers;
+    if (opts.leftovers) this.addLeftovers(opts.leftovers);
     this.#lead = opts.lead;
     this.#fallback = opts.fallback;
     this.id = opts.id ?? "";
@@ -496,10 +497,11 @@ export class Session {
     return this.numbers.at(-1);
   }
 
-  // The clean-up the window's /resume or /branch started for the session it opened, in place of the launch's, handed
-  // over as the launch hands its own (release 9 plan, step 18: the user's answer).
-  set leftovers(leftovers: NonNullable<SessionOptions["leftovers"]>) {
-    this.#leftovers = leftovers;
+  // A clean-up the window's /resume or /branch started for the session it opened, handed over as the launch hands its
+  // own (release 9 plan, step 18: the user's answer), kept beside the others (step 18's review, the user's choice). One
+  // that has ended stays, as the launch's always has: waiting for it costs nothing.
+  addLeftovers(leftovers: NonNullable<SessionOptions["leftovers"]>): void {
+    this.#leftovers.push(leftovers);
   }
 
   // `switched`: the switch's fields, which a caller that switched the lead hands in, worked out before the change, so
@@ -901,18 +903,19 @@ export class Session {
   // The launch's clean-up of an interrupted restore waited for before a restore's own (step 15's review), or the user's
   // stop, whichever comes first: false when the stop came first, which stops the clean-up too, so a box call in it that
   // hangs ends and the next restore need not wait on it again. Nothing has been done then, as after a no, so the
-  // restore answers "declined" (step 15's re-check, the user's choice (a)).
+  // restore answers "declined" (step 15's re-check, the user's choice (a)). Every clean-up handed over is waited for,
+  // and a stop stops every one (step 18's review, the user's choice).
   #cleaned(signal: AbortSignal | undefined): Promise<boolean> {
-    const leftovers = this.#leftovers;
-    if (!leftovers) return Promise.resolve(true);
+    const running = [...this.#leftovers];
+    if (!running.length) return Promise.resolve(true);
     return new Promise((resolve) => {
       const stop = () => {
-        leftovers.stop();
+        for (const l of running) l.stop();
         resolve(false);
       };
       if (signal?.aborted) return stop();
       signal?.addEventListener("abort", stop, { once: true });
-      void leftovers.ended.then(() => {
+      void Promise.all(running.map((l) => l.ended)).then(() => {
         signal?.removeEventListener("abort", stop);
         resolve(true);
       });

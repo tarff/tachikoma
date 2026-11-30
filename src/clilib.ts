@@ -15,6 +15,7 @@ import { type Conversation, type Ended, Session, type SessionOptions } from "./c
 import { copySession, entryOf, findSession, listSessions, openSession, removeSession, type Row, sessionPaths, Unreadable } from "./core/sessions.js";
 import { type Known, sameSetup } from "./core/setup.js";
 import type { CommandTask, Tasks } from "./core/tasks.js";
+import { clearLeftovers } from "./core/restore.js";
 import { type Line, pathsOf, type Read, readTranscript, Transcript } from "./core/transcript.js";
 import { errorText, madeUnder, type Message, type Setup, type ToolSpec } from "./core/types.js";
 import { gitBash } from "./exec/env.js";
@@ -1286,6 +1287,24 @@ export function checkpointsOf(o: { interactive: boolean; enabled: boolean | unde
 // The launch's place, as the store marks it, also for an interrupted restore's clean-up where there is no store: -p, or
 // the setting off (release 9 plan, step 15's review, the user's choice).
 export const placeOf = (sandbox: Sandbox, launch: string) => (sandbox === "copy" ? `copy ${launch}` : sandbox);
+
+// The clean-up of an opened session's interrupted restore (release 9 plan, step 15's review; step 18): the leftovers of
+// its swaps still in flight in `place` removed through the workspace (step 10's proposal (a); restore.ts), started at
+// once, with a stop for Esc (step 15's re-check, the user's choice (a)); none without a notice. A copy made by
+// --fork-session or /branch is given its `original`, whose leftovers are removed too, as its notice names the
+// original's restore and the copy's own folder holds none (step 18's review, the user's choice; a clash with the
+// original open in another window at that moment is a known limit). `stop` stops all of it.
+export function tidyOpened(
+  opened: Opened,
+  o: { dir: string; place: string; workspace: Workspace; original?: string },
+): { ended: Promise<void>; stop: () => void } | undefined {
+  if (!opened.interrupted.length) return undefined;
+  const stop = new AbortController();
+  const ids = [opened.conversation.id, ...(o.original !== undefined && o.original !== opened.conversation.id ? [o.original] : [])];
+  const folder = (id: string) => path.dirname(sessionPaths(o.dir, id).pictures);
+  const ended = Promise.all(ids.map((id) => clearLeftovers(folder(id), o.place, o.workspace, stop.signal))).then(() => {});
+  return { ended, stop: () => stop.abort() };
+}
 
 export function leadSession(opts: Omit<SessionOptions, "pictures">): { session: Session; pictures: Pictures } {
   const pictures = new Pictures();
