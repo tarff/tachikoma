@@ -1,4 +1,4 @@
-import { Box, Text, useInput, usePaste } from "ink";
+import { Box, Text, useInput, usePaste, useWindowSize } from "ink";
 import { useContext, useRef, useState } from "react";
 import { REWIND_WORDS, SESSION_WORDS } from "./app/constants.js";
 import { type Bindings, strokeOf } from "./bindings.js";
@@ -6,13 +6,15 @@ import { screen } from "./describe.js";
 import { both, named, pieces } from "./keys.js";
 import type { PickerKey } from "./ModelPicker.js";
 import { ThemeContext } from "./theme.js";
+import { edgeBroken, wrap } from "./view.js";
 
 // /rewind's list (release 9 plan, step 16; design, "The list"): the conversation's prompts, oldest at the top and the
 // newest at the bottom, chosen at first (plan, assumption 2); each row the prompt's first line, with the count of
 // files the lead changed from it on under it when there is one. Enter shows the picked prompt's choices in the same
 // list, with any "not offered" line above them; Esc there goes back to the prompts, and Esc in the prompts closes. Up,
 // Down, Enter and Esc as Select's keys are bound, the App handing it the keys it finds in the table, and a paste
-// dropped, as /resume's list does (SessionList.tsx). The words are the plan's (section 3, rewindWords.ts).
+// dropped, as /resume's list does (SessionList.tsx). The words are approved ones (release 9 plan, section 3;
+// rewindWords.ts).
 
 export type Choice = (typeof REWIND_WORDS.choices)[number];
 // A prompt as the list shows it: its number, its words as typed, and how many files the lead changed from it on.
@@ -48,6 +50,7 @@ export function PromptList({
   maxRows: number; // the rows for the heading and the list, as SessionList's: the App's frame adds one for the hint
 }) {
   const { palette } = useContext(ThemeContext);
+  const { columns } = useWindowSize(); // the terminal's, as the App's (app/state.ts)
   // Each key reads and changes this at once, as in SessionList: several keys can arrive before the screen is drawn
   // again. `picked`: the prompt whose choices are shown, with what it offers.
   const state = useRef<{ at: number; first: number; picked: { n: number; offer: Offer } | null; choice: number; done: boolean }>({
@@ -115,14 +118,16 @@ export function PromptList({
     </Text>
   );
   if (p) {
-    // The choices in the rows below the "not offered" line, when there is one, counted as one row (it wraps on a
-    // narrow terminal); the window moved only as far as keeps the chosen choice in it, as /mcp's actions'
-    // (McpList.tsx).
-    const room = Math.max(1, maxRows - (p.offer.note === undefined ? 0 : 1));
+    // The choices in the rows below the "not offered" line, when there is one: the line shown whole, its rows counted
+    // as Ink wraps it at the terminal's width and drawn with its breaks where they were counted, as the question box's
+    // note (layout.ts, App.tsx; release 9 plan, step 16's review: the user's choice). The window moved only as far as
+    // keeps the chosen choice in it, as /mcp's actions' (McpList.tsx).
+    const note = p.offer.note;
+    const room = Math.max(1, maxRows - (note === undefined ? 0 : wrap(note, columns, false).length));
     const first = Math.max(0, s.choice - room + 1);
     return (
       <>
-        {p.offer.note !== undefined && <Text>{p.offer.note}</Text>}
+        {note !== undefined && <Text>{edgeBroken(note, columns)}</Text>}
         {p.offer.choices.slice(first, first + room).map((c, i) => (
           <Text key={c} inverse={first + i === s.choice} wrap="truncate-end">
             {c}
@@ -154,7 +159,11 @@ export function PromptList({
           <Text inverse={s.first + i === s.at} wrap="truncate-end">
             {shown(r.words)}
           </Text>
-          {r.files > 0 && <Text color={palette.muted}>{`  ${REWIND_WORDS.changed(r.files)}`}</Text>}
+          {r.files > 0 && (
+            <Text color={palette.muted} wrap="truncate-end">
+              {`  ${REWIND_WORDS.changed(r.files)}`}
+            </Text>
+          )}
         </Box>
       ))}
       {footer}

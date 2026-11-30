@@ -1,3 +1,4 @@
+import { renderToString } from "ink";
 import { render } from "ink-testing-library";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { REWIND_WORDS } from "../../src/tui/app/constants.js";
@@ -10,6 +11,12 @@ const DOWN = "\u001b[B";
 const UP = "\u001b[A";
 const ESC = "\u001b";
 const paste = (text: string) => `\u001b[200~${text}\u001b[201~`;
+// The test terminal's width, read from ink-testing-library's terminal with nothing drawn on it.
+function columns() {
+  const r = render(<></>);
+  r.unmount();
+  return r.stdout.columns;
+}
 
 const ALL = REWIND_WORDS.choices;
 // Oldest first, as the list takes them; the numbers are the prompts' own, not their places.
@@ -139,14 +146,25 @@ describe("PromptList", () => {
   });
 
   it("cuts a prompt to its first line, and a long one to one row", () => {
-    const { stdout } = draw({ prompts: [] });
-    const long = "word ".repeat(stdout.columns);
+    const width = columns();
+    const long = "word ".repeat(width);
     const lines = draw({ prompts: [{ n: 1, words: "first line\nsecond line", files: 0 }, { n: 2, words: long, files: 1 }] }).lines();
     expect(lines).toHaveLength(5);
     expect(lines[1]).toBe("first line");
     expect(lines[2]!.endsWith("…")).toBe(true);
-    expect(lines[2]!.length).toBeLessThanOrEqual(stdout.columns);
+    expect(lines[2]!.length).toBeLessThanOrEqual(width);
     expect(lines[3]).toBe("  1 file changed");
+  });
+
+  // Release 9 plan, step 16's review (the user's choice): the count's row is cut as the prompt's is.
+  it("cuts a count's row to one row on a terminal narrower than it", () => {
+    const count = `  ${REWIND_WORDS.changed(2)}`;
+    const narrow = count.length - 1; // one column short of the count's row
+    const drawn = renderToString(
+      <PromptList prompts={[{ n: 1, words: "one", files: 2 }]} offer={() => ({ choices: ALL })} bindings={new Bindings(tableOf(DEFAULTS))} onPick={() => {}} onClose={() => {}} keys={{ current: null }} maxRows={20} />,
+      { columns: narrow },
+    ).split("\n");
+    expect(drawn[2]).toBe(`${count.slice(0, narrow - 1)}…`);
   });
 
   it("escapes control characters in a prompt", () => {
@@ -160,6 +178,21 @@ describe("PromptList", () => {
     expect(r.lines()).toEqual([REWIND_WORDS.gaps, ...ALL.slice(1), CHOICES_HINT]);
     await keys(r, DOWN, "\r");
     expect(r.picked).toEqual([[4, ALL[2]]]);
+  });
+
+  // Release 9 plan, step 16's review (the user's choice): a not-offered line wider than the terminal is shown whole,
+  // the rows it wraps to counted, so the choices get fewer rows and the frame keeps to the rows it was given.
+  it("shows a long not-offered line whole, counts the rows it wraps to, and keeps the chosen choice in view", async () => {
+    const note = REWIND_WORDS.otherPlace("/work/projects/the-first-checkout-of-this-project", "/work/projects/the-second-checkout-of-this-project");
+    expect(note.length).toBeGreaterThan(columns());
+    const r = draw({ offer: () => ({ choices: ALL, note }), maxRows: 5 });
+    await keys(r, "\r", ...ALL.map(() => DOWN));
+    const lines = r.lines();
+    const at = lines.findIndex((l) => (ALL as readonly string[]).includes(l));
+    expect(at).toBeGreaterThan(1);
+    expect(lines.slice(0, at).join(" ")).toBe(note);
+    expect(lines).toHaveLength(5 + 1); // the rows given, then the hint
+    expect(lines.slice(-2)).toEqual(["Never mind", CHOICES_HINT]);
   });
 
   it("keeps the chosen prompt in view, a count's row counted", async () => {
