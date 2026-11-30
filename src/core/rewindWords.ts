@@ -9,6 +9,11 @@ const files = (n: number) => `${n} file${n === 1 ? "" : "s"}`;
 type Names = [string, ...string[]];
 const listed = (names: Names) => (names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0]);
 const TOO_BIG = "The summary and what it keeps do not fit the model's window; nothing was changed.";
+// The places file copies are taken in, from the store's marks "off", "live" and "copy <launch id>", as the README names
+// the sandbox's modes (release 9 plan, step 19: the user's words, Q-A (a)). A copy that is not this window's is an
+// earlier launch's, as each launch makes its own; any other mark is said as it is.
+const placeName = (mark: string) => (mark === "off" ? "your folder with no sandbox" : mark === "live" ? "live link (--sandbox live)" : mark);
+const isCopy = (mark: string) => mark.startsWith("copy ");
 
 export const REWIND_WORDS = {
   // The window.
@@ -27,6 +32,15 @@ export const REWIND_WORDS = {
   otherPlace: (taken: string, here: string) =>
     `Restore code is not offered for this prompt: some of its file copies were taken in ${taken}, and this window works in ${here}.`,
   tooOld: "Restore code is not offered for this prompt: file copies are kept for the 100 most recent prompts.",
+  // The places in otherPlace: those copies were taken in, each named once, joined as names are; this window's.
+  placesTaken: (marks: Names) => {
+    const copies = marks.filter(isCopy).length;
+    const names = marks.map((m) =>
+      isCopy(m) ? (copies > 1 ? "earlier launches' copies (--sandbox copy)" : "an earlier launch's copy (--sandbox copy)") : placeName(m),
+    );
+    return listed([...new Set(names)] as Names);
+  },
+  placeHere: (mark: string) => (isCopy(mark) ? "this launch's copy (--sandbox copy)" : placeName(mark)),
   gaps: "Restore code is not offered for this prompt: file copies were not being taken for all of it.",
   copyMode:
     "Only the sandbox's copy is changed. Changes already applied through the review stay in the folder; the review kept " +
@@ -52,6 +66,11 @@ export const REWIND_WORDS = {
     "conversation.",
   restoringUnsaved: "Nothing was restored: this session is no longer being saved.",
   rewoundUnsaved: "The files were put back, but the conversation could not be rewound; it is as it was.",
+  // Restore code, or the combined choice, finding the conversation file unreadable as it starts, with the reader's
+  // short reason; and Esc during its wait for an earlier clean-up (release 9 plan, step 19: the user's words, Q-B (b),
+  // Q-C (b)).
+  unread: (reason: string) => `Restore code changed nothing: the conversation file could not be read (${reason}).`,
+  stoppedWaiting: "Restore code was stopped; nothing was changed.",
   tooBig: TOO_BIG,
   tooBigSplit: `${TOO_BIG} /compact shortens the whole conversation.`, // the split goes through an earlier summary
   unreadable: (reason: string) =>
@@ -63,6 +82,8 @@ export const REWIND_WORDS = {
     `Rewinding cannot put ${file} back to before this prompt: its copy could not be kept (${reason}).`,
   listNotWritten: (reason: string) =>
     `Rewinding cannot restore code to this prompt or any before it: the list of file copies could not be written (${reason}).`,
+  // The same when the marker holds no reason (step 11's review: the user's words, for step 19).
+  listNotWrittenNoReason: "Rewinding cannot restore code to this prompt or any before it: the list of file copies could not be written.",
   // A copies-incomplete marker written because the conversation could not be saved, the list of copies being fine
   // (release 9 plan, step 12's review: the user's words, for step 19).
   notSaved: (reason: string) =>

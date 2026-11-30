@@ -1,15 +1,22 @@
+import { realpathSync } from "node:fs";
+import path from "node:path";
 import { unreadReason } from "../../clilib.js";
-import { cannot } from "../../core/session.js";
+import type { Refusal } from "../../core/checkpoints.js";
+import type { Outcome, Restored } from "../../core/restore.js";
+import { type Both, cannot } from "../../core/session.js";
 import { CANCELLED, type Side } from "../../core/shorten.js";
 import { readTranscript } from "../../core/transcript.js";
 import { errorText, marker, type Part } from "../../core/types.js";
 import type { Fns } from "../App.js";
+import { asBlock, fileShown, type Line } from "../describe.js";
 import type { Span } from "../editor.js";
 import { conversationLines } from "../fold.js";
 import type { Choice, Offer } from "../PromptList.js";
 import { FOLLOWING, textWidth } from "../view.js";
 import { gray, REWIND_WORDS, SESSION_WORDS } from "./constants.js";
 import type { UI } from "./state.js";
+
+type Names = [string, ...string[]]; // at least one, as rewindWords.ts's lists take
 
 // /rewind's flow in the window (release 9 plan, step 17): /rewind, /undo or /checkpoint, or Esc Esc on an empty prompt,
 // opens the list of the conversation's prompts (PromptList.tsx). The live rewinding state is set the moment the list
@@ -34,11 +41,36 @@ export const rewind = (ui: UI, fns: Fns) => {
     ui.setRewindList({ prompts: listed.prompts });
     return true;
   };
-  // What a picked prompt offers: the two code choices are not offered yet (release 9 plan, step 18; step 19 offers
-  // them, with the "not offered" line, when the store says code can be restored).
-  const rewindOffer = (_n: number): Offer => ({
-    choices: REWIND_WORDS.choices.filter((c) => c !== "Restore code and conversation" && c !== "Restore code"),
-  });
+  // What a picked prompt offers, worked out as it is picked, on the conversation file read afresh (release 9 plan, step
+  // 19; rev 3): the two code choices when the store says code can be restored to it here and the lead changed a file
+  // from it on. The store's refusal comes first, its line said above the other choices whether or not the prompt
+  // changed a file; one allowed that changed none gets neither (Q-D (a): the user's choice). A file that cannot be read
+  // gives the reader's sentence in that line's place (Q-B (b)). Kept for the frame's rows (Q-H (b)).
+  const rewindOffer = (n: number): Offer => {
+    const listed = ui.session.rewindList();
+    const others = REWIND_WORDS.choices.filter((c) => c !== "Restore code and conversation" && c !== "Restore code");
+    let offer: Offer = { choices: others };
+    if ("problem" in listed) offer = { choices: others, note: listed.problem };
+    else if (listed.kept) {
+      const refused = listed.kept.refused(n);
+      if (refused) offer = { choices: others, note: refusalLine(refused, listed.place ?? "") };
+      else if (listed.kept.count(n) > 0) offer = { choices: REWIND_WORDS.choices };
+    }
+    ui.setRewindList((l) => l && { ...l, offer });
+    return offer;
+  };
+  // Why code cannot be restored to a prompt, in the user's words: release 9 plan, section 3's three lines, the places
+  // named as the README names the sandbox's modes, `place` this window's (Q-A (a)); a missing copy's by
+  // build-step-12.md round 4's table, a blank reason as none (steps 11 and 12's reviews).
+  const refusalLine = (r: Refusal, place: string): string => {
+    if (r.why === "old") return REWIND_WORDS.tooOld;
+    if (r.why === "gaps") return REWIND_WORDS.gaps;
+    if (r.why === "place") return REWIND_WORDS.otherPlace(REWIND_WORDS.placesTaken(r.places as [string, ...string[]]), REWIND_WORDS.placeHere(place));
+    if (r.cause === "damaged") return REWIND_WORDS.recordDamaged;
+    if (r.branch) return REWIND_WORDS.branchCopies;
+    if (r.cause === "unsaved") return r.reason ? REWIND_WORDS.notSaved(r.reason) : REWIND_WORDS.notSavedNoReason;
+    return r.reason ? REWIND_WORDS.listNotWritten(r.reason) : REWIND_WORDS.listNotWrittenNoReason;
+  };
   // A choice closes the list and does its work (release 9 plan, step 18); "Never mind" does nothing and says nothing.
   // Called without await, so nothing may escape: a refusal, Q14's line once said among them (Session.rewind,
   // summarize), is said in red, as perform says a command's.
@@ -47,6 +79,8 @@ export const rewind = (ui: UI, fns: Fns) => {
     void (async () => {
       try {
         if (choice === "Restore conversation") conversationBack(n);
+        else if (choice === "Restore code") await codeBack(n, false);
+        else if (choice === "Restore code and conversation") await codeBack(n, true);
         else if (choice === "Summarize from here") await summarized(n, "from");
         else if (choice === "Summarize up to here") await summarized(n, "up to");
       } catch (err) {
@@ -70,6 +104,71 @@ export const rewind = (ui: UI, fns: Fns) => {
     shown(REWIND_WORDS.rewoundConversation(n));
     if (typed) back(typed);
   };
+  // Restore code, and Restore code and conversation (release 9 plan, step 19; steps 13 to 15), run as Summarize is
+  // (between): the working line, what is typed waiting in the queue, and Esc or Ctrl-C stopping it. In copy mode its
+  // line goes first, before any file is touched (step 14's answer B). The question is the window's own plain yes/no
+  // question, its files named as the conversation names them (Q-G (a)), the window adding "? [y/n]". A no says
+  // nothing; a stop before any file is touched, as while waiting for an earlier clean-up, says so (Q-C (b)). Problems
+  // are said in red, the rest grey (Q-F (a)).
+  const codeBack = async (n: number, both: boolean) => {
+    const typed = both ? typedOf(n) : undefined;
+    if (ui.copy) fns.say({ ...gray(REWIND_WORDS.copyMode), block: true });
+    const ask = (names: [string, ...string[]]) =>
+      ui.asking.current?.(REWIND_WORDS.changedSince(names.map(named) as Names), undefined, undefined, true) ?? Promise.resolve(false);
+    const { got, signal } = await fns.between<Both | Outcome | { kind: "unread"; problem: string }>((signal) =>
+      both ? ui.session.restoreBoth(n, ask, signal) : ui.session.restoreCode(n, ask, signal),
+    );
+    const red = (text: string) => fns.say({ text, color: "error", block: true });
+    if (got.kind === "declined") return signal.aborted ? fns.say({ ...gray(REWIND_WORDS.stoppedWaiting), block: true }) : undefined;
+    if (got.kind === "unread") return red(REWIND_WORDS.unread(unreadReason(got.problem)));
+    if (got.kind === "refused") {
+      const now = ui.session.rewindList(); // the store changed since the pick
+      return red(refusalLine(got.refusal, "problem" in now ? "" : (now.place ?? "")));
+    }
+    if (got.kind === "boxStopped") return red(REWIND_WORDS.boxStopped);
+    if (got.kind === "unsaved") return red(REWIND_WORDS.restoringUnsaved);
+    const files = filesSaid(n, got);
+    // Q-E (the user's choices): no count when no file was put back; the combined choice's conversation rewound then
+    // says choice 2's line; not saved, its line only when a file was put back; not read back (Q14, said by the
+    // session), Restore code's count.
+    if (!("conversation" in got) || got.conversation === "unreadable") {
+      return say([...(got.put > 0 ? [gray(REWIND_WORDS.putBack(got.put, n))] : []), ...files]);
+    }
+    if (got.conversation === "unsaved") return say([...(got.put > 0 ? [{ text: REWIND_WORDS.rewoundUnsaved, color: "error" as const }] : []), ...files]);
+    shown(got.put > 0 ? REWIND_WORDS.rewoundBoth(got.put, n) : REWIND_WORDS.rewoundConversation(n), files);
+    if (typed) back(typed);
+  };
+  // Lines said together, the first marking the block.
+  const say = (lines: Line[]) => {
+    if (lines.length) fns.say(...asBlock(lines));
+  };
+  // After a restore (Q-E 5, Q-F (a)): the safety folder, when a file was put back or may have been; then, in red, each
+  // file not put back with its reason, a link named by its place (step 9's review), each whose copy could not be kept,
+  // each that may or may not have been put back, and last those a stop left untouched.
+  const filesSaid = (n: number, r: Restored): Line[] => {
+    const error = (text: string): Line => ({ text, color: "error" });
+    return [
+      ...(r.put > 0 || r.unknown?.length ? [gray(REWIND_WORDS.safetyCopies(r.folder))] : []),
+      ...r.notPut.map((f) => error(REWIND_WORDS.notPutBack(named(f.at ?? f.path), f.reason))),
+      ...r.cannot.map((f) => error(REWIND_WORDS.noFirstCopy(named(f), n))),
+      ...(r.unknown ?? []).map((f) => error(REWIND_WORDS.maybePutBack(named(f.path), f.error))),
+      ...(r.stopped?.length ? [error(REWIND_WORDS.stoppedBefore(r.stopped.map(named) as Names))] : []),
+    ];
+  };
+  // A file as the conversation names it (Q-G (a); describe.ts, fileShown): relative to the project when inside it, else
+  // in full. The store keys each file by its real place, so a project reached by another spelling (a short name, a
+  // link) is also tried by its real one.
+  const named = (file: string): string => {
+    const root = ui.workspace.root;
+    const shown = fileShown(root, file);
+    if (!path.isAbsolute(shown)) return shown;
+    try {
+      return fileShown(realpathSync.native(root), file);
+    } catch {
+      return shown;
+    }
+  };
+
   // Summarize from here, Summarize up to here (step 7's method), run as /compact is (queue.ts, between): the working
   // line, what is typed waiting in the queue, and Esc or Ctrl-C stopping the request, which changes nothing. Ctrl+O
   // shows the new summary, set after the clearing (Q6 (b)).
@@ -101,8 +200,8 @@ export const rewind = (ui: UI, fns: Fns) => {
   // until the next request) and Ctrl+O's summary cleared, as a switch clears them (queue.ts, switchTo); then the
   // conversation as it now stands and the one completion line, `done`, with no shortening notice. In full screen what
   // is shown is replaced, the view following the bottom; in classic the divider goes first, below what is printed
-  // (Q18 (a)).
-  const shown = (done: string) => {
+  // (Q18 (a)). `after`: lines said under the completion line (step 19).
+  const shown = (done: string, after: Line[] = []) => {
     ui.calls.current = [];
     ui.todos.current = { items: [], hidden: false };
     ui.answered.current.clear();
@@ -115,9 +214,9 @@ export const rewind = (ui: UI, fns: Fns) => {
       ui.setLines([]);
       ui.lastSaid.current = null;
       fns.unselect(); // a selection's places were in the lines replaced
-      fns.say(...lines, line);
+      fns.say(...lines, line, ...after);
       ui.view.current = FOLLOWING;
-    } else fns.say({ ...gray(REWIND_WORDS.divider), block: true }, ...lines, line);
+    } else fns.say({ ...gray(REWIND_WORDS.divider), block: true }, ...lines, line, ...after);
     ui.rerender((r) => r + 1);
   };
 

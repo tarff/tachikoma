@@ -211,10 +211,12 @@ export type Both =
 
 // What /rewind lists (release 9 plan, step 17; the user's choice Q-A (a)): the conversation's prompts as its file reads
 // them, oldest first, each with its number, its words and how many files the lead changed from it on; and the store's
-// view as it was read, for whether code can be restored (step 19). None with no store of copies, each count 0 then.
+// view as it was read, for whether code can be restored (step 19), with the place it works in, which the window names
+// in the "another place" line (step 19). None with no store of copies, each count 0 then.
 export interface Rewindable {
   prompts: { n: number; words: string; files: number }[];
   kept?: Kept;
+  place?: string;
 }
 
 // A lead switch's PostModelSwitch hooks (Session.#switched; release 8e plan, step 14): `answered` once they have, and
@@ -897,7 +899,10 @@ export class Session {
     if ("problem" in read) return { problem: read.problem };
     const store = this.opts.checkpoints;
     const kept = store?.open(path.dirname(pathsOf(t.file).pictures), read);
-    return { prompts: read.listed.map((p) => ({ n: p.n, words: p.words, files: kept?.count(p.n) ?? 0 })), ...(kept && { kept }) };
+    return {
+      prompts: read.listed.map((p) => ({ n: p.n, words: p.words, files: kept?.count(p.n) ?? 0 })),
+      ...(store && kept && { kept, place: store.place }),
+    };
   }
 
   // The launch's clean-up of an interrupted restore waited for before a restore's own (step 15's review), or the user's

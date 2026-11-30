@@ -20,7 +20,7 @@ import type { History } from "../history.js";
 import { named } from "../keys.js";
 import type { Listing } from "../menus.js";
 import type { PickerKey } from "../ModelPicker.js";
-import type { Listed } from "../PromptList.js";
+import type { Listed, Offer } from "../PromptList.js";
 import { TerminalOwner } from "../owner.js";
 import { now as nowOf, phaseInputs } from "../phase.js";
 import { type Draft, Pictures } from "../pictures.js";
@@ -279,8 +279,9 @@ export function useAppState({
   const listOpen = useRef(false); // the picker or the sessions' list, for keys and answers read before the screen is drawn again
   // /rewind's list of the conversation's prompts while it is open (PromptList.tsx), the picker phase too, with Select's
   // keys; and the live rewinding state, set the moment the command runs and cleared once when its flow ends, which holds
-  // the queue and sends a paste nowhere, whatever is drawn (release 9 plan, step 17, rev 3; phase.ts).
-  const [rewindList, setRewindList] = useState<{ prompts: Listed[] } | null>(null);
+  // the queue and sends a paste nowhere, whatever is drawn (release 9 plan, step 17, rev 3; phase.ts). `offer`: the
+  // latest picked prompt's, for the frame's rows (step 19, Q-H (b)).
+  const [rewindList, setRewindList] = useState<{ prompts: Listed[]; offer?: Offer } | null>(null);
   const rewinding = useRef(false);
   const announced = useRef(new Set<string>()); // background subagents whose ending has been shown
   const [, rerender] = useState(0);

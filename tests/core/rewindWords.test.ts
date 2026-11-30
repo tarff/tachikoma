@@ -144,6 +144,36 @@ describe("rewind words", () => {
     expect([question, resume, stopped]).toHaveLength(3);
   });
 
+  // Release 9 plan, step 19: the user's words at its questions (Q-A (a), Q-B (b), Q-C (b)) and step 11's review's
+  // no-brackets list line.
+  it("names the places file copies are taken in, as the README names the sandbox's modes", () => {
+    const w = REWIND_WORDS;
+    expect(w.placesTaken(["off"])).toBe("your folder with no sandbox");
+    expect(w.placesTaken(["live"])).toBe("live link (--sandbox live)");
+    expect(w.placesTaken(["copy L1"])).toBe("an earlier launch's copy (--sandbox copy)");
+    expect(w.placesTaken(["copy L1", "copy L2"])).toBe("earlier launches' copies (--sandbox copy)");
+    expect(w.placesTaken(["live", "copy L1", "off", "copy L2"])).toBe(
+      "live link (--sandbox live), earlier launches' copies (--sandbox copy) and your folder with no sandbox",
+    );
+    expect([w.placeHere("off"), w.placeHere("live"), w.placeHere("copy L3")]).toEqual([
+      "your folder with no sandbox",
+      "live link (--sandbox live)",
+      "this launch's copy (--sandbox copy)",
+    ]);
+    expect(w.otherPlace(w.placesTaken(["live"]), w.placeHere("copy L3"))).toBe(
+      "Restore code is not offered for this prompt: some of its file copies were taken in live link (--sandbox live), and this window works in this launch's copy (--sandbox copy).",
+    );
+  });
+
+  it("says the list line without a reason, a conversation file not read at Restore code, and a stop during its wait", () => {
+    const w = REWIND_WORDS;
+    expect(w.listNotWrittenNoReason).toBe(
+      "Rewinding cannot restore code to this prompt or any before it: the list of file copies could not be written.",
+    );
+    expect(w.unread("bad line")).toBe("Restore code changed nothing: the conversation file could not be read (bad line).");
+    expect(w.stoppedWaiting).toBe("Restore code was stopped; nothing was changed.");
+  });
+
   it("is the same object in the window's constants", () => {
     expect(WINDOW_WORDS).toBe(REWIND_WORDS);
   });

@@ -59,7 +59,7 @@ import { TaskPanel, taskRows } from "./TaskPanel.js";
 import type { Screen } from "./terminal.js";
 import { TodoList, todoRows, unfinished } from "./TodoList.js";
 import { ToolLine } from "./ToolLine.js";
-import { edgeBroken, first as firstRow, FOLLOWING, textWidth, unseenBelow } from "./view.js";
+import { edgeBroken, first as firstRow, FOLLOWING, textWidth, unseenBelow, wrap } from "./view.js";
 import { SPIN_MS, WorkingLine } from "./WorkingLine.js";
 
 // Long-term memory as the window reads it (8d plan, step 28), from cli.tsx. `service`: memory's state and its palace
@@ -832,7 +832,9 @@ export function App(props: AppProps) {
     // when a server's are shown, whichever is more, so the frame stays put between the two. A form's field: its note, its
     // question, and a pick's options and hint row, the frame adding the question's row as it adds a list's hint (Field.tsx).
     // /rewind's: its heading and a row for each prompt, two for one with a count, or a row for each choice, whichever is
-    // more, as /mcp's (release 9 plan, step 17).
+    // more, as /mcp's (release 9 plan, step 17); and, once a prompt is picked, its "not offered" line's rows as
+    // PromptList wraps it and its choices, when more, so every choice shows below the line (step 19, Q-H (b): the
+    // user's choice).
     pickerNeeded: ui.form
       ? (ui.form.field.note === undefined ? 0 : 1) + (ui.form.field.kind === "pick" ? ui.form.field.options.length + 1 : 0)
       : ui.picker
@@ -842,7 +844,13 @@ export function App(props: AppProps) {
           : ui.mcpList
             ? Math.max(ui.mcp?.servers.list().length ?? 0, ACTIONS.length) + 1
             : ui.rewindList
-              ? Math.max(ui.rewindList.prompts.reduce((n, p) => n + (p.files ? 2 : 1), 1), REWIND_WORDS.choices.length)
+              ? Math.max(
+                  ui.rewindList.prompts.reduce((n, p) => n + (p.files ? 2 : 1), 1),
+                  REWIND_WORDS.choices.length,
+                  ui.rewindList.offer
+                    ? ui.rewindList.offer.choices.length + (ui.rewindList.offer.note === undefined ? 0 : wrap(ui.rewindList.offer.note, ui.columns, false).length)
+                    : 0,
+                )
               : null,
     question: ui.question !== null,
     askedText: ui.full && ui.question && !picking ? allow(ui.question.short ?? ui.question.text, ui.question.plain) : null,
