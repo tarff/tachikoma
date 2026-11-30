@@ -162,6 +162,25 @@ describe("Restore code in the sandbox's two modes, and in mixed places (release 
     expect([text(real, "a.txt"), text(real, "b.txt"), text(real, "c.txt"), box.stopped]).toEqual(["a0", "b1", "c1", true]);
   });
 
+  // Step 14's review (the user's choice): the flag is looked at again after the yes, before any folder is made.
+  it("changes nothing in live mode when the box stops while the question is open, and answers that the sandbox has stopped", async () => {
+    const { real, folder } = setup();
+    const s1 = folder("s1");
+    put(real, "a.txt", "a0");
+    const store = new Checkpoints(new BoxWorkspace("box1", standIn().run, real), "live");
+    await write(store, s1, 1, real, "a.txt", "a1");
+    put(real, "a.txt", "by hand");
+    const fake = standIn();
+    const state = new BoxState("box1", fake.run);
+    const box = new BoxWorkspace("box1", fake.run, real, state);
+    const asked: string[][] = [];
+    // The box found stopped (as by another tool's call) while the user answers.
+    const ask = async (names: string[]) => (asked.push(names), state.fail("the box stopped"), true);
+    const got = await restoreCode({ store, workspace: box, folder: s1, read: { accepted: typed([1, 1, "live"]), incomplete: [] }, n: 1, ask });
+    expect([got, asked]).toEqual([{ kind: "boxStopped" }, [[at(real, "a.txt")]]]);
+    expect([text(real, "a.txt"), restores(s1)]).toEqual(["by hand", []]);
+  });
+
   // The user's choice (step 14, A (i)): the "sandbox has stopped" answer is live mode's alone, as its line's "start
   // Tachikoma again" would not help in copy mode, where a new launch makes a new copy; copy mode keeps each file's
   // line.

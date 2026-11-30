@@ -96,8 +96,15 @@ export async function restoreCode(o: {
   if ("boxStopped" in checked) return { kind: "boxStopped" };
   const [first, ...rest] = checked.changed;
   if (first !== undefined && !(await o.ask([first, ...rest]))) return { kind: "declined" };
+  // Looked at again after the yes, as the box can stop while the question is open (step 14's review, the user's
+  // choice).
+  if (liveBoxStopped(o.store, o.workspace)) return { kind: "boxStopped" };
   return { kind: "done", ...(await putBack(o.store, o.workspace, o.folder, checked, begin(o.folder), o.hooks, o.signal)) };
 }
+
+// Whether live mode's box is known to have stopped (release 9 plan, step 14, the user's choice); copy mode's never
+// counts, as each file there keeps its own line. Step 15's combined choice asks it after its question too.
+export const liveBoxStopped = (store: Checkpoints, workspace: Workspace) => store.place === "live" && workspace.stopped === true;
 
 // The check first (plan, step 13, parts 1 to 3): the store's refusal; else the restore list, each file looked at and
 // what the look saw kept for the rest of the restore. A link, something not a plain file and a file with another name
@@ -116,7 +123,7 @@ export async function check(
   const kept = store.open(folder, read);
   const refused = kept.refused(n);
   if (refused) return { refused };
-  const stopped = () => store.place === "live" && workspace.stopped === true;
+  const stopped = () => liveBoxStopped(store, workspace);
   if (stopped()) return { boxStopped: true };
   const checked: Checked = { files: [], changed: [], notPut: [], cannot: [] };
   for (const f of kept.list(n)) {
