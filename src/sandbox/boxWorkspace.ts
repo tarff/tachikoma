@@ -7,7 +7,7 @@ import { unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
 import type { Looked, Seen, Skipped } from "../exec/local.js";
-import type { Match, Workspace } from "../exec/workspace.js";
+import type { Flight, Left, Match, Workspace } from "../exec/workspace.js";
 import { BINARY_TEST_BYTES, LINE_CUT } from "../tools/search.js";
 import { docker, type DockerRun } from "./docker.js";
 import { BoxState, inGroup, NO_DOCKER, rawInGroup } from "./executor.js";
@@ -137,16 +137,21 @@ export class BoxWorkspace implements Workspace {
   // outright, the new file's fingerprint checked, the last check with `expect`'s identities, the rename or the delete).
   // A raw write that fails or is stopped has the helper remove the new file and the folders the start made, as a skip
   // does. Once begun, the finish runs to its end, so a stop cannot fall between its rename and its answer. `step` is a
-  // test's, called between the raw write and the finish.
+  // test's, called between the raw write and the finish. `flight` is told what the swap may leave once the start has
+  // answered, the new file's identity once the raw program has, and that it ended only once the helper's finish or
+  // clean-up has answered, so Docker stopping part way leaves a record of what is left (release 9 plan, step 13; step
+  // 10's proposal (a), the user's choice).
   async swapIn(
     abs: string,
     bytes: { from: string; sha256: string; mode: number } | undefined,
     expect: { folder?: string; file?: { id: string; sha256: string } },
-    opts: { step?: (at: "staged") => void | Promise<void>; signal?: AbortSignal } = {},
+    opts: { step?: (at: "staged") => void | Promise<void>; signal?: AbortSignal; flight?: Flight } = {},
   ): Promise<{ kind: "done" } | Skipped> {
     const { signal } = opts;
     const start = (await this.#call({ op: "swapStart", path: abs, bytes: bytes && { mode: bytes.mode }, expect }, signal)) as Started | Skipped;
     if (start.kind === "skipped") return start;
+    const flight = start.staged !== undefined || start.made.length ? opts.flight : undefined;
+    flight?.started(start.staged, start.made);
     let staged: { path: string; file: string; sha256: string } | undefined;
     // Whether the new file, if there, is the raw program's: not when it found the name already taken.
     let ours = true;
@@ -157,17 +162,26 @@ export class BoxWorkspace implements Workspace {
           ours = got.answer.code !== "EEXIST";
           throw failure(got.answer);
         }
+        flight?.wrote(got.answer.file);
         staged = { path: start.staged, file: got.answer.file, sha256: bytes!.sha256 };
       }
       await opts.step?.("staged");
       if (signal?.aborted) throw new Error("Cancelled");
     } catch (err) {
-      // A box that has stopped can remove neither; its failure must not hide the one that got here.
-      await this.#call({ op: "swapDrop", staged: ours ? start.staged : undefined, made: start.made }).catch(() => undefined);
+      // A box that has stopped can remove neither; its failure must not hide the one that got here, and keeps the
+      // swap's record open.
+      await this.#call({ op: "swapDrop", staged: ours ? start.staged : undefined, made: start.made }).then(() => flight?.ended(), () => undefined);
       throw err;
     }
     const end = { op: "swapEnd", path: start.abs, expect, folder: start.folder, staged, mode: start.mode, made: start.made } as const;
-    return (await this.#call(end)) as { kind: "done" } | Skipped;
+    const answer = (await this.#call(end)) as { kind: "done" } | Skipped;
+    flight?.ended();
+    return answer;
+  }
+
+  // local.ts's unstage, in the box: what a record of a swap in flight holds removed by the helper's own checks.
+  async unstage(left: Left): Promise<void> {
+    await this.#call({ op: "unstage", ...left });
   }
 
   // One call, in a process group of its own, as DockerExecutor.exec runs a command (executor.ts, inGroup), so an abort

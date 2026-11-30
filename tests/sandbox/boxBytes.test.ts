@@ -4,6 +4,7 @@ import { mkdir, open, readdir, readFile, rename, stat, symlink, unlink, writeFil
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { LocalWorkspace, type Looked, type Seen, type Skipped } from "../../src/exec/local.js";
+import type { Flight, Made } from "../../src/exec/workspace.js";
 import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, HostFileError, launch } from "../../src/sandbox/docker.js";
 import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
@@ -87,24 +88,35 @@ async function folderLink(ctx: TestContext, target: string, link: string): Promi
 
 type Expect = { folder?: string; file?: { id: string; sha256: string } };
 // The three jobs, as each workspace takes them; the host's test hook passed on only at "staged", the one step the box's
-// can stop at (between the raw write and the finish).
+// can stop at (between the raw write and the finish); a swap's record of what it may leave (step 13), and the clean-up
+// of what such a record holds.
 interface Jobs {
   look(abs: string): Promise<Looked>;
   copyOut(abs: string, to: string, expect?: { folder: string; file: string }): Promise<Seen | Skipped>;
-  swapIn(abs: string, bytes: { from: string; sha256: string; mode: number } | undefined, expect: Expect, step?: () => Promise<void>): Promise<{ kind: "done" } | Skipped>;
+  swapIn(
+    abs: string,
+    bytes: { from: string; sha256: string; mode: number } | undefined,
+    expect: Expect,
+    step?: () => Promise<void>,
+    flight?: Flight,
+  ): Promise<{ kind: "done" } | Skipped>;
+  unstage(left: { staged?: string; file?: string; made: Made[] }): Promise<void>;
 }
 function jobs(ws: LocalWorkspace | BoxWorkspace): Jobs {
   if (ws instanceof LocalWorkspace) {
     return {
       look: (abs) => ws.look(abs),
       copyOut: (abs, to, expect) => ws.copyOut(abs, to, expect),
-      swapIn: (abs, bytes, expect, step) => ws.swapIn(abs, bytes, expect, step && (async (at) => (at === "staged" ? step() : undefined))),
+      swapIn: (abs, bytes, expect, step, flight) =>
+        ws.swapIn(abs, bytes, expect, { ...(step && { step: async (at: "staged" | "checked") => (at === "staged" ? step() : undefined) }), flight }),
+      unstage: (left) => ws.unstage(left),
     };
   }
   return {
     look: (abs) => ws.look(abs),
     copyOut: (abs, to, expect) => ws.copyOut(abs, to, expect),
-    swapIn: (abs, bytes, expect, step) => ws.swapIn(abs, bytes, expect, { step }),
+    swapIn: (abs, bytes, expect, step, flight) => ws.swapIn(abs, bytes, expect, { step, flight }),
+    unstage: (left) => ws.unstage(left),
   };
 }
 
@@ -351,6 +363,88 @@ describe("the box's exact-byte jobs give the host's answers (release 9 plan, ste
       });
       return [first, await readFile(at("new/deeper/a.txt"), "utf8"), await readdir(at("new/deeper")), second, await readdir(at("other/inner"))];
     });
+  });
+
+  // Release 9 plan, step 13, with step 10's proposal (a), the user's choice: what a swap tells the restore's record of
+  // it in flight, and the clean-up of what such a record holds.
+  it("tells a swap's record the new file and the folders it may leave, the new file's identity once written, and that it ended", async () => {
+    // A record that keeps what it is told: the new file as its folder and whether its name is a leftover's.
+    const told = () => {
+      const seen: unknown[] = [];
+      const flight: Flight = {
+        started: (staged, made) => seen.push(["started", staged && [path.dirname(staged), LEFTOVER.test(path.basename(staged))], made.map((m) => m.folder)]),
+        wrote: (file) => seen.push(["wrote", file]),
+        ended: () => seen.push(["ended"]),
+      };
+      return { seen, flight };
+    };
+    const got = await same({ "a.txt": "x" }, async ({ store, at }, ws) => {
+      const out: unknown[] = [];
+      const { expect: was } = await lookFile(ws, at("a.txt"));
+      for (const [p, expect] of [["a.txt", was], ["new/deeper/b.txt", {}]] as const) {
+        const t = told();
+        out.push(await ws.swapIn(at(p), await copyOf(store, p.replaceAll("/", "-"), "back"), expect, undefined, t.flight), t.seen);
+      }
+      // A delete leaves nothing behind, so nothing is recorded.
+      const { expect: now } = await lookFile(ws, at("a.txt"));
+      const t = told();
+      out.push(await ws.swapIn(at("a.txt"), undefined, now, undefined, t.flight), t.seen);
+      return out;
+    });
+    const id = expect.stringMatching(/^id\d+$/);
+    expect(got).toEqual([
+      { kind: "done" },
+      [["started", ["<root>", true], []], ["wrote", id], ["ended"]],
+      { kind: "done" },
+      [["started", [path.join("<root>", "new", "deeper"), true], [path.join("<root>", "new"), path.join("<root>", "new", "deeper")]], ["wrote", id], ["ended"]],
+      { kind: "done" },
+      [],
+    ]);
+  });
+
+  it("removes a recorded leftover only by its exact name, no link on the way, and its identity, and the empty folders made", async (ctx) => {
+    const name = "a.txt.tachikoma-restore.4120.9f3c01ab.tmp";
+    const idOf = async (p: string) => {
+      const st = await stat(p, { bigint: true });
+      return `${st.dev}:${st.ino}`;
+    };
+    const got = await same({ "real/x": "" }, async ({ at }, ws) => {
+      const made = async (p: string): Promise<Made> => (await mkdir(at(p)), { folder: at(p), id: await idOf(at(p)) });
+      const out: unknown[] = [];
+      // Its identity recorded: removed, and the folders made, now empty, with it.
+      const m = [await made("one"), await made("one/deeper")];
+      await writeFile(at(`one/deeper/${name}`), "staged");
+      await ws.unstage({ staged: at(`one/deeper/${name}`), file: await idOf(at(`one/deeper/${name}`)), made: m });
+      out.push(existsSync(at("one")));
+      // Another file at that name than the one recorded: kept, and so is the folder holding it.
+      const two = [await made("two")];
+      await writeFile(at(`two/${name}`), "not the one");
+      await ws.unstage({ staged: at(`two/${name}`), file: "1:1", made: two });
+      out.push(await readdir(at("two")));
+      // No identity recorded (Docker stopped before the raw program answered): the exact name alone; a made folder the
+      // user has put a file in stays.
+      const three = [await made("three")];
+      await writeFile(at(`three/${name}`), "staged");
+      await writeFile(at("three/mine.txt"), "the user's");
+      await ws.unstage({ staged: at(`three/${name}`), made: three });
+      out.push(await readdir(at("three")));
+      // A name that is not a leftover's, and a leftover's in another letter case than the one recorded: kept.
+      await mkdir(at("four"));
+      await writeFile(at("four/a.txt"), "the user's");
+      await writeFile(at(`four/${name.toUpperCase()}`), "staged");
+      await ws.unstage({ staged: at("four/a.txt"), made: [] });
+      await ws.unstage({ staged: at(`four/${name}`), made: [] });
+      out.push((await readdir(at("four"))).sort());
+      return out;
+    });
+    expect(got).toEqual([false, [name], ["mine.txt"], [name.toUpperCase(), "a.txt"].sort()]);
+    // A link on the way: nothing behind it is removed.
+    const { root, at } = await project({ [`real/${name}`]: "staged" });
+    await folderLink(ctx, at("real"), at("through"));
+    for (const ws of [new LocalWorkspace(root), new BoxWorkspace("box1", standIn().run, root)]) {
+      await ws.unstage({ staged: at(`through/${name}`), made: [] });
+      expect(await readdir(at("real"))).toEqual([name]);
+    }
   });
 
   it("skips a new file whose bytes are not the ones it was told to expect, and removes it", async () => {

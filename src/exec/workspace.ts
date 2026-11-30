@@ -14,7 +14,9 @@ export interface Match { file: string; line: number; text: string }
 // lines up to search_files' output cap and counts the rest in `beyond`.
 // `look`, `copyOut` and `swapIn` are the exact-byte jobs for file copies and Restore code (release 9 plan, steps 9 and
 // 10): what is at a path, following no link; a file copied out to a new host file; bytes swapped in, or the file
-// deleted, after the last check. local.ts says what each answers; the box's give the same.
+// deleted, after the last check. local.ts says what each answers; the box's give the same. A swap tells `flight` what
+// it may leave behind, for Restore code's record of it, and `unstage` removes what such a record holds, through the
+// place's own workspace (release 9 plan, step 13; step 10's proposal (a), the user's choice).
 export interface Workspace {
   root: string;
   resolve(p: string, opts?: { trusted?: boolean }): Promise<{ abs: string; outside: boolean; shown: string; real?: string; linked?: boolean }>;
@@ -29,5 +31,24 @@ export interface Workspace {
     abs: string,
     bytes: { from: string; sha256: string; mode: number } | undefined,
     expect: { folder?: string; file?: { id: string; sha256: string } },
+    opts?: { flight?: Flight },
   ): Promise<{ kind: "done" } | Skipped>;
+  unstage(left: Left): Promise<void>;
 }
+
+// A folder a swap's walk made, and its identity.
+export type Made = { folder: string; id: string };
+// A swap in flight, told what it may leave if it is cut off before its own clean-up runs (Docker stopping, or the
+// process killed): `started` once it is about to leave something, the new file it names (none for a delete) and the
+// folders it made; `wrote` once the new file is written, with its identity; `ended` once nothing it made is left but
+// what it meant to leave. Only after `started` do the others come.
+export interface Flight {
+  started(staged: string | undefined, made: Made[]): void;
+  wrote(file: string): void;
+  ended(): void;
+}
+// What a record of a swap in flight holds, for its clean-up: the new file (with its identity, once written) and the
+// folders made. `unstage` removes the new file only when its name is a restore leftover's, its folder lists it by that
+// exact name, no link is on the way, and it is the file recorded when an identity is; then the folders, by step 9's
+// rule (newest first, each only while still the one made and empty). Nothing else is touched.
+export type Left = { staged?: string; file?: string; made: Made[] };

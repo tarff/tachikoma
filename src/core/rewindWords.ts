@@ -95,6 +95,9 @@ export const REWIND_WORDS = {
     changedWhileRestored: "it changed while it was being restored",
     safetyCopy: (error: string) => `its safety copy could not be saved (${error})`,
     notWhole: (error: string) => `the copy did not arrive whole (${error})`,
+    // A put-back whose bytes are not the ones its copy was recorded with, where no error names why (release 9 plan,
+    // step 13: the user's words).
+    notWholeNoError: "the copy did not arrive whole",
     replaced: "it was replaced by another file while the question was open",
   },
 };

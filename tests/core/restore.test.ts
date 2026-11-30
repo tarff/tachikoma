@@ -1,0 +1,380 @@
+import { createHash } from "node:crypto";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { symlink } from "node:fs/promises";
+import path from "node:path";
+import { describe, expect, it, type TestContext } from "vitest";
+import { Checkpoints } from "../../src/core/checkpoints.js";
+import { clearLeftovers, IN_FLIGHT, INDEX, type RestoreHooks, restoreCode } from "../../src/core/restore.js";
+import { REWIND_WORDS } from "../../src/core/rewindWords.js";
+import { RESTORES } from "../../src/core/sessions.js";
+import type { Prompt } from "../../src/core/transcript.js";
+import { LocalWorkspace } from "../../src/exec/local.js";
+import type { Workspace } from "../../src/exec/workspace.js";
+import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
+import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { tempDir } from "../helpers.js";
+
+// Release 9 plan, step 13: Restore code, over real files in the test's own folder, the store of copies made as the
+// lead's edits make it (step 12).
+
+const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+const R = REWIND_WORDS.reasons;
+// The new file a swap stages beside its target (step 9, the user's choice of name).
+const LEFTOVER = /^.+\.tachikoma-restore\.\d+\.[0-9a-f]{8}\.tmp$/;
+
+// A project and a session's own folder, both in the test's own folder; the project named by its real place, as the
+// store keys each file by it, so `at` names each key.
+function setup(place = "off", ws?: (root: string) => Workspace) {
+  const top = tempDir("tachi-restore-");
+  const folder = path.join(top, "sessions", "s1");
+  mkdirSync(path.join(top, "project"), { recursive: true });
+  const root = realpathSync.native(path.join(top, "project"));
+  const workspace = ws?.(root) ?? new LocalWorkspace(root);
+  const at = (p: string) => path.join(root, ...p.split("/"));
+  return { top, root, folder, ws: workspace, at, place, store: new Checkpoints(workspace, place) };
+}
+type Setup = ReturnType<typeof setup>;
+
+// A file of the project's own, with its folders.
+function put(s: Setup, p: string, body: string) {
+  mkdirSync(path.dirname(s.at(p)), { recursive: true });
+  writeFileSync(s.at(p), body);
+}
+const text = (s: Setup, p: string) => readFileSync(s.at(p), "utf8");
+
+// The lead's write as step 12 makes it: announced, written, and its fingerprint recorded.
+async function write(s: Setup, n: number, p: string, body: string, store = s.store) {
+  const a = await store.before(s.folder, n, s.at(p));
+  put(s, p, body);
+  store.ended(s.folder, a.change, sha(body));
+}
+
+// `k` prompts typed, each with copies taken in `place`, as the conversation file's reader gives them (Read.accepted).
+const typed = (k: number, place = "off"): Prompt[] => Array.from({ length: k }, (_, i) => ({ n: i + 1, words: `prompt ${i + 1}`, copies: place, at: 2 * i + 1 }));
+
+// Restore code to before prompt `n`, `prompts` having been typed, answering the question with `answer`; what it was
+// asked is kept.
+async function restore(s: Setup, n: number, o: { prompts?: number | Prompt[]; answer?: boolean; hooks?: RestoreHooks; ws?: Workspace; store?: Checkpoints } = {}) {
+  const asked: string[][] = [];
+  const accepted = Array.isArray(o.prompts) ? o.prompts : typed(o.prompts ?? n, s.place);
+  const got = await restoreCode({
+    store: o.store ?? s.store,
+    workspace: o.ws ?? s.ws,
+    folder: s.folder,
+    read: { accepted, incomplete: [] },
+    n,
+    ask: async (names) => (asked.push(names), o.answer ?? true),
+    ...(o.hooks && { hooks: o.hooks }),
+  });
+  return { got, asked };
+}
+
+const rows = (file: string) =>
+  readFileSync(file, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+// The safety copies a restore kept, as its index names them: each file's path and the bytes kept for it.
+const safety = (folder: string) => (existsSync(path.join(folder, INDEX)) ? rows(path.join(folder, INDEX)).map((r) => [r.path, readFileSync(path.join(folder, r.copy as string), "utf8")]) : []);
+const restores = (s: Setup) => (existsSync(path.join(s.folder, RESTORES)) ? readdirSync(path.join(s.folder, RESTORES)) : []);
+const leftovers = (folder: string) => readdirSync(folder).filter((n) => LEFTOVER.test(n));
+const done = <T extends { kind: string }>(got: T) => {
+  if (got.kind !== "done") throw new Error(`expected a restore, got ${JSON.stringify(got)}`);
+  return got as Extract<T, { kind: "done" }>;
+};
+
+// As tests/sandbox/helper.test.ts makes one: a junction on Windows, a symbolic link elsewhere, inside the test's own
+// folder; the test is skipped where none can be made.
+async function folderLink(ctx: TestContext, target: string, link: string): Promise<void> {
+  const made = await symlink(target, link, "junction").then(
+    () => true,
+    (err: NodeJS.ErrnoException) => {
+      if (err.code !== "EPERM" && err.code !== "EACCES") throw err;
+      return false;
+    },
+  );
+  if (!made) ctx.skip("this system cannot make a link here without more rights");
+}
+
+describe("Restore code (release 9 plan, step 13)", () => {
+  it("puts the files two prompts changed back as they were before the first, keeping a safety copy of each", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    put(s, "b.txt", "b0");
+    await write(s, 1, "a.txt", "a1");
+    await write(s, 2, "a.txt", "a2");
+    await write(s, 2, "b.txt", "b2");
+    const { got, asked } = await restore(s, 1, { prompts: 2 });
+    const r = done(got);
+    expect(r).toMatchObject({ put: 2, notPut: [], cannot: [] });
+    expect([text(s, "a.txt"), text(s, "b.txt")]).toEqual(["a0", "b0"]);
+    expect(asked).toEqual([]);
+    expect(r.folder).toBe(path.join(s.folder, RESTORES, r.id));
+    expect(safety(r.folder)).toEqual([
+      [s.at("a.txt"), "a2"],
+      [s.at("b.txt"), "b2"],
+    ]);
+    expect(leftovers(s.root)).toEqual([]);
+  });
+
+  it("deletes a file the lead made, and leaves the folder it made", async () => {
+    const s = setup();
+    await write(s, 1, "made/new.txt", "made");
+    const r = done((await restore(s, 1)).got);
+    expect(r).toMatchObject({ put: 1, notPut: [] });
+    expect(existsSync(s.at("made/new.txt"))).toBe(false);
+    expect(readdirSync(s.at("made"))).toEqual([]);
+    expect(safety(r.folder)).toEqual([[s.at("made/new.txt"), "made"]]);
+  });
+
+  it("asks about a file changed by hand: no changes nothing, yes restores it", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    put(s, "b.txt", "b0");
+    await write(s, 1, "a.txt", "a1");
+    await write(s, 1, "b.txt", "b1");
+    put(s, "b.txt", "by hand");
+    const no = await restore(s, 1, { answer: false });
+    expect(no.asked).toEqual([[s.at("b.txt")]]);
+    expect(no.got).toEqual({ kind: "declined" });
+    expect([text(s, "a.txt"), text(s, "b.txt")]).toEqual(["a1", "by hand"]);
+    expect(restores(s)).toEqual([]);
+    const yes = await restore(s, 1, { answer: true });
+    expect(yes.asked).toEqual([[s.at("b.txt")]]);
+    expect(done(yes.got)).toMatchObject({ put: 2, notPut: [] });
+    expect([text(s, "a.txt"), text(s, "b.txt")]).toEqual(["a0", "b0"]);
+  });
+
+  it("asks about a file whose last fingerprint is not known", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    // Announced and written, but no fingerprint recorded after it, as a write that threw leaves it (assumption 16).
+    await s.store.before(s.folder, 1, s.at("a.txt"));
+    put(s, "a.txt", "a1");
+    const { got, asked } = await restore(s, 1);
+    expect(asked).toEqual([[s.at("a.txt")]]);
+    expect(done(got)).toMatchObject({ put: 1 });
+    expect(text(s, "a.txt")).toBe("a0");
+  });
+
+  it("skips a file changed between the question and its turn, removing its safety copy, and restores the others", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    put(s, "b.txt", "b0");
+    await write(s, 1, "a.txt", "a1");
+    await write(s, 1, "b.txt", "b1");
+    const r = done((await restore(s, 1, { hooks: { between: () => put(s, "b.txt", "by hand") } })).got);
+    expect(r).toMatchObject({ put: 1, notPut: [{ path: s.at("b.txt"), reason: R.changedWhileAsked }] });
+    expect([text(s, "a.txt"), text(s, "b.txt")]).toEqual(["a0", "by hand"]);
+    expect(safety(r.folder)).toEqual([[s.at("a.txt"), "a1"]]);
+    expect(readdirSync(r.folder).sort()).toEqual(["1", IN_FLIGHT, INDEX].sort());
+  });
+
+  it("skips a file changed after its safety copy and before the last check, leaving it as the user made it", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    const r = done((await restore(s, 1, { hooks: { copied: () => put(s, "a.txt", "by hand") } })).got);
+    expect(r).toMatchObject({ put: 0, notPut: [{ path: s.at("a.txt"), reason: R.changedWhileRestored }] });
+    expect(text(s, "a.txt")).toBe("by hand");
+    expect(leftovers(s.root)).toEqual([]);
+  });
+
+  // Rev 3: with the fingerprint the only link between the question and the safety copy, this passes the wrong file.
+  it("skips a file whose folder is replaced, after the question, by another holding a file with the very same bytes", async () => {
+    const s = setup();
+    put(s, "src/a.txt", "a0");
+    await write(s, 1, "src/a.txt", "a1");
+    let standIn = "";
+    const hooks = {
+      begun: () => {
+        renameSync(s.at("src"), s.at("src.old"));
+        put(s, "src/a.txt", "a1");
+        standIn = `${statSync(s.at("src/a.txt")).ino}`;
+      },
+    };
+    const r = done((await restore(s, 1, { hooks })).got);
+    expect(r).toMatchObject({ put: 0, notPut: [{ path: s.at("src/a.txt"), reason: R.folderReplaced }] });
+    expect(safety(r.folder)).toEqual([]);
+    expect(readdirSync(r.folder)).toEqual([]);
+    expect([text(s, "src/a.txt"), `${statSync(s.at("src/a.txt")).ino}`, text(s, "src.old/a.txt")]).toEqual(["a1", standIn, "a1"]);
+  });
+
+  it("skips a file whose safety copy cannot be saved, leaving it untouched", async () => {
+    // Only the restore's safety copy of `failing` fails, as a full disk would make it.
+    class FailsSafety extends LocalWorkspace {
+      failing = "";
+      override async copyOut(abs: string, to: string, expect?: { folder: string; file: string }) {
+        if (abs === this.failing && to.includes(`${path.sep}${RESTORES}${path.sep}`)) throw new Error("disk full");
+        return super.copyOut(abs, to, expect);
+      }
+    }
+    const s = setup("off", (root) => new FailsSafety(root));
+    (s.ws as FailsSafety).failing = s.at("b.txt");
+    put(s, "a.txt", "a0");
+    put(s, "b.txt", "b0");
+    await write(s, 1, "a.txt", "a1");
+    await write(s, 1, "b.txt", "b1");
+    const r = done((await restore(s, 1)).got);
+    expect(r).toMatchObject({ put: 1, notPut: [{ path: s.at("b.txt"), reason: R.safetyCopy("disk full") }] });
+    expect([text(s, "a.txt"), text(s, "b.txt")]).toEqual(["a0", "b1"]);
+  });
+
+  it("leaves the original whole and its safety copy there when the write fails", async () => {
+    // The rename refused after the last check, as a locked file refuses it.
+    class FailsWrite extends LocalWorkspace {
+      override swapIn(...[abs, bytes, expect, opts]: Parameters<LocalWorkspace["swapIn"]>) {
+        const step = async (at: "staged" | "checked") => {
+          if (at === "checked") throw Object.assign(new Error("EBUSY: resource busy or locked, rename"), { code: "EBUSY" });
+        };
+        return super.swapIn(abs, bytes, expect, { ...opts, step });
+      }
+    }
+    const s = setup("off", (root) => new FailsWrite(root));
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    const r = done((await restore(s, 1)).got);
+    expect(r).toMatchObject({ put: 0, notPut: [{ path: s.at("a.txt"), reason: "EBUSY: resource busy or locked, rename" }] });
+    expect(text(s, "a.txt")).toBe("a1");
+    expect(safety(r.folder)).toEqual([[s.at("a.txt"), "a1"]]);
+    expect(leftovers(s.root)).toEqual([]);
+  });
+
+  it("skips a junction at the file, a junction on the way, one swapped in after the question, and a hard link, naming each link's place", async (ctx) => {
+    const s = setup();
+    for (const p of ["j.txt", "sub/b.txt", "late/d.txt", "c.txt"]) put(s, p, "0");
+    for (const p of ["j.txt", "sub/b.txt", "late/d.txt", "c.txt"]) await write(s, 1, p, "1");
+    unlinkSync(s.at("j.txt"));
+    mkdirSync(s.at("jt"));
+    await folderLink(ctx, s.at("jt"), s.at("j.txt"));
+    renameSync(s.at("sub"), s.at("subreal"));
+    await folderLink(ctx, s.at("subreal"), s.at("sub"));
+    linkSync(s.at("c.txt"), s.at("c2.txt"));
+    const hooks = {
+      begun: async () => {
+        renameSync(s.at("late"), s.at("latereal"));
+        await folderLink(ctx, s.at("latereal"), s.at("late"));
+      },
+    };
+    const { got, asked } = await restore(s, 1, { hooks });
+    expect(asked).toEqual([]);
+    expect(done(got)).toMatchObject({
+      put: 0,
+      notPut: [
+        { path: s.at("j.txt"), reason: R.link, at: s.at("j.txt") },
+        { path: s.at("sub/b.txt"), reason: R.link, at: s.at("sub") },
+        { path: s.at("c.txt"), reason: R.hardLink },
+        { path: s.at("late/d.txt"), reason: R.link, at: s.at("late") },
+      ],
+    });
+    expect([text(s, "subreal/b.txt"), text(s, "latereal/d.txt"), text(s, "c.txt")]).toEqual(["1", "1", "1"]);
+  });
+
+  it("names a file whose first copy could not be kept, and never puts back a later prompt's copy in its place", async () => {
+    // The store's first copy fails, as a full disk would make it; the later ones are made.
+    class FailingOnce extends LocalWorkspace {
+      failed = false;
+      override async copyOut(abs: string, to: string, expect?: { folder: string; file: string }) {
+        if (this.failed) return super.copyOut(abs, to, expect);
+        this.failed = true;
+        throw new Error("disk full");
+      }
+    }
+    const s = setup("off", (root) => new FailingOnce(root));
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    await write(s, 2, "a.txt", "a2");
+    const one = done((await restore(s, 1, { prompts: 2 })).got);
+    expect(one).toMatchObject({ put: 0, notPut: [], cannot: [s.at("a.txt")] });
+    expect(text(s, "a.txt")).toBe("a2");
+    expect(done((await restore(s, 2)).got)).toMatchObject({ put: 1, cannot: [] });
+    expect(text(s, "a.txt")).toBe("a1");
+  });
+
+  it("skips a file whose copy no longer holds the bytes it was recorded with, saying the copy did not arrive whole", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    const [kept] = s.store.open(s.folder, { accepted: typed(1), incomplete: [] }).list(1);
+    writeFileSync((kept!.put as { from: string }).from, "damaged");
+    const r = done((await restore(s, 1)).got);
+    expect(r).toMatchObject({ put: 0, notPut: [{ path: s.at("a.txt"), reason: R.notWholeNoError }] });
+    expect(text(s, "a.txt")).toBe("a1");
+    expect(leftovers(s.root)).toEqual([]);
+  });
+
+  it("asks nothing at a second restore straight after the first", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    put(s, "a.txt", "by hand");
+    expect((await restore(s, 1)).asked).toEqual([[s.at("a.txt")]]);
+    const again = await restore(s, 1);
+    expect(again.asked).toEqual([]);
+    expect(done(again.got)).toMatchObject({ put: 1, notPut: [] });
+    expect(text(s, "a.txt")).toBe("a0");
+  });
+
+  it("refuses a prompt too old, or one with a gap after it, saying why and touching nothing", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    expect((await restore(s, 1, { prompts: 101 })).got).toEqual({ kind: "refused", refusal: { why: "old" } });
+    const gap = typed(2).map((p) => (p.n === 2 ? { n: 2, words: p.words, at: p.at } : p));
+    expect((await restore(s, 1, { prompts: gap })).got).toEqual({ kind: "refused", refusal: { why: "gaps" } });
+    expect(text(s, "a.txt")).toBe("a1");
+    expect(restores(s)).toEqual([]);
+  });
+});
+
+// Release 9 plan, step 13, with step 10's proposal (a), the user's choice: a record of each put-back in flight in the
+// restore's folder, so leftovers a stopped Docker could not remove are removed by the next Restore code in that place.
+describe("Restore code's record of a put-back in flight", () => {
+  // The host's Node in Docker's place (as tests/sandbox/boxBytes.test.ts's): each call into the box runs what follows
+  // the wrapper's "_" as `node -e`. `stops`: Docker gone from the helper call of that operation on.
+  const standIn = (stops?: string): DockerRun => {
+    let gone = false;
+    return async (args, o = {}) => {
+      if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
+      if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
+      if (o.input && JSON.parse(o.input.toString("utf8")).request.op === stops) gone = true;
+      if (gone) return "missing";
+      return launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], o);
+    };
+  };
+
+  it("keeps the record when Docker stops before the finish, and the next Restore code in that place removes exactly its leftovers", async () => {
+    const s = setup("live", (root) => new BoxWorkspace("box1", standIn(), root));
+    put(s, "d/deeper/a.txt", "a0");
+    await write(s, 1, "d/deeper/a.txt", "a1");
+    // The user removes the folder, so putting the file back makes it again.
+    rmSync(s.at("d"), { recursive: true });
+    const stopped = new BoxWorkspace("box1", standIn("swapEnd"), s.root);
+    const r = done((await restore(s, 1, { ws: stopped })).got);
+    expect(r).toMatchObject({ put: 0, notPut: [{ path: s.at("d/deeper/a.txt"), reason: expect.stringMatching(/^The sandbox stopped working: /) }] });
+    const left = leftovers(s.at("d/deeper"));
+    expect(left).toHaveLength(1);
+    const flight = path.join(r.folder, IN_FLIGHT);
+    expect(rows(flight).map((x) => x.t)).toEqual(["start", "wrote"]);
+    // A leftover-style name no record holds, which must stay.
+    put(s, "keep/b.txt.tachikoma-restore.1.0123abcd.tmp", "not ours");
+    // Another place's clean-up leaves the record and the leftovers.
+    await clearLeftovers(s.folder, "copy other", new BoxWorkspace("box1", standIn(), s.root));
+    expect([leftovers(s.at("d/deeper")), rows(flight).length]).toEqual([left, 2]);
+    // The next Restore code in the same place, with Docker back.
+    put(s, "e.txt", "e0");
+    await write(s, 2, "e.txt", "e1");
+    expect(done((await restore(s, 2, { ws: new BoxWorkspace("box1", standIn(), s.root) })).got)).toMatchObject({ put: 1 });
+    expect(existsSync(s.at("d"))).toBe(false);
+    expect(readdirSync(s.at("keep"))).toEqual(["b.txt.tachikoma-restore.1.0123abcd.tmp"]);
+    expect(rows(flight).map((x) => x.t)).toEqual(["start", "wrote", "end"]);
+  });
+
+  it("closes the record of each put-back that ended, so the next restore has nothing to remove", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    const r = done((await restore(s, 1)).got);
+    expect(rows(path.join(r.folder, IN_FLIGHT)).map((x) => x.t)).toEqual(["start", "wrote", "end"]);
+  });
+});

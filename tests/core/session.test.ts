@@ -13,7 +13,7 @@ import type { InstructionFile } from "../../src/core/instructions.js";
 import { type Ask, Declined, type Judge, PermissionGate } from "../../src/core/permissions.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { type Conversation, Session, truncateLeaving, UNSAVED } from "../../src/core/session.js";
-import { CHECKPOINTS, copySession, INCOMPLETE } from "../../src/core/sessions.js";
+import { CHECKPOINTS, copySession, INCOMPLETE, RESTORES } from "../../src/core/sessions.js";
 import { localDate, setupNote, type Told } from "../../src/core/setup.js";
 import { CANCELLED, INSTRUCTIONS, LATER_PART, STILL_TOO_BIG } from "../../src/core/shorten.js";
 import { Stats } from "../../src/core/stats.js";
@@ -1372,6 +1372,54 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
         reason: c.transcript.failed,
         cause: "unsaved",
       });
+    });
+
+    // Release 9 plan, step 13: Restore code, through the session's store and workspace, between turns.
+    it("restores code through its store and workspace, asking about a file changed by hand, and holds its busy guard while the question is open", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")]);
+      await c.session.send("go");
+      writeFileSync(c.a, "by hand");
+      const tries: Promise<string>[] = [];
+      const asked: string[][] = [];
+      const outcome = (p: Promise<unknown>) => p.then(() => "ran", (err: Error) => err.message);
+      const got = await c.session.restoreCode(1, async (names) => {
+        asked.push(names);
+        tries.push(outcome(c.session.send("in the middle")), outcome(c.session.compact("")));
+        return true;
+      });
+      expect(asked).toEqual([[realpathSync.native(c.a)]]);
+      expect(got).toMatchObject({ kind: "done", put: 1, notPut: [], cannot: [] });
+      expect(readFileSync(c.a, "utf8")).toBe("old");
+      expect(await Promise.all(tries)).toEqual(Array(2).fill("A turn is already running"));
+      // Restore code alone writes nothing into the conversation file (assumption 5).
+      expect(lines(c.p.file).map((l) => l.t)).not.toContain("rewound");
+    });
+
+    it("refuses to restore code while a turn runs, leaving the turn and the files as they are", async () => {
+      const lead = new Held("fake:a");
+      const c = await copying([], { more: { lead } });
+      const turn = c.session.send("hi");
+      await sleep(20);
+      await expect(c.session.restoreCode(1, async () => true)).rejects.toThrow("A turn is already running");
+      lead.answer("ok");
+      await turn;
+      expect(readFileSync(c.a, "utf8")).toBe("old");
+    });
+
+    it("says why code cannot be restored when the conversation file cannot be read, touching nothing", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")]);
+      await c.session.send("go");
+      writeFileSync(c.p.file, "not a session\n");
+      expect(await c.session.restoreCode(1, async () => true)).toEqual({
+        kind: "unread",
+        problem: `${c.p.file} could not be read as a session (its first line is missing or damaged).`,
+      });
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+    });
+
+    it("names what a session with no store of copies lacks when asked to restore code", async () => {
+      const c = await copying([], { more: { checkpoints: undefined } });
+      await expect(c.session.restoreCode(1, async () => true)).rejects.toThrow(/^Session\.restoreCode needs the store of file copies and a saved session$/);
     });
   });
 });
@@ -7424,5 +7472,23 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
     expect(() => session.rewind(1)).toThrow(line);
     expect([lead.seen.length, errors.length]).toEqual([2, 1]);
     expect(savedLines(t).filter((l) => l.t === "rewound")).toHaveLength(1);
+  });
+
+  // Release 9 plan, step 13; design, "Files follow time, not the conversation".
+  it("undoes the turns a conversation rewind took away when code is then restored to an earlier prompt", async () => {
+    const { t, dir, id } = saving();
+    const ctx = await tempContext();
+    const a = path.join(ctx.root, "a.txt");
+    writeFileSync(a, "zero");
+    const writes = ["one", "two", "three", "four"].flatMap((w, i) => [callTool(`c${i}`, "write_file", { path: "a.txt", content: w }), reply("done")]);
+    const session = new Session({ lead: new FakeProvider("a", [...writes, reply("Five.")]), tools: [writeFileTool], system: "t", ctx, bus: new Bus(), id,
+      transcript: t, rewinding: rereads(), copies: "off", checkpoints: new Checkpoints(ctx.workspace, "off") });
+    for (const words of ["one", "two", "three", "four"]) await session.send(words);
+    expect(session.rewind(3)).toBe("done");
+    await session.send("five");
+    expect(readFileSync(a, "utf8")).toBe("four");
+    expect(await session.restoreCode(3, async () => true)).toMatchObject({ kind: "done", put: 1, notPut: [] });
+    expect(readFileSync(a, "utf8")).toBe("two");
+    expect(existsSync(path.join(dir, id, RESTORES))).toBe(true);
   });
 });

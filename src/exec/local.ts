@@ -10,7 +10,7 @@ import { gitBranch } from "../tui/git.js";
 import { commandEnv, system32 } from "./env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "./executor.js";
 import { CommandLog } from "./log.js";
-import type { Match, Workspace } from "./workspace.js";
+import type { Flight, Left, Made, Match, Workspace } from "./workspace.js";
 
 export function shellFor(platform: NodeJS.Platform = process.platform): { name: string; argv: (command: string) => string[] } {
   if (platform === "win32") {
@@ -257,32 +257,38 @@ export class LocalWorkspace implements Workspace {
   // look found no folder there, so the one there now is taken, still walked. Any failed check removes the new file and
   // skips; the target is left whole, and the folders this job made are removed again, newest first, each only while it
   // is still the one made and empty (step 9's review). A source that cannot be read rejects, nothing made. `step` is a
-  // test's, called after staging and after the last check, as apply.ts's is.
+  // test's, called after staging and after the last check, as apply.ts's is. `flight` is told what the swap may leave
+  // (workspace.ts), so a process killed part way leaves a record of it (release 9 plan, step 13).
   async swapIn(
     given: string,
     bytes: { from: string; sha256: string; mode: number } | undefined,
     expect: { folder?: string; file?: { id: string; sha256: string } },
-    step?: (at: "staged" | "checked") => void | Promise<void>,
+    opts: { step?: (at: "staged" | "checked") => void | Promise<void>; flight?: Flight } = {},
   ): Promise<{ kind: "done" } | Skipped> {
+    const { step } = opts;
     const abs = path.resolve(given);
     const source = bytes ? await open(bytes.from, "r") : undefined;
     let staged: string | undefined;
     const made: Made[] = [];
     let done = false;
+    let flight: Flight | undefined;
     try {
       const first = await walk(this.root, abs, bytes !== undefined && expect.folder === undefined ? made : undefined);
       const was = await judge(first, expect, undefined, false);
       if (was.kind === "skipped") return was;
       if (bytes && first.kind === "here") {
         const mode = was.mode ?? bytes.mode;
-        const name = leftover(first.name);
-        const out = await open(path.join(first.folder, name), "wx", windows ? undefined : mode);
-        staged = path.join(first.folder, name);
+        const name = path.join(first.folder, leftover(first.name));
+        flight = opts.flight;
+        flight?.started(name, made);
+        const out = await open(name, "wx", windows ? undefined : mode);
+        staged = name;
         let sha256: string;
         try {
           sha256 = await streamed(source!, out);
           if (!windows) await out.chmod(mode);
           await out.sync();
+          flight?.wrote(id(await out.stat({ bigint: true })));
         } finally {
           await out.close();
         }
@@ -302,11 +308,30 @@ export class LocalWorkspace implements Workspace {
       done = true;
       return { kind: "done" };
     } finally {
-      // Only the new file made above, by its name; a failure to remove it must not hide the one that got here.
-      if (staged) await unlink(staged).catch(() => undefined);
+      // Only the new file made above, by its name; a failure to remove it must not hide the one that got here, and
+      // keeps the swap's record open.
+      const left = staged !== undefined && (await unlink(staged).then(() => false, () => true));
       if (!done) await unmake(made);
       await source?.close();
+      if (!left) flight?.ended();
     }
+  }
+
+  // What a record of a swap in flight holds removed (workspace.ts, Left): the new file only by its exact name as its
+  // folder lists it, a restore leftover's, walked to with no link on the way, and the very file recorded when an
+  // identity is; then the folders made, by unmake's rule (release 9 plan, step 13; step 10's proposal (a)).
+  async unstage(left: Left): Promise<void> {
+    if (left.staged !== undefined) {
+      const abs = path.resolve(left.staged);
+      const name = path.basename(abs);
+      const w = await walk(this.root, abs);
+      if (LEFTOVER.test(name) && w.kind === "here" && w.entry === "file" && w.name === name) {
+        const file = path.join(w.folder, w.name);
+        const st = await lstat(file, { bigint: true }).catch(gone);
+        if (st?.isFile() && (left.file === undefined || id(st) === left.file)) await unlink(file).catch(gone);
+      }
+    }
+    await unmake(left.made);
   }
 }
 
@@ -328,6 +353,8 @@ const windows = process.platform === "win32";
 // The new file a swap stages beside its target, named as apply.ts names its own, marked as Tachikoma's restore
 // leftover (step 9, the user's choice of name).
 const leftover = (name: string) => `${name}.tachikoma-restore.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+// A name `leftover` gives, and only such a one, for the clean-up (unstage).
+const LEFTOVER = /^.+\.tachikoma-restore\.\d+\.[0-9a-f]{8}\.tmp$/;
 
 const id = (st: BigIntStats) => `${st.dev}:${st.ino}`;
 const idOf = async (p: string) => id(await stat(p, { bigint: true }));
@@ -336,8 +363,6 @@ const idOf = async (p: string) => id(await stat(p, { bigint: true }));
 const realOf = (folder: string, abs: string) => path.join(realpathSync.native(folder), path.relative(folder, abs));
 
 type Entry = "file" | "folder" | "link" | "other";
-// A folder a swap's walk made, and its identity.
-type Made = { folder: string; id: string };
 // What a walk finds. `missing`: a folder on the way is not there, `folder` the first one, whose own folder is, and
 // `path` the whole path with each part found named as its folder lists it. `here`: the file's own folder, with no link
 // on its way, the file's name as that folder lists it, and what its entry for the file is, none when there is none.

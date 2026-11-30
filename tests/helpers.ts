@@ -123,6 +123,8 @@ export function fakeWorkspace(root: string, files: Record<string, string> = {}) 
       else delete files[abs];
       return { kind: "done" };
     },
+    // The clean-up of a swap in flight (release 9 plan, step 13): only its call is kept.
+    unstage: async (left) => void calls.push(`unstage${left.staged ? ` ${left.staged}` : ""}`),
   };
   const seen = (abs: string) => {
     const f = files[abs];

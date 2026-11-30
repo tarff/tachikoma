@@ -70,6 +70,7 @@ function workspace(files: Record<string, string>): Workspace {
     look: no,
     copyOut: no,
     swapIn: no,
+    unstage: no,
   };
 }
 

@@ -38,6 +38,7 @@ export type Request = { root: string } & (
   | { op: "swapStart"; path: string; bytes?: { mode: number }; expect: Expect }
   | { op: "swapEnd"; path: string; expect: Expect; folder?: string; staged?: { path: string; file: string; sha256: string }; mode?: number; made: Made[] }
   | { op: "swapDrop"; staged?: string; made: Made[] }
+  | { op: "unstage"; staged?: string; file?: string; made: Made[] }
 );
 
 // What a copy out's check gives when the file is there to copy: the host's answer (local.ts's Seen) but for the
@@ -140,6 +141,7 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     throw err;
   };
   const leftover = (name: string) => `${name}.tachikoma-restore.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const LEFTOVER = /^.+\.tachikoma-restore\.\d+\.[0-9a-f]{8}\.tmp$/; // a name leftover gives, for unstage
   // local.ts's entryOf: a name not listed exactly, where something is there, is the one listed entry that is that same
   // thing, by lstat's identity, named as the folder lists it (step 11's review, round 2); else "other", never nothing.
   const entryOf = async (folder: string, name: string): Promise<{ entry: Entry; name: string } | undefined> => {
@@ -446,5 +448,25 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
         await unmake(request.made);
         return null;
       })();
+    // local.ts's unstage: what a record of a swap in flight holds removed, the new file only by its exact name as its
+    // folder lists it, a leftover's, with no link on the way, and the very file recorded when an identity is; then the
+    // folders made (release 9 plan, step 13; step 10's proposal (a)).
+    case "unstage": {
+      const { staged, file } = request;
+      return (async () => {
+        if (staged !== undefined) {
+          const abs = path.resolve(staged);
+          const name = path.basename(abs);
+          const w = await walkTo(abs);
+          if (LEFTOVER.test(name) && w.kind === "here" && w.entry === "file" && w.name === name) {
+            const at = path.join(w.folder, w.name);
+            const st = await fsp.lstat(at, { bigint: true }).catch(gone);
+            if (st?.isFile() && (file === undefined || id(st) === file)) await fsp.unlink(at).catch(gone);
+          }
+        }
+        await unmake(request.made);
+        return null;
+      })();
+    }
   }
 }

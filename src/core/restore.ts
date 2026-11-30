@@ -1,0 +1,315 @@
+// Restore code (release 9 design, "How files are kept and put back"; plan, step 13): the files the lead changed from a
+// prompt on put back as they were just before it, from the store of copies (checkpoints.ts), through the session's
+// workspace, so the box's files are never opened on the host (release 7 design). First the check: each file is looked
+// at, following no link, and one question lists those not as the lead last left them. Then each file in the design's
+// order (review point 9): its bytes copied once into the restore's own folder, the copy told the file and folder the
+// question saw (rev 3), the copy's fingerprint the question's; then the swap, told the same, which stages, checks last
+// and writes. The answer is data, its reasons section 3's words; the window says the lines (step 19).
+//
+// Each swap tells a record in the restore's folder what it may leave if Docker stops, or the process is killed, before
+// its own clean-up runs; the next Restore code in the same place removes exactly what such a record holds, through that
+// place's workspace (step 10's proposal (a), the user's choice). A session never restored again in that place keeps
+// its leftovers, a known limit.
+
+import { randomUUID } from "node:crypto";
+import { closeSync, type Dirent, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, unlinkSync, writeSync } from "node:fs";
+import path from "node:path";
+import type { Looked, Seen, Skipped } from "../exec/local.js";
+import type { Flight, Left, Made, Workspace } from "../exec/workspace.js";
+import type { Checkpoints, Last, PutBack, Refusal } from "./checkpoints.js";
+import { REWIND_WORDS } from "./rewindWords.js";
+import { RESTORES } from "./sessions.js";
+import type { Read } from "./transcript.js";
+import { errorText } from "./types.js";
+
+// In a restore's folder, `restores\<id>`: beside each safety copy (named 1, 2, ... in the restore's order) its file's
+// path, one JSON row each, so a restore picked by mistake can be undone by hand (design, "A safety copy"); and the
+// record of each swap in flight.
+export const INDEX = "files.jsonl";
+export const IN_FLIGHT = "in-flight.jsonl";
+
+const R = REWIND_WORDS.reasons;
+
+// A file not put back, with section 3's reason; `at`, for a link, the link's place, which the line names: a link on the
+// way and a link at the file both say "it is a link" (step 9's review, the user's choice).
+export type NotPut = { path: string; reason: string; at?: string };
+// A file to put back, with what to put there and what the look at the question saw.
+interface Target {
+  path: string;
+  put: Exclude<PutBack["put"], "cannot">;
+  seen: Seen;
+}
+// The check before the question: the files to put back; those of them not as the lead last left them, for the
+// question; those set aside at the look; and those whose first copy could not be kept, which nothing stands in for.
+export interface Checked {
+  files: Target[];
+  changed: string[];
+  notPut: NotPut[];
+  cannot: string[];
+}
+// The restore's id and its own folder, made before any file is touched; `failed`, why the folder could not be made,
+// which leaves each file that needs a safety copy untouched.
+export interface Begun {
+  id: string;
+  folder: string;
+  failed?: string;
+}
+// Tests' hooks: after the folder is made and before the first safety copy; after a file's safety copy and before its
+// swap; between one file and the next.
+export interface RestoreHooks {
+  begun?(): unknown;
+  copied?(file: string): unknown;
+  between?(file: string): unknown;
+}
+// How many files were put back, each not put back with its reason, those that cannot be, and the safety folder.
+export interface Restored {
+  id: string;
+  folder: string;
+  put: number;
+  notPut: NotPut[];
+  cannot: string[];
+}
+export type Outcome = { kind: "refused"; refusal: Refusal } | { kind: "declined" } | ({ kind: "done" } & Restored);
+
+// The whole of Restore code to before prompt `n` (plan, step 13): leftovers of earlier swaps in this place removed;
+// the store's refusal, if any, and nothing done; the check, and its question when a file is not as the lead left it,
+// a no changing nothing; then the restore's folder and the files.
+export async function restoreCode(o: {
+  store: Checkpoints;
+  workspace: Workspace;
+  folder: string;
+  read: Pick<Read, "accepted" | "incomplete">;
+  n: number;
+  ask: (names: [string, ...string[]]) => Promise<boolean>;
+  hooks?: RestoreHooks;
+}): Promise<Outcome> {
+  await clearLeftovers(o.folder, o.store.place, o.workspace);
+  const checked = await check(o.store, o.workspace, o.folder, o.read, o.n);
+  if ("refused" in checked) return { kind: "refused", refusal: checked.refused };
+  const [first, ...rest] = checked.changed;
+  if (first !== undefined && !(await o.ask([first, ...rest]))) return { kind: "declined" };
+  return { kind: "done", ...(await putBack(o.store, o.workspace, o.folder, checked, begin(o.folder), o.hooks)) };
+}
+
+// The check first (plan, step 13, parts 1 to 3): the store's refusal; else the restore list, each file looked at and
+// what the look saw kept for the rest of the restore. A link, something not a plain file and a file with another name
+// are set aside here, as is one the look fails on; those whose fingerprint is not the one the lead left, or not known,
+// are the question's.
+export async function check(
+  store: Checkpoints,
+  workspace: Workspace,
+  folder: string,
+  read: Pick<Read, "accepted" | "incomplete">,
+  n: number,
+): Promise<{ refused: Refusal } | Checked> {
+  const kept = store.open(folder, read);
+  const refused = kept.refused(n);
+  if (refused) return { refused };
+  const checked: Checked = { files: [], changed: [], notPut: [], cannot: [] };
+  for (const f of kept.list(n)) {
+    if (f.put === "cannot") {
+      checked.cannot.push(f.path);
+      continue;
+    }
+    let seen: Looked;
+    try {
+      seen = await workspace.look(f.path);
+    } catch (err) {
+      checked.notPut.push({ path: f.path, reason: errorText(err) });
+      continue;
+    }
+    if (seen.kind !== "file" && seen.kind !== "absent") {
+      checked.notPut.push(skipped(f.path, { kind: "skipped", why: seen.kind, at: seen.at }, "swap"));
+      continue;
+    }
+    if (seen.kind === "file" && seen.names > 1) {
+      checked.notPut.push({ path: f.path, reason: R.hardLink });
+      continue;
+    }
+    checked.files.push({ path: f.path, put: f.put, seen });
+    if (!asLeft(f.last, seen)) checked.changed.push(f.path);
+  }
+  return checked;
+}
+
+// Part 4: the restore's id and folder.
+export function begin(folder: string): Begun {
+  const id = randomUUID();
+  const dir = path.join(folder, RESTORES, id);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return { id, folder: dir };
+  } catch (err) {
+    return { id, folder: dir, failed: errorText(err) };
+  }
+}
+
+// Parts 5 to 7: each file in turn, one that fails not stopping the others; then the store told the new state of each
+// put back, so the next check compares against it. A state that cannot be recorded leaves the lead's: the next restore
+// then asks about those files, which is the safe side.
+export async function putBack(
+  store: Checkpoints,
+  workspace: Workspace,
+  folder: string,
+  checked: Checked,
+  begun: Begun,
+  hooks: RestoreHooks = {},
+): Promise<Restored> {
+  const notPut = [...checked.notPut];
+  const now: { path: string; sha256: string | null }[] = [];
+  await hooks.begun?.();
+  for (const [k, f] of checked.files.entries()) {
+    if (k > 0) await hooks.between?.(f.path);
+    const failed = await one(workspace, begun, k + 1, f, store.place, hooks);
+    if (failed) notPut.push(failed);
+    else now.push({ path: f.path, sha256: f.put === "delete" ? null : f.put.sha256 });
+  }
+  store.restored(folder, now);
+  return { id: begun.id, folder: begun.folder, put: now.length, notPut, cannot: checked.cannot };
+}
+
+// One file (review point 9): a file there has its bytes copied once into the restore's folder as `k`, told to expect
+// the file and folder the question saw, and kept only if its fingerprint is the question's, its path then noted beside
+// it; then the swap, told the same, stages, checks last and writes, or deletes. A file absent at the question needs no
+// safety copy, and is put back only while still absent. Undefined when put back.
+async function one(workspace: Workspace, begun: Begun, k: number, f: Target, place: string, hooks: RestoreHooks): Promise<NotPut | undefined> {
+  const { seen } = f;
+  if (seen.kind === "file") {
+    if (begun.failed !== undefined) return { path: f.path, reason: R.safetyCopy(begun.failed) };
+    const copy = path.join(begun.folder, String(k));
+    let got: Seen | Skipped;
+    try {
+      got = await workspace.copyOut(f.path, copy, { folder: seen.folder, file: seen.file });
+    } catch (err) {
+      return { path: f.path, reason: R.safetyCopy(errorText(err)) };
+    }
+    if (got.kind === "skipped") return skipped(f.path, got, "copy");
+    if (got.kind === "absent" || got.sha256 !== seen.sha256) {
+      drop(copy);
+      return { path: f.path, reason: R.changedWhileAsked };
+    }
+    const noted = append(path.join(begun.folder, INDEX), { copy: String(k), path: f.path, sha256: got.sha256 });
+    if (noted !== null) {
+      drop(copy);
+      return { path: f.path, reason: R.safetyCopy(noted) };
+    }
+    await hooks.copied?.(f.path);
+  }
+  const bytes = f.put === "delete" ? undefined : f.put;
+  const expect = seen.kind === "file" ? { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } } : { ...(seen.folder !== undefined && { folder: seen.folder }) };
+  try {
+    const done = await workspace.swapIn(f.path, bytes, expect, { flight: flight(path.join(begun.folder, IN_FLIGHT), k, place) });
+    return done.kind === "done" ? undefined : skipped(f.path, done, "swap");
+  } catch (err) {
+    return { path: f.path, reason: errorText(err) };
+  }
+}
+
+// Whether a file is as the lead, or a restore, last left it (assumption 16: a fingerprint not known never is).
+const asLeft = (last: Last, seen: Seen) => (seen.kind === "file" ? typeof last === "object" && last.sha256 === seen.sha256 : last === "absent");
+
+// Section 3's reason for a file a job skipped. Another file at the path is "replaced while the question was open" when
+// the safety copy finds it, else, as a change found at the swap's checks, "changed while it was being restored".
+function skipped(file: string, s: Skipped, at: "copy" | "swap"): NotPut {
+  const reason = {
+    link: R.link,
+    other: R.notPlain,
+    names: R.hardLink,
+    folder: R.folderReplaced,
+    replaced: at === "copy" ? R.replaced : R.changedWhileRestored,
+    changed: R.changedWhileRestored,
+    // The new file's bytes not those its copy was recorded with: the copy damaged, or a box transfer cut short.
+    staged: R.notWholeNoError,
+  }[s.why];
+  return { path: file, reason, ...(s.why === "link" && s.at !== undefined && { at: s.at }) };
+}
+
+// The record of swap `key` in flight, in `place`: its start, the new file's identity, and its end (workspace.ts,
+// Flight), a row each; one that cannot be written leaves no record, and the gap is as it was before the record.
+function flight(file: string, key: number, place: string): Flight {
+  return {
+    started: (staged, made) => void append(file, { t: "start", key, place, ...(staged !== undefined && { staged }), made }),
+    wrote: (id) => void append(file, { t: "wrote", key, file: id }),
+    ended: () => void append(file, { t: "end", key }),
+  };
+}
+
+// The leftovers of the session's swaps still in flight in `place` removed, through that place's workspace, each record
+// then closed; one the workspace cannot reach now (the box stopped) stays for a later run, as does another place's.
+// Step 15's opening of an interrupted restore calls this too.
+export async function clearLeftovers(folder: string, place: string, workspace: Workspace): Promise<void> {
+  const top = path.join(folder, RESTORES);
+  let found: Dirent[];
+  try {
+    found = readdirSync(top, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const d of found) {
+    if (!d.isDirectory()) continue;
+    const file = path.join(top, d.name, IN_FLIGHT);
+    for (const [key, left] of inFlight(file, place)) {
+      try {
+        await workspace.unstage(left);
+      } catch {
+        continue;
+      }
+      append(file, { t: "end", key });
+    }
+  }
+}
+
+// The swaps a record holds as started in `place` with no end after, each with what it may have left; a torn or
+// damaged row skipped.
+function inFlight(file: string, place: string): Map<number, Left> {
+  const open = new Map<number, Left>();
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return open;
+  }
+  const made = (v: unknown): v is Made[] =>
+    Array.isArray(v) && v.every((m: Record<string, unknown> | null) => typeof m === "object" && m !== null && typeof m.folder === "string" && typeof m.id === "string");
+  for (const line of text.split("\n")) {
+    let r: Record<string, unknown> | null;
+    try {
+      r = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof r !== "object" || r === null || !Number.isSafeInteger(r.key)) continue;
+    const key = r.key as number;
+    if (r.t === "start" && r.place === place && (r.staged === undefined || typeof r.staged === "string") && made(r.made)) {
+      open.set(key, { ...(typeof r.staged === "string" && { staged: r.staged }), made: r.made });
+    } else if (r.t === "wrote" && typeof r.file === "string" && open.has(key)) open.get(key)!.file = r.file;
+    else if (r.t === "end") open.delete(key);
+  }
+  return open;
+}
+
+// One row appended, a tail that does not end in a line break given one first, as the list of copies' rows are
+// (checkpoints.ts), so a torn row stays one skipped line. Answers the error, or null.
+function append(file: string, row: object): string | null {
+  try {
+    const fd = openSync(file, "a+", 0o600);
+    try {
+      const { size } = fstatSync(fd);
+      const last = Buffer.alloc(1);
+      if (size) readSync(fd, last, 0, 1, size - 1);
+      writeSync(fd, `${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    return null;
+  } catch (err) {
+    return errorText(err);
+  }
+}
+
+// A safety copy of this restore's own, by its exact name.
+function drop(file: string): void {
+  try {
+    unlinkSync(file);
+  } catch {}
+}

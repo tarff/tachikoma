@@ -23,6 +23,7 @@ import { type Checkpoints, LIST } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
 import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
+import { type Outcome, restoreCode as putCodeBack } from "./restore.js";
 import { REWIND_WORDS } from "./rewindWords.js";
 import { CHECKPOINTS } from "./sessions.js";
 import { dueNotes, isSetupNote, localDate, type Told, toldAfter } from "./setup.js";
@@ -756,6 +757,27 @@ export class Session {
       const k = this.numbers.indexOf(n);
       if (k >= 0) this.opts.memory?.drop?.(this.id, this.numbers.slice(k));
       return this.#takeBack(t, reads);
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  // Restore code: the files the lead changed from prompt `n` on put back as they were before it (release 9 design;
+  // plan, step 13; restore.ts), between turns, as a rewind is, holding the session busy while it works and while its
+  // question is open. `ask` is the window's yes/no question, given the files not as the lead last left them. It writes nothing
+  // into the conversation file (assumption 5); whether code can be restored to `n` is judged on that file read afresh,
+  // and "unread" says why it could not be read.
+  async restoreCode(n: number, ask: (names: [string, ...string[]]) => Promise<boolean>): Promise<Outcome | { kind: "unread"; problem: string }> {
+    if (this.#running) throw new Error("A turn is already running");
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
+    const store = this.opts.checkpoints;
+    const t = this.#transcript;
+    if (!store || !t) throw new Error("Session.restoreCode needs the store of file copies and a saved session");
+    this.#running = true;
+    try {
+      const read = readTranscript(t.file, t.pictures);
+      if ("problem" in read) return { kind: "unread", problem: read.problem };
+      return await putCodeBack({ store, workspace: this.opts.ctx.workspace, folder: path.dirname(pathsOf(t.file).pictures), read, n, ask });
     } finally {
       this.#running = false;
     }

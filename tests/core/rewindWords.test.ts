@@ -120,6 +120,9 @@ describe("rewind words", () => {
     ]);
     expect(r.safetyCopy("EACCES")).toBe("its safety copy could not be saved (EACCES)");
     expect(r.notWhole("EPIPE")).toBe("the copy did not arrive whole (EPIPE)");
+    // A put-back whose bytes are not its copy's recorded ones, with no error to name (step 13: the user's words).
+    expect(r.notWholeNoError).toBe("the copy did not arrive whole");
+    expect(REWIND_WORDS.notPutBack("a.txt", r.notWholeNoError)).toBe("a.txt was not put back: the copy did not arrive whole.");
   });
 
   // Release 9 plan, step 1's review: an empty list would print "undefined", so the types take at least one name.

@@ -465,7 +465,7 @@ describe("LocalWorkspace's exact-byte jobs", () => {
     const seen = await ws.look(at("src/a.txt"));
     if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
     const steps: string[] = [];
-    const got = await ws.swapIn(at("src/a.txt"), await copyOf(store, "new", "old"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, async (step) => {
+    const got = await ws.swapIn(at("src/a.txt"), await copyOf(store, "new", "old"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, { step: async (step) => {
       steps.push(step);
       if (step !== "staged") return;
       // The new file is there, named as Tachikoma's restore leftover, beside its target.
@@ -474,7 +474,7 @@ describe("LocalWorkspace's exact-byte jobs", () => {
       expect(staged[0]!.startsWith("a.txt.tachikoma-restore.")).toBe(true);
       expect(await readFile(path.join(at("src"), staged[0]!), "utf8")).toBe("old");
       await writeFile(at("src/a.txt"), "the user's");
-    });
+    } });
     expect(got).toEqual({ kind: "skipped", why: "changed" });
     expect(steps).toEqual(["staged"]);
     expect(await readFile(at("src/a.txt"), "utf8")).toBe("the user's");
@@ -486,11 +486,11 @@ describe("LocalWorkspace's exact-byte jobs", () => {
     const seen = await ws.look(at("a.txt"));
     if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
     const steps: string[] = [];
-    const got = await ws.swapIn(at("a.txt"), await copyOf(store, "new", "old"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, async (step) => {
+    const got = await ws.swapIn(at("a.txt"), await copyOf(store, "new", "old"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, { step: async (step) => {
       steps.push(step);
       // Not yet renamed at either step.
       expect(await readFile(at("a.txt"), "utf8")).toBe("the lead's");
-    });
+    } });
     expect(got).toEqual({ kind: "done" });
     expect(steps).toEqual(["staged", "checked"]);
     expect(await readFile(at("a.txt"), "utf8")).toBe("old");
@@ -500,12 +500,12 @@ describe("LocalWorkspace's exact-byte jobs", () => {
     const { store, at, ws } = await project({ "src/a.txt": "same" });
     const seen = await ws.look(at("src/a.txt"));
     if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
-    const got = await ws.swapIn(at("src/a.txt"), await copyOf(store, "new", "old"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, async (step) => {
+    const got = await ws.swapIn(at("src/a.txt"), await copyOf(store, "new", "old"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, { step: async (step) => {
       if (step !== "staged") return;
       await rename(at("src"), at("moved"));
       await mkdir(at("src"));
       await writeFile(at("src/a.txt"), "same");
-    });
+    } });
     expect(got).toEqual({ kind: "skipped", why: "folder" });
     expect(await readFile(at("src/a.txt"), "utf8")).toBe("same");
     expect(await leftovers(at("src"))).toEqual([]);
@@ -595,21 +595,21 @@ describe("LocalWorkspace's exact-byte jobs", () => {
     const { store, at, ws } = await project({});
     let seenMade = false;
     // A file appears where the put-back was to go, after its folders were made.
-    const got = await ws.swapIn(at("new/deeper/a.txt"), await copyOf(store, "a", "back"), {}, async (step) => {
+    const got = await ws.swapIn(at("new/deeper/a.txt"), await copyOf(store, "a", "back"), {}, { step: async (step) => {
       if (step !== "staged") return;
       seenMade = existsSync(at("new/deeper"));
       await writeFile(at("new/deeper/a.txt"), "the user's");
-    });
+    } });
     expect(seenMade).toBe(true);
     expect(got).toEqual({ kind: "skipped", why: "changed" });
     expect(await readFile(at("new/deeper/a.txt"), "utf8")).toBe("the user's");
     expect(await readdir(at("new/deeper"))).toEqual(["a.txt"]);
     // A made folder swapped for another, empty one of the same name: not the job's own, so kept.
-    const again = await ws.swapIn(at("other/inner/a.txt"), await copyOf(store, "b", "back"), {}, async (step) => {
+    const again = await ws.swapIn(at("other/inner/a.txt"), await copyOf(store, "b", "back"), {}, { step: async (step) => {
       if (step !== "staged") return;
       await rename(at("other/inner"), at("moved"));
       await mkdir(at("other/inner"));
-    });
+    } });
     expect(again).toEqual({ kind: "skipped", why: "folder" });
     expect(await readdir(at("other/inner"))).toEqual([]);
   });
