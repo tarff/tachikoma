@@ -19,6 +19,9 @@ export interface Match { file: string; line: number; text: string }
 // place's own workspace (release 9 plan, step 13; step 10's proposal (a), the user's choice).
 export interface Workspace {
   root: string;
+  // True once the box is known to have stopped, for Restore code's answer in live mode; the host's has none (release 9
+  // plan, step 14, the user's choice).
+  readonly stopped?: boolean;
   resolve(p: string, opts?: { trusted?: boolean }): Promise<{ abs: string; outside: boolean; shown: string; real?: string; linked?: boolean }>;
   readText(abs: string): Promise<string>;
   writeText(abs: string, content: string): Promise<void>;

@@ -82,6 +82,12 @@ export class BoxWorkspace implements Workspace {
     private readonly state = new BoxState(id, run),
   ) {}
 
+  // Whether the box is known to have stopped: its state broken, as every call then throws the stopped error (release 9
+  // plan, step 14, the user's choice).
+  get stopped(): boolean {
+    return this.state.broken !== undefined;
+  }
+
   // `trusted` is the host's, for instruction files, which are read before the box starts.
   async resolve(p: string, _opts?: { trusted?: boolean }) {
     return (await this.#call({ op: "resolve", path: p })) as { abs: string; outside: boolean; shown: string; real: string; linked: boolean };

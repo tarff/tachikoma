@@ -74,7 +74,9 @@ export interface Restored {
   stopped?: string[];
   unknown?: { path: string; error: string }[];
 }
-export type Outcome = { kind: "refused"; refusal: Refusal } | { kind: "declined" } | ({ kind: "done" } & Restored);
+// `boxStopped`: live mode's box is known to have stopped before any file was touched, so nothing was done (release 9
+// plan, step 14, the user's choice); the window says REWIND_WORDS.boxStopped.
+export type Outcome = { kind: "refused"; refusal: Refusal } | { kind: "boxStopped" } | { kind: "declined" } | ({ kind: "done" } & Restored);
 
 // The whole of Restore code to before prompt `n` (plan, step 13): the store's refusal, if any, and nothing done; the
 // check, and its question when a file is not as the lead left it, a no changing nothing; then the restore's folder and
@@ -91,6 +93,7 @@ export async function restoreCode(o: {
 }): Promise<Outcome> {
   const checked = await check(o.store, o.workspace, o.folder, o.read, o.n);
   if ("refused" in checked) return { kind: "refused", refusal: checked.refused };
+  if ("boxStopped" in checked) return { kind: "boxStopped" };
   const [first, ...rest] = checked.changed;
   if (first !== undefined && !(await o.ask([first, ...rest]))) return { kind: "declined" };
   return { kind: "done", ...(await putBack(o.store, o.workspace, o.folder, checked, begin(o.folder), o.hooks, o.signal)) };
@@ -99,17 +102,22 @@ export async function restoreCode(o: {
 // The check first (plan, step 13, parts 1 to 3): the store's refusal; else the restore list, each file looked at and
 // what the look saw kept for the rest of the restore. A link, something not a plain file and a file with another name
 // are set aside here, as is one the look fails on; those whose fingerprint is not the one the lead left, or not known,
-// are the question's.
+// are the question's. In live mode a box known to have stopped, after the store's refusal and again once the files
+// are looked at (a look can be the call that finds Docker gone), gives `boxStopped`, nothing touched; in copy mode each
+// file keeps its own line, as starting Tachikoma again makes a new copy, another place (release 9 plan, step 14, the
+// user's choice).
 export async function check(
   store: Checkpoints,
   workspace: Workspace,
   folder: string,
   read: Pick<Read, "accepted" | "incomplete">,
   n: number,
-): Promise<{ refused: Refusal } | Checked> {
+): Promise<{ refused: Refusal } | { boxStopped: true } | Checked> {
   const kept = store.open(folder, read);
   const refused = kept.refused(n);
   if (refused) return { refused };
+  const stopped = () => store.place === "live" && workspace.stopped === true;
+  if (stopped()) return { boxStopped: true };
   const checked: Checked = { files: [], changed: [], notPut: [], cannot: [] };
   for (const f of kept.list(n)) {
     if (f.put === "cannot") {
@@ -134,7 +142,7 @@ export async function check(
     checked.files.push({ path: f.path, put: f.put, seen });
     if (!asLeft(f.last, seen)) checked.changed.push(f.path);
   }
-  return checked;
+  return stopped() ? { boxStopped: true } : checked;
 }
 
 // Part 4: the restore's id and folder.
