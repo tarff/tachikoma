@@ -35,6 +35,9 @@ export type SavedMessage = Omit<Message, "parts"> & { parts: (Exclude<Part, Imag
 // prompt plan, Task 5, decision 4).
 // `M` is the message as given to `write`, its pictures' data in it; the file holds SavedMessage. A shortening is one
 // line, so it is saved whole or not at all.
+// Why file copies are incomplete (release 9 plan, step 12's review): the list of copies could not be written, or the
+// conversation could not be saved.
+export type Cause = "list" | "unsaved";
 export type Line<M = SavedMessage> =
   | {
       t: "start";
@@ -99,8 +102,10 @@ export type Line<M = SavedMessage> =
   // prompt whose line comes before it (step 11). An older Tachikoma skips it as a damaged line, and offers no rewinding.
   // `branch`: a branch's own, so step 11 says why in the branch's words, not as a list that could not be written (step
   // 8's review, the user's choice). `reason`: why the list of copies could not be written, for the line that says
-  // Restore code is not offered (step 11's review, the user's choice); a branch's has none.
-  | { t: "copies-incomplete"; at: string; branch?: true; reason?: string }
+  // Restore code is not offered (step 11's review, the user's choice); a branch's has none. `cause`: which record
+  // failed, the list of copies or the conversation's saving, as each has its own line (step 12's review, the user's
+  // choice); none, the list's.
+  | { t: "copies-incomplete"; at: string; branch?: true; reason?: string; cause?: Cause }
   // The line before this one was cut short: mend writes it after the line break it adds, so a rewound, summarized or
   // copies-incomplete line just before it reads as not saved, as the window was told (Q21 (a)). An older Tachikoma skips
   // these kinds as damaged lines, and so reads the conversation as if not rewound.
@@ -217,9 +222,9 @@ export interface Read {
   accepted: Prompt[]; // every prompt typed, in file order, those a rewind took away too (steps 3 and 4)
   // Each copies-incomplete line's place among the file's lines, as a prompt's `at` is, in file order, whatever rewinds came
   // after it, as files follow time; one the cut-short mark follows was not saved and is left out (step 8; Q21 (a)).
-  // `branch`: the line a branch's copy ended with (step 8's review). `reason`: the line's own, when it has one (step
-  // 11's review).
-  incomplete: { at: number; branch: boolean; reason?: string }[];
+  // `branch`: the line a branch's copy ended with (step 8's review). `reason` and `cause`: the line's own, when it has
+  // them (step 11's review; step 12's).
+  incomplete: { at: number; branch: boolean; reason?: string; cause?: Cause }[];
   calls: { name: string; input: unknown }[];
   nextPicture: number; // choice 5
   nextTask: number; // choice 4
@@ -575,7 +580,7 @@ export function readTranscript(file: string, pictures: string): Read | { problem
       accepted,
       incomplete: rows.flatMap((l, row) =>
         l?.t === "copies-incomplete" && rows[row + 1]?.t !== "cut-short"
-          ? [{ at: row, branch: l.branch === true, ...(l.reason !== undefined && { reason: l.reason }) }]
+          ? [{ at: row, branch: l.branch === true, ...(l.reason !== undefined && { reason: l.reason }), ...(l.cause !== undefined && { cause: l.cause }) }]
           : [],
       ),
       calls,
@@ -686,10 +691,11 @@ function parse(text: string): (Line | undefined)[] {
 // A message line's number that is not a whole number of 1 or more, or place mark that is not text, is left out and the
 // message kept, its prompt numbered as an older line's is (release 9 plan, step 3; the review's fix 2). A copies-incomplete
 // line's branch mark that is not true is left out the same way, the line kept as a plain one (step 8's review), and so
-// is its reason when that is not text (step 11's review).
+// is its reason when that is not text (step 11's review), and its cause when it is neither cause (step 12's review).
 function fieldsKept(l: Line): Line {
   if (l.t === "copies-incomplete" && l.branch !== true) delete l.branch;
   if (l.t === "copies-incomplete" && typeof l.reason !== "string") delete l.reason;
+  if (l.t === "copies-incomplete" && l.cause !== "list" && l.cause !== "unsaved") delete l.cause;
   if (l.t !== "message") return l;
   if (!Number.isInteger(l.n) || (l.n as number) < 1) delete l.n;
   if (typeof l.copies !== "string") delete l.copies;

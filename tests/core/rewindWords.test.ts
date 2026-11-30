@@ -84,6 +84,10 @@ describe("rewind words", () => {
     expect(w.listNotWritten("disk full")).toBe(
       "Rewinding cannot restore code to this prompt or any before it: the list of file copies could not be written (disk full).",
     );
+    // A copies-incomplete marker written because saving had stopped (step 12's review: the user's words, for step 19).
+    expect(w.notSaved("disk full")).toBe(
+      "Rewinding cannot restore code to this prompt or any before it: the conversation could not be saved (disk full).",
+    );
     // A branch's copies-incomplete line (release 9 plan, step 8's review: the user's words, for step 11).
     expect(w.branchCopies).toBe(
       "Rewinding cannot restore code to this prompt or any before it: this session is a branch, and file copies are not copied into branches.",

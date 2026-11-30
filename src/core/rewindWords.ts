@@ -58,6 +58,10 @@ export const REWIND_WORDS = {
     `Rewinding cannot put ${file} back to before this prompt: its copy could not be kept (${reason}).`,
   listNotWritten: (reason: string) =>
     `Rewinding cannot restore code to this prompt or any before it: the list of file copies could not be written (${reason}).`,
+  // A copies-incomplete marker written because the conversation could not be saved, the list of copies being fine
+  // (release 9 plan, step 12's review: the user's words, for step 19).
+  notSaved: (reason: string) =>
+    `Rewinding cannot restore code to this prompt or any before it: the conversation could not be saved (${reason}).`,
   // A branch's copies-incomplete line, when every one after the prompt is a branch's (release 9 plan, step 8's review:
   // the user's words, for step 11).
   branchCopies:

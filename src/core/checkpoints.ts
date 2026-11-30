@@ -11,7 +11,7 @@ import path from "node:path";
 import { LocalWorkspace, type Skipped } from "../exec/local.js";
 import type { Workspace } from "../exec/workspace.js";
 import { CHECKPOINTS, INCOMPLETE } from "./sessions.js";
-import type { Read } from "./transcript.js";
+import type { Cause, Read } from "./transcript.js";
 import { errorText } from "./types.js";
 
 // Claude Code's figure: copies are kept for a session's 100 most recent prompts (release 9 design, "Where").
@@ -64,12 +64,14 @@ export interface PutBack {
 // another place (`places`, in file order), or with no copies taken; or a copies-incomplete marker after it (`branch`
 // only when every such marker is a branch's line: step 8's review, the user's choice), or a list of copies that cannot
 // be read. `reason`: why the list could not be written, or read, from the latest such marker that is not a branch's
-// (step 11's review, the user's choice); none when that marker holds none.
+// (step 11's review, the user's choice); none when that marker holds none. `cause`: "unsaved" when that marker was
+// written because the conversation could not be saved, which has its own line (step 12's review, the user's choice);
+// none when the list of copies is the cause.
 export type Refusal =
   | { why: "old" }
   | { why: "place"; places: string[] }
   | { why: "gaps" }
-  | { why: "incomplete"; branch: boolean; reason?: string };
+  | { why: "incomplete"; branch: boolean; reason?: string; cause?: "unsaved" };
 
 // The list as it stood when it was read, judged against the conversation file's prompts and marker lines.
 export interface Kept {
@@ -168,14 +170,15 @@ export class Checkpoints {
     return failed;
   }
 
-  // The marker file (Q20 (a)): copies are incomplete for prompt `n` and every one before it, as the list could not be
-  // written for `reason`. Written afresh at each call, its number then a line break, then the reason as JSON on a line
-  // of its own (step 11's review), so an earlier failure does not stop a later try and a file cut short before its
-  // number's line break reads as one that names every prompt. Answers the error, or null.
-  mark(folder: string, n: number, reason: string): string | null {
+  // The marker file (Q20 (a)): copies are incomplete for prompt `n` and every one before it, for `reason`, as the list
+  // could not be written, or the conversation could not be saved (`cause`). Written afresh at each call, its number
+  // then a line break, then the reason and the cause as JSON, each on a line of its own (step 11's review; step 12's),
+  // so an earlier failure does not stop a later try and a file cut short before its number's line break reads as one
+  // that names every prompt. Answers the error, or null.
+  mark(folder: string, n: number, reason: string, cause: Cause): string | null {
     try {
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      writeFileSync(path.join(folder, INCOMPLETE), `${n}\n${JSON.stringify(reason)}\n`, { mode: 0o600 });
+      writeFileSync(path.join(folder, INCOMPLETE), `${n}\n${JSON.stringify(reason)}\n${JSON.stringify(cause)}\n`, { mode: 0o600 });
       return null;
     } catch (err) {
       return errorText(err);
@@ -232,11 +235,17 @@ export class Checkpoints {
         // once a marker line could not be, unless a later line came after a newer prompt than it names; else the last
         // plain line. One of these with no reason, or a blank one, gives way to the next that applies (step 11's
         // review, round 2, the user's choice); with none, the line without brackets is said.
+        // The cause comes with the reason, from the marker that gives it, or with none from the one that applies first
+        // (step 12's review, the user's choice): "unsaved" when that marker was written as saving had stopped.
         const plain = lines.filter((e) => !e.branch).at(-1);
         const fileFirst = file && (plain === undefined || newestBefore(plain.at) <= marked.n);
-        const reasons = fileFirst ? [unread, marked?.reason, plain?.reason] : [unread, plain?.reason, file ? marked?.reason : undefined];
-        const reason = reasons.find((r) => r !== undefined && r !== "");
-        return { why: "incomplete", branch, ...(reason !== undefined && { reason }) };
+        const fromFile = file ? marked : undefined;
+        type Marker = { reason?: string; cause?: Cause } | undefined;
+        const markers = ([unread === undefined ? undefined : { reason: unread }, ...(fileFirst ? [fromFile, plain] : [plain, fromFile])] as Marker[])
+          .filter((m) => m !== undefined);
+        const given = markers.find((m) => m.reason !== undefined && m.reason !== "");
+        const cause = (given ?? markers[0])?.cause;
+        return { why: "incomplete", branch, ...(given?.reason !== undefined && { reason: given.reason }), ...(cause === "unsaved" && { cause }) };
       },
       // The different files changed from the prompt on, in any place; none for a prompt not among the 100 most recent.
       count: (n) => (old(n) ? 0 : new Set(changes.filter((r) => r.n >= n).map((r) => JSON.stringify([r.place, r.path]))).size),
@@ -341,21 +350,26 @@ function prune(dir: string, rows: Row[], n: number): void {
   } catch {}
 }
 
-// The prompt the marker file names, and its reason; undefined when there is none. One that cannot be read names every
-// prompt, its reason why; one cut short before its number's line break names every prompt, with no reason; one whose
-// reason line is cut short or not JSON text names its prompt, with no reason.
-function markOf(folder: string): { n: number; reason?: string } | undefined {
+// The prompt the marker file names, its reason and its cause; undefined when there is none. One that cannot be read
+// names every prompt, its reason why; one cut short before its number's line break names every prompt, with no reason;
+// one whose reason line is cut short or not JSON text names its prompt, with no reason; one whose cause line is cut
+// short, missing (the older form) or neither cause has none, which is the list's.
+function markOf(folder: string): { n: number; reason?: string; cause?: Cause } | undefined {
   let text: string;
   try {
     text = readFileSync(path.join(folder, INCOMPLETE), "utf8");
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : { n: Number.POSITIVE_INFINITY, reason: errorText(err) };
   }
-  const m = /^(\d+)\n(?:(.*)\n)?/.exec(text);
+  const m = /^(\d+)\n(?:(.*)\n(?:(.*)\n)?)?/.exec(text);
   if (!m) return { n: Number.POSITIVE_INFINITY };
-  let reason: unknown;
-  try {
-    reason = m[2] === undefined ? undefined : JSON.parse(m[2]);
-  } catch {}
-  return { n: Number(m[1]), ...(typeof reason === "string" && { reason }) };
+  const json = (s: string | undefined): unknown => {
+    try {
+      return s === undefined ? undefined : JSON.parse(s);
+    } catch {
+      return undefined;
+    }
+  };
+  const [reason, cause] = [json(m[2]), json(m[3])];
+  return { n: Number(m[1]), ...(typeof reason === "string" && { reason }), ...((cause === "list" || cause === "unsaved") && { cause }) };
 }

@@ -202,7 +202,7 @@ describe("the store of file copies", () => {
     const { folder, ws, at } = setup();
     const store = new Checkpoints(ws, "A");
     for (const n of [1, 2, 3, 4, 5]) await write(store, folder, n, at("a.txt"), `v${n}`);
-    expect(store.mark(folder, 5, "disk full")).toBeNull();
+    expect(store.mark(folder, 5, "disk full", "list")).toBeNull();
     const read = { accepted: all("A", 6), incomplete: [] };
     const refused = (s: Checkpoints) => [1, 2, 3, 4, 5, 6].map((n) => s.open(folder, read).refused(n));
     const firstFive = Array.from({ length: 5 }, () => ({ why: "incomplete", branch: false, reason: "disk full" }));
@@ -216,7 +216,7 @@ describe("the store of file copies", () => {
     const { folder, ws } = setup();
     const store = new Checkpoints(ws, "A");
     mkdirSync(path.join(folder, INCOMPLETE), { recursive: true });
-    expect(store.mark(folder, 2, "disk full")).toEqual(expect.any(String));
+    expect(store.mark(folder, 2, "disk full", "list")).toEqual(expect.any(String));
     // The reason is why the marker file cannot be read.
     expect(store.open(folder, { accepted: all("A", 3), incomplete: [] }).refused(3)).toEqual({
       why: "incomplete",
@@ -246,11 +246,11 @@ describe("the store of file copies", () => {
     ]);
     // The marker file naming prompt 3 came after the line that follows prompt 2; naming prompt 2, it came after it too,
     // as the file is written only once that line could not be.
-    store.mark(folder, 3, "saving stopped");
+    store.mark(folder, 3, "saving stopped", "list");
     expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "saving stopped" });
-    store.mark(folder, 2, "saving stopped");
+    store.mark(folder, 2, "saving stopped", "list");
     expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "saving stopped" });
-    store.mark(folder, 1, "saving stopped");
+    store.mark(folder, 1, "saving stopped", "list");
     expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "second" });
     // A marker file whose reason line was cut short still names its prompt, with no reason.
     writeFileSync(path.join(folder, INCOMPLETE), '4\n"cut');
@@ -272,6 +272,31 @@ describe("the store of file copies", () => {
     expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "disk full" });
   });
 
+  // Step 12's review (the user's choice): a marker says whether the list of copies could not be written or the
+  // conversation could not be saved, and the refusal says "unsaved" for the latter, taken from the marker its reason
+  // comes from, so the window can say the right line; a marker with no cause, as earlier ones are, is the list's.
+  it("tells a marker written as saving stopped from one written as the list could not be written", async () => {
+    const { folder, ws } = setup();
+    const store = new Checkpoints(ws, "A");
+    const refused = (incomplete: { at: number; branch: boolean; reason?: string; cause?: "list" | "unsaved" }[], n = 1) =>
+      store.open(folder, { accepted: all("A", 4), incomplete }).refused(n);
+    const listLine = { at: after(2), branch: false, reason: "disk full", cause: "list" as const };
+    expect(refused([listLine])).toStrictEqual({ why: "incomplete", branch: false, reason: "disk full" });
+    expect(refused([{ ...listLine, cause: "unsaved" }])).toStrictEqual({ why: "incomplete", branch: false, reason: "disk full", cause: "unsaved" });
+    // The marker file names prompt 3, so it gives the reason, and its cause.
+    expect(store.mark(folder, 3, "the conversation file is gone", "unsaved")).toBeNull();
+    expect(readFileSync(path.join(folder, INCOMPLETE), "utf8")).toBe('3\n"the conversation file is gone"\n"unsaved"\n');
+    expect(refused([listLine])).toStrictEqual({ why: "incomplete", branch: false, reason: "the conversation file is gone", cause: "unsaved" });
+    store.mark(folder, 3, "disk full", "list");
+    expect(refused([])).toStrictEqual({ why: "incomplete", branch: false, reason: "disk full" });
+    // The older form, with no cause line, is the list's; a marker file with no reason gives way to the line's, and its
+    // cause with it.
+    writeFileSync(path.join(folder, INCOMPLETE), '3\n"disk full"\n');
+    expect(refused([])).toStrictEqual({ why: "incomplete", branch: false, reason: "disk full" });
+    writeFileSync(path.join(folder, INCOMPLETE), "3\n");
+    expect(refused([{ ...listLine, cause: "unsaved" }])).toStrictEqual({ why: "incomplete", branch: false, reason: "disk full", cause: "unsaved" });
+  });
+
   // Step 11's review, round 2 (the user's choice): a blank reason is none, so the line without brackets is said.
   it("counts a blank reason as none", async () => {
     const { folder, ws } = setup();
@@ -279,7 +304,7 @@ describe("the store of file copies", () => {
     const refused = (incomplete: { at: number; branch: boolean; reason?: string }[]) =>
       store.open(folder, { accepted: all("A", 3), incomplete }).refused(1);
     expect(refused([{ at: after(2), branch: false, reason: "" }])).toStrictEqual({ why: "incomplete", branch: false });
-    store.mark(folder, 2, "");
+    store.mark(folder, 2, "", "list");
     expect(refused([{ at: after(1), branch: false, reason: "disk full" }])).toEqual({ why: "incomplete", branch: false, reason: "disk full" });
     expect(refused([])).toStrictEqual({ why: "incomplete", branch: false });
   });
@@ -354,7 +379,7 @@ describe("the store of file copies", () => {
       { why: "incomplete", branch: true },
       undefined,
     ]);
-    store.mark(folder, 2, "disk full");
+    store.mark(folder, 2, "disk full", "list");
     expect(store.open(folder, { accepted: all("A", 4), incomplete }).refused(2)).toEqual({ why: "incomplete", branch: false, reason: "disk full" });
   });
 

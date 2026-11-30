@@ -1947,5 +1947,24 @@ describe("transcript", { timeout: 15_000 }, () => {
         { at: 3, branch: false },
       ]);
     });
+
+    // Step 12's review (the user's choice): the line says which cause it records, the list of copies failing or saving
+    // stopped; one that is neither is left out, the line kept, and a line with none reads as the list's.
+    it("carries a copies-incomplete line's cause, one that is neither cause left out and the line kept", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "copies-incomplete", reason: "disk full", cause: "list" });
+      const at = "2026-11-30T00:00:00.000Z";
+      for (const cause of ["unsaved", "other", 5]) appendFileSync(p.file, `${JSON.stringify({ t: "copies-incomplete", at, cause })}\n`);
+      const r = read(p);
+      expect(r.damaged).toBe(0);
+      expect(r.incomplete).toStrictEqual([
+        { at: 1, branch: false, reason: "disk full", cause: "list" },
+        { at: 2, branch: false, cause: "unsaved" },
+        { at: 3, branch: false },
+        { at: 4, branch: false },
+      ]);
+    });
   });
 });

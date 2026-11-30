@@ -1241,7 +1241,7 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
       expect(c.kept().list(1).map((f) => f.last)).toEqual(["unknown"]);
       // The row that failed is recorded as any is, by the marker line, with its line said.
       const marks = lines(c.p.file).flatMap((l) => (l.t === "copies-incomplete" ? [l] : []));
-      expect(marks).toEqual([{ t: "copies-incomplete", at: expect.any(String), reason: expect.any(String) }]);
+      expect(marks).toEqual([{ t: "copies-incomplete", at: expect.any(String), reason: expect.any(String), cause: "list" }]);
       expect(said(c.errors)).toEqual([REWIND_WORDS.listNotWritten(marks[0]!.reason!)]);
     });
 
@@ -1282,7 +1282,7 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
       await c.session.send("go");
       expect(readFileSync(c.a, "utf8")).toBe("two");
       const marks = lines(c.p.file).flatMap((l) => (l.t === "copies-incomplete" ? [l] : []));
-      expect(marks).toEqual([{ t: "copies-incomplete", at: expect.any(String), reason: expect.stringContaining("EISDIR") }]);
+      expect(marks).toEqual([{ t: "copies-incomplete", at: expect.any(String), reason: expect.stringContaining("EISDIR"), cause: "list" }]);
       expect(said(c.errors)).toEqual([REWIND_WORDS.listNotWritten(marks[0]!.reason!)]);
       expect(copiesIn(c.folder)).toEqual([]); // each copy taken went again, as no row names it
     });
@@ -1311,9 +1311,9 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
       swapping!.file = c.p.file;
       await c.session.send("go");
       expect(readFileSync(c.a, "utf8")).toBe("new");
-      const [number, reason, ...rest] = readFileSync(path.join(c.folder, INCOMPLETE), "utf8").split("\n");
+      const [number, reason, cause, ...rest] = readFileSync(path.join(c.folder, INCOMPLETE), "utf8").split("\n");
       const row = JSON.parse(reason!) as string;
-      expect([number, row, rest]).toEqual(["1", expect.stringContaining("EISDIR"), [""]]);
+      expect([number, row, cause, rest]).toEqual(["1", expect.stringContaining("EISDIR"), '"list"', [""]]);
       expect(said(c.errors)).toEqual([expect.stringMatching(/^Saving this session stopped: /), REWIND_WORDS.listNotWritten(row)]);
       // As after a restart: the file back, the list writable, the session read afresh from disk with a new Transcript.
       rmSync(c.p.file, { recursive: true });
@@ -1351,7 +1351,7 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
       rmSync(marker(c.folder), { recursive: true });
       await c.session.send("again");
       expect(readFileSync(c.a, "utf8")).toBe("newer");
-      expect(readFileSync(marker(c.folder), "utf8")).toMatch(/^2\n/);
+      expect(readFileSync(marker(c.folder), "utf8")).toMatch(/^2\n.*\n"list"\n$/); // the row failed: the list's cause
     });
 
     it("writes the marker file for an edit made after saving stopped, and the edit lands", async () => {
@@ -1360,9 +1360,18 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
       });
       await c.session.send("go");
       expect(readFileSync(c.a, "utf8")).toBe("new");
-      expect(readFileSync(path.join(c.folder, INCOMPLETE), "utf8")).toBe(`1\n${JSON.stringify(c.transcript.failed)}\n`);
+      expect(readFileSync(path.join(c.folder, INCOMPLETE), "utf8")).toBe(`1\n${JSON.stringify(c.transcript.failed)}\n"unsaved"\n`);
       expect(copiesIn(c.folder)).toHaveLength(1);
       expect(said(c.errors)).toEqual([expect.stringMatching(/^Saving this session stopped: /)]);
+      // The conversation file cannot be read here, so its prompt is given as its reader would give it (step 12's
+      // review: the refusal says saving stopped, for its own line).
+      const prompt = { n: 1, words: "go", copies: "off", at: 1 };
+      expect(new Checkpoints(new LocalWorkspace(c.root), "off").open(c.folder, { accepted: [prompt], incomplete: [] }).refused(1)).toEqual({
+        why: "incomplete",
+        branch: false,
+        reason: c.transcript.failed,
+        cause: "unsaved",
+      });
     });
   });
 });

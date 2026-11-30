@@ -1780,18 +1780,19 @@ export class Session {
   // A gap in the file copies under prompt `n` recorded where it lasts (Q12 (a), Q20 (a)): a row that could not be
   // written (`row`, its error), or any edit while saving has stopped, as a later launch can hand that prompt's number
   // out again (assumption 7). Once per prompt: the marker line while the conversation file is saved, else the marker
-  // file, written afresh with the prompt's number. A row's failure is said once per prompt, once recorded. Undefined
-  // when recorded or nothing needs it; else the marker file's error.
+  // file, written afresh with the prompt's number. Each records its cause, the list's when a row failed, else saving's
+  // (step 12's review, the user's choice). A row's failure is said once per prompt, once recorded. Undefined when
+  // recorded or nothing needs it; else the marker file's error.
   #recorded(store: Checkpoints, t: Transcript, folder: string, n: number, row: string | undefined): string | undefined {
     if (row === undefined && t.failed === null) return undefined;
     const key = JSON.stringify([folder, n]);
     if (!this.#gaps.has(key)) {
       if (t.failed === null) {
-        t.write({ t: "copies-incomplete", ...(row !== undefined && { reason: row }) });
+        t.write({ t: "copies-incomplete", ...(row !== undefined && { reason: row }), cause: "list" });
         this.#saving();
       }
       if (t.failed !== null) {
-        const failed = store.mark(folder, n, row ?? t.failed);
+        const failed = row === undefined ? store.mark(folder, n, t.failed, "unsaved") : store.mark(folder, n, row, "list");
         if (failed !== null) return failed;
       }
       this.#gaps.add(key);
