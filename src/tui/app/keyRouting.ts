@@ -95,8 +95,9 @@ export const keyRouting = (ui: UI, fns: Fns) => {
     ui.keyed(); // a key starts Notification's wait again (state.ts; release 8e plan, step 17)
     ui.notes.current = []; // a live edit's lines leave the hint row at the next key (note, output.ts)
     // /resume's list is the picker phase too, but has no field, so its letters are Select's, as in tachi -r's (PR #10's review);
-    // so is /mcp's (release 8c plan, Task 10). A server's form, drawn over them, is a field (Task 12).
-    const picking = h.phase.kind === "picker" && (ui.form !== null || (ui.sessions === null && !ui.mcpList));
+    // so is /mcp's (release 8c plan, Task 10), and /rewind's (release 9 plan, step 17). A server's form, drawn over
+    // them, is a field (Task 12).
+    const picking = h.phase.kind === "picker" && (ui.form !== null || (ui.sessions === null && !ui.mcpList && ui.rewindList === null));
     const field = h.phase.kind === "search" || picking || (h.phase.kind === "detail" && h.phase.searching);
     fns.onKey(h, fns.route(h.phase.kind, field, ch, key), ch, key);
   };
@@ -225,7 +226,8 @@ export const keyRouting = (ui: UI, fns: Fns) => {
     } else if (name === "Ctrl-C" && e.text) fns.clear(e); // one press clears
     else if (!again) fns.remember(name);
     else if (name !== "Esc") return fns.leave();
-    else if (e.text) fns.clear(e); // Esc Esc; on an empty prompt it does nothing
+    else if (e.text) fns.clear(e); // Esc Esc
+    else fns.command("/rewind"); // Esc Esc on an empty prompt runs /rewind as if typed (release 9 plan, step 17)
     ui.rerender((n) => n + 1);
   };
   // Vim mode at the prompt (release 6 plan, Task 21): a key route() sent to vim first (`typed`), or one no binding

@@ -20,7 +20,7 @@ import { canonicalName, type LastReply } from "../providers/switching.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
 import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
-import { type Checkpoints, LIST } from "./checkpoints.js";
+import { type Checkpoints, type Kept, LIST } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
 import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
@@ -208,6 +208,14 @@ export type Both =
   | { kind: "unread"; problem: string }
   | { kind: "unsaved" }
   | ({ kind: "done"; conversation: "done" | "unsaved" | "unreadable" } & Restored);
+
+// What /rewind lists (release 9 plan, step 17; the user's choice Q-A (a)): the conversation's prompts as its file reads
+// them, oldest first, each with its number, its words and how many files the lead changed from it on; and the store's
+// view as it was read, for whether code can be restored (step 19). None with no store of copies, each count 0 then.
+export interface Rewindable {
+  prompts: { n: number; words: string; files: number }[];
+  kept?: Kept;
+}
 
 // A lead switch's PostModelSwitch hooks (Session.#switched; release 8e plan, step 14): `answered` once they have, and
 // `done` then, their text for the model and when they finished.
@@ -866,6 +874,18 @@ export class Session {
     } finally {
       this.#running = false;
     }
+  }
+
+  // What /rewind lists (release 9 plan, step 17; the user's choice Q-A (a)): the conversation file read once, as Restore
+  // code reads it, and the store judged against it, writing nothing; or why the file could not be read.
+  rewindList(): Rewindable | { problem: string } {
+    const t = this.#transcript;
+    if (!t) throw new Error("Session.rewindList needs a saved session");
+    const read = readTranscript(t.file, t.pictures);
+    if ("problem" in read) return { problem: read.problem };
+    const store = this.opts.checkpoints;
+    const kept = store?.open(path.dirname(pathsOf(t.file).pictures), read);
+    return { prompts: read.listed.map((p) => ({ n: p.n, words: p.words, files: kept?.count(p.n) ?? 0 })), ...(kept && { kept }) };
   }
 
   // The launch's clean-up of an interrupted restore waited for before a restore's own (step 15's review), or the user's

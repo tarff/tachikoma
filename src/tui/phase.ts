@@ -49,6 +49,9 @@ export interface PhaseInputs {
   menu: () => boolean;
   working: boolean;
   queued: number;
+  // /rewind's flow under way, from the moment the command runs until the flow ends, whichever control takes the keys
+  // meanwhile, or none: a value read at each key and paste, not what was last drawn (release 9 plan, step 17, rev 3).
+  rewinding: boolean;
 }
 
 // App's refs, as phaseInputs() reads them. Only refs, so a listener set up once (the mouse's, the bus's) reads the screen
@@ -64,6 +67,7 @@ export interface PhaseRefs {
   search: { current: unknown };
   working: { current: boolean };
   queue: { current: unknown[] };
+  rewinding: { current: boolean };
 }
 
 // Without `findMenu`, a menu counts as the prompt: only the keys and a wheel notch ask for it (app/keyRouting.ts,
@@ -82,11 +86,12 @@ export function phaseInputs(r: PhaseRefs, findMenu: () => boolean = () => false)
     menu: findMenu,
     working: r.working.current,
     queued: r.queue.current.length,
+    rewinding: r.rewinding.current,
   };
 }
 
 export function now(s: PhaseInputs): Now {
-  return { phase: phaseOf(s), working: s.working, queued: s.queued, waiting: s.listOpen || s.questions > 0 };
+  return { phase: phaseOf(s), working: s.working, queued: s.queued, waiting: s.listOpen || s.questions > 0 || s.rewinding };
 }
 
 function phaseOf(s: PhaseInputs): Phase {
@@ -104,10 +109,11 @@ function phaseOf(s: PhaseInputs): Phase {
 // apart from the keys' order: usePaste is off while the model list is drawn (App.tsx, isActive), so the list is not asked,
 // and in the moment before Ink turns it off a paste went into the prompt; and a search typed in the detail view takes it
 // even while a question is drawn (release 6 plan, Task 2). The menu is never asked: a paste goes into the prompt either
-// way.
+// way. While /rewind's flow is under way a paste goes nowhere from its first moment, before its list is drawn and while
+// a choice works with nothing drawn; a search typed in the detail view still takes it (release 9 plan, step 17, rev 3).
 export function pasteTo(s: PhaseInputs): "search" | "prompt" | null {
   if (s.printed || s.review) return null;
   if (s.detail?.search?.typing) return "search";
-  if (s.question || s.search || s.detail) return null;
+  if (s.question || s.search || s.detail || s.rewinding) return null;
   return "prompt";
 }

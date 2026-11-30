@@ -197,6 +197,9 @@ export const queue = (ui: UI, fns: Fns) => {
           ui.working.current = false;
         }
       }
+      // Release 9 plan, step 17: /rewind and its other names open the list of the conversation's prompts, holding the
+      // queue until its flow ends (rewind.ts); during a turn they wait in the queue, as /clear and /resume do (Q4 (a)).
+      if (alone("/rewind") || alone("/undo") || alone("/checkpoint")) return fns.rewindOpen(command);
       if (alone("/clear") || alone("/resume") || command === "/branch") {
         const refused = fns.stillRunning(command);
         if (refused) return fns.say(refused);
@@ -214,7 +217,7 @@ export const queue = (ui: UI, fns: Fns) => {
       // A mistyped command must not become a paid turn.
       // A slash and a bare word on its own is a command; "/tmp is full" is a message, "/exit now" is not.
       if (!account && !listing && /^\/[a-z]+$/i.test(text)) return fns.say({ text: `Unknown command: ${text}. Commands: ${COMMANDS}`, color: "error" });
-      if (words.length && ["/exit", "/errors", "/model", "/screen", "/settings", "/keybindings", "/clear", "/resume", "/hooks", "/mcp"].includes(command))
+      if (words.length && ["/exit", "/errors", "/model", "/screen", "/settings", "/keybindings", "/clear", "/resume", "/hooks", "/mcp", "/rewind", "/undo", "/checkpoint"].includes(command))
         return fns.say({ text: `${command} takes nothing after it.`, color: "error" });
       ui.abort.current = new AbortController();
       const turn = !account && !listing;

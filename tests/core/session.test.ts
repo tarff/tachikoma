@@ -1428,6 +1428,53 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
       expect(readFileSync(c.a, "utf8")).toBe("new");
     });
 
+    // Release 9 plan, step 17 (the user's choice Q-A (a)): what /rewind lists, read from the conversation file and the
+    // store once, writing nothing.
+    it("lists the conversation's prompts for /rewind, each with how many files the lead changed from it on, writing nothing", async () => {
+      const c = await copying([
+        reply("seen"),
+        callTool("c1", "write_file", { path: "a.txt", content: "new" }),
+        reply("done"),
+        callTool("c2", "write_file", { path: "b.txt", content: "made" }),
+        reply("done"),
+      ]);
+      await c.session.send("look");
+      await c.session.send("write a");
+      await c.session.send("make b");
+      const file = readFileSync(c.p.file, "utf8");
+      const list = readFileSync(path.join(c.folder, CHECKPOINTS, LIST), "utf8");
+      const got = c.session.rewindList();
+      expect(got).toMatchObject({
+        prompts: [
+          { n: 1, words: "look", files: 2 },
+          { n: 2, words: "write a", files: 2 },
+          { n: 3, words: "make b", files: 1 },
+        ],
+      });
+      // The store's view as it was read, for step 19 to ask whether code can be restored.
+      expect("kept" in got && got.kept?.refused(2)).toBeUndefined();
+      expect(readFileSync(c.p.file, "utf8")).toBe(file);
+      expect(readFileSync(path.join(c.folder, CHECKPOINTS, LIST), "utf8")).toBe(list);
+    });
+
+    it("lists the prompts for /rewind with no count when there is no store of copies", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], { more: { checkpoints: undefined } });
+      await c.session.send("write a");
+      expect(c.session.rewindList()).toEqual({ prompts: [{ n: 1, words: "write a", files: 0 }] });
+    });
+
+    it("says why the conversation file cannot be read when asked what /rewind lists", async () => {
+      const c = await copying([reply("seen")]);
+      await c.session.send("look");
+      writeFileSync(c.p.file, "not a session\n");
+      expect(c.session.rewindList()).toEqual({ problem: `${c.p.file} could not be read as a session (its first line is missing or damaged).` });
+    });
+
+    it("names what a session with no saved conversation lacks when asked what /rewind lists", async () => {
+      const c = await copying([], { more: { transcript: undefined } });
+      expect(() => c.session.rewindList()).toThrow(/^Session\.rewindList needs a saved session$/);
+    });
+
     it("names what a session with no store of copies lacks when asked to restore code", async () => {
       const c = await copying([], { more: { checkpoints: undefined } });
       await expect(c.session.restoreCode(1, async () => true)).rejects.toThrow(/^Session\.restoreCode needs the store of file copies and a saved session$/);

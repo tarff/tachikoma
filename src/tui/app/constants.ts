@@ -61,7 +61,7 @@ export const isFile = (file: string) => {
 
 export const COMMANDS =
   "/lead <provider:model>, /model, /login chatgpt, /logout chatgpt, /clear, /resume, /branch [name], /rename <name>, " +
-  "/export [file], /compact [words], /autocompact <tokens>, /tasks, /hooks, /mcp, /memory, /lesson <text>, " +
+  "/export [file], /compact [words], /autocompact <tokens>, /rewind, /tasks, /hooks, /mcp, /memory, /lesson <text>, " +
   "/errors, /screen, /settings, /keybindings, /vim, /exit";
 // Release 8a plan, Task 7's words, approved by the user on 2026-11-06: the `/` menu's notes; /resume with no other
 // session saved; /branch before any prompt, or once saving has stopped (session.ts, "Saving fails"), and /rename then, as
@@ -157,6 +157,7 @@ export const NAMES = [
   "/exit", "/errors", "/lead", "/model", "/login", "/logout", "/tasks", "/hooks", "/mcp", "/screen", "/settings", "/keybindings", "/vim",
   "/clear", "/resume", "/branch", "/rename", "/export", "/compact", "/autocompact",
   "/memory", "/lesson", // 8d plan, step 28: so `/lesson some words` is a command, not a paid prompt
+  "/rewind", "/undo", "/checkpoint", // release 9 plan, step 17: so `/rewind now` is a command, never a paid prompt
 ];
 export const isCommand = (text: string) =>
   NAMES.includes(text.split(/\s+/)[0]!.toLowerCase()) || /^\/[a-z]+$/i.test(text) || /^\/[^\s/:]+:\S/.test(text);

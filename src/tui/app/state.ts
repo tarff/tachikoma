@@ -20,6 +20,7 @@ import type { History } from "../history.js";
 import { named } from "../keys.js";
 import type { Listing } from "../menus.js";
 import type { PickerKey } from "../ModelPicker.js";
+import type { Listed } from "../PromptList.js";
 import { TerminalOwner } from "../owner.js";
 import { now as nowOf, phaseInputs } from "../phase.js";
 import { type Draft, Pictures } from "../pictures.js";
@@ -276,6 +277,11 @@ export function useAppState({
     w.timer = setTimeout(w.fire, NOTIFY_MS);
   };
   const listOpen = useRef(false); // the picker or the sessions' list, for keys and answers read before the screen is drawn again
+  // /rewind's list of the conversation's prompts while it is open (PromptList.tsx), the picker phase too, with Select's
+  // keys; and the live rewinding state, set the moment the command runs and cleared once when its flow ends, which holds
+  // the queue and sends a paste nowhere, whatever is drawn (release 9 plan, step 17, rev 3; phase.ts).
+  const [rewindList, setRewindList] = useState<{ prompts: Listed[] } | null>(null);
+  const rewinding = useRef(false);
   const announced = useRef(new Set<string>()); // background subagents whose ending has been shown
   const [, rerender] = useState(0);
   // A failure of the system's tool comes after the copy, and replaces its line in the hint row (release 5 design,
@@ -351,7 +357,7 @@ export function useAppState({
   // this drawing's values: Ink's root is non-concurrent (above), so React draws and commits in one go, and useInput's and
   // usePaste's handler is the committed drawing's (useEffectEvent). Only the keys and the wheel ask for the menu, where
   // it was found before: finding an `@` menu can list a folder (menuFor). A paste asks pasteTo() of the same inputs.
-  const phaseRefs = { ended, leaving, printed, drawn: frame, listOpen, questions, detail, search, working, queue };
+  const phaseRefs = { ended, leaving, printed, drawn: frame, listOpen, questions, detail, search, working, queue, rewinding };
   const happening = (findMenu?: () => boolean) => nowOf(phaseInputs(phaseRefs, findMenu));
   // Filled in by this drawing once it has worked them out, after making the functions that read them (App.tsx): the
   // conversation's height, and `latest`, through which newPicture's settle calls the latest drawing's functions.
@@ -372,7 +378,7 @@ export function useAppState({
     happening, late, toolLine, answered, run, copy, leaving, leavingLine, reviewing, setReviewing, saved, sessions, setSessions,
     editingBack, leftLines, closeMemory, memory,
     hooks, hookStatus, mcp, mcpList, setMcpList, form, setForm, palette, lastSaid, command,
-    formOpen, notifyWait, waitOn, keyed, idleWait, settingsStop,
+    formOpen, notifyWait, waitOn, keyed, idleWait, settingsStop, rewindList, setRewindList, rewinding,
   } as const;
 }
 

@@ -26,6 +26,9 @@ import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from ".
 import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
 import { Session, type SessionOptions } from "../../src/core/session.js";
+import { Checkpoints } from "../../src/core/checkpoints.js";
+import { REWIND_WORDS } from "../../src/core/rewindWords.js";
+import { DOUBLE_PRESS_MS } from "../../src/tui/app/constants.js";
 import { projectFile } from "../../src/core/datadir.js";
 import { attachErrorLog } from "../../src/core/errorlog.js";
 import { exportText } from "../../src/core/exportText.js";
@@ -223,6 +226,9 @@ async function mount(
     theme?: Theme; // the look and palette, as cli.tsx gives them; the dark full one when not given (TUI design pass, Task 7)
     memory?: AppProps["memory"]; // long-term memory in the window (8d plan, step 28); none when not given
     instructions?: InstructionFile[]; // the files the instruction files' read again puts in (release 8e plan, step 15); none when not given
+    // The lead's file copies taken in "off" through the project's workspace, as cli.tsx gives them (release 9 plan, step
+    // 12); none when not given.
+    copies?: boolean;
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -290,6 +296,7 @@ async function mount(
     ...(hooks ? { hooks } : {}),
     ...(opts.servers ? { servers: opts.servers } : {}),
     ...(mcp ? { servers: mcp.servers, mcp: mcpTools(mcp.servers, bus, approveOf(mcp.servers)) } : {}),
+    ...(opts.copies ? { copies: "off", checkpoints: new Checkpoints(ctx.workspace, "off") } : {}),
   });
   const historyFile = opts.historyFile ?? path.join(histories, `${nextHistory++}.jsonl`);
   if (opts.past) writeFileSync(historyFile, opts.past.map((p) => `${JSON.stringify(p)}\n`).join(""));
@@ -1427,8 +1434,10 @@ describe("App's keys for stopping and exiting", () => {
     expect(app.lastFrame()).toContain("› abcd");
     await press(app, "\u001b");
     expect(app.lastFrame()).toMatch(/^›$/m);
-    await press(app, "\u001b", "\u001b"); // on an empty prompt, nothing
+    // On an empty prompt Esc Esc runs /rewind (release 9 plan, step 17), which has nothing to list here.
+    await press(app, "\u001b", "\u001b");
     expect(app.lastFrame()).toMatch(/^›$/m);
+    expect(app.lastFrame()).toContain(REWIND_WORDS.nothing);
   });
 
   it("clears the prompt on Ctrl-C, and on an empty prompt asks for a second press, which exits", async () => {
@@ -11669,6 +11678,242 @@ describe("App's sessions", () => {
     await type(app, "new");
     await waitFor(() => lead.asked.length === 4);
     expect(lead.asked[3]!.messages).toEqual([typed("new")]);
+  });
+});
+
+// Release 9 plan, step 17: /rewind, /undo and /checkpoint, and Esc Esc on an empty prompt, open the list of the
+// conversation's prompts; in this step every choice only closes it (steps 18 and 19 fill them in). While the flow is
+// under way the queue is held and a paste goes nowhere, from the moment the command runs.
+describe("App's /rewind", () => {
+  const DOWN = "\u001b[B";
+  const PASTE = "\u001b[200~pasted words\u001b[201~";
+  const HINT = "↑↓ move · Enter open · Esc close";
+  const saved = (turns: ConstructorParameters<typeof FakeProvider>[1], opts: Parameters<typeof mount>[1] = {}) =>
+    mount(turns, { ...opts, save: true });
+  // A saved window whose lead is held, with one prompt answered: its list has one row.
+  const answered = async (opts: Parameters<typeof mount>[1] = {}) => {
+    const lead = new Held("fake:a");
+    const m = await saved([], { ...opts, lead });
+    await type(m.app, "first");
+    lead.answer("one");
+    await until(m.app, "one");
+    return { ...m, lead };
+  };
+  // The prompt box as drawn: empty.
+  const emptyPrompt = (app: ReturnType<typeof render>) => expect(app.lastFrame()).toMatch(/^›$/m);
+
+  it("opens the list on Esc Esc on an empty prompt, and not on one Esc", async () => {
+    const { app } = await answered();
+    await press(app, "\u001b");
+    expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+    await press(app, "\u001b");
+    await until(app, REWIND_WORDS.heading);
+    expect(app.lastFrame()).toMatch(new RegExp(`${esc(REWIND_WORDS.heading)}\\nfirst\\n${esc(HINT)}`));
+  });
+
+  it("clears the prompt on Esc Esc with text in it, opening no list", async () => {
+    const { app } = await answered();
+    await press(app, "abc", "\u001b", "\u001b");
+    emptyPrompt(app);
+    expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+  });
+
+  it.each(["/rewind", "/undo", "/checkpoint"])("opens the list on %s, and closes it on Esc", async (command) => {
+    const { app } = await answered();
+    await type(app, command);
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\u001b");
+    await gone(app, REWIND_WORDS.heading);
+    emptyPrompt(app);
+  });
+
+  it.each(["/rewind", "/undo", "/checkpoint"])("says %s takes nothing after it", async (command) => {
+    const { app, lead } = await answered();
+    await type(app, `${command} now`);
+    await until(app, `${command} takes nothing after it.`);
+    expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+    expect(lead.asked).toHaveLength(1);
+  });
+
+  it("lists each prompt by its first line, oldest first, with how many files the lead changed from it on under it", async () => {
+    const { app } = await saved(
+      [reply("seen"), callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written"), reply("all said")],
+      { copies: true, mode: "project" },
+    );
+    await type(app, "look");
+    await until(app, "seen");
+    await type(app, "write a");
+    await until(app, "written");
+    await press(app, "say hi", "\n", "and more", "\r"); // Ctrl+J's line break: the row shows the first line only
+    await until(app, "all said");
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    expect(app.lastFrame()).toMatch(
+      new RegExp(`${esc(REWIND_WORDS.heading)}\\nlook\\n  1 file changed\\nwrite a\\n  1 file changed\\nsay hi\\n${esc(HINT)}`),
+    );
+  });
+
+  it("says there is nothing to rewind with no prompt, and that saving stopped in a window not saved", async () => {
+    const { app } = await saved([]);
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.nothing);
+    const unsaved = await mount([reply("one")]);
+    await type(unsaved.app, "first");
+    await until(unsaved.app, "one");
+    await type(unsaved.app, "/rewind");
+    await until(unsaved.app, "/rewind needs this session saved, and saving it stopped.");
+    expect(unsaved.app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+  });
+
+  it("says in red why the conversation file cannot be read, opening no list", async () => {
+    await inColour(1, async () => {
+      const { app, session } = await answered();
+      writeFileSync(session.transcript!.file, "not a session\n");
+      await type(app, "/rewind");
+      const line = `${session.transcript!.file} could not be read as a session (its first line is missing or damaged).`;
+      await until(app, `\u001b[31m${line.slice(0, 10)}`);
+      // A line that may wrap at the screen's width: its words whole, without the frame's blanks and line breaks.
+      const bare = (s: string) => s.replace(/\s/g, "");
+      expect(bare(stripVTControlCharacters(app.lastFrame()!))).toContain(bare(line));
+      expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+    });
+  });
+
+  it("says /rewind waits while a background command runs", async () => {
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("exec is not used here")),
+      start: () => standInRun(new Promise<ExecResult>(() => {})),
+    };
+    const { app } = await saved([callTool("c1", "shell", { command: "npm run dev", background: true }), reply("started")], { executor, mode: "never" });
+    await type(app, "go");
+    await until(app, "started");
+    await type(app, "/rewind");
+    await until(app, "/rewind waits until no subagent or command is running: t1 still running. /tasks stop stops them.");
+    expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+  });
+
+  it("says /rewind waits while a subagent runs", async () => {
+    const { app, tasks } = await answered({ worker: new Held("fake:w") });
+    tasks.start("find x", { background: true });
+    await waitFor(() => tasks.all[0]!.state === "running");
+    await type(app, "/rewind");
+    await until(app, "/rewind waits until no subagent or command is running: t1 still running. /tasks stop stops them.");
+    expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+  });
+
+  it("says /rewind waits while a subagent is waiting to start", async () => {
+    const { app, tasks } = await answered({ worker: new Held("fake:w") });
+    tasks.setMax(0);
+    tasks.start("find x", { background: true });
+    expect(tasks.all[0]!.state).toBe("waiting");
+    await type(app, "/rewind");
+    await until(app, "/rewind waits until no subagent or command is running: t1 still running. /tasks stop stops them.");
+    expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+  });
+
+  it("holds /rewind typed during a turn in the queue, and opens the list once the turn ends", async () => {
+    const { app, lead } = await answered();
+    await type(app, "second");
+    await waitFor(() => lead.asked.length === 2);
+    await type(app, "/rewind");
+    expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+    lead.answer("two");
+    await until(app, REWIND_WORDS.heading);
+    expect(app.lastFrame()).toMatch(new RegExp(`${esc(REWIND_WORDS.heading)}\\nfirst\\nsecond\\n`));
+  });
+
+  // Q4 (a), and the user's choice Q-B (a): the Esc that stops a turn is not a first press, so the next Esc alone opens
+  // nothing; Esc Esc after that, within the press-twice window, opens the list.
+  it("stops a turn on Esc, opens no list on a second Esc right after, and opens it on two more", async () => {
+    const { app, lead } = await answered();
+    await type(app, "second");
+    await waitFor(() => lead.asked.length === 2);
+    await press(app, "\u001b");
+    await gone(app, "Esc to stop");
+    await press(app, "\u001b");
+    expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+    await new Promise((r) => setTimeout(r, DOUBLE_PRESS_MS)); // that Esc's window passes
+    await press(app, "\u001b", "\u001b");
+    await until(app, REWIND_WORDS.heading);
+  });
+
+  // Held behind the list in the queue, a prompt goes once the flow ends: by Esc, by "Never mind", or, in this step, by
+  // any other choice, which does nothing yet (steps 18 and 19).
+  it.each([
+    ["Esc in the prompts", ["\u001b"]],
+    ["Never mind", ["\r", DOWN, DOWN, DOWN, DOWN, DOWN, "\r"]],
+    ["Restore conversation, which does nothing yet", ["\r", DOWN, "\r"]],
+  ])("holds a queued prompt while the list is open, and sends it once %s ends the flow, nothing said", async (_, keys) => {
+    const { app, lead, session } = await answered();
+    await type(app, "second");
+    await waitFor(() => lead.asked.length === 2);
+    await type(app, "/rewind");
+    await type(app, "third");
+    lead.answer("two");
+    await until(app, REWIND_WORDS.heading);
+    await tick();
+    expect(lead.asked).toHaveLength(2);
+    await press(app, ...keys);
+    await gone(app, REWIND_WORDS.heading);
+    await waitFor(() => lead.asked.length === 3);
+    expect(prompts(session)).toEqual(["first", "second", "third"]); // the conversation kept, the queued prompt sent after it
+    expect(app.lastFrame()).toMatch(/● two\n+› third\n/); // nothing said between
+  });
+
+  it("goes back from the choices to the prompts on Ctrl-C, as on Esc, and closes the list on a second", async () => {
+    const { app } = await answered();
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\r");
+    await until(app, "Never mind");
+    expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+    await press(app, "\u0003");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\u0003");
+    await gone(app, REWIND_WORDS.heading);
+    expect(app.lastFrame()).not.toContain("Press Ctrl-C again to exit");
+  });
+
+  it("takes no typed prompt or paste into the prompt box while either list is open, and starts no turn", async () => {
+    const { app, lead } = await answered();
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "hello", PASTE);
+    expect(app.lastFrame()).toContain(REWIND_WORDS.heading);
+    await press(app, "\r");
+    await until(app, "Never mind");
+    await press(app, "hello", PASTE);
+    expect(app.lastFrame()).toContain("Never mind");
+    await press(app, "\u001b", "\u001b");
+    await gone(app, REWIND_WORDS.heading);
+    emptyPrompt(app);
+    expect(app.lastFrame()).not.toContain("hello");
+    expect(app.lastFrame()).not.toContain("pasted words");
+    await tick();
+    expect(lead.asked).toHaveLength(1);
+  });
+
+  // Rev 3: the paste arrives before the list is drawn, so only the live rewinding state can turn it away.
+  it("drops a paste written with /rewind and Enter in one go, before the list is drawn", async () => {
+    const { app, lead } = await answered();
+    app.stdin.write(`/rewind\r${PASTE}`);
+    await until(app, REWIND_WORDS.heading);
+    expect(app.lastFrame()).not.toContain("pasted words");
+    await press(app, "\u001b");
+    await gone(app, REWIND_WORDS.heading);
+    emptyPrompt(app);
+    expect(app.lastFrame()).not.toContain("pasted words");
+    await tick();
+    expect(lead.asked).toHaveLength(1);
+  });
+
+  it("draws the list in the prompt's place in full screen", async () => {
+    const { app } = await answered({ full: true });
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    expect(app.lastFrame()).toContain(HINT);
+    await press(app, "\u001b");
+    await gone(app, REWIND_WORDS.heading);
   });
 });
 
