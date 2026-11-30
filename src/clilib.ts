@@ -1277,8 +1277,12 @@ export function systemAgain(
 export function checkpointsOf(o: { interactive: boolean; enabled: boolean | undefined; sandbox: Sandbox; launch: string; workspace: Workspace }):
   Checkpoints | undefined {
   if (!o.interactive || o.enabled === false) return undefined;
-  return new Checkpoints(o.workspace, o.sandbox === "copy" ? `copy ${o.launch}` : o.sandbox);
+  return new Checkpoints(o.workspace, placeOf(o.sandbox, o.launch));
 }
+
+// The launch's place, as the store marks it, also for an interrupted restore's clean-up where there is no store: -p, or
+// the setting off (release 9 plan, step 15's review, the user's choice).
+export const placeOf = (sandbox: Sandbox, launch: string) => (sandbox === "copy" ? `copy ${launch}` : sandbox);
 
 export function leadSession(opts: Omit<SessionOptions, "pictures">): { session: Session; pictures: Pictures } {
   const pictures = new Pictures();

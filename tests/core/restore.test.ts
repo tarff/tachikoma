@@ -549,6 +549,35 @@ describe("Restore code's record of a put-back in flight", () => {
     expect(rows(flight).map((x) => x.t)).toEqual(["start", "wrote", "end"]);
   });
 
+  // Step 15's review: two clean-ups of one record. An unstage of a leftover already gone does nothing; two clean-ups at
+  // once remove exactly its leftovers and never reject, but one of them can fail inside, its walk meeting a folder the
+  // other just removed, leaving the record closed only by the other (seen on the host). So Restore code waits for the
+  // launch's clean-up before its own (session.ts, `leftovers`).
+  for (const where of ["host", "box"] as const) {
+    it(`does nothing more at a second unstage of a leftover already gone, and two clean-ups of one record at once remove only its leftovers (${where})`, async () => {
+      const s = setup("live", (root) => new BoxWorkspace("box1", standIn(), root));
+      put(s, "d/deeper/a.txt", "a0");
+      await write(s, 1, "d/deeper/a.txt", "a1");
+      rmSync(s.at("d"), { recursive: true });
+      const r = done((await restore(s, 1, { ws: new BoxWorkspace("box1", standIn("swapEnd"), s.root) })).got);
+      const flight = path.join(r.folder, IN_FLIGHT);
+      expect([leftovers(s.at("d/deeper")).length, rows(flight).map((x) => x.t)]).toEqual([1, ["start", "wrote"]]);
+      put(s, "keep/b.txt.tachikoma-restore.1.0123abcd.tmp", "not ours");
+      put(s, "e.txt", "e0");
+      const ws = () => (where === "host" ? new LocalWorkspace(s.root) : new BoxWorkspace("box1", standIn(), s.root));
+      await expect(Promise.all([clearLeftovers(s.folder, "live", ws()), clearLeftovers(s.folder, "live", ws())])).resolves.toEqual([undefined, undefined]);
+      expect(existsSync(s.at("d"))).toBe(false);
+      expect([readdirSync(s.at("keep")), text(s, "e.txt")]).toEqual([["b.txt.tachikoma-restore.1.0123abcd.tmp"], "e0"]);
+      // Closed by one of them at least, by both when neither failed inside.
+      const [start, wrote, ...ends] = rows(flight);
+      expect([start!.t, wrote!.t, ends.length >= 1 && ends.length <= 2 && ends.every((x) => x.t === "end")]).toEqual(["start", "wrote", true]);
+      // The record's leftover, once more, with it gone: nothing thrown, nothing touched.
+      const left = { staged: start!.staged as string, file: wrote!.file as string, made: start!.made as { folder: string; id: string }[] };
+      await expect(ws().unstage(left)).resolves.toBeUndefined();
+      expect([existsSync(s.at("d")), readdirSync(s.at("keep")), text(s, "e.txt")]).toEqual([false, ["b.txt.tachikoma-restore.1.0123abcd.tmp"], "e0"]);
+    });
+  }
+
   it("closes the record of each put-back that ended, so the next restore has nothing to remove", async () => {
     const s = setup();
     put(s, "a.txt", "a0");

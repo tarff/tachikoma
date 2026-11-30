@@ -251,6 +251,9 @@ export interface SessionOptions {
   // told the session's own folder at each call. None in -p (Q7 (a)) or with fileCheckpointingEnabled false; a
   // subagent's session takes none, nor one with no transcript, which has no folder.
   checkpoints?: Checkpoints;
+  // The launch's clean-up of an interrupted restore's leftovers (cli.tsx), which Restore code waits for before its own,
+  // as two clean-ups of one record at once can fail inside (release 9 plan, step 15's review, the user's choice).
+  leftovers?: Promise<void>;
   // The user's hooks (release 8b plan, Task 6): the window's, or a subagent's from hooks.for. `paths` turns a tool's paths
   // into the ones hooks are sent and back (hooks/tools.ts, pathsFor): the launch's, from the project's real root and the
   // sandbox's mode, as ctx.root is the box's /work there; without it, ctx.root's on the host.
@@ -801,6 +804,7 @@ export class Session {
     if (!reads || !store || !t) throw new Error("Session.restoreBoth needs the rewinding option, the store of file copies and a saved session");
     this.#running = true;
     try {
+      await this.opts.leftovers; // the launch's clean-up first (step 15's review, the user's choice)
       if (t.failed !== null) return { kind: "unsaved" };
       const read = readTranscript(t.file, t.pictures);
       if ("problem" in read) return { kind: "unread", problem: read.problem };
@@ -824,7 +828,10 @@ export class Session {
         }
       }
       const restored = await putBack(store, workspace, folder, checked, begun, hooks, signal);
-      const skipped = [...restored.notPut.map((f) => f.path), ...restored.cannot, ...(restored.stopped ?? [])];
+      // Every file not known to be put back, those whose put-back lost its answer too (step 15's review, the user's
+      // choice).
+      const unknown = (restored.unknown ?? []).map((f) => f.path);
+      const skipped = [...restored.notPut.map((f) => f.path), ...restored.cannot, ...(restored.stopped ?? []), ...unknown];
       const conversation = this.#rewindTo(t, reads, n, { id: begun.id, ...(skipped.length > 0 && { skipped }) });
       return { kind: "done", ...restored, conversation };
     } finally {
@@ -849,6 +856,7 @@ export class Session {
     if (!store || !t) throw new Error("Session.restoreCode needs the store of file copies and a saved session");
     this.#running = true;
     try {
+      await this.opts.leftovers; // the launch's clean-up first (step 15's review, the user's choice)
       const read = readTranscript(t.file, t.pictures);
       if ("problem" in read) return { kind: "unread", problem: read.problem };
       const folder = path.dirname(pathsOf(t.file).pictures);

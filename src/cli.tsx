@@ -37,6 +37,7 @@ import {
   networkLine,
   newSaved,
   openSaved,
+  placeOf,
   prose,
   protectionOf,
   type Ready,
@@ -828,6 +829,16 @@ const said = [...opened.lines, ...opened.interrupted.map((text) => ({ text })), 
   ...l,
   text: visible(l.text),
 }));
+// An interrupted restore's opening removes the leftovers of this session's swaps still in flight in this place, through
+// its workspace (step 10's proposal (a), the user's choice; restore.ts), in -p too, and with file copies off, where no
+// store is, as the notice is marked said there and no later opening would (step 15's review, the user's choice). A
+// copy's folder holds no restores, so nothing of the original's is touched. Started now; Restore code waits for it, as
+// two clean-ups of one record at once can fail inside (restore.test.ts), and -p before its prompt, as the run may end
+// before a clean-up left running.
+const leftovers =
+  opened.interrupted.length === 0
+    ? Promise.resolve()
+    : clearLeftovers(path.dirname(sessionPaths(sessions, opened.conversation.id).pictures), placeOf(sandbox, sessionId), workspace);
 // The subagents a crash cut short, and the background commands that had not ended (background commands plan, choice 15),
 // reach the model with its next request, as waiting answers do (release 8a design, "Resuming"), and are marked reported
 // once handed out: the window's session's, which /clear, /resume and /branch switch (release 8a plan, Task 7).
@@ -868,6 +879,7 @@ const { session, pictures } = leadSession({
   ...(interactive && { rewinding: windowSessions }),
   // The lead's file copies, and the place marked on each typed prompt's line (release 9 plan, step 12).
   ...(checkpoints && { checkpoints, copies: checkpoints.place }),
+  leftovers, // the interrupted restore's clean-up, which Restore code waits for (step 15's review)
   // Memory, whenever it is not switched off (step 27): the saver of turns (step 22), the note on a first message (step
   // 24), the lessons on a failed call (step 25) and the lesson ask (step 26), each going ahead only while memory is on.
   ...(saver && {
@@ -927,6 +939,7 @@ if (parsed.print !== undefined) {
   // Loaded once the error listeners are on, so a start line or mend that failed is said now, not at the first write.
   for (const line of said) console.error(gray(line.text));
   opened.shown(); // before the load, which says a write that failed (release 9 plan, step 15)
+  await leftovers; // the interrupted restore's clean-up (step 15's review)
   session.load(opened.conversation);
   // The launch's instruction files, when the conversation's prompt is the one just built from them (release 8e plan, step
   // 15; Q26), before SessionStart, so their mcp_tool hooks are skipped as the launch's SessionStart's are (Q14).
@@ -1163,13 +1176,8 @@ if (parsed.print !== undefined) {
   for (const line of mcpLines(servers, { print: false })) bus.emit("mcp-note", line);
   for (const message of unsaved) bus.emit("error", { kind: "mcp", attempted: "MCP answers", message, lead: session.lead.id });
   // The intro, its interrupted restores' lines among them, is drawn by now, so they are marked said, before the load,
-  // which says a write that failed (release 9 plan, step 15; Q17 (a)). An interrupted restore's opening also removes the
-  // leftovers of this session's swaps still in flight in this place, through its workspace (step 10's proposal (a), the
-  // user's choice; restore.ts); a copy's folder holds no restores, so nothing of the original's is touched.
+  // which says a write that failed (release 9 plan, step 15; Q17 (a)).
   opened.shown();
-  if (checkpoints && opened.interrupted.length > 0) {
-    void clearLeftovers(path.dirname(sessionPaths(sessions, opened.conversation.id).pictures), checkpoints.place, workspace);
-  }
   session.load(opened.conversation);
   if (opened.built) session.instructionsLoaded(instructions.read, "session_start"); // as for -p, above
   session.start(source);

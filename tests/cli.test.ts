@@ -8,6 +8,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -1209,6 +1210,34 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     if ("problem" in read) throw new Error(read.problem);
     expect(read.damaged).toBe(1);
     expect(read.messages.map((m) => m.parts)).toEqual(["first", "one", "next", "done"].map((text) => [{ type: "text", text }]));
+  });
+
+  // Release 9 plan, step 15's review (the user's choice): -p says an interrupted restore and marks it said, so it also
+  // removes that restore's leftovers in this place, as the window's launch does, or no later opening would.
+  it("says an interrupted restore with -p, marks it said, and removes the leftovers its record holds in this place", async () => {
+    const { url } = await standIn();
+    const { proj, data, dir } = place();
+    const folder = path.join(dir, "cut", "restores", "r1");
+    const made = path.join(proj, "d");
+    mkdirSync(made);
+    const staged = path.join(made, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+    writeFileSync(staged, "new");
+    writeFileSync(path.join(made, "..", "b.txt.tachikoma-restore.1.0123abcd.tmp"), "not ours"); // no record holds it
+    const id = (p: string) => {
+      const st = statSync(p, { bigint: true });
+      return `${st.dev}:${st.ino}`;
+    };
+    mkdirSync(folder, { recursive: true });
+    const flight = path.join(folder, "in-flight.jsonl");
+    writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [{ folder: made, id: id(made) }] })}\n`);
+    const restoring = { t: "restoring", at, id: "r1", n: 1, files: [path.join(proj, "a.txt")], folder };
+    const file = write(dir, "cut", [start("cut"), message("user", "first"), message("assistant", "one"), restoring]);
+    const r = await tachiLater("-p", "next", "-r", "cut", where(proj, data, url));
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain(`A restore to before prompt 1 was interrupted. These files may be partly put back: ${path.join(proj, "a.txt")}.`);
+    expect([existsSync(made), readdirSync(proj)]).toEqual([false, ["b.txt.tachikoma-restore.1.0123abcd.tmp"]]);
+    expect(readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t)).toEqual(["start", "end"]);
+    expect(readFileSync(file, "utf8")).toContain('"t":"restore-reported"');
   });
 
   it("tells the model of a subagent that had not finished and of a call a crash left without its result", async () => {

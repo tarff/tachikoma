@@ -31,6 +31,7 @@ import {
 } from "../../src/core/types.js";
 import { type Executor, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
+import type { Unknown } from "../../src/exec/workspace.js";
 import { type Event, type Hook, readHooks } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { type Ran, runHook } from "../../src/hooks/run.js";
@@ -7524,14 +7525,35 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
     class Stopping extends LocalWorkspace {
       stopped = false;
     }
+    // A workspace whose swap of `lose` is done and then answers that its answer was lost, as the box's finish can
+    // (step 13's review, round 2). The host's own swap never loses its answer, so its type has no such answer; the
+    // box's (Workspace's) is given through `never`.
+    class Losing extends LocalWorkspace {
+      lose = "";
+      override async swapIn(...args: Parameters<LocalWorkspace["swapIn"]>): ReturnType<LocalWorkspace["swapIn"]> {
+        const got = await super.swapIn(...args);
+        const lost: Unknown = { kind: "unknown", error: "the answer was lost" };
+        return args[0] === this.lose ? (lost as never) : got;
+      }
+    }
     // A session's file and a project of its own holding a.txt and b.txt; each of the two prompts has the lead write both,
     // the copies taken in "off", or in "live" through a Stopping workspace. `fails`: the kind of line that cannot be
     // written, `whole` as FailsOn's.
-    const both = async (o: { fails?: string; whole?: boolean; reads?: ReturnType<typeof rereads>; live?: boolean } = {}) => {
+    // A workspace that counts the looks at files, which Restore code's check begins with.
+    class Counting extends LocalWorkspace {
+      looks = 0;
+      override async look(...args: Parameters<LocalWorkspace["look"]>) {
+        this.looks++;
+        return super.look(...args);
+      }
+    }
+    const both = async (
+      o: { fails?: string; whole?: boolean; reads?: ReturnType<typeof rereads>; live?: boolean; losing?: boolean; leftovers?: Promise<void> } = {},
+    ) => {
       const s = saving();
       const t = o.fails ? Object.assign(new FailsOn(s.t.file, s.t.pictures, { inherits: true }), { kind: o.fails, whole: o.whole ?? false }) : s.t;
       const ctx = await tempContext();
-      const workspace = o.live ? new Stopping(ctx.root) : ctx.workspace;
+      const workspace = o.live ? new Stopping(ctx.root) : o.losing ? new Losing(ctx.root) : o.leftovers ? new Counting(ctx.root) : ctx.workspace;
       const [a, b] = ["a.txt", "b.txt"].map((f) => path.join(ctx.root, f)) as [string, string];
       writeFileSync(a, "a0");
       writeFileSync(b, "b0");
@@ -7546,7 +7568,7 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
       const place = o.live ? "live" : "off";
       const session = new Session({ lead: new FakeProvider("a", [...writes(1), ...writes(2), ...writes(3)]), tools: [writeFileTool], system: "t",
         ctx: { ...ctx, workspace }, bus, id: s.id, transcript: t, memory, rewinding: o.reads ?? rereads(), copies: place,
-        checkpoints: new Checkpoints(workspace, place) });
+        checkpoints: new Checkpoints(workspace, place), ...(o.leftovers && { leftovers: o.leftovers }) });
       await session.send("one");
       await session.send("two");
       const contents = () => [readFileSync(a, "utf8"), readFileSync(b, "utf8")];
@@ -7582,6 +7604,36 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
       expect(c.contents()).toEqual(["a1", "by hand"]);
       expect(savedLines(c.t).at(-1)).toEqual({ t: "rewound", at: expect.any(String), n: 2, id: expect.any(String), skipped: [c.real[1]] });
       expect(c.session.prompts).toEqual(["one"]);
+    });
+
+    // Step 15's review (the user's choice): a file whose put-back may or may not have been done is named as not put
+    // back in the rewound line too.
+    it("names a file whose put-back lost its answer in its rewound line, the conversation rewound", async () => {
+      const c = await both({ losing: true });
+      (c.workspace as Losing).lose = c.real[1]!;
+      const got = await c.session.restoreBoth(2, async () => true);
+      expect(got).toMatchObject({ kind: "done", put: 1, unknown: [{ path: c.real[1], error: "the answer was lost" }], conversation: "done" });
+      expect(savedLines(c.t).at(-1)).toEqual({ t: "rewound", at: expect.any(String), n: 2, id: expect.any(String), skipped: [c.real[1]] });
+      expect(c.session.prompts).toEqual(["one"]);
+    });
+
+    // Step 15's review (the user's choice): the launch's clean-up of an interrupted restore and Restore code's own must
+    // not run at once (restore.test.ts), so either restore waits for the launch's before it looks at a file.
+    it("waits for the launch's clean-up of leftovers before Restore code, or Restore code and conversation, looks at a file", async () => {
+      let cleaned!: () => void;
+      const c = await both({ leftovers: new Promise<void>((resolve) => (cleaned = resolve)) });
+      const ws = c.workspace as Counting;
+      ws.looks = 0;
+      const code = c.session.restoreCode(2, async () => true);
+      expect(ws.looks).toBe(0);
+      cleaned();
+      expect(await code).toMatchObject({ kind: "done", put: 2 });
+      expect(ws.looks).toBe(2);
+      ws.looks = 0;
+      const combined = c.session.restoreBoth(1, async () => true);
+      expect(ws.looks).toBe(0);
+      expect(await combined).toMatchObject({ kind: "done", put: 2, conversation: "done" });
+      expect(c.contents()).toEqual(["a0", "b0"]);
     });
 
     // Step 13's review (the user's choice): a stop during the code part still rewinds the conversation.
