@@ -161,7 +161,8 @@ In a session: /lead <provider:model> switches the lead model, /lead or /model pi
 /resume switches the window to a saved one, /branch [name] carries on in a copy of this session,
 /rename <name> names it, /export [file] writes the conversation to a file as text, or alone copies
 it, /compact [words] shortens it into a summary now, /autocompact <tokens> shortens it once it
-passes that many tokens (/autocompact off: only when a request would not fit), /tasks lists
+passes that many tokens (/autocompact off: only when a request would not fit), /rewind goes back
+to an earlier prompt in the conversation, the files or both (Esc Esc does too), /tasks lists
 subagents and background commands (/tasks t1 shows one, /tasks stop stops them), /hooks lists
 the hooks in force, /mcp lists the MCP servers, /memory shows long-term memory's state
 (/memory setup sets it up), /lesson <text> records a lesson, /errors summarises the error log,

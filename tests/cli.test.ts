@@ -1623,6 +1623,15 @@ setInterval(() => {}, 1000);`,
     );
   });
 
+  // Release 9 plan, step 21 (the user's choice Q2 (c)): /rewind after /autocompact, as in the / menu, before /tasks.
+  it("lists /rewind in the help, after /autocompact and before /tasks", () => {
+    expect(tachi("--help").stdout).toContain(
+      "(/autocompact off: only when a request would not fit), /rewind goes back\n" +
+        "to an earlier prompt in the conversation, the files or both (Esc Esc does too), /tasks lists\n" +
+        "subagents and background commands",
+    );
+  });
+
   // 8d plan, step 28: /memory and /lesson before /errors, in the words the user approved on 2026-11-20.
   it("lists /memory and /lesson in the help, before /errors", () => {
     expect(tachi("--help").stdout).toContain(
