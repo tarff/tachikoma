@@ -1,6 +1,6 @@
 import { unreadReason } from "../../clilib.js";
 import { cannot } from "../../core/session.js";
-import type { Side } from "../../core/shorten.js";
+import { CANCELLED, type Side } from "../../core/shorten.js";
 import { readTranscript } from "../../core/transcript.js";
 import { errorText, marker, type Part } from "../../core/types.js";
 import type { Fns } from "../App.js";
@@ -77,19 +77,24 @@ export const rewind = (ui: UI, fns: Fns) => {
     const typed = side === "from" ? typedOf(n) : undefined;
     const { got } = await fns.between((signal) => ui.session.summarize(n, side, signal));
     if (got === "unsaved" || got === "unreadable") return;
-    if ("problem" in got) return fns.say({ text: problemLine(n, got), color: "error", block: true });
+    if ("problem" in got) return problemSaid(n, got);
     shown(side === "from" ? REWIND_WORDS.summarizedFrom(n) : REWIND_WORDS.summarizedUpTo(n));
     ui.summary.current = got.summary;
     if (typed) back(typed);
   };
   // Why a Summarize choice changed nothing, in red (step 18): step 1's words when the summary does not fit, with
   // /compact's sentence when the split went through an earlier summary, and the nothing-before line; any other reason
-  // in /compact's line as /compact says it, a stop's included (queue.ts, compact), a file that cannot be read with the
-  // reader's short reason only (release 9 plan, step 7's review: the user's choices).
-  const problemLine = (n: number, { problem, through }: { problem: string; through: boolean }) => {
-    if (problem === REWIND_WORDS.tooBig) return through ? REWIND_WORDS.tooBigSplit : REWIND_WORDS.tooBig;
-    if (problem === REWIND_WORDS.nothingBefore(n)) return problem;
-    return `✗ ${cannot(unreadReason(problem))}`;
+  // in /compact's line as /compact says it (queue.ts, compact), a file that cannot be read with the reader's short
+  // reason only (release 9 plan, step 7's review: the user's choices). A stop's line is said here, as /compact's is;
+  // any other failure goes on the bus as the session sends /compact's (Session, #say), so the error log has it and the
+  // status line counts it, its line drawn as onError draws one (App.tsx; step 18's question A: the user's choice (b)).
+  const problemSaid = (n: number, { problem, through }: { problem: string; through: boolean }) => {
+    const red = (text: string) => fns.say({ text, color: "error", block: true });
+    if (problem === REWIND_WORDS.tooBig) return red(through ? REWIND_WORDS.tooBigSplit : REWIND_WORDS.tooBig);
+    if (problem === REWIND_WORDS.nothingBefore(n)) return red(problem);
+    if (problem === CANCELLED) return red(`✗ ${cannot(CANCELLED)}`);
+    const lead = ui.session.lead.id;
+    ui.bus.emit("error", { kind: "shortening", attempted: `request to ${lead}`, message: cannot(unreadReason(problem)), lead });
   };
 
   // The screen after a choice (Q6 (b)): the shown calls, the to-do list, the answered marks, the gauge's context (0

@@ -12165,6 +12165,49 @@ process.stdin.resume().on("end", () => {
     });
   });
 
+  // The user's choice (b) at step 18's question A: such a failure is logged and counted as /compact's is.
+  it.each(["a provider's error", "a conversation file that cannot be read"])(
+    "logs a Summarize choice's failure in the error log and counts it in the status line, as /compact's: %s",
+    async (name) => {
+      const lead = new FakeProvider("a", [reply("One."), reply("Two."), new Error("overloaded")]);
+      const { app, session, bus } = await mount([], { lead, save: true, segments: ["errors"] });
+      const errors = path.join(tempDir("tachi-app-errors-"), "log.jsonl");
+      attachErrorLog(bus, errors, () => session.id);
+      await type(app, "one");
+      await until(app, "One.");
+      await type(app, "two");
+      await until(app, "Two.");
+      await type(app, "/rewind");
+      await until(app, REWIND_WORDS.heading);
+      const unread = name === "a conversation file that cannot be read";
+      if (unread) writeFileSync(session.transcript!.file, "not a session\n");
+      await press(app, "\r", DOWN, DOWN, "\r"); // two: Summarize up to here
+      const line = cannot(unread ? UNREAD : "overloaded");
+      await waitFor(() => bare(app.lastFrame()!).includes(bare(`✗ ${line}`)));
+      expect(times(app, line)).toBe(1); // said once, not by the window as well
+      expect(app.lastFrame()).toContain("1 error");
+      expect(readFileSync(errors, "utf8").trim().split("\n").map((l) => JSON.parse(l))).toMatchObject([{ message: line }]);
+    },
+  );
+
+  it("logs and counts nothing for a Summarize request stopped on Esc", async () => {
+    const lead = new Held("fake:a");
+    const { app, session, bus } = await mount([], { lead, save: true, segments: ["errors"] });
+    const errors = path.join(tempDir("tachi-app-errors-"), "log.jsonl");
+    attachErrorLog(bus, errors, () => session.id);
+    for (const [prompt, answer] of [["one", "One."], ["two", "Two."]]) {
+      await type(app, prompt!);
+      lead.answer(answer!);
+      await until(app, answer!);
+    }
+    await pick(app, 2); // two: Summarize up to here
+    await waitFor(() => lead.asked.length === 3);
+    await press(app, "\u001b");
+    await waitFor(() => bare(app.lastFrame()!).includes(bare(`✗ ${cannot(CANCELLED)}`)));
+    expect(app.lastFrame()).not.toContain("error");
+    expect(existsSync(errors) ? readFileSync(errors, "utf8") : "").toBe("");
+  });
+
   it("stops a Summarize request on Esc, saying /compact's cancelled line, the conversation unchanged", async () => {
     const lead = new Held("fake:a");
     const { app, session } = await mount([], { lead, save: true });
