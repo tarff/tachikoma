@@ -195,6 +195,24 @@ describe("PromptList", () => {
     expect(lines.slice(-2)).toEqual(["Never mind", CHOICES_HINT]);
   });
 
+  // Release 9 plan, step 16's re-check (the user's choice): a space falling just past the row's last column, where
+  // Ink's own wrapping would start the next row with it, so the note is drawn with a break there (view.ts, edgeBroken).
+  it("breaks a long not-offered line at a space falling at the row's edge where its rows were counted", async () => {
+    const width = columns();
+    // The first folder's name made as long as puts its comma in the row's last column and the space after it past it.
+    const lead = REWIND_WORDS.otherPlace("", "").indexOf(",");
+    const note = REWIND_WORDS.otherPlace("a".repeat(width - 1 - lead), "/work/projects/the-second-checkout-of-this-project");
+    expect([note[width - 1], note[width]]).toEqual([",", " "]);
+    const r = draw({ offer: () => ({ choices: ALL, note }), maxRows: 5 });
+    await keys(r, "\r", ...ALL.map(() => DOWN));
+    const lines = r.lines();
+    const at = lines.findIndex((l) => (ALL as readonly string[]).includes(l));
+    expect(at).toBeGreaterThan(1);
+    expect(lines.slice(0, at).join(" ")).toBe(note);
+    expect(lines).toHaveLength(5 + 1); // the rows given, then the hint
+    expect(lines.slice(-2)).toEqual(["Never mind", CHOICES_HINT]);
+  });
+
   it("keeps the chosen prompt in view, a count's row counted", async () => {
     const prompts = [1, 2, 3, 4].map((n) => ({ n, words: `prompt ${n}`, files: n }));
     const r = draw({ prompts, maxRows: 5 }); // the heading and two prompts with their counts
