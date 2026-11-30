@@ -45,8 +45,8 @@ type RawAnswer = { file: string; sha256: string } | { error: string; code?: stri
 // Its error as an error, as #call makes the helper's.
 const failure = (a: { error: string; code?: string }) => Object.assign(new Error(a.error), a.code ? { code: a.code } : {});
 // An error the helper answered with, and a call that never reached the box (inGroup's unreached: no Docker program, or
-// it could not be started), each told apart from a call that ran and gave no answer (swapIn's finish; step 13's review,
-// round 2).
+// it could not be started; or the box already stopped, round 3), each told apart from a call that ran and gave no
+// answer (swapIn's finish; step 13's review, round 2).
 class Answered extends Error {}
 class Unreached extends Error {}
 // A copy out's file gone, or turned into a link, before the raw program opened it, which the host's copy out finds when
@@ -204,7 +204,8 @@ export class BoxWorkspace implements Workspace {
   // naming the memory limit when the box's memory-kill count rose, as the executor's out-of-memory line does.
   async #call(request: DistributiveOmit<Request, "root">, signal?: AbortSignal): Promise<unknown> {
     const { state } = this;
-    if (state.broken) throw state.broken;
+    // A box already stopped: the call is never sent (step 13's review, round 3).
+    if (state.broken) throw new Unreached(state.broken.message);
     if (signal?.aborted) throw new Error("Cancelled");
     const before = state.oomKills;
     const input = Buffer.from(JSON.stringify({ code: (code ??= helperCode()), request: { ...request, root: this.root } }), "utf8");

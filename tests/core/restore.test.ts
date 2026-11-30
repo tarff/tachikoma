@@ -12,6 +12,7 @@ import { LocalWorkspace } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
 import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { BoxState } from "../../src/sandbox/executor.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // Release 9 plan, step 13: Restore code, over real files in the test's own folder, the store of copies made as the
@@ -449,9 +450,42 @@ describe("Restore code's record of a put-back in flight", () => {
     const r = done((await restore(s, 1, { ws: box, signal: stop.signal })).got);
     expect(r.stopped).toBeUndefined();
     expect(r).toMatchObject({ put: 0, notPut: [], unknown: [{ path: s.at("a.txt"), error: expect.stringMatching(/^The sandbox stopped working: /) }] });
-    // The rename had been done; the store, told nothing, still holds the lead's last, so the next restore asks.
-    expect(text(s, "a.txt")).toBe("a0");
+    // The finish ran to its end before its answer was lost: a.txt holds a0, the bytes put back (the lead had written
+    // a1), and no new file is left beside it, as the rename took it. The store, told nothing, still holds the lead's
+    // last (a1), so the next restore asks.
+    expect([text(s, "a.txt"), leftovers(s.root)]).toEqual(["a0", []]);
     expect((await restore(s, 1, { ws: new BoxWorkspace("box1", standIn(), s.root) })).asked).toEqual([[s.at("a.txt")]]);
+  });
+
+  // Step 13's review, round 3: a finish that never ran is plain "not put back", never "not known".
+  it("says a file was not put back when the box's finish never reaches the box", async () => {
+    const s = setup("live", (root) => new BoxWorkspace("box1", standIn(), root));
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    // No Docker program from the finish's call on: the call never starts.
+    const r = done((await restore(s, 1, { ws: new BoxWorkspace("box1", standIn("swapEnd"), s.root) })).got);
+    expect(r).toMatchObject({ put: 0, notPut: [{ path: s.at("a.txt"), reason: expect.stringMatching(/^The sandbox stopped working: /) }] });
+    expect(r.unknown).toBeUndefined();
+    expect([text(s, "a.txt"), leftovers(s.root)]).toEqual(["a1", [expect.stringMatching(/^a\.txt\.tachikoma-restore\./)]]);
+  });
+
+  it("says a file was not put back when the box had stopped before its finish was sent", async () => {
+    const s = setup("live", (root) => new BoxWorkspace("box1", standIn(), root));
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    // The box found stopped (as by another tool's call) once the new file is written, before the finish.
+    const inner = standIn();
+    let state!: BoxState;
+    const run: DockerRun = async (args, o) => {
+      const got = await inner(args, o);
+      if (args.includes(RAW) && args[args.indexOf(RAW) + 1] === "in") state.fail("the box stopped");
+      return got;
+    };
+    state = new BoxState("box1", run);
+    const r = done((await restore(s, 1, { ws: new BoxWorkspace("box1", run, s.root, state) })).got);
+    expect(r).toMatchObject({ put: 0, notPut: [{ path: s.at("a.txt"), reason: expect.stringMatching(/^The sandbox stopped working: the box stopped/) }] });
+    expect(r.unknown).toBeUndefined();
+    expect(text(s, "a.txt")).toBe("a1");
   });
 
   it("says a file was not put back when the box's finish answers with its own error", async () => {
