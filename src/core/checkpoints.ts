@@ -66,8 +66,8 @@ export interface PutBack {
 // be read. `reason`: why the list could not be written, or read, from the latest such marker that is not a branch's
 // (step 11's review, the user's choice); none when that marker holds none. `cause`: "unsaved" when that marker was
 // written because the conversation could not be saved, which has its own line (step 12's review, the user's choice);
-// "damaged" when it is a marker file whose cause cannot be read, with no reason (round 3); none when the list of copies
-// is the cause.
+// "damaged" when the marker file that applies is not whole, with no reason (rounds 3 and 4); none when the list of
+// copies is the cause.
 export type Refusal =
   | { why: "old" }
   | { why: "place"; places: string[] }
@@ -230,6 +230,9 @@ export class Checkpoints {
         if (from.some((p) => p.copies === undefined)) return { why: "gaps" };
         const lines = read.incomplete.filter((e) => e.at > read.accepted[k]!.at);
         const file = marked !== undefined && marked.n >= n;
+        // A marker file that applies and is not whole: damaged, with no reason, over every other marker's (step 12's
+        // review, round 4, the user's one rule).
+        if (file && marked.damaged) return { why: "incomplete", branch: false, cause: "damaged" };
         if (unread === undefined && !lines.length && !file) return undefined;
         const branch = unread === undefined && !file && lines.every((e) => e.branch);
         // The reason is the latest plain marker's: a list that cannot be read now; else the marker file, written only
@@ -237,22 +240,16 @@ export class Checkpoints {
         // plain line. One of these with no reason, or a blank one, gives way to the next that applies (step 11's
         // review, round 2, the user's choice); with none, the line without brackets is said.
         // The cause comes with the reason, from the marker that gives it, or with none from the one that applies first
-        // (step 12's review, the user's choice): "unsaved" when that marker was written as saving had stopped,
-        // "damaged" when it is a marker file whose cause cannot be read (round 3).
+        // (step 12's review, the user's choice): "unsaved" when that marker was written as saving had stopped.
         const plain = lines.filter((e) => !e.branch).at(-1);
         const fileFirst = file && (plain === undefined || newestBefore(plain.at) <= marked.n);
         const fromFile = file ? marked : undefined;
-        type Marker = { reason?: string; cause?: Cause | "damaged" } | undefined;
+        type Marker = { reason?: string; cause?: Cause } | undefined;
         const markers = ([unread === undefined ? undefined : { reason: unread }, ...(fileFirst ? [fromFile, plain] : [plain, fromFile])] as Marker[])
           .filter((m) => m !== undefined);
         const given = markers.find((m) => m.reason !== undefined && m.reason !== "");
         const cause = (given ?? markers[0])?.cause;
-        return {
-          why: "incomplete",
-          branch,
-          ...(given?.reason !== undefined && { reason: given.reason }),
-          ...((cause === "unsaved" || cause === "damaged") && { cause }),
-        };
+        return { why: "incomplete", branch, ...(given?.reason !== undefined && { reason: given.reason }), ...(cause === "unsaved" && { cause }) };
       },
       // The different files changed from the prompt on, in any place; none for a prompt not among the 100 most recent.
       count: (n) => (old(n) ? 0 : new Set(changes.filter((r) => r.n >= n).map((r) => JSON.stringify([r.place, r.path]))).size),
@@ -357,20 +354,21 @@ function prune(dir: string, rows: Row[], n: number): void {
   } catch {}
 }
 
-// The prompt the marker file names, its reason and its cause; undefined when there is none. One that cannot be read
-// names every prompt, its reason why; one cut short before its number's line break names every prompt, with no reason;
-// one whose reason line is cut short or not JSON text names its prompt, with no reason; one with no cause line (the
-// older form) has no cause, which is the list's; one whose cause line is cut short or neither cause names its prompt,
-// with no reason and the cause "damaged".
-function markOf(folder: string): { n: number; reason?: string; cause?: Cause | "damaged" } | undefined {
+// The prompt the marker file names, its reason and its cause; undefined when there is none. One that is not whole is
+// `damaged`, with no reason (step 12's review, round 4, the user's one rule): one that cannot be read, or is cut before
+// its number's line break, names every prompt, as digits may be lost; one cut inside its reason line, or whose reason
+// line is not JSON text, or whose cause line is cut short or neither cause, names its prompt. A whole one with no cause
+// line (the older form) has no cause, which is the list's; a file cut at the line break after its reason line looks the
+// same, a known limit.
+function markOf(folder: string): { n: number; reason?: string; cause?: Cause; damaged?: true } | undefined {
   let text: string;
   try {
     text = readFileSync(path.join(folder, INCOMPLETE), "utf8");
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : { n: Number.POSITIVE_INFINITY, reason: errorText(err) };
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : { n: Number.POSITIVE_INFINITY, damaged: true };
   }
   const m = /^(\d+)\n(?:(.*)\n([\s\S]*))?/.exec(text);
-  if (!m) return { n: Number.POSITIVE_INFINITY };
+  if (!m) return { n: Number.POSITIVE_INFINITY, damaged: true };
   const json = (s: string | undefined): unknown => {
     try {
       return s === undefined ? undefined : JSON.parse(s);
@@ -378,14 +376,13 @@ function markOf(folder: string): { n: number; reason?: string; cause?: Cause | "
       return undefined;
     }
   };
+  const n = Number(m[1]);
   const reason = json(m[2]);
-  // What follows the reason line: nothing in the older form, the list's; else the cause line, which, cut short or
-  // neither cause, may have been saving's, so the reason is not given under the list's words, and the cause is
-  // "damaged", which has its own line (step 12's review, rounds 2 and 3, the user's choices).
+  if (typeof reason !== "string") return { n, damaged: true };
+  // What follows the reason line: nothing in the older form, the list's; else the cause line.
   const rest = m[3] ?? "";
   const line = /^(.*)\n$/.exec(rest);
   const cause = line ? json(line[1]) : undefined;
-  const known = cause === "list" || cause === "unsaved";
-  if (rest !== "" && !known) return { n: Number(m[1]), cause: "damaged" };
-  return { n: Number(m[1]), ...(typeof reason === "string" && { reason }), ...(known && { cause }) };
+  if (rest === "") return { n, reason };
+  return cause === "list" || cause === "unsaved" ? { n, reason, cause } : { n, damaged: true };
 }
