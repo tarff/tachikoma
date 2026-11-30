@@ -944,9 +944,9 @@ if (parsed.print !== undefined) {
   // Loaded once the error listeners are on, so a start line or mend that failed is said now, not at the first write.
   for (const line of said) console.error(gray(line.text));
   opened.shown(); // before the load, which says a write that failed (release 9 plan, step 15)
-  // The interrupted restore's clean-up (step 15's review). Ctrl-C during it ends the launch as Ctrl-C does before the
-  // box has started (quit), through process.exit, so the exit handlers stop the box; -p's own Ctrl-C comes only below
-  // (step 15's re-check).
+  // The interrupted restore's clean-up (step 15's review). Ctrl-C during it calls quit, the handler Ctrl-C has above
+  // from sandboxReady until sandboxStart returns: process.exit, so the exit handlers stop the box; -p's own Ctrl-C
+  // comes only below (step 15's re-check).
   if (leftovers) {
     process.on("SIGINT", quit);
     await leftovers.ended;
