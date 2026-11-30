@@ -1,3 +1,4 @@
+import { rmdirSync } from "node:fs";
 import path from "node:path";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
 import type { Skipped } from "../exec/local.js";
@@ -23,7 +24,7 @@ import { type Checkpoints, LIST } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
 import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
-import { type Outcome, restoreCode as putCodeBack } from "./restore.js";
+import { begin, check, liveBoxStopped, type Outcome, putBack, restoreCode as putCodeBack, type RestoreHooks, type Restored } from "./restore.js";
 import { REWIND_WORDS } from "./rewindWords.js";
 import { CHECKPOINTS } from "./sessions.js";
 import { dueNotes, isSetupNote, localDate, type Told, toldAfter } from "./setup.js";
@@ -197,6 +198,16 @@ interface History {
 // the split went through an earlier summary, so the window adds its /compact sentence; or, as a rewind's, "unsaved" (the
 // saving line said) or "unreadable" (Q14's line said).
 export type Summarized = { summary: string } | { problem: string; through: boolean } | "unsaved" | "unreadable";
+
+// Restore code and conversation's outcome (release 9 plan, step 15): Restore code's when nothing was done (a refusal,
+// the box stopped, a no) or the file could not be read; "unsaved" when the restoring line could not be saved, or saving
+// had stopped, so nothing was restored; else the files' answer and the conversation's, as a rewind's: "unsaved" (the
+// files put back, the conversation as it was) or "unreadable" (Q14's line said).
+export type Both =
+  | Exclude<Outcome, { kind: "done" }>
+  | { kind: "unread"; problem: string }
+  | { kind: "unsaved" }
+  | ({ kind: "done"; conversation: "done" | "unsaved" | "unreadable" } & Restored);
 
 // A lead switch's PostModelSwitch hooks (Session.#switched; release 8e plan, step 14): `answered` once they have, and
 // `done` then, their text for the model and when they finished.
@@ -745,18 +756,77 @@ export class Session {
     try {
       const t = this.#transcript;
       if (!t || t.failed !== null) return "unsaved";
-      t.write({ t: "rewound", n, ...reads.rewindPrompt(t, n) });
-      // Saved only when the write returns with saving still going: whatever a failed write left in the file, a resume and
-      // a branch read it as not rewound, as the window is told here (transcript.ts, the cut-short mark).
-      if (t.failed !== null) {
-        this.#saving();
-        return "unsaved";
+      return this.#rewindTo(t, reads, n);
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  // The one rewound line to before prompt `n`, a combined restore's id and skipped files in it (release 9 plan, step
+  // 15), and the conversation the file then reads back taken in place (step 5).
+  #rewindTo(t: Transcript, reads: NonNullable<SessionOptions["rewinding"]>, n: number, restore: { id?: string; skipped?: string[] } = {}): "done" | "unsaved" | "unreadable" {
+    t.write({ t: "rewound", n, ...reads.rewindPrompt(t, n), ...restore });
+    // Saved only when the write returns with saving still going: whatever a failed write left in the file, a resume and
+    // a branch read it as not rewound, as the window is told here (transcript.ts, the cut-short mark).
+    if (t.failed !== null) {
+      this.#saving();
+      return "unsaved";
+    }
+    // The turns it took away, by their places among the prompts, which a launch after it never hands the saver again
+    // (Q15 (a)); a turn already being saved goes on (saver.ts).
+    const k = this.numbers.indexOf(n);
+    if (k >= 0) this.opts.memory?.drop?.(this.id, this.numbers.slice(k));
+    return this.#takeBack(t, reads);
+  }
+
+  // Restore code and conversation (release 9 design; plan, step 15; review point 8), between turns, holding the session
+  // busy while it works and while its question is open. Restore code's check and question come first, a no or a refusal
+  // changing nothing, and in live mode a box that stopped while the question was open doing nothing either (step 14's
+  // review). Then the restore's id and folder, and its restoring line, saved before any file is touched; one not saved
+  // restores nothing, its empty folder removed. Then the files, as Restore code puts them back; then the one rewound
+  // line, holding the same id and every file not put back, and the conversation taken in place by a rewind's rules. The
+  // conversation is rewound whatever happened to single files, a stop's included (step 13's review, the user's choice).
+  // A restore whose folder could not be made touches no file, so it writes no restoring line. `hooks`: restore.ts's, for
+  // the tests.
+  async restoreBoth(
+    n: number,
+    ask: (names: [string, ...string[]]) => Promise<boolean>,
+    signal?: AbortSignal,
+    hooks?: RestoreHooks,
+  ): Promise<Both> {
+    if (this.#running) throw new Error("A turn is already running");
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
+    const { rewinding: reads, checkpoints: store } = this.opts;
+    const t = this.#transcript;
+    if (!reads || !store || !t) throw new Error("Session.restoreBoth needs the rewinding option, the store of file copies and a saved session");
+    this.#running = true;
+    try {
+      if (t.failed !== null) return { kind: "unsaved" };
+      const read = readTranscript(t.file, t.pictures);
+      if ("problem" in read) return { kind: "unread", problem: read.problem };
+      const folder = path.dirname(pathsOf(t.file).pictures);
+      const { workspace } = this.opts.ctx;
+      const checked = await check(store, workspace, folder, read, n);
+      if ("refused" in checked) return { kind: "refused", refusal: checked.refused };
+      if ("boxStopped" in checked) return { kind: "boxStopped" };
+      const [first, ...rest] = checked.changed;
+      if (first !== undefined && !(await ask([first, ...rest]))) return { kind: "declined" };
+      if (liveBoxStopped(store, workspace)) return { kind: "boxStopped" };
+      const begun = begin(folder);
+      if (begun.failed === undefined) {
+        t.write({ t: "restoring", id: begun.id, n, files: checked.files.map((f) => f.path), folder: begun.folder });
+        if (t.failed !== null) {
+          try {
+            rmdirSync(begun.folder);
+          } catch {}
+          this.#saving();
+          return { kind: "unsaved" };
+        }
       }
-      // The turns it took away, by their places among the prompts, which a launch after it never hands the saver again
-      // (Q15 (a)); a turn already being saved goes on (saver.ts).
-      const k = this.numbers.indexOf(n);
-      if (k >= 0) this.opts.memory?.drop?.(this.id, this.numbers.slice(k));
-      return this.#takeBack(t, reads);
+      const restored = await putBack(store, workspace, folder, checked, begun, hooks, signal);
+      const skipped = [...restored.notPut.map((f) => f.path), ...restored.cannot, ...(restored.stopped ?? [])];
+      const conversation = this.#rewindTo(t, reads, n, { id: begun.id, ...(skipped.length > 0 && { skipped }) });
+      return { kind: "done", ...restored, conversation };
     } finally {
       this.#running = false;
     }

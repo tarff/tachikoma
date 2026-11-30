@@ -62,7 +62,8 @@ import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
-import { sessionsDir, sweep } from "./core/sessions.js";
+import { clearLeftovers } from "./core/restore.js";
+import { sessionPaths, sessionsDir, sweep } from "./core/sessions.js";
 import { localDate } from "./core/setup.js";
 import { Stats } from "./core/stats.js";
 import { Tasks } from "./core/tasks.js";
@@ -821,7 +822,12 @@ const opened = saved
       },
       name,
     );
-const said = [...opened.lines, ...(leadLine ? [{ text: leadLine }] : [])].map((l) => ({ ...l, text: visible(l.text) }));
+// The opened session's interrupted restores are said with its lines at the launch, and marked said once shown (release 9
+// plan, step 15; Q17 (a)).
+const said = [...opened.lines, ...opened.interrupted.map((text) => ({ text })), ...(leadLine ? [{ text: leadLine }] : [])].map((l) => ({
+  ...l,
+  text: visible(l.text),
+}));
 // The subagents a crash cut short, and the background commands that had not ended (background commands plan, choice 15),
 // reach the model with its next request, as waiting answers do (release 8a design, "Resuming"), and are marked reported
 // once handed out: the window's session's, which /clear, /resume and /branch switch (release 8a plan, Task 7).
@@ -920,6 +926,7 @@ if (parsed.print !== undefined) {
   for (const line of mcpLines(servers, { print: true })) bus.emit("mcp-note", line);
   // Loaded once the error listeners are on, so a start line or mend that failed is said now, not at the first write.
   for (const line of said) console.error(gray(line.text));
+  opened.shown(); // before the load, which says a write that failed (release 9 plan, step 15)
   session.load(opened.conversation);
   // The launch's instruction files, when the conversation's prompt is the one just built from them (release 8e plan, step
   // 15; Q26), before SessionStart, so their mcp_tool hooks are skipped as the launch's SessionStart's are (Q14).
@@ -1155,6 +1162,14 @@ if (parsed.print !== undefined) {
   if (settingUp) setUpMemory(); // "Yes"
   for (const line of mcpLines(servers, { print: false })) bus.emit("mcp-note", line);
   for (const message of unsaved) bus.emit("error", { kind: "mcp", attempted: "MCP answers", message, lead: session.lead.id });
+  // The intro, its interrupted restores' lines among them, is drawn by now, so they are marked said, before the load,
+  // which says a write that failed (release 9 plan, step 15; Q17 (a)). An interrupted restore's opening also removes the
+  // leftovers of this session's swaps still in flight in this place, through its workspace (step 10's proposal (a), the
+  // user's choice; restore.ts); a copy's folder holds no restores, so nothing of the original's is touched.
+  opened.shown();
+  if (checkpoints && opened.interrupted.length > 0) {
+    void clearLeftovers(path.dirname(sessionPaths(sessions, opened.conversation.id).pictures), checkpoints.place, workspace);
+  }
   session.load(opened.conversation);
   if (opened.built) session.instructionsLoaded(instructions.read, "session_start"); // as for -p, above
   session.start(source);

@@ -1,16 +1,18 @@
 import { spawn } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
 import { privateDir } from "../src/auth/private.js";
 import { Bus } from "../src/core/bus.js";
+import { Checkpoints } from "../src/core/checkpoints.js";
 import { projectFile } from "../src/core/datadir.js";
 import { readInstructions } from "../src/core/instructions.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { PermissionGate, visible } from "../src/core/permissions.js";
-import { listSessions, openSession, sessionPaths, sessionsDir } from "../src/core/sessions.js";
+import { REWIND_WORDS } from "../src/core/rewindWords.js";
+import { listSessions, openSession, RESTORES, sessionPaths, sessionsDir } from "../src/core/sessions.js";
 import { Tasks } from "../src/core/tasks.js";
 import { readTranscript, Transcript } from "../src/core/transcript.js";
 import type { Message, Provider, Setup, ToolSpec, Turn } from "../src/core/types.js";
@@ -71,6 +73,7 @@ import {
 import { type Ended, Session } from "../src/core/session.js";
 import { setupNote } from "../src/core/setup.js";
 import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "../src/tools/commands.js";
+import { writeFileTool } from "../src/tools/files.js";
 import { SEGMENTS } from "../src/tui/segments.js";
 import { callTool, FakeProvider, fakeWorkspace, fileTempDir, reply, standInRun, tempContext, tempDir, usage } from "./helpers.js";
 import { standinBox } from "./mcp/fake.js";
@@ -1788,6 +1791,114 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
           `EBUSY: resource busy or locked, open '${odd}'`,
         );
         expect(unreadReason("The disk went away.")).toBe("The disk went away.");
+      });
+    });
+
+    // Release 9 plan, step 15 (Q17 (a)): a combined restore cut off before its rewound line is said once, at the next
+    // opening, apart from the opened session's ordinary lines, and marked said by `shown`.
+    describe("an interrupted restore", () => {
+      // The window's session as cli.tsx makes it, over a project of its own holding a.txt and b.txt, its file copies
+      // taken in "off"; each of its two prompts has the lead write both files.
+      const twoPrompts = async (id: string) => {
+        const file = saved(dir, id, [start(id)]);
+        const o = open(id);
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED, o);
+        const ctx = await tempContext();
+        const [a, b] = ["a.txt", "b.txt"].map((f) => path.join(ctx.root, f)) as [string, string];
+        writeFileSync(a, "a0");
+        writeFileSync(b, "b0");
+        const writes = (k: number) => [
+          callTool(`a${k}`, "write_file", { path: "a.txt", content: `a${k}` }),
+          callTool(`b${k}`, "write_file", { path: "b.txt", content: `b${k}` }),
+          reply("done"),
+        ];
+        const session = new Session({ lead: new FakeProvider("a", [...writes(1), ...writes(2)]), tools: [writeFileTool], system: o.conversation.system,
+          ctx, bus: new Bus(), rewinding: w, copies: "off", checkpoints: new Checkpoints(ctx.workspace, "off") });
+        session.load(o.conversation);
+        await session.send("one");
+        await session.send("two");
+        return { file, o, w, session, a, b, real: [realpathSync.native(a), realpathSync.native(b)] as [string, string] };
+      };
+      // Restore code and conversation to before prompt 2, the run stopped after the first of the two files, as a crash
+      // stops it; then the restoring line it left, and the notice an opening says for it.
+      const interrupted = async (c: Awaited<ReturnType<typeof twoPrompts>>) => {
+        const crash = { between: () => Promise.reject(new Error("the power went")) };
+        await expect(c.session.restoreBoth(2, async () => true, undefined, crash)).rejects.toThrow("the power went");
+        const line = lines(c.file).find((l) => l.t === "restoring") as { id: string; folder: string };
+        return { ...line, notice: REWIND_WORDS.interrupted(2, c.real, line.folder) };
+      };
+
+      it("names both files and the restore's own folder at the next opening, apart from its lines, which does not rewind; the folder holds the first file's safety copy", async () => {
+        const c = await twoPrompts("ir-one");
+        const r = await interrupted(c);
+        expect([readFileSync(c.a, "utf8"), readFileSync(c.b, "utf8")]).toEqual(["a1", "b2"]);
+        c.o.release();
+        const again = open("ir-one");
+        expect(r.folder).toBe(path.join(dir, "ir-one", RESTORES, r.id));
+        expect(again.interrupted).toEqual([r.notice]);
+        expect(again.lines.map((l) => l.text)).toEqual(["Resumed: one."]);
+        expect(again.conversation.prompts).toEqual(["one", "two"]);
+        expect(readFileSync(path.join(r.folder, "1"), "utf8")).toBe("a2");
+        expect(read(path.join(r.folder, "files.jsonl"))).toContain(JSON.stringify(c.real[0]));
+      });
+
+      it("says it at the next opening until it is shown, then not again, and a conversation-only rewind after it does not silence it", async () => {
+        const c = await twoPrompts("ir-once");
+        const r = await interrupted(c);
+        expect(c.session.rewind(1)).toBe("done");
+        c.o.release();
+        open("ir-once").release(); // opened, but not shown
+        const first = open("ir-once");
+        expect(first.interrupted).toEqual([r.notice]);
+        first.shown();
+        expect(lines(c.file).at(-1)).toEqual({ t: "restore-reported", at: expect.any(String), id: r.id });
+        first.release();
+        expect(open("ir-once").interrupted).toEqual([]);
+      });
+
+      it("says it once in a --fork-session copy made after it, naming the original session's folder, the original still saying it", async () => {
+        const c = await twoPrompts("ir-fork");
+        const r = await interrupted(c);
+        c.o.release();
+        const fork = open("ir-fork", { fork: true });
+        expect(fork.interrupted).toEqual([r.notice]);
+        fork.shown();
+        fork.release();
+        expect(open(fork.conversation.id).interrupted).toEqual([]);
+        expect(open("ir-fork").interrupted).toEqual([r.notice]);
+      });
+
+      it("gives /branch's copy the notice apart from its lines, and its shown writes the restore-reported line with no prompt sent and without lost()", async () => {
+        const c = await twoPrompts("ir-branch");
+        const r = await interrupted(c);
+        const copy = c.w.branch("ir-branch", "fake:a", "side");
+        if ("problem" in copy) throw new Error(copy.problem);
+        onTestFinished(copy.release);
+        expect(copy.interrupted).toEqual([r.notice]);
+        expect(copy.lines.map((l) => l.text)).not.toContain(r.notice);
+        const lost = vi.spyOn(c.w, "lost");
+        c.w.switched(copy);
+        const before = lines(copy.conversation.transcript!.file);
+        copy.shown();
+        expect(lines(copy.conversation.transcript!.file)).toEqual([...before, { t: "restore-reported", at: expect.any(String), id: r.id }]);
+        expect(lost).not.toHaveBeenCalled();
+        expect(lines(c.file).some((l) => l.t === "restore-reported")).toBe(false); // the original's is its own
+      });
+
+      // Q21 (a): a line that lost its line break was not saved.
+      it("gives no notice for a restoring line left without its line break, and gives one, with no rewind, for a rewound line so left", () => {
+        const restoring = { t: "restoring", at, id: "r1", n: 2, files: ["a.txt"], folder: "F1" };
+        const two = [start("ir-torn"), message(prompt("one")), message(said("Done.")), message(prompt("two")), message(said("Done."))];
+        const file = saved(dir, "ir-torn", two);
+        appendFileSync(file, JSON.stringify(restoring));
+        const torn = open("ir-torn");
+        expect(torn.interrupted).toEqual([]);
+        torn.release();
+        const kept = saved(dir, "ir-unrewound", [...two, restoring]);
+        appendFileSync(kept, JSON.stringify({ t: "rewound", at, n: 2, id: "r1" }));
+        const unrewound = open("ir-unrewound");
+        expect(unrewound.interrupted).toEqual([REWIND_WORDS.interrupted(2, ["a.txt"], "F1")]);
+        expect(unrewound.conversation.prompts).toEqual(["one", "two"]);
       });
     });
 

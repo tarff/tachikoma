@@ -1967,4 +1967,97 @@ describe("transcript", { timeout: 15_000 }, () => {
       ]);
     });
   });
+
+  // Release 9 plan, step 15 (review point 8; Q17 (a), Q21 (a)): a combined restore's restoring line, and what ends it.
+  describe("a restoring line", () => {
+    const at = "2026-11-30T00:00:00.000Z";
+    // A conversation of three prompts, each answered.
+    const three = (t: Transcript) => {
+      t.write(start);
+      for (const words of ["one", "two", "three"]) {
+        t.write({ t: "message", message: prompt(words) });
+        t.write({ t: "message", message: said(`${words} done`) });
+      }
+    };
+
+    it("reports a restore begun and not ended as interrupted, with its prompt, its files and its safety folder, changing nothing else", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      three(t);
+      t.write({ t: "restoring", id: "r1", n: 2, files: ["a.txt", "b.txt"], folder: "F1" });
+      expect(t.failed).toBeNull();
+      const r = read(p);
+      expect(r.interrupted).toEqual([{ id: "r1", n: 2, files: ["a.txt", "b.txt"], folder: "F1" }]);
+      expect([r.prompts, r.messages.length, r.damaged]).toEqual([["one", "two", "three"], 6, 0]);
+    });
+
+    it("ends an interrupted restore only by a rewound line holding its id that takes effect, or a restore-reported line of its id", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      three(t);
+      t.write({ t: "restoring", id: "r1", n: 3, files: ["a"], folder: "F1" });
+      t.write({ t: "rewound", n: 3, id: "r1" }); // its own rewound line: ended
+      t.write({ t: "restoring", id: "r2", n: 2, files: ["b"], folder: "F2" });
+      t.write({ t: "restore-reported", id: "r2" }); // said at an opening: ended
+      t.write({ t: "restoring", id: "r3", n: 2, files: ["c"], folder: "F3" });
+      t.write({ t: "rewound", n: 2 }); // a conversation-only rewind does not end it
+      t.write({ t: "restoring", id: "r4", n: 1, files: ["d"], folder: "F4" }); // nor does another restore
+      t.write({ t: "restore-reported", id: "r4" });
+      t.write({ t: "rewound", n: 5, id: "r3" }); // nor a rewound line that takes no effect, naming no prompt listed
+      t.write({ t: "rewound", n: 1, id: "r9" }); // nor another restore's
+      expect(t.failed).toBeNull();
+      const r = read(p);
+      expect(r.interrupted).toEqual([{ id: "r3", n: 2, files: ["c"], folder: "F3" }]);
+      expect([r.prompts, r.damaged]).toEqual([[], 0]);
+    });
+
+    it("ignores a restoring or restore-reported line left without its line break, once mended", async () => {
+      const torn = place();
+      const t = new Transcript(torn.file, torn.pictures);
+      three(t);
+      appendFileSync(torn.file, JSON.stringify({ t: "restoring", at, id: "r1", n: 2, files: ["a"], folder: "F1" }));
+      new Transcript(torn.file, torn.pictures).mend();
+      expect([read(torn).interrupted, read(torn).damaged]).toEqual([[], 0]);
+      const reported = place();
+      const u = new Transcript(reported.file, reported.pictures);
+      three(u);
+      u.write({ t: "restoring", id: "r1", n: 2, files: ["a"], folder: "F1" });
+      appendFileSync(reported.file, JSON.stringify({ t: "restore-reported", at, id: "r1" }));
+      new Transcript(reported.file, reported.pictures).mend();
+      expect(read(reported).interrupted).toEqual([{ id: "r1", n: 2, files: ["a"], folder: "F1" }]);
+    });
+
+    // A rewound line with no break was not saved (step 5's rule), so its restore reads as interrupted: the files were put
+    // back, the conversation was not, as the live window was told.
+    it("reads a combined restore whose rewound line has no line break, once mended, as interrupted and not rewound", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      three(t);
+      t.write({ t: "restoring", id: "r1", n: 2, files: ["a"], folder: "F1" });
+      appendFileSync(p.file, JSON.stringify({ t: "rewound", at, n: 2, id: "r1", skipped: ["b"] }));
+      new Transcript(p.file, p.pictures).mend();
+      const r = read(p);
+      expect(r.interrupted).toEqual([{ id: "r1", n: 2, files: ["a"], folder: "F1" }]);
+      expect(r.prompts).toEqual(["one", "two", "three"]);
+    });
+
+    it("skips a restoring or restore-reported line with a field that is not one as damaged", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      three(t);
+      const good = { t: "restoring", at, id: "r1", n: 2, files: ["a"], folder: "F1" };
+      const bad = [
+        { ...good, id: 7 },
+        { ...good, n: 0 },
+        { ...good, n: 1.5 },
+        { ...good, files: "a" },
+        { ...good, files: [1] },
+        { ...good, folder: undefined },
+        { t: "restore-reported", at },
+      ];
+      for (const l of bad) appendFileSync(p.file, `${JSON.stringify(l)}\n`);
+      const r = read(p);
+      expect([r.interrupted, r.damaged]).toEqual([[], bad.length]);
+    });
+  });
 });

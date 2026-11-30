@@ -106,9 +106,16 @@ export type Line<M = SavedMessage> =
   // failed, the list of copies or the conversation's saving, as each has its own line (step 12's review, the user's
   // choice); none, the list's.
   | { t: "copies-incomplete"; at: string; branch?: true; reason?: string; cause?: Cause }
-  // The line before this one was cut short: mend writes it after the line break it adds, so a rewound, summarized or
-  // copies-incomplete line just before it reads as not saved, as the window was told (Q21 (a)). An older Tachikoma skips
-  // these kinds as damaged lines, and so reads the conversation as if not rewound.
+  // A combined restore begun (release 9 plan, step 15; review point 8): its id, the prompt, the files it is to put back
+  // and its safety folder in full, written before any file is touched, so a branch's copy of the line names the original
+  // session's folder (Q17 (a)). Only a rewound line holding the same id that takes effect, or a restore-reported line of
+  // that id, ends it; until then a read reports it as interrupted. An older Tachikoma skips both as damaged lines.
+  | { t: "restoring"; at: string; id: string; n: number; files: string[]; folder: string }
+  // An interrupted restore said to the user, at an opening (Q17 (a)).
+  | { t: "restore-reported"; at: string; id: string }
+  // The line before this one was cut short: mend writes it after the line break it adds, so a rewound, summarized,
+  // copies-incomplete, restoring or restore-reported line just before it reads as not saved, as the window was told (Q21
+  // (a)). An older Tachikoma skips these kinds as damaged lines, and so reads the conversation as if not rewound.
   | { t: "cut-short"; at: string };
 
 // Omit on a union keeps only the shared fields, so each variant is omitted on its own, as boxWorkspace.ts:106 does.
@@ -225,6 +232,9 @@ export interface Read {
   // `branch`: the line a branch's copy ended with (step 8's review). `reason` and `cause`: the line's own, when it has
   // them (step 11's review; step 12's).
   incomplete: { at: number; branch: boolean; reason?: string; cause?: Cause }[];
+  // The combined restores begun and not ended, in file order, each with its id, prompt, files and safety folder (step 15;
+  // Q17 (a)).
+  interrupted: Interrupted[];
   calls: { name: string; input: unknown }[];
   nextPicture: number; // choice 5
   nextTask: number; // choice 4
@@ -295,6 +305,9 @@ export interface Prompt {
   at: number;
 }
 
+// A combined restore its file shows begun and not ended (release 9 plan, step 15): its restoring line's fields.
+export type Interrupted = Omit<Extract<Line, { t: "restoring" }>, "t" | "at">;
+
 // The one list of accepted prompts everything else is cut by (release 9 plan, step 3). A prompt's number is its line's
 // own; for a line saved before release 9, the number on its turn's own boundary line, so it agrees with what long-term
 // memory was told (unsavedOf); else the number after the highest seen before it. Its turn's boundary line is the first
@@ -355,6 +368,21 @@ function cutsOf(rows: (Line | undefined)[], accepted: Prompt[]): { cuts: Cut[]; 
 // Whether a line is one a rewind took away, by its place, not by comparing numbers: from the prompt's line up to the
 // rewound line (release 9 plan, step 4). `by`: only the rewinds before that place count.
 const cutAway = (cuts: Cut[], row: number, by = Infinity) => cuts.some((c) => c.row < by && c.to.at <= row && row < c.row);
+
+// The combined restores begun and not ended (release 9 plan, step 15): each restoring line, in file order, whose id no
+// rewound line that takes effect (`named`, cutsOf) and no restore-reported line holds; a conversation-only rewind, or
+// another restore, ends none. A restoring or restore-reported line the cut-short mark follows was not saved (Q21 (a)).
+function interruptedOf(rows: (Line | undefined)[], named: Map<number, Prompt>): Interrupted[] {
+  const saved = (row: number) => rows[row + 1]?.t !== "cut-short";
+  const ended = new Set<string>();
+  for (const [row, l] of rows.entries()) {
+    if (l?.t === "rewound" && l.id !== undefined && named.has(row)) ended.add(l.id);
+    if (l?.t === "restore-reported" && saved(row)) ended.add(l.id);
+  }
+  return rows.flatMap((l, row) =>
+    l?.t === "restoring" && saved(row) && !ended.has(l.id) ? [{ id: l.id, n: l.n, files: l.files, folder: l.folder }] : [],
+  );
+}
 
 // A reply without its provider's own content, for a conversation rebuilt from the saved messages, whose replies no longer
 // follow exactly what they were made after (release 9 plan, step 4; Q16 (a); assumption 17).
@@ -583,6 +611,7 @@ export function readTranscript(file: string, pictures: string): Read | { problem
           ? [{ at: row, branch: l.branch === true, ...(l.reason !== undefined && { reason: l.reason }), ...(l.cause !== undefined && { cause: l.cause }) }]
           : [],
       ),
+      interrupted: interruptedOf(rows, named),
       calls,
       nextPicture,
       nextTask,
@@ -757,6 +786,12 @@ function valid(l: unknown): l is Line {
   // A summarized line's side, prompt number and summary (release 9 plan, step 6).
   if (r.t === "summarized") return (r.side === "from" || r.side === "up to") && Number.isInteger(r.n) && (r.n as number) >= 1 && isMessage(r.message);
   if (r.t === "copies-incomplete") return true; // release 9 plan, step 8
+  // A restoring line's id, prompt number, files and safety folder, and a restore-reported line's id (step 15).
+  if (r.t === "restoring") {
+    const files = Array.isArray(r.files) && r.files.every((f) => typeof f === "string");
+    return strings("id", "folder") && Number.isInteger(r.n) && (r.n as number) >= 1 && files;
+  }
+  if (r.t === "restore-reported") return strings("id");
   if (r.t === "cut-short") return true;
   return false;
 }

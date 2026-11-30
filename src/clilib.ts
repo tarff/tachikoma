@@ -10,6 +10,7 @@ import { Checkpoints } from "./core/checkpoints.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt } from "./core/prompt.js";
+import { REWIND_WORDS } from "./core/rewindWords.js";
 import { type Conversation, type Ended, Session, type SessionOptions } from "./core/session.js";
 import { copySession, entryOf, findSession, listSessions, openSession, removeSession, type Row, sessionPaths, Unreadable } from "./core/sessions.js";
 import { type Known, sameSetup } from "./core/setup.js";
@@ -902,12 +903,16 @@ export function chooseSession(
 // that had not ended, which go into its next request as waiting text does, with `reported` to call once they have been
 // handed out; and its lock's release. `built`: its system prompt is the one just built, a new session's always, a resumed
 // one's when the setup or the memory line changed, so the launch fires InstructionsLoaded only then (release 8e plan, step
-// 15; Q26).
+// 15; Q26). `interrupted`: the lines for the user about its interrupted restores, kept apart from `lines`, which /branch
+// never shows, with `shown` to call as soon as they are shown, without waiting for a prompt, which marks each said, so
+// it is said once (release 9 plan, step 15; Q17 (a)).
 export interface Opened {
   conversation: Conversation;
   lines: { text: string; oneLine?: boolean }[];
   lost: string[];
   reported: () => void;
+  interrupted: string[];
+  shown: () => void;
   release: () => void;
   built: boolean;
 }
@@ -943,7 +948,7 @@ export function newSaved(
     tools: start.tools,
     told: { date: start.date, setup: start.setup },
   };
-  return { conversation, lines: [], lost: [], reported: () => {}, release: () => lock?.release(), built: true };
+  return { conversation, lines: [], lost: [], reported: () => {}, interrupted: [], shown: () => {}, release: () => lock?.release(), built: true };
 }
 
 // The reason a copy is not made when its new id's lock is held. Approved by the user, 2026-11-06.
@@ -1140,6 +1145,15 @@ export function resumed(
         : `Subagent ${u.id} (${u.description}) had not finished when the session ended; its answer was lost.`,
     ),
     reported,
+    // Each interrupted restore said, one naming no file to put back having nothing to say, and each marked said into
+    // this session's own file once shown, a fork's or a branch's copy included, whose restoring line names the original
+    // session's folder (release 9 plan, step 15; Q17 (a)).
+    interrupted: read.interrupted.flatMap(({ n, files: [first, ...rest], folder }) =>
+      first === undefined ? [] : [REWIND_WORDS.interrupted(n, [first, ...rest], folder)],
+    ),
+    shown: () => {
+      for (const { id } of read.interrupted) transcript.write({ t: "restore-reported", id });
+    },
     release: s.release,
     built: rebuilt || remembered,
   };
