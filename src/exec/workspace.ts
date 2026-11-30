@@ -33,10 +33,13 @@ export interface Workspace {
     bytes: { from: string; sha256: string; mode: number } | undefined,
     expect: { folder?: string; file?: { id: string; sha256: string } },
     opts?: { flight?: Flight; signal?: AbortSignal },
-  ): Promise<{ kind: "done" } | Skipped>;
+  ): Promise<{ kind: "done" } | Skipped | Unknown>;
   unstage(left: Left): Promise<void>;
 }
 
+// A swap whose last step was sent but whose answer was lost, so whether it was done cannot be known: the box's, when
+// its finish gives no answer of its own (release 9 plan, step 13's review, round 2); `error` is why it gave none.
+export type Unknown = { kind: "unknown"; error: string };
 // A folder a swap's walk made, and its identity.
 export type Made = { folder: string; id: string };
 // A swap in flight, told what it may leave if it is cut off before its own clean-up runs (Docker stopping, or the

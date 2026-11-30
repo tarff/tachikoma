@@ -108,6 +108,8 @@ describe("rewind words", () => {
       "Restore code was stopped before these files were put back: a and b.",
       "Restore code was stopped before these files were put back: a, b and c.",
     ]);
+    // A put-back whose box finish lost its answer (step 13's review, round 2: the user's words).
+    expect(w.maybePutBack("a.txt", "the sandbox stopped")).toBe("a.txt may or may not have been put back: the sandbox stopped.");
     expect(w.summaryBefore).toBe("This conversation was shortened. A summary of everything before this point:");
     expect(w.summaryAfter).toBe("The later part of this conversation was summarized. A summary of everything after this point:");
   });

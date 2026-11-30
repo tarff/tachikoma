@@ -62,7 +62,9 @@ export interface RestoreHooks {
   between?(file: string): unknown;
 }
 // How many files were put back, each not put back with its reason, those that cannot be, and the safety folder;
-// `stopped`, only after a stop, the files the stop left untouched, in order: the one it cut off and those not reached.
+// `stopped`, only after a stop, the files the stop left untouched, in order: the one it cut off and those not reached;
+// `unknown`, only when there are some, the files whose box finish lost its answer, so whether they were put back cannot
+// be known, each with why (step 13's review, round 2, the user's choice); the store is told nothing of them.
 export interface Restored {
   id: string;
   folder: string;
@@ -70,6 +72,7 @@ export interface Restored {
   notPut: NotPut[];
   cannot: string[];
   stopped?: string[];
+  unknown?: { path: string; error: string }[];
 }
 export type Outcome = { kind: "refused"; refusal: Refusal } | { kind: "declined" } | ({ kind: "done" } & Restored);
 
@@ -164,6 +167,7 @@ export async function putBack(
   await clearLeftovers(folder, store.place, workspace);
   const notPut = [...checked.notPut];
   const now: { path: string; sha256: string | null }[] = [];
+  const unknown: { path: string; error: string }[] = [];
   let stopped: string[] | undefined;
   await hooks.begun?.();
   for (const [k, f] of checked.files.entries()) {
@@ -173,18 +177,28 @@ export async function putBack(
       stopped = checked.files.slice(k).map((x) => x.path);
       break;
     }
-    if (failed) notPut.push(failed);
-    else now.push({ path: f.path, sha256: f.put === "delete" ? null : f.put.sha256 });
+    if (failed === undefined) now.push({ path: f.path, sha256: f.put === "delete" ? null : f.put.sha256 });
+    else if ("unknown" in failed) unknown.push({ path: f.path, error: failed.unknown });
+    else notPut.push(failed);
   }
   store.restored(folder, now);
-  return { id: begun.id, folder: begun.folder, put: now.length, notPut, cannot: checked.cannot, ...(stopped && { stopped }) };
+  return {
+    id: begun.id,
+    folder: begun.folder,
+    put: now.length,
+    notPut,
+    cannot: checked.cannot,
+    ...(stopped && { stopped }),
+    ...(unknown.length > 0 && { unknown }),
+  };
 }
 
 // One file (review point 9): a file there has its bytes copied once into the restore's folder as `k`, told to expect
 // the file and folder the question saw, and kept only if its fingerprint is the question's, its path then noted beside
 // it; then the swap, told the same, stages, checks last and writes, or deletes. A file absent at the question needs no
 // safety copy, and is put back only while still absent; with no restore folder it is not touched either (step 13's
-// review, the user's choice). Undefined when put back; "stopped" when the user's stop cut a job off.
+// review, the user's choice). Undefined when put back; "stopped" when the user's stop cut a job off; `unknown` when the
+// swap's answer was lost after its last step was sent, with why.
 async function one(
   workspace: Workspace,
   begun: Begun,
@@ -193,7 +207,7 @@ async function one(
   place: string,
   hooks: RestoreHooks,
   signal?: AbortSignal,
-): Promise<NotPut | "stopped" | undefined> {
+): Promise<NotPut | "stopped" | { unknown: string } | undefined> {
   const { seen } = f;
   if (begun.failed !== undefined) return { path: f.path, reason: R.safetyCopy(begun.failed) };
   if (seen.kind === "file") {
@@ -202,7 +216,7 @@ async function one(
     try {
       got = await workspace.copyOut(f.path, copy, { folder: seen.folder, file: seen.file }, signal);
     } catch (err) {
-      return signal?.aborted ? "stopped" : { path: f.path, reason: R.safetyCopy(errorText(err)) };
+      return stopping(err, signal) ? "stopped" : { path: f.path, reason: R.safetyCopy(errorText(err)) };
     }
     if (got.kind === "skipped") return skipped(f.path, got);
     if (got.kind === "absent" || got.sha256 !== seen.sha256) {
@@ -216,15 +230,23 @@ async function one(
     }
     await hooks.copied?.(f.path);
   }
+  // Looked for again here, as the host's swap reads no stop (step 13's review, round 2).
+  if (signal?.aborted) return "stopped";
   const bytes = f.put === "delete" ? undefined : f.put;
   const expect = seen.kind === "file" ? { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } } : { ...(seen.folder !== undefined && { folder: seen.folder }) };
   try {
     const done = await workspace.swapIn(f.path, bytes, expect, { flight: flight(path.join(begun.folder, IN_FLIGHT), k, place), signal });
+    if (done.kind === "unknown") return { unknown: done.error };
     return done.kind === "done" ? undefined : skipped(f.path, done);
   } catch (err) {
-    return signal?.aborted ? "stopped" : { path: f.path, reason: errorText(err) };
+    return stopping(err, signal) ? "stopped" : { path: f.path, reason: errorText(err) };
   }
 }
+
+// Whether a job failed because of the user's stop: the box's jobs then give their Cancelled error (boxWorkspace.ts).
+// Any other failure is the job's own, the stop set or not: the box's finish, which is never given the stop, can fail
+// once its rename is done, and must not read as stopped and untouched (step 13's review, round 2).
+const stopping = (err: unknown, signal: AbortSignal | undefined) => signal?.aborted === true && errorText(err) === "Cancelled";
 
 // Whether a file is as the lead, or a restore, last left it (assumption 16: a fingerprint not known never is).
 const asLeft = (last: Last, seen: Seen) => (seen.kind === "file" ? typeof last === "object" && last.sha256 === seen.sha256 : last === "absent");

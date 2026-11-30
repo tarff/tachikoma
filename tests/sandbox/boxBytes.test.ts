@@ -4,7 +4,7 @@ import { mkdir, open, readdir, readFile, rename, stat, symlink, unlink, writeFil
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { LocalWorkspace, type Looked, type Seen, type Skipped } from "../../src/exec/local.js";
-import type { Flight, Made } from "../../src/exec/workspace.js";
+import type { Flight, Made, Unknown } from "../../src/exec/workspace.js";
 import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, HostFileError, launch } from "../../src/sandbox/docker.js";
 import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
@@ -99,7 +99,7 @@ interface Jobs {
     expect: Expect,
     step?: () => Promise<void>,
     flight?: Flight,
-  ): Promise<{ kind: "done" } | Skipped>;
+  ): Promise<{ kind: "done" } | Skipped | Unknown>;
   unstage(left: { staged?: string; file?: string; made: Made[] }): Promise<void>;
 }
 function jobs(ws: LocalWorkspace | BoxWorkspace): Jobs {

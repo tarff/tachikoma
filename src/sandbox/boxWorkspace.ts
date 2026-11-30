@@ -7,7 +7,7 @@ import { unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
 import type { Looked, Seen, Skipped } from "../exec/local.js";
-import type { Flight, Left, Match, Workspace } from "../exec/workspace.js";
+import type { Flight, Left, Match, Unknown, Workspace } from "../exec/workspace.js";
 import { BINARY_TEST_BYTES, LINE_CUT } from "../tools/search.js";
 import { docker, type DockerRun } from "./docker.js";
 import { BoxState, inGroup, NO_DOCKER, rawInGroup } from "./executor.js";
@@ -44,6 +44,11 @@ export const RAW =
 type RawAnswer = { file: string; sha256: string } | { error: string; code?: string };
 // Its error as an error, as #call makes the helper's.
 const failure = (a: { error: string; code?: string }) => Object.assign(new Error(a.error), a.code ? { code: a.code } : {});
+// An error the helper answered with, and a call that never reached the box (inGroup's unreached: no Docker program, or
+// it could not be started), each told apart from a call that ran and gave no answer (swapIn's finish; step 13's review,
+// round 2).
+class Answered extends Error {}
+class Unreached extends Error {}
 // A copy out's file gone, or turned into a link, before the raw program opened it, which the host's copy out finds when
 // it opens the file and calls "replaced" (local.ts, opened): ELOOP is a link at the file, with O_NOFOLLOW.
 const REPLACED = ["ENOENT", "ENOTDIR", "ELOOP"];
@@ -146,7 +151,7 @@ export class BoxWorkspace implements Workspace {
     bytes: { from: string; sha256: string; mode: number } | undefined,
     expect: { folder?: string; file?: { id: string; sha256: string } },
     opts: { step?: (at: "staged") => void | Promise<void>; signal?: AbortSignal; flight?: Flight } = {},
-  ): Promise<{ kind: "done" } | Skipped> {
+  ): Promise<{ kind: "done" } | Skipped | Unknown> {
     const { signal } = opts;
     const start = (await this.#call({ op: "swapStart", path: abs, bytes: bytes && { mode: bytes.mode }, expect }, signal)) as Started | Skipped;
     if (start.kind === "skipped") return start;
@@ -174,7 +179,16 @@ export class BoxWorkspace implements Workspace {
       throw err;
     }
     const end = { op: "swapEnd", path: start.abs, expect, folder: start.folder, staged, mode: start.mode, made: start.made } as const;
-    const answer = (await this.#call(end)) as { kind: "done" } | Skipped;
+    let answer: { kind: "done" } | Skipped;
+    try {
+      answer = (await this.#call(end)) as { kind: "done" } | Skipped;
+    } catch (err) {
+      // An error the helper answered with comes only before its rename (helper.ts, swapEnd), and a call that never
+      // reached the box ran nothing; a call that ran with no answer of its own leaves whether the rename was done not
+      // known, and the swap's record open (step 13's review, round 2).
+      if (err instanceof Answered || err instanceof Unreached) throw err;
+      return { kind: "unknown", error: err instanceof Error ? err.message : String(err) };
+    }
     flight?.ended();
     return answer;
   }
@@ -196,14 +210,14 @@ export class BoxWorkspace implements Workspace {
     const input = Buffer.from(JSON.stringify({ code: (code ??= helperCode()), request: { ...request, root: this.root } }), "utf8");
     const got = await inGroup(this.run, this.id, ["-i"], "node -e", LOADER, { input, signal });
     if ("cancelled" in got) throw new Error("Cancelled");
-    if ("unreached" in got) throw state.fail(got.unreached);
+    if ("unreached" in got) throw new Unreached(state.fail(got.unreached).message);
     let answer: { ok?: unknown; error?: string; code?: string };
     try {
       answer = JSON.parse(got.out);
     } catch {
       return this.#noAnswer(got, before);
     }
-    if (answer.error !== undefined) throw Object.assign(new Error(answer.error), answer.code ? { code: answer.code } : {});
+    if (answer.error !== undefined) throw Object.assign(new Answered(answer.error), answer.code ? { code: answer.code } : {});
     return answer.ok ?? null;
   }
 

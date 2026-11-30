@@ -374,6 +374,19 @@ describe("Restore code (release 9 plan, step 13)", () => {
     expect((await restore(s, 1)).asked).toEqual([]);
   });
 
+  // Step 13's review, round 2: the host's swap reads no stop, so the stop is looked for again after the safety copy.
+  it("leaves a file whole on the host when the stop comes after its safety copy, naming it as stopped", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    put(s, "b.txt", "b0");
+    await write(s, 1, "a.txt", "a1");
+    await write(s, 1, "b.txt", "b1");
+    const stop = new AbortController();
+    const r = done((await restore(s, 1, { signal: stop.signal, hooks: { copied: () => stop.abort() } })).got);
+    expect(r).toMatchObject({ put: 0, notPut: [], stopped: [s.at("a.txt"), s.at("b.txt")] });
+    expect([text(s, "a.txt"), text(s, "b.txt"), leftovers(s.root)]).toEqual(["a1", "b1", []]);
+  });
+
   it("asks nothing at a second restore straight after the first", async () => {
     const s = setup();
     put(s, "a.txt", "a0");
@@ -403,19 +416,58 @@ describe("Restore code (release 9 plan, step 13)", () => {
 describe("Restore code's record of a put-back in flight", () => {
   // The host's Node in Docker's place (as tests/sandbox/boxBytes.test.ts's): each call into the box runs what follows
   // the wrapper's "_" as `node -e`. `stops`: Docker gone from the helper call of that operation on. `raw`: a program
-  // run in the raw-byte program's place when it writes a new file.
-  const standIn = (stops?: string, raw?: string): DockerRun => {
+  // run in the raw-byte program's place when it writes a new file. `loses`: that operation's call runs, then `then`,
+  // and its answer is lost as Docker stops: the exec ends with Docker's words, and Docker is gone from then on.
+  const standIn = (stops?: string, raw?: string, loses?: { op: string; then: () => void }): DockerRun => {
     let gone = false;
     return async (args, o = {}) => {
+      if (gone) return "missing";
       if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
       if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
-      if (o.input && JSON.parse(o.input.toString("utf8")).request.op === stops) gone = true;
+      const op = o.input ? JSON.parse(o.input.toString("utf8")).request.op : undefined;
+      if (op !== undefined && op === stops) gone = true;
       if (gone) return "missing";
       const rest = args.slice(args.indexOf("_") + 1);
       if (raw !== undefined && rest[0] === RAW && rest[1] === "in") rest[0] = raw;
-      return launch(process.execPath, ["-e", ...rest], o);
+      const got = await launch(process.execPath, ["-e", ...rest], o);
+      if (loses === undefined || op !== loses.op) return got;
+      loses.then();
+      gone = true;
+      return { code: 1, out: "", err: "Error response from daemon: container box1 is not running" };
     };
   };
+
+  // Step 13's review, round 2: the finish is never given the stop, so its failure is never a stop's, even with the
+  // stop set by then; whether its rename was done cannot be told from a lost answer, so such a file is "not known"
+  // (the user's choice, (b)), and the store is told nothing of it.
+  it("names a file not known to be put back when the box's finish loses its answer, never as stopped, and tells the store nothing", async () => {
+    const s = setup("live", (root) => new BoxWorkspace("box1", standIn(), root));
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    const stop = new AbortController();
+    const box = new BoxWorkspace("box1", standIn(undefined, undefined, { op: "swapEnd", then: () => stop.abort() }), s.root);
+    const r = done((await restore(s, 1, { ws: box, signal: stop.signal })).got);
+    expect(r.stopped).toBeUndefined();
+    expect(r).toMatchObject({ put: 0, notPut: [], unknown: [{ path: s.at("a.txt"), error: expect.stringMatching(/^The sandbox stopped working: /) }] });
+    // The rename had been done; the store, told nothing, still holds the lead's last, so the next restore asks.
+    expect(text(s, "a.txt")).toBe("a0");
+    expect((await restore(s, 1, { ws: new BoxWorkspace("box1", standIn(), s.root) })).asked).toEqual([[s.at("a.txt")]]);
+  });
+
+  it("says a file was not put back when the box's finish answers with its own error", async () => {
+    const s = setup("live", (root) => new BoxWorkspace("box1", standIn(), root));
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    const inner = standIn();
+    // The helper's finish answering an error of its own, which it gives only before its rename.
+    const run: DockerRun = async (args, o = {}) =>
+      o.input && JSON.parse(o.input.toString("utf8")).request.op === "swapEnd"
+        ? { code: 0, out: JSON.stringify({ error: "EBUSY: resource busy or locked, rename", code: "EBUSY" }), err: "" }
+        : inner(args, o);
+    const r = done((await restore(s, 1, { ws: new BoxWorkspace("box1", run, s.root) })).got);
+    expect(r).toMatchObject({ put: 0, notPut: [{ path: s.at("a.txt"), reason: "EBUSY: resource busy or locked, rename" }] });
+    expect(r.unknown).toBeUndefined();
+  });
 
   // Step 13's review (the user's choice): Esc stops a restore part way through a box swap.
   it("leaves a file whole when a stop comes during its put-back in the box, and the swap's record closed", async () => {

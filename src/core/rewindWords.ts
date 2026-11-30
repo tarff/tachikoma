@@ -42,6 +42,9 @@ export const REWIND_WORDS = {
   safetyCopies: (folder: string) => `The files as they were just now are kept in ${folder}.`,
   notPutBack: (file: string, reason: string) => `${file} was not put back: ${reason}.`,
   noFirstCopy: (file: string, prompt: number) => `${file} cannot be put back to before prompt ${prompt}: its copy could not be kept.`,
+  // A put-back whose box finish lost its answer, so whether it was done cannot be known (release 9 plan, step 13's
+  // review, round 2: the user's words); `error` is the system's.
+  maybePutBack: (file: string, error: string) => `${file} may or may not have been put back: ${error}.`,
   // A restore Esc stopped part way: the files it left untouched (release 9 plan, step 13's review: the user's words).
   stoppedBefore: (names: Names) => `Restore code was stopped before these files were put back: ${listed(names)}.`,
   boxStopped:
