@@ -42,6 +42,8 @@ export const REWIND_WORDS = {
   safetyCopies: (folder: string) => `The files as they were just now are kept in ${folder}.`,
   notPutBack: (file: string, reason: string) => `${file} was not put back: ${reason}.`,
   noFirstCopy: (file: string, prompt: number) => `${file} cannot be put back to before prompt ${prompt}: its copy could not be kept.`,
+  // A restore Esc stopped part way: the files it left untouched (release 9 plan, step 13's review: the user's words).
+  stoppedBefore: (names: Names) => `Restore code was stopped before these files were put back: ${listed(names)}.`,
   boxStopped:
     "Restore code changed nothing: the sandbox has stopped. Start Tachikoma again to restore code, or choose Restore " +
     "conversation.",

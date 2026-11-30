@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { symlink } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it, type TestContext } from "vitest";
+import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { clearLeftovers, IN_FLIGHT, INDEX, type RestoreHooks, restoreCode } from "../../src/core/restore.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
@@ -10,9 +10,9 @@ import { RESTORES } from "../../src/core/sessions.js";
 import type { Prompt } from "../../src/core/transcript.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
-import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
+import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
-import { tempDir } from "../helpers.js";
+import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // Release 9 plan, step 13: Restore code, over real files in the test's own folder, the store of copies made as the
 // lead's edits make it (step 12).
@@ -54,7 +54,11 @@ const typed = (k: number, place = "off"): Prompt[] => Array.from({ length: k }, 
 
 // Restore code to before prompt `n`, `prompts` having been typed, answering the question with `answer`; what it was
 // asked is kept.
-async function restore(s: Setup, n: number, o: { prompts?: number | Prompt[]; answer?: boolean; hooks?: RestoreHooks; ws?: Workspace; store?: Checkpoints } = {}) {
+async function restore(
+  s: Setup,
+  n: number,
+  o: { prompts?: number | Prompt[]; answer?: boolean; hooks?: RestoreHooks; ws?: Workspace; store?: Checkpoints; signal?: AbortSignal } = {},
+) {
   const asked: string[][] = [];
   const accepted = Array.isArray(o.prompts) ? o.prompts : typed(o.prompts ?? n, s.place);
   const got = await restoreCode({
@@ -65,6 +69,7 @@ async function restore(s: Setup, n: number, o: { prompts?: number | Prompt[]; an
     n,
     ask: async (names) => (asked.push(names), o.answer ?? true),
     ...(o.hooks && { hooks: o.hooks }),
+    ...(o.signal && { signal: o.signal }),
   });
   return { got, asked };
 }
@@ -303,6 +308,72 @@ describe("Restore code (release 9 plan, step 13)", () => {
     expect(leftovers(s.root)).toEqual([]);
   });
 
+  // Step 13's review (the user's choice): a "no", or a refusal, changes nothing, earlier leftovers included.
+  it("removes an earlier swap's leftovers only after a yes, never on a no or a refusal", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    put(s, "a.txt", "by hand");
+    const name = "a.txt.tachikoma-restore.1.0123abcd.tmp";
+    put(s, name, "left");
+    const earlier = path.join(s.folder, RESTORES, "earlier");
+    mkdirSync(earlier, { recursive: true });
+    writeFileSync(path.join(earlier, IN_FLIGHT), `${JSON.stringify({ t: "start", key: 1, place: "off", staged: s.at(name), made: [] })}\n`);
+    expect((await restore(s, 1, { answer: false })).got).toEqual({ kind: "declined" });
+    expect((await restore(s, 1, { prompts: 101 })).got).toEqual({ kind: "refused", refusal: { why: "old" } });
+    expect([existsSync(s.at(name)), rows(path.join(earlier, IN_FLIGHT)).length]).toEqual([true, 1]);
+    expect(done((await restore(s, 1, { answer: true })).got)).toMatchObject({ put: 1 });
+    expect(existsSync(s.at(name))).toBe(false);
+    expect(rows(path.join(earlier, IN_FLIGHT)).map((r) => r.t)).toEqual(["start", "end"]);
+  });
+
+  // Step 13's review (the user's choice): another file at the path is "replaced", the same file with new contents
+  // "changed while it was being restored".
+  it("says a file was replaced when another file sits at its path after its safety copy", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    const hooks = {
+      copied: () => {
+        put(s, "a.new", "a1");
+        renameSync(s.at("a.new"), s.at("a.txt"));
+      },
+    };
+    const r = done((await restore(s, 1, { hooks })).got);
+    expect(r).toMatchObject({ put: 0, notPut: [{ path: s.at("a.txt"), reason: R.replaced }] });
+    expect(text(s, "a.txt")).toBe("a1");
+    expect(leftovers(s.root)).toEqual([]);
+  });
+
+  // Step 13's review (the user's choice): with no restore folder, no file is touched, one to be made again included.
+  it("touches no file when the restore's folder cannot be made, not even one that would be made again", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    put(s, "b.txt", "b0");
+    await write(s, 1, "a.txt", "a1");
+    await write(s, 1, "b.txt", "b1");
+    unlinkSync(s.at("b.txt"));
+    // A file where the restores folder would be.
+    writeFileSync(path.join(s.folder, RESTORES), "");
+    const r = done((await restore(s, 1)).got);
+    const failed = { reason: expect.stringMatching(/^its safety copy could not be saved \(.+\)$/) };
+    expect(r).toMatchObject({ put: 0, notPut: [{ path: s.at("a.txt"), ...failed }, { path: s.at("b.txt"), ...failed }] });
+    expect([text(s, "a.txt"), existsSync(s.at("b.txt"))]).toEqual(["a1", false]);
+  });
+
+  // Step 13's review (the user's choice): Esc stops a restore; the core part. A file is put back whole or left whole.
+  it("stops between files when the signal is aborted, naming the files it did not reach", async () => {
+    const s = setup();
+    for (const p of ["a.txt", "b.txt", "c.txt"]) put(s, p, "0");
+    for (const p of ["a.txt", "b.txt", "c.txt"]) await write(s, 1, p, "1");
+    const stop = new AbortController();
+    const r = done((await restore(s, 1, { signal: stop.signal, hooks: { between: () => stop.abort() } })).got);
+    expect(r).toMatchObject({ put: 1, notPut: [], stopped: [s.at("b.txt"), s.at("c.txt")] });
+    expect([text(s, "a.txt"), text(s, "b.txt"), text(s, "c.txt")]).toEqual(["0", "1", "1"]);
+    // The file put back is recorded as put back: a second restore asks nothing about it.
+    expect((await restore(s, 1)).asked).toEqual([]);
+  });
+
   it("asks nothing at a second restore straight after the first", async () => {
     const s = setup();
     put(s, "a.txt", "a0");
@@ -331,17 +402,39 @@ describe("Restore code (release 9 plan, step 13)", () => {
 // restore's folder, so leftovers a stopped Docker could not remove are removed by the next Restore code in that place.
 describe("Restore code's record of a put-back in flight", () => {
   // The host's Node in Docker's place (as tests/sandbox/boxBytes.test.ts's): each call into the box runs what follows
-  // the wrapper's "_" as `node -e`. `stops`: Docker gone from the helper call of that operation on.
-  const standIn = (stops?: string): DockerRun => {
+  // the wrapper's "_" as `node -e`. `stops`: Docker gone from the helper call of that operation on. `raw`: a program
+  // run in the raw-byte program's place when it writes a new file.
+  const standIn = (stops?: string, raw?: string): DockerRun => {
     let gone = false;
     return async (args, o = {}) => {
       if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
       if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
       if (o.input && JSON.parse(o.input.toString("utf8")).request.op === stops) gone = true;
       if (gone) return "missing";
-      return launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], o);
+      const rest = args.slice(args.indexOf("_") + 1);
+      if (raw !== undefined && rest[0] === RAW && rest[1] === "in") rest[0] = raw;
+      return launch(process.execPath, ["-e", ...rest], o);
     };
   };
+
+  // Step 13's review (the user's choice): Esc stops a restore part way through a box swap.
+  it("leaves a file whole when a stop comes during its put-back in the box, and the swap's record closed", async () => {
+    // A raw write that makes the new file, as the real one does, and then never ends.
+    const hangs = 'require("node:fs").writeFileSync(process.argv[2],"x",{flag:"wx"});setInterval(()=>{})';
+    const s = setup("live", (root) => new BoxWorkspace("box1", standIn(), root));
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    const stop = new AbortController();
+    onTestFinished(() => stop.abort());
+    const box = new BoxWorkspace("box1", standIn(undefined, hangs), s.root);
+    const got = restore(s, 1, { ws: box, signal: stop.signal });
+    await vi.waitFor(() => expect(leftovers(s.root)).toHaveLength(1), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+    stop.abort();
+    const r = done((await got).got);
+    expect(r).toMatchObject({ put: 0, notPut: [], stopped: [s.at("a.txt")] });
+    expect([text(s, "a.txt"), leftovers(s.root)]).toEqual(["a1", []]);
+    expect(rows(path.join(r.folder, IN_FLIGHT)).map((x) => x.t)).toEqual(["start", "end"]);
+  });
 
   it("keeps the record when Docker stops before the finish, and the next Restore code in that place removes exactly its leftovers", async () => {
     const s = setup("live", (root) => new BoxWorkspace("box1", standIn(), root));

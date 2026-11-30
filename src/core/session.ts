@@ -766,8 +766,12 @@ export class Session {
   // plan, step 13; restore.ts), between turns, as a rewind is, holding the session busy while it works and while its
   // question is open. `ask` is the window's yes/no question, given the files not as the lead last left them. It writes nothing
   // into the conversation file (assumption 5); whether code can be restored to `n` is judged on that file read afresh,
-  // and "unread" says why it could not be read.
-  async restoreCode(n: number, ask: (names: [string, ...string[]]) => Promise<boolean>): Promise<Outcome | { kind: "unread"; problem: string }> {
+  // and "unread" says why it could not be read. `signal` is the user's stop (Esc; step 13's review, the user's choice).
+  async restoreCode(
+    n: number,
+    ask: (names: [string, ...string[]]) => Promise<boolean>,
+    signal?: AbortSignal,
+  ): Promise<Outcome | { kind: "unread"; problem: string }> {
     if (this.#running) throw new Error("A turn is already running");
     if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
     const store = this.opts.checkpoints;
@@ -777,7 +781,8 @@ export class Session {
     try {
       const read = readTranscript(t.file, t.pictures);
       if ("problem" in read) return { kind: "unread", problem: read.problem };
-      return await putCodeBack({ store, workspace: this.opts.ctx.workspace, folder: path.dirname(pathsOf(t.file).pictures), read, n, ask });
+      const folder = path.dirname(pathsOf(t.file).pictures);
+      return await putCodeBack({ store, workspace: this.opts.ctx.workspace, folder, read, n, ask, ...(signal && { signal }) });
     } finally {
       this.#running = false;
     }

@@ -26,12 +26,13 @@ export interface Workspace {
   search(start: string, pattern: string, glob: string | undefined, signal?: AbortSignal): Promise<{ matches: Match[]; beyond: number }>;
   branch(): Promise<string | null>;
   look(abs: string): Promise<Looked>;
-  copyOut(abs: string, to: string, expect?: { folder: string; file: string }): Promise<Seen | Skipped>;
+  // `signal`: a stop, which the box's jobs take (step 10); the host's run each to its end.
+  copyOut(abs: string, to: string, expect?: { folder: string; file: string }, signal?: AbortSignal): Promise<Seen | Skipped>;
   swapIn(
     abs: string,
     bytes: { from: string; sha256: string; mode: number } | undefined,
     expect: { folder?: string; file?: { id: string; sha256: string } },
-    opts?: { flight?: Flight },
+    opts?: { flight?: Flight; signal?: AbortSignal },
   ): Promise<{ kind: "done" } | Skipped>;
   unstage(left: Left): Promise<void>;
 }

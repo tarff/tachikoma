@@ -1395,6 +1395,16 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
       expect(lines(c.p.file).map((l) => l.t)).not.toContain("rewound");
     });
 
+    // Step 13's review (the user's choice): Esc stops a restore; the window passes its signal.
+    it("passes a stop on to the restore, which then puts no file back", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")]);
+      await c.session.send("go");
+      const stop = new AbortController();
+      stop.abort();
+      expect(await c.session.restoreCode(1, async () => true, stop.signal)).toMatchObject({ kind: "done", put: 0, stopped: [realpathSync.native(c.a)] });
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+    });
+
     it("refuses to restore code while a turn runs, leaving the turn and the files as they are", async () => {
       const lead = new Held("fake:a");
       const c = await copying([], { more: { lead } });

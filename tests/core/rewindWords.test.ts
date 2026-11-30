@@ -102,6 +102,12 @@ describe("rewind words", () => {
     expect(w.interrupted(7, ["a.txt", "b.txt"], "C:\\s\\restore")).toBe(
       "A restore to before prompt 7 was interrupted. These files may be partly put back: a.txt and b.txt. Their copies from just before are in C:\\s\\restore.",
     );
+    // A restore Esc stopped part way: the files it left untouched (step 13's review, the user's words).
+    expect([w.stoppedBefore(["a"]), w.stoppedBefore(["a", "b"]), w.stoppedBefore(["a", "b", "c"])]).toEqual([
+      "Restore code was stopped before these files were put back: a.",
+      "Restore code was stopped before these files were put back: a and b.",
+      "Restore code was stopped before these files were put back: a, b and c.",
+    ]);
     expect(w.summaryBefore).toBe("This conversation was shortened. A summary of everything before this point:");
     expect(w.summaryAfter).toBe("The later part of this conversation was summarized. A summary of everything after this point:");
   });
@@ -131,7 +137,9 @@ describe("rewind words", () => {
     const question = () => REWIND_WORDS.changedSince([]);
     // @ts-expect-error: an empty list of names is refused.
     const resume = () => REWIND_WORDS.interrupted(7, [], "C:\\s\\restore");
-    expect([question, resume]).toHaveLength(2);
+    // @ts-expect-error: an empty list of names is refused.
+    const stopped = () => REWIND_WORDS.stoppedBefore([]);
+    expect([question, resume, stopped]).toHaveLength(3);
   });
 
   it("is the same object in the window's constants", () => {
