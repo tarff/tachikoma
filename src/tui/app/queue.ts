@@ -110,9 +110,9 @@ export const queue = (ui: UI, fns: Fns) => {
     const q = ui.queue.current;
     const command = q.findIndex((d) => isCommand(d.text));
     if (!h.queued) return;
-    // /resume's list too, which would open under the printed view (release 8a plan, Task 7), and /mcp's (release 8c plan,
-    // Task 10).
-    if (h.phase.kind === "printed" && command === 0 && (fns.recordToOpen(q[0]!.text) || /^\/(screen|resume|mcp)$/i.test(q[0]!.text))) return;
+    // /resume's list too, which would open under the printed view (release 8a plan, Task 7), /mcp's (release 8c plan,
+    // Task 10), and /rewind's under any of its names (release 9 plan, step 17's review, the user's choice).
+    if (h.phase.kind === "printed" && command === 0 && (fns.recordToOpen(q[0]!.text) || /^\/(screen|resume|mcp|rewind|undo|checkpoint)$/i.test(q[0]!.text))) return;
     if (ui.owner.busy && command === 0 && /^\/(screen|settings|keybindings)$/i.test(q[0]!.text)) return;
     ui.view.current = FOLLOWING; // sending a prompt goes to the bottom (release 5 design, "Scrolling")
     void fns.submit(joined(q.splice(0, command === 0 ? 1 : command === -1 ? q.length : command), "\n\n"));

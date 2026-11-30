@@ -6803,6 +6803,8 @@ async function onTerminal(
     step?: (s: string) => void;
     home?: string; // the folder holding the settings file; sharedHome when not given
     columns?: number; // the terminal's width; 100 when not given
+    // The session saved from the start, as mount's `save` (release 9 plan, step 17's review); unsaved when not given.
+    save?: boolean;
   } = {},
 ) {
   const worker = opts.worker ?? new FakeProvider("w", []);
@@ -6840,6 +6842,11 @@ async function onTerminal(
   const tasks = new Tasks({ bus, max: 8, worker: () => worker, system: "sub", tools: SUBAGENT_TOOLS, ctx: { ...ctx, gate } });
   const tools = [...leadTools(tasks), delegateTool(tasks, { headless: false })];
   const session = new Session({ lead, tools, system: "t", ctx: { ...ctx, gate }, bus, inbox: () => tasks.take() });
+  const start = { project: ctx.root, version: "test", tools: tools.map((t) => t.spec) };
+  const sessions = path.join(tempDir("tachi-app-data-"), "data", "sessions");
+  const opened = opts.save
+    ? newSaved(sessions, { id: randomUUID(), ...start, lead: lead.id, print: false, system: "t", date: "2026-11-17", setup: OFF })
+    : undefined;
   const screen = new Screen(record, () => {});
   if (!opts.classic) screen.enter();
   const tree = (
@@ -6849,7 +6856,7 @@ async function onTerminal(
       bus={bus}
       stats={new Stats(bus)}
       mode="ask"
-      saved={unsaved()}
+      saved={opened ? new WindowSessions(sessions, start, { setup: OFF, full: "t" }, opened) : unsaved()}
       onMode={() => {}}
       onRules={() => {}}
       project="proj"
@@ -6877,6 +6884,7 @@ async function onTerminal(
   );
   const ink = renderInk(themed(tree), { stdout: terminal as never, stdin: keyboard as never, debug: false, patchConsole: false, exitOnCtrlC: false, interactive: true });
   inks.push(ink);
+  if (opened) session.load(opened.conversation); // once the App listens, as mount loads it
   await tick();
   return {
     steps,
@@ -7123,6 +7131,25 @@ describe("App's detail view printed out", () => {
     await out("q");
     await waitFor(() => text(since(steps, "divert(null)")).includes("Filter:"));
     expect(lead.asked).toHaveLength(1); // and waits while the list is open, as before
+  });
+
+  // Release 9 plan, step 17's review (the user's choice): /rewind's list waits for the view to come back too, as
+  // /resume's and /mcp's do, and so do its other names.
+  it.each(["/rewind", "/undo", "/checkpoint"])("keeps a %s queued during the turn waiting while printed out, and opens the list once the view comes back", async (command) => {
+    const lead = new Held();
+    const { steps, key, out } = await onTerminal(lead, { save: true });
+    await key("hi", "\r");
+    await waitFor(() => text(steps).includes("Esc to stop"));
+    await key(command, "\r", "later", "\r", "\u000f", "["); // a message waits behind it
+    lead.answer("ok");
+    await tick();
+    await tick();
+    expect(since(steps, "divert(reader)")).not.toContain(PASTE_OFF);
+    expect(text(since(steps, "divert(reader)"))).not.toContain(REWIND_WORDS.heading);
+    expect(lead.asked).toHaveLength(1); // the message waits behind the list
+    await out("q");
+    await waitFor(() => text(since(steps, "divert(null)")).includes(REWIND_WORDS.heading));
+    expect(lead.asked).toHaveLength(1); // and waits while the list is open
   });
 
   it("keeps the model list of a /model sent before [ waiting while printed out, and opens it once the view comes back", async () => {
