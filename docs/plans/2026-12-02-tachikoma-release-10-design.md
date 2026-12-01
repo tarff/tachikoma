@@ -58,6 +58,14 @@ v7.0.2 (https://github.com/obra/superpowers/tree/v7.0.2), including its porting 
   chosen: "Stop it, skill doesn't run"); `disallowed-tools` takes Claude Code's tool names through
   the hooks' table, and a pattern takes the whole tool (option chosen: "Map names; pattern = whole
   tool").
+- **After the before-build checks** (2026-12-02, five differences from Claude Code's docs and
+  superpowers' scripts, put to the user): PreSkillShellCommand runs after the shell ask, and a
+  hook's block leaves the skill running (option chosen: "Follow Claude Code"); a skill's model
+  switch fires PreModelSwitch with `source` `skill` (option chosen: "Fire it, source "skill"");
+  `command_source` names where the skill came from, `mcp` for an MCP prompt (option chosen: "Map
+  ours, "mcp" for prompts"); a command that reaches its limit still stops the skill, though Claude
+  Code moves most to the background (kept as chosen before); and one known limit is added, for
+  superpowers' brainstorming visual companion.
 
 ## Where skills come from, and what the model sees
 
@@ -112,12 +120,18 @@ nothing in the skill uses the arguments, they are added at the end as `ARGUMENTS
 filled in, so a skill can point at its own supporting files.
 
 **`` !`command` `` lines** (and the ` ```! ` block form) run before the skill reaches the model, and
-their output takes their place. In Tachikoma each one first goes to the PreSkillShellCommand hooks,
-then through the normal shell ask, as a command the model runs would. It runs in bash, or in
-PowerShell when the skill says `shell: powershell`, with Claude Code's 2-minute limit. If one is
-declined or fails, the skill does not run, and one line says which command stopped it. A command
+their output takes their place. In Tachikoma each one first goes through the normal shell ask, as
+a command the model runs would, and then to the PreSkillShellCommand hooks, which see only the
+commands allowed at the ask. It runs in bash, or in PowerShell when the skill says
+`shell: powershell`, with Claude Code's 2-minute limit. If one gets a no at the ask, or fails, the
+skill does not run, and one line says which command stopped it. A command
 that reaches the limit is stopped, not moved to the background as the shell tool moves one, and
 counts as failed, so a skill never runs on the output of a command still running.
+
+A hook's block, as in Claude Code, stops that command only: the model reads
+`[not run: blocked by hook: <reason>]` in its place, the skill still runs, and the user sees a
+`Not run in /<name>` line. A hook that answers `continue: false` fails the whole skill with
+`Operation stopped by hook: <stopReason>`.
 
 It runs where the shell tool runs. With the sandbox on, that is inside the box, which has bash
 only: a `shell: powershell` skill fails there with one line, and never falls back to the user's
@@ -150,9 +164,10 @@ A model of another provider than the lead's means the conversation so far is sen
 provider, so Tachikoma asks first: "This skill runs on `<provider:model>`, which will be sent this
 conversation. Go ahead? (y/n)". On no, the turn stays on the lead. Another model of the lead's own
 provider is not asked about. The user's PreModelSwitch hooks run for either, and can stop it, the
-turn then staying on the lead. Their `source` today is `command` or `picker`; the value for a
-skill's switch is taken from Claude Code's hooks page before the build, or put to the user if it
-names none. With `-p` there is no one to ask: a skill naming another provider
+turn then staying on the lead. Their `source` today is `command` or `picker`; for a skill's
+switch, a fork's subagent model included, it is `skill`, a value of Tachikoma's own that the
+README marks as not Claude Code's (Claude Code's hooks page does not name skills among the
+switches the event covers). With `-p` there is no one to ask: a skill naming another provider
 stays on the lead, with one line. `effort` applies only when the turn's model is
 Anthropic's, as the effort setting does today.
 
@@ -161,7 +176,7 @@ The subagent does not see the conversation, and its summary comes back when it i
 `background` works as in Claude Code: on unless the skill says otherwise, and always waited for
 with `-p`. A fork skill that needs changes made reports what to change for the lead to do;
 release 12's writing subagents take fork skills over. A fork skill's `` !`command` `` lines run
-before the subagent starts, through the hooks and the ask as above, and their output is part of
+before the subagent starts, through the ask and the hooks as above, and their output is part of
 its task; the subagent itself only reads. The README says so.
 
 A fork skill's `model` and `effort` are the subagent's, not the lead's: they take the place of the
@@ -200,8 +215,8 @@ listed.
 **Checked before the build, not assumed:**
 1. `executing-plans`, `subagent-driven-development` and `brainstorming` have `scripts/` folders,
    which the skills tell the model to run (`bash scripts/sdd-workspace PLAN_FILE`, for one). The
-   scripts are read to see whether they need bash and how they behave on Windows; what is found
-   goes to the user before the plan.
+   scripts were read on 2026-12-02, not run: all are bash scripts, and what was found went to the
+   user; the brainstorming visual companion's limit is under "Known limits".
 2. Superpowers' acceptance test: "Let's make a react todo list" starts brainstorming before any
    code.
 
@@ -277,25 +292,38 @@ command (release 8c). It runs after UserPromptSubmit and before anything the com
 going: no `` !`command` `` line has run, no MCP prompt has been fetched and no fork subagent has
 started, so a blocked command starts none of them. This keeps today's order, where
 UserPromptSubmit runs before an MCP prompt is fetched (src/core/session.ts). Claude Code's input
-has a `prompt` field; if its docs mean the expanded text, which does not exist yet at that point,
-what Tachikoma sends there is put to the user before the build. Its
+has a `prompt` field, which is the line as the user typed it (inferred from its docs' example), so
+it exists at that point and Tachikoma sends that line there. Its
 input has Claude Code's fields: `expansion_type` (`slash_command` for a skill, `mcp_prompt` for an
 MCP prompt), `command_name`, `command_args`, `command_source` and `prompt`. The matcher matches
 `command_name`. A hook blocks the skill with `decision: "block"` and a reason the user sees, or
 with exit code 2; or it adds context with `hookSpecificOutput.additionalContext`. Tachikoma's
 built-in commands, `/new-skill` among them, do not fire it, since they do not become a prompt.
 
-**PreSkillShellCommand** runs before each `` !`command` `` line, ahead of the shell ask. Its matcher
-is `Bash` or `PowerShell`, and a hook can refuse the command.
+**PreSkillShellCommand** runs for each `` !`command` `` line after the shell ask, so it sees only
+the commands allowed at the ask. Its matcher is `Bash` or `PowerShell`. A hook can block a command
+but cannot approve or change one: exit code 2, `permissionDecision: "deny"` and
+`decision: "block"` block it, and so do `ask`, `defer` and any `updatedInput`. What a block and
+`continue: false` do is under "What a skill can do".
 
-**Read in Claude Code's docs before the build:** PreSkillShellCommand's full input fields, and the
-values of `command_source`, which the first reading could not reach. Anything the docs leave open
-goes to the user.
+**Read in Claude Code's docs before the build** (2026-12-02): PreSkillShellCommand's input has
+Claude Code's fields: `tool_name` (`Bash` or `PowerShell`), `tool_input.command`, `tool_use_id`
+(which names no call in the transcript), `command_name`, `command_source` and `invoked_by`.
+Claude Code's `invoked_by` is `user`, `claude` or `other`; Tachikoma sends only `user` or
+`claude`. The docs list `command_source` values for PreSkillShellCommand only (`userSettings`,
+`projectSettings`, `policySettings`, `plugin`, `builtin`) and give no list for
+UserPromptExpansion, whose example shows `plugin`. Tachikoma's mapping is its own, the same in
+both events: `builtin` for a built-in skill (superpowers and Tachikoma's own), `userSettings` for
+one in `~/.tachikoma/skills`, `projectSettings` for one in `.tachikoma/skills`, and `mcp` for an
+MCP prompt, a value of Tachikoma's own that the README marks as not Claude Code's.
 
 **Tests,** each part with a stand-in model, so no real requests: reading skills (frontmatter, bad
 frontmatter, two skills with one name, the listing limits); `paths` switching on; every argument
-substitution; `` !`command` `` lines through the hook and the ask, and stopping the skill when
-declined or failed; fork skills, the model switch and `disallowed-tools`; the offer and the draft,
+substitution; `` !`command` `` lines through the ask and the hook, and stopping the skill when
+declined at the ask or failed; a hook's block leaving the skill running with
+`[not run: blocked by hook: <reason>]` in that command's place, and `continue: false` failing
+it with `Operation stopped by hook: <stopReason>`; fork skills, the model switch and
+`disallowed-tools`; the offer and the draft,
 with `-p` and `never` mode; both hook events. And, from the outside review: a blocked expansion
 runs no command, fetches no MCP prompt and starts no subagent; a `shell: powershell` skill in the
 sandbox never runs on the user's machine; a disallowed tool is neither offered nor run, an MCP
@@ -355,6 +383,10 @@ and its cause is still unknown (cleanup design, "As built").
 - `allowed-tools`, `hooks` and `agent` are read but not acted on.
 - In the sandbox, `` !`command` `` lines run in bash only, and cannot reach a built-in or user
   skill's own folder.
+- Superpowers' brainstorming visual companion page loads a logo from primeradiant.com, and on
+  Windows its start script runs in the foreground until the server exits. The model runs that
+  script through its shell tool, which, as the user's answer of 2026-12-02 expects, moves it to
+  the background (not confirmed by the checks); it is not a skill's `` !`command` `` line.
 
 ## Not in this release
 
