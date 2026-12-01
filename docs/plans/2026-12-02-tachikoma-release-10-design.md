@@ -53,6 +53,11 @@ v7.0.2 (https://github.com/obra/superpowers/tree/v7.0.2), including its porting 
   differs"); a fork skill may have `` !`command` `` lines, run through the ask before the subagent
   starts (option chosen: "Allowed, through the ask"); an offer that comes late waits for the turn
   under way and is dropped when the conversation changes (option chosen: "Hold, drop on change").
+- **After the second outside review** (four findings on 7363156, checked against the code and
+  taken): a skill's command that reaches its limit is stopped and the skill does not run (option
+  chosen: "Stop it, skill doesn't run"); `disallowed-tools` takes Claude Code's tool names through
+  the hooks' table, and a pattern takes the whole tool (option chosen: "Map names; pattern = whole
+  tool").
 
 ## Where skills come from, and what the model sees
 
@@ -110,7 +115,9 @@ filled in, so a skill can point at its own supporting files.
 their output takes their place. In Tachikoma each one first goes to the PreSkillShellCommand hooks,
 then through the normal shell ask, as a command the model runs would. It runs in bash, or in
 PowerShell when the skill says `shell: powershell`, with Claude Code's 2-minute limit. If one is
-declined or fails, the skill does not run, and one line says which command stopped it.
+declined or fails, the skill does not run, and one line says which command stopped it. A command
+that reaches the limit is stopped, not moved to the background as the shell tool moves one, and
+counts as failed, so a skill never runs on the output of a command still running.
 
 It runs where the shell tool runs. With the sandbox on, that is inside the box, which has bash
 only: a `shell: powershell` skill fails there with one line, and never falls back to the user's
@@ -123,6 +130,13 @@ of the tools offered with each request, MCP tools found later included, and a ca
 refused when it comes. Calls the model made in the same reply as the skill call are not touched,
 since they were chosen before the skill loaded. A fork skill's subagent has the same tools taken
 away.
+
+Names are taken as Tachikoma's (`shell`, `write_file`), as Claude Code's, turned into Tachikoma's
+by the table the hooks already use (src/hooks/tools.ts: `Bash` is `shell`, `Write` is
+`write_file`, and so on), and as an MCP tool's full name. The offer and the call are checked with
+the same names. A pattern, such as `Bash(rm *)`, takes the whole tool away, which is stricter than
+the skill meant and never looser, and a line says so. A name Tachikoma does not know gets a warning
+line; it is never passed over in silence.
 
 **`model` and `effort`** apply when the user runs the skill with `/name`, as in Claude Code, for
 that turn only; the lead then goes back to what it was. The skill may name a model as
@@ -149,6 +163,13 @@ with `-p`. A fork skill that needs changes made reports what to change for the l
 release 12's writing subagents take fork skills over. A fork skill's `` !`command` `` lines run
 before the subagent starts, through the hooks and the ask as above, and their output is part of
 its task; the subagent itself only reads. The README says so.
+
+A fork skill's `model` and `effort` are the subagent's, not the lead's: they take the place of the
+configured subagent model for that one subagent. The question before another provider compares
+with the provider that would otherwise get the text, which for a fork is the configured subagent
+model's, and it says what would be sent: the skill's filled-in text and its commands' output, not
+the conversation. On a no, or a PreModelSwitch hook's stop, the configured subagent model runs it,
+as for any `delegate`.
 
 **Read but not acted on**, each named in the README with its reason: `allowed-tools` and `hooks`
 (they would grant trust), `agent` (Tachikoma has one kind of subagent), and `license`,
@@ -237,6 +258,11 @@ must be inside the chosen skills folder: a save that would leave it through a li
 refused, with one line. Replacing a skill writes its `SKILL.md` only; the files beside it are left
 as they are.
 
+The question about replacing is another wait, so the check runs again at the moment of writing:
+the place is resolved again, and the file's identity on disk (or, for a new skill, its folder's)
+must be the one the user was asked about. If anything changed while the question was up, nothing
+is written, one line says so, and the user is asked again.
+
 **In every mode.** Nothing is saved without the user's yes, `never` mode included, and the auto
 mode's judge cannot give that yes. With `-p` there is no one to ask: no offers are made, and
 `/new-skill` refuses with one line. A saved skill grants nothing, as no skill does.
@@ -276,7 +302,12 @@ sandbox never runs on the user's machine; a disallowed tool is neither offered n
 tool found later included, in the lead and in a fork's subagent; the question before another
 provider, its no, and a PreModelSwitch hook's stop; a save through a link or junction refused,
 and a replace leaving the files beside `SKILL.md`; a late offer held during a turn and dropped
-after `/clear`, `/resume` and `/rewind`. The touched test files run during the build, and the
+after `/clear`, `/resume` and `/rewind`. And, from the second review: a fork skill's model on its
+subagent, the question naming the skill's text as what is sent, and the configured subagent model
+on a no; `Bash` and `Write` in `disallowed-tools` taking `shell` and `write_file` away, a pattern
+taking the whole tool, an unknown name warned of; a save refused when its place changes while the
+replace question is up; a command reaching its limit stopped, the skill not run, and no command
+left running. The touched test files run during the build, and the
 whole suite once at the end.
 
 **With a real model, only after asking the user:** superpowers' acceptance test. Then a short
