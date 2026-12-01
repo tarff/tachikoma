@@ -320,7 +320,9 @@ function valid(r: unknown): r is Row {
 }
 
 // One row appended, a tail that does not end in a line break given one first, as the conversation file's mend does
-// (transcript.ts), so a torn row stays one skipped line. Answers the error, or null.
+// (transcript.ts), so a torn row stays one skipped line. A write the system takes only part of is carried on until the
+// row is whole; one that cannot go on throws, and its error is the answer (Codex round 1, point 3, the user's choice).
+// Answers the error, or null.
 function append(dir: string, row: Row): string | null {
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -329,7 +331,8 @@ function append(dir: string, row: Row): string | null {
       const { size } = fstatSync(fd);
       const last = Buffer.alloc(1);
       if (size) readSync(fd, last, 0, 1, size - 1);
-      writeSync(fd, `${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
+      const text = Buffer.from(`${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
+      for (let done = 0; done < text.length; ) done += writeSync(fd, text, done);
     } finally {
       closeSync(fd);
     }

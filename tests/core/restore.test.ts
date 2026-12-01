@@ -20,6 +20,21 @@ import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const R = REWIND_WORDS.reasons;
+
+// Codex round 1, point 3: a stand-in for the system's writeSync that, while `short.on`, writes only half of what each
+// call asks (at least one byte), as a call that returns short without an error does; otherwise the real one.
+const short = vi.hoisted(() => ({ on: false }));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const writeSync = (fd: number, data: string | NodeJS.ArrayBufferView, ...rest: unknown[]): number => {
+    if (!short.on) return (fs.writeSync as (...a: unknown[]) => number)(fd, data, ...rest);
+    const bytes = typeof data === "string" ? Buffer.from(data) : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    const from = typeof data === "string" || typeof rest[0] !== "number" ? 0 : rest[0];
+    const end = typeof data !== "string" && typeof rest[1] === "number" ? from + rest[1] : bytes.length;
+    return fs.writeSync(fd, bytes, from, Math.max(1, Math.floor((end - from) / 2)));
+  };
+  return { ...fs, writeSync };
+});
 // The new file a swap stages beside its target (step 9, the user's choice of name).
 const LEFTOVER = /^.+\.tachikoma-restore\.\d+\.[0-9a-f]{8}\.tmp$/;
 
@@ -344,6 +359,20 @@ describe("Restore code (release 9 plan, step 13)", () => {
     expect(r).toMatchObject({ put: 0, notPut: [{ path: s.at("a.txt"), reason: R.replaced }] });
     expect(text(s, "a.txt")).toBe("a1");
     expect(leftovers(s.root)).toEqual([]);
+  });
+
+  // Codex round 1, point 3 (the user's choice): the safety copies' index and the swaps' record, written only part at a
+  // time by the system, are finished whole, so each copy's path and each swap's end are still known.
+  it("writes the safety copies' index and the swaps' record whole when the system writes only part of a row at a time", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    short.on = true;
+    const r = done((await restore(s, 1).finally(() => (short.on = false))).got);
+    expect(r).toMatchObject({ put: 1, notPut: [] });
+    for (const file of [INDEX, IN_FLIGHT]) expect(readFileSync(path.join(r.folder, file), "utf8").endsWith("\n")).toBe(true);
+    expect(safety(r.folder)).toEqual([[s.at("a.txt"), "a1"]]);
+    expect(rows(path.join(r.folder, IN_FLIGHT)).map((x) => x.t)).toEqual(["start", "wrote", "end"]);
   });
 
   // The final review (the user's choice): a file that appears where the question saw none is another file too.

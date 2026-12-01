@@ -351,7 +351,8 @@ function inFlight(file: string, place: string): Map<number, Left> {
 }
 
 // One row appended, a tail that does not end in a line break given one first, as the list of copies' rows are
-// (checkpoints.ts), so a torn row stays one skipped line. Answers the error, or null.
+// (checkpoints.ts), so a torn row stays one skipped line, and, as there, a write the system takes only part of carried
+// on until the row is whole (Codex round 1, point 3, the user's choice). Answers the error, or null.
 function append(file: string, row: object): string | null {
   try {
     const fd = openSync(file, "a+", 0o600);
@@ -359,7 +360,8 @@ function append(file: string, row: object): string | null {
       const { size } = fstatSync(fd);
       const last = Buffer.alloc(1);
       if (size) readSync(fd, last, 0, 1, size - 1);
-      writeSync(fd, `${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
+      const text = Buffer.from(`${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
+      for (let done = 0; done < text.length; ) done += writeSync(fd, text, done);
     } finally {
       closeSync(fd);
     }

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
 import { CHECKPOINTS, INCOMPLETE } from "../../src/core/sessions.js";
 import type { Prompt } from "../../src/core/transcript.js";
@@ -11,6 +11,21 @@ import { fakeWorkspace, tempDir } from "../helpers.js";
 // Release 9 plan, step 11: the store of file copies, over the host's files in the test's own folder.
 
 const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+// Codex round 1, point 3: a stand-in for the system's writeSync that, while `short.on`, writes only half of what each
+// call asks (at least one byte), as a call that returns short without an error does; otherwise the real one.
+const short = vi.hoisted(() => ({ on: false }));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const writeSync = (fd: number, data: string | NodeJS.ArrayBufferView, ...rest: unknown[]): number => {
+    if (!short.on) return (fs.writeSync as (...a: unknown[]) => number)(fd, data, ...rest);
+    const bytes = typeof data === "string" ? Buffer.from(data) : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    const from = typeof data === "string" || typeof rest[0] !== "number" ? 0 : rest[0];
+    const end = typeof data !== "string" && typeof rest[1] === "number" ? from + rest[1] : bytes.length;
+    return fs.writeSync(fd, bytes, from, Math.max(1, Math.floor((end - from) / 2)));
+  };
+  return { ...fs, writeSync };
+});
 
 // A workspace whose copies all fail, as a full disk would make them.
 class Failing extends LocalWorkspace {
@@ -210,6 +225,26 @@ describe("the store of file copies", () => {
     await write(store, folder, 6, at("a.txt"), "v6");
     expect(refused(store)).toEqual([...firstFive, undefined]);
     expect(refused(new Checkpoints(ws, "A"))).toEqual([...firstFive, undefined]);
+  });
+
+  // Codex round 1, point 3 (the user's choice): a row the system writes only part of at a time is finished, never left
+  // torn, so the first copy and its fingerprint are still known.
+  it("writes each row of the list whole when the system writes only part of it at a time", async () => {
+    const { folder, ws, at, kept } = setup();
+    const store = new Checkpoints(ws, "A");
+    writeFileSync(at("a.txt"), "v0");
+    short.on = true;
+    try {
+      await write(store, folder, 1, at("a.txt"), "v1");
+    } finally {
+      short.on = false;
+    }
+    const rows = readFileSync(path.join(kept, LIST), "utf8").split("\n");
+    expect(rows.at(-1)).toBe("");
+    expect(rows.slice(0, -1).map((r) => (JSON.parse(r) as { t: string }).t)).toEqual(["about", "ended"]);
+    expect(store.open(folder, { accepted: all("A", 1), incomplete: [] }).list(1)).toEqual([
+      { path: at("a.txt"), put: { from: expect.any(String), sha256: sha("v0"), mode: expect.any(Number) }, last: { sha256: sha("v1") } },
+    ]);
   });
 
   // Codex round 1, point 1 (the user's choice): the marker's number never goes down, so a later failure under an
