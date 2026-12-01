@@ -50,6 +50,15 @@ describe("fill", () => {
     });
   });
 
+  it("takes a quote with no closing partner as an ordinary character", () => {
+    expect(run("[$0] [$1]", { args: "don't stop" })).toEqual({ text: "[don't] [stop]", used: true });
+    expect(run("[$0] [$1] [$2]", { args: 'say "hi there' })).toEqual({ text: '[say] ["hi] [there]', used: true });
+  });
+
+  it("still groups a matched pair of quotes after an unmatched one", () => {
+    expect(run("[$0] [$1] [$2]", { args: `it's "a b" c` })).toEqual({ text: "[it's] [a b] [c]", used: true });
+  });
+
   it("leaves a missing $2 as written, and does not count it as receiving an argument", () => {
     expect(run("$2 and $ARGUMENTS[2]", { args: "only" })).toEqual({ text: "$2 and $ARGUMENTS[2]", used: false });
     expect(run("$0 $2", { args: "only" })).toEqual({ text: "only $2", used: true });
