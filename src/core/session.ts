@@ -535,7 +535,12 @@ export class Session {
     // A turn running would go on adding its messages and results to the conversation loaded.
     if (this.#running) throw new Error("A turn is already running");
     this.id = c.id;
-    if (c.transcript !== this.#transcript) this.#saidFailed = false;
+    // Another conversation's file: its saving line is said afresh, and Q14's block, which holds for the conversation
+    // whose rewind could not be read back, goes (Codex round 1, point 2, the user's choice).
+    if (c.transcript !== this.#transcript) {
+      this.#saidFailed = false;
+      this.#unreadable = undefined;
+    }
     this.#transcript = c.transcript;
     this.#refill(c);
     this.#hookText.splice(0); // the last conversation's hook text, not yet sent, is not this one's (Task 6's code review)

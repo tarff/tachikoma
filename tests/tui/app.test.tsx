@@ -12275,6 +12275,22 @@ process.stdin.resume().on("end", () => {
     });
   });
 
+  // Codex round 1, point 2 (the user's choice): Q14's block holds for that conversation until another is opened.
+  it("takes a prompt again once /clear opens another conversation after Q14's line", async () => {
+    const { app, session, lead } = await talked([reply("Fresh.")]);
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    writeFileSync(session.transcript!.file, "not a session\n");
+    await press(app, UP, "\r", "\r"); // two: Restore conversation
+    await waitFor(() => times(app, REWIND_WORDS.unreadable(UNREAD)) === 1);
+    await type(app, "/clear");
+    await until(app, "Started a new session");
+    await type(app, "four");
+    await until(app, "Fresh.");
+    expect(lead.seen).toHaveLength(4);
+    expect(said(lead.seen[3]!)).toEqual(["four"]);
+  });
+
   // The user's choice at step 5's fixes: after Q14, a /lead switch that needs shortening is refused with Q14's line in
   // red, and the lead stays.
   it("refuses /lead after Q14's line when the switch needs shortening, saying the line in red, the lead staying", async () => {
