@@ -70,12 +70,29 @@ function pieces(source: string): Piece[] {
 // Claude Code's lines (item 18; the user's answers 1 and 18), each naming the command as it would have run.
 const pattern = (command: string) => `for pattern "${visible(command)}"`;
 const declined = (command: string) => `Shell command permission check failed ${pattern(command)}`;
-const failed = (command: string) => `Shell command failed ${pattern(command)}`;
+// With the command's output under it, as Claude Code's message includes it (the skills page, "When an injected command
+// fails"), each of its lines escaped as the window shows prose; the line alone when there is none.
+const failed = (command: string, output: string) =>
+  `Shell command failed ${pattern(command)}${output ? `:\n${output.split(/\r?\n/).map((l) => visible(l, { tabs: true })).join("\n")}` : ""}`;
 const stopped = (reason: string) => (reason ? `Operation stopped by hook: ${visible(reason)}` : "Operation stopped by hook");
 // A refusal with no reason, a bare deny or updatedInput, is worded without one.
 const marker = (reason: string) => (reason ? `[not run: blocked by hook: ${reason}]` : "[not run: blocked by hook]");
 const notRun = (name: string, command: string, reason: string) =>
   `Not run in /${visible(name)}: ${visible(command)} (blocked by hook${reason ? `: ${visible(reason)}` : ""})`;
+// A command that ran after its hook failed or ran out of time (the hooks page, PreSkillShellCommand); the failure itself
+// is said in red by Hooks.fire.
+const ranAnyway = (name: string, command: string) => `Ran anyway in /${visible(name)}: ${visible(command)} (hook failed)`;
+// Exit code 1 is a result, not a failure, from these (Claude Code's tools reference, "Output limits"; for PowerShell, its
+// "Exit code 1 from searches and git diff in PowerShell"); 2 or more still fails. The program is the command's first
+// word, and git's the word after it, as written; PowerShell ignores letter case in them.
+const BENIGN: Record<Shell, readonly string[]> = {
+  bash: ["grep", "rg", "egrep", "fgrep", "find", "diff", "test", "[", "git diff", "git grep"],
+  powershell: ["grep", "rg", "egrep", "fgrep", "findstr", "git grep", "git diff"],
+};
+function benign(command: string, shell: Shell): boolean {
+  const words = command.trim().split(/\s+/).map((w) => (shell === "powershell" ? w.toLowerCase() : w));
+  return BENIGN[shell].includes(words[0] === "git" ? `git ${words[1] ?? ""}` : (words[0] ?? ""));
+}
 // The limit in whole seconds, as the shell tool says it. On Windows a program the command started that outlived its shell
 // is not found by the stop (Q30 (a)).
 const timedOut = (command: string, ms: number, windows: boolean) =>
@@ -101,7 +118,8 @@ function shellOf(e: Expanding): Shell | { refused: string } {
   return "bash";
 }
 
-// The command's stdout, then its error output, without the line breaks at the end, cut as tool output is.
+// The command's stdout, then its error output, without the line breaks at the end, cut as tool output is. A bash line's
+// error output is already in its stdout, where the command wrote it (run below).
 function outputOf(r: ExecResult): string {
   const joined = r.stderr ? `${r.stdout}${r.stdout && !r.stdout.endsWith("\n") ? "\n" : ""}${r.stderr}` : r.stdout;
   const text = joined.replace(/(\r?\n)+$/, "");
@@ -152,6 +170,7 @@ export async function expand(e: Expanding): Promise<Expanded> {
       }
     }
     const blocked = new Map<Piece, string>();
+    const hookFailed = new Set<Piece>();
     const tool = shell === "bash" ? "Bash" : "PowerShell";
     for (const c of commands) {
       if (!e.hooks) break;
@@ -167,6 +186,7 @@ export async function expand(e: Expanding): Promise<Expanded> {
       const a = await e.hooks.fire("PreSkillShellCommand", fields, { match: tool, ...(e.signal ? { signal: e.signal } : {}) });
       if (a.stop !== undefined) return { refused: stopped(a.stop) };
       if (a.block !== undefined) blocked.set(c, a.block);
+      else if (a.failures.length) hookFailed.add(c);
     }
     const windows = e.where === "host" && (e.platform ?? process.platform) === "win32";
     for (const c of commands) {
@@ -177,8 +197,10 @@ export async function expand(e: Expanding): Promise<Expanded> {
         continue;
       }
       // Not moved to the background as the shell tool moves one: at the limit it is stopped and the skill does not run
-      // (the user's answer 4).
-      const run = e.executor.start(c.command, e.cwd, shell);
+      // (the user's answer 4). With bash, its error output goes into its output as it is written, as Claude Code merges
+      // them (the skills page, "stderr"): one line put before the command, the same on the host and in the box's bash.
+      // PowerShell's are kept apart, its error output after its output (outputOf).
+      const run = e.executor.start(shell === "bash" ? `exec 2>&1\n${c.command}` : c.command, e.cwd, shell);
       const way = await firstOf(run, e.timeout, e.signal);
       if (way === "cancelled" || way === "timeout") {
         run.stop();
@@ -186,8 +208,10 @@ export async function expand(e: Expanding): Promise<Expanded> {
         if (way === "cancelled") throw new Error("Cancelled");
         return { refused: timedOut(c.command, e.timeout, windows) };
       }
-      if (way.end.code !== 0) return { refused: failed(c.command) };
+      const { code } = way.end;
+      if (code !== 0 && !(code === 1 && benign(c.command, shell))) return { refused: failed(c.command, outputOf(way.end)) };
       outputs.set(c, outputOf(way.end));
+      if (hookFailed.has(c)) notes.push(ranAnyway(skill.name, c.command));
     }
   }
   const text = filled.map((p) => ("text" in p ? p.text : outputs.get(p)!)).join("");

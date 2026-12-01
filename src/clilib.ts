@@ -720,8 +720,8 @@ export function networkNoted(
       const r = await executor.exec(command, cwd, signal);
       return r.code === 0 ? r : { ...r, stderr: `${r.stderr}${after(r.stderr)}` };
     },
-    start: (command, cwd) => {
-      const run = executor.start(command, cwd);
+    start: (command, cwd, shell) => {
+      const run = executor.start(command, cwd, shell);
       const done = run.done.then((r) => {
         if (r.code === 0 || r.code === null) return r;
         run.log.add(after(run.log.kept()));

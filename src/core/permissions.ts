@@ -206,6 +206,9 @@ export class PermissionGate {
   // A subagent's gate's owner (for), which an MCP call passes on, so a form its server asks for meanwhile is headed with
   // the subagent's id (release 8c plan, choice 29).
   #owner: Owner | undefined;
+  // The ask before any one call's wrapper (noting): the session's own, or a subagent's (for), which a skill's command
+  // lines are asked with (fresh; step 10's review).
+  #base: Ask;
   // Where the check reads a command (release 7 plan, Task 8): the project's root (cli.tsx gives its own, the folder it
   // started in), the home folder, and the shell the executor really runs, PowerShell on Windows and /bin/sh elsewhere
   // (exec/local.ts, shellFor; split.ts, shellOf); in live link the box's /work, /tmp and bash (GateOptions, Task 16).
@@ -219,6 +222,7 @@ export class PermissionGate {
     private readonly options: GateOptions = {},
   ) {
     this.#mode = mode;
+    this.#base = ask;
     this.#context = { root: options.root ?? process.cwd(), home: options.home ?? os.homedir(), shell: options.shell ?? shellOf("host") };
   }
 
@@ -274,14 +278,17 @@ export class PermissionGate {
     gate.#owner = this.#owner;
     gate.#hook = h;
     gate.#request = this.#request;
+    gate.#base = this.#base;
     return gate;
   }
 
-  // A gate for one of a skill's command lines (release 10 plan, step 10): this gate's questions, mode, rules, protection,
-  // owner and auto mode's counts, without a PreToolUse hook's allow or a call's PermissionRequest decider, so the line is
-  // asked about as a command the model runs is, whatever the skill's own call was allowed by.
+  // A gate for one of a skill's command lines (release 10 plan, step 10): this gate's mode, rules, protection, owner and
+  // auto mode's counts, and the session's or subagent's own questions, without a PreToolUse hook's allow, a call's
+  // PermissionRequest decider or a call's wrapper of its questions (noting), so the line is asked about as a command the
+  // model runs is, whatever the skill's own call was allowed by, and its question neither marks that call asked nor names
+  // its tool (step 10's review).
   fresh(): PermissionGate {
-    const gate = new PermissionGate(this.#mode, this.ask, this.refusal, this.options);
+    const gate = new PermissionGate(this.#mode, this.#base, this.refusal, this.options);
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
@@ -302,6 +309,7 @@ export class PermissionGate {
     gate.#owner = this.#owner;
     gate.#hook = this.#hook;
     gate.#request = this.#request;
+    gate.#base = this.#base;
     return gate;
   }
 
@@ -316,6 +324,7 @@ export class PermissionGate {
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
     gate.#hook = this.#hook;
+    gate.#base = this.#base;
     if (decide === null) gate.#request = { answer: Promise.resolve(undefined) };
     else {
       gate.#request = this.#request ?? {};

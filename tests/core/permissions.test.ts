@@ -272,6 +272,19 @@ describe("the gate's dangerous commands and protected writes", () => {
     expect(owners).toEqual(["t1"]);
   });
 
+  // Step 10's review: the skill's call's own gate marks the call asked and names its tool; its commands' questions do neither.
+  it("gives a fresh gate the session's own ask, not a call's, so the call is not marked asked and no tool is named", async () => {
+    const tools: (string | undefined)[] = [];
+    let marked = 0;
+    const lead = new PermissionGate("project", async (_s, _d, _o, _p, _w, _n, _r, tool) => (tools.push(tool), true));
+    const call = lead.noting(() => marked++, "Skill");
+    await call.withHook({ allow: true }).deciding(async () => undefined).fresh().require(run("echo hi"));
+    await call.fresh().require(run("echo hi"));
+    expect([marked, tools]).toEqual([0, [undefined, undefined]]);
+    await call.require(run("echo hi")); // the call's own question still is
+    expect([marked, tools[2]]).toEqual([1, "Skill"]);
+  });
+
   it("asks with no red lines for a command the check passes", async () => {
     const { gate, asked } = gateIn("project");
     await gate.require(run("echo hi"));

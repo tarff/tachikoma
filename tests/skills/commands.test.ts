@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { type Mode, PermissionGate } from "../../src/core/permissions.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
+import { gitBash } from "../../src/exec/env.js";
 import { LocalExecutor } from "../../src/exec/local.js";
 import { combine, type Combined } from "../../src/hooks/answer.js";
 import type { Hook } from "../../src/hooks/config.js";
@@ -26,9 +27,11 @@ const skill = (body: string, more: Partial<Skill> = {}): Expanding["skill"] => (
   ...more,
 });
 
-// What every part did, in order: `ask <summary>`, `hook <command>`, `run <command>`.
+// What every part did, in order: `ask <summary>`, `hook <command>`, `run <command>`; `given`, each command as the
+// executor was handed it.
 interface Setup {
   log: string[];
+  given: string[];
   warnings: string[][];
   shells: (Shell | undefined)[];
   inputs: Record<string, unknown>[];
@@ -49,6 +52,7 @@ function setup(
   } = {},
 ): Setup {
   const log: string[] = [];
+  const given: string[] = [];
   const warnings: string[][] = [];
   const shells: (Shell | undefined)[] = [];
   const inputs: Record<string, unknown>[] = [];
@@ -60,7 +64,10 @@ function setup(
   }, undefined, { shell: "powershell", judge: async () => ({ allow: false, reason: "no" }) });
   const executor: Executor = {
     exec: () => Promise.reject(new Error("not used")),
-    start: (command, _cwd, shell) => {
+    start: (handed, _cwd, shell) => {
+      given.push(handed);
+      // A bash line comes with its error output folded into its output first (step 10's review).
+      const command = handed.replace(/^exec 2>&1\n/, "");
       log.push(`run ${command}`);
       shells.push(shell);
       const r = opts.results?.[command];
@@ -94,7 +101,7 @@ function setup(
     gitBash: () => null,
     ...opts.more,
   };
-  return { log, warnings, shells, inputs, e };
+  return { log, given, warnings, shells, inputs, e };
 }
 
 const failed = (code: number): ExecResult => ({ code, signal: null, stdout: "", stderr: "broken\n" });
@@ -172,10 +179,43 @@ describe("expand", () => {
     expect(await expand(bare.e)).toEqual({ text: "A: [not run: blocked by hook]", notes: ["Not run in /demo: first (blocked by hook)"] });
   });
 
-  it("stops the skill at a failed command, and runs none after it", async () => {
+  it("stops the skill at a failed command, with its output, and runs none after it", async () => {
     const s = setup("!`first`\n!`second`\n!`third`", { results: { second: failed(1) } });
-    expect(await expand(s.e)).toEqual({ refused: 'Shell command failed for pattern "second"' });
+    expect(await expand(s.e)).toEqual({ refused: 'Shell command failed for pattern "second":\nbroken' });
     expect(s.log.filter((l) => l.startsWith("run "))).toEqual(["run first", "run second"]);
+    // With no output, the line alone; the output's lines escaped as the window shows prose, and cut as tool output is.
+    const quiet = setup("!`first`", { results: { first: { code: 3, signal: null, stdout: "", stderr: "" } } });
+    expect(await expand(quiet.e)).toEqual({ refused: 'Shell command failed for pattern "first"' });
+    const long = "x".repeat(MAX_TOOL_OUTPUT + 5);
+    const loud = setup("!`first`", { results: { first: { code: 1, signal: null, stdout: `a\u001b[31m\tb\n${long}`, stderr: "" } } });
+    expect(await expand(loud.e)).toEqual({
+      refused: `Shell command failed for pattern "first":\na\\u001b[31m\tb\n${long.slice(0, MAX_TOOL_OUTPUT - 9)}\n[cut: 14 more characters]`,
+    });
+  });
+
+  // Claude Code's tools reference, "Output limits", and for PowerShell "Exit code 1 from searches and git diff in
+  // PowerShell": exit 1 from these is a result, not a failure; 2 or more still fails.
+  it("takes exit code 1 from a search or comparison as a result, by the command's first word, and git's subcommand", async () => {
+    const one = { code: 1, signal: null, stdout: "", stderr: "" };
+    const bash = ["grep -n x a", "rg x", "egrep x a", "fgrep x a", "find . -name x", "diff a b", "test -f a", "[ -f a ]", "git diff --quiet", "git grep x"];
+    for (const command of bash) {
+      const s = setup(`A !\`${command}\` B`, { results: { [command]: { ...one, stdout: "none\n" } } });
+      expect(await expand(s.e), command).toEqual({ text: "A none B", notes: [] });
+    }
+    const ps = ["grep x a", "rg x", "egrep x a", "fgrep x a", "findstr x a", "git grep x", "git diff", "FINDSTR x a", "Git Diff"];
+    for (const command of ps) {
+      const s = setup(`!\`${command}\``, { results: { [command]: one }, skill: { shell: "powershell" }, more: { platform: "win32" } });
+      expect(await expand(s.e), command).toEqual({ text: "", notes: [] });
+    }
+    // Exit 1 from anything else, the first word only counting, PowerShell's own list, and exit 2 from a search, all fail.
+    const fails: [string, Shell, number][] = [
+      ["jq -e .a f", "bash", 1], ["cmp a b", "bash", 1], ["git status", "bash", 1], ["echo x | grep y", "bash", 1], ["grep x a", "bash", 2],
+      ["GREP x a", "bash", 1], ["find . -name x", "powershell", 1], ["diff a b", "powershell", 1], ["git diff", "powershell", 2],
+    ];
+    for (const [command, shell, code] of fails) {
+      const s = setup(`!\`${command}\``, { results: { [command]: { ...one, code } }, skill: { shell }, more: { platform: "win32", gitBash: () => "C:/Git/bin/bash.exe" } });
+      expect(await expand(s.e), command).toEqual({ refused: `Shell command failed for pattern "${command}"` });
+    }
   });
 
   it("cuts a command's output as tool output is cut", async () => {
@@ -184,9 +224,36 @@ describe("expand", () => {
     expect(await expand(s.e)).toEqual({ text: `${"x".repeat(MAX_TOOL_OUTPUT)}\n[cut: 5 more characters]`, notes: [] });
   });
 
-  it("puts a command's error output after its output", async () => {
-    const s = setup("!`warns`", { results: { warns: { code: 0, signal: null, stdout: "done\n", stderr: "careful\n" } } });
+  // Claude Code's skills page: with bash, stderr is merged into stdout, so the two keep the order they were written in.
+  it("hands bash the command with its error output folded into its output, and PowerShell the command as written", async () => {
+    const bash = setup("!`warns`");
+    await expand(bash.e);
+    const ps = setup("!`warns`", { skill: { shell: "powershell" }, more: { platform: "win32" } });
+    await expand(ps.e);
+    expect([...bash.given, ...ps.given]).toEqual(["exec 2>&1\nwarns", "warns"]);
+  });
+
+  it("puts a PowerShell command's error output after its output", async () => {
+    const s = setup("!`warns`", { results: { warns: { code: 0, signal: null, stdout: "done\n", stderr: "careful\n" } }, skill: { shell: "powershell" }, more: { platform: "win32" } });
     expect(await expand(s.e)).toEqual({ text: "done\ncareful", notes: [] });
+  });
+
+  // Claude Code's hooks page: "A `Ran anyway in /<name>` line reports a command that ran after its hook failed or timed out."
+  it("says a command ran anyway after its hook failed, and nothing when the hook blocked it or nothing failed", async () => {
+    const s = setup("!`first`\n!`second`\n!`third`", {
+      hooks: { first: { failures: ["check.sh exited 1"] }, second: { failures: ["check.sh exited 1"], block: "bad" } },
+    });
+    expect(await expand(s.e)).toEqual({
+      text: "out of first\n[not run: blocked by hook: bad]\nout of third",
+      notes: ["Ran anyway in /demo: first (hook failed)", "Not run in /demo: second (blocked by hook: bad)"],
+    });
+  });
+
+  it("asks through a fresh gate with the session's own ask, so the skill's call is not marked asked", async () => {
+    const s = setup("!`first`");
+    let marked = 0;
+    await expand({ ...s.e, gate: s.e.gate.noting(() => marked++, "Skill") });
+    expect([marked, s.log]).toEqual([0, ["ask run for /demo: first", "hook first", "run first"]]);
   });
 
   it("stops a command at its limit, and the skill does not run; on Windows the line says a program it started may still run", async () => {
@@ -317,6 +384,12 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
 
 // The real local executor (plan Q30): a command reaching its limit is stopped with all it started.
 describe("expand with the local executor", () => {
+  it.skipIf(process.platform === "win32" && !gitBash())("gives a bash command's output and error output in the order written", async () => {
+    const root = tempDir("tachi-skill-order-");
+    const s = setup("!`echo one; echo two >&2; echo three`", { more: { executor: new LocalExecutor(), cwd: root, platform: process.platform, gitBash } });
+    expect(await expand(s.e)).toEqual({ text: "one\ntwo\nthree", notes: [] });
+  }, 15_000);
+
   const alive = (pid: number) => {
     try {
       process.kill(pid, 0);
