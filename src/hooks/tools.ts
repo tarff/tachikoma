@@ -156,6 +156,14 @@ const TOOLS: Record<string, Spec> = {
     claude: "record_lesson",
     fields: [{ ours: "lesson", theirs: "lesson", kind: "text", required: true }],
   },
+  // Claude Code's Skill tool, its input `skill` and `args` (release 10 plan, step 9; the user's answer to step 1, item 15).
+  skill: {
+    claude: "Skill",
+    fields: [
+      { ours: "skill", theirs: "skill", kind: "text", required: true },
+      { ours: "args", theirs: "args", kind: "text" },
+    ],
+  },
 };
 
 // The Tachikoma tool Claude Code's name stands for, or the name itself for a tool it does not know, for the lines, which
