@@ -203,8 +203,8 @@ lesson was attached to an error (a lesson that came back), Tachikoma sends the l
 request, apart from the conversation, as the lesson request is sent. It holds the failed call, its
 error, the call that worked when there was one, and the lessons involved; a lesson that came back
 with no later call working sends the failed call, its error and the lesson. The reply is "none",
-or one line saying why this is worth a skill. On "none" the user sees nothing. There is no count and no cap: every such turn is
-asked about.
+or one line saying why this is worth a skill. On "none" the user sees nothing. There is no count
+and no cap: every such turn is asked about.
 
 **The offer** comes after the turn, never during it: "This could be a skill: <the lead's reason>.
 Draft it? (y/n)".
