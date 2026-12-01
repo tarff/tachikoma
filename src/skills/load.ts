@@ -49,6 +49,10 @@ const typeable = (name: string) => name !== "" && !/[\s/:]/.test(name);
 // The fields that take something away from a skill: one of the wrong kind skips the whole skill, so a restriction is
 // never lost without a word (the user's choice after step 5's review). Any other field of the wrong kind is not used.
 const RESTRICTIONS = ["disable-model-invocation", "disallowed-tools"];
+// Frontmatter that cannot be read but names a restriction as a key skips the skill too (the user's choice in step 5's
+// second review): a line that starts, after any spaces or tabs, with one of those names, bare or in quotes, then any
+// spaces or tabs and a colon.
+const NAMED_RESTRICTION = /^[ \t]*(["']?)(disable-model-invocation|disallowed-tools)\1[ \t]*:/m;
 
 export const skipped = (folder: string, why: string) => `Skipped the skill in ${visible(folder)}: ${why}.`;
 
@@ -62,6 +66,9 @@ export function skillFrom(text: string, folder: string, source: Source): Loaded 
   const restriction = f.ignored.find((i) => RESTRICTIONS.includes(i.field));
   if (restriction)
     return { lines: [skipped(folder, `its "${restriction.field}" field is not ${restriction.want}, and a skill is not loaded without its restrictions`)] };
+  const named = f.broken !== undefined || f.notFields ? NAMED_RESTRICTION.exec(f.yaml ?? "") : null;
+  if (named)
+    return { lines: [skipped(folder, `its frontmatter cannot be read and names the restriction "${named[2]}", and a skill is not loaded without its restrictions`)] };
   const lines: string[] = [];
   if (f.broken !== undefined)
     lines.push(

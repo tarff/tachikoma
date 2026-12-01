@@ -25,7 +25,8 @@ export interface Fields {
 
 // `notActedOn`: the fields given that are read but not acted on (the design, "Read but not acted on"). `ignored`: a
 // field of the wrong kind, left out, and what it should have been. `broken`: the YAML reader's first line, when the
-// YAML is not valid; `notFields`: set when it is valid but not a set of fields. Either gives no settings.
+// YAML is not valid; `notFields`: set when it is valid but not a set of fields. Either gives no settings. `yaml`: the
+// text between the two `---` lines, none when there are none.
 export interface Frontmatter {
   fields: Fields;
   notActedOn: string[];
@@ -33,6 +34,7 @@ export interface Frontmatter {
   body: string;
   broken?: string;
   notFields?: true;
+  yaml?: string;
 }
 
 const NOT_ACTED_ON = ["allowed-tools", "hooks", "agent", "license", "compatibility", "metadata"];
@@ -82,9 +84,10 @@ export function readFrontmatter(text: string): Frontmatter {
   const m = FENCE.exec(text);
   if (!m) return out;
   out.body = text.slice(m[0].length);
+  out.yaml = m[1] ?? "";
   let data: unknown;
   try {
-    data = parse(m[1] ?? "");
+    data = parse(out.yaml);
   } catch (err) {
     out.broken = (err instanceof Error ? err.message : String(err)).split(/\r?\n/)[0]!.replace(/:$/, "");
     return out;

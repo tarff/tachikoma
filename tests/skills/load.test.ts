@@ -101,6 +101,26 @@ describe("skillFrom", () => {
     );
   });
 
+  it("skips the whole skill, with one line, when frontmatter that cannot be read names a restriction as a key", () => {
+    const cases: [string, string][] = [
+      ["disable-model-invocation: true\ndescription: [a] [b]", "disable-model-invocation"],
+      ["description: [a] [b]\n  disallowed-tools: Bash", "disallowed-tools"],
+      ['"disallowed-tools" : Bash\nx: [a] [b]', "disallowed-tools"],
+      ["|\n  disallowed-tools: Bash", "disallowed-tools"], // valid YAML, but text, not a set of fields
+    ];
+    for (const [yaml, field] of cases)
+      expect(skillFrom(text(yaml), folder, "builtin"), yaml).toEqual({
+        lines: [`Skipped the skill in ${folder}: its frontmatter cannot be read and names the restriction "${field}", and a skill is not loaded without its restrictions.`],
+      });
+  });
+
+  it("still loads bare a skill whose unreadable frontmatter names a restriction only inside a line", () => {
+    const { skill, lines } = skillFrom(text("description: no disallowed-tools: here [a] [b]"), folder, "builtin");
+    expect(skill?.name).toBe("deploy-staging");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/has frontmatter that is not valid YAML, so it loads with no settings\. The YAML reader said: /);
+  });
+
   it("loads a skill whose frontmatter is not a set of fields with no settings, and one line says so", () => {
     const { skill, lines } = skillFrom(text("- one\n- two", "Run it.\n"), folder, "builtin");
     expect(skill).toMatchObject({ name: "deploy-staging", description: "Run it." });
