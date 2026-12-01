@@ -12719,7 +12719,7 @@ describe("App's /rewind code choices", () => {
       save: true,
       copies: "copy L1",
       copy,
-      workspace: (root) => Object.assign(new BoxWorkspace("box1", run, root), { branch: async () => null }),
+      workspace: (root) => Object.assign(new BoxWorkspace("box1", run, realpathSync.native(root)), { branch: async () => null }),
     });
     const file = path.join(ctx.root, "a.txt");
     writeFileSync(file, "a0");
@@ -12770,7 +12770,7 @@ describe("App's /rewind code choices", () => {
       copies: "live",
       workspace: (root) => {
         state = new BoxState("box1", run);
-        return Object.assign(new BoxWorkspace("box1", run, root, state), { branch: async () => null });
+        return Object.assign(new BoxWorkspace("box1", run, realpathSync.native(root), state), { branch: async () => null });
       },
     });
     const files = ["a.txt", "b.txt"].map((name) => path.join(m.ctx.root, name));
