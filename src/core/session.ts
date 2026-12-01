@@ -309,6 +309,10 @@ export interface SessionOptions {
   // on, as nothing is sent otherwise (step 21; Q16); the project's room, for the lesson's label (step 16); and the
   // time limit of the add that stores it, the caller's, as record_lesson's is (step 23). The lead's alone.
   lessonAsk?: { memory: Pick<Memory, "on" | "lesson">; room: string; timeout: number };
+  // Tools taken away for the session's whole run, by their Tachikoma names (release 10 plan, step 11): a fork skill's
+  // subagent's, its skill's `disallowed-tools` (step 17). None are offered, its MCP tools included, and a call to one is
+  // refused, as with a skill's tools taken away for a turn (takeAway).
+  takenAway?: readonly string[];
 }
 
 // A call of the turn as the lesson ask sees it (step 26): the call's place in the record of calls, which a hook's
@@ -402,6 +406,11 @@ export class Session {
   // (release 8c plan, choices 9 and 37).
   #offered: Offered[] = [];
   #search: Tool | undefined;
+  // The tools a skill's `disallowed-tools` take away until the turn ends, by their Tachikoma names (release 10 plan, step
+  // 11): those handed in, waiting for the next request to be put together, and those in force since, which that request
+  // and every later one in the turn neither offer nor run. So every call of the reply that ran the skill runs untouched.
+  readonly #awayNext = new Set<string>();
+  readonly #away = new Set<string>();
   // What each reply was made under, its request's system prompt and tools (types.ts, madeUnder), so each request sends
   // thinking only on the trailing run of replies made under its own (keepThinking); and the tools the transcript was last
   // saved under, so a request under others writes its tools line first, which a resume reads each reply's from (release
@@ -1053,9 +1062,11 @@ export class Session {
     if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
     this.#running = true;
     this.#called = this.opts.lessonAsk && !this.opts.subagent ? [] : undefined;
+    this.#dropTakenAway();
     try {
       return await this.#turn(typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text, signal, supply, sent);
     } finally {
+      this.#dropTakenAway();
       this.#running = false;
       this.#ended();
       this.#askLesson();
@@ -1571,9 +1582,10 @@ export class Session {
   }
 
   // Tachikoma's own tools' specs, then tool_search's, then the MCP tools' this request defines (release 8c plan, choices 9
-  // and 37).
+  // and 37), leaving out those taken away (release 10 plan, step 11).
   #specs(): ToolSpec[] {
-    return [...this.opts.tools.map((t) => t.spec), ...(this.#search ? [this.#search.spec] : []), ...this.#offered.map((o) => o.spec)];
+    const own = this.opts.tools.filter((t) => !this.#gone(t.spec.name));
+    return [...own.map((t) => t.spec), ...(this.#search ? [this.#search.spec] : []), ...this.#offered.map((o) => o.spec)];
   }
 
   // The history as a request under `tools` sends it: Anthropic's thinking only on the trailing run of replies made under
@@ -1583,16 +1595,39 @@ export class Session {
     return keepThinking(history.messages, history.under, now);
   }
 
-  // The MCP tools for the request about to be made, taken once for it (choice 9).
+  // The MCP tools for the request about to be made, taken once for it (choice 9). The tools a skill took away since the
+  // last request join those in force now, and none taken away is offered (release 10 plan, step 11).
   #offer(): void {
+    for (const name of this.#awayNext) this.#away.add(name);
+    this.#awayNext.clear();
     const offer = this.opts.mcp?.offer();
-    this.#offered = offer?.defined ?? [];
-    this.#search = offer?.search;
+    this.#offered = (offer?.defined ?? []).filter((o) => !this.#gone(o.spec.name));
+    this.#search = offer?.search && !this.#gone(offer.search.spec.name) ? offer.search : undefined;
+  }
+
+  // A skill's `disallowed-tools`, by their Tachikoma names, taken away from the next request of this turn on (release 10
+  // plan, step 11; skills/disallowed.ts turns the skill's names into these).
+  takeAway(names: readonly string[]): void {
+    for (const name of names) this.#awayNext.add(name);
+  }
+
+  // Whether a tool is taken away: for the turn by a skill, or for the session's whole run (release 10 plan, step 11).
+  #gone(name: string): boolean {
+    return this.#away.has(name) || (this.opts.takenAway?.includes(name) ?? false);
+  }
+
+  // A turn's tools taken away end with it, as Claude Code's restriction clears at the next message (release 10 plan, step
+  // 11; the before-build checks, section B).
+  #dropTakenAway(): void {
+    this.#awayNext.clear();
+    this.#away.clear();
   }
 
   // A call's tool: Tachikoma's own first, then the request's tool_search, then the MCP tool the request offered under that
-  // name, so the call runs on the tool the model was shown (release 8c plan, choice 9; design, finding 4).
+  // name, so the call runs on the tool the model was shown (release 8c plan, choice 9; design, finding 4). One taken away
+  // is none (release 10 plan, step 11).
   #tool(name: string): Tool | undefined {
+    if (this.#gone(name)) return undefined;
     const own = this.opts.tools.find((t) => t.spec.name === name);
     if (own) return own;
     if (this.#search?.spec.name === name) return this.#search;

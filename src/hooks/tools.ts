@@ -169,6 +169,8 @@ const TOOLS: Record<string, Spec> = {
 // The Tachikoma tool Claude Code's name stands for, or the name itself for a tool it does not know, for the lines, which
 // name tools as the window does (choice 10).
 export const tachikomaName = (claude: string) => Object.keys(TOOLS).find((name) => TOOLS[name]!.claude === claude) ?? claude;
+// Whether the name is one of Tachikoma's own tools, each of which the table has (release 10 plan, step 11).
+export const isTachikoma = (name: string) => Object.hasOwn(TOOLS, name);
 
 // The to-do list's statuses: Tachikoma's `done` is Claude Code's `completed` (Task 5).
 const TO_CLAUDE: Record<string, string> = { pending: "pending", in_progress: "in_progress", done: "completed" };

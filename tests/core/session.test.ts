@@ -7848,3 +7848,77 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
     });
   });
 });
+
+// Release 10 plan, step 11 (the design, "disallowed-tools"): a skill's call hands its tools to a waiting set, which joins
+// the set in force when the next request is put together, so every call of the reply holding the skill's runs untouched;
+// from then on the turn's requests offer none of them, an MCP tool found later included, and a call to one is refused;
+// the next turn has them back. A set given for the whole session (a fork skill's subagent's, step 17) lasts every turn.
+describe("Session, tools a skill takes away", () => {
+  const calls = (...c: [string, string, unknown][]) => ({ parts: c.map(([id, name, input]) => ({ type: "tool_call" as const, id, name, input })), usage });
+  // Each request's tools by name, beside the scripted replies.
+  class Offers extends FakeProvider {
+    readonly offered: string[][] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.offered.push(req.tools.map((t) => t.name));
+      return super.complete(req);
+    }
+  }
+  const lookup: Offered = {
+    spec: { name: "mcp__docs__lookup", description: "Looks a word up", inputSchema: { type: "object" } },
+    server: "docs", tool: "lookup", connection: 1, definition: "{}", forJudge: "Looks a word up", forNote: "Looks a word up",
+  };
+  const search = defineTool("tool_search", "Finds MCP tools", z.object({ query: z.string() }), async () => "none");
+  // The MCP tool is offered once `found.now` is set.
+  const mcpOf = (found: { now: boolean }): McpTools => ({
+    loaded: new Set(),
+    offer: () => ({ defined: found.now ? [lookup] : [], search }),
+    tool: (o) => ({ spec: o.spec, run: async () => "found" }),
+  });
+  const outputs = (m: Message) => m.parts.map((p) => (p.type === "tool_result" ? p.output : ""));
+
+  it("runs every call of the skill's reply, then offers and runs none of its tools until the turn ends", async () => {
+    const found = { now: false };
+    let session!: Session;
+    let skillRan!: () => void;
+    const ran = new Promise<void>((resolve) => (skillRan = resolve));
+    const skill = defineTool("skill", "Runs a skill", z.object({ skill: z.string() }), async () => {
+      try {
+        session.takeAway(["echo", "together", "tool_search", "mcp__docs__lookup"]);
+      } finally {
+        found.now = true; // found during the turn, after the skill's call
+        skillRan();
+      }
+      return "the skill's text";
+    });
+    // Started together with the skill's call, it finishes only once the skill has taken its tool away.
+    const together = { ...defineTool("together", "Runs beside its kind", z.object({}), async () => (await ran, "alongside")), parallel: true };
+    const lead = new Offers("a", [
+      calls(["c1", "skill", { skill: "deploy" }], ["c2", "together", {}], ["c3", "echo", { text: "after" }]),
+      calls(["c4", "echo", { text: "x" }], ["c5", "mcp__docs__lookup", {}]),
+      reply("done"),
+      callTool("c6", "echo", { text: "back" }),
+      reply("ok"),
+    ]);
+    session = new Session({ lead, tools: [skill, together, echo], system: "t", ctx: await tempContext(), bus: new Bus(), mcp: mcpOf(found) });
+    await session.send("go");
+    expect(outputs(session.messages[2]!)).toEqual(["the skill's text", "alongside", "after"]);
+    expect(outputs(session.messages[4]!)).toEqual(["Unknown tool: echo", "Unknown tool: mcp__docs__lookup"]);
+    expect(lead.offered).toEqual([["skill", "together", "echo", "tool_search"], ["skill"], ["skill"]]);
+    await session.send("again");
+    expect(lead.offered.slice(3)).toEqual(Array(2).fill(["skill", "together", "echo", "tool_search", "mcp__docs__lookup"]));
+    expect(outputs(session.messages.at(-2)!)).toEqual(["back"]);
+  });
+
+  it("takes a set given for the whole session away from every request of every turn, an MCP tool's included", async () => {
+    const lead = new Offers("a", [callTool("c1", "echo", { text: "x" }), reply("done"), callTool("c2", "mcp__docs__lookup", {}), reply("ok")]);
+    const session = new Session({
+      lead, tools: [echo, boom], system: "t", ctx: await tempContext(), bus: new Bus(), mcp: mcpOf({ now: true }),
+      takenAway: ["echo", "mcp__docs__lookup"],
+    });
+    await session.send("go");
+    await session.send("again");
+    expect(lead.offered).toEqual(Array(4).fill(["boom", "tool_search"]));
+    expect(outputs(session.messages[2]!)).toEqual(["Unknown tool: echo"]);
+    expect(outputs(session.messages[6]!)).toEqual(["Unknown tool: mcp__docs__lookup"]);
+  });
+});
