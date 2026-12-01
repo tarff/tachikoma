@@ -901,6 +901,32 @@ describe("Hooks at UserPromptExpansion and PreSkillShellCommand", { timeout: 15_
     expect([plain.block, plain.context]).toEqual([undefined, [{ event: "UserPromptExpansion", text: "Plain note" }]]);
   });
 
+  // Step 9's review: continue false and onFailure "block" at UserPromptExpansion, as at UserPromptSubmit.
+  it("stops at a UserPromptExpansion continue false with its stopReason, and blocks on a failure with onFailure block", async () => {
+    const p = await place();
+    const stop = (await answering(p, "UserPromptExpansion", { stdout: JSON.stringify({ continue: false, stopReason: "Not today" }) })).c;
+    expect([stop.stop, stop.block]).toEqual(["Not today", undefined]);
+    const s = setup(p, [p.hook("strict", { event: "UserPromptExpansion", onFailure: "block" }, { stderr: "bad\n", code: 1 })]);
+    const failed = await s.hooks.fire("UserPromptExpansion", {}, { match: "deploy" });
+    expect([failed.block, failed.failures]).toEqual(["bad", []]);
+  });
+
+  // Step 9's review: a field printed as null is taken as left out (answer.ts, check), so it refuses nothing.
+  it("refuses nothing for a permissionDecision printed as null, under either event's name", async () => {
+    const p = await place();
+    for (const name of [SKILL, "PreToolUse"]) {
+      const { c, errors } = await answering(p, SKILL, { stdout: specific(name, { permissionDecision: null }) });
+      expect([c, errors], name).toEqual([empty(SKILL), []]);
+    }
+  });
+
+  // Step 9's review, the user's choice: a stop wins over an exit 2 beside it, so the whole skill fails.
+  it("fails the whole skill on exit 2 with continue false, the stop winning over the refusal", async () => {
+    const p = await place();
+    const c = (await answering(p, SKILL, { stdout: JSON.stringify({ continue: false, stopReason: "Skill stopped" }), stderr: "Not that\n", code: 2 })).c;
+    expect([c.stop, c.block, c.decision]).toEqual(["Skill stopped", undefined, undefined]);
+  });
+
   it("refuses the command on exit 2, a deny and decision block, each with its reason", async () => {
     const p = await place();
     expect((await answering(p, SKILL, { stderr: "Not that\n", code: 2 })).c.block).toBe("Not that");

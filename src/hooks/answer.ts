@@ -306,7 +306,7 @@ export function combine(event: Event, results: { hook: Hook; outcome: Outcome }[
       const said = specific.permissionDecision as (typeof PERMISSIONS)[number] | undefined;
       const given = (specific.permissionDecisionReason as string | undefined) ?? "";
       const why = outcome.kind === "block" ? outcome.reason
-        : said !== undefined && said !== "allow" ? given
+        : said != null && said !== "allow" ? given
         : json.decision === "block" ? reason
         : specific.updatedInput != null ? given : undefined;
       if (why !== undefined && decided.deny === undefined) decided.deny = cut(why);
