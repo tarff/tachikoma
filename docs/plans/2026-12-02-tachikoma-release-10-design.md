@@ -1,0 +1,280 @@
+# Tachikoma release 10, skills, design (2026-12-02)
+
+Release 10 is skills: skill files in Claude Code's `SKILL.md` format, obra/superpowers built in,
+four skills of Tachikoma's own, and skills drafted from experience, saved only on the user's yes.
+It also adds two hook events, UserPromptExpansion and PreSkillShellCommand, and takes on the
+clean-up items left over from the cleanup between releases 8 and 9. Release 9 is merged (PR #30,
+24fb75b; its flaky test fixed in PR #31, a59db77). The overall design and the release order are in
+[2026-10-22-tachikoma-design.md](2026-10-22-tachikoma-design.md), section 5, "Skills".
+
+Every choice below was the user's, on 2026-12-02, from options offered; "option chosen" quotes it.
+Each section was approved as written here.
+
+Claude Code's behaviour is taken from its docs, read 2026-12-02: the skills page
+(https://code.claude.com/docs/en/skills.md), the slash commands page
+(https://code.claude.com/docs/en/slash-commands.md), the hooks page
+(https://code.claude.com/docs/en/hooks.md), the model configuration page
+(https://code.claude.com/docs/en/model-config.md), the subagents page
+(https://code.claude.com/docs/en/sub-agents.md) and the memory page
+(https://code.claude.com/docs/en/memory.md). Superpowers is taken from its repository at tag
+v7.0.2 (https://github.com/obra/superpowers/tree/v7.0.2), including its porting guide
+(docs/porting-to-a-new-harness.md). Where those say nothing, this design says so.
+
+## The choices
+
+- **When Tachikoma offers a skill by itself:** the main design wanted a count of how often a
+  lesson comes back, measured from release 8's lessons. There are none to measure: Tachikoma's
+  memory has never been set up on the user's PC. The error log was measured instead (option
+  chosen: "Measure from error log"): 641 errors, 628 of them from test runs; real use left 13
+  errors in 11 sessions, and none of the 4 tool errors came back. No count can come from that.
+  The user first chose to leave the offer out (option chosen: "Ask-only now"), then asked for it
+  back ("No I want it automatic"), with the lead deciding instead of a count (option chosen:
+  "Model judges, no count").
+- **Claude Code's skill fields:** all but the ones that grant trust (option chosen: "All but the
+  granting ones"), plus `disallowed-tools`, `shell`, `context: fork` with `agent`, `model` with
+  `effort`, and `paths` (all four offered were chosen).
+- **Fork skills:** the read-only subagent (option chosen: "Read-only subagent").
+- **A skill's model:** switches the turn on any lead, if that provider is set up (option chosen:
+  "Switch if that provider is set up").
+- **`paths`:** the skill is listed from the first file tool that touches a matching file (option
+  chosen: "On first matching file").
+- **Asking for a skill:** a command, `/new-skill` (option chosen: "/new-skill command").
+- **Superpowers at session start:** loaded, and a setting turns it off (option chosen: "On, setting
+  turns it off").
+- **Two skills with one name:** neither replaces the other; the project's is renamed (option
+  chosen: "Both kept, project renamed"). This corrects the main design, where the project won.
+- **Claude Code's skill folders:** not read; release 14's `tachi setup` copies from them (option
+  chosen: "Tachikoma's only").
+- **Tachikoma's own skills:** all four in the main design (all four offered were chosen).
+- **Hook events:** both (option chosen: "Both").
+- **The clean-up leftovers:** in this release (option chosen: "Fold into release 10").
+
+## Where skills come from, and what the model sees
+
+**What release 10 adds.** Skill files in Claude Code's `SKILL.md` format, superpowers v7.0.2 built
+in, four skills of Tachikoma's own, skills drafted from experience, and the UserPromptExpansion and
+PreSkillShellCommand hook events. Drafting from experience starts two ways: by itself, when the lead
+judges that what a turn with failures taught is worth a skill, or with `/new-skill`. Nothing is
+saved without the user's yes.
+
+**Where skills are read from.** Three places, each holding `<name>/SKILL.md` and any supporting
+files beside it:
+1. built in: superpowers and Tachikoma's own;
+2. the user's: `~/.tachikoma/skills`;
+3. the project's: `.tachikoma/skills`.
+
+Claude Code's folders (`~/.claude/skills`, `.claude/skills`, `.claude/commands`) are never read.
+Release 14's `tachi setup` copies skills from them, after checking each licence.
+
+**Two skills with one name.** The user's replaces a built-in one, as in Claude Code. A project
+skill replaces nothing: when its name is taken, it is listed as `project:name`. A cloned repository
+can add skills but never quietly swap one the user relies on.
+
+**What the model sees.** At session start, each skill's name and description (with `when_to_use`)
+only; the rest loads when the skill is used. The limits are Claude Code's, from its skills page:
+each entry is cut at 1,536 characters, and the list as a whole gets 1% of the lead model's context
+window. When it does not fit, descriptions drop first, starting with the least used skills; every
+name stays.
+
+**Using a skill.** The model calls a `skill` tool with the skill's name and arguments. The user
+types `/name args`, and skills appear in the `/` menu beside the built-in commands.
+`disable-model-invocation` keeps a skill from the model; `user-invocable: false` keeps it off the
+`/` menu.
+
+**Skills with `paths`.** Left out of the model's list until a file tool (read, write or edit)
+touches a file matching one of the patterns, which are relative to the project folder. From then
+on the skill is listed for the rest of the session. Claude Code's skills page does not say when
+such a skill switches on; its memory page says rules with the same patterns load when a file tool
+touches a matching file, which is the rule followed here. Shell commands that read a file do not
+count. The user can run the skill with `/name` at any time.
+
+**A skill that cannot be read.** A folder with no `SKILL.md`, or a file that cannot be read, is
+skipped with one line naming it and why. Frontmatter that is not valid YAML is handled as in Claude
+Code: the skill loads with no settings and `/name` still works, and one line warns of it.
+
+## What a skill can do
+
+**Arguments**, as in Claude Code: `$ARGUMENTS`; `$ARGUMENTS[0]` or `$0`; and `$name` for the names
+in the skill's `arguments` field. Quotes group words (`"hello world"` is one argument). A missing
+`$2` stays as written; a missing named argument becomes empty; `\$` keeps a dollar sign. When
+nothing in the skill uses the arguments, they are added at the end as `ARGUMENTS: …`.
+`${CLAUDE_SKILL_DIR}`, `${CLAUDE_SESSION_ID}`, `${CLAUDE_PROJECT_DIR}` and `${CLAUDE_EFFORT}` are
+filled in, so a skill can point at its own supporting files.
+
+**`` !`command` `` lines** (and the ` ```! ` block form) run before the skill reaches the model, and
+their output takes their place. In Tachikoma each one first goes to the PreSkillShellCommand hooks,
+then through the normal shell ask, as a command the model runs would. It runs in bash, or in
+PowerShell when the skill says `shell: powershell`, with Claude Code's 2-minute limit. If one is
+declined or fails, the skill does not run, and one line says which command stopped it.
+
+**`disallowed-tools`** takes those tools away until the turn ends.
+
+**`model` and `effort`** apply when the user runs the skill with `/name`, as in Claude Code, for
+that turn only; the lead then goes back to what it was. The skill may name a model as
+`provider:model`, as a full Claude model name, as `inherit`, or by Claude Code's short names. Those
+mean, from its model configuration page on 2026-12-02 for Anthropic's own API: `opus` Opus 5.5,
+`sonnet` Sonnet 5.5, `haiku` Haiku 5.5, `fable` Fable 5.2. The table is kept in one place with that
+date, since Claude Code says the names move to newer models. If the model's provider has no key,
+the turn stays on the lead and a line says why. `effort` applies only when the turn's model is
+Anthropic's, as the effort setting does today.
+
+**`context: fork`** gives the skill's filled-in text to the read-only subagent as its whole task.
+The subagent does not see the conversation, and its summary comes back when it is done.
+`background` works as in Claude Code: on unless the skill says otherwise, and always waited for
+with `-p`. A fork skill that needs changes made reports what to change for the lead to do;
+release 12's writing subagents take fork skills over.
+
+**Read but not acted on**, each named in the README with its reason: `allowed-tools` and `hooks`
+(they would grant trust), `agent` (Tachikoma has one kind of subagent), and `license`,
+`compatibility` and `metadata` (Claude Code does not act on them either).
+
+## Built-in skills
+
+**Superpowers v7.0.2** (released 2026-11-03; MIT, copyright Jesse Vincent). All 15 skills are
+copied into the package unchanged, with the licence and a credit in the README; superpowers' porting
+guide forbids changing the skills. `scripts/update-superpowers` pulls a newer version when we choose
+to upgrade. Version 7.0.1, named in the main design, has since been followed by 7.0.2.
+
+**The tool map.** Superpowers' skills name actions, not tools, and each harness adds a file saying
+which of its tools does each action. Tachikoma adds `tachikoma-tools.md` beside the others
+(`skills/using-superpowers/references/`):
+- reading a file: `read_file`; writing or editing one: `write_file`, `edit_file`;
+- running a command: `shell`; searching: `search_files`, `find_files`;
+- a subagent: `delegate`, which only reads until release 12;
+- to-dos: `todo`; using a skill: `skill`;
+- fetching a page or searching the web: none; Tachikoma has no web tool, and the file says so.
+
+**At session start.** `using-superpowers` is loaded at every session start, and again after
+`/clear` and after the conversation is shortened, the three moments superpowers' own hook covers.
+One line beside it points to Tachikoma's tool map, since `using-superpowers` names only the other
+harnesses' files. `"superpowers": false` in the settings file turns this off; the skills stay
+listed.
+
+**Checked before the build, not assumed:**
+1. `executing-plans`, `subagent-driven-development` and `brainstorming` have `scripts/` folders,
+   which the skills tell the model to run (`bash scripts/sdd-workspace PLAN_FILE`, for one). The
+   scripts are read to see whether they need bash and how they behave on Windows; what is found
+   goes to the user before the plan.
+2. Superpowers' acceptance test: "Let's make a react todo list" starts brainstorming before any
+   code.
+
+**Tachikoma's own skills**, in the same format:
+- **memory-and-lessons:** when to search memory, when to record a lesson, and how to use the
+  lessons attached to an error;
+- **reviewing-sandbox-work:** checking work done in the Docker sandbox's copy before it is kept;
+- **engineering-rules:** no assumptions without data, simplicity first, surgical changes, written
+  for anyone who installs Tachikoma rather than copied from the user's own file;
+- **delegating:** handing reading work to the subagent, and switching the lead with `/lead`; it
+  grows in release 12.
+
+The user approves each one's full text before it is committed.
+
+## Skills from experience
+
+**When Tachikoma offers by itself.** At the end of a turn in which a tool call failed and a later
+call doing the same job worked (the moment the lesson request already uses), or in which a stored
+lesson was attached to an error (a lesson that came back), Tachikoma sends the lead one more
+request, apart from the conversation, as the lesson request is sent. It holds the failed call, the
+call that worked and any lessons involved. The reply is "none", or one line saying why this is
+worth a skill. On "none" the user sees nothing. There is no count and no cap: every such turn is
+asked about.
+
+**The offer** comes after the turn, never during it: "This could be a skill: <the lead's reason>.
+Draft it? (y/n)".
+
+**`/new-skill [what it should cover]`** goes straight to the draft.
+
+**The draft.** A second request asks the lead for a `SKILL.md` in Claude Code's format: a name, a
+description of when it applies, and the steps. It draws on the session, and on lessons from memory
+that match the subject; with memory off, on the session alone.
+
+**The user's review.** The draft is shown whole, with four choices:
+- save to the user's `~/.tachikoma/skills`;
+- save to the project's `.tachikoma/skills`, which everyone who clones the project gets, listed as
+  `project:name` when the name is taken;
+- edit it first, in the external editor, then back to these choices;
+- drop it.
+
+When the name is taken in the folder chosen, the user picks between replacing that skill and giving
+another name. Nothing is replaced without asking.
+
+**In every mode.** Nothing is saved without the user's yes, `never` mode included, and the auto
+mode's judge cannot give that yes. With `-p` there is no one to ask: no offers are made, and
+`/new-skill` refuses with one line. A saved skill grants nothing, as no skill does.
+
+**Wording.** The user approves the text of both requests and of the offer before the build, as the
+lesson request's was.
+
+## Hooks, tests and docs
+
+**UserPromptExpansion** runs when the user types `/skill-name`, or an MCP server's prompt as a
+command (release 8c), after the arguments are filled in and before anything reaches the model. Its
+input has Claude Code's fields: `expansion_type` (`slash_command` for a skill, `mcp_prompt` for an
+MCP prompt), `command_name`, `command_args`, `command_source` and `prompt`. The matcher matches
+`command_name`. A hook blocks the skill with `decision: "block"` and a reason the user sees, or
+with exit code 2; or it adds context with `hookSpecificOutput.additionalContext`. Tachikoma's
+built-in commands, `/new-skill` among them, do not fire it, since they do not become a prompt.
+
+**PreSkillShellCommand** runs before each `` !`command` `` line, ahead of the shell ask. Its matcher
+is `Bash` or `PowerShell`, and a hook can refuse the command.
+
+**Read in Claude Code's docs before the build:** PreSkillShellCommand's full input fields, and the
+values of `command_source`, which the first reading could not reach. Anything the docs leave open
+goes to the user.
+
+**Tests,** each part with a stand-in model, so no real requests: reading skills (frontmatter, bad
+frontmatter, two skills with one name, the listing limits); `paths` switching on; every argument
+substitution; `` !`command` `` lines through the hook and the ask, and stopping the skill when
+declined or failed; fork skills, the model switch and `disallowed-tools`; the offer and the draft,
+with `-p` and `never` mode; both hook events. The touched test files run during the build, and the
+whole suite once at the end.
+
+**With a real model, only after asking the user:** superpowers' acceptance test. Then a short
+checklist in the user's terminal: run a skill with `/name`, get an offer, save a draft, and turn
+superpowers off.
+
+**README:** a Skills section; the fields read but not acted on, with reasons; the `superpowers`
+setting; the two hook events moved from planned to built; and the known limits below.
+
+## The clean-up leftovers
+
+The page request and the three MCP server items were designed and approved in the
+[cleanup design](2026-11-25-tachikoma-cleanup-design.md) ("The page request, and the MCP server
+items", with their words approved at that plan) and moved out of it on 2026-11-27. They are built
+here as designed there:
+1. **A cancelled page request:** when a server cancels an "open this page?" request while its
+   question is up, the question closes, the page is never opened, and a grey line says
+   "`<server>` withdrew its request to open a page."
+2. **A refusal during start or refresh:** a server whose connection the allowed-sites check refuses
+   is not marked ready, and is handled as a refusal at any other time.
+3. **A refusal after ready:** a refusal arriving in the resource or prompt lists fails the
+   connection the same way, even when the server is already ready; other failures of those lists
+   do not.
+4. **Failed resource and prompt lists:** kept, shown on the server's row in `/mcp` ("resources could
+   not be listed: `<error>`"), and listed again on Reconnect; the server's tools stay offered.
+5. **A hung Docker test:** each real-Docker test names its container and removes it when the test
+   ends, however it ends.
+
+And one flaky test noted since:
+
+6. **The saver tests' 1-second limit** (`SHORT`, tests/memory/saver.test.ts) is also applied to
+   requests that are meant to be answered, so a slow CI runner fails them. Those requests get a
+   limit that fits a slow runner, measured on CI before it is set, not chosen.
+
+The flaky folded-row test is already fixed (PR #31). The EBUSY failure has the cleanup's retries,
+and its cause is still unknown (cleanup design, "As built").
+
+## Known limits
+
+- How often the lead says a turn is worth a skill, and how often the user says yes, has never been
+  measured; there was no real data for it.
+- Claude Code's skill folders are not read until release 14.
+- Superpowers' skills that fetch pages or search the web have no tool for it.
+- Fork skills only read until release 12; the delegating skill grows then too.
+- `allowed-tools`, `hooks` and `agent` are read but not acted on.
+
+## Not in this release
+
+- Reading `~/.claude/skills`, `.claude/skills` and `.claude/commands` (release 14, `tachi setup`).
+- Writing subagents for fork skills (release 12).
+- A count or cap on offers; only the lead's judgement decides.

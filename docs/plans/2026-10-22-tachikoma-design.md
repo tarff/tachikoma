@@ -667,8 +667,9 @@ Release 10 turns lessons that keep coming back into skills ("Skills from experie
 
 ### Skills
 
-Skills are `SKILL.md` files in Claude Code's format. Tachikoma reads them from three places, and
-later ones override earlier ones:
+Skills are `SKILL.md` files in Claude Code's format. Tachikoma reads them from three places; the
+user's override built-in ones, and a project's never override, but are renamed `project:name` on a
+clash ([release 10 design](2026-12-02-tachikoma-release-10-design.md)):
 1. built in
 2. `~/.tachikoma/skills`
 3. `.tachikoma/skills` in the project
@@ -677,9 +678,9 @@ Only each skill's name and description go in the prompt; the model loads the res
 it.
 
 **Built-in skills:**
-- **obra/superpowers v7.0.1** (MIT, copyright Jesse Vincent), copied into the package with its
-  licence and credited in the README. `scripts/update-superpowers` pulls a newer version when we
-  choose to upgrade.
+- **obra/superpowers v7.0.2** (v7.0.1 when this was written; MIT, copyright Jesse Vincent),
+  copied into the package with its licence and credited in the README.
+  `scripts/update-superpowers` pulls a newer version when we choose to upgrade.
 - **Superpowers names Claude Code tools:** `TodoWrite` (14 times), `Task tool` (4) and
   `Skill tool` (4), counted in v4.0.3. Tachikoma's `todo`, `delegate` and `skill` tools do the
   same jobs, and the system prompt maps the names. Check how v7 handles harnesses other than
@@ -892,6 +893,9 @@ whose results are recorded.
     and Esc during a turn, resizing with a long prompt, the `/` and `@` menus, and Ctrl+O.
 19. When to offer a skill from experience (release 10): how many times a lesson must come back, and
     across how many sessions. Needs release 8's lessons in real use first.
+    **2026-12-02:** there were none, and the error log showed no repeats in real use, so no count
+    could be measured; the lead judges instead, with no count
+    ([release 10 design](2026-12-02-tachikoma-release-10-design.md), "The choices").
 
 ## Release order
 
@@ -938,7 +942,8 @@ Each release works on its own and can be shown.
 9. Rewinding: going back to an earlier message, with the files put back as they were then
    ([release 9 design](2026-11-29-tachikoma-release-9-design.md))
 10. Skills: the loader, vendored superpowers, Tachikoma's own skills, and skills drafted from
-    experience, saved on the user's yes
+    experience, saved on the user's yes; and the cleanup's leftover items
+    ([release 10 design](2026-12-02-tachikoma-release-10-design.md))
 11. Codebase search with EmbeddingGemma 2
 12. Budget controller, then CLI workers and delegation, with each CLI's permission mapping and the
     refusal rules. The controller comes first because workers have to be cancellable as a group.
