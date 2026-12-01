@@ -351,6 +351,24 @@ describe("readSettings", () => {
     });
   });
 
+  // Release 10 plan, step 7: using-superpowers at session start, true or false, as fileCheckpointingEnabled is; no
+  // entry leaves it unset (on), and the name is no longer an unknown one.
+  describe("superpowers", () => {
+    it("reads false and true with no warning, and leaves it unset when absent", () => {
+      expect(read({ superpowers: false })).toEqual({ settings: { superpowers: false }, warnings: [] });
+      expect(read({ superpowers: true })).toEqual({ settings: { superpowers: true }, warnings: [] });
+      expect(read({})).toEqual({ settings: {}, warnings: [] });
+    });
+
+    it("refuses a value that is not true or false, with disableAllHooks's words", () => {
+      for (const bad of ["no", "false", 0, null, {}]) {
+        expect(problem({ superpowers: bad })).toBe(
+          `settings.json: "superpowers" must be true or false, without quotes (got ${JSON.stringify(bad)})`,
+        );
+      }
+    });
+  });
+
   // Release 8b plan, Task 1: the hooks themselves are read in src/hooks/config.ts (tests/hooks/config.test.ts).
   describe("hooks and disableAllHooks", () => {
     it("applies the other entries when hooks holds only events Tachikoma does not run", () => {
@@ -480,6 +498,17 @@ describe("loadSettings", () => {
     mkdirSync(settingsDir(home));
     writeFileSync(path.join(settingsDir(home), "settings.json"), '{"lead": "ollama:a", "leed": 1}');
     expect(loadSettings(home)).toEqual({ settings: { lead: "ollama:a" }, warnings: ['settings.json: "leed" is not a setting; it was left out'] });
+  });
+
+  // Release 10 plan, step 7 and question Q13 (a): the launch's read hands "superpowers": false on as it is.
+  it("gives the launch superpowers false from the file", () => {
+    const home = temp();
+    mkdirSync(settingsDir(home));
+    writeFileSync(path.join(settingsDir(home), "settings.json"), '{"superpowers": false}');
+    const r = loadSettings(home);
+    if ("problem" in r) throw new Error(r.problem);
+    expect(r.settings.superpowers).toBe(false);
+    expect(r.warnings).toEqual([]);
   });
 
   it("takes a missing file, or a missing folder, as {}", () => {

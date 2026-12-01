@@ -171,11 +171,12 @@ export const isCommand = (text: string) =>
 // plan's Task 10 applies it). allowedSites is 8c-2b's, here for its line, as it waits for the next launch (8c-2b plan,
 // Step 3 and question 9). memory is 8d's, here for its line, as it waits for the next launch (8d plan, step 15 and
 // question Q20). fileCheckpointingEnabled is release 9's, here for its line, as it waits for the next launch too
-// (release 9 plan, step 2 and question Q3).
+// (release 9 plan, step 2 and question Q3). superpowers is release 10's, here for its line, as it waits for the next
+// launch too (release 10 plan, step 7 and question Q13).
 export const LIVE = [
   "lead", "mode", "sandbox", "network", "allowedSites", "judge", "effort", "fallback", "worker", "maxTasks",
   "status", "screen", "scrollSpeed", "editorMode", "vimInsertModeRemaps", "editor", "dangerousCommands", "autoCompactWindow",
-  "hooks", "disableAllHooks", "mcpServers", "theme", "memory", "fileCheckpointingEnabled",
+  "hooks", "disableAllHooks", "mcpServers", "theme", "memory", "fileCheckpointingEnabled", "superpowers",
 ] as const;
 export const FROM = ` (from ${SETTINGS})`;
 

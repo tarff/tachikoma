@@ -9422,6 +9422,34 @@ describe("App's live settings", () => {
     expect(await edit({ fileCheckpointingEnabled: false }, { fileCheckpointingEnabled: true })).toContain(line);
   });
 
+  // Release 10 plan, step 7 and question Q13 (a): superpowers is read at the launch only, so a live edit says
+  // so and leaves the running session's conversation and system prompt as they were.
+  it("says an edit to superpowers waits for the next launch, and changes nothing in the session", async () => {
+    const a = await watching([], {});
+    const before = JSON.stringify([a.session.messages, a.session.system]);
+    a.write({ superpowers: false });
+    await sees(a.app, '"superpowers" changes in settings.json take effect at the next launch');
+    expect(flat(a.app)).not.toContain("is not a setting");
+    expect(JSON.stringify([a.session.messages, a.session.system])).toBe(before);
+  });
+
+  // Release 10 plan, step 7: no entry already means on, as with fileCheckpointingEnabled, so going between it and true
+  // says nothing; going to false, or back from it, still says the line. theme's own line shows each edit was read.
+  it("says nothing when superpowers goes between no entry and true, and the line to or from false", async () => {
+    const line = '"superpowers" changes in settings.json take effect at the next launch';
+    const edit = async (from: Settings, to: Settings) => {
+      const a = await watching([], from);
+      a.write({ ...to, theme: "dark" });
+      await sees(a.app, '"theme" changes in settings.json');
+      return flat(a.app);
+    };
+    expect(await edit({}, { superpowers: true })).not.toContain(line);
+    expect(await edit({ superpowers: true }, {})).not.toContain(line);
+    expect(await edit({ superpowers: true }, { superpowers: false })).toContain(line);
+    expect(await edit({ superpowers: false }, {})).toContain(line);
+    expect(await edit({ superpowers: false }, { superpowers: true })).toContain(line);
+  });
+
   // Release 8a plan, choice 26: "autoCompactWindow" is LIVE, set as /autocompact sets it; a bad one keeps the last good.
   it("sets the /autocompact size from a live autoCompactWindow, off when removed, and says a bad one", async () => {
     const { app, session, write } = await watching([], {});
