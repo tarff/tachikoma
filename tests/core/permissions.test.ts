@@ -250,6 +250,28 @@ describe("the gate's dangerous commands and protected writes", () => {
     expect(host.asked[0]!.warnings).toEqual([]);
   });
 
+  // Release 10 plan, step 10: a skill's bash line on Windows is read as bash, though the gate reads PowerShell there.
+  it("reads a shell action's command in the shell the action names", async () => {
+    const { gate, asked } = gateIn("project", true, undefined, { shell: "powershell" });
+    await gate.require(run("eval 'git push --force'"));
+    await gate.require({ ...run("eval 'git push --force'"), shell: "bash" });
+    expect(asked.map((a) => a.warnings!.length)).toEqual([0, 1]);
+  });
+
+  // Release 10 plan, step 10: a skill's command line is asked about as a command the model runs is, whatever the gate of
+  // the skill's call carries; a subagent's still names the subagent.
+  it("gives a fresh gate without a hook's allow or a call's decider, keeping the owner", async () => {
+    const { gate, asked } = gateIn("project");
+    await gate.withHook({ allow: true }).fresh().require(run("echo hi"));
+    await gate.deciding(async () => ({ allow: true })).fresh().require(run("echo hi"));
+    expect(asked.map((a) => a.summary)).toEqual(["run: echo hi", "run: echo hi"]);
+    const owners: (string | undefined)[] = [];
+    const lead = new PermissionGate("project", async (_s, _d, owner) => (owners.push(owner?.name), true));
+    const owner = { name: "t1", signal: new AbortController().signal, stop: () => {} };
+    await lead.for(owner).withHook({ allow: true }).fresh().require(run("echo hi"));
+    expect(owners).toEqual(["t1"]);
+  });
+
   it("asks with no red lines for a command the check passes", async () => {
     const { gate, asked } = gateIn("project");
     await gate.require(run("echo hi"));

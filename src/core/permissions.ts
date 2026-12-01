@@ -23,6 +23,9 @@ export interface Action {
   summary: string;
   detail?: string; // what a write puts in the file, shown above the question; not escaped here
   command?: string; // a shell command's text, which the gate gives the dangerous-command check (release 7 plan, Task 8)
+  // The shell the command runs in, when it is not the one the gate reads commands in: a skill's bash line on Windows
+  // (release 10 plan, step 10; Q2).
+  shell?: Shell;
   // A write's protected part (safety/protected.ts), or "a file with another name" for a hard link (choice 61), and its
   // path as the question names it, for the refusal in `never` (Task 8).
   protectedPart?: string;
@@ -274,6 +277,17 @@ export class PermissionGate {
     return gate;
   }
 
+  // A gate for one of a skill's command lines (release 10 plan, step 10): this gate's questions, mode, rules, protection,
+  // owner and auto mode's counts, without a PreToolUse hook's allow or a call's PermissionRequest decider, so the line is
+  // asked about as a command the model runs is, whatever the skill's own call was allowed by.
+  fresh(): PermissionGate {
+    const gate = new PermissionGate(this.#mode, this.ask, this.refusal, this.options);
+    gate.#parent = this.#parent ?? this;
+    if (this.#own) gate.#own = this.#own;
+    gate.#owner = this.#owner;
+    return gate;
+  }
+
   // A gate for one call, which tells `asked` as it puts the user a question for it, its own or a PreToolUse hook's, and
   // otherwise this gate (release 8c plan, Task 15). Not in -p, where the ask only reports a refusal and nobody is asked.
   // Each of its questions carries `tool`, the call's tool's name as hooks see it (Ask; release 8e plan, step 17).
@@ -388,7 +402,8 @@ export class PermissionGate {
   // `signal`, the turn's; while auto mode is paused, the user does, with the pause's line.
   async require(action: Action, signal?: AbortSignal): Promise<void> {
     const mode = this.mode;
-    const found = action.command === undefined ? [] : dangers(action.command, this.#context, this.rules);
+    const context = action.shell ? { ...this.#context, shell: action.shell } : this.#context;
+    const found = action.command === undefined ? [] : dangers(action.command, context, this.rules);
     const part = action.protectedPart;
     // These refusals and passes are for the box's own actions; an MCP call goes on to needsApproval, which asks about
     // it unless it is boxed (release 8c plan, choice 32; the plan review, finding 1; 8c-2a plan, Task 7).

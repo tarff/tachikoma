@@ -1,0 +1,195 @@
+import { randomUUID } from "node:crypto";
+import { Declined, type PermissionGate, visible } from "../core/permissions.js";
+import { gitBash } from "../exec/env.js";
+import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "../exec/executor.js";
+import type { Hooks } from "../hooks/hooks.js";
+import type { Shell } from "../safety/split.js";
+import { addArguments, fill } from "./fill.js";
+import type { Skill } from "./load.js";
+
+// A skill's `` !`command` `` lines and ```! blocks (release 10 plan, step 10; the design's "What a skill can do"; the
+// before-build checks, section D, items 16 and 18, and the user's answers 1 and 4). They are found in the skill's own text
+// before anything is filled in, so text that came in through an argument or a command's output is never read for commands
+// (A14). Every command is put to the normal shell ask first, then every allowed one to the PreSkillShellCommand hooks,
+// and only when nothing has stopped the skill do they run, in order (Q19 (a)).
+
+// What a caller hands in. `gate`: the session's own, or the one handed to the skill's call; each command is asked about
+// through a fresh copy of it, with no hook's allow or call's decider (PermissionGate.fresh). `executor` and `cwd`: where
+// the shell tool runs, `where` saying whether that is the box. `timeout`: the shell tool's DEFAULT_TIMEOUT
+// (tools/commands.ts). `platform` and `gitBash` are the host's unless a test gives others.
+export interface Expanding {
+  skill: Pick<Skill, "name" | "arguments" | "shell" | "body" | "source" | "folder">;
+  args: string;
+  invokedBy: "user" | "claude";
+  sessionId: string;
+  projectDir: string;
+  effort: string;
+  gate: PermissionGate;
+  hooks?: Pick<Hooks, "fire">;
+  executor: Executor;
+  cwd: string;
+  where: "host" | "box";
+  timeout: number;
+  signal?: AbortSignal;
+  platform?: NodeJS.Platform;
+  gitBash?: () => string | null;
+}
+
+// The skill's text with each command's output in its place, and a `Not run in /<name>` line for each command a hook
+// blocked; or the one line that says why the skill did not run.
+export type Expanded = { text: string; notes: string[] } | { refused: string };
+
+type Piece = { text: string } | { command: string };
+
+// `!` at the start of a line or after whitespace, then a command in single backticks on that line (item 16).
+const INLINE = /(?<=^|\s)!`([^`\r\n]+)`/gm;
+// A line that is ```!, the command's lines, and a line that is ```: one command (the user's answer 16).
+const BLOCK = /^```![^\S\r\n]*\r?\n([^]*?)\r?\n```[^\S\r\n]*$/gm;
+
+// The skill's text cut into plain text and commands, in order.
+function pieces(source: string): Piece[] {
+  const out: Piece[] = [];
+  const inline = (text: string) => {
+    let at = 0;
+    for (const m of text.matchAll(INLINE)) {
+      out.push({ text: text.slice(at, m.index) }, { command: m[1]! });
+      at = m.index + m[0].length;
+    }
+    out.push({ text: text.slice(at) });
+  };
+  let at = 0;
+  for (const m of source.matchAll(BLOCK)) {
+    inline(source.slice(at, m.index));
+    out.push({ command: m[1]!.replace(/\r\n/g, "\n") });
+    at = m.index + m[0].length;
+  }
+  inline(source.slice(at));
+  return out;
+}
+
+// Claude Code's lines (item 18; the user's answers 1 and 18), each naming the command as it would have run.
+const pattern = (command: string) => `for pattern "${visible(command)}"`;
+const declined = (command: string) => `Shell command permission check failed ${pattern(command)}`;
+const failed = (command: string) => `Shell command failed ${pattern(command)}`;
+const stopped = (reason: string) => (reason ? `Operation stopped by hook: ${visible(reason)}` : "Operation stopped by hook");
+// A refusal with no reason, a bare deny or updatedInput, is worded without one.
+const marker = (reason: string) => (reason ? `[not run: blocked by hook: ${reason}]` : "[not run: blocked by hook]");
+const notRun = (name: string, command: string, reason: string) =>
+  `Not run in /${visible(name)}: ${visible(command)} (blocked by hook${reason ? `: ${visible(reason)}` : ""})`;
+// The limit in whole seconds, as the shell tool says it. On Windows a program the command started that outlived its shell
+// is not found by the stop (Q30 (a)).
+const timedOut = (command: string, ms: number, windows: boolean) =>
+  `Shell command reached its ${Math.ceil(ms / 1000)}s time limit and was stopped, ${pattern(command)}` +
+  (windows ? ". A program it started may still be running." : "");
+
+// The shell the skill's commands run in (Q2 (b)), or the line saying it cannot be given; never the user's machine for the
+// box's.
+function shellOf(e: Expanding): Shell | { refused: string } {
+  const name = visible(e.skill.name);
+  const asked = e.skill.shell ?? "bash";
+  const platform = e.platform ?? process.platform;
+  if (asked !== "bash" && asked !== "powershell") {
+    return { refused: `Skill ${name} has \`shell: ${visible(asked)}\` in frontmatter, but a skill's commands run only in bash or powershell` };
+  }
+  if (asked === "powershell") {
+    const why = e.where === "box" ? "the sandbox has bash only" : platform !== "win32" ? "it runs only on Windows" : undefined;
+    return why ? { refused: `Skill ${name} requires PowerShell (\`shell: powershell\` in frontmatter), but ${why}` } : "powershell";
+  }
+  if (e.where === "host" && platform === "win32" && !(e.gitBash ?? gitBash)()) {
+    return { refused: `Skill ${name} requires bash (\`shell: bash\` in frontmatter) but Git Bash was not found` };
+  }
+  return "bash";
+}
+
+// The command's stdout, then its error output, without the line breaks at the end, cut as tool output is.
+function outputOf(r: ExecResult): string {
+  const joined = r.stderr ? `${r.stdout}${r.stdout && !r.stdout.endsWith("\n") ? "\n" : ""}${r.stderr}` : r.stdout;
+  const text = joined.replace(/(\r?\n)+$/, "");
+  return text.length > MAX_TOOL_OUTPUT ? `${text.slice(0, MAX_TOOL_OUTPUT)}\n[cut: ${text.length - MAX_TOOL_OUTPUT} more characters]` : text;
+}
+
+// The first of the command's end, the limit and a stop. The timer and the listener go on every way out.
+function firstOf(run: Running, ms: number, signal: AbortSignal | undefined): Promise<{ end: ExecResult } | "timeout" | "cancelled"> {
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort = () => {};
+  return new Promise<{ end: ExecResult } | "timeout" | "cancelled">((resolve, reject) => {
+    run.done.then((end) => resolve({ end }), reject);
+    onAbort = () => resolve("cancelled");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) resolve("cancelled");
+    timer = setTimeout(() => resolve("timeout"), ms);
+  }).finally(() => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  });
+}
+
+// Fills the skill's text and runs its commands. A stop throws Cancelled, as the shell tool's does; a gate's own failure,
+// and an executor's (a broken box), are thrown as they come.
+export async function expand(e: Expanding): Promise<Expanded> {
+  const { skill } = e;
+  const values = { args: e.args, names: skill.arguments, skillDir: skill.folder, sessionId: e.sessionId, projectDir: e.projectDir, effort: e.effort };
+  let used = false;
+  const filled: Piece[] = pieces(skill.body).map((p) => {
+    const f = fill("text" in p ? p.text : p.command, values);
+    used ||= f.used;
+    return "text" in p ? { text: f.text } : { command: f.text };
+  });
+  const commands = filled.filter((p): p is { command: string } => "command" in p);
+  const outputs = new Map<Piece, string>();
+  const notes: string[] = [];
+  if (commands.length) {
+    const shell = shellOf(e);
+    if (typeof shell !== "string") return shell;
+    for (const { command } of commands) {
+      // As the shell tool asks (tools/commands.ts), naming the skill; the dangerous-command check reads the line in its shell.
+      const action = { kind: "shell" as const, outside: false, summary: `run for /${skill.name}: ${command}`, command, shell };
+      try {
+        await e.gate.fresh().require(action, e.signal);
+      } catch (err) {
+        if (err instanceof Declined) return { refused: declined(command) };
+        throw err;
+      }
+    }
+    const blocked = new Map<Piece, string>();
+    const tool = shell === "bash" ? "Bash" : "PowerShell";
+    for (const c of commands) {
+      if (!e.hooks) break;
+      const fields = {
+        tool_name: tool,
+        tool_input: { command: c.command },
+        // Names no call in the transcript (the checks, PreSkillShellCommand's input).
+        tool_use_id: `skill-${randomUUID()}`,
+        command_name: skill.name,
+        command_source: skill.source,
+        invoked_by: e.invokedBy,
+      };
+      const a = await e.hooks.fire("PreSkillShellCommand", fields, { match: tool, ...(e.signal ? { signal: e.signal } : {}) });
+      if (a.stop !== undefined) return { refused: stopped(a.stop) };
+      if (a.block !== undefined) blocked.set(c, a.block);
+    }
+    const windows = e.where === "host" && (e.platform ?? process.platform) === "win32";
+    for (const c of commands) {
+      const reason = blocked.get(c);
+      if (reason !== undefined) {
+        outputs.set(c, marker(reason));
+        notes.push(notRun(skill.name, c.command, reason));
+        continue;
+      }
+      // Not moved to the background as the shell tool moves one: at the limit it is stopped and the skill does not run
+      // (the user's answer 4).
+      const run = e.executor.start(c.command, e.cwd, shell);
+      const way = await firstOf(run, e.timeout, e.signal);
+      if (way === "cancelled" || way === "timeout") {
+        run.stop();
+        await run.done;
+        if (way === "cancelled") throw new Error("Cancelled");
+        return { refused: timedOut(c.command, e.timeout, windows) };
+      }
+      if (way.end.code !== 0) return { refused: failed(c.command) };
+      outputs.set(c, outputOf(way.end));
+    }
+  }
+  const text = filled.map((p) => ("text" in p ? p.text : outputs.get(p)!)).join("");
+  return { text: used ? text : addArguments(text, e.args), notes };
+}

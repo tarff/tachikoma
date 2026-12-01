@@ -384,6 +384,26 @@ describe("lastTurn", () => {
     const sync = run8e("PostModelSwitch", own("PostModelSwitch", { additionalContext: "now on haiku" }));
     expect(lastTurn([{ role: "user", parts: [{ type: "text", text: "go" }] }], [sync])[1]!.text).toBe("◆ PostModelSwitch hook check.sh · exit 0 · 12 ms\n  ⎿ now on haiku");
   });
+
+  // Release 10 plan, step 10: a PreSkillShellCommand run names the shell it fired for, as a tool event's run names its tool;
+  // a UserPromptExpansion run names no tool. An async run at either shows nothing under it, as it hands the model no text.
+  it("names a PreSkillShellCommand run's shell, and shows nothing under an async run at release 10's events", () => {
+    const expansion = own("UserPromptExpansion", { additionalContext: "use staging" });
+    const runs = [
+      run8e("PreSkillShellCommand", {}, { match: "Bash" }),
+      run8e("PreSkillShellCommand", {}, { match: "PowerShell" }),
+      run8e("PreSkillShellCommand", own("PreToolUse", { permissionDecision: "deny" }), { match: "Bash", async: true }),
+      run8e("UserPromptExpansion", expansion, { match: "deploy" }),
+      run8e("UserPromptExpansion", expansion, { match: "deploy", async: true }),
+    ];
+    expect(lastTurn([{ role: "user", parts: [{ type: "text", text: "go" }] }], runs).slice(1).map((l) => l.text)).toEqual([
+      "\u25c6 PreSkillShellCommand hook check.sh for shell \u00b7 exit 0 \u00b7 12 ms",
+      "\u25c6 PreSkillShellCommand hook check.sh for PowerShell \u00b7 exit 0 \u00b7 12 ms",
+      "\u25c6 PreSkillShellCommand hook check.sh for shell \u00b7 exit 0 \u00b7 12 ms",
+      "\u25c6 UserPromptExpansion hook check.sh \u00b7 exit 0 \u00b7 12 ms\n  \u23bf use staging",
+      "\u25c6 UserPromptExpansion hook check.sh \u00b7 exit 0 \u00b7 12 ms",
+    ]);
+  });
 });
 
 // TUI design pass, Task 12 (audit 10; the user's layout, 2026-11-15, "As shown"): Ctrl+O's and /tasks t3's full record

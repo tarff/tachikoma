@@ -7,7 +7,7 @@ import { defineTool, type Tool, type ToolContext } from "./tool.js";
 
 // Claude Code's tools reference, "Timeout and output limits": two minutes when no timeout is given, ten at most, and a
 // timeout is cut to that rather than refused (background commands plan, "Numbers in this plan").
-const DEFAULT_TIMEOUT = 120_000;
+export const DEFAULT_TIMEOUT = 120_000;
 const MOST_FOREGROUND = 600_000;
 // The most a timeout can ask for at all, a -p background limit's most: "up to a maximum of 2 hours" (the same page).
 export const MOST_TIMEOUT = 7_200_000;

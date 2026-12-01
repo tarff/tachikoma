@@ -1,3 +1,4 @@
+import type { Shell } from "../safety/split.js";
 import type { CommandLog } from "./log.js";
 
 // Claude Code's Bash tool cuts output at 30,000 characters. We start from the same cap until our
@@ -23,8 +24,9 @@ export interface Running {
 }
 
 // The shell tool's commands go through here, so the Docker sandbox can replace it; the file tools go through the
-// Workspace (workspace.ts).
+// Workspace (workspace.ts). `shell`: the shell a skill's command line asks for (release 10 plan, step 10; Q2); without
+// it, the executor's own, as the shell tool's commands run.
 export interface Executor {
   exec(command: string, cwd: string, signal?: AbortSignal): Promise<ExecResult>;
-  start(command: string, cwd: string): Running;
+  start(command: string, cwd: string, shell?: Shell): Running;
 }

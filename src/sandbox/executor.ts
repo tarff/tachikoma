@@ -9,6 +9,7 @@ import path from "node:path";
 import { commandEnv, onPath } from "../exec/env.js";
 import type { ExecResult, Executor, Running } from "../exec/executor.js";
 import { CommandLog } from "../exec/log.js";
+import type { Shell } from "../safety/split.js";
 import type { SandboxLimits } from "../settings.js";
 import { docker, type DockerRun, HostFileError } from "./docker.js";
 import type { Mount } from "./mounts.js";
@@ -361,10 +362,12 @@ export class DockerExecutor implements Executor {
   // The command in its own group in the box, each piece it prints going to the log as it arrives (background commands
   // plan, choice 3). A broken box throws here, at once. `stop()` aborts the run's own signal, so inGroup kills the group
   // in the box as for Esc, and `done` gives a kill; a stop while the count is read, before the command reaches the box,
-  // starts nothing. Docker's own failures reject `done` with the sandbox's failure, as exec throws it.
-  start(command: string, cwd: string): Running {
+  // starts nothing. Docker's own failures reject `done` with the sandbox's failure, as exec throws it. The box has bash
+  // only: a skill's bash line runs as any command does, and PowerShell throws at once (release 10 plan, step 10).
+  start(command: string, cwd: string, shell?: Shell): Running {
     const { state } = this;
     if (state.broken) throw state.broken;
+    if (shell === "powershell") throw new Error("The sandbox has bash only");
     const log = new CommandLog();
     const stopping = new AbortController();
     const { signal } = stopping;

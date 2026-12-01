@@ -527,6 +527,23 @@ describe("DockerExecutor with a stand-in Docker", () => {
     await box.stop();
   });
 
+  // Release 10 plan, step 10: the box has bash only, so a skill's bash line runs as any command does, and PowerShell is
+  // refused at once, never run anywhere else.
+  it("start runs a bash line as any command, and throws at once for powershell", async () => {
+    const fake = answering(() => ok());
+    const docker = holding(fake, [], ok());
+    const box = await DockerExecutor.start(OPTS, docker.run);
+    const running = box.start("ls", "/work", "bash");
+    await started(fake);
+    docker.release();
+    await running.done;
+    expect(fake.calls.find((c) => c[1] === "-w")).toEqual(["exec", "-w", "/work", "b0x", "bash", "-c", expect.stringContaining("setsid"), "_", "ls"]);
+    const before = fake.calls.length;
+    expect(() => box.start("Get-Date", "/work", "powershell")).toThrow("The sandbox has bash only");
+    expect(fake.calls.length).toBe(before);
+    await box.stop();
+  });
+
   it("start's stop kills the command's group in the box and settles done as a kill, keeping the log", async () => {
     const fake = answering(() => ok());
     const docker = holding(fake, ["serving\n"], ok());
