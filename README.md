@@ -948,8 +948,9 @@ file the lead made is deleted; a folder it made stays. Subagents change no file.
   interrupted. These files may be partly put back: <names>. Their copies from just before are in
   <folder>.` A branch or fork of it says it once too, naming the original's folder.
 - **Leftovers:** each new file is recorded before it is renamed into place, so one that a crash or
-  a stopped Docker leaves is removed at the next Restore code of that session in the same place,
-  or when a session with an interrupted restore is next opened, by a launch, `-p`, `/resume` or
+  a stopped Docker leaves is removed at the next Restore code of that session in the same place.
+  After an interrupted Restore code and conversation, which leaves the notice above, it is also
+  removed when the session is next opened, by a launch, `-p`, `/resume` or
   `/branch`. Restore code waits for such a clean-up, and Esc stops the wait. A file named
   `<name>.tachikoma-restore.<pid>.<8 hex digits>.tmp` can also be deleted by hand.
 - **When a copy cannot be kept** at an edit, as on a full disk, the edit still goes ahead, with
@@ -3215,6 +3216,12 @@ it says so.
   are named `<name>.tachikoma-restore.<pid>.<8 hex digits>.tmp` and are safe to delete.
 - **A file Docker stopped on** during its last step is `may or may not have been put back`; the
   next Restore code asks about it.
+- **Esc while Restore code is still looking at the files** is acted on only after the look: the
+  question still comes if a file changed, and after a yes, or at once with no question, every file
+  is named in `Restore code was stopped before these files were put back: <names>.` No file is
+  touched.
+- **The interrupted-restore notice names its files by their full paths,** where the other
+  rewinding lines name them from the project's folder, as the conversation does.
 - **Another window's session:** a copy made because another window has the session (`-r` or
   `/resume`), and a `--fork-session` copy whose original another window has open, leave the
   original's leftovers to that window, and the original's notice is said again when it is next

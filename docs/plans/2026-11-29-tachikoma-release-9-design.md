@@ -419,7 +419,9 @@ existing double-press time, Claude Code's for Ctrl+D. Steps 1 to 19 are 0fd22c4 
   stopped combined choice still rewinds the conversation (the user's choice at step 13). Esc while
   Restore code waits for an earlier clean-up, and Ctrl-C at its question, say `Restore code was
   stopped; nothing was changed.` (the user's words, step 19); Esc at the question is a no and says
-  nothing.
+  nothing. Esc while Restore code is still looking at the files is acted on only after the look:
+  the question still comes, and after a yes every file is named as stopped, none touched (a known
+  limit, the user's choice at the final review; in the README's limits too).
 - **Leftovers are cleared by Tachikoma, not only by hand** (step 10's proposal (a), the user's
   choice): each swap first records what it may leave, in the restore's own folder, and the next
   Restore code in the same place, after its yes, removes exactly what open records hold; a no or a
@@ -433,7 +435,8 @@ existing double-press time, Claude Code's for Ctrl+D. Steps 1 to 19 are 0fd22c4 
   been put back: <the system's error>.` (the user's words, step 13), listed in the `rewound`
   line's files not put back (the user's choice at step 15), and the store is told nothing of it,
   so the next Restore code asks about it.
-- **Another file at the path,** found as the safety copy is made, is `it was replaced by another
+- **Another file at the path,** found as the safety copy is made, or found by the swap where the
+  question saw no file (the user's choice at the final review), is `it was replaced by another
   file while the question was open`; the same file with new contents, found by the swap, is `it
   changed while it was being restored` (the user's choice at step 13). A copy whose bytes do not
   match its fingerprint is `the copy did not arrive whole` (the user's words, steps 10 and 13).
@@ -495,7 +498,9 @@ existing double-press time, Claude Code's for Ctrl+D. Steps 1 to 19 are 0fd22c4 
   with none put back says `Rewound the conversation to before prompt <n>.`; the safety folder is
   named only when a file was put back or may have been.
 - **The interrupted-restore notice** is grey, with the other resume lines, in the window and in
-  `-p`.
+  `-p`. It names its files by their full paths, as the `restoring` line holds them, not from the
+  project's folder as the window's other lines do (a known limit, the user's choice at the final
+  review; in the README's limits too).
 - **No date goes inside a `rewound` line,** only the system prompt and setup, so the next message
   after such a rewind carries the usual date note.
 - **Files beyond the plan's lists:** `src/core/transcript.ts` at steps 5 to 7 (`inForce`,
