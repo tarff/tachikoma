@@ -702,12 +702,19 @@ function joinedIn(rows: (Line | undefined)[]): { lines: Line[]; places: number[]
   return { lines, places, dropped };
 }
 
+// The kinds of line the cut-short mark after them says were not saved (Q21 (a)): cutsOf, interruptedOf and the
+// incomplete list go by it.
+const OPERATIONS: ReadonlySet<string> = new Set(["rewound", "summarized", "restoring", "restore-reported", "copies-incomplete"]);
+
 // Each line in the file's order, undefined for a bad one: a killed process or a full disk can leave a half-written line,
-// which is skipped and counted, as the error log skips its own (choice 6).
+// which is skipped and counted, as the error log skips its own (choice 6). A whole last line of an operation kind with
+// no line break after it is read with the cut-short mark after it, as mend writes one, so it reads as not saved also
+// when mend could not write it (Codex round 1, point 4, the user's choice); a message line there is read as before.
 function parse(text: string): (Line | undefined)[] {
   const rows = text.split("\n");
-  if (rows.at(-1) === "") rows.pop();
-  return rows.map((row) => {
+  const torn = rows.at(-1) !== "";
+  if (!torn) rows.pop();
+  const lines = rows.map((row) => {
     try {
       const l = JSON.parse(row);
       return valid(l) ? fieldsKept(l) : undefined;
@@ -715,6 +722,9 @@ function parse(text: string): (Line | undefined)[] {
       return undefined;
     }
   });
+  const last = lines.at(-1);
+  if (torn && last !== undefined && OPERATIONS.has(last.t)) lines.push({ t: "cut-short", at: "" });
+  return lines;
 }
 
 // A message line's number that is not a whole number of 1 or more, or place mark that is not text, is left out and the

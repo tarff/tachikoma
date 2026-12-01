@@ -1592,6 +1592,23 @@ describe("transcript", { timeout: 15_000 }, () => {
       expect([c.messages, c.prompts]).toEqual([r.messages, r.prompts]);
     });
 
+    // Codex round 1, point 4 (the user's choice): the same when mending could not add the cut-short mark; here none is
+    // made, which is what a failed mend leaves. A message line in that place is read as before.
+    it("reads a whole rewound line left without its line break as not saved when no mend could be made, and a message line as before", async () => {
+      const { p } = talked("one", "two");
+      appendFileSync(p.file, JSON.stringify({ t: "rewound", at: "2026-11-29T00:00:00.000Z", n: 2 }));
+      const r = read(p);
+      expect(r.messages).toEqual(talk("one", "two"));
+      expect([r.prompts, numbersOf(r), r.damaged]).toEqual([["one", "two"], [1, 2], 0]);
+      const m = place();
+      const t = new Transcript(m.file, m.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one"), n: 1 });
+      appendFileSync(m.file, JSON.stringify({ t: "message", at: "2026-11-29T00:00:00.000Z", message: said("first") }));
+      const s = read(m);
+      expect([s.messages, s.prompts, s.damaged]).toEqual([[prompt("one"), said("first")], ["one"], 0]);
+    });
+
     it("still reads a whole message line left without its line break, once mended, as before", async () => {
       const p = place();
       const t = new Transcript(p.file, p.pictures);
@@ -1871,6 +1888,14 @@ describe("transcript", { timeout: 15_000 }, () => {
       const r = read(p);
       expect([r.messages, r.prompts, r.damaged]).toEqual([talk("one", "two"), ["one", "two"], 0]);
     });
+
+    // Codex round 1, point 4 (the user's choice): the same when no mend could be made.
+    it("changes nothing for a whole summarized line left without its line break when no mend could be made", async () => {
+      const { p } = talked("one", "two");
+      appendFileSync(p.file, JSON.stringify({ t: "summarized", at: "2026-11-29T00:00:00.000Z", side: "up to", n: 2, message: summary }));
+      const r = read(p);
+      expect([r.messages, r.prompts, r.damaged]).toEqual([talk("one", "two"), ["one", "two"], 0]);
+    });
   });
 
   // Release 9 plan, step 8 (Q12 (a)): a "file copies are incomplete up to here" line, which a branch's copy ends with and
@@ -1905,6 +1930,19 @@ describe("transcript", { timeout: 15_000 }, () => {
       new Transcript(p.file, p.pictures).mend();
       const r = read(p);
       expect([r.incomplete, r.damaged]).toEqual([[], 1]);
+      expect(r.messages).toEqual([prompt("one"), said("first")]);
+    });
+
+    // Codex round 1, point 4 (the user's choice): the same when no mend could be made.
+    it("leaves out a copies-incomplete line left without its line break when no mend could be made", async () => {
+      const p = place();
+      const t = new Transcript(p.file, p.pictures);
+      t.write(start);
+      t.write({ t: "message", message: prompt("one") });
+      t.write({ t: "message", message: said("first") });
+      appendFileSync(p.file, JSON.stringify({ t: "copies-incomplete", at: "2026-11-30T00:00:00.000Z" }));
+      const r = read(p);
+      expect([r.incomplete, r.damaged]).toEqual([[], 0]);
       expect(r.messages).toEqual([prompt("one"), said("first")]);
     });
 
@@ -2025,6 +2063,29 @@ describe("transcript", { timeout: 15_000 }, () => {
       appendFileSync(reported.file, JSON.stringify({ t: "restore-reported", at, id: "r1" }));
       new Transcript(reported.file, reported.pictures).mend();
       expect(read(reported).interrupted).toEqual([{ id: "r1", n: 2, files: ["a"], folder: "F1" }]);
+    });
+
+    // Codex round 1, point 4 (the user's choice): the same when no mend could be made, a combined restore's own rewound
+    // line included.
+    it("ignores a restoring, restore-reported or rewound line left without its line break when no mend could be made", async () => {
+      const torn = place();
+      three(new Transcript(torn.file, torn.pictures));
+      appendFileSync(torn.file, JSON.stringify({ t: "restoring", at, id: "r1", n: 2, files: ["a"], folder: "F1" }));
+      expect([read(torn).interrupted, read(torn).damaged]).toEqual([[], 0]);
+      const reported = place();
+      const u = new Transcript(reported.file, reported.pictures);
+      three(u);
+      u.write({ t: "restoring", id: "r1", n: 2, files: ["a"], folder: "F1" });
+      appendFileSync(reported.file, JSON.stringify({ t: "restore-reported", at, id: "r1" }));
+      expect(read(reported).interrupted).toEqual([{ id: "r1", n: 2, files: ["a"], folder: "F1" }]);
+      const rewound = place();
+      const v = new Transcript(rewound.file, rewound.pictures);
+      three(v);
+      v.write({ t: "restoring", id: "r1", n: 2, files: ["a"], folder: "F1" });
+      appendFileSync(rewound.file, JSON.stringify({ t: "rewound", at, n: 2, id: "r1", skipped: ["b"] }));
+      const r = read(rewound);
+      expect(r.interrupted).toEqual([{ id: "r1", n: 2, files: ["a"], folder: "F1" }]);
+      expect(r.prompts).toEqual(["one", "two", "three"]);
     });
 
     // A rewound line with no break was not saved (step 5's rule), so its restore reads as interrupted: the files were put
