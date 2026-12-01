@@ -43,19 +43,39 @@ describe("fill", () => {
     expect(run("[$0] [$1] [$2]", { args: 'a "hello world" c' })).toEqual({ text: "[a] [hello world] [c]", used: true });
   });
 
-  it("leaves a missing $2 as written", () => {
-    expect(run("$0 $2 $ARGUMENTS[2]", { args: "only" })).toEqual({ text: "only $2 $ARGUMENTS[2]", used: true });
+  it("reads the arguments with shell-style quoting: single quotes too, and quoted parts joined to the word", () => {
+    expect(run("[$0] [$1] [$2] [$3]", { args: `a 'hello world' ab"c d"e "it's"` })).toEqual({
+      text: "[a] [hello world] [abc de] [it's]",
+      used: true,
+    });
+  });
+
+  it("leaves a missing $2 as written, and does not count it as receiving an argument", () => {
+    expect(run("$2 and $ARGUMENTS[2]", { args: "only" })).toEqual({ text: "$2 and $ARGUMENTS[2]", used: false });
+    expect(run("$0 $2", { args: "only" })).toEqual({ text: "only $2", used: true });
   });
 
   it("makes a missing named argument empty", () => {
     expect(run("[$file] [$mode]", { args: "a.ts", names: ["file", "mode"] })).toEqual({ text: "[a.ts] []", used: true });
   });
 
-  it("keeps \\$ as a dollar sign and fills nothing after it", () => {
-    expect(run("\\$ARGUMENTS \\$0 costs \\$5 in \\${CLAUDE_SKILL_DIR}", { args: "x" })).toEqual({
-      text: "$ARGUMENTS $0 costs $5 in ${CLAUDE_SKILL_DIR}",
+  it("keeps \\$ before an argument placeholder as a dollar sign, and fills nothing there", () => {
+    expect(run("\\$ARGUMENTS \\$ARGUMENTS[0] \\$0 \\$file costs \\$1.00", { args: "x", names: ["file"] })).toEqual({
+      text: "$ARGUMENTS $ARGUMENTS[0] $0 $file costs $1.00",
       used: false,
     });
+  });
+
+  it("leaves a backslash before any other $ unchanged", () => {
+    expect(run("\\$HOME \\$files", { args: "x", names: ["file"] })).toEqual({ text: "\\$HOME \\$files", used: false });
+  });
+
+  it("leaves a doubled backslash in place and still fills the placeholder after it", () => {
+    expect(run("\\\\$0", { args: "x" })).toEqual({ text: "\\\\x", used: true });
+  });
+
+  it("fills a ${CLAUDE_*} variable after a backslash, leaving the backslash", () => {
+    expect(run("\\${CLAUDE_SKILL_DIR}", { args: "x" })).toEqual({ text: "\\/skills/review", used: false });
   });
 
   it.each([
@@ -67,9 +87,20 @@ describe("fill", () => {
     expect(run(piece, { args: "x" })).toEqual({ text, used: false });
   });
 
-  it("gives an argument that looks like a command line as plain text, not filled again", () => {
-    expect(run("Run $0 and $ARGUMENTS", { args: '"!`echo ${CLAUDE_SESSION_ID} $1`"' })).toEqual({
-      text: 'Run !`echo ${CLAUDE_SESSION_ID} $1` and "!`echo ${CLAUDE_SESSION_ID} $1`"',
+  it("inserts $1 or $ARGUMENTS inside an argument as plain text", () => {
+    expect(run("Summarize $0", { args: '"$ARGUMENTS from yesterday" $1' })).toEqual({
+      text: "Summarize $ARGUMENTS from yesterday",
+      used: true,
+    });
+  });
+
+  it("fills a ${CLAUDE_*} variable that came in through an argument, after the arguments", () => {
+    expect(run("Log to $0", { args: "logs/${CLAUDE_SESSION_ID}.log" })).toEqual({ text: "Log to logs/session-1.log", used: true });
+  });
+
+  it("gives an argument that looks like a command line as plain text", () => {
+    expect(run("Run $0 and $ARGUMENTS", { args: '"!`echo $1`"' })).toEqual({
+      text: 'Run !`echo $1` and "!`echo $1`"',
       used: true,
     });
   });
