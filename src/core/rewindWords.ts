@@ -74,8 +74,10 @@ export const REWIND_WORDS = {
   tooBig: TOO_BIG,
   tooBigSplit: `${TOO_BIG} /compact shortens the whole conversation.`, // the split goes through an earlier summary
   unreadable: (reason: string) =>
-    `The rewind was saved, but the session could not be read back (${reason}). This window takes no more prompts; start ` +
-    "Tachikoma again with -c to carry on.",
+    // "This conversation", not "This window": /clear or /resume opens another, which takes prompts (Codex round 1,
+    // point 2; the user's words).
+    `The rewind was saved, but the session could not be read back (${reason}). This conversation takes no more prompts; ` +
+    "start Tachikoma again with -c to carry on.",
   divider: "The conversation as it now stands:", // the classic screen's (Q18 (a))
   // The session's, said through the bus; listNotWritten is also the marker file's (Q20 (a)).
   copyNotKept: (file: string, reason: string) =>

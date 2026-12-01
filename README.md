@@ -996,9 +996,9 @@ file the lead made is deleted; a folder it made stays. Subagents change no file.
   moment, stay in long-term memory and can still be recalled; removing them is left to MemPalace's
   own tools.
 - **If a saved rewind cannot be read back,** the window says `The rewind was saved, but the session
-  could not be read back (<reason>). This window takes no more prompts; start Tachikoma again with
-  -c to carry on.` Later prompts, rewinds, `/compact` and a `/lead` that needs a shortening get the
-  same line.
+  could not be read back (<reason>). This conversation takes no more prompts; start Tachikoma again
+  with -c to carry on.` Later prompts, rewinds, `/compact` and a `/lead` that needs a shortening
+  get the same line, until `/clear` or `/resume` opens another conversation, which takes prompts.
 - **`/branch` and `--fork-session`** copy the conversation as it stands, pictures included, but not
   the file copies or safety copies, so the copy cannot restore code to a prompt from before it:
   `Rewinding cannot restore code to this prompt or any before it: this session is a branch, and

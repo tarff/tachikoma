@@ -331,7 +331,9 @@ existing double-press time, Claude Code's for Ctrl+D. Steps 1 to 19 are 0fd22c4 
   the place the window works in now.
 - **Q14 (a):** when a saved rewind cannot be read back, the session takes no more prompts and says
   so. `/compact`, and a `/lead` switch that needs a shortening, are refused with the same line, the
-  lead staying (the user's choice at step 5's review); a switch that fits still goes through.
+  lead staying (the user's choice at step 5's review); a switch that fits still goes through. The
+  block holds for that conversation only: loading another, as `/clear` and `/resume` do, ends it
+  (Codex round 1, point 2, the user's choice).
 - **Q15 (a):** a turn whose save to long-term memory has begun is finished; one waiting, or waiting
   for the save lock, is dropped.
 - **Q16 (a):** replies kept that no longer follow what they were written after are sent without

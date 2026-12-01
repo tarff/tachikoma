@@ -71,7 +71,7 @@ describe("rewind words", () => {
       "The summary and what it keeps do not fit the model's window; nothing was changed. /compact shortens the whole conversation.",
     );
     expect(w.unreadable("bad line")).toBe(
-      "The rewind was saved, but the session could not be read back (bad line). This window takes no more prompts; start Tachikoma again with -c to carry on.",
+      "The rewind was saved, but the session could not be read back (bad line). This conversation takes no more prompts; start Tachikoma again with -c to carry on.",
     );
     expect(w.divider).toBe("The conversation as it now stands:");
   });
