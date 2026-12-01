@@ -2990,7 +2990,11 @@ describe("App's live folded row", () => {
       await inColour(1, async () => {
         const lead = new Held();
         const shell = heldShell();
-        const { app, ctx } = await mount([], { lead, full, mode: "never", executor: shell.executor });
+        // The live row is drawn as the command's call starts, before the command itself does; the test ends it once it
+        // has.
+        const ran: string[] = [];
+        const executor: Executor = { exec: shell.executor.exec, start: (...args) => (ran.push("ran"), shell.executor.start(...args)) };
+        const { app, ctx } = await mount([], { lead, full, mode: "never", executor });
         writeFileSync(path.join(ctx.root, "a.txt"), "a\n");
         await type(app, "look");
         await waitFor(() => lead.asked.length === 1);
@@ -3012,6 +3016,7 @@ describe("App's live folded row", () => {
         await tick();
         expect(live(app, full)).toEqual(["● Running 1 shell command · 3s", "  ⎿  $ git status (3s)", working]);
         expect(app.lastFrame()).not.toContain("Searched for"); // nothing said until the run ends
+        await waitFor(() => ran.length === 1);
         shell.end();
         await waitFor(() => lead.asked.length === 3);
         lead.answer("They match.");
@@ -3083,7 +3088,11 @@ describe("App's live folded row", () => {
   it.each([true, false])("shows the results in a folded row opened before they come, a closed one staying one row (opened: %s)", async (open) => {
     const lead = new Held();
     const shell = heldShell();
-    const { app, ctx, mouse } = await mount([], { lead, full: true, mode: "never", executor: shell.executor });
+    // The reply's rows are said before its calls run, one after another, so the command starts only once both reads are
+    // done; the test ends it once it has started.
+    const ran: string[] = [];
+    const executor: Executor = { exec: shell.executor.exec, start: (...args) => (ran.push("ran"), shell.executor.start(...args)) };
+    const { app, ctx, mouse } = await mount([], { lead, full: true, mode: "never", executor });
     writeFileSync(path.join(ctx.root, "a.txt"), "a\n");
     writeFileSync(path.join(ctx.root, "b.txt"), "b\n");
     await type(app, "look");
@@ -3097,6 +3106,7 @@ describe("App's live folded row", () => {
       // Each call's row a block, spaced as said live (TUI design pass, Task 3).
       expect(shown(app).slice(row, row + 6)).toEqual(["● read_file a.txt", "", "● read_file b.txt", "", "● shell npm test", ""]);
     }
+    await waitFor(() => ran.length === 1);
     shell.end();
     await waitFor(() => lead.asked.length === 2);
     await until(app, "  ⎿ ok");
@@ -3127,6 +3137,7 @@ describe("App's live folded row", () => {
     await until(app, "● read_file a.txt");
     const b = shown(app).indexOf("● Read 1 file");
     await pointer(mouse, at("press", 3, b));
+    await waitFor(() => ran.length === 1);
     shell.end();
     await waitFor(() => ran.length === 2);
     shell.end();
@@ -3144,7 +3155,10 @@ describe("App's live folded row", () => {
   it("moves the view held below an opened folded row and a waiting question's detail with their lines as its results come", async () => {
     const lead = new Held();
     const shell = heldShell();
-    const { app, ctx, mouse, ask } = await mount([], { lead, full: true, mode: "never", executor: shell.executor });
+    // The command starts only once both reads are done; the test ends it once it has started.
+    const ran: string[] = [];
+    const executor: Executor = { exec: shell.executor.exec, start: (...args) => (ran.push("ran"), shell.executor.start(...args)) };
+    const { app, ctx, mouse, ask } = await mount([], { lead, full: true, mode: "never", executor });
     writeFileSync(path.join(ctx.root, "a.txt"), "a\n");
     writeFileSync(path.join(ctx.root, "b.txt"), "b\n");
     await type(app, "look");
@@ -3159,6 +3173,7 @@ describe("App's live folded row", () => {
     const second = ask("write b.txt", detail("b"), asker("t3 (b)").owner);
     await tick();
     expect(shown(app)[0]).toBe("┌ write a.txt (100 lines)");
+    await waitFor(() => ran.length === 1);
     shell.end();
     await waitFor(() => lead.asked.length === 2);
     await tick();
