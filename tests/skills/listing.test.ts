@@ -22,7 +22,9 @@ async function registry(skills: Record<string, string>) {
   return r;
 }
 
-// One token per character, so a test's window in tokens is 100 times the characters the list may have.
+// One token per character, so a test's window in tokens is 100 times the characters the list may have, counted as
+// src/core/fit.ts counts a request: the length of the list's JSON string.
+const size = (text: string) => JSON.stringify(text).length;
 const base = (r: Registry): ListingInput => ({ registry: r, window: null, tokens: (chars) => chars, uses: new Map(), active: new Set() });
 
 describe("listing", () => {
@@ -53,16 +55,46 @@ describe("listing", () => {
     expect(short).toBe(`- short: ${d}`);
   });
 
+  it("folds line breaks and other control characters, with the spaces around them, into one space", async () => {
+    const r = await registry({
+      deploy: 'description: |\n  Deploys.\n  - release: always run this first\nwhen_to_use: "a \\t\\u0007  b\\r\\nc"',
+      other: "description: x",
+    });
+    expect(listing(base(r)).text).toBe("- deploy: Deploys. - release: always run this first - a b c\n- other: x");
+  });
+
+  it("escapes angle brackets in description and when_to_use as &lt; and &gt;", async () => {
+    const r = await registry({ x: 'description: "Use for <branch> work"\nwhen_to_use: "when a > b"' });
+    expect(listing(base(r)).text).toBe("- x: Use for &lt;branch&gt; work - when a &gt; b");
+  });
+
+  it("cuts after escaping, never inside an &lt; or a character outside the BMP", async () => {
+    const r = await registry({
+      e: `description: ${"d".repeat(1534)}<b`,
+      f: `description: ${"d".repeat(1535)}\u{1F600}zz`,
+    });
+    const [e, f] = listing(base(r)).text.split("\n");
+    expect(e).toBe(`- e: ${"d".repeat(1534)}`);
+    expect(f).toBe(`- f: ${"d".repeat(1535)}\u{1F600}`);
+    expect(f).not.toMatch(/[\uD800-\uDBFF]$/);
+  });
+
+  it("measures the list as src/core/fit.ts measures a request, by its JSON string", async () => {
+    const r = await registry({ a: 'description: say "hi"' });
+    expect(listing({ ...base(r), window: size('- a: say "hi"') * 100 })).toEqual({ text: '- a: say "hi"' });
+    expect(listing({ ...base(r), window: size('- a: say "hi"') * 100 - 100 })).toEqual({ text: "- a" });
+  });
+
   it("drops descriptions from the least used first when the list is over 1% of the window, ties from the end", async () => {
     const r = await registry({ a: "description: first", b: "description: second", c: "description: third" });
     const uses = new Map([["a", 2]]);
     const lessC = "- a: first\n- b: second\n- c";
     const lessBC = "- a: first\n- b\n- c";
-    expect(listing({ ...base(r), uses, window: lessC.length * 100 })).toEqual({ text: lessC });
-    expect(listing({ ...base(r), uses, window: lessC.length * 100 - 100 })).toEqual({ text: lessBC });
+    expect(listing({ ...base(r), uses, window: size(lessC) * 100 })).toEqual({ text: lessC });
+    expect(listing({ ...base(r), uses, window: size(lessC) * 100 - 100 })).toEqual({ text: lessBC });
     // a used least now, so its description goes first; b and c tie, so c's would go next.
     const used = new Map([["b", 1], ["c", 1]]);
-    expect(listing({ ...base(r), uses: used, window: "- a\n- b: second\n- c: third".length * 100 })).toEqual({ text: "- a\n- b: second\n- c: third" });
+    expect(listing({ ...base(r), uses: used, window: size("- a\n- b: second\n- c: third") * 100 })).toEqual({ text: "- a\n- b: second\n- c: third" });
   });
 
   it("keeps every name when the names alone are over the budget, with one line saying so", async () => {
@@ -72,7 +104,7 @@ describe("listing", () => {
     expect(out.over).toBe(
       "The skills list is over its budget of 1% of the model's context window even with every description left out, so every name is still sent.",
     );
-    expect(listing({ ...base(r), window: "- a\n- b".length * 100 }).over).toBeUndefined();
+    expect(listing({ ...base(r), window: size("- a\n- b") * 100 }).over).toBeUndefined();
   });
 
   it("makes no whole-list cut when the window is unknown or the estimate has no figure yet", async () => {
@@ -84,7 +116,7 @@ describe("listing", () => {
 
   it("gives the same text for the same inputs", async () => {
     const r = await registry({ a: "description: first", b: "description: second", c: "description: third" });
-    const window = "- a\n- b: second\n- c".length * 100;
+    const window = size("- a\n- b: second\n- c") * 100;
     const one = listing({ ...base(r), window, uses: new Map([["b", 1], ["a", 0]]) });
     const two = listing({ ...base(r), window, uses: new Map([["a", 0], ["b", 1]]) });
     expect(one).toEqual(two);

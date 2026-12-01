@@ -25,18 +25,37 @@ export interface ListingInput {
   active: ReadonlySet<string>;
 }
 
+// A skill's text cleaned as Claude Code's skills page says it cleans it: control characters are removed (here each one,
+// line breaks among them, becomes one space with the blanks around it, so an entry stays one line), and in text that
+// reaches the model angle brackets are escaped, so the text cannot imitate the request's own formatting.
+const clean = (text: string) => text.replace(/\s*\p{Cc}[\s\p{Cc}]*/gu, " ").trim();
+const ESCAPES: Record<string, string> = { "<": "&lt;", ">": "&gt;" };
+
+// One entry's text, escaped and then cut at ENTRY_LIMIT characters of the listing text: each character is kept whole,
+// so a cut never splits an escape or a character outside the BMP.
+function entry(text: string): string {
+  let out = "";
+  let count = 0;
+  for (const c of text) {
+    const shown = ESCAPES[c] ?? c;
+    const size = Array.from(shown).length;
+    if (count + size > ENTRY_LIMIT) break;
+    out += shown;
+    count += size;
+  }
+  return out;
+}
+
 // `over`: the one line to show when the names alone are over the budget; they are all still sent (Q21 (a)).
 export function listing(input: ListingInput): { text: string; over?: string } {
   const skills = input.registry.model().filter((s) => s.paths.length === 0 || input.active.has(s.name));
-  const descriptions = skills.map((s) =>
-    Array.from([s.description, s.whenToUse].filter(Boolean).join(" - "))
-      .slice(0, ENTRY_LIMIT)
-      .join(""),
-  );
+  const descriptions = skills.map((s) => entry([s.description, s.whenToUse].map((t) => clean(t ?? "")).filter(Boolean).join(" - ")));
   const render = () => skills.map((s, i) => (descriptions[i] ? `- ${s.name}: ${descriptions[i]}` : `- ${s.name}`)).join("\n");
-  // An unknown window, or no estimate yet, makes no whole-list cut; each entry is still cut (Q7 (a)).
+  // An unknown window, or no estimate yet, makes no whole-list cut; each entry is still cut (Q7 (a)). The list is
+  // measured as src/core/fit.ts `characters()` measures a request, by its JSON string, as the estimate's ratio was
+  // learned from that.
   const fits = () => {
-    const tokens = input.tokens(render().length);
+    const tokens = input.tokens(JSON.stringify(render()).length);
     return input.window === null || tokens === null || tokens <= (input.window * LIST_PERCENT) / 100;
   };
   // The least used first; of those used as often, the later in the list first (Q7 (a)).
