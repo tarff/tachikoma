@@ -3083,7 +3083,11 @@ describe("App's live folded row", () => {
   it.each([true, false])("shows the results in a folded row opened before they come, a closed one staying one row (opened: %s)", async (open) => {
     const lead = new Held();
     const shell = heldShell();
-    const { app, ctx, mouse } = await mount([], { lead, full: true, mode: "never", executor: shell.executor });
+    // The reply's rows are said before its calls run, one after another, so the command starts only once both reads are
+    // done; the test ends it once it has started.
+    const ran: string[] = [];
+    const executor: Executor = { exec: shell.executor.exec, start: (...args) => (ran.push("ran"), shell.executor.start(...args)) };
+    const { app, ctx, mouse } = await mount([], { lead, full: true, mode: "never", executor });
     writeFileSync(path.join(ctx.root, "a.txt"), "a\n");
     writeFileSync(path.join(ctx.root, "b.txt"), "b\n");
     await type(app, "look");
@@ -3097,6 +3101,7 @@ describe("App's live folded row", () => {
       // Each call's row a block, spaced as said live (TUI design pass, Task 3).
       expect(shown(app).slice(row, row + 6)).toEqual(["● read_file a.txt", "", "● read_file b.txt", "", "● shell npm test", ""]);
     }
+    await waitFor(() => ran.length === 1);
     shell.end();
     await waitFor(() => lead.asked.length === 2);
     await until(app, "  ⎿ ok");
