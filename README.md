@@ -998,7 +998,8 @@ file the lead made is deleted; a folder it made stays. Subagents change no file.
 - **If a saved rewind cannot be read back,** the window says `The rewind was saved, but the session
   could not be read back (<reason>). This conversation takes no more prompts; start Tachikoma again
   with -c to carry on.` Later prompts, rewinds, `/compact` and a `/lead` that needs a shortening
-  get the same line, until `/clear` or `/resume` opens another conversation, which takes prompts.
+  get the same line, until `/clear`, `/resume` or `/branch` opens another conversation, which takes
+  prompts.
 - **`/branch` and `--fork-session`** copy the conversation as it stands, pictures included, but not
   the file copies or safety copies, so the copy cannot restore code to a prompt from before it:
   `Rewinding cannot restore code to this prompt or any before it: this session is a branch, and
@@ -3190,6 +3191,8 @@ it says so.
   written, reads as the older kind, so the line above the choices can say the list of copies could
   not be written when saving had really stopped. A cut anywhere else reads as `the record of its
   file copies is damaged`.
+- **A gap marker cut short before its number** (a crash at that moment) stays, so that session
+  refuses Restore code for every prompt from then on.
 - **Copy mode's applied changes stay:** Restore code changes only the box's copy; what the review
   already applied to your folder is not undone, and the review's backups in `.tachikoma\backups`
   are the way back.
