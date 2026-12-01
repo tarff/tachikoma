@@ -175,8 +175,12 @@ export class Checkpoints {
   // could not be written, or the conversation could not be saved (`cause`). Written afresh at each call, its number
   // then a line break, then the reason and the cause as JSON, each on a line of its own (step 11's review; step 12's),
   // so an earlier failure does not stop a later try and a file cut short before its number's line break reads as one
-  // that names every prompt. Answers the error, or null.
+  // that names every prompt. Answers the error, or null. Its number never goes down (Codex round 1, point 1, the user's
+  // choice): one naming a later prompt, or one cut before its number's line break, is kept as it is, with its own
+  // reason and cause; only one that cannot be read is written afresh, as it holds no number.
   mark(folder: string, n: number, reason: string, cause: Cause): string | null {
+    const was = markOf(folder);
+    if (was !== undefined && !was.unread && was.n > n) return null;
     try {
       mkdirSync(folder, { recursive: true, mode: 0o700 });
       writeFileSync(path.join(folder, INCOMPLETE), `${n}\n${JSON.stringify(reason)}\n${JSON.stringify(cause)}\n`, { mode: 0o600 });
@@ -359,13 +363,13 @@ function prune(dir: string, rows: Row[], n: number): void {
 // its number's line break, names every prompt, as digits may be lost; one cut inside its reason line, or whose reason
 // line is not JSON text, or whose cause line is cut short or neither cause, names its prompt. A whole one with no cause
 // line (the older form) has no cause, which is the list's; a file cut at the line break after its reason line looks the
-// same, a known limit.
-function markOf(folder: string): { n: number; reason?: string; cause?: Cause; damaged?: true } | undefined {
+// same, a known limit. `unread`: it could not be read at all.
+function markOf(folder: string): { n: number; reason?: string; cause?: Cause; damaged?: true; unread?: true } | undefined {
   let text: string;
   try {
     text = readFileSync(path.join(folder, INCOMPLETE), "utf8");
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : { n: Number.POSITIVE_INFINITY, damaged: true };
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : { n: Number.POSITIVE_INFINITY, damaged: true, unread: true };
   }
   const m = /^(\d+)\n(?:(.*)\n([\s\S]*))?/.exec(text);
   if (!m) return { n: Number.POSITIVE_INFINITY, damaged: true };

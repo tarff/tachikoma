@@ -212,6 +212,32 @@ describe("the store of file copies", () => {
     expect(refused(new Checkpoints(ws, "A"))).toEqual([...firstFive, undefined]);
   });
 
+  // Codex round 1, point 1 (the user's choice): the marker's number never goes down, so a later failure under an
+  // earlier prompt cannot free prompts the marker refused; the later prompt keeps its own reason and cause.
+  it("keeps the marker file naming a later prompt, with its own reason and cause, when a later failure names an earlier one", async () => {
+    const { folder, ws } = setup();
+    const store = new Checkpoints(ws, "A");
+    const text = () => readFileSync(path.join(folder, INCOMPLETE), "utf8");
+    expect(store.mark(folder, 3, "the conversation file is gone", "unsaved")).toBeNull();
+    expect(store.mark(folder, 2, "disk full", "list")).toBeNull();
+    expect(text()).toBe('3\n"the conversation file is gone"\n"unsaved"\n');
+    expect(store.open(folder, { accepted: all("A", 4), incomplete: [] }).refused(3)).toStrictEqual({
+      why: "incomplete",
+      branch: false,
+      reason: "the conversation file is gone",
+      cause: "unsaved",
+    });
+    // The same prompt, or a later one, is written afresh.
+    expect(store.mark(folder, 3, "disk full", "list")).toBeNull();
+    expect(text()).toBe('3\n"disk full"\n"list"\n');
+    expect(store.mark(folder, 4, "disk full", "list")).toBeNull();
+    expect(text()).toBe('4\n"disk full"\n"list"\n');
+    // One cut before its number's line break may have lost digits, so it names every prompt: kept as it is.
+    writeFileSync(path.join(folder, INCOMPLETE), "9");
+    expect(store.mark(folder, 5, "disk full", "list")).toBeNull();
+    expect(text()).toBe("9");
+  });
+
   it("says a marker file that cannot be written failed, and refuses every prompt while the marker file cannot be read", async () => {
     const { folder, ws } = setup();
     const store = new Checkpoints(ws, "A");
@@ -241,12 +267,14 @@ describe("the store of file copies", () => {
       { why: "incomplete", branch: true },
     ]);
     // The marker file naming prompt 3 came after the line that follows prompt 2; naming prompt 2, it came after it too,
-    // as the file is written only once that line could not be.
+    // as the file is written only once that line could not be. The lower numbers are written by hand, as the store
+    // never lowers the number (Codex round 1, point 1).
+    const marker = (n: number) => writeFileSync(path.join(folder, INCOMPLETE), `${n}\n"saving stopped"\n"list"\n`);
     store.mark(folder, 3, "saving stopped", "list");
     expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "saving stopped" });
-    store.mark(folder, 2, "saving stopped", "list");
+    marker(2);
     expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "saving stopped" });
-    store.mark(folder, 1, "saving stopped", "list");
+    marker(1);
     expect(refused(1)).toEqual({ why: "incomplete", branch: false, reason: "second" });
     // A marker file whose reason line was cut short still names its prompt, damaged, with no reason (round 4).
     writeFileSync(path.join(folder, INCOMPLETE), '4\n"cut');
