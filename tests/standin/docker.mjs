@@ -10,7 +10,7 @@
 // plan, step 14d).
 import { appendFileSync } from "node:fs";
 
-export const { dockerState, lineSplitter } = await import(new URL("sandbox/docker.js", process.env.TACHI_TEST_BUILD).href);
+export const { dockerState, HostFileError, lineSplitter } = await import(new URL("sandbox/docker.js", process.env.TACHI_TEST_BUILD).href);
 
 const ok = (out = "") => ({ code: 0, out, err: "" });
 // This PC's `docker info`, the parts read (tests/sandbox/executor.test.ts).

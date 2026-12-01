@@ -3,6 +3,8 @@
 // and 99). LocalWorkspace (local.ts) is today's code on the host; BoxWorkspace (sandbox/boxWorkspace.ts) does each in
 // the box, through the helper.
 
+import type { Looked, Seen, Skipped } from "./local.js";
+
 // A matching line, its text cut as search_files cuts it.
 export interface Match { file: string; line: number; text: string }
 
@@ -10,12 +12,51 @@ export interface Match { file: string; line: number; text: string }
 // be told. `linked`, the box's alone, says whether the file there has another name (a hard link), as its `real` is a
 // /work path the host cannot look at (Task 16); on the host the write tools look at `real` themselves. `search` gives the
 // lines up to search_files' output cap and counts the rest in `beyond`.
+// `look`, `copyOut` and `swapIn` are the exact-byte jobs for file copies and Restore code (release 9 plan, steps 9 and
+// 10): what is at a path, following no link; a file copied out to a new host file; bytes swapped in, or the file
+// deleted, after the last check. local.ts says what each answers; the box's give the same. A swap tells `flight` what
+// it may leave behind, for Restore code's record of it, and `unstage` removes what such a record holds, through the
+// place's own workspace (release 9 plan, step 13; step 10's proposal (a), the user's choice).
 export interface Workspace {
   root: string;
+  // True once the box is known to have stopped, for Restore code's answer in live mode; the host's has none (release 9
+  // plan, step 14, the user's choice).
+  readonly stopped?: boolean;
   resolve(p: string, opts?: { trusted?: boolean }): Promise<{ abs: string; outside: boolean; shown: string; real?: string; linked?: boolean }>;
   readText(abs: string): Promise<string>;
   writeText(abs: string, content: string): Promise<void>;
   find(start: string, pattern: string, signal?: AbortSignal): Promise<string[]>;
   search(start: string, pattern: string, glob: string | undefined, signal?: AbortSignal): Promise<{ matches: Match[]; beyond: number }>;
   branch(): Promise<string | null>;
+  look(abs: string): Promise<Looked>;
+  // `signal`: a stop, which the box's jobs take (step 10); the host's run each to its end.
+  copyOut(abs: string, to: string, expect?: { folder: string; file: string }, signal?: AbortSignal): Promise<Seen | Skipped>;
+  swapIn(
+    abs: string,
+    bytes: { from: string; sha256: string; mode: number } | undefined,
+    expect: { folder?: string; file?: { id: string; sha256: string } },
+    opts?: { flight?: Flight; signal?: AbortSignal },
+  ): Promise<{ kind: "done" } | Skipped | Unknown>;
+  // `signal`: the box's takes it, as copyOut's (release 9 plan, step 15's re-check).
+  unstage(left: Left, signal?: AbortSignal): Promise<void>;
 }
+
+// A swap whose last step was sent but whose answer was lost, so whether it was done cannot be known: the box's, when
+// its finish gives no answer of its own (release 9 plan, step 13's review, round 2); `error` is why it gave none.
+export type Unknown = { kind: "unknown"; error: string };
+// A folder a swap's walk made, and its identity.
+export type Made = { folder: string; id: string };
+// A swap in flight, told what it may leave if it is cut off before its own clean-up runs (Docker stopping, or the
+// process killed): `started` once it is about to leave something, the new file it names (none for a delete) and the
+// folders it made; `wrote` once the new file is written, with its identity; `ended` once nothing it made is left but
+// what it meant to leave. Only after `started` do the others come.
+export interface Flight {
+  started(staged: string | undefined, made: Made[]): void;
+  wrote(file: string): void;
+  ended(): void;
+}
+// What a record of a swap in flight holds, for its clean-up: the new file (with its identity, once written) and the
+// folders made. `unstage` removes the new file only when its name is a restore leftover's, its folder lists it by that
+// exact name, no link is on the way, and it is the file recorded when an identity is; then the folders, by step 9's
+// rule (newest first, each only while still the one made and empty). Nothing else is touched.
+export type Left = { staged?: string; file?: string; made: Made[] };

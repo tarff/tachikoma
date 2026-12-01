@@ -61,7 +61,7 @@ export const isFile = (file: string) => {
 
 export const COMMANDS =
   "/lead <provider:model>, /model, /login chatgpt, /logout chatgpt, /clear, /resume, /branch [name], /rename <name>, " +
-  "/export [file], /compact [words], /autocompact <tokens>, /tasks, /hooks, /mcp, /memory, /lesson <text>, " +
+  "/export [file], /compact [words], /autocompact <tokens>, /rewind, /tasks, /hooks, /mcp, /memory, /lesson <text>, " +
   "/errors, /screen, /settings, /keybindings, /vim, /exit";
 // Release 8a plan, Task 7's words, approved by the user on 2026-11-06: the `/` menu's notes; /resume with no other
 // session saved; /branch before any prompt, or once saving has stopped (session.ts, "Saving fails"), and /rename then, as
@@ -76,6 +76,8 @@ export const SESSION_WORDS = {
   unsaved: (command: string) => `${command} needs this session saved, and saving it stopped.`,
   closes: "close", // a plain verb, as every hint's since the TUI design pass's Task 11 (audit 8)
 };
+// Rewinding's words, the window's among them, held in core (release 9 plan, step 1).
+export { REWIND_WORDS } from "../../core/rewindWords.js";
 // Release 8a plan, Task 8's words, approved by the user on 2026-11-06: the `/` menu's note, and a file that cannot be
 // written for another reason than being there already.
 export const EXPORT_WORDS = {
@@ -155,6 +157,7 @@ export const NAMES = [
   "/exit", "/errors", "/lead", "/model", "/login", "/logout", "/tasks", "/hooks", "/mcp", "/screen", "/settings", "/keybindings", "/vim",
   "/clear", "/resume", "/branch", "/rename", "/export", "/compact", "/autocompact",
   "/memory", "/lesson", // 8d plan, step 28: so `/lesson some words` is a command, not a paid prompt
+  "/rewind", "/undo", "/checkpoint", // release 9 plan, step 17: so `/rewind now` is a command, never a paid prompt
 ];
 export const isCommand = (text: string) =>
   NAMES.includes(text.split(/\s+/)[0]!.toLowerCase()) || /^\/[a-z]+$/i.test(text) || /^\/[^\s/:]+:\S/.test(text);
@@ -167,11 +170,12 @@ export const isCommand = (text: string) =>
 // user sees"; its plan's Task 12 applies them). mcpServers is release 8c's (release 8c design, "The settings entry"; its
 // plan's Task 10 applies it). allowedSites is 8c-2b's, here for its line, as it waits for the next launch (8c-2b plan,
 // Step 3 and question 9). memory is 8d's, here for its line, as it waits for the next launch (8d plan, step 15 and
-// question Q20).
+// question Q20). fileCheckpointingEnabled is release 9's, here for its line, as it waits for the next launch too
+// (release 9 plan, step 2 and question Q3).
 export const LIVE = [
   "lead", "mode", "sandbox", "network", "allowedSites", "judge", "effort", "fallback", "worker", "maxTasks",
   "status", "screen", "scrollSpeed", "editorMode", "vimInsertModeRemaps", "editor", "dangerousCommands", "autoCompactWindow",
-  "hooks", "disableAllHooks", "mcpServers", "theme", "memory",
+  "hooks", "disableAllHooks", "mcpServers", "theme", "memory", "fileCheckpointingEnabled",
 ] as const;
 export const FROM = ` (from ${SETTINGS})`;
 

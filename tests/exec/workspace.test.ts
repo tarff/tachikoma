@@ -37,6 +37,12 @@ const ALLOWED: Record<string, { lines: string[]; why: string }> = {
     lines: ['import { lstat, writeFile } from "node:fs/promises";'],
     why: "/export writes the file the user names on the host, refusing any entry already at that name",
   },
+  "tui/app/rewind.ts": {
+    lines: ['import { realpathSync } from "node:fs";'],
+    why:
+      "Restore code's lines name a file the store keys by its real place, so a project reached by a short name or a link " +
+      "is also tried by the real path of its own folder; only the root's name is looked up, and in the box the root is /work",
+  },
 };
 
 const src = fileURLToPath(new URL("../../src/", import.meta.url));

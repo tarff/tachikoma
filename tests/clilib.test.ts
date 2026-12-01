@@ -1,19 +1,21 @@
 import { spawn } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
 import { privateDir } from "../src/auth/private.js";
 import { Bus } from "../src/core/bus.js";
+import { Checkpoints } from "../src/core/checkpoints.js";
 import { projectFile } from "../src/core/datadir.js";
 import { readInstructions } from "../src/core/instructions.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { PermissionGate, visible } from "../src/core/permissions.js";
-import { listSessions, openSession, sessionPaths, sessionsDir } from "../src/core/sessions.js";
+import { REWIND_WORDS } from "../src/core/rewindWords.js";
+import { listSessions, openSession, RESTORES, sessionPaths, sessionsDir } from "../src/core/sessions.js";
 import { Tasks } from "../src/core/tasks.js";
-import { readTranscript } from "../src/core/transcript.js";
-import type { Message, Setup, ToolSpec, Turn } from "../src/core/types.js";
+import { readTranscript, Transcript } from "../src/core/transcript.js";
+import type { Message, Provider, Setup, ToolSpec, Turn } from "../src/core/types.js";
 import type { ExecResult, Executor } from "../src/exec/executor.js";
 import { CommandLog } from "../src/exec/log.js";
 import type { Hook } from "../src/hooks/config.js";
@@ -26,6 +28,7 @@ import { Servers } from "../src/mcp/servers.js";
 import {
   approvalQuestion,
   askServers,
+  checkpointsOf,
   chooseSession,
   exitOn,
   exitSignals,
@@ -51,6 +54,7 @@ import {
   resumed,
   resumeArgs,
   type Ready,
+  type Sandbox,
   sandboxStart,
   screenMode,
   SITES_NOTE,
@@ -61,15 +65,18 @@ import {
   stopSoon,
   turnAnswer,
   systemAgain,
+  tidyOpened,
   tilde,
+  unreadReason,
   waitForBackground,
   WindowSessions,
 } from "../src/clilib.js";
 import { type Ended, Session } from "../src/core/session.js";
 import { setupNote } from "../src/core/setup.js";
 import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "../src/tools/commands.js";
+import { writeFileTool } from "../src/tools/files.js";
 import { SEGMENTS } from "../src/tui/segments.js";
-import { callTool, FakeProvider, fileTempDir, reply, standInRun, tempContext, tempDir, usage } from "./helpers.js";
+import { callTool, FakeProvider, fakeWorkspace, fileTempDir, reply, standInRun, tempContext, tempDir, usage } from "./helpers.js";
 import { standinBox } from "./mcp/fake.js";
 
 describe("the instruction files on screen", () => {
@@ -842,6 +849,27 @@ describe("gitBashLine", () => {
 });
 
 // System prompt plan, Task 1 (decision 3): git as found where the model's commands run, from the files alone.
+// Release 9 plan, step 12: the window's store of the lead's file copies and the place its prompts are marked with, over
+// the launch's workspace; none in -p (Q7 (a)) or with fileCheckpointingEnabled false (step 2), no entry being on.
+describe("checkpointsOf", () => {
+  const root = path.resolve("/made/up/project");
+  const a = path.join(root, "a.txt");
+  const made = fakeWorkspace(root, { [a]: "old" });
+  const of = (interactive: boolean, enabled: boolean | undefined, sandbox: Sandbox) =>
+    checkpointsOf({ interactive, enabled, sandbox, launch: "L1", workspace: made.workspace });
+
+  it("gives the window a store in each sandbox mode, in the launch's place, taking copies through its workspace", async () => {
+    const stores = [of(true, undefined, "off"), of(true, true, "live"), of(true, undefined, "copy")];
+    expect(stores.map((s) => s?.place)).toEqual(["off", "live", "copy L1"]);
+    await stores[1]!.before(tempDir("tachi-copies-"), 1, a);
+    expect(made.calls.filter((c) => c.startsWith("copyOut"))).toEqual([expect.stringMatching(/^copyOut \S+a\.txt /)]);
+  });
+
+  it("gives none to -p, nor with fileCheckpointingEnabled false", () => {
+    expect([of(false, undefined, "off"), of(false, true, "copy"), of(true, false, "off"), of(true, false, "copy")]).toEqual([undefined, undefined, undefined, undefined]);
+  });
+});
+
 describe("setupOf", () => {
   let top: string;
   beforeAll(() => {
@@ -1334,7 +1362,8 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       appendFileSync(file, '{"t":"message","at":"2026-11-06T00:00:00.000Z","mess');
       const o = open("torn");
       expect(read(path.join(dir, "torn.lock"))).toBe(String(process.pid));
-      expect(read(file).endsWith('"mess\n')).toBe(true);
+      // The line break, then the cut-short mark (release 9 plan, step 4; Q21 (a)).
+      expect(read(file)).toMatch(/"mess\n\{"t":"cut-short","at":"[^"]*"\}\n$/);
       expect(o.conversation).toMatchObject({ id: "torn", system: "Saved prompt.", messages: [prompt("first words"), said("Done.")], prompts: ["first words"] });
       expect(o.conversation).toMatchObject({ nextPicture: 1, nextTask: 1 });
       expect(o.lines.map((l) => l.text)).toEqual(["Resumed: first words.", "2 damaged lines of this session were skipped."]);
@@ -1373,6 +1402,22 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
         o.conversation.transcript!.write({ t: "message", message: prompt("more") });
       }
       expect([read(path.join(dir, "held.jsonl")), read(path.join(dir, "forked.jsonl"))]).toEqual(before);
+    });
+
+    // Release 9 plan, step 8: --fork-session's copy leaves the file copies out and says so in a line of its own.
+    it("gives --fork-session a copy without the file copies, the safety copies or the copies-incomplete file, with a copies-incomplete line", () => {
+      saved(dir, "forkcopies", talk("forkcopies", "one"));
+      const own = path.join(dir, "forkcopies");
+      for (const folder of ["pictures", "checkpoints", path.join("restores", "r1")]) mkdirSync(path.join(own, folder), { recursive: true });
+      writeFileSync(path.join(own, "copies-incomplete"), "1");
+      const fork = open("forkcopies", { fork: true });
+      expect(readdirSync(path.join(dir, fork.conversation.id))).toEqual(["pictures"]);
+      const file = fork.conversation.transcript!.file;
+      const r = readTranscript(file, sessionPaths(dir, fork.conversation.id).pictures);
+      if ("problem" in r) throw new Error(r.problem);
+      expect(lines(file).findIndex((l) => l.t === "copies-incomplete")).toBe(3);
+      expect(r.incomplete).toEqual([{ at: 3, branch: true }]);
+      expect(readdirSync(own).sort()).toEqual(["checkpoints", "copies-incomplete", "pictures", "restores"]);
     });
 
     // Release 8a plan, choice 4 (Task 6 spec review): the lead a resume brings is recorded. Its tools are not: the session's
@@ -1626,6 +1671,327 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect(open("legacy").conversation.told).toEqual(told("legacy"));
     });
 
+    // Release 9 plan, step 3: the prompts' numbers go with the conversation, and the next typed prompt is numbered after
+    // the highest number in the file, a prompt line's or a turn line's.
+    it("gives the conversation its prompts' numbers, and numbers the next prompt after the highest in its file", async () => {
+      const numbered = (words: string, n?: number) => ({ ...message(prompt(words)), ...(n !== undefined && { n }) });
+      saved(dir, "numbered", [start("numbered"), numbered("one"), message(said("Done.")), numbered("two", 4), message(said("Done.")),
+        { t: "turn", at, n: 6 }]);
+      const o = open("numbered");
+      expect(o.conversation.prompts).toEqual(["one", "two"]);
+      expect(o.conversation.numbers).toEqual([1, 4]);
+      const session = new Session({ lead: new FakeProvider("a", [reply("ok")]), tools: [], system: o.conversation.system, ctx: await tempContext(),
+        bus: new Bus() });
+      session.load(o.conversation);
+      expect(session.numbers).toEqual([1, 4]);
+      await session.send("three");
+      expect(session.numbers).toEqual([1, 4, 7]);
+      const last = lines(sessionPaths(dir, "numbered").file).filter((l) => l.t === "message" && l.message.role === "user").at(-1);
+      expect(last).toMatchObject({ n: 7, message: prompt("three") });
+    });
+
+    // The review of step 3, fix 3: a crash tears the line of prompt 2, which held its number alone; the resumed session
+    // never numbers a prompt 2 again.
+    it("numbers the next prompt after one whose line a crash tore, its number written nowhere else", async () => {
+      saved(dir, "torn-number", [start("torn-number"), { ...message(prompt("one")), n: 1 }, message(said("Done."))]);
+      const first = open("torn-number");
+      const live = new Session({ lead: new FakeProvider("a", [reply("ok")]), tools: [], system: first.conversation.system,
+        ctx: await tempContext(), bus: new Bus() });
+      live.load(first.conversation);
+      await live.send(`two ${"x".repeat(300)}`);
+      first.release();
+      // The window died writing prompt 2's line: only its first 80 characters reached the disk.
+      const file = sessionPaths(dir, "torn-number").file;
+      const text = read(file);
+      const line = text.indexOf('{"t":"message","at":', text.indexOf('"Done."'));
+      writeFileSync(file, text.slice(0, line + 80));
+      const again = open("torn-number");
+      expect(again.conversation.prompts).toEqual(["one"]);
+      const resumed = new Session({ lead: new FakeProvider("a", [reply("ok")]), tools: [], system: again.conversation.system,
+        ctx: await tempContext(), bus: new Bus() });
+      resumed.load(again.conversation);
+      await resumed.send("three");
+      expect(resumed.numbers).toEqual([1, 3]);
+      const r = readTranscript(file, sessionPaths(dir, "torn-number").pictures);
+      expect("problem" in r ? r : r.accepted.map(({ n, words }) => `${n} ${words}`)).toEqual(["1 one", "3 three"]);
+    });
+
+    // Release 9 plan, step 5: a rewind writes one line, and the window's session takes the conversation the file reads back,
+    // as a resume builds it (WindowSessions), so the live window and a resume send the same next request.
+    describe("a rewind", () => {
+      // A lead that answers every request and keeps what each was sent: the system prompt, the messages and the tools.
+      const keeping = () => {
+        const seen: { system: string; messages: Message[]; tools: ToolSpec[] }[] = [];
+        const lead: Provider = {
+          id: "fake:a",
+          complete: async (req) => (seen.push({ system: req.system, messages: structuredClone(req.messages), tools: req.tools }), reply("ok")),
+        };
+        return { seen, lead };
+      };
+      // The window's session as cli.tsx makes it, the file opened as the launch opens it under `prompt`.
+      const windowOn = async (id: string, prompt: { setup: Setup; full: string } = SAVED) => {
+        const o = open(id, { prompt });
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, prompt, o);
+        const { seen, lead } = keeping();
+        const session = new Session({ lead, tools: [], system: o.conversation.system, ctx: await tempContext(), bus: new Bus(),
+          rewinding: w });
+        session.load(o.conversation);
+        return { o, session, seen };
+      };
+
+      it("takes the conversation the file reads back, and sends the next request a quit and resume of the file would", async () => {
+        const file = saved(dir, "rw-live", [start("rw-live")]);
+        const live = await windowOn("rw-live");
+        for (const words of ["one", "two", "three"]) await live.session.send(words);
+        expect(live.session.rewind(2)).toBe("done");
+        const r = readTranscript(file, sessionPaths(dir, "rw-live").pictures);
+        if ("problem" in r) throw new Error(r.problem);
+        expect([live.session.messages, live.session.prompts, live.session.numbers]).toEqual([r.messages, r.prompts, r.numbers]);
+        expect(live.session.prompts).toEqual(["one"]);
+        // Quit, and the file resumed in a new window.
+        live.o.release();
+        const again = await windowOn("rw-live");
+        await again.session.send("four");
+        await live.session.send("four");
+        expect(live.seen.at(-1)).toEqual(again.seen.at(-1));
+        expect(live.seen.at(-1)!.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+      });
+
+      // Assumption 18: the window's prompt goes inside the one line, and no system line follows it.
+      it("puts the window's prompt inside the one line when the conversation left was under another setup, as a fresh resume then reads it", async () => {
+        const file = saved(dir, "rw-box", [start("rw-box"), { ...message(prompt("one")), n: 1 }, message(said("Done."))]);
+        const box = { setup: LIVE_OFF, full: "Box prompt." };
+        const live = await windowOn("rw-box", box);
+        expect(lines(file).at(-1)).toMatchObject({ t: "system", system: "Box prompt." }); // the resume's
+        await live.session.send("two");
+        await live.session.send("three");
+        // To a prompt typed after the resume: the box's prompt is already the conversation's.
+        let before = lines(file).length;
+        expect(live.session.rewind(3)).toBe("done");
+        expect(lines(file).slice(before)).toEqual([{ t: "rewound", at: expect.any(String), n: 3 }]);
+        // To one before it: the line holds the window's prompt and setup.
+        before = lines(file).length;
+        expect(live.session.rewind(1)).toBe("done");
+        expect(lines(file).slice(before)).toEqual([{ t: "rewound", at: expect.any(String), n: 1, system: "Box prompt.", setup: LIVE_OFF }]);
+        expect([live.session.system, live.session.messages]).toEqual(["Box prompt.", []]);
+        live.o.release();
+        const again = open("rw-box", { prompt: box });
+        expect(again.conversation.system).toBe(live.session.system);
+        expect(lines(file)).toHaveLength(before + 1); // the resume wrote no system line
+      });
+
+      // Q14's line holds the reader's own reason, not its whole sentence; a problem worded otherwise is given whole
+      // (step 5's review).
+      it("gives the reason a file could not be read back for, or the whole problem when it names none", () => {
+        const file = path.join(dir, "rw-broken.jsonl");
+        writeFileSync(file, "not a start line\n");
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED);
+        expect(w.reread(new Transcript(file, sessionPaths(dir, "rw-broken").pictures))).toEqual({ reason: "its first line is missing or damaged" });
+        const odd = "C:\\Program Files (x86)\\s.jsonl";
+        expect(unreadReason(`${odd} could not be read as a session (EBUSY: resource busy or locked, open '${odd}').`)).toBe(
+          `EBUSY: resource busy or locked, open '${odd}'`,
+        );
+        expect(unreadReason("The disk went away.")).toBe("The disk went away.");
+      });
+    });
+
+    // Release 9 plan, step 15 (Q17 (a)): a combined restore cut off before its rewound line is said once, at the next
+    // opening, apart from the opened session's ordinary lines, and marked said by `shown`.
+    describe("an interrupted restore", () => {
+      // The window's session as cli.tsx makes it, over a project of its own holding a.txt and b.txt, its file copies
+      // taken in "off"; each of its two prompts has the lead write both files.
+      const twoPrompts = async (id: string) => {
+        const file = saved(dir, id, [start(id)]);
+        const o = open(id);
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED, o);
+        const ctx = await tempContext();
+        const [a, b] = ["a.txt", "b.txt"].map((f) => path.join(ctx.root, f)) as [string, string];
+        writeFileSync(a, "a0");
+        writeFileSync(b, "b0");
+        const writes = (k: number) => [
+          callTool(`a${k}`, "write_file", { path: "a.txt", content: `a${k}` }),
+          callTool(`b${k}`, "write_file", { path: "b.txt", content: `b${k}` }),
+          reply("done"),
+        ];
+        const session = new Session({ lead: new FakeProvider("a", [...writes(1), ...writes(2)]), tools: [writeFileTool], system: o.conversation.system,
+          ctx, bus: new Bus(), rewinding: w, copies: "off", checkpoints: new Checkpoints(ctx.workspace, "off") });
+        session.load(o.conversation);
+        await session.send("one");
+        await session.send("two");
+        return { file, o, w, session, a, b, real: [realpathSync.native(a), realpathSync.native(b)] as [string, string] };
+      };
+      // Restore code and conversation to before prompt 2, the run stopped after the first of the two files, as a crash
+      // stops it; then the restoring line it left, and the notice an opening says for it.
+      const interrupted = async (c: Awaited<ReturnType<typeof twoPrompts>>) => {
+        const crash = { between: () => Promise.reject(new Error("the power went")) };
+        await expect(c.session.restoreBoth(2, async () => true, undefined, crash)).rejects.toThrow("the power went");
+        const line = lines(c.file).find((l) => l.t === "restoring") as { id: string; folder: string };
+        return { ...line, notice: REWIND_WORDS.interrupted(2, c.real, line.folder) };
+      };
+
+      it("names both files and the restore's own folder at the next opening, apart from its lines, which does not rewind; the folder holds the first file's safety copy", async () => {
+        const c = await twoPrompts("ir-one");
+        const r = await interrupted(c);
+        expect([readFileSync(c.a, "utf8"), readFileSync(c.b, "utf8")]).toEqual(["a1", "b2"]);
+        c.o.release();
+        const again = open("ir-one");
+        expect(r.folder).toBe(path.join(dir, "ir-one", RESTORES, r.id));
+        expect(again.interrupted).toEqual([r.notice]);
+        expect(again.lines.map((l) => l.text)).toEqual(["Resumed: one."]);
+        expect(again.conversation.prompts).toEqual(["one", "two"]);
+        expect(readFileSync(path.join(r.folder, "1"), "utf8")).toBe("a2");
+        expect(read(path.join(r.folder, "files.jsonl"))).toContain(JSON.stringify(c.real[0]));
+      });
+
+      it("says it at the next opening until it is shown, then not again, and a conversation-only rewind after it does not silence it", async () => {
+        const c = await twoPrompts("ir-once");
+        const r = await interrupted(c);
+        expect(c.session.rewind(1)).toBe("done");
+        c.o.release();
+        open("ir-once").release(); // opened, but not shown
+        const first = open("ir-once");
+        expect(first.interrupted).toEqual([r.notice]);
+        first.shown();
+        expect(lines(c.file).at(-1)).toEqual({ t: "restore-reported", at: expect.any(String), id: r.id });
+        first.release();
+        expect(open("ir-once").interrupted).toEqual([]);
+      });
+
+      it("says it once in a --fork-session copy made after it, naming the original session's folder, the original still saying it", async () => {
+        const c = await twoPrompts("ir-fork");
+        const r = await interrupted(c);
+        c.o.release();
+        const fork = open("ir-fork", { fork: true });
+        expect(fork.interrupted).toEqual([r.notice]);
+        fork.shown();
+        fork.release();
+        expect(open(fork.conversation.id).interrupted).toEqual([]);
+        expect(open("ir-fork").interrupted).toEqual([r.notice]);
+      });
+
+      it("gives /branch's copy the notice apart from its lines, and its shown writes the restore-reported line with no prompt sent and without lost()", async () => {
+        const c = await twoPrompts("ir-branch");
+        const r = await interrupted(c);
+        const copy = c.w.branch("ir-branch", "fake:a", "side");
+        if ("problem" in copy) throw new Error(copy.problem);
+        onTestFinished(copy.release);
+        expect(copy.interrupted).toEqual([r.notice]);
+        expect(copy.lines.map((l) => l.text)).not.toContain(r.notice);
+        const lost = vi.spyOn(c.w, "lost");
+        c.w.switched(copy);
+        const before = lines(copy.conversation.transcript!.file);
+        copy.shown();
+        expect(lines(copy.conversation.transcript!.file)).toEqual([...before, { t: "restore-reported", at: expect.any(String), id: r.id }]);
+        expect(lost).not.toHaveBeenCalled();
+        expect(lines(c.file).some((l) => l.t === "restore-reported")).toBe(false); // the original's is its own
+      });
+
+      // Release 9 plan, step 18's review (the user's choice): a --fork-session copy, or /branch's, tidies the
+      // original's leftovers in this place too, as its notice names the original's restore; a session opened as it is,
+      // its own.
+      it("clears the original's leftovers in this place too for a copy given the original, and only its own otherwise", async () => {
+        const ctx = await tempContext();
+        const staged = path.join(ctx.root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+        const folder = path.join(dir, "ir-tidy", RESTORES, "r1");
+        const flight = path.join(folder, "in-flight.jsonl");
+        const restoring = { t: "restoring", at, id: "r1", n: 2, files: [path.join(ctx.root, "a.txt")], folder };
+        saved(dir, "ir-tidy", [start("ir-tidy"), message(prompt("one")), message(said("Done.")), message(prompt("two")), restoring]);
+        writeFileSync(staged, "new");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+        const ends = () => readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t);
+        const fork = open("ir-tidy", { fork: true });
+        expect(fork.interrupted).toHaveLength(1);
+        // Not given the original: the copy's own folder only, which holds no restores.
+        await tidyOpened(fork, { dir, place: "off", workspace: ctx.workspace })!.ended;
+        expect([existsSync(staged), ends()]).toEqual([true, ["start"]]);
+        // Another place's record is not this one's.
+        await tidyOpened(fork, { dir, place: "live", workspace: ctx.workspace, original: "ir-tidy" })!.ended;
+        expect([existsSync(staged), ends()]).toEqual([true, ["start"]]);
+        await tidyOpened(fork, { dir, place: "off", workspace: ctx.workspace, original: "ir-tidy" })!.ended;
+        expect([existsSync(staged), ends()]).toEqual([false, ["start", "end"]]);
+        // No notice, no clean-up.
+        fork.shown();
+        fork.release();
+        expect(tidyOpened(open(fork.conversation.id), { dir, place: "off", workspace: ctx.workspace, original: "ir-tidy" })).toBeUndefined();
+      });
+
+      // An interrupted restore of `id`'s with a swap in flight in "off", its staged leftover in a project of its own,
+      // and a copy of it, as --fork-session makes one.
+      const forked = async (id: string) => {
+        const ctx = await tempContext();
+        const staged = path.join(ctx.root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+        const folder = path.join(dir, id, RESTORES, "r1");
+        const flight = path.join(folder, "in-flight.jsonl");
+        const restoring = { t: "restoring", at, id: "r1", n: 2, files: [path.join(ctx.root, "a.txt")], folder };
+        saved(dir, id, [start(id), message(prompt("one")), message(said("Done.")), message(prompt("two")), restoring]);
+        writeFileSync(staged, "new");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+        const ends = () => readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t);
+        return { ctx, staged, ends, fork: open(id, { fork: true }) };
+      };
+
+      // Step 18's round 3 re-check (the user's choice): the launch's --fork-session copy holds no lock on the original,
+      // so it tidies the original only under the original's lock, and leaves it to a window that holds it.
+      it("tidies a --fork-session copy's original only under the original's lock, letting it go after, and not while another holds it", async () => {
+        const f = await forked("ir-locked");
+        const other = openSession(dir, "ir-locked")!; // another window's
+        await tidyOpened(f.fork, { dir, place: "off", workspace: f.ctx.workspace, original: "ir-locked", lock: true })!.ended;
+        expect([existsSync(f.staged), f.ends()]).toEqual([true, ["start"]]);
+        other.release();
+        await tidyOpened(f.fork, { dir, place: "off", workspace: f.ctx.workspace, original: "ir-locked", lock: true })!.ended;
+        expect([existsSync(f.staged), f.ends()]).toEqual([false, ["start", "end"]]);
+        const again = openSession(dir, "ir-locked"); // the tidy-up's lock let go
+        expect(again).not.toBeNull();
+        again!.release();
+      });
+
+      // Step 18's round 3 re-check (the user's choice): a folder already being tidied in this window is not tidied a
+      // second time at once; the running clean-up is reused.
+      it("reuses a clean-up of the same folder still running in this window, so one runs per record", async () => {
+        const f = await forked("ir-twice");
+        let unstaged = 0;
+        let go!: () => void;
+        const held = new Promise<void>((resolve) => (go = resolve));
+        const unstage = f.ctx.workspace.unstage.bind(f.ctx.workspace);
+        f.ctx.workspace.unstage = async (...args) => {
+          unstaged++;
+          await held;
+          return unstage(...args);
+        };
+        const running = new Map();
+        const o = { dir, place: "off", workspace: f.ctx.workspace, original: "ir-twice", running };
+        const first = tidyOpened(f.fork, o)!;
+        await vi.waitFor(() => expect(unstaged).toBe(1));
+        const second = tidyOpened(f.fork, o)!;
+        let done = false;
+        void second.ended.then(() => (done = true));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect([unstaged, done]).toEqual([1, false]); // the second waits for the first's, starting none
+        go();
+        await Promise.all([first.ended, second.ended]);
+        expect([unstaged, existsSync(f.staged), f.ends()]).toEqual([1, false, ["start", "end"]]);
+        expect(running.size).toBe(0); // each let go once it ended
+      });
+
+      // Q21 (a): a line that lost its line break was not saved.
+      it("gives no notice for a restoring line left without its line break, and gives one, with no rewind, for a rewound line so left", () => {
+        const restoring = { t: "restoring", at, id: "r1", n: 2, files: ["a.txt"], folder: "F1" };
+        const two = [start("ir-torn"), message(prompt("one")), message(said("Done.")), message(prompt("two")), message(said("Done."))];
+        const file = saved(dir, "ir-torn", two);
+        appendFileSync(file, JSON.stringify(restoring));
+        const torn = open("ir-torn");
+        expect(torn.interrupted).toEqual([]);
+        torn.release();
+        const kept = saved(dir, "ir-unrewound", [...two, restoring]);
+        appendFileSync(kept, JSON.stringify({ t: "rewound", at, n: 2, id: "r1" }));
+        const unrewound = open("ir-unrewound");
+        expect(unrewound.interrupted).toEqual([REWIND_WORDS.interrupted(2, ["a.txt"], "F1")]);
+        expect(unrewound.conversation.prompts).toEqual(["one", "two"]);
+      });
+    });
+
     // System prompt plan, Task 7: a resumed conversation's first request, by a lead session as cli.tsx makes it, given
     // the launch's setup `now` and today's date; the notes it sent.
     const TODAY = "2026-11-17";
@@ -1654,6 +2020,26 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       again.release();
       // Told once sent: the note's message is saved, as the session wrote it through the conversation's transcript.
       expect(await sendAfter(open("moved", { prompt: inBox }), LIVE_ON)).toEqual([]);
+    });
+
+    // Release 9 plan, step 6's review, fix 3 (the user's choice (a)): a summarized line that takes away the setup note sent
+    // after a resume under another setup counts it as not told, so the next request sends it again; the conversation a
+    // rewind or Summarize takes in place (reread) and a fresh resume agree.
+    it("sends the setup note again once a summary takes away the one sent after a resume under another setup", async () => {
+      const file = savedOn("moved-summed", OFF);
+      const first = open("moved-summed", { prompt: inBox });
+      expect(await sendAfter(first, LIVE_ON)).toEqual([setupNote(OFF, LIVE_ON, host)]);
+      first.release();
+      const summary: Message = { role: "user", parts: [{ type: "text", text: "the summary" }] };
+      appendFileSync(file, `${JSON.stringify({ t: "summarized", at, side: "from", n: 2, message: summary })}\n`);
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, inBox);
+      const live = w.reread(new Transcript(file, sessionPaths(dir, "moved-summed").pictures));
+      if ("reason" in live) throw new Error(live.reason);
+      const again = open("moved-summed", { prompt: inBox });
+      expect(lines(file).filter((l) => l.t === "system")).toHaveLength(1);
+      expect([live.messages, live.system, live.told]).toEqual([again.conversation.messages, again.conversation.system, again.conversation.told]);
+      expect(again.conversation.told?.setup).toEqual(OFF);
+      expect(await sendAfter(again, LIVE_ON)).toEqual([setupNote(OFF, LIVE_ON, host)]);
     });
 
     it("sends no setup note to a conversation resumed under its first setup again", async () => {
@@ -2026,6 +2412,24 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect(copy.conversation.messages).toEqual([prompt("one"), said("Done.")]);
       expect(lines(copy.conversation.transcript!.file).at(-1)).toMatchObject({ t: "name", name: "side" });
       expect(read(file)).toBe(talk("w3", "one").map((l) => `${JSON.stringify(l)}\n`).join(""));
+    });
+
+    // Release 9 plan, step 8: /branch's copy leaves the file copies out and says so in a line of its own, before its name.
+    it("branches a copy without the file copies, the safety copies or the copies-incomplete file, with a copies-incomplete line", () => {
+      saved(dir, "w5", talk("w5", "one"));
+      const own = path.join(dir, "w5");
+      for (const folder of ["pictures", "subagents", "checkpoints", path.join("restores", "r1")]) mkdirSync(path.join(own, folder), { recursive: true });
+      writeFileSync(path.join(own, "copies-incomplete"), "1");
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED);
+      const copy = w.branch("w5", "fake:a", "side");
+      if ("problem" in copy) throw new Error(copy.problem);
+      onTestFinished(copy.release);
+      expect(readdirSync(path.join(dir, copy.conversation.id)).sort()).toEqual(["pictures", "subagents"]);
+      const file = copy.conversation.transcript!.file;
+      expect(lines(file).slice(3).map((l) => l.t)).toEqual(["copies-incomplete", "name"]);
+      const r = readTranscript(file, sessionPaths(dir, copy.conversation.id).pictures);
+      if ("problem" in r) throw new Error(r.problem);
+      expect(r.incomplete).toEqual([{ at: 3, branch: true }]);
     });
   });
 

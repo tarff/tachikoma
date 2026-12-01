@@ -1,4 +1,7 @@
+import { rmdirSync } from "node:fs";
+import path from "node:path";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
+import type { Skipped } from "../exec/local.js";
 import { HEAD_COMMAND, headCommand } from "../exec/log.js";
 import { type Combined, commandOf } from "../hooks/answer.js";
 import type { Event } from "../hooks/config.js";
@@ -15,15 +18,19 @@ import type { Turn as SavedTurn } from "../memory/saver.js";
 import type { Cache } from "../providers/pictures.js";
 import { canonicalName, type LastReply } from "../providers/switching.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
-import { InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
+import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
+import { type Checkpoints, type Kept, LIST } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
 import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
+import { begin, check, liveBoxStopped, type Outcome, putBack, restoreCode as putCodeBack, type RestoreHooks, type Restored } from "./restore.js";
+import { REWIND_WORDS } from "./rewindWords.js";
+import { CHECKPOINTS } from "./sessions.js";
 import { dueNotes, isSetupNote, localDate, type Told, toldAfter } from "./setup.js";
-import { CANCELLED, fit, type Shortening, shorten, type When } from "./shorten.js";
+import { CANCELLED, fit, type Shortening, type Side, shorten, summarizePart, type When } from "./shorten.js";
 import type { Task } from "./tasks.js";
-import { CUT_OFF, type Transcript, type Unsaved } from "./transcript.js";
+import { CUT_OFF, pathsOf, readTranscript, type Transcript, type Unsaved } from "./transcript.js";
 import {
   type CompletionRequest,
   errorText,
@@ -41,6 +48,7 @@ import {
   type ToolResult,
   type ToolSpec,
   type Turn,
+  type Usage,
 } from "./types.js";
 
 // Why /lead could not shorten the conversation when its transcript is not saved, for its refusal's line (release 8a
@@ -180,6 +188,37 @@ interface Round {
   pictures: Image[];
 }
 
+// A history and what each of its replies was made under (types.ts, madeUnder), for a request made with it (#req).
+interface History {
+  messages: Message[];
+  under: (m: Message) => string | undefined;
+}
+
+// A Summarize choice's outcome (release 9 plan, step 7): its summary, for Ctrl+O; or why nothing changed, `through` when
+// the split went through an earlier summary, so the window adds its /compact sentence; or, as a rewind's, "unsaved" (the
+// saving line said) or "unreadable" (Q14's line said).
+export type Summarized = { summary: string } | { problem: string; through: boolean } | "unsaved" | "unreadable";
+
+// Restore code and conversation's outcome (release 9 plan, step 15): Restore code's when nothing was done (a refusal,
+// the box stopped, a no) or the file could not be read; "unsaved" when the restoring line could not be saved, or saving
+// had stopped, so nothing was restored; else the files' answer and the conversation's, as a rewind's: "unsaved" (the
+// files put back, the conversation as it was) or "unreadable" (Q14's line said).
+export type Both =
+  | Exclude<Outcome, { kind: "done" }>
+  | { kind: "unread"; problem: string }
+  | { kind: "unsaved" }
+  | ({ kind: "done"; conversation: "done" | "unsaved" | "unreadable" } & Restored);
+
+// What /rewind lists (release 9 plan, step 17; the user's choice Q-A (a)): the conversation's prompts as its file reads
+// them, oldest first, each with its number, its words and how many files the lead changed from it on; and the store's
+// view as it was read, for whether code can be restored (step 19), with the place it works in, which the window names
+// in the "another place" line (step 19). None with no store of copies, each count 0 then.
+export interface Rewindable {
+  prompts: { n: number; words: string; files: number }[];
+  kept?: Kept;
+  place?: string;
+}
+
 // A lead switch's PostModelSwitch hooks (Session.#switched; release 8e plan, step 14): `answered` once they have, and
 // `done` then, their text for the model and when they finished.
 interface Switched {
@@ -214,6 +253,19 @@ export interface SessionOptions {
   // A subagent's session: the text it is sent is its brief, which the lead wrote, not the user's own words, so it is not
   // kept as a prompt (release 7 plan, choice 6).
   subagent?: boolean;
+  // The place the lead's file copies are being taken in, marked on each typed prompt's line; none, none are (release 9
+  // plan, step 3; step 12 gives it). A subagent's session marks nothing.
+  copies?: string;
+  // The window's store of the lead's file copies, taken in the place `copies` names (release 9 plan, step 12; Q2 (a)):
+  // write_file and edit_file take a copy through it before each write, under the latest typed prompt (assumption 9),
+  // told the session's own folder at each call. None in -p (Q7 (a)) or with fileCheckpointingEnabled false; a
+  // subagent's session takes none, nor one with no transcript, which has no folder.
+  checkpoints?: Checkpoints;
+  // The launch's clean-up of an interrupted restore's leftovers (cli.tsx), which Restore code waits for before its own,
+  // as two clean-ups of one record at once can fail inside (release 9 plan, step 15's review, the user's choice):
+  // `ended` once it has, and `stop`, which Esc during the wait calls, as a box call in it can hang (step 15's re-check,
+  // the user's choice (a)).
+  leftovers?: { ended: Promise<void>; stop: () => void };
   // The user's hooks (release 8b plan, Task 6): the window's, or a subagent's from hooks.for. `paths` turns a tool's paths
   // into the ones hooks are sent and back (hooks/tools.ts, pathsFor): the launch's, from the project's real root and the
   // sandbox's mode, as ctx.root is the box's /work there; without it, ctx.root's on the host.
@@ -234,8 +286,18 @@ export interface SessionOptions {
   setup?: { now: () => Setup; today: () => string; root: string; platform: NodeJS.Platform };
   // The lead's saver of turns (8d plan, step 22), given whenever memory is not switched off: each typed turn's end is
   // written as a boundary line and the turn handed to it, never waited on; `send` starts sending the turns not yet
-  // saved, before a shortening. A subagent's session saves nothing.
-  memory?: { hand(turn: SavedTurn): void; send(): void };
+  // saved, before a shortening; `drop` takes out a rewind's turns not yet being saved (release 9 plan, step 5; Q15 (a)).
+  // A subagent's session saves nothing.
+  memory?: { hand(turn: SavedTurn): void; send(): void; drop?(session: string, turns: readonly number[]): void };
+  // The window's two reads of the session's file for a rewind (release 9 plan, step 5; clilib.ts, WindowSessions), each
+  // given the session's own transcript and writing nothing: before the rewound line, the window's system prompt and
+  // setup to go inside it, when the conversation rewound to before prompt `n` would be under another (assumption 18);
+  // after it, the conversation the file reads back, as a resume builds it, or why it could not be read. The window's
+  // session's alone, the only one that rewinds.
+  rewinding?: {
+    rewindPrompt(t: Transcript, n: number): { system: string; setup: Setup } | undefined;
+    reread(t: Transcript): Conversation | { reason: string };
+  };
   // The note from long-term memory in front of the first message after a launch, /clear or a shortening (8d plan, step
   // 24): memory, whose palace is searched while it is on (step 21), the project's room (step 16), and each search's
   // time limit, the caller's. The lead's alone.
@@ -271,6 +333,7 @@ export interface Conversation {
   system: string;
   transcript?: Transcript;
   prompts: string[];
+  numbers?: number[]; // each prompt's number, beside `prompts`; 1, 2, 3 and on when absent (release 9 plan, step 3)
   calls: { name: string; input: unknown }[];
   nextPicture: number;
   nextTask: number;
@@ -279,7 +342,7 @@ export interface Conversation {
   asked?: string[]; // the calls the user was asked about, read back from the transcript (release 8c plan, Task 15)
   told?: Told; // what the model was told, for the notes (system prompt plan, Task 7); none, no notes
   unsaved?: Unsaved[]; // the turns its transcript shows not yet saved, for the saver (8d plan, step 22)
-  lastTurn?: number; // the highest turn number its transcript holds, 0 when absent (PR #26 review, finding 2)
+  lastTurn?: number; // the highest turn or prompt number its transcript holds, 0 when absent (PR #26 review, finding 2)
 }
 
 export class Session {
@@ -295,6 +358,8 @@ export class Session {
   // each picture as its marker, never the tool results or waiting text that also travel in user messages; and each call
   // of a reply that is run, in the reply's order, by name and input, never its result.
   readonly prompts: string[] = [];
+  // Each prompt's number, beside `prompts`: never handed out twice in a conversation's file (release 9 plan, step 3).
+  readonly numbers: number[] = [];
   readonly calls: { name: string; input: unknown }[] = [];
   // The calls of the conversation the user was asked about, by id, each saved as an asked line when its question opened,
   // so the window keeps their rows unfolded, live and once resumed (release 8c plan, Task 15). Refilled in place by a load.
@@ -353,10 +418,10 @@ export class Session {
   // The typed turn under way, for the saver (8d plan, step 22; Q4, Q5): its number, its typed words and the model's
   // text, gathered as each reply is stored, never read back from the history, which a shortening replaces.
   #turnNow: Unsaved | undefined;
-  // How far the loaded conversation's highest turn number is past its prompts read back, which a damaged line can make
-  // fewer than were numbered live, so a typed turn is numbered after every number its transcript holds and never takes
-  // a saved turn's label (PR #26 review, finding 2); 0 for a transcript without damage.
-  #skipped = 0;
+  // The highest prompt or turn number the conversation holds, so a typed prompt is numbered after every number its
+  // transcript holds, which a damaged line can put past its prompts read back, and never takes a saved turn's label (PR
+  // #26 review, finding 2; release 9 plan, step 3).
+  #lastNumber = 0;
   // Whether the next typed message is the first of a launch's or /clear's new conversation, or the first after a
   // shortening, which the note from long-term memory goes in front of once memory is on (8d plan, step 24; Q9).
   #recallDue = false;
@@ -373,8 +438,22 @@ export class Session {
   // null with no rate yet; undefined when that makeRoom shortened nothing. /lead's PostModelSwitch context_tokens after a
   // cut (release 8e plan, step 14's review; the user's choice).
   #keptSize: number | null | undefined;
+  // Q14's line, once a rewind's saved line could not be read back: every later prompt and rewind is refused with it, the
+  // conversation kept for the screen (release 9 plan, step 5; Q14 (a)).
+  #unreadable: string | undefined;
+  // The lead's file copies (release 9 plan, step 12), each set keyed by the session's folder and the prompt's number:
+  // the prompts whose gap in the copies is already recorded, by the marker line or the marker file; those whose "list
+  // could not be written" line was said; and, with the file's key, each copy whose "could not be kept" line was said.
+  #gaps = new Set<string>();
+  #listSaid = new Set<string>();
+  #copySaid = new Set<string>();
+  // The clean-ups of an interrupted restore's leftovers, which Restore code waits for: the launch's (SessionOptions),
+  // and each the window's /resume or /branch started for a session it opened (release 9 plan, step 18: the user's
+  // answer); one handed over later replaces none (step 18's review, the user's choice).
+  #leftovers: NonNullable<SessionOptions["leftovers"]>[] = [];
 
   constructor(private readonly opts: SessionOptions) {
+    if (opts.leftovers) this.addLeftovers(opts.leftovers);
     this.#lead = opts.lead;
     this.#fallback = opts.fallback;
     this.id = opts.id ?? "";
@@ -415,6 +494,18 @@ export class Session {
     return this.#keptSize;
   }
 
+  // The latest typed prompt's number, none before the first (release 9 plan, step 3).
+  get latestPrompt(): number | undefined {
+    return this.numbers.at(-1);
+  }
+
+  // A clean-up the window's /resume or /branch started for the session it opened, handed over as the launch hands its
+  // own (release 9 plan, step 18: the user's answer), kept beside the others (step 18's review, the user's choice). One
+  // that has ended stays, as the launch's always has: waiting for it costs nothing.
+  addLeftovers(leftovers: NonNullable<SessionOptions["leftovers"]>): void {
+    this.#leftovers.push(leftovers);
+  }
+
   // `switched`: the switch's fields, which a caller that switched the lead hands in, worked out before the change, so
   // PostModelSwitch fires, not waited for, matched as PreModelSwitch is: on the new model's canonical name, every hook
   // running for a model with none (release 8e plan, step 14; Q12). Without them nothing fires, as the lead is also set
@@ -444,15 +535,14 @@ export class Session {
     // A turn running would go on adding its messages and results to the conversation loaded.
     if (this.#running) throw new Error("A turn is already running");
     this.id = c.id;
-    this.system = c.system;
-    if (c.transcript !== this.#transcript) this.#saidFailed = false;
+    // Another conversation's file: its saving line is said afresh, and Q14's block, which holds for the conversation
+    // whose rewind could not be read back, goes (Codex round 1, point 2, the user's choice).
+    if (c.transcript !== this.#transcript) {
+      this.#saidFailed = false;
+      this.#unreadable = undefined;
+    }
     this.#transcript = c.transcript;
-    this.messages.splice(0, this.messages.length, ...c.messages);
-    this.#told = c.told;
-    this.prompts.splice(0, this.prompts.length, ...c.prompts);
-    this.#skipped = Math.max(0, (c.lastTurn ?? 0) - c.prompts.length);
-    this.asked.clear();
-    for (const id of c.asked ?? []) this.asked.add(id);
+    this.#refill(c);
     this.#hookText.splice(0); // the last conversation's hook text, not yet sent, is not this one's (Task 6's code review)
     this.#nextText.splice(0); // nor is the text waiting for its next request: SessionStart fires after the load (Task 10)
     this.#stopStarting(); // nor the text of SessionStart's hooks still running for it, which are stopped (Task 10's code review)
@@ -469,15 +559,10 @@ export class Session {
     // Nor the last switch's PostModelSwitch text, sent or still to come, which belongs to the conversation the switch was
     // made in, /branch's copy too (release 8e plan, step 14).
     this.#switched = undefined;
-    this.calls.splice(0, this.calls.length, ...c.calls);
     // Its MCP tools loaded through tool_search, so a resume and /branch keep them and /clear starts with none (release 8c
     // plan, choice 41).
     this.opts.mcp?.loaded.clear();
     for (const name of c.loaded ?? []) this.opts.mcp?.loaded.add(name);
-    // Its replies that kept their thinking were made under the tools it was last saved under (Task 6b's quality review).
-    const tools = c.tools ?? this.#own();
-    this.#savedTools = madeUnder("", tools);
-    for (const m of c.messages) if (m.role === "assistant") this.#under.set(m, madeUnder(c.system, tools));
     // Its copies are keyed by picture number, so kept they would send the last conversation's picture 1 for this one's.
     this.#shrunk.clear();
     this.#sizes = new Sizes();
@@ -487,6 +572,26 @@ export class Session {
     this.#saving(); // a write made before the load, such as launch's start line or mend
     // The turns its transcript shows not yet saved go to the saver (8d plan, step 22).
     for (const turn of c.unsaved ?? []) this.#hand(turn);
+  }
+
+  // The part of a load that refills the conversation itself, which a rewind uses alone to take the conversation its file
+  // reads back in place (release 9 plan, step 5): its messages, prompts and their numbers, calls, system prompt, what
+  // the model was told, the calls asked about, each reply's "made under" mark, and the next prompt number.
+  #refill(c: Conversation): void {
+    this.system = c.system;
+    this.messages.splice(0, this.messages.length, ...c.messages);
+    this.#told = c.told;
+    this.prompts.splice(0, this.prompts.length, ...c.prompts);
+    this.numbers.splice(0, this.numbers.length, ...(c.numbers ?? c.prompts.map((_, i) => i + 1)));
+    this.#lastNumber = c.lastTurn ?? 0;
+    for (const n of this.numbers) if (n > this.#lastNumber) this.#lastNumber = n; // a loop, as a spread can pass Node's limit
+    this.asked.clear();
+    for (const id of c.asked ?? []) this.asked.add(id);
+    this.calls.splice(0, this.calls.length, ...c.calls);
+    // Its replies that kept their thinking were made under the tools it was last saved under (Task 6b's quality review).
+    const tools = c.tools ?? this.#own();
+    this.#savedTools = madeUnder("", tools);
+    for (const m of c.messages) if (m.role === "assistant") this.#under.set(m, madeUnder(c.system, tools));
   }
 
   // The system prompt built afresh, for /clear and a shortening (release 8a plan, Task 7; system prompt plan, Task 8):
@@ -630,6 +735,9 @@ export class Session {
       const over = await this.#over(lead, then, signal);
       if (over === undefined) return CANCELLED;
       if (!over) return;
+      // A shortening after a rewind's saved line that could not be read back, as /compact's (Q14 (a); release 9 plan, step
+      // 5's review, the user's choice), so the switch is not made, as when a shortening cannot be made.
+      if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
       // SessionStart compact's model is `next`, the lead that reads its text once the switch is made (Task 11's code review).
       const r = await this.#shorten(lead, "between", then, signal, undefined, undefined, next.id);
       // The kept request's size as its fit check worked it out (fit.ts, fits): the same request, the new prompt, the one
@@ -647,6 +755,9 @@ export class Session {
   async compact(focus: string, signal?: AbortSignal): Promise<string | undefined> {
     // As makeRoom: a turn running would go on with the history shortened under it.
     if (this.#running) throw new Error("A turn is already running");
+    // After a rewind's saved line that could not be read back, the history here is not the file's (Q14 (a); release 9
+    // plan, step 5's review, the user's choice).
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
     this.#running = true;
     try {
       this.#offer();
@@ -659,6 +770,263 @@ export class Session {
     } finally {
       this.#running = false;
     }
+  }
+
+  // Restore conversation: the conversation rewound to before prompt `n` (release 9 design, "Restore conversation"; plan,
+  // step 5), between turns, as /compact is, holding the session busy while it works. One rewound line is written, the
+  // window's prompt inside it when the conversation rewound to would be under another (assumption 18), and the
+  // conversation the file then reads back taken in place, the rest of the session kept; no SessionEnd or SessionStart
+  // fires. "unsaved": saving had stopped, or the line could not be written, said in the saving line, and nothing changed
+  // (Q21 (a)); "unreadable": the line was saved but the file could not be read back, said in Q14's line, which refuses
+  // every later prompt and rewind, the conversation kept for the screen (Q14 (a)).
+  rewind(n: number): "done" | "unsaved" | "unreadable" {
+    if (this.#running) throw new Error("A turn is already running");
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
+    const reads = this.opts.rewinding;
+    if (!reads) throw new Error("Session.rewind needs the rewinding option");
+    this.#running = true;
+    try {
+      const t = this.#transcript;
+      if (!t || t.failed !== null) return "unsaved";
+      return this.#rewindTo(t, reads, n);
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  // The one rewound line to before prompt `n`, a combined restore's id and skipped files in it (release 9 plan, step
+  // 15), and the conversation the file then reads back taken in place (step 5).
+  #rewindTo(t: Transcript, reads: NonNullable<SessionOptions["rewinding"]>, n: number, restore: { id?: string; skipped?: string[] } = {}): "done" | "unsaved" | "unreadable" {
+    t.write({ t: "rewound", n, ...reads.rewindPrompt(t, n), ...restore });
+    // Saved only when the write returns with saving still going: whatever a failed write left in the file, a resume and
+    // a branch read it as not rewound, as the window is told here (transcript.ts, the cut-short mark).
+    if (t.failed !== null) {
+      this.#saving();
+      return "unsaved";
+    }
+    // The turns it took away, by their places among the prompts, which a launch after it never hands the saver again
+    // (Q15 (a)); a turn already being saved goes on (saver.ts).
+    const k = this.numbers.indexOf(n);
+    if (k >= 0) this.opts.memory?.drop?.(this.id, this.numbers.slice(k));
+    return this.#takeBack(t, reads);
+  }
+
+  // Restore code and conversation (release 9 design; plan, step 15; review point 8), between turns, holding the session
+  // busy while it works and while its question is open. Restore code's check and question come first, a no or a refusal
+  // changing nothing, and in live mode a box that stopped while the question was open doing nothing either (step 14's
+  // review). Then the restore's id and folder, and its restoring line, saved before any file is touched; one not saved
+  // restores nothing, its empty folder removed. Then the files, as Restore code puts them back; then the one rewound
+  // line, holding the same id and every file not put back, and the conversation taken in place by a rewind's rules. The
+  // conversation is rewound whatever happened to single files, a stop's included (step 13's review, the user's choice).
+  // A restore whose folder could not be made touches no file, so it writes no restoring line. `hooks`: restore.ts's, for
+  // the tests.
+  async restoreBoth(
+    n: number,
+    ask: (names: [string, ...string[]]) => Promise<boolean>,
+    signal?: AbortSignal,
+    hooks?: RestoreHooks,
+  ): Promise<Both> {
+    if (this.#running) throw new Error("A turn is already running");
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
+    const { rewinding: reads, checkpoints: store } = this.opts;
+    const t = this.#transcript;
+    if (!reads || !store || !t) throw new Error("Session.restoreBoth needs the rewinding option, the store of file copies and a saved session");
+    this.#running = true;
+    try {
+      if (!(await this.#cleaned(signal))) return { kind: "declined" };
+      if (t.failed !== null) return { kind: "unsaved" };
+      const read = readTranscript(t.file, t.pictures);
+      if ("problem" in read) return { kind: "unread", problem: read.problem };
+      const folder = path.dirname(pathsOf(t.file).pictures);
+      const { workspace } = this.opts.ctx;
+      const checked = await check(store, workspace, folder, read, n);
+      if ("refused" in checked) return { kind: "refused", refusal: checked.refused };
+      if ("boxStopped" in checked) return { kind: "boxStopped" };
+      const [first, ...rest] = checked.changed;
+      if (first !== undefined && !(await ask([first, ...rest]))) return { kind: "declined" };
+      if (liveBoxStopped(store, workspace)) return { kind: "boxStopped" };
+      const begun = begin(folder);
+      if (begun.failed === undefined) {
+        t.write({ t: "restoring", id: begun.id, n, files: checked.files.map((f) => f.path), folder: begun.folder });
+        if (t.failed !== null) {
+          try {
+            rmdirSync(begun.folder);
+          } catch {}
+          this.#saving();
+          return { kind: "unsaved" };
+        }
+      }
+      const restored = await putBack(store, workspace, folder, checked, begun, hooks, signal);
+      // Every file not known to be put back, those whose put-back lost its answer too (step 15's review, the user's
+      // choice).
+      const unknown = (restored.unknown ?? []).map((f) => f.path);
+      const skipped = [...restored.notPut.map((f) => f.path), ...restored.cannot, ...(restored.stopped ?? []), ...unknown];
+      const conversation = this.#rewindTo(t, reads, n, { id: begun.id, ...(skipped.length > 0 && { skipped }) });
+      return { kind: "done", ...restored, conversation };
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  // Restore code: the files the lead changed from prompt `n` on put back as they were before it (release 9 design;
+  // plan, step 13; restore.ts), between turns, as a rewind is, holding the session busy while it works and while its
+  // question is open. `ask` is the window's yes/no question, given the files not as the lead last left them. It writes nothing
+  // into the conversation file (assumption 5); whether code can be restored to `n` is judged on that file read afresh,
+  // and "unread" says why it could not be read. `signal` is the user's stop (Esc; step 13's review, the user's choice).
+  async restoreCode(
+    n: number,
+    ask: (names: [string, ...string[]]) => Promise<boolean>,
+    signal?: AbortSignal,
+  ): Promise<Outcome | { kind: "unread"; problem: string }> {
+    if (this.#running) throw new Error("A turn is already running");
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
+    const store = this.opts.checkpoints;
+    const t = this.#transcript;
+    if (!store || !t) throw new Error("Session.restoreCode needs the store of file copies and a saved session");
+    this.#running = true;
+    try {
+      if (!(await this.#cleaned(signal))) return { kind: "declined" };
+      const read = readTranscript(t.file, t.pictures);
+      if ("problem" in read) return { kind: "unread", problem: read.problem };
+      const folder = path.dirname(pathsOf(t.file).pictures);
+      return await putCodeBack({ store, workspace: this.opts.ctx.workspace, folder, read, n, ask, ...(signal && { signal }) });
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  // What /rewind lists (release 9 plan, step 17; the user's choice Q-A (a)): the conversation file read once, as Restore
+  // code reads it, and the store judged against it, writing nothing; or why the file could not be read.
+  rewindList(): Rewindable | { problem: string } {
+    const t = this.#transcript;
+    if (!t) throw new Error("Session.rewindList needs a saved session");
+    const read = readTranscript(t.file, t.pictures);
+    if ("problem" in read) return { problem: read.problem };
+    const store = this.opts.checkpoints;
+    const kept = store?.open(path.dirname(pathsOf(t.file).pictures), read);
+    return {
+      prompts: read.listed.map((p) => ({ n: p.n, words: p.words, files: kept?.count(p.n) ?? 0 })),
+      ...(store && kept && { kept, place: store.place }),
+    };
+  }
+
+  // The launch's clean-up of an interrupted restore waited for before a restore's own (step 15's review), or the user's
+  // stop, whichever comes first: false when the stop came first, which stops the clean-up too, so a box call in it that
+  // hangs ends and the next restore need not wait on it again. Nothing has been done then, as after a no, so the
+  // restore answers "declined" (step 15's re-check, the user's choice (a)). Every clean-up handed over is waited for,
+  // and a stop stops every one (step 18's review, the user's choice).
+  #cleaned(signal: AbortSignal | undefined): Promise<boolean> {
+    const running = [...this.#leftovers];
+    if (!running.length) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const stop = () => {
+        for (const l of running) l.stop();
+        resolve(false);
+      };
+      if (signal?.aborted) return stop();
+      signal?.addEventListener("abort", stop, { once: true });
+      void Promise.all(running.map((l) => l.ended)).then(() => {
+        signal?.removeEventListener("abort", stop);
+        resolve(true);
+      });
+    });
+  }
+
+  // Summarize from here, Summarize up to here (release 9 design; plan, step 7; Q8 (a)): one side of prompt `n` summarised
+  // between turns, as /compact is, holding the session busy while it works, the conversation split by the reader's rule
+  // (Read.splitAt; review point 10) on its file read afresh. Only the memory save, PreCompact and PostCompact go with it,
+  // their trigger "manual", PreCompact's block changing nothing and its text joining the instructions, as at /compact: no
+  // fresh system prompt, SessionStart, InstructionsLoaded or files section. The conversation it leaves is measured as the next request will send it (#req), and must fit the lead's
+  // window, a size that cannot be told fitting (assumption 14); then its one summarized line is written and the
+  // conversation the file reads back taken in place, by a rewind's rules for a line not saved and one not read back
+  // (Q14 (a), Q21 (a)). The summary goes back to the caller, with no "shortened" event: the window says its own line
+  // (Q6 (b)). A stop changes nothing.
+  async summarize(n: number, side: Side, signal?: AbortSignal): Promise<Summarized> {
+    if (this.#running) throw new Error("A turn is already running");
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
+    const reads = this.opts.rewinding;
+    if (!reads) throw new Error("Session.summarize needs the rewinding option");
+    this.#running = true;
+    try {
+      const t = this.#transcript;
+      if (!t || t.failed !== null) return "unsaved";
+      const read = readTranscript(t.file, t.pictures);
+      if ("problem" in read) return { problem: read.problem, through: false };
+      // Each part as the reader gives it back after the line, under this prompt and the tools the file was last saved
+      // under, which the read back marks every reply as made under (#refill); after "up to", the part kept is without its
+      // replies' own content (Q16 (a); assumption 17).
+      const split = read.splitAt(n, { tools: read.tools, system: this.system });
+      if (!split) throw new Error(`Session.summarize: prompt ${n} is not in this conversation`);
+      const { through } = split;
+      const plain = split.from.map(({ native: _, ...m }) => m);
+      const [part, kept] = side === "from" ? [split.from, split.before] : [split.before, plain];
+      const made = madeUnder(this.system, read.tools);
+      const under = (m: Message) => (m.role === "assistant" ? made : undefined);
+      this.#offer();
+      const lead = this.#lead;
+      const tools = this.#specs();
+      const window = await this.#window(lead, signal);
+      if (window === undefined) return { problem: CANCELLED, through };
+      for (const f of this.onShorten) f();
+      const { bus, hooks } = this.opts;
+      // Its plain text joins the summary's instructions, as at /compact (the step's review, the user's choice).
+      let instructions: string[] = [];
+      if (hooks) {
+        const c = await this.#aroundShortening(hooks, "PreCompact", { trigger: "manual", custom_instructions: null }, "manual", signal);
+        if (!c) return { problem: CANCELLED, through };
+        const reason = c.block?.trim();
+        if (reason !== undefined) return { problem: `a PreCompact hook blocked it${reason ? `: ${visible(reason, { tabs: true })}` : ""}`, through };
+        instructions = c.instructions;
+      }
+      const focus = instructions.filter(Boolean).join("\n\n");
+      // Its requests replay the part summarised, its replies' own content as the next request would send it.
+      const asking = {
+        lead,
+        system: this.system,
+        tools,
+        ...(signal ? { signal } : {}),
+        shrunk: this.#shrunk,
+        ...(this.#refusedPictures.has(lead.id) ? { refusedBy: lead.id } : {}),
+        ...(focus ? { focus } : {}),
+        onUsage: (u: { provider: string; usage: Usage; priceKnown?: boolean }) => bus.emit("usage", { ...u, summary: true }),
+      };
+      const r = await summarizePart(asking, this.#kept(tools, { messages: part, under }), kept, side, n);
+      if ("problem" in r) return { ...r, through };
+      let room: boolean | null = null;
+      try {
+        if (window !== null) room = await fits(lead, this.#req(lead, signal, { messages: r.messages, under }), this.#sizes, window);
+      } catch (err) {
+        if (signal?.aborted) return { problem: CANCELLED, through }; // fits() lets a stop through
+        throw err;
+      }
+      if (room === false) return { problem: REWIND_WORDS.tooBig, through };
+      if (hooks && !(await this.#aroundShortening(hooks, "PostCompact", { trigger: "manual", compact_summary: r.summary }, "manual", signal))) {
+        return { problem: CANCELLED, through };
+      }
+      t.write({ t: "summarized", side, n, message: r.message });
+      // Saved only when the write returns with saving still going, as a rewound line (Q21 (a)).
+      if (t.failed !== null) {
+        this.#saving();
+        return "unsaved";
+      }
+      return this.#takeBack(t, reads) === "done" ? { summary: r.summary } : "unreadable";
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  // After a rewound or summarized line was saved, the conversation the file reads back taken in place (release 9 plan,
+  // steps 5 and 7); "unreadable" when it cannot be read back, Q14's line said, which refuses every later prompt, rewind and
+  // summary (Q14 (a)).
+  #takeBack(t: Transcript, reads: NonNullable<SessionOptions["rewinding"]>): "done" | "unreadable" {
+    const c = reads.reread(t);
+    if ("reason" in c) {
+      this.#unreadable = REWIND_WORDS.unreadable(c.reason);
+      this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message: this.#unreadable, lead: this.#lead.id });
+      return "unreadable";
+    }
+    this.#refill(c);
+    return "done";
   }
 
   get fallback(): Provider | undefined {
@@ -681,6 +1049,8 @@ export class Session {
   async send(text: string | Part[], signal?: AbortSignal, supply?: Supply, sent?: number): Promise<Ended | void> {
     // Two turns at once would interleave their messages and tool results in the history.
     if (this.#running) throw new Error("A turn is already running");
+    // A rewind's saved line that could not be read back (Q14 (a)).
+    if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
     this.#running = true;
     this.#called = this.opts.lessonAsk && !this.opts.subagent ? [] : undefined;
     try {
@@ -806,11 +1176,16 @@ export class Session {
       this.#recallDue = due;
       return;
     }
-    if (words && !this.opts.subagent) this.prompts.push(words);
-    // A typed turn, numbered by its prompt's place among the session's prompts (Q4), for the saver (8d plan, step 22).
-    if (words && !this.opts.subagent && this.opts.memory) {
-      this.#turnNow = { n: this.prompts.length + this.#skipped, typed: words, texts: [] };
+    // A typed prompt of the lead's, numbered after every number its conversation holds, memory on or off, the number and
+    // the place file copies are taken in saved on its line (release 9 plan, step 3).
+    const copies = this.opts.copies;
+    const prompt = words && !this.opts.subagent ? { n: ++this.#lastNumber, ...(copies !== undefined && { copies }) } : undefined;
+    if (prompt) {
+      this.prompts.push(words);
+      this.numbers.push(prompt.n);
     }
+    // A typed turn, under its prompt's number (Q4), for the saver (8d plan, step 22).
+    if (prompt && this.opts.memory) this.#turnNow = { n: prompt.n, typed: words, texts: [] };
     const own: Part[] = [...typed, ...(supplied ?? []), ...prompted, ...this.#waiting()];
     if (!own.length) return;
     // The text waiting for the next request goes first (Task 8), taken so it goes into exactly one message, a switch's
@@ -818,7 +1193,7 @@ export class Session {
     const parts: Part[] = [...this.#hookParts(this.#nextText), ...this.#switchParts(by), ...recalled, ...own, ...this.#notes()];
     // The turn's request, kept for a shortening during the turn: after a first one it is no longer in the history.
     const asked: Message = { role: "user", parts };
-    this.#push(asked);
+    this.#push(asked, true, prompt);
 
     // Where the turn is, for a shortening: at its start until its first round of calls, during it after (release 8a
     // design, "How shortening works", step 4). `shortened`: this request was shortened for once, so a "too long" answer to
@@ -1180,12 +1555,14 @@ export class Session {
     }
   }
 
-  // The request the conversation makes now to `provider`, as it is sent, measured and counted.
-  #req(provider: Provider, signal?: AbortSignal): CompletionRequest {
+  // The request the conversation makes now to `provider`, as it is sent, measured and counted; with `history`, the one it
+  // would make with that history in place of its own, each reply made under what `history.under` gives (release 9 plan,
+  // step 7: a Summarize choice's fit check).
+  #req(provider: Provider, signal?: AbortSignal, history?: History): CompletionRequest {
     const tools = this.#specs();
     return {
       system: this.system,
-      messages: sentAll(this.#kept(tools)),
+      messages: sentAll(this.#kept(tools, history)),
       tools,
       signal,
       shrunk: this.#shrunk,
@@ -1201,9 +1578,9 @@ export class Session {
 
   // The history as a request under `tools` sends it: Anthropic's thinking only on the trailing run of replies made under
   // them and this system prompt (keepThinking).
-  #kept(tools: ToolSpec[]): Message[] {
+  #kept(tools: ToolSpec[], history: History = { messages: this.messages, under: (m) => this.#under.get(m) }): Message[] {
     const now = madeUnder(this.system, tools);
-    return keepThinking(this.messages, (m) => this.#under.get(m), now);
+    return keepThinking(history.messages, history.under, now);
   }
 
   // The MCP tools for the request about to be made, taken once for it (choice 9).
@@ -1477,7 +1854,8 @@ export class Session {
       if (signal.aborted) return stopped(NOT_RUN);
       started = Date.now();
       const running = (passed?: () => boolean) => void (called.running = () => !passed?.());
-      const ran = await tool.run(pre.input, { ...this.opts.ctx, gate: pre.gate, signal, ...report, running });
+      const changing = this.#changing();
+      const ran = await tool.run(pre.input, { ...this.opts.ctx, gate: pre.gate, signal, ...report, running, ...(changing && { changing }) });
       const before = round.pictures.length; // #pictured adds this call's at once, so those after `before` are its own
       text = typeof ran === "string" ? truncate(ran) : this.#pictured(ran, round);
       pictures = round.pictures.slice(before);
@@ -1530,6 +1908,72 @@ export class Session {
     const output = mcp ?? (c && "output" in c ? outputFrom(call.name, c.output) : null);
     if (output !== null) round.pictures = round.pictures.filter((p) => !pictures.includes(p));
     return [result(call, output === null ? text : truncate(output), false), "ok"];
+  }
+
+  // The lead's file copies around one write (release 9 plan, step 12): only with a store and a saved session, never a
+  // subagent's, under the latest typed prompt (assumption 9), none before the first.
+  #changing(): ToolContext["changing"] {
+    const store = this.opts.checkpoints;
+    const t = this.#transcript;
+    const n = this.latestPrompt;
+    if (!store || !t || this.opts.subagent || n === undefined) return undefined;
+    return (abs) => this.#change(store, t, n, abs);
+  }
+
+  // Before the write: the store's row and, for the file's first change under the prompt, its copy. A copy that could
+  // not be kept is said once per file and prompt, and the edit goes ahead; a row that could not be written is recorded
+  // elsewhere (#recorded), and only when no record could be kept anywhere is the write refused, with nothing kept (Q20
+  // (a)). After it: the fingerprint written, or the announcement taken back when the write never began, a row that
+  // fails then recorded as any is; a write that threw gets no row, leaving the fingerprint not known (assumption 16).
+  async #change(store: Checkpoints, t: Transcript, n: number, abs: string): Promise<Changing> {
+    const folder = path.dirname(pathsOf(t.file).pictures);
+    const a = await store.before(folder, n, abs);
+    const lost = this.#recorded(store, t, folder, n, a.unwritten);
+    if (lost !== undefined) {
+      if (a.unwritten === undefined) store.never(folder, a.change);
+      return { refused: REWIND_WORDS.noRecord(abs, lost), ended: () => {} };
+    }
+    const copy = JSON.stringify([folder, n, a.change.path]);
+    if (a.failed && !this.#copySaid.has(copy)) {
+      this.#copySaid.add(copy);
+      const why = "error" in a.failed ? a.failed.error : skipped(a.failed);
+      this.opts.bus.emit("error", { kind: "saving", attempted: abs, message: REWIND_WORDS.copyNotKept(abs, why), lead: this.#lead.id });
+    }
+    return {
+      ended: (how) => {
+        if (how === "threw") return;
+        const failed = how === "never" ? store.never(folder, a.change) : store.ended(folder, a.change, how.sha256);
+        if (failed !== null) this.#recorded(store, t, folder, n, failed);
+      },
+    };
+  }
+
+  // A gap in the file copies under prompt `n` recorded where it lasts (Q12 (a), Q20 (a)): a row that could not be
+  // written (`row`, its error), or any edit while saving has stopped, as a later launch can hand that prompt's number
+  // out again (assumption 7). Once per prompt: the marker line while the conversation file is saved, else the marker
+  // file, written afresh with the prompt's number. Each records its cause, the list's when a row failed, else saving's
+  // (step 12's review, the user's choice). A row's failure is said once per prompt, once recorded. Undefined when
+  // recorded or nothing needs it; else the marker file's error.
+  #recorded(store: Checkpoints, t: Transcript, folder: string, n: number, row: string | undefined): string | undefined {
+    if (row === undefined && t.failed === null) return undefined;
+    const key = JSON.stringify([folder, n]);
+    if (!this.#gaps.has(key)) {
+      if (t.failed === null) {
+        t.write({ t: "copies-incomplete", ...(row !== undefined && { reason: row }), cause: "list" });
+        this.#saving();
+      }
+      if (t.failed !== null) {
+        const failed = row === undefined ? store.mark(folder, n, t.failed, "unsaved") : store.mark(folder, n, row, "list");
+        if (failed !== null) return failed;
+      }
+      this.#gaps.add(key);
+    }
+    if (row !== undefined && !this.#listSaid.has(key)) {
+      this.#listSaid.add(key);
+      const list = path.join(folder, CHECKPOINTS, LIST);
+      this.opts.bus.emit("error", { kind: "saving", attempted: list, message: REWIND_WORDS.listNotWritten(row), lead: this.#lead.id });
+    }
+    return undefined;
   }
 
   // PostToolUse or PostToolUseFailure after a call that ran (release 8b plan, Task 7; design, "Tool hooks"), sent the input
@@ -1903,12 +2347,14 @@ export class Session {
 
   // The line is written before the event, so every message is on disk before anything else sees it (release 8a plan,
   // choice 4). A failed write stops saving and never the turn (transcript.ts).
-  // `tell`: false when the caller tells of it once the parts joined to it are in (the PostToolBatch round).
-  #push(message: Message, tell = true): void {
+  // `tell`: false when the caller tells of it once the parts joined to it are in (the PostToolBatch round). `prompt`: a
+  // typed prompt's number and place mark, for its line, written before the message, so a line torn after its start still
+  // shows its number to a resume (release 9 plan, step 3; the review's fix 3).
+  #push(message: Message, tell = true, prompt?: { n: number; copies?: string }): void {
     for (const p of message.parts) if (p.type === "image") this.#lastPicture = Math.max(this.#lastPicture, p.id);
     this.messages.push(message);
     if (this.#told) this.#told = toldAfter(this.#told, message.parts);
-    this.#transcript?.write({ t: "message", message });
+    this.#transcript?.write({ t: "message", ...prompt, message });
     if (tell) this.opts.bus.emit("message", message);
     this.#saving();
   }
@@ -1939,6 +2385,12 @@ export class Session {
     this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message, lead: this.#lead.id });
   }
 }
+
+// Why a copy out did nothing, for the "could not be kept" line (release 9 plan, step 12), in section 3's words for a
+// file skipped: a link on the way or at the file, something not a plain file, or the file at the path no longer the
+// one looked at, the three a copy out with nothing expected gives (exec/local.ts, copyOut).
+const skipped = (s: Skipped): string =>
+  s.why === "link" ? REWIND_WORDS.reasons.link : s.why === "other" ? REWIND_WORDS.reasons.notPlain : REWIND_WORDS.reasons.elsewhere;
 
 // The approved line for a shortening that failed (release 8a plan, "Lines this plan adds"); /compact's stop says it too.
 export const cannot = (reason: string) => `The conversation could not be shortened (${reason}); it is unchanged.`;

@@ -1,7 +1,7 @@
 # Tachikoma
 
-> **Work in progress.** Release 8e of 15 is done (the last of release 8's five parts), after 8d,
-> long-term memory and lessons learned from failures; the rest is being built.
+> **Work in progress.** Release 9 of 15 is done (rewinding), after 8e, the last of release 8's
+> five parts; the rest is being built.
 > Expect missing features and changes that break things, and don't rely on it for real work yet.
 
 Tachikoma is a coding-agent harness written from scratch in TypeScript. Any of several model
@@ -9,16 +9,17 @@ providers can lead a session. Later releases add handing work to other models an
 `codex` and `kimi` command-line tools, long-term memory, search of the codebase by meaning, and
 lessons learned from its own error log.
 
-This is release 8e of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
+This is release 9 of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
 subagents that read, with a to-do list and your instruction files; a full screen with its own
 scrolling and mouse selection; a settings file, keys you can move, and Claude Code's external
 editor, stash, pictures and vim mode; a Docker sandbox, auto mode (a second model judging
 actions) and a check on dangerous commands; saved sessions you can reopen, with a conversation
 too long for the model shortened into a summary; hooks, your own commands run at set moments
 of a session, in Claude Code's format; MCP servers, whose tools the model can use, set up as in
-Claude Code; and long-term memory, with lessons learned from failures. After 8c came background
-commands, shell commands that keep running while the model works, a new look for the screen, and
-replies drawn as markdown. The command is `tachi`.
+Claude Code; long-term memory, with lessons learned from failures; and rewinding, going back to an
+earlier prompt with the files put back as they were. After 8c came background commands, shell
+commands that keep running while the model works, a new look for the screen, and replies drawn as
+markdown. The command is `tachi`.
 So far it has been tested on Windows 11 only; release 14 adds testing on Linux and macOS.
 
 ## What it does
@@ -64,6 +65,10 @@ So far it has been tested on Windows 11 only; release 14 adds testing on Linux a
   Tachikoma's own. `tachi -c` reopens the newest and `tachi -r` lists them; in a session, `/resume`,
   `/clear`, `/branch` and `/rename` switch, start, copy and name them, and `/export` writes one out
   as text. See [Saved sessions](#saved-sessions).
+- **Rewinding** (release 9): Esc Esc on an empty prompt, or `/rewind`, lists the conversation's
+  prompts with Claude Code's six choices: go back to one with the conversation, the files the
+  lead's file tools changed, or both, or turn the part before or after it into a summary. See
+  [Rewinding](#rewinding).
 - **Long conversations are shortened** (release 8a): one that will not fit the model's window is
   summarised, instead of ending with an error; `/compact` does it now, and `/autocompact` at a size
   you choose. See [Shortening long conversations](#shortening-long-conversations).
@@ -223,7 +228,8 @@ In a session, `/lead <provider:model>` switches the lead model, `/lead` or `/mod
 models to pick from, `/login chatgpt` and `/logout chatgpt` sign in and out, `/clear`, `/resume`,
 `/branch` and `/rename` start, switch, copy and name [saved sessions](#saved-sessions), `/export`
 writes the conversation out, `/compact` and `/autocompact`
-[shorten it](#shortening-long-conversations), `/tasks` lists the subagents and background
+[shorten it](#shortening-long-conversations), `/rewind` (or Esc Esc on an empty prompt)
+[goes back to an earlier prompt](#rewinding), `/tasks` lists the subagents and background
 commands, `/hooks` lists the [hooks](#hooks) in force, `/mcp` lists the
 [MCP servers](#mcp-servers), `/memory` shows [long-term memory](#long-term-memory)'s state
 (`/memory setup` sets it up), `/lesson <text>` records a lesson, `/errors` summarises the
@@ -830,6 +836,176 @@ the earlier messages are in the transcript only.
 - **`/export` alone** copies the same text, as a selection is copied ([Full screen](#full-screen)):
   `Copied the conversation (<n> characters).`
 
+## Rewinding
+
+Esc Esc on an empty prompt, or `/rewind`, lists the prompts of the conversation as it now stands,
+to go back to one, as Claude Code's rewind menu does. `/undo` and `/checkpoint` are other names for
+it; only `/rewind` is in the `/` menu. Esc Esc with text in the prompt still clears it. In vim
+mode, Esc Esc works from NORMAL, and `/rewind` in every mode. The keys file's `command:<name>`
+cannot run `/rewind`.
+
+- **The list,** in the prompt's place under `Prompts in this conversation, oldest first:`, shows
+  each prompt's first line, oldest at the top, with the newest chosen. Under a prompt from which
+  the lead's file tools changed files, a grey count says how many, such as `2 files changed`.
+  Prompts folded into a summary, by `/compact`, a shortening or a Summarize choice, are listed;
+  prompts an earlier rewind took away are not. Up and Down move, Enter picks, and Esc or Ctrl-C
+  closes (`↑↓ move · Enter open · Esc close`). While it is open nothing typed or pasted reaches
+  the prompt box, and a prompt already queued goes once it closes.
+- **The six choices,** in Claude Code's words, take the list's place once a prompt is picked, and
+  Esc or Ctrl-C goes back to the prompts (`↑↓ move · Enter run · Esc back`):
+  1. `Restore code and conversation`: both go back to just before that prompt.
+  2. `Restore conversation`: the conversation goes back; the files stay as they are now.
+  3. `Restore code`: the files go back; the conversation stays.
+  4. `Summarize from here`: that prompt and everything after it become one summary; the earlier
+     part stays as it was.
+  5. `Summarize up to here`: everything before that prompt becomes one summary; that prompt and
+     what follows stay.
+  6. `Never mind`: changes nothing and says nothing.
+
+  The two code choices are offered only when the lead's file tools changed a file from that prompt
+  on and its file copies can be used here (see [Restore code](#restore-code)); when the copies
+  cannot be used, one line above the other choices says why.
+- **Afterwards,** after choices 1, 2, 4 and 5, the conversation is drawn again as it now stands,
+  with one grey line saying what was done, such as `Rewound the conversation and 3 files to before
+  prompt 7.` or `Summarized prompt 7 and everything after it (Ctrl+O shows the summary).` In full
+  screen it replaces what was shown; in classic screen it is printed below,
+  after `The conversation as it now stands:`. The tool calls Ctrl+O shows, the to-do list and the
+  context gauge start afresh, and auto mode's judge sees only the conversation as it now stands.
+  After choices 1, 2 and 4 the picked prompt goes back into the prompt box, with its pictures, to
+  edit and send again; after 3 and 5 the box stays empty.
+- **Prompt numbers:** prompts are numbered in the order typed, and a number is never used twice,
+  so after a rewind the next prompt gets a new number, and each prompt's file copies stay its own.
+- **When it waits:** typed during a turn, `/rewind` waits in the queue and opens the list when the
+  turn ends, as `/clear` and `/resume` do; Esc during a turn still only stops the turn, and that
+  Esc does not count as the first of two. While a subagent or a background command runs it is
+  refused: `/rewind waits until no subagent or command is running: <ids> still running. /tasks
+  stop stops them.` Before any prompt: `Nothing to rewind yet: this session has no prompt.` Once
+  saving has stopped: `/rewind needs this session saved, and saving it stopped.`
+- **`-p` runs** have no rewinding, and take no file copies.
+
+### Restore code
+
+Just before `write_file` or `edit_file` first changes a file under a prompt, Tachikoma keeps a
+copy of its exact bytes, or notes that it did not exist; after each of those writes it notes what
+the file then holds, by a fingerprint of its contents. Restore code to before prompt N puts each
+file the lead's file tools changed from prompt N on back as it was just before they first changed
+it from prompt N on, the changes of turns an earlier Restore conversation took away included. A
+file the lead made is deleted; a folder it made stays. Subagents change no file.
+
+- **Not tracked,** as in Claude Code: files that only a shell command, an MCP tool or a hook
+  changed, and a shell command's change to a file made in a turn before the lead's first edit of
+  it.
+- **Where the copies are kept:** in the session's own folder, in `<id>/checkpoints/` beside its
+  pictures, for the session's 100 most recent prompts (Claude Code's figure), counted whether or
+  not a prompt changed a file. An older prompt can still be rewound in the conversation, but not in
+  code: `Restore code is not offered for this prompt: file copies are kept for the 100 most recent
+  prompts.` Its copies are deleted the next time a copy is taken. There is no size limit; copies
+  stream from file to file, so no file is ever held whole in memory. The sweep after
+  `cleanupPeriodDays` deletes them with the session.
+- **Only where they were taken:** each prompt records where its copies are taken: your folder with
+  no sandbox, the box's live link, or that launch's copy, as each copy-mode launch makes a fresh
+  copy. Restore code to prompt N is offered only when every prompt from N on was typed where this
+  window works, for example: `Restore code is not offered for this prompt: some of its file copies
+  were taken in an earlier launch's copy (--sandbox copy), and this window works in this launch's
+  copy (--sandbox copy).` Nor is it offered when copies were not taken for every prompt from N on,
+  as for a `-p` run, a launch with the setting off, or a session saved before release 9: `Restore
+  code is not offered for this prompt: file copies were not being taken for all of it.`
+- **A file changed since the lead last wrote it,** by you, an editor, another program or the lead's
+  own shell command, is named in one question first: `These files changed since the lead last
+  wrote them: <names>. Restore anyway? [y/n]` No, or Esc, changes nothing. While it is up, keys
+  other than y, n and Esc are dropped.
+- **A safety copy:** before a file is replaced or deleted, its contents as they are now are kept in
+  the session's folder, in `<id>/restores/<restore id>/`, numbered 1, 2 and so on, with each one's
+  path in `files.jsonl` beside them, so a restore picked by mistake can be undone by hand. A file
+  whose safety copy cannot be saved is not touched.
+- **Checked again just before each write:** the file must still hold what the question saw, and
+  its path must still lead where it did, with no link, junction or other folder swapped in. A
+  link, a junction, something that is not a plain file, or a file with another name (a hard link)
+  is never written through or replaced. The old contents go into a new file beside it,
+  `<name>.tachikoma-restore.<pid>.<8 hex digits>.tmp`, which is then renamed into place in one
+  step, so a failed write never leaves a file cut short. A restored file keeps the permission bits
+  of the file it replaces; one put back where there is none gets the bits it had when copied.
+- **What it says:** `Put 3 files back as they were before prompt 7.` and `The files as they were
+  just now are kept in <folder>.` in grey; then, in red, each file not put back, `<file> was not
+  put back: <reason>.`, such as `it is a link` or `it changed while the question was open`; each
+  whose first copy failed, `<file> cannot be put back to before prompt 7: its copy could not be
+  kept.` (a later prompt's copy is never used in its place); and `<file> may or may not have been
+  put back: <error>.` when the sandbox lost its answer, which the next Restore code then asks about.
+- **Esc or Ctrl-C** stops it between files: each file is put back whole or left whole, and those
+  left are named: `Restore code was stopped before these files were put back: <names>.` Stopped
+  while it waits for an earlier clean-up (below), or by Ctrl-C at its question: `Restore code was
+  stopped; nothing was changed.`
+- **In copy mode** only the box's copy changes, and a line says so first: `Only the sandbox's copy
+  is changed. Changes already applied through the review stay in the folder; the review kept
+  backups in .tachikoma\backups.` In live link with the box stopped: `Restore code changed nothing:
+  the sandbox has stopped. Start Tachikoma again to restore code, or choose Restore conversation.`
+- **Restore code and conversation** saves a line naming the files before any is touched, puts the
+  files back, then rewinds the conversation, whatever happened to single files, a stop included. If
+  that first line cannot be saved: `Nothing was restored: this session is no longer being saved.`
+  If the files were put back and the conversation's line cannot be saved: `The files were put
+  back, but the conversation could not be rewound; it is as it was.` After a crash between files,
+  the next opening of the session says once, in grey: `A restore to before prompt 7 was
+  interrupted. These files may be partly put back: <names>. Their copies from just before are in
+  <folder>.` A branch or fork of it says it once too, naming the original's folder.
+- **Leftovers:** each new file is recorded before it is renamed into place, so one that a crash or
+  a stopped Docker leaves is removed at the next Restore code of that session in the same place.
+  After an interrupted Restore code and conversation, which leaves the notice above, it is also
+  removed when the session is next opened, by a launch, `-p`, `/resume` or
+  `/branch`. Restore code waits for such a clean-up, and Esc stops the wait. A file named
+  `<name>.tachikoma-restore.<pid>.<8 hex digits>.tmp` can also be deleted by hand.
+- **When a copy cannot be kept** at an edit, as on a full disk, the edit still goes ahead, with
+  `Rewinding cannot put <file> back to before this prompt: its copy could not be kept (<reason>).`
+  When the list of copies cannot be written, `Rewinding cannot restore code to this prompt or any
+  before it: the list of file copies could not be written (<reason>).`, and the same line shows
+  above the choices of that prompt and of any before it, in place of the code choices. Where saving
+  had stopped, it ends `the conversation could not be saved (<reason>).` instead, and for a damaged
+  record `the record of its file copies is damaged.` Only if Tachikoma cannot record anywhere that
+  a copy is missing is that one `write_file` or `edit_file` refused, the lead being told: `Not
+  written: Tachikoma could not record that <file> has no copy for rewinding (<reason>), so a later
+  Restore code could put back the wrong contents. To edit without file copies, set
+  "fileCheckpointingEnabled": false in settings.json and start Tachikoma again.`
+- **`"fileCheckpointingEnabled": false`** in the [settings file](#settings), Claude Code's setting
+  of that name, turns the file copies off: none are taken, no counts show and the code choices
+  never appear. It is on by default, and read at the launch only: an edit says
+  `"fileCheckpointingEnabled" changes in settings.json take effect at the next launch`.
+
+### The conversation and summaries
+
+- **Restore conversation** adds one line to the saved session, which stays append-only: nothing is
+  deleted, and a resume or `tachi -c` reads the conversation as rewound. A prompt taken away is
+  never listed again; `/branch` before rewinding keeps one. For a prompt from before a `/compact`
+  or a shortening, the conversation is rebuilt from the saved messages up to it, under the system
+  prompt it had then, the summary dropped, and its earlier replies are then sent without their
+  thinking. `Rewound the conversation to before prompt 7.`
+- **The Summarize choices** use `/compact`'s summary on part of the conversation, with no focus
+  words: usually one request to the lead, more when the part is too long for one, as at
+  `/compact`, and costing as it does. The memory save before shortening runs, and PreCompact and
+  PostCompact hooks fire with the trigger `manual`: a PreCompact hook's text joins the summary's
+  instructions, and its block changes nothing. Before the summary is kept, it and what it keeps are
+  checked together against the model's window: `The summary and what it keeps do not fit the
+  model's window; nothing was changed.`, the request having been paid for. On a prompt inside an
+  earlier summary the choice works from the saved messages, that summary dropped, and the line
+  adds `/compact shortens the whole conversation.` After Summarize up to here, or a split through
+  an earlier summary, the replies kept are sent without their thinking. Summarize up to here on the
+  first prompt listed says `There is nothing before prompt <n> to summarize.` Any other failure
+  shows `/compact`'s red line, `✗ The conversation could not be shortened (<reason>); it is
+  unchanged.`, logged and counted as `/compact`'s is. Esc or Ctrl-C stops it, changing nothing,
+  and a prompt typed meanwhile waits.
+- **Long-term memory:** with MemPalace on, turns a rewind takes away that were not yet saved are
+  never saved, and leave `/memory`'s count. Turns already saved, and one being saved at that
+  moment, stay in long-term memory and can still be recalled; removing them is left to MemPalace's
+  own tools.
+- **If a saved rewind cannot be read back,** the window says `The rewind was saved, but the session
+  could not be read back (<reason>). This conversation takes no more prompts; start Tachikoma again
+  with -c to carry on.` Later prompts, rewinds, `/compact` and a `/lead` that needs a shortening
+  get the same line, until `/clear`, `/resume` or `/branch` opens another conversation, which takes
+  prompts.
+- **`/branch` and `--fork-session`** copy the conversation as it stands, pictures included, but not
+  the file copies or safety copies, so the copy cannot restore code to a prompt from before it:
+  `Rewinding cannot restore code to this prompt or any before it: this session is a branch, and
+  file copies are not copied into branches.` The same goes for the copy opened when another window
+  has the session.
+
 ## Shortening long conversations
 
 A conversation that will not fit the model's context window is shortened into a summary, instead of
@@ -1154,6 +1330,7 @@ Every entry is optional; one left out keeps its default.
 | `vimInsertModeRemaps` | two characters that leave vim's INSERT mode, mapped to `"<Esc>"` | none | from the next key |
 | `editor` | the command for [the external editor](#the-external-editor) | Notepad on Windows, `vi` elsewhere | from the next Ctrl+G, `/settings` or `/keybindings` |
 | `cleanupPeriodDays` | the days a saved session is kept unchanged before a launch deletes it, a whole number from 1: see [Saved sessions](#saved-sessions) | 30 | at the next launch |
+| `fileCheckpointingEnabled` | `false` turns off the file copies Restore code puts back: none are taken, and the code choices never appear; see [Rewinding](#rewinding) | `true` | at the next launch only, with `"fileCheckpointingEnabled" changes in settings.json take effect at the next launch` |
 | `autoCompactWindow` | the `/autocompact` size, a whole number of tokens from 1: see [Shortening long conversations](#shortening-long-conversations) | off | at once, as `/autocompact`, with `autoCompactWindow is now 200,000 (from settings.json)`; taken out, off |
 | `hooks` | your own commands, run at moments of a session: see [Hooks](#hooks) | none | from the next event, with `Hooks changed: <n> hooks at <m> events.` |
 | `disableAllHooks` | `true` turns every hook off; they are still read, so `/hooks` can say so | `false` | as `hooks` |
@@ -1281,7 +1458,7 @@ a hook it runs names the folder as `$HOME`.
 | StopFailure | in Stop's place, when a provider's error ends the lead's turn | `error` ([below](#what-a-hooks-answer-does)) |
 | SubagentStart | before a subagent's first request | `Explore` |
 | SubagentStop | when a subagent finishes normally | `Explore` |
-| PreCompact | before each [shortening](#shortening-long-conversations): `manual` for `/compact`, `auto` for every other | `manual` or `auto` |
+| PreCompact | before each [shortening](#shortening-long-conversations): `manual` for `/compact` and [the rewind list's](#rewinding) two Summarize choices, `auto` for every other | `manual` or `auto` |
 | PostCompact | once the summary is made, before it is saved | `manual` or `auto` |
 | Elicitation | when an [MCP server](#forms) asks for a form, before it is shown | the server's name |
 | ElicitationResult | once the form is answered, before the answer goes back | the server's name |
@@ -2984,6 +3161,80 @@ it says so.
 - **Reopening reads every saved session in the folder,** for `tachi -c`, `tachi -r` and `/resume`,
   so hundreds of large ones can take a second or more, and the first read longer.
 
+### Rewinding's limits
+
+- **Only the file tools' changes are put back:** a file that only a shell command, an MCP tool or a
+  hook changed is not tracked, nor is a shell command's change to a file in a turn before the
+  lead's first edit of it.
+- **Folders the lead made stay** after Restore code.
+- **The short gap before the swap:** a change another program makes between the last check and
+  the rename is not caught; the rename replaces it. Copy mode's review has the same gap, and in the
+  sandbox it is one Docker call longer.
+- **Big files take disk:** copies have no size limit, and they and the safety copies stay until the
+  session is cleaned up, 30 days after its last use unless `cleanupPeriodDays` says otherwise.
+- **Long-term memory keeps what it has:** saved turns, and a turn being saved at the moment of the
+  rewind, stay in memory; if that save then fails partway, part of the turn may stay.
+- **A branch cannot restore code from before the branch,** nor can a `--fork-session` copy or the
+  copy opened when another window has the session. If power is lost while a branch is written, its
+  last line, saying it holds no file copies, can be cut short; it still holds no copies, so nothing
+  is put back for those prompts.
+- **Code is restored only for prompts all typed where the window works now:** each copy-mode
+  launch makes a fresh copy, so after a restart in copy mode no earlier prompt's code can be
+  restored, and after a resume under another sandbox setting none from before the resume.
+- **No code restore for prompts older than the 100 most recent,** nor for a prompt at or before one
+  typed in a `-p` run or in a launch with the setting off.
+- **When Tachikoma cannot record anywhere that a file's copy is missing,** it refuses that edit,
+  and says how to switch file copies off. That takes the list of copies, the conversation file and
+  a small marker file in the session's folder all failing to be written; once saving has stopped,
+  only the marker file is left.
+- **A marker file cut short in exactly one place,** just after its reason, by a crash while it is
+  written, reads as the older kind, so the line above the choices can say the list of copies could
+  not be written when saving had really stopped. A cut anywhere else reads as `the record of its
+  file copies is damaged`.
+- **A gap marker cut short before its number** (a crash at that moment) stays, so that session
+  refuses Restore code for every prompt from then on.
+- **Copy mode's applied changes stay:** Restore code changes only the box's copy; what the review
+  already applied to your folder is not undone, and the review's backups in `.tachikoma\backups`
+  are the way back.
+- **No rewinding in `-p`.**
+- **An older Tachikoma** opening a rewound session shows it as it was before the rewind, and counts
+  the new lines as damaged.
+- **In classic screen mode** the lines from before a rewind stay in the terminal's scrollback, above
+  the divider. In full screen, after Restore code and conversation, the redraw replaces the
+  copy-mode line and the question shown before it.
+- **Permission bits and symbolic links have been tested on Windows only,** where permission bits do
+  not exist and the link tests use junctions. Keeping a file's bits (the executable flag, or a bit
+  the system's mask would take away) and refusing a symbolic link, one before a `..` in a path
+  included, are untested on Linux and macOS outside a real box, until release 14 adds those
+  systems to the tests.
+- **OneDrive files kept only in the cloud,** and anything else Windows marks as a link, are refused
+  as `it is a link`, at the copy and at the restore.
+- **File names on Windows:** a file is matched by what it is, so `A.txt` and `a.txt` under one
+  prompt keep one first copy, and a short (8.3) name on the way is followed. But a file with two
+  names (a hard link) reached by a third spelling is refused as `it is not a plain file`.
+- **Leftovers:** a session never restored again in a place keeps that place's leftover files; one
+  left in an earlier copy-mode launch's copy is never cleared, as each launch's copy is a place of
+  its own; Docker stopping while a put-back makes its folders leaves them, empty, with no record;
+  and a folder swapped away after the new file was made takes that file with it. Leftover files
+  are named `<name>.tachikoma-restore.<pid>.<8 hex digits>.tmp` and are safe to delete.
+- **A file Docker stopped on** during its last step is `may or may not have been put back`; the
+  next Restore code asks about it.
+- **Esc while Restore code is still looking at the files** is acted on only after the look: the
+  question still comes if a file changed, and after a yes, or at once with no question, every file
+  is named in `Restore code was stopped before these files were put back: <names>.` No file is
+  touched.
+- **The interrupted-restore notice names its files by their full paths,** where the other
+  rewinding lines name them from the project's folder, as the conversation does.
+- **Another window's session:** a copy made because another window has the session (`-r` or
+  `/resume`), and a `--fork-session` copy whose original another window has open, leave the
+  original's leftovers to that window, and the original's notice is said again when it is next
+  opened.
+- **`-p` sends its prompt only after** an interrupted restore's clean-up has ended, which in the
+  sandbox means Docker calls first.
+- **A summary that does not fit** is still paid for: its request is made before the size check.
+- **A "not offered" line taller than the screen** makes the list taller than the screen; this
+  takes a terminal far too short for the list.
+
 ### The private folders' limits
 
 The check that a folder is private, with its owner check on Windows (see [Saved
@@ -3473,8 +3724,9 @@ sessions](#saved-sessions)), leaves these open:
    - 8d: long-term memory (MemPalace), with a save before each shortening; lessons learned from
      failures as they are fixed, recalled when a like failure comes back (done);
    - 8e: more of Claude Code's hook events, the ones that have a place in Tachikoma already, such as
-     PermissionRequest, Notification and StopFailure (see [Hooks](#hooks)) (this release).
-9. Rewinding: going back to an earlier message, with the files put back as they were then.
+     PermissionRequest, Notification and StopFailure (see [Hooks](#hooks)) (done).
+9. Rewinding: going back to an earlier message, with the files put back as they were then (see
+   [Rewinding](#rewinding)) (this release).
 10. Skills: the loader, the bundled superpowers skills, and Tachikoma's own; Tachikoma offers to
     turn what it has learned into new skills, saved only on your yes.
 11. Search of the codebase by meaning, with EmbeddingGemma 2.

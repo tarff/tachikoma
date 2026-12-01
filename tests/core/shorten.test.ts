@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { callText } from "../../src/core/exportText.js";
 import { Sizes } from "../../src/core/fit.js";
+import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import {
   CANCELLED,
   COMBINED_TOO_LONG,
@@ -12,6 +13,7 @@ import {
   PROMPT_TOO_BIG,
   STILL_TOO_BIG,
   shorten,
+  summarizePart,
   type When,
 } from "../../src/core/shorten.js";
 import type { CompletionRequest, Message, Provider, ToolCall, ToolSpec, Turn, Usage } from "../../src/core/types.js";
@@ -65,6 +67,10 @@ function workspace(files: Record<string, string>): Workspace {
     find: no,
     search: no,
     branch: no,
+    look: no,
+    copyOut: no,
+    swapIn: no,
+    unstage: no,
   };
 }
 
@@ -544,5 +550,63 @@ describe("the fresh prompt and the notes", () => {
     ];
     expect(done).toEqual({ messages: [{ role: "user", parts }], summary: "S" });
     expect(JSON.stringify(done)).not.toContain("today's date is now");
+  });
+});
+
+// Release 9 plan, step 7: the Summarize choices' summary of one side of a prompt, made as /compact's is.
+describe("a summary of one side of a prompt", () => {
+  type Part = Parameters<typeof summarizePart>[0];
+  const asking = (lead: Lead, more: Partial<Part> = {}) => {
+    const used: Parameters<Part["onUsage"]>[0][] = [];
+    const s: Part = { lead, system: "sys", tools: [spec], onUsage: (u) => used.push(u), ...more };
+    return { s, used };
+  };
+  const own = { provider: "anthropic", content: [{ type: "thinking", thinking: "", signature: "sig" }] };
+  const BEFORE = `${REWIND_WORDS.summaryBefore}\n\n`;
+  const AFTER = `${REWIND_WORDS.summaryAfter}\n\n`;
+
+  it("summarises everything before the prompt as /compact's part is sent, its first line before the summary and the kept part after it", async () => {
+    const lead = new Lead([reply("SUMMARY")]);
+    const { s, used } = asking(lead);
+    const part = [user("p1"), { ...said("r1"), native: own }];
+    const kept = [user("p2"), said("r2")];
+    const summary: Message = { role: "user", parts: [{ type: "text", text: `${BEFORE}SUMMARY` }] };
+    expect(await summarizePart(s, part, kept, "up to", 2)).toEqual({ messages: [summary, ...kept], message: summary, summary: "SUMMARY" });
+    expect(lead.seen).toEqual([[user("p1"), { ...said("r1"), native: own }, { role: "user", parts: [instructions] }]]);
+    expect(used).toEqual([{ provider: "fake:lead", usage }]);
+  });
+
+  it("summarises the prompt and everything after it as a later piece is sent, without its replies' own content, after the kept part", async () => {
+    const lead = new Lead([reply("SUMMARY")]);
+    const part = [user("p2"), { ...said("r2"), native: own }, user("p3")];
+    const kept = [user("p1"), said("r1")];
+    const summary: Message = { role: "user", parts: [{ type: "text", text: `${AFTER}SUMMARY` }] };
+    expect(await summarizePart(asking(lead).s, part, kept, "from", 2)).toEqual({ messages: [...kept, summary], message: summary, summary: "SUMMARY" });
+    const opening = { role: "user", parts: [{ type: "text", text: LATER_PART }, { type: "text", text: "p2" }] };
+    expect(lead.seen).toEqual([[opening, said("r2"), { role: "user", parts: [{ type: "text", text: "p3" }, instructions] }]]);
+  });
+
+  it("asks for nothing when there is nothing before the prompt, saying so", async () => {
+    const lead = new Lead([]);
+    expect(await summarizePart(asking(lead).s, [], [user("p4"), said("r4")], "up to", 4)).toEqual({ problem: REWIND_WORDS.nothingBefore(4) });
+    expect(lead.seen).toEqual([]);
+  });
+
+  it("splits a part too long for one request into pieces and joins their summaries, as /compact's is, each later piece sent as one", async () => {
+    const lead = new Lead([new TooLong(), reply("FIRST"), reply("SECOND"), reply("BOTH")]);
+    const part = [user("p2"), said("r2"), user("p3"), said("r3")];
+    const done = await summarizePart(asking(lead).s, part, [user("p1"), said("r1")], "from", 2);
+    expect(done).toMatchObject({ summary: "BOTH" });
+    expect(lead.seen.map((m) => text(m[0]!))).toEqual([`${LATER_PART}p2`, `${LATER_PART}p2`, `${LATER_PART}p3`, `FIRST\n\nSECOND${INSTRUCTIONS}`]);
+  });
+
+  it("gives back a stop as cancelled, asking for nothing once stopped", async () => {
+    const stop = new AbortController();
+    stop.abort();
+    const lead = new Lead([reply("SUMMARY")]);
+    expect(await summarizePart(asking(lead, { signal: stop.signal }).s, [user("p1"), said("r1")], [user("p2")], "up to", 2)).toEqual({
+      problem: CANCELLED,
+    });
+    expect(lead.seen).toEqual([]);
   });
 });

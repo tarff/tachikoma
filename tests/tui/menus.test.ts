@@ -16,21 +16,22 @@ describe("commandMenu", () => {
     expect(labels(m)).toEqual([
       ...["/lead <provider:model>", "/model", "/login chatgpt", "/logout chatgpt"],
       ...["/clear", "/resume", "/branch [name]", "/rename <name>", "/export [file]", "/compact [words]", "/autocompact <tokens>"],
+      "/rewind",
       ...["/tasks", "/hooks", "/mcp", "/memory", "/lesson <text>", "/errors", "/screen", "/settings", "/keybindings"],
       ...["/vim", "/exit"],
     ]);
     expect(m!.entries[0]).toMatchObject({ note: "Switch the lead model; alone, pick it from a list", fill: "/lead ", run: "/lead" });
-    expect(m!.entries[18]).toMatchObject({
+    expect(m!.entries[19]).toMatchObject({
       note: "Open the settings file in your editor", fill: "/settings ", run: "/settings",
     });
-    expect(m!.entries[19]).toMatchObject({
+    expect(m!.entries[20]).toMatchObject({
       note: "Open the keys file in your editor", fill: "/keybindings ", run: "/keybindings",
     });
   });
 
   // 8d plan, step 28: the notes approved by the user on 2026-11-20 (constants.ts, MEMORY_WORDS).
   it("lists /memory and /lesson before /errors, each saying what it does", () => {
-    expect(commandMenu("/", 1)!.entries.slice(14, 16)).toEqual([
+    expect(commandMenu("/", 1)!.entries.slice(15, 17)).toEqual([
       { label: "/memory", note: "Show long-term memory's state", fill: "/memory ", run: "/memory" },
       { label: "/lesson <text>", note: "Record a lesson for next time", fill: "/lesson ", run: "/lesson" },
     ]);
@@ -54,6 +55,19 @@ describe("commandMenu", () => {
     ]);
   });
 
+  // Release 9 plan, step 17: one entry, after /autocompact (the user's choice), with step 1's note; /undo and
+  // /checkpoint, its other names, are not listed.
+  it("lists /rewind after /autocompact, saying what it does, and not its other names", () => {
+    expect(commandMenu("/", 1)!.entries[11]).toEqual({
+      label: "/rewind",
+      note: "Go back to an earlier prompt: the conversation, the files, or both",
+      fill: "/rewind ",
+      run: "/rewind",
+    });
+    expect(commandMenu("/u", 2)).toBeNull();
+    expect(commandMenu("/ch", 3)).toBeNull();
+  });
+
   // Release 8a plan, Task 7 (choice 25); the notes approved by the user on 2026-11-06 (constants.ts, SESSION_WORDS).
   it("lists /clear, /resume, /branch and /rename, each saying what it does", () => {
     expect(commandMenu("/", 1)!.entries.slice(4, 8)).toEqual([
@@ -73,12 +87,12 @@ describe("commandMenu", () => {
 
   // Release 8b plan, Task 12; the note in the user's words, 2026-11-10.
   it("lists /hooks after /tasks, saying what it does", () => {
-    expect(commandMenu("/", 1)!.entries[12]).toEqual({ label: "/hooks", note: "List the hooks in force", fill: "/hooks ", run: "/hooks" });
+    expect(commandMenu("/", 1)!.entries[13]).toEqual({ label: "/hooks", note: "List the hooks in force", fill: "/hooks ", run: "/hooks" });
   });
 
   // Release 8c plan, Task 10 ("Lines this plan adds": the / menu's note).
   it("lists /mcp after /hooks, saying what it does", () => {
-    expect(commandMenu("/", 1)!.entries[13]).toEqual({ label: "/mcp", note: "List the MCP servers", fill: "/mcp ", run: "/mcp" });
+    expect(commandMenu("/", 1)!.entries[14]).toEqual({ label: "/mcp", note: "List the MCP servers", fill: "/mcp ", run: "/mcp" });
   });
 
   it("narrows as the command is typed, in any case", () => {

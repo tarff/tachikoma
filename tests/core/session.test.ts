@@ -1,22 +1,27 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import { privateDir } from "../../src/auth/private.js";
-import type { Events } from "../../src/core/bus.js";
+import type { ErrorEvent, Events } from "../../src/core/bus.js";
+import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
 import { callText } from "../../src/core/exportText.js";
 import { characters } from "../../src/core/fit.js";
 import type { InstructionFile } from "../../src/core/instructions.js";
 import { type Ask, Declined, type Judge, PermissionGate } from "../../src/core/permissions.js";
+import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { type Conversation, Session, truncateLeaving, UNSAVED } from "../../src/core/session.js";
+import { CHECKPOINTS, copySession, INCOMPLETE, RESTORES } from "../../src/core/sessions.js";
 import { localDate, setupNote, type Told } from "../../src/core/setup.js";
-import { CANCELLED, INSTRUCTIONS, STILL_TOO_BIG } from "../../src/core/shorten.js";
+import { CANCELLED, INSTRUCTIONS, LATER_PART, STILL_TOO_BIG } from "../../src/core/shorten.js";
 import { Stats } from "../../src/core/stats.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, pathsOf, type Read, readTranscript, Transcript } from "../../src/core/transcript.js";
 import {
   type CompletionRequest,
+  errorText,
   type Message,
   type Part,
   type Provider,
@@ -26,6 +31,7 @@ import {
 } from "../../src/core/types.js";
 import { type Executor, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
+import type { Unknown } from "../../src/exec/workspace.js";
 import { type Event, type Hook, readHooks } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { type Ran, runHook } from "../../src/hooks/run.js";
@@ -714,7 +720,8 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
     const session = new Session({ lead, tools: [echo], system: "test", ctx: await tempContext(), bus, transcript: new Transcript(p.file, p.pictures) });
     await session.send("go");
     expect(session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
-    expect(seen).toEqual(session.messages.map((m) => [{ t: "message", at: expect.any(String), message: m }, m]));
+    // The typed prompt's line holds its number (release 9 plan, step 3).
+    expect(seen).toEqual(session.messages.map((m, i) => [{ t: "message", at: expect.any(String), message: m, ...(i === 0 && { n: 1 }) }, m]));
     expect(lines(p.file).map((l) => (l.t === "message" ? l.message : l))).toEqual(session.messages);
   });
 
@@ -724,7 +731,53 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
     const transcript = new Transcript(p.file, p.pictures);
     const session = new Session({ lead: new FakeProvider("a", [refused]), tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), transcript });
     await session.send("go");
-    expect(lines(p.file)).toEqual([{ t: "message", at: expect.any(String), message: typed("go") }]);
+    expect(lines(p.file)).toEqual([{ t: "message", at: expect.any(String), message: typed("go"), n: 1 }]);
+  });
+
+  // Release 9 plan, step 3: every typed prompt of the lead's session is numbered on its own line, memory on or off.
+  it("numbers each typed prompt on its own line with no memory given, and no other line", async () => {
+    const p = place();
+    const lead = new FakeProvider("a", [callTool("c1", "echo", { text: "ping" }), reply("done"), reply("again")]);
+    const session = new Session({ lead, tools: [echo], system: "test", ctx: await tempContext(), bus: new Bus(), transcript: new Transcript(p.file, p.pictures) });
+    await session.send("go");
+    await session.send("more");
+    const saved = lines(p.file).flatMap((l) => (l.t === "message" ? [l] : []));
+    expect(saved.map((l) => l.n)).toEqual([1, undefined, undefined, undefined, 2, undefined]);
+    expect(saved.some((l) => "copies" in l)).toBe(false);
+    expect(session.numbers).toEqual([1, 2]);
+    expect(session.latestPrompt).toBe(2);
+  });
+
+  // The review of step 3, fix 3: a line torn after its first part still holds its prompt's number for a resume.
+  it("writes a typed prompt's number and place mark before its message on the line", async () => {
+    const p = place();
+    const session = new Session({ lead: new FakeProvider("a", [reply("done")]), tools: [], system: "test", ctx: await tempContext(), bus: new Bus(),
+      transcript: new Transcript(p.file, p.pictures), copies: "the real folder" });
+    await session.send("go");
+    expect(readFileSync(p.file, "utf8").split("\n")[0]).toMatch(/^\{"t":"message","at":"[^"]*","n":1,"copies":"the real folder","message":/);
+  });
+
+  it("marks each typed prompt's line with the place file copies are taken in when given one, and reads it back", async () => {
+    const p = place();
+    const transcript = new Transcript(p.file, p.pictures);
+    transcript.write(start(p.id));
+    const session = new Session({ lead: new FakeProvider("a", [reply("done")]), tools: [], system: "test", ctx: await tempContext(), bus: new Bus(),
+      transcript, copies: "the copy of launch L1" });
+    await session.send("go");
+    const saved = lines(p.file);
+    expect(saved[1]).toEqual({ t: "message", at: expect.any(String), message: typed("go"), n: 1, copies: "the copy of launch L1" });
+    expect(saved[2]).not.toHaveProperty("copies");
+    expect(read(p).accepted).toEqual([{ n: 1, words: "go", copies: "the copy of launch L1", at: 1 }]);
+  });
+
+  it("writes no number or place mark on a subagent's lines", async () => {
+    const p = place();
+    const session = new Session({ lead: new FakeProvider("t1", [reply("done")]), tools: [], system: "test", ctx: await tempContext(), bus: new Bus(),
+      transcript: new Transcript(p.file, p.pictures), subagent: true, id: "t1", copies: "the real folder" });
+    await session.send("the brief");
+    expect(lines(p.file).map((l) => Object.keys(l).filter((k) => k === "n" || k === "copies"))).toEqual([[], []]);
+    expect(session.numbers).toEqual([]);
+    expect(session.latestPrompt).toBeUndefined();
   });
 
   // Release 8c plan, Task 15 (the plan review, finding 1): a call the user was asked about keeps its own row, live and once
@@ -1010,6 +1063,422 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
     expect(JSON.parse(asked[1]!)).toEqual(["ping it", "thanks", "write it"]);
     expect(JSON.parse(asked[4]!).map((c: { name: string }) => c.name)).toEqual(["echo", "write_file"]);
     expect(JSON.parse(asked[4]!)[0]).toEqual({ name: "echo", input: { text: "ping" } });
+  });
+
+  // Release 9 plan, step 12: the window's lead session takes a copy of each file before the lead first changes it under
+  // a prompt, through the store it is given (step 11), told the session's own folder, here in the place "off". A row
+  // that cannot be written is recorded by the marker line, else the marker file; with neither, the edit is refused (Q12
+  // (a), Q20 (a)).
+  describe("the lead's file copies", () => {
+    const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+    // The copies a session's folder holds, by their random names; the list is not one.
+    const copiesIn = (folder: string) =>
+      existsSync(path.join(folder, CHECKPOINTS)) ? readdirSync(path.join(folder, CHECKPOINTS)).filter((n) => n !== LIST) : [];
+    const rows = (folder: string) => lines(path.join(folder, CHECKPOINTS, LIST)) as unknown as { t: string; n?: number }[];
+    // The error a write of `file` gives, as the system words it, for a folder the test put in its place.
+    const failing = (file: string) => {
+      try {
+        writeFileSync(file, "");
+      } catch (err) {
+        return errorText(err);
+      }
+      throw new Error(`${file} could be written`);
+    };
+    const said = (errors: ErrorEvent[]) => errors.filter((e) => e.kind === "saving").map((e) => e.message);
+    const resultOf = (session: Session, id: string) =>
+      session.messages.flatMap((m) => m.parts).find((x) => x.type === "tool_result" && x.callId === id) as
+        { output: string; isError: boolean } | undefined;
+    // A saved session of its own and a project of its own holding a.txt; the lead's session over both takes copies in
+    // "off" through `workspace`, the project's own unless a case stands one in. `before` arranges the session's place
+    // before its transcript writes its start line.
+    async function copying(
+      turns: (Turn | Error)[],
+      o: {
+        answers?: boolean[];
+        workspace?: (root: string) => LocalWorkspace;
+        before?: (p: ReturnType<typeof place>, folder: string) => void;
+        more?: Partial<ConstructorParameters<typeof Session>[0]>;
+      } = {},
+    ) {
+      const p = place();
+      const folder = path.join(shared, p.id);
+      const ctx = await tempContext(o.answers ? "ask" : "never", o.answers);
+      const workspace = o.workspace?.(ctx.root) ?? ctx.workspace;
+      const a = path.join(ctx.root, "a.txt");
+      writeFileSync(a, "old");
+      o.before?.(p, folder);
+      const transcript = new Transcript(p.file, p.pictures);
+      transcript.write(start(p.id));
+      const bus = new Bus();
+      const errors = collectErrors(bus);
+      const made = (lead: Turn[], t: Transcript | undefined) =>
+        new Session({ lead: new FakeProvider("a", lead), tools: [writeFileTool, editFileTool], system: "t", ctx: { ...ctx, workspace }, bus,
+          id: p.id, ...(t && { transcript: t }), copies: "off", checkpoints: new Checkpoints(workspace, "off"), ...o.more });
+      const session = made(turns as Turn[], transcript);
+      const kept = () => new Checkpoints(workspace, "off").open(folder, read(p));
+      return { p, folder, root: ctx.root, a, session, errors, transcript, kept, made };
+    }
+
+    it("keeps a file's old bytes under the prompt's number before write_file overwrites it", async () => {
+      const c = await copying([reply("nothing yet"), callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")]);
+      await c.session.send("look");
+      await c.session.send("write it");
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+      const listed = c.kept().list(2);
+      expect(listed).toEqual([
+        { path: realpathSync.native(c.a), put: { from: expect.any(String), sha256: sha("old"), mode: expect.any(Number) }, last: { sha256: sha("new") } },
+      ]);
+      expect(readFileSync((listed[0]!.put as { from: string }).from, "utf8")).toBe("old");
+      expect(rows(c.folder).filter((r) => r.t === "about").map((r) => r.n)).toEqual([2]);
+      expect(c.kept().refused(2)).toBeUndefined();
+      expect(c.errors).toEqual([]);
+    });
+
+    it("keeps one copy of a file the lead changes twice in one turn", async () => {
+      const c = await copying([
+        callTool("c1", "write_file", { path: "a.txt", content: "one" }),
+        callTool("c2", "edit_file", { path: "a.txt", old_text: "one", new_text: "two" }),
+        reply("done"),
+      ]);
+      await c.session.send("go");
+      expect(readFileSync(c.a, "utf8")).toBe("two");
+      expect(copiesIn(c.folder)).toHaveLength(1);
+      expect(c.kept().list(1)).toEqual([
+        { path: realpathSync.native(c.a), put: { from: expect.any(String), sha256: sha("old"), mode: expect.any(Number) }, last: { sha256: sha("two") } },
+      ]);
+    });
+
+    it("notes a file the lead makes as one that did not exist", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "b.txt", content: "made" }), reply("done")]);
+      await c.session.send("go");
+      expect(c.kept().list(1)).toEqual([{ path: path.join(realpathSync.native(c.root), "b.txt"), put: "delete", last: { sha256: sha("made") } }]);
+      expect(copiesIn(c.folder)).toEqual([]);
+    });
+
+    it("keeps nothing for a write the user declines", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], { answers: [false] });
+      await c.session.send("go");
+      expect(readFileSync(c.a, "utf8")).toBe("old");
+      expect(existsSync(path.join(c.folder, CHECKPOINTS))).toBe(false);
+    });
+
+    it("never takes a copy for a subagent's session", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], { more: { subagent: true } });
+      await c.session.send("the brief");
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+      expect(existsSync(path.join(c.folder, CHECKPOINTS))).toBe(false);
+    });
+
+    // Rev 3: the stop comes while the copy is taken, a workspace holding the copy until the test lets it go. A stop
+    // ends the turn, so the later change under the same prompt is made in a turn of background answers alone
+    // (assumption 9).
+    it("writes nothing when a stop comes while the copy is taken, keeping no copy and the file trusted, and a later change under that prompt copies it as it is then", async () => {
+      class Holding extends LocalWorkspace {
+        hold = false;
+        waiting: (() => void) | undefined;
+        override async copyOut(...args: Parameters<LocalWorkspace["copyOut"]>) {
+          const seen = await super.copyOut(...args);
+          if (this.hold) {
+            this.hold = false;
+            await new Promise<void>((resolve) => (this.waiting = resolve));
+          }
+          return seen;
+        }
+      }
+      let held: Holding | undefined;
+      const box: string[] = [];
+      const c = await copying(
+        [
+          callTool("c1", "write_file", { path: "a.txt", content: "one" }),
+          reply("done"),
+          callTool("c2", "write_file", { path: "a.txt", content: "two" }),
+          callTool("c3", "edit_file", { path: "a.txt", old_text: "outside", new_text: "three" }),
+          reply("done"),
+        ],
+        { workspace: (root) => (held = new Holding(root)), more: { inbox: () => box.splice(0) } },
+      );
+      await c.session.send("first");
+      held!.hold = true;
+      const stop = new AbortController();
+      const sent = c.session.send("second", stop.signal);
+      await vi.waitFor(() => expect(held!.waiting).toBeDefined());
+      stop.abort();
+      held!.waiting!();
+      await sent;
+      expect(readFileSync(c.a, "utf8")).toBe("one");
+      expect(c.kept().list(2)).toEqual([]);
+      expect(c.kept().list(1)).toEqual([
+        { path: realpathSync.native(c.a), put: { from: expect.any(String), sha256: sha("old"), mode: expect.any(Number) }, last: { sha256: sha("one") } },
+      ]);
+      expect(copiesIn(c.folder)).toHaveLength(1);
+      writeFileSync(c.a, "outside");
+      box.push("t1 finished: go on");
+      await c.session.send("");
+      expect(readFileSync(c.a, "utf8")).toBe("three");
+      const later = c.kept().list(2);
+      expect(later).toHaveLength(1);
+      expect(readFileSync((later[0]!.put as { from: string }).from, "utf8")).toBe("outside");
+    });
+
+    it("reports an edit whose result cannot be recorded as done, leaving the file's fingerprint not known", async () => {
+      class Breaking extends LocalWorkspace {
+        folder = "";
+        override async writeText(abs: string, content: string) {
+          await super.writeText(abs, content);
+          renameSync(path.join(this.folder, CHECKPOINTS), path.join(this.folder, "held"));
+          writeFileSync(path.join(this.folder, CHECKPOINTS), "");
+        }
+      }
+      let breaking: Breaking | undefined;
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], {
+        workspace: (root) => (breaking = new Breaking(root)),
+      });
+      breaking!.folder = c.folder;
+      await c.session.send("go");
+      expect(resultOf(c.session, "c1")).toMatchObject({ output: "Wrote 3 characters to a.txt", isError: false });
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+      rmSync(path.join(c.folder, CHECKPOINTS));
+      renameSync(path.join(c.folder, "held"), path.join(c.folder, CHECKPOINTS));
+      expect(c.kept().list(1).map((f) => f.last)).toEqual(["unknown"]);
+      // The row that failed is recorded as any is, by the marker line, with its line said.
+      const marks = lines(c.p.file).flatMap((l) => (l.t === "copies-incomplete" ? [l] : []));
+      expect(marks).toEqual([{ t: "copies-incomplete", at: expect.any(String), reason: expect.any(String), cause: "list" }]);
+      expect(said(c.errors)).toEqual([REWIND_WORDS.listNotWritten(marks[0]!.reason!)]);
+    });
+
+    it("says a copy that could not be kept once for each file, and the edits still land", async () => {
+      class Failing extends LocalWorkspace {
+        override async copyOut(): Promise<never> {
+          throw new Error("the disk is full");
+        }
+      }
+      const c = await copying(
+        [
+          callTool("c1", "write_file", { path: "a.txt", content: "one" }),
+          callTool("c2", "edit_file", { path: "a.txt", old_text: "one", new_text: "two" }),
+          callTool("c3", "write_file", { path: "b.txt", content: "made" }),
+          reply("done"),
+        ],
+        { workspace: (root) => new Failing(root) },
+      );
+      await c.session.send("go");
+      const b = path.join(c.root, "b.txt");
+      expect([readFileSync(c.a, "utf8"), readFileSync(b, "utf8")]).toEqual(["two", "made"]);
+      expect(c.errors).toEqual([
+        { kind: "saving", attempted: c.a, message: REWIND_WORDS.copyNotKept(c.a, "the disk is full"), lead: "fake:a" },
+        { kind: "saving", attempted: b, message: REWIND_WORDS.copyNotKept(b, "the disk is full"), lead: "fake:a" },
+      ]);
+      expect(c.kept().list(1).map((f) => f.put)).toEqual(["cannot", "cannot"]);
+    });
+
+    it("writes the marker line and says its line once when the list of copies cannot be written, and the edits land", async () => {
+      const c = await copying(
+        [
+          callTool("c1", "write_file", { path: "a.txt", content: "one" }),
+          callTool("c2", "edit_file", { path: "a.txt", old_text: "one", new_text: "two" }),
+          reply("done"),
+        ],
+        { before: (_p, folder) => mkdirSync(path.join(folder, CHECKPOINTS, LIST), { recursive: true }) },
+      );
+      await c.session.send("go");
+      expect(readFileSync(c.a, "utf8")).toBe("two");
+      const marks = lines(c.p.file).flatMap((l) => (l.t === "copies-incomplete" ? [l] : []));
+      expect(marks).toEqual([{ t: "copies-incomplete", at: expect.any(String), reason: expect.stringContaining("EISDIR"), cause: "list" }]);
+      expect(said(c.errors)).toEqual([REWIND_WORDS.listNotWritten(marks[0]!.reason!)]);
+      expect(copiesIn(c.folder)).toEqual([]); // each copy taken went again, as no row names it
+    });
+
+    // Rev 3, Q20 (a): the conversation file is swapped for a folder while the copy is taken, so the marker line fails
+    // after the row did; the marker file is the record that is left.
+    it("writes the marker file when the list and the marker line both fail, and the edit lands; after a restart a later good copy does not open the earlier prompt", async () => {
+      class Swapping extends LocalWorkspace {
+        file = "";
+        override async copyOut(...args: Parameters<LocalWorkspace["copyOut"]>) {
+          const seen = await super.copyOut(...args);
+          if (this.file) {
+            renameSync(this.file, `${this.file}.held`);
+            mkdirSync(this.file);
+            this.file = "";
+          }
+          return seen;
+        }
+      }
+      let swapping: Swapping | undefined;
+      const list = (folder: string) => path.join(folder, CHECKPOINTS, LIST);
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], {
+        workspace: (root) => (swapping = new Swapping(root)),
+        before: (_p, folder) => mkdirSync(list(folder), { recursive: true }),
+      });
+      swapping!.file = c.p.file;
+      await c.session.send("go");
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+      const [number, reason, cause, ...rest] = readFileSync(path.join(c.folder, INCOMPLETE), "utf8").split("\n");
+      const row = JSON.parse(reason!) as string;
+      expect([number, row, cause, rest]).toEqual(["1", expect.stringContaining("EISDIR"), '"list"', [""]]);
+      expect(said(c.errors)).toEqual([expect.stringMatching(/^Saving this session stopped: /), REWIND_WORDS.listNotWritten(row)]);
+      // As after a restart: the file back, the list writable, the session read afresh from disk with a new Transcript.
+      rmSync(c.p.file, { recursive: true });
+      renameSync(`${c.p.file}.held`, c.p.file);
+      rmSync(list(c.folder), { recursive: true });
+      const r = read(c.p);
+      const again = c.made([callTool("c2", "write_file", { path: "a.txt", content: "newer" }), reply("done")], undefined);
+      again.load({ ...loaded(r, new Transcript(c.p.file, c.p.pictures)), numbers: r.numbers, lastTurn: r.lastTurn });
+      await again.send("again");
+      expect(again.latestPrompt).toBe(2);
+      expect(c.kept().list(2).map((f) => f.put)).toEqual([{ from: expect.any(String), sha256: sha("new"), mode: expect.any(Number) }]);
+      expect([c.kept().refused(1), c.kept().refused(2)]).toEqual([{ why: "incomplete", branch: false, reason: row }, undefined]);
+    });
+
+    it("refuses an edit with its line when no record can be kept anywhere, changing nothing, and the next edit lands once one can", async () => {
+      const marker = (folder: string) => path.join(folder, INCOMPLETE);
+      const c = await copying(
+        [callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done"), callTool("c2", "write_file", { path: "a.txt", content: "newer" }), reply("done")],
+        {
+          before: (p, folder) => {
+            mkdirSync(p.file); // saving stops at the start line
+            mkdirSync(path.join(folder, CHECKPOINTS, LIST), { recursive: true });
+            mkdirSync(marker(folder));
+          },
+        },
+      );
+      await c.session.send("go");
+      const why = failing(marker(c.folder));
+      expect(resultOf(c.session, "c1")).toMatchObject({ output: REWIND_WORDS.noRecord(c.a, why), isError: true });
+      expect(readFileSync(c.a, "utf8")).toBe("old");
+      expect(readdirSync(path.join(c.folder, CHECKPOINTS))).toEqual([LIST]);
+      expect(readdirSync(marker(c.folder))).toEqual([]);
+      expect(said(c.errors)).toEqual([expect.stringMatching(/^Saving this session stopped: /)]);
+      expect(c.errors.filter((e) => e.kind === "tool").map((e) => e.message)).toEqual([REWIND_WORDS.noRecord(c.a, why)]);
+      rmSync(marker(c.folder), { recursive: true });
+      await c.session.send("again");
+      expect(readFileSync(c.a, "utf8")).toBe("newer");
+      expect(readFileSync(marker(c.folder), "utf8")).toMatch(/^2\n.*\n"list"\n$/); // the row failed: the list's cause
+    });
+
+    it("writes the marker file for an edit made after saving stopped, and the edit lands", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], {
+        before: (p) => mkdirSync(p.file),
+      });
+      await c.session.send("go");
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+      expect(readFileSync(path.join(c.folder, INCOMPLETE), "utf8")).toBe(`1\n${JSON.stringify(c.transcript.failed)}\n"unsaved"\n`);
+      expect(copiesIn(c.folder)).toHaveLength(1);
+      expect(said(c.errors)).toEqual([expect.stringMatching(/^Saving this session stopped: /)]);
+      // The conversation file cannot be read here, so its prompt is given as its reader would give it (step 12's
+      // review: the refusal says saving stopped, for its own line).
+      const prompt = { n: 1, words: "go", copies: "off", at: 1 };
+      expect(new Checkpoints(new LocalWorkspace(c.root), "off").open(c.folder, { accepted: [prompt], incomplete: [] }).refused(1)).toEqual({
+        why: "incomplete",
+        branch: false,
+        reason: c.transcript.failed,
+        cause: "unsaved",
+      });
+    });
+
+    // Release 9 plan, step 13: Restore code, through the session's store and workspace, between turns.
+    it("restores code through its store and workspace, asking about a file changed by hand, and holds its busy guard while the question is open", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")]);
+      await c.session.send("go");
+      writeFileSync(c.a, "by hand");
+      const tries: Promise<string>[] = [];
+      const asked: string[][] = [];
+      const outcome = (p: Promise<unknown>) => p.then(() => "ran", (err: Error) => err.message);
+      const got = await c.session.restoreCode(1, async (names) => {
+        asked.push(names);
+        tries.push(outcome(c.session.send("in the middle")), outcome(c.session.compact("")));
+        return true;
+      });
+      expect(asked).toEqual([[realpathSync.native(c.a)]]);
+      expect(got).toMatchObject({ kind: "done", put: 1, notPut: [], cannot: [] });
+      expect(readFileSync(c.a, "utf8")).toBe("old");
+      expect(await Promise.all(tries)).toEqual(Array(2).fill("A turn is already running"));
+      // Restore code alone writes nothing into the conversation file (assumption 5).
+      expect(lines(c.p.file).map((l) => l.t)).not.toContain("rewound");
+    });
+
+    // Step 13's review (the user's choice): Esc stops a restore; the window passes its signal.
+    it("passes a stop on to the restore, which then puts no file back", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")]);
+      await c.session.send("go");
+      const stop = new AbortController();
+      stop.abort();
+      expect(await c.session.restoreCode(1, async () => true, stop.signal)).toMatchObject({ kind: "done", put: 0, stopped: [realpathSync.native(c.a)] });
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+    });
+
+    it("refuses to restore code while a turn runs, leaving the turn and the files as they are", async () => {
+      const lead = new Held("fake:a");
+      const c = await copying([], { more: { lead } });
+      const turn = c.session.send("hi");
+      await sleep(20);
+      await expect(c.session.restoreCode(1, async () => true)).rejects.toThrow("A turn is already running");
+      lead.answer("ok");
+      await turn;
+      expect(readFileSync(c.a, "utf8")).toBe("old");
+    });
+
+    it("says why code cannot be restored when the conversation file cannot be read, touching nothing", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")]);
+      await c.session.send("go");
+      writeFileSync(c.p.file, "not a session\n");
+      expect(await c.session.restoreCode(1, async () => true)).toEqual({
+        kind: "unread",
+        problem: `${c.p.file} could not be read as a session (its first line is missing or damaged).`,
+      });
+      expect(readFileSync(c.a, "utf8")).toBe("new");
+    });
+
+    // Release 9 plan, step 17 (the user's choice Q-A (a)): what /rewind lists, read from the conversation file and the
+    // store once, writing nothing.
+    it("lists the conversation's prompts for /rewind, each with how many files the lead changed from it on, writing nothing", async () => {
+      const c = await copying([
+        reply("seen"),
+        callTool("c1", "write_file", { path: "a.txt", content: "new" }),
+        reply("done"),
+        callTool("c2", "write_file", { path: "b.txt", content: "made" }),
+        reply("done"),
+      ]);
+      await c.session.send("look");
+      await c.session.send("write a");
+      await c.session.send("make b");
+      const file = readFileSync(c.p.file, "utf8");
+      const list = readFileSync(path.join(c.folder, CHECKPOINTS, LIST), "utf8");
+      const got = c.session.rewindList();
+      expect(got).toMatchObject({
+        prompts: [
+          { n: 1, words: "look", files: 2 },
+          { n: 2, words: "write a", files: 2 },
+          { n: 3, words: "make b", files: 1 },
+        ],
+      });
+      // The store's view as it was read, for step 19 to ask whether code can be restored.
+      expect("kept" in got && got.kept?.refused(2)).toBeUndefined();
+      expect(readFileSync(c.p.file, "utf8")).toBe(file);
+      expect(readFileSync(path.join(c.folder, CHECKPOINTS, LIST), "utf8")).toBe(list);
+    });
+
+    it("lists the prompts for /rewind with no count when there is no store of copies", async () => {
+      const c = await copying([callTool("c1", "write_file", { path: "a.txt", content: "new" }), reply("done")], { more: { checkpoints: undefined } });
+      await c.session.send("write a");
+      expect(c.session.rewindList()).toEqual({ prompts: [{ n: 1, words: "write a", files: 0 }] });
+    });
+
+    it("says why the conversation file cannot be read when asked what /rewind lists", async () => {
+      const c = await copying([reply("seen")]);
+      await c.session.send("look");
+      writeFileSync(c.p.file, "not a session\n");
+      expect(c.session.rewindList()).toEqual({ problem: `${c.p.file} could not be read as a session (its first line is missing or damaged).` });
+    });
+
+    it("names what a session with no saved conversation lacks when asked what /rewind lists", async () => {
+      const c = await copying([], { more: { transcript: undefined } });
+      expect(() => c.session.rewindList()).toThrow(/^Session\.rewindList needs a saved session$/);
+    });
+
+    it("names what a session with no store of copies lacks when asked to restore code", async () => {
+      const c = await copying([], { more: { checkpoints: undefined } });
+      await expect(c.session.restoreCode(1, async () => true)).rejects.toThrow(/^Session\.restoreCode needs the store of file copies and a saved session$/);
+    });
   });
 });
 
@@ -1389,6 +1858,34 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     await session.send(big);
     expect(await session.makeRoom(new Lead("fake:b", [], 500))).toBe(UNSAVED);
     expect(a.seen).toHaveLength(1); // no summary request
+  });
+
+  // Release 9 plan, step 5's review (the user's choice): once a rewind's saved line could not be read back (Q14 (a)), a
+  // shortening of the conversation still on screen would save a conversation the file does not hold, so /compact and a
+  // switch's shortening are refused with Q14's line, writing nothing.
+  const unreadable = { rewindPrompt: () => undefined, reread: () => ({ reason: "it could not be opened" }) };
+  const Q14 = REWIND_WORDS.unreadable("it could not be opened");
+
+  it("refuses /compact with Q14's line after a rewind's line could not be read back, writing nothing", async () => {
+    const a = new Lead("fake:a", [measured("noted")], 10_000);
+    const { session, transcript, summaries } = await setup(a, { rewinding: unreadable });
+    await session.send(big);
+    expect(session.rewind(1)).toBe("unreadable");
+    const before = readFileSync(transcript.file, "utf8");
+    await expect(session.compact("")).rejects.toThrow(Q14);
+    expect([readFileSync(transcript.file, "utf8"), a.seen.length, summaries]).toEqual([before, 1, []]);
+  });
+
+  it("refuses a switch's shortening with Q14's line after a rewind's line could not be read back, writing nothing", async () => {
+    const a = new Lead("fake:a", [measured("noted")], 10_000);
+    const { session, transcript, summaries } = await setup(a, { rewinding: unreadable });
+    await session.send(big);
+    expect(session.rewind(1)).toBe("unreadable");
+    const before = readFileSync(transcript.file, "utf8");
+    await expect(session.makeRoom(new Lead("fake:b", [], 500))).rejects.toThrow(Q14);
+    expect([readFileSync(transcript.file, "utf8"), a.seen.length, summaries]).toEqual([before, 1, []]);
+    // A switch that needs no shortening is not one.
+    expect(await session.makeRoom(new Lead("fake:c", [], 10_000))).toBeUndefined();
   });
 
   it("refuses a switch while a turn runs, as it would shorten the history under it", async () => {
@@ -2536,6 +3033,325 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       session.instructionsLoaded(files().slice(1, 2), "session_start");
       await vi.waitFor(() => expect(errors.map((e) => [e.kind, e.attempted])).toEqual([["hook", "InstructionsLoaded hook"]]));
       expect(errors[0]!.message).toContain("notes is not running");
+    });
+  });
+
+  // Release 9 plan, step 7 (design, "Summarize from here", "Summarize up to here"; Q6 (b), Q8 (a), Q14 (a), Q16 (a),
+  // Q21 (a)): one side of a prompt summarised between turns, the conversation the file then reads back taken in place.
+  describe("the Summarize choices", () => {
+    // The conversation the file reads back, as a resume builds it (clilib.ts, WindowSessions).
+    const conversation = (t: Transcript): Conversation => {
+      const r = readTranscript(t.file, t.pictures);
+      if ("problem" in r) throw new Error(r.problem);
+      return { id: "s1", messages: r.withTools(r.tools, r.system).messages, system: r.system, transcript: t, prompts: r.prompts,
+        numbers: r.numbers, calls: r.calls, nextPicture: r.nextPicture, nextTask: r.nextTask, tools: r.tools, asked: r.asked,
+        told: r.told, lastTurn: r.lastTurn };
+    };
+    // The window's two reads; the read back fails with `fails`.
+    const rereads = (fails?: string) => ({
+      rewindPrompt: (): undefined => undefined,
+      reread: (t: Transcript): Conversation | { reason: string } => (fails ? { reason: fails } : conversation(t)),
+    });
+    // A saved session whose file has its start line, under the session's own tools and system prompt (`system`), so its
+    // file reads back; `resumed`, a resume's system line after it, the session then under that prompt.
+    async function started(lead: Provider, more: Partial<ConstructorParameters<typeof Session>[0]> = {}, said?: Said[], resumed?: string) {
+      const set = await setup(lead, { rewinding: rereads(), ...(resumed ? { system: resumed } : {}), ...more }, said);
+      const t = set.session.transcript!;
+      t.write({ t: "start", v: 1, id: "s1", project: top, lead: lead.id, version: "0.9.0", print: false, system: "t", tools: [echo.spec] });
+      if (resumed) t.write({ t: "system", system: resumed, box: true, setup: { sandbox: "live", network: "off", git: "repo" } });
+      return { ...set, transcript: t };
+    }
+    const saidBy = (text: string): Message => ({ role: "assistant", parts: [{ type: "text", text }], lead: "fake:a" });
+    const sent = (text: string): Message => ({ role: "assistant", parts: [{ type: "text", text }] });
+    const after = (summary: string) => typed(`${REWIND_WORDS.summaryAfter}\n\n${summary}`);
+    const before = (summary: string) => typed(`${REWIND_WORDS.summaryBefore}\n\n${summary}`);
+    const talk = async (session: Session, ...words: string[]) => {
+      for (const w of words) await session.send(w);
+    };
+    const three = () => [reply("One."), reply("Two."), reply("Three.")];
+    const asked = (lead: Lead) => lead.seen.map(({ system, messages, tools }) => ({ system, messages, tools }));
+
+    it.each([
+      ["from", [typed("one"), saidBy("One."), after("S")], [{ role: "user", parts: [{ type: "text", text: LATER_PART }, { type: "text", text: "two" }] }, sent("Two."), typed("three"), sent("Three.")]],
+      ["up to", [before("S"), typed("two"), saidBy("Two."), typed("three"), saidBy("Three.")], [typed("one"), sent("One.")]],
+    ] as const)("summarizes %s a prompt into the kept messages and one summary message, writing one line, as a resume of the file then sends", async (side, messages, part) => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("S"), reply("Next.")], 1_000_000);
+      const { session, transcript, summaries, errors } = await started(lead);
+      await talk(session, "one", "two", "three");
+      const lines = savedLines(transcript).length;
+      expect(await session.summarize(2, side)).toEqual({ summary: "S" });
+      const message = side === "from" ? after("S") : before("S");
+      expect(savedLines(transcript).slice(lines)).toEqual([{ t: "summarized", at: expect.any(String), side, n: 2, message }]);
+      expect(session.messages).toEqual(messages);
+      expect([session.prompts, session.numbers, session.system]).toEqual([["one", "two", "three"], [1, 2, 3], "t"]);
+      expect(lead.seen[3]!.messages).toEqual([...part, { role: "user", parts: [{ type: "text", text: INSTRUCTIONS }] }]);
+      expect([summaries, errors]).toEqual([[], []]); // no "shortened" event: the window says its own line (Q6 (b))
+      // A resume of the file, in a session of its own writing nothing, sends the same next request.
+      const again = new Lead("fake:a", [reply("Next.")], 1_000_000);
+      const resumed = new Session({ lead: again, tools: [echo], system: "t", ctx: await tempContext(), bus: new Bus() });
+      const { transcript: _, ...unsaved } = conversation(transcript);
+      resumed.load(unsaved);
+      await session.send("next");
+      await resumed.send("next");
+      expect(asked(again)).toEqual([asked(lead).at(-1)]);
+    });
+
+    it("fires PreCompact and PostCompact with the manual trigger, and no SessionStart or InstructionsLoaded", async () => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
+      const said: Said[] = [
+        { event: "PreCompact", names: ["manual"] },
+        { event: "PreCompact", names: ["auto"], stdout: "not this one" },
+        { event: "PostCompact", names: ["manual"] },
+        { event: "SessionStart" },
+        { event: "InstructionsLoaded" },
+      ];
+      const { session, inputs, errors } = await started(lead, {}, said);
+      await talk(session, "one", "two", "three");
+      expect(await session.summarize(2, "up to")).toEqual({ summary: "S" });
+      expect(inputs()).toEqual([
+        expect.objectContaining({ hook_event_name: "PreCompact", trigger: "manual", custom_instructions: null }),
+        expect.objectContaining({ hook_event_name: "PostCompact", trigger: "manual", compact_summary: "S" }),
+      ]);
+      expect(errors).toEqual([]);
+    });
+
+    // The step's review (the user's choice): a PreCompact hook's plain text joins the summary's instructions, as at /compact.
+    it("adds a PreCompact hook's plain text to the summary request's instructions, as /compact does", async () => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
+      const { session, errors } = await started(lead, {}, [{ event: "PreCompact", names: ["manual"], stdout: "keep the file names" }]);
+      await talk(session, "one", "two", "three");
+      expect(await session.summarize(2, "up to")).toEqual({ summary: "S" });
+      expect(texts(lead.seen[3]!.messages.at(-1)!).at(-1)).toBe(`${INSTRUCTIONS}\n\nFocus on: keep the file names`);
+      expect(errors).toEqual([]);
+    });
+
+    it("changes nothing at a PreCompact hook's block, asking for no summary and writing no line", async () => {
+      const lead = new Lead("fake:a", three(), 1_000_000);
+      const block = JSON.stringify({ decision: "block", reason: "not now" });
+      const { session, transcript } = await started(lead, {}, [{ event: "PreCompact", stdout: block }]);
+      await talk(session, "one", "two", "three");
+      const messages = [...session.messages];
+      expect(await session.summarize(2, "from")).toEqual({ problem: "a PreCompact hook blocked it: not now", through: false });
+      expect([session.messages, lead.seen.length]).toEqual([messages, 3]);
+      expect(savedLines(transcript).some((l) => l.t === "summarized")).toBe(false);
+    });
+
+    it("changes nothing and writes no line when the summary fits the window alone but not with the part it keeps", async () => {
+      const lead = new Lead("fake:a", [measured("One."), measured("Two."), summaryOf("S")], 1_000_000);
+      const { session, transcript } = await started(lead);
+      await talk(session, big, "two");
+      const messages = [...session.messages];
+      const window = 500;
+      Object.assign(lead, { contextWindow: async () => window }); // the ratio is 1 token a character
+      expect(characters("t", [after("S")], [echo.spec])).toBeLessThan(window);
+      expect(characters("t", [typed(big), sent("One."), after("S")], [echo.spec])).toBeGreaterThan(window);
+      expect(await session.summarize(2, "from")).toEqual({ problem: REWIND_WORDS.tooBig, through: false });
+      expect([session.messages, lead.seen.length]).toEqual([messages, 3]);
+      expect(savedLines(transcript).some((l) => l.t === "summarized")).toBe(false);
+    });
+
+    it("goes ahead when the size of what it leaves cannot be told", async () => {
+      const unmeasured = (text: string) => ({ ...reply(text), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+      const lead = new Lead("fake:a", [unmeasured("One."), unmeasured("Two."), summaryOf("S")], 1);
+      const { session } = await started(lead);
+      await talk(session, big, "two");
+      expect(await session.summarize(2, "from")).toEqual({ summary: "S" });
+      expect(session.messages).toEqual([typed(big), saidBy("One."), after("S")]);
+    });
+
+    it("asks for nothing and says there is nothing before the first prompt to summarize", async () => {
+      const lead = new Lead("fake:a", three(), 1_000_000);
+      const { session, transcript } = await started(lead);
+      await talk(session, "one", "two");
+      const messages = [...session.messages];
+      expect(await session.summarize(1, "up to")).toEqual({ problem: REWIND_WORDS.nothingBefore(1), through: false });
+      expect([session.messages, lead.seen.length]).toEqual([messages, 2]);
+      expect(savedLines(transcript).some((l) => l.t === "summarized")).toBe(false);
+    });
+
+    // The step's review (the user's wording): the line names the chosen prompt, which need not be prompt 1.
+    it("names the chosen prompt when there is nothing before it, the first listed after a rewind to before prompt 1", async () => {
+      const lead = new Lead("fake:a", [...three(), reply("Four.")], 1_000_000);
+      const { session, transcript } = await started(lead);
+      await talk(session, "one", "two", "three");
+      expect(session.rewind(1)).toBe("done");
+      await talk(session, "four");
+      expect([session.prompts, session.numbers]).toEqual([["four"], [4]]);
+      expect(await session.summarize(4, "up to")).toEqual({ problem: "There is nothing before prompt 4 to summarize.", through: false });
+      expect(lead.seen).toHaveLength(4);
+      expect(savedLines(transcript).some((l) => l.t === "summarized")).toBe(false);
+    });
+
+    // Review point 10: a prompt folded into an earlier summary is split from the saved messages, the summary dropped.
+    it.each([
+      ["from", [typed("one"), saidBy("One."), after("S")], [LATER_PART, "two", "Two.", "three", "Three.", "four", "Four."]],
+      ["up to", [before("S"), typed("two"), saidBy("Two."), typed("three"), saidBy("Three."), typed("four"), saidBy("Four.")], ["one", "One."]],
+    ] as const)("summarizes %s a prompt folded into an earlier /compact summary from the saved messages, saying the split went through it", async (side, messages, part) => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("C"), reply("Four."), summaryOf("S")], 1_000_000);
+      const { session } = await started(lead);
+      await talk(session, "one", "two", "three");
+      expect(await session.compact("")).toBeUndefined();
+      await talk(session, "four");
+      expect(await session.summarize(2, side)).toEqual({ summary: "S" });
+      expect(session.messages).toEqual(messages);
+      expect(session.prompts).toEqual(["one", "two", "three", "four"]);
+      expect(lead.seen.at(-1)!.messages.flatMap(texts)).toEqual([...part, INSTRUCTIONS]);
+    });
+
+    it("says the split went through an earlier summary when what it leaves does not fit", async () => {
+      const lead = new Lead("fake:a", [measured("One."), measured("Two."), summaryOf("C"), measured("Three."), summaryOf("S")], 1_000_000);
+      const { session } = await started(lead);
+      await talk(session, big, "two");
+      expect(await session.compact("")).toBeUndefined();
+      await talk(session, "three");
+      Object.assign(lead, { contextWindow: async () => 500 });
+      expect(await session.summarize(2, "from")).toEqual({ problem: REWIND_WORDS.tooBig, through: true });
+    });
+
+    it("makes the split requests and the joining one for a part too long for one request, as /compact does", async () => {
+      const lead = new Lead("fake:a", [...three(), new TooLong("prompt is too long"), summaryOf("FIRST"), summaryOf("SECOND"), summaryOf("BOTH")], 1_000_000);
+      const { session, usages } = await started(lead);
+      await talk(session, "one", "two", "three");
+      expect(await session.summarize(3, "up to")).toEqual({ summary: "BOTH" });
+      expect(lead.seen.slice(3).map(isSummary)).toEqual([true, true, true, true]);
+      expect(session.messages[0]).toEqual(before("BOTH"));
+      // Each request that answered is counted as summary usage, apart from the conversation's context (stats.ts).
+      expect(usages.filter((u) => u.summary)).toEqual(Array(3).fill({ provider: "fake:a", usage, summary: true }));
+    });
+
+    it("changes nothing when it is stopped during the summary request", async () => {
+      const stop = new AbortController();
+      const stopped = () => {
+        stop.abort();
+        throw new Error("Request was aborted.");
+      };
+      const lead = new Lead("fake:a", [...three(), stopped], 1_000_000);
+      const { session, transcript, errors } = await started(lead);
+      await talk(session, "one", "two", "three");
+      const messages = [...session.messages];
+      expect(await session.summarize(2, "from", stop.signal)).toEqual({ problem: CANCELLED, through: false });
+      expect([session.messages, errors]).toEqual([messages, []]);
+      expect(savedLines(transcript).some((l) => l.t === "summarized")).toBe(false);
+    });
+
+    // Rev 3 (assumption 12): the fit check measures the request the session sends next, a kept part ending in a user
+    // message joining the summary's as sentAll joins them.
+    // "up to": the kept reply is measured without its own content, as the file reads it back (Q16 (a)).
+    const own = { provider: "anthropic", content: [{ type: "thinking", thinking: "", signature: "sig" }] };
+    it.each([
+      ["from", [{ role: "user", parts: [{ type: "text", text: "one" }, ...after("S").parts] }]],
+      ["up to", [{ role: "user", parts: [...before("S").parts, { type: "text", text: "two" }] }, sent("Two.")]],
+    ] as const)("measures for its fit check the very request the session builds next, summarizing %s, the summary joining a kept user message", async (side, messages) => {
+      const unmeasured = (text: string) => ({ ...reply(text), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+      const lead = new Lead("fake:a", [new Error("declined"), { ...unmeasured("Two."), native: own }, summaryOf("S")], 1_000_000);
+      const counted: CompletionRequest[] = [];
+      Object.assign(lead, { countTokens: async (req: CompletionRequest) => (counted.push(structuredClone({ ...req, signal: undefined, shrunk: undefined })), 10) });
+      const { session } = await started(lead);
+      await talk(session, "one", "two");
+      expect(session.messages).toEqual([typed("one"), typed("two"), { ...saidBy("Two."), native: own }]);
+      counted.length = 0;
+      expect(await session.summarize(2, side)).toEqual({ summary: "S" });
+      const next = { id: "fake:b", complete: async (): Promise<Turn> => reply("not asked"), contextWindow: async () => 500_000 };
+      expect(await session.makeRoom(next)).toBeUndefined(); // it asks the size of the request the session would send now
+      expect(counted).toHaveLength(2);
+      const [checked, sentNext] = counted.map(({ system, messages, tools }) => ({ system, messages, tools }));
+      expect(checked).toEqual(sentNext);
+      expect(checked!.messages).toEqual(messages);
+    });
+
+    // The step's review: the same, the split going through an earlier /compact summary, the part before rebuilt from the
+    // saved messages without its replies' own content, and ending in a user message the summary joins.
+    it("measures for its fit check the very request the session builds next, summarizing from a prompt folded into an earlier /compact summary", async () => {
+      const unmeasured = (text: string) => ({ ...reply(text), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+      const turns = [{ ...unmeasured("One."), native: own }, new Error("declined"), unmeasured("Three."), summaryOf("C"), unmeasured("Four."), summaryOf("S")];
+      const lead = new Lead("fake:a", turns, 1_000_000);
+      const counted: CompletionRequest[] = [];
+      Object.assign(lead, { countTokens: async (req: CompletionRequest) => (counted.push(structuredClone({ ...req, signal: undefined, shrunk: undefined })), 10) });
+      const { session } = await started(lead);
+      await talk(session, "one", "two", "three");
+      expect(await session.compact("")).toBeUndefined();
+      await talk(session, "four");
+      counted.length = 0;
+      expect(await session.summarize(3, "from")).toEqual({ summary: "S" });
+      const next = { id: "fake:b", complete: async (): Promise<Turn> => reply("not asked"), contextWindow: async () => 500_000 };
+      expect(await session.makeRoom(next)).toBeUndefined();
+      expect(counted).toHaveLength(2);
+      const [checked, sentNext] = counted.map(({ system, messages, tools }) => ({ system, messages, tools }));
+      expect(checked).toEqual(sentNext);
+      expect(checked!.system).toBe("t, read again"); // the /compact's prompt, in force after the summary too
+      expect(checked!.messages).toEqual([typed("one"), sent("One."), { role: "user", parts: [{ type: "text", text: "two" }, ...after("S").parts] }]);
+    });
+
+    it("writes no line but the summarized one, also in a session resumed under another setup", async () => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
+      const { session, transcript } = await started(lead, {}, undefined, "t in the box");
+      await talk(session, "one", "two", "three");
+      const lines = savedLines(transcript).length;
+      expect(await session.summarize(3, "up to")).toEqual({ summary: "S" });
+      expect(savedLines(transcript).slice(lines).map((l) => l.t)).toEqual(["summarized"]);
+      expect(session.system).toBe("t in the box");
+    });
+
+    it("changes nothing when its line cannot be written, saying the saving line once", async () => {
+      class FailsSummarized extends Transcript {
+        #broken: string | null = null;
+        override get failed(): string | null {
+          return this.#broken ?? super.failed;
+        }
+        override write(line: Parameters<Transcript["write"]>[0]): void {
+          if (line.t === "summarized") this.#broken = "the disk is full";
+          else super.write(line);
+        }
+      }
+      const s = saving();
+      const t = new FailsSummarized(s.file, s.pictures, { inherits: true });
+      const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
+      const { session, errors } = await started(lead, { transcript: t });
+      await talk(session, "one", "two", "three");
+      const messages = [...session.messages];
+      expect(await session.summarize(2, "up to")).toBe("unsaved");
+      expect(session.messages).toEqual(messages);
+      expect(errors.map((e) => e.kind)).toEqual(["saving"]);
+      expect(await session.summarize(2, "up to")).toBe("unsaved");
+      expect([errors.length, lead.seen.length]).toEqual([1, 4]);
+    });
+
+    // Q14 (a): the line is saved, but the file cannot be read back.
+    it("says Q14's line when its saved line cannot be read back, refusing every later prompt, rewind and summary with it", async () => {
+      const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
+      const { session, transcript, errors } = await started(lead, { rewinding: rereads("it could not be opened") });
+      await talk(session, "one", "two", "three");
+      const messages = [...session.messages];
+      const line = REWIND_WORDS.unreadable("it could not be opened");
+      expect(await session.summarize(2, "up to")).toBe("unreadable");
+      expect(savedLines(transcript).at(-1)).toMatchObject({ t: "summarized", side: "up to", n: 2 });
+      expect(errors).toEqual([{ kind: "saving", attempted: transcript.file, message: line, lead: "fake:a" }]);
+      expect(session.messages).toEqual(messages);
+      await expect(session.send("more")).rejects.toThrow(line);
+      expect(() => session.rewind(1)).toThrow(line);
+      await expect(session.summarize(3, "from")).rejects.toThrow(line);
+      expect(lead.seen).toHaveLength(4);
+    });
+
+    it("refuses while a turn runs, and holds the session busy while its summary is asked for", async () => {
+      const held = new Held("fake:a");
+      const { session } = await started(held);
+      const turn = session.send("one");
+      await sleep(20);
+      await expect(session.summarize(1, "from")).rejects.toThrow("A turn is already running");
+      held.answer("One.");
+      await turn;
+      const summary = session.summarize(1, "from");
+      await vi.waitFor(() => expect(held.asked).toHaveLength(2));
+      await expect(session.send("meanwhile")).rejects.toThrow("A turn is already running");
+      held.answer("S");
+      expect(await summary).toEqual({ summary: "S" });
+    });
+
+    it("names the missing option when a session not given the window's reads is asked to summarize", async () => {
+      const { session, transcript } = await setup(new Lead("fake:a", []));
+      await expect(session.summarize(1, "from")).rejects.toThrow(/^Session\.summarize needs the rewinding option$/);
+      expect(existsSync(transcript.file)).toBe(false);
     });
   });
 });
@@ -5103,6 +5919,16 @@ describe("Session, saving turns", { timeout: 15_000 }, () => {
     expect(read(transcript).unsaved).toEqual([]);
   });
 
+  // Release 9 plan, step 3: one number per typed prompt, on its own line and on its turn's boundary line.
+  it("writes a typed prompt's number on its own line and on its turn line alike", async () => {
+    const { session, transcript } = await setup([reply("One."), reply("Two.")]);
+    await session.send("one");
+    await session.send("two");
+    const numbered = savedLines(transcript).flatMap((l) =>
+      l.t === "turn" ? [`turn ${l.n}`] : l.t === "message" && l.n !== undefined ? [`prompt ${l.n}`] : []);
+    expect(numbered).toEqual(["prompt 1", "turn 1", "prompt 2", "turn 2"]);
+  });
+
   it("writes no boundary for a turn with no typed words, handing neither it nor one with no model text", async () => {
     const waiting = ["Command t1 finished"];
     const inbox = () => waiting.splice(0);
@@ -5228,7 +6054,9 @@ describe("Session, saving turns", { timeout: 15_000 }, () => {
     const memory = handing();
     const again = await loading(memory);
     again.load(conversation("a3", resumed, read(resumed)));
-    expect(memory.handed.map(bare)).toEqual([{ session: "a3", n: 2, typed: "two", texts: ["Second."] }]);
+    // Numbered 3: the torn line may have held prompt 2's number, which is never handed out again (release 9 plan, step 3;
+    // the review's fix 3).
+    expect(memory.handed.map(bare)).toEqual([{ session: "a3", n: 3, typed: "two", texts: ["Second."] }]);
   });
 
   it("gives a long turn the same parts and labels live and read back", async () => {
@@ -6471,5 +7299,552 @@ describe("Session, PostModelSwitch (release 8e plan, step 14)", { timeout: 15_00
     expect([s.errors, s.notes]).toEqual([[], []]);
     await s.session.send("go", undefined, undefined, Date.now());
     expect(b.seen[0]!.at(-1)!.parts).toEqual([said("go")]);
+  });
+});
+
+// Release 9 plan, step 5 (Q14 (a), Q15 (a), Q21 (a)): Restore conversation in the session. One rewound line is written,
+// and the conversation the file then reads back is taken in place, the session's other state kept.
+describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
+  let top: string;
+  let n = 0;
+  beforeAll(() => {
+    top = fileTempDir("tachi-rewind-");
+  });
+  // A session's file in a sessions folder of the test's own, its start line written; `inherits`, so no PowerShell starts.
+  const saving = (id = `r${++n}`) => {
+    const dir = path.join(top, "sessions", "project");
+    const t = new Transcript(path.join(dir, `${id}.jsonl`), path.join(dir, id, "pictures"), { inherits: true });
+    t.write({ t: "start", v: 1, id, project: top, lead: "fake:a", version: "0.9.0", print: false, system: "t", tools: [] });
+    return { t, dir, id };
+  };
+  const savedLines = (t: Transcript) =>
+    readFileSync(t.file, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Line);
+  const read = (file: string, pictures = "") => {
+    const r = readTranscript(file, pictures);
+    if ("problem" in r) throw new Error(r.problem);
+    return r;
+  };
+  // The window's two reads (clilib.ts, WindowSessions) as a resume reads the file, putting no prompt in the line; or a
+  // read back that fails with `fails`.
+  const rereads = (fails?: string) => ({
+    rewindPrompt: (): undefined => undefined,
+    reread: (t: Transcript): Conversation | { reason: string } => {
+      if (fails) return { reason: fails };
+      const r = read(t.file, t.pictures);
+      return { id: "r", messages: r.withTools(r.tools, r.system).messages, system: r.system, transcript: t, prompts: r.prompts,
+        numbers: r.numbers, calls: r.calls, nextPicture: r.nextPicture, nextTask: r.nextTask, tools: r.tools, asked: r.asked,
+        told: r.told, lastTurn: r.lastTurn };
+    },
+  });
+  // The saver's stand-in, also keeping each drop it is given.
+  const dropping = () => {
+    const drops: [string, number[]][] = [];
+    return { ...handing(), drops, drop: (session: string, turns: readonly number[]) => void drops.push([session, [...turns]]) };
+  };
+  // A transcript whose write of the rewound line fails, as `write` records a failure: without throwing. `whole`: the line
+  // reaches the file all but its line break first.
+  class FailsRewound extends Transcript {
+    #broken: string | null = null;
+    whole = false;
+    override get failed(): string | null {
+      return this.#broken ?? super.failed;
+    }
+    override write(line: Parameters<Transcript["write"]>[0]): void {
+      if (line.t !== "rewound") return super.write(line);
+      const { t, ...rest } = line;
+      if (this.whole) appendFileSync(this.file, JSON.stringify({ t, at: new Date().toISOString(), ...rest }));
+      this.#broken = "the disk is full";
+    }
+  }
+  const said = (text: string): Message => ({ role: "assistant", parts: [{ type: "text", text }], lead: "fake:a" });
+  const typed = (text: string): Message => ({ role: "user", parts: [{ type: "text", text }] });
+
+  it("cuts the conversation to before a prompt as the file reads it back, writing one rewound line", async () => {
+    const { t } = saving();
+    const session = new Session({ lead: new FakeProvider("a", [reply("One."), reply("Two."), reply("Three.")]), tools: [echo],
+      system: "t", ctx: await tempContext(), bus: new Bus(), transcript: t, rewinding: rereads() });
+    for (const words of ["one", "two", "three"]) await session.send(words);
+    const before = savedLines(t).length;
+    expect(session.rewind(2)).toBe("done");
+    expect(savedLines(t).slice(before)).toEqual([{ t: "rewound", at: expect.any(String), n: 2 }]);
+    const r = read(t.file, t.pictures);
+    expect([session.messages, session.prompts, session.numbers]).toEqual([r.messages, r.prompts, r.numbers]);
+    expect(session.messages).toEqual([typed("one"), said("One.")]);
+    expect([session.prompts, session.numbers, session.latestPrompt]).toEqual([["one"], [1], 1]);
+    expect(session.transcript).toBe(t);
+  });
+
+  it("holds its own busy guard while it reads the file, so no turn, load or shortening starts then", async () => {
+    const { t } = saving();
+    let session!: Session;
+    const refused: string[] = [];
+    const tries: Promise<unknown>[] = [];
+    const tryAll = () => {
+      try {
+        session.load({ id: "x", messages: [], system: "t", prompts: [], calls: [], nextPicture: 1, nextTask: 1 });
+      } catch (err) {
+        refused.push((err as Error).message);
+      }
+      tries.push(session.send("in the middle"), session.compact(""));
+    };
+    const base = rereads();
+    const rewinding = {
+      rewindPrompt: () => (tryAll(), undefined),
+      reread: (tt: Transcript) => (tryAll(), base.reread(tt)),
+    };
+    session = new Session({ lead: new FakeProvider("a", [reply("One."), reply("Two.")]), tools: [echo], system: "t",
+      ctx: await tempContext(), bus: new Bus(), transcript: t, rewinding });
+    await session.send("one");
+    await session.send("two");
+    expect(session.rewind(2)).toBe("done");
+    const settled = await Promise.allSettled(tries);
+    expect(settled.map((s) => (s.status === "rejected" ? (s.reason as Error).message : s.status))).toEqual(
+      Array(4).fill("A turn is already running"),
+    );
+    expect(refused).toEqual(Array(2).fill("A turn is already running"));
+    expect(session.prompts).toEqual(["one"]);
+  });
+
+  it("names the missing option when a session not given the window's reads is asked to rewind", async () => {
+    const { t } = saving();
+    const session = new Session({ lead: new FakeProvider("a", []), tools: [], system: "t", ctx: await tempContext(), bus: new Bus(),
+      transcript: t });
+    expect(() => session.rewind(1)).toThrow(/^Session\.rewind needs the rewinding option$/);
+    expect(savedLines(t).some((l) => l.t === "rewound")).toBe(false);
+  });
+
+  it("refuses to rewind while a turn runs, leaving the turn as it is", async () => {
+    const { t } = saving();
+    const lead = new Held("fake:a");
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), transcript: t,
+      rewinding: rereads() });
+    const turn = session.send("hi");
+    await sleep(20);
+    expect(() => session.rewind(1)).toThrow("A turn is already running");
+    lead.answer("ok");
+    await turn;
+    expect(session.prompts).toEqual(["hi"]);
+    expect(savedLines(t).some((l) => l.t === "rewound")).toBe(false);
+  });
+
+  it("drops the rewound-away turns from the saver, and a saved record handed out before still writes into the same file", async () => {
+    const { t } = saving();
+    const memory = dropping();
+    const session = new Session({ lead: new FakeProvider("a", [reply("One."), reply("Two."), reply("Three.")]), tools: [echo],
+      system: "t", ctx: await tempContext(), bus: new Bus(), id: "s1", transcript: t, memory, rewinding: rereads() });
+    for (const words of ["one", "two", "three"]) await session.send(words);
+    expect(memory.handed.map((h) => h.n)).toEqual([1, 2, 3]);
+    expect(session.rewind(2)).toBe("done");
+    expect(memory.drops).toEqual([["s1", [2, 3]]]);
+    memory.handed[0]!.record();
+    expect(savedLines(t).at(-1)).toEqual({ t: "saved", at: expect.any(String), n: 1 });
+    expect(memory.handed).toHaveLength(3); // nothing handed again
+  });
+
+  it("sends the hook text waiting before the rewind with the next prompt", async () => {
+    const { t } = saving();
+    const lead = new FakeProvider("a", [reply("One."), reply("Two."), reply("Again.")]);
+    const session = new Session({ lead, tools: [echo], system: "t", ctx: await tempContext(), bus: new Bus(), transcript: t,
+      rewinding: rereads() });
+    await session.send("one");
+    await session.send("two");
+    session.waitForNext([{ event: "SessionStart", text: "from a hook" }]);
+    expect(session.rewind(2)).toBe("done");
+    await session.send("again");
+    expect(lead.seen[2]).toEqual([
+      typed("one"),
+      { role: "assistant", parts: [{ type: "text", text: "One." }] }, // as sent, without the lead's mark
+      { role: "user", parts: [{ type: "text", text: "SessionStart hook:\nfrom a hook", from: "hooks" }, { type: "text", text: "again" }] },
+    ]);
+  });
+
+  it("changes nothing when the rewound line cannot be written, saying the saving line once", async () => {
+    const s = saving();
+    const t = new FailsRewound(s.t.file, s.t.pictures, { inherits: true });
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const memory = dropping();
+    const session = new Session({ lead: new FakeProvider("a", [reply("One."), reply("Two.")]), tools: [echo], system: "t",
+      ctx: await tempContext(), bus, id: "s1", transcript: t, memory, rewinding: rereads() });
+    await session.send("one");
+    await session.send("two");
+    const messages = [...session.messages];
+    expect(session.rewind(1)).toBe("unsaved");
+    expect([session.messages, session.prompts, session.numbers, memory.drops]).toEqual([messages, ["one", "two"], [1, 2], []]);
+    expect(errors.map((e) => [e.kind, e.message])).toEqual([
+      ["saving", `Saving this session stopped: ${t.file} could not be written (the disk is full). ` +
+        "It cannot be resumed, and a conversation too long for the model will end with an error."],
+    ]);
+    expect(session.rewind(1)).toBe("unsaved");
+    expect(errors).toHaveLength(1);
+    expect(savedLines(t).some((l) => l.t === "rewound")).toBe(false);
+  });
+
+  // Q21 (a): the live window was told the write failed; a resume, once mend has marked the cut, and a branch's copy of
+  // the file as it was, read it as not rewound too.
+  it("reads a whole rewound line its write left without its line break as not rewound, live, at a resume and in a branch", async () => {
+    const s = saving();
+    const t = new FailsRewound(s.t.file, s.t.pictures, { inherits: true });
+    t.whole = true;
+    const session = new Session({ lead: new FakeProvider("a", [reply("One."), reply("Two.")]), tools: [echo], system: "t",
+      ctx: await tempContext(), bus: new Bus(), transcript: t, rewinding: rereads() });
+    await session.send("one");
+    await session.send("two");
+    const messages = [...session.messages];
+    expect(session.rewind(1)).toBe("unsaved");
+    expect(readFileSync(t.file, "utf8")).toMatch(/\{"t":"rewound","at":"[^"]*","n":1\}$/);
+    expect([session.messages, session.prompts]).toEqual([messages, ["one", "two"]]);
+    // A branch's copy, made from the file as it was left.
+    copySession(s.dir, s.id, `${s.id}-copy`);
+    const copy = read(path.join(s.dir, `${s.id}-copy.jsonl`));
+    expect([copy.messages, copy.prompts]).toEqual([messages, ["one", "two"]]);
+    // A resume, which mends the file first.
+    new Transcript(t.file, t.pictures).mend();
+    const resumed = read(t.file, t.pictures);
+    expect(savedLines(t).at(-1)).toEqual({ t: "cut-short", at: expect.any(String) });
+    expect([resumed.messages, resumed.prompts]).toEqual([messages, ["one", "two"]]);
+  });
+
+  // Q14 (a): the line is saved, but the file cannot be read back.
+  it("says Q14's line once when the saved line cannot be read back, keeping the conversation and refusing later prompts and rewinds with it", async () => {
+    const { t } = saving();
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const memory = dropping();
+    const lead = new FakeProvider("a", [reply("One."), reply("Two.")]);
+    const session = new Session({ lead, tools: [echo], system: "t", ctx: await tempContext(), bus, id: "s1", transcript: t, memory,
+      rewinding: rereads("it could not be opened") });
+    await session.send("one");
+    await session.send("two");
+    const messages = [...session.messages];
+    const line = REWIND_WORDS.unreadable("it could not be opened");
+    expect(session.rewind(2)).toBe("unreadable");
+    expect(savedLines(t).at(-1)).toEqual({ t: "rewound", at: expect.any(String), n: 2 });
+    expect(errors).toEqual([{ kind: "saving", attempted: t.file, message: line, lead: "fake:a" }]);
+    expect([session.messages, session.prompts]).toEqual([messages, ["one", "two"]]);
+    expect(memory.drops).toEqual([["s1", [2]]]); // the line is saved, so its turns will never be handed again
+    await expect(session.send("more")).rejects.toThrow(line);
+    expect(() => session.rewind(1)).toThrow(line);
+    expect([lead.seen.length, errors.length]).toEqual([2, 1]);
+    expect(savedLines(t).filter((l) => l.t === "rewound")).toHaveLength(1);
+  });
+
+  // Release 9 plan, step 13; design, "Files follow time, not the conversation".
+  it("undoes the turns a conversation rewind took away when code is then restored to an earlier prompt", async () => {
+    const { t, dir, id } = saving();
+    const ctx = await tempContext();
+    const a = path.join(ctx.root, "a.txt");
+    writeFileSync(a, "zero");
+    const writes = ["one", "two", "three", "four"].flatMap((w, i) => [callTool(`c${i}`, "write_file", { path: "a.txt", content: w }), reply("done")]);
+    const session = new Session({ lead: new FakeProvider("a", [...writes, reply("Five.")]), tools: [writeFileTool], system: "t", ctx, bus: new Bus(), id,
+      transcript: t, rewinding: rereads(), copies: "off", checkpoints: new Checkpoints(ctx.workspace, "off") });
+    for (const words of ["one", "two", "three", "four"]) await session.send(words);
+    expect(session.rewind(3)).toBe("done");
+    await session.send("five");
+    expect(readFileSync(a, "utf8")).toBe("four");
+    expect(await session.restoreCode(3, async () => true)).toMatchObject({ kind: "done", put: 1, notPut: [] });
+    expect(readFileSync(a, "utf8")).toBe("two");
+    expect(existsSync(path.join(dir, id, RESTORES))).toBe(true);
+  });
+
+  // Release 9 plan, step 15 (review point 8): Restore code and conversation together.
+  describe("restoring code and conversation together", () => {
+    // A transcript whose write of one kind of line fails, as `write` records a failure: without throwing. `whole`: the
+    // line reaches the file all but its line break first.
+    class FailsOn extends Transcript {
+      #broken: string | null = null;
+      kind = "";
+      whole = false;
+      override get failed(): string | null {
+        return this.#broken ?? super.failed;
+      }
+      override write(line: Parameters<Transcript["write"]>[0]): void {
+        if (line.t !== this.kind) return super.write(line);
+        const { t, ...rest } = line;
+        if (this.whole) appendFileSync(this.file, JSON.stringify({ t, at: new Date().toISOString(), ...rest }));
+        this.#broken = "the disk is full";
+      }
+    }
+    // A workspace that can be marked as a box known to have stopped (step 14).
+    class Stopping extends LocalWorkspace {
+      stopped = false;
+    }
+    // A workspace whose swap of `lose` is done and then answers that its answer was lost, as the box's finish can
+    // (step 13's review, round 2). The host's own swap never loses its answer, so its type has no such answer; the
+    // box's (Workspace's) is given through `never`.
+    class Losing extends LocalWorkspace {
+      lose = "";
+      override async swapIn(...args: Parameters<LocalWorkspace["swapIn"]>): ReturnType<LocalWorkspace["swapIn"]> {
+        const got = await super.swapIn(...args);
+        const lost: Unknown = { kind: "unknown", error: "the answer was lost" };
+        return args[0] === this.lose ? (lost as never) : got;
+      }
+    }
+    // A session's file and a project of its own holding a.txt and b.txt; each of the two prompts has the lead write both,
+    // the copies taken in "off", or in "live" through a Stopping workspace. `fails`: the kind of line that cannot be
+    // written, `whole` as FailsOn's.
+    // A workspace that counts the looks at files, which Restore code's check begins with.
+    class Counting extends LocalWorkspace {
+      looks = 0;
+      override async look(...args: Parameters<LocalWorkspace["look"]>) {
+        this.looks++;
+        return super.look(...args);
+      }
+    }
+    const both = async (
+      o: {
+        fails?: string;
+        whole?: boolean;
+        reads?: ReturnType<typeof rereads>;
+        live?: boolean;
+        losing?: boolean;
+        leftovers?: { ended: Promise<void>; stop: () => void };
+      } = {},
+    ) => {
+      const s = saving();
+      const t = o.fails ? Object.assign(new FailsOn(s.t.file, s.t.pictures, { inherits: true }), { kind: o.fails, whole: o.whole ?? false }) : s.t;
+      const ctx = await tempContext();
+      const workspace = o.live ? new Stopping(ctx.root) : o.losing ? new Losing(ctx.root) : o.leftovers ? new Counting(ctx.root) : ctx.workspace;
+      const [a, b] = ["a.txt", "b.txt"].map((f) => path.join(ctx.root, f)) as [string, string];
+      writeFileSync(a, "a0");
+      writeFileSync(b, "b0");
+      const writes = (k: number) => [
+        callTool(`a${k}`, "write_file", { path: "a.txt", content: `a${k}` }),
+        callTool(`b${k}`, "write_file", { path: "b.txt", content: `b${k}` }),
+        reply("done"),
+      ];
+      const bus = new Bus();
+      const errors = collectErrors(bus);
+      const memory = dropping();
+      const place = o.live ? "live" : "off";
+      const session = new Session({ lead: new FakeProvider("a", [...writes(1), ...writes(2), ...writes(3)]), tools: [writeFileTool], system: "t",
+        ctx: { ...ctx, workspace }, bus, id: s.id, transcript: t, memory, rewinding: o.reads ?? rereads(), copies: place,
+        checkpoints: new Checkpoints(workspace, place), ...(o.leftovers && { leftovers: o.leftovers }) });
+      await session.send("one");
+      await session.send("two");
+      const contents = () => [readFileSync(a, "utf8"), readFileSync(b, "utf8")];
+      const restores = path.join(s.dir, s.id, RESTORES);
+      return { ...s, t, workspace, a, b, real: [realpathSync.native(a), realpathSync.native(b)], session, errors, memory, contents, restores };
+    };
+
+    it("saves a restoring line before any file is touched, puts the files back, then one rewound line with the same id, the conversation taken in place", async () => {
+      const c = await both();
+      const before = savedLines(c.t).length;
+      let then: [Line[], string[]] | undefined;
+      const got = await c.session.restoreBoth(2, async () => true, undefined, { begun: () => void (then = [savedLines(c.t).slice(before), c.contents()]) });
+      const added = savedLines(c.t).slice(before);
+      const id = (added[0] as { id: string }).id;
+      expect(added).toEqual([
+        { t: "restoring", at: expect.any(String), id, n: 2, files: c.real, folder: path.join(c.restores, id) },
+        { t: "rewound", at: expect.any(String), n: 2, id },
+      ]);
+      expect(then).toEqual([[added[0]], ["a2", "b2"]]);
+      expect(got).toEqual({ kind: "done", id, folder: path.join(c.restores, id), put: 2, notPut: [], cannot: [], conversation: "done" });
+      expect(c.contents()).toEqual(["a1", "b1"]);
+      const r = read(c.t.file, c.t.pictures);
+      expect([c.session.messages, c.session.prompts, c.session.numbers]).toEqual([r.messages, ["one"], [1]]);
+      expect(r.interrupted).toEqual([]);
+      expect(c.memory.drops).toEqual([[c.id, [2]]]);
+      expect(c.errors).toEqual([]);
+    });
+
+    it("names each file not put back in its rewound line, the others put back and the conversation rewound", async () => {
+      const c = await both();
+      const got = await c.session.restoreBoth(2, async () => true, undefined, { begun: () => writeFileSync(c.b, "by hand") });
+      expect(got).toMatchObject({ kind: "done", put: 1, notPut: [{ path: c.real[1], reason: REWIND_WORDS.reasons.changedWhileAsked }], conversation: "done" });
+      expect(c.contents()).toEqual(["a1", "by hand"]);
+      expect(savedLines(c.t).at(-1)).toEqual({ t: "rewound", at: expect.any(String), n: 2, id: expect.any(String), skipped: [c.real[1]] });
+      expect(c.session.prompts).toEqual(["one"]);
+    });
+
+    // Step 15's review (the user's choice): a file whose put-back may or may not have been done is named as not put
+    // back in the rewound line too.
+    it("names a file whose put-back lost its answer in its rewound line, the conversation rewound", async () => {
+      const c = await both({ losing: true });
+      (c.workspace as Losing).lose = c.real[1]!;
+      const got = await c.session.restoreBoth(2, async () => true);
+      expect(got).toMatchObject({ kind: "done", put: 1, unknown: [{ path: c.real[1], error: "the answer was lost" }], conversation: "done" });
+      expect(savedLines(c.t).at(-1)).toEqual({ t: "rewound", at: expect.any(String), n: 2, id: expect.any(String), skipped: [c.real[1]] });
+      expect(c.session.prompts).toEqual(["one"]);
+    });
+
+    // Step 15's review (the user's choice): the launch's clean-up of an interrupted restore and Restore code's own must
+    // not run at once (restore.test.ts), so either restore waits for the launch's before it looks at a file.
+    it("waits for the launch's clean-up of leftovers before Restore code, or Restore code and conversation, looks at a file", async () => {
+      let cleaned!: () => void;
+      const c = await both({ leftovers: { ended: new Promise<void>((resolve) => (cleaned = resolve)), stop: () => {} } });
+      const ws = c.workspace as Counting;
+      ws.looks = 0;
+      const code = c.session.restoreCode(2, async () => true);
+      expect(ws.looks).toBe(0);
+      cleaned();
+      expect(await code).toMatchObject({ kind: "done", put: 2 });
+      expect(ws.looks).toBe(2);
+      ws.looks = 0;
+      const combined = c.session.restoreBoth(1, async () => true);
+      expect(ws.looks).toBe(0);
+      expect(await combined).toMatchObject({ kind: "done", put: 2, conversation: "done" });
+      expect(c.contents()).toEqual(["a0", "b0"]);
+    });
+
+    // Step 15's re-check (the user's choice (a)): Esc ends a wait for a clean-up that hangs, nothing done, and stops
+    // that clean-up, so the next restore need not wait for it again.
+    it("ends a hung wait for the launch's clean-up on Esc, doing nothing, and stops the clean-up itself", async () => {
+      let ended!: () => void;
+      const stops: string[] = [];
+      const leftovers = { ended: new Promise<void>((resolve) => (ended = resolve)), stop: () => (stops.push("stop"), ended()) };
+      const c = await both({ leftovers });
+      const ws = c.workspace as Counting;
+      ws.looks = 0;
+      const before = savedLines(c.t).length;
+      for (const restore of [(s: AbortSignal) => c.session.restoreCode(2, async () => true, s), (s: AbortSignal) => c.session.restoreBoth(2, async () => true, s)]) {
+        const esc = new AbortController();
+        const got = restore(esc.signal);
+        esc.abort();
+        expect(await got).toEqual({ kind: "declined" });
+      }
+      expect([stops, ws.looks, existsSync(c.restores), savedLines(c.t).length, c.contents()]).toEqual([["stop", "stop"], 0, false, before, ["a2", "b2"]]);
+      // The clean-up ended, so a restore after it goes ahead.
+      expect(await c.session.restoreBoth(2, async () => true)).toMatchObject({ kind: "done", put: 2, conversation: "done" });
+    });
+
+    // Release 9 plan, step 18's review (the user's choice): a clean-up handed over by the window's /resume or /branch
+    // replaces none still running. Restore code waits for every one, and Esc stops every one.
+    it("waits for every clean-up still running, one handed over later replacing none, and stops each on Esc", async () => {
+      const held = (name: string, stops: string[] = []) => {
+        let end!: () => void;
+        const ended = new Promise<void>((resolve) => (end = resolve));
+        return { end, leftovers: { ended, stop: () => (stops.push(name), end()) } };
+      };
+      const first = held("first");
+      const c = await both({ leftovers: first.leftovers });
+      const second = held("second");
+      c.session.addLeftovers(second.leftovers);
+      second.end();
+      const ws = c.workspace as Counting;
+      ws.looks = 0;
+      const code = c.session.restoreCode(2, async () => true);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(ws.looks).toBe(0); // the second has ended; the first has not
+      first.end();
+      expect(await code).toMatchObject({ kind: "done", put: 2 });
+      // Two still running: Esc stops both, and nothing is done.
+      const stops: string[] = [];
+      const one = held("one", stops);
+      const d = await both({ leftovers: one.leftovers });
+      d.session.addLeftovers(held("two", stops).leftovers);
+      const esc = new AbortController();
+      const got = d.session.restoreCode(2, async () => true, esc.signal);
+      esc.abort();
+      expect(await got).toEqual({ kind: "declined" });
+      expect(stops).toEqual(["one", "two"]);
+    });
+
+    // Step 13's review (the user's choice): a stop during the code part still rewinds the conversation.
+    it("still rewinds the conversation after a stop, naming the files the stop left in its rewound line", async () => {
+      const c = await both();
+      const stop = new AbortController();
+      stop.abort();
+      expect(await c.session.restoreBoth(2, async () => true, stop.signal)).toMatchObject({ kind: "done", put: 0, stopped: c.real, conversation: "done" });
+      expect(c.contents()).toEqual(["a2", "b2"]);
+      expect(savedLines(c.t).at(-1)).toEqual({ t: "rewound", at: expect.any(String), n: 2, id: expect.any(String), skipped: c.real });
+      expect(c.session.prompts).toEqual(["one"]);
+    });
+
+    it("touches no file and leaves no folder when the restoring line cannot be saved, saying the saving line", async () => {
+      const c = await both({ fails: "restoring" });
+      const messages = [...c.session.messages];
+      expect(await c.session.restoreBoth(2, async () => true)).toEqual({ kind: "unsaved" });
+      expect(c.contents()).toEqual(["a2", "b2"]);
+      expect(readdirSync(c.restores)).toEqual([]);
+      expect([c.session.messages, c.session.prompts, c.memory.drops]).toEqual([messages, ["one", "two"], []]);
+      expect(c.errors.map((e) => e.kind)).toEqual(["saving"]);
+      expect(savedLines(c.t).map((l) => l.t)).not.toContain("rewound");
+      // Saving has stopped: the next asks nothing and makes no folder.
+      expect(await c.session.restoreBoth(2, async () => expect.unreachable())).toEqual({ kind: "unsaved" });
+      expect(readdirSync(c.restores)).toEqual([]);
+    });
+
+    it("leaves the files put back and the conversation as it was when the rewound line cannot be saved", async () => {
+      const c = await both({ fails: "rewound" });
+      const messages = [...c.session.messages];
+      expect(await c.session.restoreBoth(2, async () => true)).toMatchObject({ kind: "done", put: 2, conversation: "unsaved" });
+      expect(c.contents()).toEqual(["a1", "b1"]);
+      expect([c.session.messages, c.session.prompts, c.memory.drops]).toEqual([messages, ["one", "two"], []]);
+      expect(c.errors.map((e) => e.kind)).toEqual(["saving"]);
+    });
+
+    // Q21 (a): the window was told the rewound line failed; the next opening, once mended, agrees: not rewound, and the
+    // restore interrupted.
+    it("reads a combined restore whose rewound line reached the file without its line break as interrupted and not rewound", async () => {
+      const c = await both({ fails: "rewound", whole: true });
+      const got = await c.session.restoreBoth(2, async () => true);
+      expect(got).toMatchObject({ kind: "done", put: 2, conversation: "unsaved" });
+      new Transcript(c.t.file, c.t.pictures).mend();
+      const r = read(c.t.file, c.t.pictures);
+      expect(r.interrupted).toEqual([{ id: (got as { id: string }).id, n: 2, files: c.real, folder: (got as { folder: string }).folder }]);
+      expect(r.prompts).toEqual(["one", "two"]);
+    });
+
+    it("makes a folder of its own for each restore, two in a row giving two", async () => {
+      const c = await both();
+      const first = await c.session.restoreBoth(2, async () => true);
+      const second = await c.session.restoreBoth(1, async () => true);
+      expect([first, second]).toMatchObject([{ kind: "done", put: 2 }, { kind: "done", put: 2 }]);
+      const ids = [first, second].map((x) => (x as { id: string }).id);
+      expect(readdirSync(c.restores).sort()).toEqual([...ids].sort());
+      expect(new Set(ids).size).toBe(2);
+      expect(c.contents()).toEqual(["a0", "b0"]);
+      const marks = savedLines(c.t).flatMap((l) => (l.t === "restoring" || l.t === "rewound" ? [[l.t, l.id]] : []));
+      expect(marks).toEqual([["restoring", ids[0]], ["rewound", ids[0]], ["restoring", ids[1]], ["rewound", ids[1]]]);
+      expect(c.session.prompts).toEqual([]);
+    });
+
+    it("changes nothing and writes no line on a no, or when the store refuses the prompt", async () => {
+      const c = await both();
+      writeFileSync(c.a, "by hand");
+      const before = savedLines(c.t).length;
+      expect(await c.session.restoreBoth(2, async () => false)).toEqual({ kind: "declined" });
+      c.t.write({ t: "copies-incomplete" });
+      expect(await c.session.restoreBoth(2, async () => true)).toMatchObject({ kind: "refused", refusal: { why: "incomplete" } });
+      expect(savedLines(c.t).slice(before).map((l) => l.t)).toEqual(["copies-incomplete"]);
+      expect(c.contents()).toEqual(["by hand", "b2"]);
+      expect(existsSync(c.restores)).toBe(false);
+      expect(c.session.prompts).toEqual(["one", "two"]);
+    });
+
+    // Step 14's review: in live mode the box can stop while the question is open; nothing is then done, no folder made
+    // and no restoring line written.
+    it("does nothing in live mode when the box stops while the question is open, making no folder and writing no line", async () => {
+      const c = await both({ live: true });
+      writeFileSync(c.a, "by hand");
+      const before = savedLines(c.t).length;
+      const got = await c.session.restoreBoth(2, async () => ((c.workspace as Stopping).stopped = true));
+      expect(got).toEqual({ kind: "boxStopped" });
+      expect([savedLines(c.t).length, existsSync(c.restores), c.session.prompts]).toEqual([before, false, ["one", "two"]]);
+    });
+
+    // Q14 (a): the rewound line is saved, but the file cannot be read back.
+    it("follows Q14's rule when the saved rewound line cannot be read back, the files put back", async () => {
+      const c = await both({ reads: rereads("it could not be opened") });
+      const line = REWIND_WORDS.unreadable("it could not be opened");
+      expect(await c.session.restoreBoth(2, async () => true)).toMatchObject({ kind: "done", put: 2, conversation: "unreadable" });
+      expect(c.contents()).toEqual(["a1", "b1"]);
+      expect(c.errors.map((e) => e.message)).toEqual([line]);
+      await expect(c.session.send("more")).rejects.toThrow(line);
+      await expect(c.session.restoreBoth(1, async () => true)).rejects.toThrow(line);
+    });
+
+    it("refuses while a turn runs, leaving the files as they are", async () => {
+      const c = await both();
+      const turn = c.session.send("three");
+      await expect(c.session.restoreBoth(2, async () => true)).rejects.toThrow("A turn is already running");
+      await turn;
+      expect(c.contents()).toEqual(["a3", "b3"]);
+      expect(existsSync(c.restores)).toBe(false);
+    });
   });
 });

@@ -2,6 +2,7 @@ import type { Workspace } from "../exec/workspace.js";
 import type { Cache } from "../providers/pictures.js";
 import { callText } from "./exportText.js";
 import { characters, fits, type Sizes } from "./fit.js";
+import { REWIND_WORDS } from "./rewindWords.js";
 import { isDateNote, isSetupNote } from "./setup.js";
 import { errorText, type Message, type Part, type Provider, sentAll, type ToolSpec, type Usage } from "./types.js";
 
@@ -65,6 +66,10 @@ export interface Shortening {
   onUsage: (u: { provider: string; usage: Usage; priceKnown?: boolean }) => void; // each summary request's usage, as soon as it ends
 }
 
+// What a summary's requests are made with: a shortening's, or a Summarize choice's, which has no new prompt, window or
+// files (release 9 plan, step 7).
+type Asking = Pick<Shortening, "lead" | "system" | "tools" | "signal" | "shrunk" | "refusedBy" | "onUsage" | "focus" | "note">;
+
 // A reason to stop, carried out of the summary's pieces to shorten() itself.
 class Problem extends Error {}
 
@@ -126,15 +131,45 @@ export async function fit(s: Shortening, message: Message): Promise<boolean> {
   return (await fits(s.lead, req, s.sizes, s.window)) !== false;
 }
 
+// The side of a prompt a Summarize choice summarises (release 9 design, "Summarize from here", "Summarize up to here"):
+// "from", the prompt and everything after it; "up to", everything before it.
+export type Side = "from" | "up to";
+
+// A Summarize choice's summary (release 9 plan, step 7): `part`, the side summarised, made into one summary by /compact's
+// requests, with the same instructions and no typed focus, in pieces only when /compact's would be (assumption 15);
+// "from" sends it as a later piece, as it does not start where the conversation does. The summary's message opens with
+// the approved first line for its side, and goes after `kept` ("from") or before it ("up to"): `messages`, the
+// conversation it leaves, which the caller measures as its next request will be sent. Nothing is changed here. An empty
+// part, "up to" the first prompt, asks for nothing (assumption 6), its line naming that prompt, `n`. `focus`: a PreCompact
+// hook's plain text, as at /compact (the step's review, the user's choice).
+export async function summarizePart(
+  s: Pick<Asking, "lead" | "system" | "tools" | "signal" | "shrunk" | "refusedBy" | "onUsage" | "focus">,
+  part: Message[],
+  kept: Message[],
+  side: Side,
+  n: number,
+): Promise<{ messages: Message[]; message: Message; summary: string } | { problem: string }> {
+  if (!part.length) return { problem: REWIND_WORDS.nothingBefore(n) };
+  try {
+    const summary = await summarise(s, part, side === "from");
+    const line = side === "from" ? REWIND_WORDS.summaryAfter : REWIND_WORDS.summaryBefore;
+    const message: Message = { role: "user", parts: [{ type: "text", text: `${line}\n\n${summary}` }] };
+    return { messages: side === "from" ? [...kept, message] : [message, ...kept], message, summary };
+  } catch (err) {
+    if (err instanceof Problem) return { problem: err.message };
+    throw err;
+  }
+}
+
 // The session's pictures, as each request carries them.
-const pictures = (s: Shortening) => ({ ...(s.shrunk ? { shrunk: s.shrunk } : {}), ...(s.refusedBy ? { refusedBy: s.refusedBy } : {}) });
+const pictures = (s: Asking) => ({ ...(s.shrunk ? { shrunk: s.shrunk } : {}), ...(s.refusedBy ? { refusedBy: s.refusedBy } : {}) });
 
 // One summary of `part`, in pieces only when needed (choice 23): the whole part first; if the lead says it is too long,
 // or the summary is cut off at the window or the output limit, the two halves either side of the message nearest its
 // middle, never between a call and its results (middle()), each the same way, then their summaries summarised together
 // with the same instructions. `later`: this piece does not start where the whole part does, so it is sent as
 // laterPiece() makes it, and so are both its halves.
-async function summarise(s: Shortening, part: Message[], later = false): Promise<string> {
+async function summarise(s: Asking, part: Message[], later = false): Promise<string> {
   const whole = await ask(s, later ? laterPiece(part) : part);
   if (whole !== undefined) return whole;
   const at = middle(part);
@@ -151,7 +186,7 @@ async function summarise(s: Shortening, part: Message[], later = false): Promise
 // refuses a call or a result in a request that defines no tools, and the same start keeps the prompt cache. Its usage
 // is reported as soon as it ends, as Session#request reports a request's, the declined attempts first; a request that
 // throws has none to report, so nothing is made up for it. Undefined: too long, or cut off, so the part is split.
-async function ask(s: Shortening, part: Message[]): Promise<string | undefined> {
+async function ask(s: Asking, part: Message[]): Promise<string | undefined> {
   if (s.signal?.aborted) throw new Problem(CANCELLED);
   // A setup note goes after the instructions (system prompt plan, Task 9).
   const words: Part[] = [

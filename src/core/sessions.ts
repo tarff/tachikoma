@@ -104,7 +104,11 @@ export function copySession(dir: string, id: string, copy: string = randomUUID()
   // are the source's to save, in the window that holds it or when it is next resumed (8d plan, step 22; Q6).
   const at = new Date().toISOString();
   const marks = unsavedIn(text).map(({ n }) => `${JSON.stringify({ t: "saved", at, n })}\n`).join("");
-  writeFileSync(to.file, `${JSON.stringify({ ...first, id: copy })}\n${text.slice(end)}${marks}`, {
+  // It holds none of the original's file copies (NOT_COPIED), though its prompt lines keep their place marks, so it says
+  // the copies are incomplete up to here (release 9 plan, step 8; Q12 (a)), as a branch's, so step 11 says why in the
+  // branch's words (step 8's review, the user's choice).
+  const incomplete = `${JSON.stringify({ t: "copies-incomplete", at, branch: true })}\n`;
+  writeFileSync(to.file, `${JSON.stringify({ ...first, id: copy })}\n${text.slice(end)}${marks}${incomplete}`, {
     flag: "wx",
     mode: 0o600,
   });
@@ -113,7 +117,7 @@ export function copySession(dir: string, id: string, copy: string = randomUUID()
     if (entryOf(dir, id)?.isDirectory()) {
       mkdirSync(path.dirname(to.pictures), { mode: 0o700 });
       made = true;
-      copyInto(path.dirname(from.pictures), path.dirname(to.pictures));
+      copyInto(path.dirname(from.pictures), path.dirname(to.pictures), NOT_COPIED);
     }
   } catch (err) {
     try {
@@ -135,9 +139,21 @@ export function removeSession(dir: string, id: string): void {
   unlinkSync(sessionPaths(dir, id).file);
 }
 
-// Links are left out, never followed, so a copy holds only what Tachikoma saved there (release 8a plan, Task 4).
-function copyInto(from: string, to: string): void {
+// The session folder's file copies, its restores' safety copies, and the marker file saying copies are incomplete up to
+// a prompt (release 9 plan, assumption 11; Q20 (a), its name the user's choice), beside its pictures and subagents.
+export const CHECKPOINTS = "checkpoints";
+export const RESTORES = "restores";
+export const INCOMPLETE = "copies-incomplete";
+
+// What a copy leaves out of the session's own folder: the file copies belong to the place the edits were made in, so a
+// branch never restores from them (release 9 plan, step 8; review finding 7).
+const NOT_COPIED = new Set([CHECKPOINTS, RESTORES, INCOMPLETE]);
+
+// Links are left out, never followed, so a copy holds only what Tachikoma saved there (release 8a plan, Task 4). `skip`:
+// the names this folder's own entries leave out, none inside the folders it copies.
+function copyInto(from: string, to: string, skip = new Set<string>()): void {
   for (const e of entries(from)) {
+    if (skip.has(e.name)) continue;
     const [a, b] = [path.join(from, e.name), path.join(to, e.name)];
     if (e.isDirectory()) {
       mkdirSync(b, { mode: 0o700 });

@@ -22,7 +22,7 @@ import { SETTINGS, type Settings, shownFile } from "../settings.js";
 import { watchSettings } from "../settingsWatch.js";
 import { noted } from "../tools/files.js";
 import type { TodoItem } from "../tools/todo.js";
-import { characters, contextsOf, FROM, gray, isFile, type OpenForm, type Question, SHORTEN_WORDS, STOPPING, visualSelection } from "./app/constants.js";
+import { characters, contextsOf, FROM, gray, isFile, type OpenForm, type Question, REWIND_WORDS, SHORTEN_WORDS, STOPPING, visualSelection } from "./app/constants.js";
 import { handover } from "./app/handover.js";
 import { keyRouting } from "./app/keyRouting.js";
 import { configChanges, liveEdits } from "./app/liveEdits.js";
@@ -31,6 +31,7 @@ import { output } from "./app/output.js";
 import { pictureReads } from "./app/pictureReads.js";
 import { promptKeys } from "./app/promptKeys.js";
 import { queue } from "./app/queue.js";
+import { rewind } from "./app/rewind.js";
 import { useAppState } from "./app/state.js";
 import { type Bindings, keyText } from "./bindings.js";
 import { type Clipboard, imagePaths } from "./clipboard.js";
@@ -50,6 +51,7 @@ import type { Hand } from "./owner.js";
 import { pasteTo, phaseInputs } from "./phase.js";
 import type { Pictures, Read } from "./pictures.js";
 import { Prompt, promptWidth } from "./Prompt.js";
+import { PromptList } from "./PromptList.js";
 import { Review, type ReviewCopy } from "./Review.js";
 import { SessionList } from "./SessionList.js";
 import { type Segment, type StatusInfo, StatusLine } from "./StatusLine.js";
@@ -57,7 +59,7 @@ import { TaskPanel, taskRows } from "./TaskPanel.js";
 import type { Screen } from "./terminal.js";
 import { TodoList, todoRows, unfinished } from "./TodoList.js";
 import { ToolLine } from "./ToolLine.js";
-import { edgeBroken, first as firstRow, FOLLOWING, textWidth, unseenBelow } from "./view.js";
+import { edgeBroken, first as firstRow, FOLLOWING, textWidth, unseenBelow, wrap } from "./view.js";
 import { SPIN_MS, WorkingLine } from "./WorkingLine.js";
 
 // Long-term memory as the window reads it (8d plan, step 28), from cli.tsx. `service`: memory's state and its palace
@@ -186,6 +188,7 @@ type LiveEditsArea = ReturnType<typeof liveEdits>;
 type KeyRoutingArea = ReturnType<typeof keyRouting>;
 type MouseArea = ReturnType<typeof mouse>;
 type PromptKeysArea = ReturnType<typeof promptKeys>;
+type RewindArea = ReturnType<typeof rewind>;
 // The type of `fns` (App, below), made from each area's own functions. An interface, not a type alias: every area's
 // `fns` names it, and with an alias the type checker would need the areas' types to work out this one, and this one
 // to work out theirs (TS2456).
@@ -223,6 +226,8 @@ export interface Fns {
   keep: PromptKeysArea["keep"]; recall: PromptKeysArea["recall"]; menuFor: PromptKeysArea["menuFor"];
   list: PromptKeysArea["list"]; chosenIn: PromptKeysArea["chosenIn"]; fill: PromptKeysArea["fill"];
   shown: PromptKeysArea["shown"]; endSearch: PromptKeysArea["endSearch"]; searchKey: PromptKeysArea["searchKey"];
+  rewindOpen: RewindArea["rewindOpen"]; rewindOffer: RewindArea["rewindOffer"]; rewindPick: RewindArea["rewindPick"];
+  rewindEnd: RewindArea["rewindEnd"];
 }
 
 export function App(props: AppProps) {
@@ -240,6 +245,7 @@ export function App(props: AppProps) {
     keyRouting(ui, fns),
     mouse(ui, fns),
     promptKeys(ui, fns),
+    rewind(ui, fns),
   );
   // Its warning a notice, as the start-up's are (TUI design pass, Task 3's review).
   ui.history.current ??= new History(ui.historyFile, (line) => fns.say(noticeLine({ text: line, color: "accent" }, ui.palette)));
@@ -640,8 +646,9 @@ export function App(props: AppProps) {
       else fns.run({ type: "paste", text: text.replace(/\r\n?/g, "\n") });
       ui.rerender((n) => n + 1);
     },
-    // The sessions' list and /mcp's drop a paste themselves (SessionList.tsx, McpList.tsx); a form's field takes it (Field.tsx).
-    { isActive: !ui.picker && !ui.sessions && !ui.mcpList && !ui.form },
+    // The sessions' list, /mcp's and /rewind's drop a paste themselves (SessionList.tsx, McpList.tsx, PromptList.tsx); a
+    // form's field takes it (Field.tsx).
+    { isActive: !ui.picker && !ui.sessions && !ui.mcpList && !ui.form && !ui.rewindList },
   );
 
   // What the listeners set up once, at mount (the bus's, bindAsk's and the mouse's), call: the latest drawing's
@@ -676,9 +683,9 @@ export function App(props: AppProps) {
   if (prompt.text) ui.typed.current = true; // typed, pasted, recalled or a search's match: the hint row's "?" from now (usualHint)
   fns.staleVim(); // while drawing too, for a change no key made (a picture's read ending), safe as `copied` below says
   const highlight = ui.search.current ? undefined : visualSelection(ui.vim.current, prompt);
-  // The model list, /resume's list of sessions or /mcp's of the MCP servers, drawn in the prompt's place, or a server's
-  // form's field over them: the picker phase (phase.ts).
-  const picking = ui.picker !== null || ui.sessions !== null || ui.mcpList || ui.form !== null;
+  // The model list, /resume's list of sessions, /mcp's of the MCP servers or /rewind's of the prompts (release 9 plan,
+  // step 17), drawn in the prompt's place, or a server's form's field over them: the picker phase (phase.ts).
+  const picking = ui.picker !== null || ui.sessions !== null || ui.mcpList || ui.rewindList !== null || ui.form !== null;
   // Notification's 6 s wait (release 8e plan, step 17; Q25) is for what the drawing below puts in the prompt's place, in its
   // own order: a form's field, the form's; else the model list, /resume's list or /mcp's, none, whatever waits under it;
   // else the first question waiting, by its kind, none for a plain question of its own or a closed form's page; else the
@@ -688,7 +695,7 @@ export function App(props: AppProps) {
   ui.waitOn(
     ui.form
       ? open && { on: open, type: "elicitation_dialog", message: `${open.server} asks you to fill in a form` }
-      : ui.picker || ui.sessions || (ui.mcpList && ui.mcp)
+      : ui.picker || ui.sessions || (ui.mcpList && ui.mcp) || ui.rewindList
         ? null
         : ui.question?.tool !== undefined
           ? { on: ui.question, type: "permission_prompt", message: `Tachikoma needs your permission to use ${ui.question.tool}` }
@@ -824,6 +831,10 @@ export function App(props: AppProps) {
     // The sessions' list: its heading and a row each; /mcp's, its heading and a row for each server, or for each action
     // when a server's are shown, whichever is more, so the frame stays put between the two. A form's field: its note, its
     // question, and a pick's options and hint row, the frame adding the question's row as it adds a list's hint (Field.tsx).
+    // /rewind's: its heading and a row for each prompt, two for one with a count, or a row for each choice, whichever is
+    // more, as /mcp's (release 9 plan, step 17); and, once a prompt is picked, its "not offered" line's rows as
+    // PromptList wraps it and its choices, when more, so every choice shows below the line (step 19, Q-H (b): the
+    // user's choice).
     pickerNeeded: ui.form
       ? (ui.form.field.note === undefined ? 0 : 1) + (ui.form.field.kind === "pick" ? ui.form.field.options.length + 1 : 0)
       : ui.picker
@@ -832,7 +843,15 @@ export function App(props: AppProps) {
           ? ui.sessions.rows.length + 1
           : ui.mcpList
             ? Math.max(ui.mcp?.servers.list().length ?? 0, ACTIONS.length) + 1
-            : null,
+            : ui.rewindList
+              ? Math.max(
+                  ui.rewindList.prompts.reduce((n, p) => n + (p.files ? 2 : 1), 1),
+                  REWIND_WORDS.choices.length,
+                  ui.rewindList.offer
+                    ? ui.rewindList.offer.choices.length + (ui.rewindList.offer.note === undefined ? 0 : wrap(ui.rewindList.offer.note, ui.columns, false).length)
+                    : 0,
+                )
+              : null,
     question: ui.question !== null,
     askedText: ui.full && ui.question && !picking ? allow(ui.question.short ?? ui.question.text, ui.question.plain) : null,
     askedShort: movable ? allow(shortOf(ui.question), ui.question.plain) : null,
@@ -1013,6 +1032,15 @@ export function App(props: AppProps) {
           </Box>
         ) : (
           <McpList servers={ui.mcp.servers} bindings={ui.table} onAction={fns.mcpAction} onClose={fns.closeMcp} keys={ui.pickerKey} maxRows={ui.height - 3} />
+        )
+      ) : ui.rewindList ? (
+        // /rewind's list (release 9 plan, step 17), where /resume's goes, in the same rows.
+        ui.full ? (
+          <Box flexDirection="column" height={pickerRows + 1} justifyContent="flex-end">
+            <PromptList prompts={ui.rewindList.prompts} offer={fns.rewindOffer} bindings={ui.table} onPick={fns.rewindPick} onClose={fns.rewindEnd} keys={ui.pickerKey} maxRows={pickerRows} />
+          </Box>
+        ) : (
+          <PromptList prompts={ui.rewindList.prompts} offer={fns.rewindOffer} bindings={ui.table} onPick={fns.rewindPick} onClose={fns.rewindEnd} keys={ui.pickerKey} maxRows={ui.height - 3} />
         )
       ) : ui.question ? (
         // A dangerous command's red lines above the question, one per danger (release 7 plan, Task 8); auto mode's pause, a

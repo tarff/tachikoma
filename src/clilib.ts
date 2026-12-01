@@ -6,18 +6,22 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { privateDir } from "./auth/private.js";
 import type { Bus } from "./core/bus.js";
+import { Checkpoints } from "./core/checkpoints.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt } from "./core/prompt.js";
+import { REWIND_WORDS } from "./core/rewindWords.js";
 import { type Conversation, type Ended, Session, type SessionOptions } from "./core/session.js";
 import { copySession, entryOf, findSession, listSessions, openSession, removeSession, type Row, sessionPaths, Unreadable } from "./core/sessions.js";
-import { sameSetup } from "./core/setup.js";
+import { type Known, sameSetup } from "./core/setup.js";
 import type { CommandTask, Tasks } from "./core/tasks.js";
+import { clearLeftovers } from "./core/restore.js";
 import { type Line, pathsOf, type Read, readTranscript, Transcript } from "./core/transcript.js";
 import { errorText, madeUnder, type Message, type Setup, type ToolSpec } from "./core/types.js";
 import { gitBash } from "./exec/env.js";
 import type { Executor } from "./exec/executor.js";
 import { headCommand } from "./exec/log.js";
+import type { Workspace } from "./exec/workspace.js";
 import type { Answers } from "./mcp/answers.js";
 import { type ServerConfig, variables } from "./mcp/config.js";
 import { answerSetup, HOST_OFF, helperRuns, type McpSandbox, starts } from "./mcp/place.js";
@@ -900,12 +904,16 @@ export function chooseSession(
 // that had not ended, which go into its next request as waiting text does, with `reported` to call once they have been
 // handed out; and its lock's release. `built`: its system prompt is the one just built, a new session's always, a resumed
 // one's when the setup or the memory line changed, so the launch fires InstructionsLoaded only then (release 8e plan, step
-// 15; Q26).
+// 15; Q26). `interrupted`: the lines for the user about its interrupted restores, kept apart from `lines`, which /branch
+// never shows, with `shown` to call as soon as they are shown, without waiting for a prompt, which marks each said, so
+// it is said once (release 9 plan, step 15; Q17 (a)).
 export interface Opened {
   conversation: Conversation;
   lines: { text: string; oneLine?: boolean }[];
   lost: string[];
   reported: () => void;
+  interrupted: string[];
+  shown: () => void;
   release: () => void;
   built: boolean;
 }
@@ -934,13 +942,14 @@ export function newSaved(
     system: start.system,
     transcript,
     prompts: [],
+    numbers: [],
     calls: [],
     nextPicture: 1,
     nextTask: 1,
     tools: start.tools,
     told: { date: start.date, setup: start.setup },
   };
-  return { conversation, lines: [], lost: [], reported: () => {}, release: () => lock?.release(), built: true };
+  return { conversation, lines: [], lost: [], reported: () => {}, interrupted: [], shown: () => {}, release: () => lock?.release(), built: true };
 }
 
 // The reason a copy is not made when its new id's lock is held. Approved by the user, 2026-11-06.
@@ -1001,6 +1010,57 @@ export function openSaved(dir: string, id: string, o: { fork: boolean; copy?: st
   return { id: open, transcript, read, copied: open !== id && !o.fork, release: () => lock?.release() };
 }
 
+// Whether a saved conversation's prompt gives way to this launch's (resumed): its setup differs from the launch's,
+// `rebuilt`; or, the second cause, kept apart from the setup (8d plan, step 27; Q21), memory is on at this launch, its
+// prompt holding the memory line, and the saved prompt does not hold it, or the other way round, `remembered`. The saved
+// setup's format is unchanged, so a session saved before 8d counts as one without the line. A rewind's check of the
+// conversation it leaves uses the same rule (release 9 plan, step 5).
+function promptChange(
+  saved: { setup: Known; system: string },
+  prompt: { setup: Setup; full: string },
+): { rebuilt: boolean; remembered: boolean } {
+  const rebuilt = !sameSetup(saved.setup, prompt.setup);
+  const remembered = saved.system.includes(MEMORY_LINE) !== prompt.full.includes(MEMORY_LINE);
+  return { rebuilt, remembered };
+}
+
+// The conversation a saved session's lines give under `system`, as a resume and a rewind's read back take it (release 9
+// plan, step 5), with whether a reply's own content was left out under the tools saved last (`dropped`).
+function conversationOf(
+  id: string,
+  read: Read,
+  transcript: Transcript,
+  system: string,
+): { conversation: Conversation; dropped: boolean } {
+  const { messages, dropped } = read.withTools(read.tools, system);
+  const conversation: Conversation = {
+    id,
+    messages,
+    system,
+    transcript,
+    prompts: read.prompts,
+    numbers: read.numbers, // each prompt's, so the next is numbered after them (release 9 plan, step 3)
+    calls: read.calls,
+    nextPicture: read.nextPicture,
+    nextTask: read.nextTask,
+    loaded: read.loaded, // a resume's and /branch's (release 8c plan, choice 41)
+    asked: read.asked, // so its rows fold as they did live (Task 15)
+    tools: read.tools, // the tools saved last, which its replies were made under (Task 6b's quality review; choice 46)
+    told: read.told, // what the model was told, for the notes (system prompt plan, Task 6)
+    unsaved: read.unsaved, // the turns not yet saved, which the session hands to the saver (8d plan, step 22)
+    lastTurn: read.lastTurn, // so a typed turn is numbered after every turn it holds (PR #26 review, finding 2)
+  };
+  return { conversation, dropped };
+}
+
+// How readTranscript's problem names its reason: "<file> could not be read as a session (<reason>)."
+const UNREAD = " could not be read as a session (";
+// The reason in readTranscript's problem, for Q14's line (release 9 plan, step 5); a problem worded otherwise, whole.
+export const unreadReason = (problem: string): string => {
+  const at = problem.indexOf(UNREAD);
+  return at < 0 || !problem.endsWith(").") ? problem : problem.slice(at + UNREAD.length, -").".length);
+};
+
 // A saved session made this window's, once the launch's lead and tools are known (release 8a design, "Resuming"; plan,
 // choice 4). It writes `-n`'s name; a `lead` line when this launch leads with another model, so the next resume opens
 // with it; no `tools` line, which the session's first request writes when its tools differ from those the history was
@@ -1021,11 +1081,7 @@ export function resumed(
   const { read, transcript } = s;
   if (o.name) transcript.write({ t: "name", name: o.name });
   if (o.lead !== read.lead) transcript.write({ t: "lead", lead: o.lead });
-  const rebuilt = !sameSetup(read.setup, o.prompt.setup);
-  // The second cause, kept apart from the setup (8d plan, step 27; Q21): memory is on at this launch, its prompt
-  // holding the memory line, and the saved prompt does not hold it, or the other way round. The saved setup's format is
-  // unchanged, so a session saved before 8d counts as one without the line.
-  const remembered = read.system.includes(MEMORY_LINE) !== o.prompt.full.includes(MEMORY_LINE);
+  const { rebuilt, remembered } = promptChange(read, o.prompt);
   if (rebuilt || remembered) {
     const box = o.prompt.setup.sandbox !== "off";
     transcript.write({ t: "system", system: o.prompt.full, box, setup: o.prompt.setup });
@@ -1052,7 +1108,8 @@ export function resumed(
   // session's first request leaves out the rest's when its own tools differ, writing its tools line then (release 8c
   // plan, Task 9; choice 46). Its line is said only when Tachikoma's own tools changed, for a reply the session would send
   // without its thinking, Anthropic's (session.ts, #kept); a changed set of MCP tools says nothing, as servers come and go.
-  const { messages, dropped } = read.withTools(read.tools, system);
+  const { conversation, dropped } = conversationOf(s.id, read, transcript, system);
+  const { messages } = conversation;
   const own = (tools: ToolSpec[]) => madeUnder("", tools.filter((t) => t.name !== SEARCH && !t.name.startsWith("mcp__")));
   const otherTools = own(read.tools) !== own(o.tools) && messages.some((m) => m.native?.provider === "anthropic");
   // Which words say why the prompt was rebuilt (system prompt plan, choice 2): the sandbox went on or off; the box's
@@ -1080,22 +1137,7 @@ export function resumed(
         : []),
   ];
   return {
-    conversation: {
-      id: s.id,
-      messages,
-      system,
-      transcript,
-      prompts: read.prompts,
-      calls: read.calls,
-      nextPicture: read.nextPicture,
-      nextTask: read.nextTask,
-      loaded: read.loaded, // a resume's and /branch's (release 8c plan, choice 41)
-      asked: read.asked, // so its rows fold as they did live (Task 15)
-      tools: read.tools, // the tools saved last, which its replies were made under (Task 6b's quality review; choice 46)
-      told: read.told, // what the model was told, for the notes (system prompt plan, Task 6)
-      unsaved: read.unsaved, // the turns not yet saved, which the session hands to the saver (8d plan, step 22)
-      lastTurn: read.lastTurn, // so a typed turn is numbered after every turn it holds (PR #26 review, finding 2)
-    },
+    conversation,
     lines,
     // A command cut as every first line naming one cuts it (background commands plan, choice 24).
     lost: read.unfinished.map((u) =>
@@ -1104,6 +1146,15 @@ export function resumed(
         : `Subagent ${u.id} (${u.description}) had not finished when the session ended; its answer was lost.`,
     ),
     reported,
+    // Each interrupted restore said, one naming no file to put back having nothing to say, and each marked said into
+    // this session's own file once shown, a fork's or a branch's copy included, whose restoring line names the original
+    // session's folder (release 9 plan, step 15; Q17 (a)).
+    interrupted: read.interrupted.flatMap(({ n, files: [first, ...rest], folder }) =>
+      first === undefined ? [] : [REWIND_WORDS.interrupted(n, [first, ...rest], folder)],
+    ),
+    shown: () => {
+      for (const { id } of read.interrupted) transcript.write({ t: "restore-reported", id });
+    },
     release: s.release,
     built: rebuilt || remembered,
   };
@@ -1122,12 +1173,18 @@ export const leadGone = (saved: string, err: unknown, instead: string) =>
 export class WindowSessions {
   #open: Opened | undefined;
   #lost: string[];
+  // The window's clean-ups of interrupted restores still running, by session folder, the launch's among them, so a
+  // later one of the same folder reuses it (tidyOpened; release 9 plan, step 18's round 3 re-check).
+  readonly tidying = new Map<string, Tidying>();
 
+  // `place`: the launch's, as the store marks it (placeOf), where /resume and /branch clear the leftovers of a session
+  // they open with an interrupted restore, as the launch clears its own (release 9 plan, step 18: the user's answer).
   constructor(
     readonly dir: string,
     readonly start: { project: string; version: string; tools: ToolSpec[] },
     readonly prompt: { setup: Setup; full: string },
     open?: Opened,
+    readonly place?: string,
   ) {
     this.#open = open;
     this.#lost = [...(open?.lost ?? [])];
@@ -1160,6 +1217,30 @@ export class WindowSessions {
   branch(id: string, lead: string, name: string): Opened | { problem: string } {
     const s = openSaved(this.dir, id, { fork: true });
     return "problem" in s ? s : resumed(s, { tools: this.start.tools, lead, name, prompt: this.prompt, interactive: true });
+  }
+
+  // A rewind's two reads of the session's file, `t` the session's own transcript (release 9 plan, step 5), writing
+  // nothing. Before its line is written: the window's system prompt and setup, to go inside the line (assumption 18),
+  // when the conversation rewound to before prompt `n` would be under a prompt a resume gives way to the window's
+  // (promptChange); none when it would not, for a number not listed, or when the file cannot be read, as the read back
+  // after the line then gives the window's prompt by the same rule.
+  rewindPrompt(t: Transcript, n: number): { system: string; setup: Setup } | undefined {
+    const read = readTranscript(t.file, t.pictures);
+    const was = "problem" in read ? undefined : read.inForce(n);
+    if (!was) return undefined;
+    const { rebuilt, remembered } = promptChange(was, this.prompt);
+    return rebuilt || remembered ? { system: this.prompt.full, setup: this.prompt.setup } : undefined;
+  }
+
+  // After it: the file read again, its conversation as a resume builds one (resumed), under the transcript `t` itself, and
+  // nothing written, no name, lead, system or interactive line, nor any "Resumed" line. `reason`: why it could not be
+  // read, for Q14's line.
+  reread(t: Transcript): Conversation | { reason: string } {
+    const read = readTranscript(t.file, t.pictures);
+    if ("problem" in read) return { reason: unreadReason(read.problem) };
+    const { rebuilt, remembered } = promptChange(read, this.prompt);
+    const system = rebuilt || remembered ? this.prompt.full : read.system;
+    return conversationOf(path.basename(t.file, ".jsonl"), read, t, system).conversation;
   }
 
   // The window has switched to `next`: the last session's lock is let go (release 8a plan, choice 8).
@@ -1195,6 +1276,66 @@ export function systemAgain(
 // The lead's session and the window's pictures, made together, so the session's loads raise the one counter the screen
 // numbers pictures by: with two, a picture made after a resume could take a saved one's number, and its line would then
 // point at the old picture's file (release 8a plan, choice 5).
+// The store of the lead's file copies (release 9 plan, step 12), over the launch's workspace: the window's alone (Q7
+// (a)), and only while fileCheckpointingEnabled, read at the launch (Q3 (a)), is not false (step 2). Its place, which
+// each prompt's line is marked with and step 11 compares exactly, is the launch's: "off" (the real folder), "live" (the
+// box's live mode) or copy mode's copy, by the launch's id, as a copy is made afresh at each launch (release 9 design,
+// "What is kept"). The marks are kept as these short names; the words the window shows for them are step 19's.
+export function checkpointsOf(o: { interactive: boolean; enabled: boolean | undefined; sandbox: Sandbox; launch: string; workspace: Workspace }):
+  Checkpoints | undefined {
+  if (!o.interactive || o.enabled === false) return undefined;
+  return new Checkpoints(o.workspace, placeOf(o.sandbox, o.launch));
+}
+
+// The launch's place, as the store marks it, also for an interrupted restore's clean-up where there is no store: -p, or
+// the setting off (release 9 plan, step 15's review, the user's choice).
+export const placeOf = (sandbox: Sandbox, launch: string) => (sandbox === "copy" ? `copy ${launch}` : sandbox);
+
+// A clean-up of the leftovers in a session's folder, as tidyOpened gives one.
+export type Tidying = { ended: Promise<void>; stop: () => void };
+
+// The clean-up of an opened session's interrupted restore (release 9 plan, step 15's review; step 18): the leftovers of
+// its swaps still in flight in `place` removed through the workspace (step 10's proposal (a); restore.ts), started at
+// once, with a stop for Esc (step 15's re-check, the user's choice (a)); none without a notice. A copy made by
+// --fork-session or /branch is given its `original`, whose leftovers are removed too, as its notice names the
+// original's restore and the copy's own folder holds none (step 18's review, the user's choice). `lock`: the launch's
+// --fork-session, whose copy holds no lock on the original, so the original's are removed only under its lock, taken
+// for the clean-up and let go when it ends, and left to a window that holds it, as a plain -r leaves them (step 18's
+// round 3 re-check, the user's choice); /branch's original is the window's own. `running`: the window's clean-ups by
+// folder, one still running for a folder being reused, so one runs per record (the same re-check). `stop` stops all
+// of it.
+export function tidyOpened(
+  opened: Opened,
+  o: { dir: string; place: string; workspace: Workspace; original?: string; lock?: boolean; running?: Map<string, Tidying> },
+): Tidying | undefined {
+  if (!opened.interrupted.length) return undefined;
+  const tidy = (id: string): Tidying => {
+    const folder = path.dirname(sessionPaths(o.dir, id).pictures);
+    const was = o.running?.get(folder);
+    if (was) return was;
+    const stop = new AbortController();
+    const now: Tidying = { ended: clearLeftovers(folder, o.place, o.workspace, stop.signal), stop: () => stop.abort() };
+    o.running?.set(folder, now);
+    void now.ended.then(() => o.running?.get(folder) === now && o.running.delete(folder));
+    return now;
+  };
+  const parts = [tidy(opened.conversation.id)];
+  if (o.original !== undefined && o.original !== opened.conversation.id) {
+    let lock: { release: () => void } | null = null;
+    try {
+      lock = o.lock ? openSession(o.dir, o.original) : null;
+    } catch {} // a lock that cannot be taken counts as held
+    if (!o.lock) parts.push(tidy(o.original));
+    else if (lock) {
+      const held = lock;
+      const part = tidy(o.original);
+      void part.ended.then(held.release);
+      parts.push(part);
+    }
+  }
+  return { ended: Promise.all(parts.map((p) => p.ended)).then(() => {}), stop: () => parts.forEach((p) => p.stop()) };
+}
+
 export function leadSession(opts: Omit<SessionOptions, "pictures">): { session: Session; pictures: Pictures } {
   const pictures = new Pictures();
   return { session: new Session({ ...opts, pictures }), pictures };

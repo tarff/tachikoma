@@ -1,14 +1,16 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { type BigIntStats, type Dirent, realpathSync } from "node:fs";
+import { type FileHandle, lstat, mkdir, open, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable } from "node:stream";
-import { resolveIn } from "../tools/files.js";
+import { leaves, resolveIn } from "../tools/files.js";
 import { filesIn, findIn, searchIn } from "../tools/search.js";
 import { gitBranch } from "../tui/git.js";
 import { commandEnv, system32 } from "./env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "./executor.js";
 import { CommandLog } from "./log.js";
-import type { Match, Workspace } from "./workspace.js";
+import type { Flight, Left, Made, Match, Workspace } from "./workspace.js";
 
 export function shellFor(platform: NodeJS.Platform = process.platform): { name: string; argv: (command: string) => string[] } {
   if (platform === "win32") {
@@ -182,4 +184,374 @@ export class LocalWorkspace implements Workspace {
   async branch(): Promise<string | null> {
     return gitBranch(this.root);
   }
+
+  // Release 9 plan, step 9, job 1: what is at `abs`, following no link (`walk`). A file's fingerprint is streamed from
+  // an open handle that is the file looked at (`opened`). Each job tidies its path once (`..` taken off by the text),
+  // and walks, opens and answers with that one: on Linux and macOS the system would take `link/..` through the link,
+  // to another file than the one walked (step 9's review).
+  async look(given: string): Promise<Looked> {
+    const abs = path.resolve(given);
+    const w = await walk(this.root, abs);
+    if (w.kind === "link" || w.kind === "other") return w;
+    if (w.kind === "missing") return { kind: "absent", real: realOf(path.dirname(w.folder), w.path) };
+    const folder = await idOf(w.folder);
+    // The file as its folder lists it (walk), from here on.
+    const file = path.join(w.folder, w.name);
+    const real = realOf(w.folder, file);
+    if (w.entry === undefined) return { kind: "absent", real, folder };
+    if (w.entry !== "file") return { kind: w.entry === "link" ? "link" : "other", at: file };
+    const seen = await opened(file);
+    // Replaced by something else between the walk and the open.
+    if (!seen) return { kind: "other", at: file };
+    try {
+      return seenFile(real, folder, seen.st, await streamed(seen.handle));
+    } finally {
+      await seen.handle.close();
+    }
+  }
+
+  // Job 2: the file at `abs` copied to `to`, a new file on the host, exact bytes, streamed, from an open handle, its
+  // fingerprint worked out on the way. `expect` is an earlier look's identities: another folder or file at the path is
+  // skipped, nothing copied. A copy that cannot be made, or fails part way, rejects, leaving nothing it made.
+  async copyOut(given: string, to: string, expect?: { folder: string; file: string }): Promise<Seen | Skipped> {
+    const abs = path.resolve(given);
+    const w = await walk(this.root, abs);
+    if (w.kind === "link" || w.kind === "other") return { kind: "skipped", why: w.kind, at: w.at };
+    if (w.kind === "missing") return expect ? { kind: "skipped", why: "folder" } : { kind: "absent", real: realOf(path.dirname(w.folder), w.path) };
+    const folder = await idOf(w.folder);
+    if (expect && folder !== expect.folder) return { kind: "skipped", why: "folder" };
+    const file = path.join(w.folder, w.name);
+    const real = realOf(w.folder, file);
+    if (w.entry === undefined) return { kind: "absent", real, folder };
+    if (w.entry !== "file") return { kind: "skipped", why: w.entry === "link" ? "link" : "other", at: file };
+    const seen = await opened(file);
+    if (!seen) return { kind: "skipped", why: "replaced" };
+    try {
+      if (expect && id(seen.st) !== expect.file) return { kind: "skipped", why: "replaced" };
+      const out = await open(to, "wx");
+      let sha256: string;
+      try {
+        try {
+          sha256 = await streamed(seen.handle, out);
+          await out.sync();
+        } finally {
+          await out.close();
+        }
+      } catch (err) {
+        await unlink(to);
+        throw err;
+      }
+      return seenFile(real, folder, seen.st, sha256);
+    } finally {
+      await seen.handle.close();
+    }
+  }
+
+  // Job 3: `bytes` swapped in at `abs`, or, without them, the file there deleted, in apply.ts's order (replace): the
+  // bytes written to a new file beside the target, missing folders made (each checked as it is made); its permission
+  // bits set outright, as the system's mask can take bits away from a file as it is made (Q11 (a): the replaced file's
+  // own, as they are now, or the copy's recorded ones where none is; not on Windows); its fingerprint checked against
+  // the one expected of the bytes; only then the last check, the walk again and the folder and target the very ones
+  // `expect` names (an earlier look's), the target with one name and the expected fingerprint, or still absent when
+  // `expect` names no file; then the rename over the target in one step, or the delete. `expect.folder` left out: the
+  // look found no folder there, so the one there now is taken, still walked. Any failed check removes the new file and
+  // skips; the target is left whole, and the folders this job made are removed again, newest first, each only while it
+  // is still the one made and empty (step 9's review). A source that cannot be read rejects, nothing made. `step` is a
+  // test's, called after staging and after the last check, as apply.ts's is. `flight` is told what the swap may leave
+  // (workspace.ts), so a process killed part way leaves a record of it (release 9 plan, step 13).
+  async swapIn(
+    given: string,
+    bytes: { from: string; sha256: string; mode: number } | undefined,
+    expect: { folder?: string; file?: { id: string; sha256: string } },
+    opts: { step?: (at: "staged" | "checked") => void | Promise<void>; flight?: Flight } = {},
+  ): Promise<{ kind: "done" } | Skipped> {
+    const { step } = opts;
+    const abs = path.resolve(given);
+    const source = bytes ? await open(bytes.from, "r") : undefined;
+    let staged: string | undefined;
+    const made: Made[] = [];
+    // The new file's identity once written, so only that file is renamed into place or removed again.
+    let mine: string | undefined;
+    let done = false;
+    let flight: Flight | undefined;
+    try {
+      const first = await walk(this.root, abs, bytes !== undefined && expect.folder === undefined ? made : undefined);
+      const was = await judge(first, expect, undefined, false);
+      if (was.kind === "skipped") return was;
+      if (bytes && first.kind === "here") {
+        const mode = was.mode ?? bytes.mode;
+        const name = path.join(first.folder, leftover(first.name));
+        flight = opts.flight;
+        flight?.started(name, made);
+        const out = await open(name, "wx", windows ? undefined : mode);
+        staged = name;
+        let sha256: string;
+        try {
+          sha256 = await streamed(source!, out);
+          if (!windows) await out.chmod(mode);
+          await out.sync();
+          mine = id(await out.stat({ bigint: true }));
+          flight?.wrote(mine);
+        } finally {
+          await out.close();
+        }
+        if (sha256 !== bytes.sha256) return { kind: "skipped", why: "staged" };
+      }
+      await step?.("staged");
+      // The new file looked at again before the last check, as the box's finish does (helper.ts, swapEnd): still the
+      // very file written, with the bytes expected (Codex round 1, point 5, the user's choice).
+      if (staged) {
+        const seen = await opened(staged);
+        if (!seen || id(seen.st) !== mine) {
+          await seen?.handle.close();
+          // Gone, or another: its folder may have been swapped away with it, which the last check names.
+          const why = await judge(await walk(this.root, abs), expect, was.folder, true);
+          return why.kind === "skipped" ? why : { kind: "skipped", why: "staged" };
+        }
+        try {
+          if ((await streamed(seen.handle)) !== bytes!.sha256) return { kind: "skipped", why: "staged" };
+        } finally {
+          await seen.handle.close();
+        }
+      }
+      const again = await walk(this.root, abs);
+      const last = await judge(again, expect, was.folder, true);
+      if (last.kind === "skipped") return last;
+      await step?.("checked");
+      // The target as its folder lists it, so the rename keeps the listed name (step 11's review, round 2).
+      const target = again.kind === "here" ? path.join(again.folder, again.name) : abs;
+      if (staged) {
+        await rename(staged, target);
+        staged = undefined;
+      } else if (last.present) await unlink(target);
+      done = true;
+      return { kind: "done" };
+    } finally {
+      // Only the new file made above, by its name, and only while it is still that file, as unstage checks (Codex round
+      // 1, point 6, the user's choice): another put at its name is left. A failure to remove it must not hide the one
+      // that got here, and keeps the swap's record open.
+      const left = staged !== undefined && (await dropMine(staged, mine));
+      if (!done) await unmake(made);
+      await source?.close();
+      if (!left) flight?.ended();
+    }
+  }
+
+  // What a record of a swap in flight holds removed (workspace.ts, Left): the new file only by its exact name as its
+  // folder lists it, a restore leftover's, walked to with no link on the way, and the very file recorded when an
+  // identity is; then the folders made, by unmake's rule (release 9 plan, step 13; step 10's proposal (a)).
+  async unstage(left: Left): Promise<void> {
+    if (left.staged !== undefined) {
+      const abs = path.resolve(left.staged);
+      const name = path.basename(abs);
+      const w = await walk(this.root, abs);
+      if (LEFTOVER.test(name) && w.kind === "here" && w.entry === "file" && w.name === name) {
+        const file = path.join(w.folder, w.name);
+        const st = await lstat(file, { bigint: true }).catch(gone);
+        if (st?.isFile() && (left.file === undefined || id(st) === left.file)) await unlink(file).catch(gone);
+      }
+    }
+    await unmake(left.made);
+  }
+}
+
+// What a look at a path finds (release 9 plan, step 9). Identities are `<device>:<file number>`, from the exact
+// numbers. `real`: where the path really leads. `folder`: the identity of the file's own folder, none when that folder
+// is not there. `names`: how many names the file has (more than one: a hard link). `mode`: its permission bits. `at`:
+// the part of the path that is a link (a junction included), or that is not a plain file or a folder.
+export type Seen =
+  | { kind: "file"; real: string; folder: string; file: string; names: number; sha256: string; mode: number }
+  | { kind: "absent"; real: string; folder?: string };
+export type Looked = Seen | { kind: "link" | "other"; at: string };
+// Why a copy out or a swap did nothing: a link on the way or at the file; something not a plain file or folder; the
+// folder, or the file, is not the one expected; the file has another name; it is not as expected (its fingerprint, or
+// there when none was expected, or gone); the new file's bytes are not the ones expected of what was sent.
+export type Skipped = { kind: "skipped"; why: "link" | "other" | "folder" | "replaced" | "names" | "changed" | "staged"; at?: string };
+
+const windows = process.platform === "win32";
+
+// The new file a swap stages beside its target, named as apply.ts names its own, marked as Tachikoma's restore
+// leftover (step 9, the user's choice of name).
+const leftover = (name: string) => `${name}.tachikoma-restore.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+// A name `leftover` gives, and only such a one, for the clean-up (unstage).
+const LEFTOVER = /^.+\.tachikoma-restore\.\d+\.[0-9a-f]{8}\.tmp$/;
+
+const id = (st: BigIntStats) => `${st.dev}:${st.ino}`;
+const idOf = async (p: string) => id(await stat(p, { bigint: true }));
+
+// Where `abs` really leads, `folder` being a folder on its way that is there and has no link on its way.
+const realOf = (folder: string, abs: string) => path.join(realpathSync.native(folder), path.relative(folder, abs));
+
+type Entry = "file" | "folder" | "link" | "other";
+// What a walk finds. `missing`: a folder on the way is not there, `folder` the first one, whose own folder is, and
+// `path` the whole path with each part found named as its folder lists it. `here`: the file's own folder, with no link
+// on its way, the file's name as that folder lists it, and what its entry for the file is, none when there is none.
+type Walked =
+  | { kind: "link"; at: string }
+  | { kind: "other"; at: string }
+  | { kind: "missing"; folder: string; path: string }
+  | { kind: "here"; folder: string; name: string; entry?: Entry };
+
+// The path walked one part at a time from the root, or from the drive's root for a path outside it, each part judged by
+// its folder's entry for it, never by lstat, which on Windows follows a junction to another volume (sessions.ts,
+// entries). A link anywhere is reported, never followed. With `make`, a missing folder is made, then judged as any, and
+// each folder this walk made is added to `make`, with its identity.
+async function walk(root: string, abs: string, make?: Made[]): Promise<Walked> {
+  const start = leaves(path.relative(root, abs)) ? path.parse(abs).root : root;
+  const parts = path.relative(start, abs).split(path.sep).filter(Boolean);
+  if (parts.length === 0) return { kind: "other", at: abs };
+  let folder = start;
+  for (const [i, name] of parts.entries()) {
+    let found = await entryOf(folder, name);
+    if (i === parts.length - 1) return { kind: "here", folder, name: found?.name ?? name, entry: found?.entry };
+    let ours = false;
+    if (found === undefined) {
+      const at = path.join(folder, name);
+      if (!make) return { kind: "missing", folder: at, path: path.join(at, ...parts.slice(i + 1)) };
+      ours = await mkdir(at).then(
+        () => true,
+        (err: NodeJS.ErrnoException) => {
+          if (err.code !== "EEXIST") throw err;
+          return false;
+        },
+      );
+      found = await entryOf(folder, name);
+    }
+    const entry = found?.entry;
+    const at = path.join(folder, found?.name ?? name);
+    if (entry === "link") return { kind: "link", at };
+    if (entry !== "folder") return { kind: "other", at };
+    if (ours) make!.push({ folder: at, id: await idOf(at) });
+    folder = at;
+  }
+  return { kind: "other", at: abs };
+}
+
+// The folders a swap's walk made, removed newest first, each only while its folder lists it as a folder, it is the one
+// made (its identity), and it is empty (rmdir removes nothing else). One that cannot be removed stays, and so do the
+// ones above it, which still hold it; a failure here must not hide the swap's own answer.
+async function unmake(made: Made[]): Promise<void> {
+  for (const m of [...made].reverse()) {
+    try {
+      if ((await entryOf(path.dirname(m.folder), path.basename(m.folder)))?.entry !== "folder" || (await idOf(m.folder)) !== m.id) return;
+      await rmdir(m.folder);
+    } catch {
+      return;
+    }
+  }
+}
+
+// The folder's entry for `name`, judged by its type as the folder lists it, and its name there. One listed exactly is
+// that one. None is listed but something is there (another letter case, a short name): the one listed entry that is
+// that same thing, by identity, named as the folder lists it, so a file is known by one name whatever spelling reached
+// it (step 11's review, round 2, the user's choice). The identities are lstat's, which reads an entry itself (on
+// Windows it follows a junction to a drive named by its ID, sessions.ts, for the name given and the listed one alike);
+// only the type, the listed entry's, says what it is. Something no one entry is (two listed names of one file) is
+// "other", never nothing there.
+async function entryOf(folder: string, name: string): Promise<{ entry: Entry; name: string } | undefined> {
+  const listed = await readdir(folder, { withFileTypes: true });
+  const typeOf = (e: Dirent): Entry => (e.isSymbolicLink() ? "link" : e.isDirectory() ? "folder" : e.isFile() ? "file" : "other");
+  const e = listed.find((d) => d.name === name);
+  if (e) return { entry: typeOf(e), name };
+  const there = await lstat(path.join(folder, name), { bigint: true }).catch(gone);
+  if (!there) return undefined;
+  const same: Dirent[] = [];
+  for (const d of listed) {
+    // Any entry that cannot be read could be another name of the same file, so no one match is sure: "other", never a
+    // throw (step 11's review, rounds 3 and 4).
+    const st = await lstat(path.join(folder, d.name), { bigint: true }).catch(() => undefined);
+    if (!st) return { entry: "other", name };
+    if (id(st) === id(there)) same.push(d);
+  }
+  return same.length === 1 ? { entry: typeOf(same[0]!), name: same[0]!.name } : { entry: "other", name };
+}
+
+// The file at `file`, which a walk found plain, opened, and its stats, the handle's own; none when what was opened is
+// not what was there, or it is gone (snapshot.ts, copyOnce, checks the same).
+async function opened(file: string): Promise<{ handle: FileHandle; st: BigIntStats } | undefined> {
+  const was = await lstat(file, { bigint: true }).catch(gone);
+  if (!was?.isFile()) return undefined;
+  const handle = await open(file, "r").catch(gone);
+  if (!handle) return undefined;
+  const st = await handle.stat({ bigint: true });
+  if (st.dev === was.dev && st.ino === was.ino) return { handle, st };
+  await handle.close();
+  return undefined;
+}
+
+// The handle's bytes from the start, streamed, each chunk also written to `out`; their SHA-256.
+async function streamed(from: FileHandle, out?: FileHandle): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of from.createReadStream({ autoClose: false, start: 0 }) as AsyncIterable<Buffer>) {
+    hash.update(chunk);
+    if (out) for (let done = 0; done < chunk.length; ) done += (await out.write(chunk, done)).bytesWritten;
+  }
+  return hash.digest("hex");
+}
+
+const seenFile = (real: string, folder: string, st: BigIntStats, sha256: string): Seen => ({
+  kind: "file",
+  real,
+  folder,
+  file: id(st),
+  names: Number(st.nlink),
+  sha256,
+  mode: Number(st.mode & 0o777n),
+});
+
+// A swap's check of what a walk found against `expect`, and against `staged`, the folder the new file was staged in.
+// Without `hash`, the target's fingerprint is not read: the check before staging, which also gives the target's
+// permission bits as they are now. `present`: a file is there, to be replaced or deleted.
+async function judge(
+  w: Walked,
+  expect: { folder?: string; file?: { id: string; sha256: string } },
+  staged: string | undefined,
+  hash: boolean,
+): Promise<Skipped | { kind: "ok"; folder?: string; present: boolean; mode?: number }> {
+  if (w.kind === "link" || w.kind === "other") return { kind: "skipped", why: w.kind, at: w.at };
+  if (w.kind === "missing") {
+    if (expect.folder !== undefined || staged !== undefined) return { kind: "skipped", why: "folder" };
+    return expect.file ? { kind: "skipped", why: "changed" } : { kind: "ok", present: false };
+  }
+  const folder = await idOf(w.folder);
+  if ((expect.folder !== undefined && folder !== expect.folder) || (staged !== undefined && folder !== staged)) return { kind: "skipped", why: "folder" };
+  const abs = path.join(w.folder, w.name);
+  if (w.entry === undefined) return expect.file ? { kind: "skipped", why: "changed" } : { kind: "ok", folder, present: false };
+  if (w.entry !== "file") return { kind: "skipped", why: w.entry === "link" ? "link" : "other", at: abs };
+  // A file where none was expected is another file (the final review, the user's choice).
+  if (!expect.file) return { kind: "skipped", why: "replaced" };
+  const st = await lstat(abs, { bigint: true }).catch(gone);
+  if (!st?.isFile()) return { kind: "skipped", why: "changed" };
+  if (id(st) !== expect.file.id) return { kind: "skipped", why: "replaced" };
+  if (st.nlink > 1n) return { kind: "skipped", why: "names" };
+  const mode = Number(st.mode & 0o777n);
+  if (!hash) return { kind: "ok", folder, present: true, mode };
+  const seen = await opened(abs);
+  if (!seen) return { kind: "skipped", why: "replaced" };
+  try {
+    if (id(seen.st) !== expect.file.id) return { kind: "skipped", why: "replaced" };
+    if ((await streamed(seen.handle)) !== expect.file.sha256) return { kind: "skipped", why: "changed" };
+  } finally {
+    await seen.handle.close();
+  }
+  return { kind: "ok", folder, present: true, mode };
+}
+
+// A swap's new file at `file` removed when it is still the plain file `mine` names (any plain file there when no
+// identity was taken, as unstage takes it); another file there is left. Whether the new file may still be there.
+async function dropMine(file: string, mine: string | undefined): Promise<boolean> {
+  try {
+    const st = await lstat(file, { bigint: true }).catch(gone);
+    if (!st?.isFile() || (mine !== undefined && id(st) !== mine)) return false;
+    await unlink(file);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+// A path that is not there, or whose folder is a file, reads as nothing there.
+function gone(err: NodeJS.ErrnoException): undefined {
+  if (err.code === "ENOENT" || err.code === "ENOTDIR") return undefined;
+  throw err;
 }

@@ -122,6 +122,9 @@ export class Saver {
   // Those the palace refused stay unsaved and are not tried again in this run.
   readonly #queue: Turn[] = [];
   readonly #refused = new Set<Turn>();
+  // The turn whose entries are being written, from its first write, after the save lock, which a drop leaves to go on
+  // (release 9 plan, step 5; Q15 (a)).
+  #writing: Turn | undefined;
   #busy: Promise<void> | undefined;
   #again = false;
   #made = false;
@@ -147,6 +150,19 @@ export class Saver {
     if (queued) queued.record = turn.record;
     else this.#queue.push(turn);
     this.send();
+  }
+
+  // A rewind's turns, which a launch after it never hands over again, as the session's file shows them rewound away
+  // (release 9 plan, step 5; Q15 (a)): one session's turns by their numbers. Each waiting, or picked and waiting for the
+  // save lock, is dropped, and the one at the lock writes nothing once it has it (#save). The one being written goes on;
+  // a save of it that fails after its first entry is a failed save as any other (Q22 (a)), kept for this run only.
+  drop(session: string, turns: readonly number[]): void {
+    for (let i = this.#queue.length - 1; i >= 0; i--) {
+      const t = this.#queue[i]!;
+      if (t.session !== session || !turns.includes(t.n) || t === this.#writing) continue;
+      this.#queue.splice(i, 1);
+      this.#refused.delete(t);
+    }
   }
 
   // Starts sending the turns not yet saved and returns at once; one pass at a time, and a send during it makes one more
@@ -189,16 +205,25 @@ export class Saver {
       const turn = this.#queue.find((t) => !this.#refused.has(t));
       if (!turn) return;
       const r = await this.#save(turn);
-      if (r === "saved") this.#queue.splice(this.#queue.indexOf(turn), 1);
-      else if (r === "refused") this.#refused.add(turn);
+      if (r === "saved" || r === "dropped") {
+        // A turn a drop took out while it waited for the lock is no longer there, so it takes no other out with it.
+        const at = this.#queue.indexOf(turn);
+        if (at >= 0) this.#queue.splice(at, 1);
+      } else if (r === "refused") this.#refused.add(turn);
       else return;
     }
   }
 
-  // A turn's whole sequence under the save lock, its saved record written last, then the lock let go.
-  async #save(turn: Turn): Promise<"saved" | "refused" | "unsaved"> {
+  // A turn's whole sequence under the save lock, its saved record written last, then the lock let go. One a drop took
+  // out while it waited for the lock writes nothing (release 9 plan, step 5).
+  async #save(turn: Turn): Promise<"saved" | "refused" | "unsaved" | "dropped"> {
     const lock = await this.#lock();
     if (!lock) return "unsaved";
+    if (!this.#queue.includes(turn)) {
+      lock.release();
+      return "dropped";
+    }
+    this.#writing = turn;
     try {
       for (const entry of entriesOf(turn)) {
         const palace = this.#o.memory.palace;
@@ -209,6 +234,7 @@ export class Saver {
       turn.record();
       return "saved";
     } finally {
+      this.#writing = undefined;
       lock.release();
     }
   }

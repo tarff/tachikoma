@@ -5,8 +5,10 @@ import type { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bus } from "../../src/core/bus.js";
+import { readTranscript } from "../../src/core/transcript.js";
 import { connect, type Kind, type Palace } from "../../src/memory/client.js";
 import { WING } from "../../src/memory/paths.js";
+import { tryLock } from "../../src/memory/oslock.js";
 import { entriesOf, LONGEST_ENTRY, Saver, type Turn } from "../../src/memory/saver.js";
 import { readLog } from "../mcp/fake.js";
 import { tempDir } from "../helpers.js";
@@ -350,6 +352,125 @@ describe("the saver", () => {
     limit.abort();
     await done;
     expect([saver.unsaved, saved]).toEqual([1, []]);
+  });
+});
+
+// Release 9 plan, step 5 (Q15 (a), Q22 (a)): a rewind drops one session's turns it took away. A turn waiting, or
+// waiting for the save lock, is dropped; one whose first entry is being written goes on, by today's rules for a save.
+describe("the saver, a rewind's drop", () => {
+  it("drops a turn still waiting, the turn being saved going on", async () => {
+    const gate = path.join(await folder(), "gate");
+    const hub = await startHub(["--pause-after", "mempalace_delete_by_source=1", "--gate", gate]);
+    const { saver } = saverOf(hub, await hub.open());
+    const one = turnOf(hub.record, 1, "one", ["first"]);
+    const two = turnOf(hub.record, 2, "two", ["second"]);
+    saver.hand(one.turn);
+    saver.hand(two.turn);
+    const run = saver.run(never());
+    await until(() => steps(hub.record).length === 2, "turn 1's add to be sent");
+    saver.drop("s1", [2]);
+    expect(saver.unsaved).toBe(1);
+    writeFileSync(gate, "");
+    await run;
+    expect([one.saved, two.saved, saver.unsaved]).toEqual([[1], [], 0]);
+    expect(steps(hub.record).map((s) => s.label)).toEqual([label(1), label(1), label(1)]);
+  });
+
+  it("drops a turn held at the save lock, which writes nothing once the lock is free", async () => {
+    const hub = await startHub();
+    const { saver } = saverOf(hub, await hub.open());
+    mkdirSync(hub.lock, { recursive: true });
+    const held = tryLock(hub.lock, "save")!;
+    const { turn, saved } = turnOf(hub.record, 1, "one", ["first"]);
+    saver.hand(turn); // picked at once, and waiting for the lock
+    saver.drop("s1", [1]);
+    held.release();
+    await saver.run(never());
+    expect([saved, saver.unsaved, steps(hub.record)]).toEqual([[], 0, []]);
+  });
+
+  it("leaves the turns after one dropped at the save lock in the queue, and saves them", async () => {
+    const hub = await startHub();
+    const { saver } = saverOf(hub, await hub.open());
+    mkdirSync(hub.lock, { recursive: true });
+    const held = tryLock(hub.lock, "save")!;
+    const one = turnOf(hub.record, 1, "one", ["first"]);
+    const other = turnOf(hub.record, 1, "other", ["another window's"], "s2");
+    saver.hand(one.turn);
+    saver.hand(other.turn);
+    saver.drop("s1", [1]);
+    expect(saver.unsaved).toBe(1);
+    held.release();
+    await saver.run(never());
+    expect([one.saved, other.saved, saver.unsaved]).toEqual([[], [1], 0]);
+    expect(steps(hub.record).map((s) => s.label)).toEqual(Array(3).fill(label(1, "s2")));
+  });
+
+  it("finishes a turn held inside its first palace write, and saves it", async () => {
+    const gate = path.join(await folder(), "gate");
+    const hub = await startHub(["--pause-after", "mempalace_delete_by_source=1", "--gate", gate]);
+    const { saver } = saverOf(hub, await hub.open());
+    const { turn, saved } = turnOf(hub.record, 1, "one", ["first"]);
+    saver.hand(turn);
+    const run = saver.run(never());
+    await until(() => steps(hub.record).length === 2, "the add to be sent");
+    saver.drop("s1", [1]);
+    writeFileSync(gate, "");
+    await run;
+    expect([saved, saver.unsaved]).toEqual([[1], 0]);
+  });
+
+  // Q22 (a): its save fails after its first entry; it is tried again at the next save, as any turn is, and a launch
+  // after never hands it over, as the file shows it rewound away.
+  it("tries a turn whose first entry was saved and whose second failed again at the next save, and a fresh read leaves it out", async () => {
+    const gate = path.join(await folder(), "gate");
+    const hub = await startHub(["--stop-after", "mempalace_add_drawer=1", "--gate", gate]);
+    const texts = [text(2 * LONGEST_ENTRY + 100)];
+    const { saver } = saverOf(hub, await hub.open(), { timeout: SHORT });
+    const { turn, saved } = turnOf(hub.record, 1, "t", texts);
+    saver.hand(turn);
+    const first = saver.run(never());
+    await until(() => steps(hub.record).length === 3, "part 1 to be added and part 2 looked up");
+    saver.drop("s1", [1]);
+    await first;
+    expect([saver.unsaved, saved]).toEqual([1, []]);
+    writeFileSync(gate, "");
+    saver.send();
+    await saver.run(never());
+    expect([saver.unsaved, saved]).toEqual([0, [1]]);
+    // The session's file, read afresh as the next launch reads it: the turn's boundary line and no saved record.
+    const file = path.join(await folder(), "s1.jsonl");
+    const at = new Date().toISOString();
+    const rows = [
+      { t: "start", at, v: 1, id: "s1", project: "p", lead: "fake:a", version: "0.9.0", print: false, system: "t", tools: [] },
+      { t: "message", at, n: 1, message: { role: "user", parts: [{ type: "text", text: "t" }] } },
+      { t: "message", at, message: { role: "assistant", parts: [{ type: "text", text: texts[0] }] } },
+      { t: "turn", at, n: 1 },
+    ];
+    writeFileSync(file, rows.map((r) => `${JSON.stringify(r)}\n`).join(""));
+    const unsaved = () => {
+      const r = readTranscript(file, path.join(path.dirname(file), "s1", "pictures"));
+      return "problem" in r ? r : r.unsaved.map((u) => u.n);
+    };
+    expect(unsaved()).toEqual([1]);
+    appendFileSync(file, `${JSON.stringify({ t: "rewound", at, n: 1 })}\n`);
+    expect(unsaved()).toEqual([]);
+  });
+
+  it("does not try again in this run a turn the palace refused, dropped while it was being written", async () => {
+    const gate = path.join(await folder(), "gate");
+    const hub = await startHub(["--refuse-writes", "--pause-after", "mempalace_delete_by_source=1", "--gate", gate]);
+    const { saver } = saverOf(hub, await hub.open());
+    const { turn, saved } = turnOf(hub.record, 1, "one", ["first"]);
+    saver.hand(turn);
+    const run = saver.run(never());
+    await until(() => steps(hub.record).length === 2, "the add to be sent");
+    saver.drop("s1", [1]);
+    writeFileSync(gate, "");
+    await run;
+    saver.send();
+    await saver.run(never());
+    expect([saved, saver.unsaved, adds(hub.record)]).toEqual([[], 1, [expect.objectContaining({ name: "mempalace_add_drawer" })]]);
   });
 });
 

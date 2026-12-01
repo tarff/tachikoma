@@ -15,6 +15,7 @@ const idle: PhaseInputs = {
   menu: () => false,
   working: false,
   queued: 0,
+  rewinding: false,
 };
 const open = { search: null }; // the detail view, no search typed in it
 const searching = { search: { typing: true } };
@@ -99,6 +100,8 @@ describe("now", () => {
   it.each([
     { name: "a question waiting", given: { questions: 1 }, waiting: true },
     { name: "the list open, not yet drawn", given: { listOpen: true }, waiting: true },
+    // Release 9 plan, step 17: the live rewinding state, whichever control takes the keys meanwhile, or none.
+    { name: "a rewind under way, nothing drawn", given: { rewinding: true }, waiting: true },
     { name: "only a question drawn, since answered", given: { question: true }, waiting: false },
     { name: "only the list drawn, since closed", given: { picker: true }, waiting: false },
     { name: "nothing", given: {}, waiting: false },
@@ -128,6 +131,11 @@ describe("pasteTo", () => {
     { name: "a menu", given: { menu: () => true }, to: "prompt" },
     { name: "the prompt, a turn running", given: { working: true }, to: "prompt" },
     { name: "the prompt", given: {}, to: "prompt" },
+    // Release 9 plan, step 17 (rev 3): the live rewinding state, set before the list is drawn; a search typed in the
+    // detail view still takes it.
+    { name: "a rewind under way, nothing else", given: { rewinding: true }, to: null },
+    { name: "a rewind under way, a turn running", given: { rewinding: true, working: true }, to: null },
+    { name: "a rewind under way, with a search typed in the detail view", given: { rewinding: true, detail: searching }, to: "search" },
   ])("sends a paste to $to for $name", ({ given, to }) => {
     expect(pasteTo({ ...idle, ...given })).toBe(to);
   });
@@ -158,6 +166,7 @@ function refs(): PhaseRefs {
     search: { current: null },
     working: { current: false },
     queue: { current: [] },
+    rewinding: { current: false },
   };
 }
 
@@ -183,6 +192,7 @@ describe("phaseInputs", () => {
     r.working.current = true;
     r.queue.current = ["a", "b", "c"];
     r.leaving.current = true;
+    r.rewinding.current = true;
     expect(phaseInputs(r)).toEqual({
       ended: false,
       review: true,
@@ -196,6 +206,7 @@ describe("phaseInputs", () => {
       menu: expect.any(Function),
       working: true,
       queued: 3,
+      rewinding: true,
     });
     r.ended.current = true;
     expect(phaseInputs(r).ended).toBe(true);

@@ -12,6 +12,7 @@ import {
   approvalQuestion,
   askServers,
   checkOffLine,
+  checkpointsOf,
   chooseSession,
   dropOnExit,
   endOnEpipe,
@@ -36,6 +37,7 @@ import {
   networkLine,
   newSaved,
   openSaved,
+  placeOf,
   prose,
   protectionOf,
   type Ready,
@@ -50,6 +52,7 @@ import {
   type Started,
   stopSoon,
   systemAgain,
+  tidyOpened,
   tilde,
   turnAnswer,
   waitForBackground,
@@ -158,7 +161,8 @@ In a session: /lead <provider:model> switches the lead model, /lead or /model pi
 /resume switches the window to a saved one, /branch [name] carries on in a copy of this session,
 /rename <name> names it, /export [file] writes the conversation to a file as text, or alone copies
 it, /compact [words] shortens it into a summary now, /autocompact <tokens> shortens it once it
-passes that many tokens (/autocompact off: only when a request would not fit), /tasks lists
+passes that many tokens (/autocompact off: only when a request would not fit), /rewind goes back
+to an earlier prompt in the conversation, the files or both (Esc Esc does too), /tasks lists
 subagents and background commands (/tasks t1 shows one, /tasks stop stops them), /hooks lists
 the hooks in force, /mcp lists the MCP servers, /memory shows long-term memory's state
 (/memory setup sets it up), /lesson <text> records a lesson, /errors summarises the error log,
@@ -684,6 +688,15 @@ if (ready) {
   if (!interactive) for (const line of box.lines) console.error(line);
 }
 const where = box ?? { root, executor: new LocalExecutor(), workspace: new LocalWorkspace(root) };
+// The store of the lead's file copies and the place they are taken in: the window's, with the setting as the launch
+// read it (release 9 plan, step 12).
+const checkpoints = checkpointsOf({
+  interactive,
+  enabled: loaded.settings.fileCheckpointingEnabled,
+  sandbox,
+  launch: sessionId,
+  workspace: where.workspace,
+});
 // The launch's setup and date (system prompt plan, Tasks 1-2): the prompt is built with them, and the start line and
 // a resume's compare record them (Tasks 5-6). The lead's prompt is built where its commands run, /work in the box.
 const setupNow = () => setupOf(root, sandbox, options.network);
@@ -811,7 +824,12 @@ const opened = saved
       },
       name,
     );
-const said = [...opened.lines, ...(leadLine ? [{ text: leadLine }] : [])].map((l) => ({ ...l, text: visible(l.text) }));
+// The opened session's interrupted restores are said with its lines at the launch, and marked said once shown (release 9
+// plan, step 15; Q17 (a)).
+const said = [...opened.lines, ...opened.interrupted.map((text) => ({ text })), ...(leadLine ? [{ text: leadLine }] : [])].map((l) => ({
+  ...l,
+  text: visible(l.text),
+}));
 // The subagents a crash cut short, and the background commands that had not ended (background commands plan, choice 15),
 // reach the model with its next request, as waiting answers do (release 8a design, "Resuming"), and are marked reported
 // once handed out: the window's session's, which /clear, /resume and /branch switch (release 8a plan, Task 7).
@@ -820,7 +838,25 @@ const windowSessions = new WindowSessions(
   { project: root, version: VERSION, tools: specs },
   launchPrompt,
   opened,
+  placeOf(sandbox, sessionId), // where /resume and /branch clear a session's leftovers (release 9 plan, step 18)
 );
+// An interrupted restore's opening removes the leftovers of this session's swaps still in flight in this place, through
+// its workspace (step 10's proposal (a), the user's choice; restore.ts), in -p too, and with file copies off, where no
+// store is, as the notice is marked said there and no later opening would (step 15's review, the user's choice). A
+// --fork-session copy's folder holds no restores, so the original's leftovers in this place are removed too (step 18's
+// review, the user's choice; clilib.ts, tidyOpened), only under the original's lock, taken for it, and not while
+// another window holds the original, whose leftovers are then that window's, as a copy made because another window
+// holds the session leaves them (step 18's round 3 re-check, the user's choice). Started now, as one of the window's
+// clean-ups, which a later one of the same folder reuses; Restore code waits for it, as two clean-ups of one record at
+// once can fail inside (restore.test.ts), and -p before its prompt, as the run may end before a clean-up left running.
+// Esc during Restore code's wait stops it, as a box call in it can hang (step 15's re-check, the user's choice (a)).
+const leftovers = tidyOpened(opened, {
+  dir: sessions,
+  place: placeOf(sandbox, sessionId),
+  workspace,
+  running: windowSessions.tidying,
+  ...(parsed["fork-session"] && chosen !== undefined && { original: chosen, lock: true }),
+});
 const { session, pictures } = leadSession({
   lead,
   fallback,
@@ -848,6 +884,11 @@ const { session, pictures } = leadSession({
   // The setup and date as found at each message, for the notes that tell the model of a change (system prompt plan,
   // Task 7); the host's folder and platform name its shell in the setup note.
   setup: { now: setupNow, today: () => localDate(), root, platform: process.platform },
+  // A rewind's two reads of the session's file, the window's alone, as only the window rewinds (release 9 plan, step 5).
+  ...(interactive && { rewinding: windowSessions }),
+  // The lead's file copies, and the place marked on each typed prompt's line (release 9 plan, step 12).
+  ...(checkpoints && { checkpoints, copies: checkpoints.place }),
+  ...(leftovers && { leftovers }), // the interrupted restore's clean-up, which Restore code waits for (step 15's review)
   // Memory, whenever it is not switched off (step 27): the saver of turns (step 22), the note on a first message (step
   // 24), the lessons on a failed call (step 25) and the lesson ask (step 26), each going ahead only while memory is on.
   ...(saver && {
@@ -906,6 +947,15 @@ if (parsed.print !== undefined) {
   for (const line of mcpLines(servers, { print: true })) bus.emit("mcp-note", line);
   // Loaded once the error listeners are on, so a start line or mend that failed is said now, not at the first write.
   for (const line of said) console.error(gray(line.text));
+  opened.shown(); // before the load, which says a write that failed (release 9 plan, step 15)
+  // The interrupted restore's clean-up (step 15's review). Ctrl-C during it calls quit, the handler Ctrl-C has above
+  // from sandboxReady until sandboxStart returns: process.exit, so the exit handlers stop the box; -p's own Ctrl-C
+  // comes only below (step 15's re-check).
+  if (leftovers) {
+    process.on("SIGINT", quit);
+    await leftovers.ended;
+    process.off("SIGINT", quit);
+  }
   session.load(opened.conversation);
   // The launch's instruction files, when the conversation's prompt is the one just built from them (release 8e plan, step
   // 15; Q26), before SessionStart, so their mcp_tool hooks are skipped as the launch's SessionStart's are (Q14).
@@ -1141,6 +1191,9 @@ if (parsed.print !== undefined) {
   if (settingUp) setUpMemory(); // "Yes"
   for (const line of mcpLines(servers, { print: false })) bus.emit("mcp-note", line);
   for (const message of unsaved) bus.emit("error", { kind: "mcp", attempted: "MCP answers", message, lead: session.lead.id });
+  // The intro, its interrupted restores' lines among them, is drawn by now, so they are marked said, before the load,
+  // which says a write that failed (release 9 plan, step 15; Q17 (a)).
+  opened.shown();
   session.load(opened.conversation);
   if (opened.built) session.instructionsLoaded(instructions.read, "session_start"); // as for -p, above
   session.start(source);

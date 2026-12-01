@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -106,6 +107,29 @@ export function fakeWorkspace(root: string, files: Record<string, string> = {}) 
       return { matches: [{ file: "made/up.ts", line: 1, text: "made up" }], beyond: 0 };
     },
     branch: async () => (calls.push("branch"), "made-up-branch"),
+    // The exact-byte jobs (release 9 plan, step 10), in memory: a file's identity is its path and its folder's the
+    // folder's, with no bits; a copy out puts the file's text in `files` under `to`, and a swap puts `bytes.from`'s
+    // under `abs`, or deletes it. Neither checks `expect`.
+    look: async (abs) => (calls.push(`look ${abs}`), seen(abs)),
+    copyOut: async (abs, to) => {
+      calls.push(`copyOut ${abs} ${to}`);
+      const s = seen(abs);
+      if (s.kind === "file") files[to] = file(abs);
+      return s;
+    },
+    swapIn: async (abs, bytes) => {
+      calls.push(`swapIn ${abs}${bytes ? ` ${bytes.from}` : ""}`);
+      if (bytes) files[abs] = file(bytes.from);
+      else delete files[abs];
+      return { kind: "done" };
+    },
+    // The clean-up of a swap in flight (release 9 plan, step 13): only its call is kept.
+    unstage: async (left) => void calls.push(`unstage${left.staged ? ` ${left.staged}` : ""}`),
+  };
+  const seen = (abs: string) => {
+    const f = files[abs];
+    if (f === undefined) return { kind: "absent", real: abs, folder: path.dirname(abs) } as const;
+    return { kind: "file", real: abs, folder: path.dirname(abs), file: abs, names: 1, sha256: createHash("sha256").update(f).digest("hex"), mode: 0 } as const;
   };
   return { workspace, calls, files };
 }

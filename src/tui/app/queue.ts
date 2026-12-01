@@ -2,7 +2,7 @@ import { lstat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Prompt } from "@modelcontextprotocol/client";
 import { withLock } from "../../auth/lock.js";
-import { leadGone, type Opened } from "../../clilib.js";
+import { leadGone, type Opened, tidyOpened } from "../../clilib.js";
 import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
@@ -110,9 +110,9 @@ export const queue = (ui: UI, fns: Fns) => {
     const q = ui.queue.current;
     const command = q.findIndex((d) => isCommand(d.text));
     if (!h.queued) return;
-    // /resume's list too, which would open under the printed view (release 8a plan, Task 7), and /mcp's (release 8c plan,
-    // Task 10).
-    if (h.phase.kind === "printed" && command === 0 && (fns.recordToOpen(q[0]!.text) || /^\/(screen|resume|mcp)$/i.test(q[0]!.text))) return;
+    // /resume's list too, which would open under the printed view (release 8a plan, Task 7), /mcp's (release 8c plan,
+    // Task 10), and /rewind's under any of its names (release 9 plan, step 17's review, the user's choice).
+    if (h.phase.kind === "printed" && command === 0 && (fns.recordToOpen(q[0]!.text) || /^\/(screen|resume|mcp|rewind|undo|checkpoint)$/i.test(q[0]!.text))) return;
     if (ui.owner.busy && command === 0 && /^\/(screen|settings|keybindings)$/i.test(q[0]!.text)) return;
     ui.view.current = FOLLOWING; // sending a prompt goes to the bottom (release 5 design, "Scrolling")
     void fns.submit(joined(q.splice(0, command === 0 ? 1 : command === -1 ? q.length : command), "\n\n"));
@@ -197,6 +197,9 @@ export const queue = (ui: UI, fns: Fns) => {
           ui.working.current = false;
         }
       }
+      // Release 9 plan, step 17: /rewind and its other names open the list of the conversation's prompts, holding the
+      // queue until its flow ends (rewind.ts); during a turn they wait in the queue, as /clear and /resume do (Q4 (a)).
+      if (alone("/rewind") || alone("/undo") || alone("/checkpoint")) return fns.rewindOpen(command);
       if (alone("/clear") || alone("/resume") || command === "/branch") {
         const refused = fns.stillRunning(command);
         if (refused) return fns.say(refused);
@@ -214,7 +217,7 @@ export const queue = (ui: UI, fns: Fns) => {
       // A mistyped command must not become a paid turn.
       // A slash and a bare word on its own is a command; "/tmp is full" is a message, "/exit now" is not.
       if (!account && !listing && /^\/[a-z]+$/i.test(text)) return fns.say({ text: `Unknown command: ${text}. Commands: ${COMMANDS}`, color: "error" });
-      if (words.length && ["/exit", "/errors", "/model", "/screen", "/settings", "/keybindings", "/clear", "/resume", "/hooks", "/mcp"].includes(command))
+      if (words.length && ["/exit", "/errors", "/model", "/screen", "/settings", "/keybindings", "/clear", "/resume", "/hooks", "/mcp", "/rewind", "/undo", "/checkpoint"].includes(command))
         return fns.say({ text: `${command} takes nothing after it.`, color: "error" });
       ui.abort.current = new AbortController();
       const turn = !account && !listing;
@@ -1016,8 +1019,11 @@ export const queue = (ui: UI, fns: Fns) => {
       // pick runs with no command's mark on (perform's ended with the list's opening), so the gap is not doubled.
       if ("problem" in next) fns.say({ text: next.problem, color: "error", block: true });
       else {
-        const lines = asBlock([...next.lines, ...(gone ? [{ text: gone }] : [])].map((l) => ({ ...l, color: "muted" as const })));
+        // Its interrupted restores after its lines, as the launch says them (release 9 plan, step 18; Q17 (a)).
+        const interrupted = next.interrupted.map((text) => ({ text }));
+        const lines = asBlock([...next.lines, ...interrupted, ...(gone ? [{ text: gone }] : [])].map((l) => ({ ...l, color: "muted" as const })));
         await switchTo(next, lines, { end: "resume", start: "resume", ...(made ? { lead: made } : {}) });
+        opened(next);
       }
     } catch (err) {
       fns.say({ text: errorText(err), color: "error", block: true });
@@ -1042,7 +1048,26 @@ export const queue = (ui: UI, fns: Fns) => {
     const named = name || first;
     const next = ui.saved.branch(original, ui.session.lead.id, named);
     if ("problem" in next) return fns.say({ text: next.problem, color: "error" });
-    await switchTo(next, [gray(`Branched: this window is now ${named}; the original is kept as ${original}.`)], { end: "other", start: "fork" });
+    // An interrupted restore the copy carries is said under the "Branched" line (release 9 plan, step 18; Q17 (a)).
+    const branched = gray(`Branched: this window is now ${named}; the original is kept as ${original}.`);
+    await switchTo(next, [branched, ...next.interrupted.map(gray)], { end: "other", start: "fork" });
+    opened(next, original);
+  };
+  // After /resume or /branch has switched to `next` (release 9 plan, step 18): its interrupted restores, said with its
+  // lines, are marked said at once in its own file (Q17 (a)). When it has one, the leftovers of its swaps still in
+  // flight in this window's place are cleared through the workspace, as the launch clears them (cli.tsx), and the
+  // session is handed the clean-up, which Restore code waits for and Esc can stop (the user's answer to step 18's open
+  // question), beside any still running (step 18's review, the user's choice). /branch's copy holds no restores of its
+  // own, so it is given the `original`, whose leftovers here are cleared too (the same review; clilib.ts, tidyOpened);
+  // it is this window's own session, so no lock is taken for it. A folder already being tidied in this window reuses
+  // that clean-up (step 18's round 3 re-check, the user's choice).
+  const opened = (next: Opened, original?: string) => {
+    next.shown();
+    const place = ui.saved.place;
+    if (place === undefined) return;
+    const { dir, tidying: running } = ui.saved;
+    const tidy = tidyOpened(next, { dir, place, workspace: ui.workspace, running, ...(original !== undefined && { original }) });
+    if (tidy) ui.session.addLeftovers(tidy);
   };
   // /rename <name> names this session in its transcript, as the lists then show it (design, "Names, branches and export").
   const rename = (name: string) => {

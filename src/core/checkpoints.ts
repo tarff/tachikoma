@@ -1,0 +1,401 @@
+// The store of file copies for the window's lead session (release 9 plan, step 11; design, "How files are kept and put
+// back"). It is told the session's own folder at each call, as the window switches sessions, so nothing is remembered
+// across a switch; its place (the real folder, the box's live mode, or which copy) is the launch's, so it is given
+// once. The copies and their list are in the folder's `checkpoints`; the marker file saying copies are incomplete up to
+// a prompt sits beside it (Q20 (a)), as that folder may be what is broken. Copies are taken through the session's
+// workspace, so the box's files are never opened on the host (release 7 design).
+
+import { randomUUID } from "node:crypto";
+import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import path from "node:path";
+import { LocalWorkspace, type Skipped } from "../exec/local.js";
+import type { Workspace } from "../exec/workspace.js";
+import { REWIND_WORDS } from "./rewindWords.js";
+import { CHECKPOINTS, INCOMPLETE } from "./sessions.js";
+import type { Cause, Read } from "./transcript.js";
+import { errorText } from "./types.js";
+
+// Claude Code's figure: copies are kept for a session's 100 most recent prompts (release 9 design, "Where").
+const KEPT = 100;
+
+// The list of copies, an append-only file in the checkpoints folder; each copy there is named by a random id instead.
+export const LIST = "list.jsonl";
+const COPY_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// A file's first change under a prompt holds its copy, or notes that it did not exist, or that its copy failed.
+type Copy = { name: string; sha256: string; mode: number } | "absent" | "failed";
+// The rows, each about one file (`path`, its key: its real place, before) in one place: a change announced before the
+// write (`abs`: the path the file tool gave), its fingerprint after it, a write that never began (which takes the
+// announcement back), and a restore's result (`sha256` null: no file is there).
+type Row =
+  | { t: "about"; id: string; n: number; place: string; path: string; abs: string; copy?: Copy }
+  | { t: "ended"; id: string; place: string; path: string; sha256: string }
+  | { t: "never"; id: string; place: string; path: string }
+  | { t: "restored"; place: string; path: string; sha256: string | null };
+type About = Extract<Row, { t: "about" }>;
+
+// One announced change, for its ended or never row; `copy`: the copy it took, by name.
+export interface Change {
+  id: string;
+  path: string;
+  copy?: string;
+}
+
+// `failed`: the first change's copy could not be kept (the system's error, or why the workspace refused it);
+// `unwritten`: the row could not be written, which the session records elsewhere (Q12 (a), Q20 (a)).
+export interface Announced {
+  change: Change;
+  failed?: { error: string } | Skipped;
+  unwritten?: string;
+}
+
+// The fingerprint the lead, or a restore, last left on a file: none known after a change announced with no row after it
+// (assumption 16), "absent" after a restore deleted it.
+export type Last = { sha256: string } | "absent" | "unknown";
+
+// A file changed from a prompt on, and what to put back: the copy from the lowest-numbered prompt at or above it (as
+// swapIn takes it), "delete" (the lead made it), or "cannot" (that copy failed; no later one stands in for it).
+export interface PutBack {
+  path: string;
+  put: { from: string; sha256: string; mode: number } | "delete" | "cannot";
+  last: Last;
+}
+
+// Why code cannot be restored to a prompt here: older than the 100 most recent; some prompt from it on was typed in
+// another place (`places`, in file order), or with no copies taken; or a copies-incomplete marker after it (`branch`
+// only when every such marker is a branch's line: step 8's review, the user's choice), or a list of copies that cannot
+// be read. `reason`: why the list could not be written, or read, from the latest such marker that is not a branch's
+// (step 11's review, the user's choice); none when that marker holds none. `cause`: "unsaved" when that marker was
+// written because the conversation could not be saved, which has its own line (step 12's review, the user's choice);
+// "damaged" when the marker file that applies is not whole, with no reason (rounds 3 and 4); none when the list of
+// copies is the cause.
+export type Refusal =
+  | { why: "old" }
+  | { why: "place"; places: string[] }
+  | { why: "gaps" }
+  | { why: "incomplete"; branch: boolean; reason?: string; cause?: "unsaved" | "damaged" };
+
+// The list as it stood when it was read, judged against the conversation file's prompts and marker lines.
+export interface Kept {
+  refused(n: number): Refusal | undefined;
+  count(n: number): number;
+  list(n: number): PutBack[];
+}
+
+export class Checkpoints {
+  constructor(
+    private readonly workspace: Workspace,
+    readonly place: string,
+  ) {}
+
+  // Before the lead writes `given` under prompt `n`: a row saying so. The file's first change under the prompt also
+  // takes its copy, first removing the copies of prompts no longer among the 100 most recent, by exact name. A copy no
+  // row names is removed again. Never throws: a failed copy or row is said in the answer, and the edit goes ahead. The
+  // path is kept as the file tool gave it; only a host path is tidied, as the box's are not the host's (on Windows
+  // path.resolve makes /work/a.txt C:\work\a.txt: step 11's review).
+  //
+  // Each file is keyed by its real place as the workspace finds it, each part named as its folder lists it, so a file
+  // reached by two spellings (another letter case, a short name) is one file with one first copy under a prompt (step
+  // 11's review, round 2, the user's choice). A spelling seen already under the prompt names its key at once; any other
+  // is keyed by what the copy found, or, when the copy found no file, by a look; failing both, by the path given.
+  async before(folder: string, n: number, given: string): Promise<Announced> {
+    const abs = this.workspace instanceof LocalWorkspace ? path.resolve(given) : given;
+    const dir = path.join(folder, CHECKPOINTS);
+    const { rows } = rowsOf(dir);
+    const id = randomUUID();
+    const firsts = counted(rows).filter((r) => r.copy !== undefined && r.n === n && r.place === this.place);
+    let file = firsts.find((r) => r.abs === abs || r.path === abs)?.path;
+    let copy: Copy | undefined;
+    let name: string | undefined;
+    let failed: Announced["failed"];
+    if (file === undefined) {
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        prune(dir, rows, n);
+        name = randomUUID();
+        const seen = await this.workspace.copyOut(abs, path.join(dir, name));
+        if (seen.kind === "file") {
+          file = seen.real;
+          copy = { name, sha256: seen.sha256, mode: seen.mode };
+        } else {
+          name = undefined;
+          if (seen.kind === "absent") file = seen.real;
+          copy = seen.kind === "absent" ? "absent" : "failed";
+          if (seen.kind === "skipped") failed = seen;
+        }
+      } catch (err) {
+        name = undefined;
+        copy = "failed";
+        failed = { error: errorText(err) };
+      }
+      file ??= await this.workspace.look(abs).then(
+        (l) => (l.kind === "file" || l.kind === "absent" ? l.real : abs),
+        () => abs,
+      );
+      // Another spelling of a file already changed under this prompt: not its first change.
+      if (firsts.some((r) => r.path === file)) {
+        drop(dir, name);
+        [name, copy, failed] = [undefined, undefined, undefined];
+      }
+    }
+    const unwritten = append(dir, { t: "about", id, n, place: this.place, path: file, abs, ...(copy !== undefined && { copy }) });
+    if (unwritten !== null) {
+      drop(dir, name);
+      return { change: { id, path: file }, unwritten, ...(failed && { failed }) };
+    }
+    return { change: { id, path: file, ...(name !== undefined && { copy: name }) }, ...(failed && { failed }) };
+  }
+
+  // After a write that worked: the fingerprint of the bytes written, which makes the file trusted again. A write that
+  // threw gets no row. Answers the error, or null.
+  ended(folder: string, change: Change, sha256: string): string | null {
+    return append(path.join(folder, CHECKPOINTS), { t: "ended", id: change.id, place: this.place, path: change.path, sha256 });
+  }
+
+  // A write that never began (the stop came while the copy was being taken, release 9 plan, rev 3): the announcement
+  // taken back, the earlier fingerprint trusted again, and the copy just taken deleted by its exact name once the row
+  // says so, so the next real change under that prompt takes a fresh one. Answers the error, or null.
+  never(folder: string, change: Change): string | null {
+    const dir = path.join(folder, CHECKPOINTS);
+    const failed = append(dir, { t: "never", id: change.id, place: this.place, path: change.path });
+    if (failed === null) drop(dir, change.copy);
+    return failed;
+  }
+
+  // Each file's state after a restore: its new fingerprint, or null where none is there now. Answers the first error,
+  // or null.
+  restored(folder: string, files: { path: string; sha256: string | null }[]): string | null {
+    let failed: string | null = null;
+    for (const f of files) {
+      failed ??= append(path.join(folder, CHECKPOINTS), { t: "restored", place: this.place, path: f.path, sha256: f.sha256 });
+    }
+    return failed;
+  }
+
+  // The marker file (Q20 (a)): copies are incomplete for prompt `n` and every one before it, for `reason`, as the list
+  // could not be written, or the conversation could not be saved (`cause`). Written afresh at each call, its number
+  // then a line break, then the reason and the cause as JSON, each on a line of its own (step 11's review; step 12's),
+  // so an earlier failure does not stop a later try and a file cut short before its number's line break reads as one
+  // that names every prompt. Answers the error, or null. Its number never goes down (Codex round 1, point 1, the user's
+  // choice): one naming a later prompt, or one cut before its number's line break, is kept as it is, with its own
+  // reason and cause; only one that cannot be read is written afresh, as it holds no number.
+  mark(folder: string, n: number, reason: string, cause: Cause): string | null {
+    const was = markOf(folder);
+    if (was !== undefined && !was.unread && was.n > n) return null;
+    try {
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      writeFileSync(path.join(folder, INCOMPLETE), `${n}\n${JSON.stringify(reason)}\n${JSON.stringify(cause)}\n`, { mode: 0o600 });
+      return null;
+    } catch (err) {
+      return errorText(err);
+    }
+  }
+
+  // The list read once, judged against the conversation file's prompts: every prompt typed, with its place mark, and
+  // its copies-incomplete lines (steps 3, 4 and 8).
+  open(folder: string, read: Pick<Read, "accepted" | "incomplete">): Kept {
+    const { rows, unread } = rowsOf(path.join(folder, CHECKPOINTS));
+    const changes = counted(rows);
+    const marked = markOf(folder);
+    let newest = 0;
+    for (const p of read.accepted) if (p.n > newest) newest = p.n; // a loop, as a spread can pass Node's limit
+    const old = (n: number) => n <= newest - KEPT;
+    // The newest prompt whose line comes before a marker line's place.
+    const newestBefore = (at: number) => {
+      let n = 0;
+      for (const p of read.accepted) if (p.at < at && p.n > n) n = p.n;
+      return n;
+    };
+    // What a restore or the lead last left on a file in this place.
+    const last = (file: string): Last => {
+      let state: Last = "unknown";
+      const before = new Map<string, Last>();
+      for (const r of rows) {
+        if (r.place !== this.place || r.path !== file) continue;
+        if (r.t === "about") {
+          before.set(r.id, state);
+          state = "unknown";
+        } else if (r.t === "ended") state = { sha256: r.sha256 };
+        else if (r.t === "never") state = before.get(r.id) ?? state;
+        else state = r.sha256 === null ? "absent" : { sha256: r.sha256 };
+      }
+      return state;
+    };
+    return {
+      // Release 9 plan, step 11's three rules: the prompt is among the 100 most recent now; every prompt from it on, in
+      // file order and those a rewind took away too, was typed with copies taken in this place (Q13 (a)); no marker
+      // line after its line, and the marker file names an older one.
+      refused: (n) => {
+        const k = read.accepted.findIndex((p) => p.n === n);
+        if (k < 0) return { why: "gaps" };
+        if (old(n)) return { why: "old" };
+        const from = read.accepted.slice(k);
+        const places = [...new Set(from.flatMap((p) => (p.copies !== undefined && p.copies !== this.place ? [p.copies] : [])))];
+        if (places.length) return { why: "place", places };
+        if (from.some((p) => p.copies === undefined)) return { why: "gaps" };
+        const lines = read.incomplete.filter((e) => e.at > read.accepted[k]!.at);
+        const file = marked !== undefined && marked.n >= n;
+        // A marker file that applies and is not whole: damaged, with no reason, over every other marker's (step 12's
+        // review, round 4, the user's one rule).
+        if (file && marked.damaged) return { why: "incomplete", branch: false, cause: "damaged" };
+        if (unread === undefined && !lines.length && !file) return undefined;
+        const branch = unread === undefined && !file && lines.every((e) => e.branch);
+        // The reason is the latest plain marker's: a list that cannot be read now; else the marker file, written only
+        // once a marker line could not be, unless a later line came after a newer prompt than it names; else the last
+        // plain line. One of these with no reason, or a blank one, gives way to the next that applies (step 11's
+        // review, round 2, the user's choice); with none, the line without brackets is said.
+        // The cause comes with the reason, from the marker that gives it, or with none from the one that applies first
+        // (step 12's review, the user's choice): "unsaved" when that marker was written as saving had stopped.
+        const plain = lines.filter((e) => !e.branch).at(-1);
+        const fileFirst = file && (plain === undefined || newestBefore(plain.at) <= marked.n);
+        const fromFile = file ? marked : undefined;
+        type Marker = { reason?: string; cause?: Cause } | undefined;
+        const markers = ([unread === undefined ? undefined : { reason: unread }, ...(fileFirst ? [fromFile, plain] : [plain, fromFile])] as Marker[])
+          .filter((m) => m !== undefined);
+        const given = markers.find((m) => m.reason !== undefined && m.reason !== "");
+        const cause = (given ?? markers[0])?.cause;
+        return { why: "incomplete", branch, ...(given?.reason !== undefined && { reason: given.reason }), ...(cause === "unsaved" && { cause }) };
+      },
+      // The different files changed from the prompt on, in any place; none for a prompt not among the 100 most recent.
+      count: (n) => (old(n) ? 0 : new Set(changes.filter((r) => r.n >= n).map((r) => JSON.stringify([r.place, r.path]))).size),
+      list: (n) => {
+        const firsts = new Map<string, About & { copy: Copy }>();
+        for (const r of changes) {
+          if (r.place !== this.place || r.copy === undefined || r.n < n) continue;
+          const was = firsts.get(r.path);
+          if (was === undefined || r.n < was.n) firsts.set(r.path, r as About & { copy: Copy });
+        }
+        return [...firsts.values()].map(({ path: file, copy }) => ({
+          path: file,
+          put:
+            copy === "absent"
+              ? "delete"
+              : copy === "failed"
+                ? "cannot"
+                : { from: path.join(folder, CHECKPOINTS, copy.name), sha256: copy.sha256, mode: copy.mode },
+          last: last(file),
+        }));
+      },
+    };
+  }
+}
+
+// The announcements no never row took back.
+function counted(rows: Row[]): About[] {
+  const never = new Set(rows.flatMap((r) => (r.t === "never" ? [r.id] : [])));
+  return rows.filter((r): r is About => r.t === "about" && !never.has(r.id));
+}
+
+// The list's rows, a torn or damaged line skipped; none when there is no list. One that is there but cannot be read
+// gives none too, and `unread`, why, which refuses Restore code to every prompt (step 11's review, the user's choice).
+function rowsOf(dir: string): { rows: Row[]; unread?: string } {
+  let text: string;
+  try {
+    text = readFileSync(path.join(dir, LIST), "utf8");
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? { rows: [] } : { rows: [], unread: errorText(err) };
+  }
+  const rows = text.split("\n").flatMap((line) => {
+    try {
+      const r: unknown = JSON.parse(line);
+      return valid(r) ? [r] : [];
+    } catch {
+      return [];
+    }
+  });
+  return { rows };
+}
+
+function valid(r: unknown): r is Row {
+  const o = r as Record<string, unknown> | null;
+  if (typeof o !== "object" || o === null || typeof o.place !== "string" || typeof o.path !== "string") return false;
+  const sha = (v: unknown) => typeof v === "string";
+  if (o.t === "restored") return o.sha256 === null || sha(o.sha256);
+  if (typeof o.id !== "string") return false;
+  if (o.t === "ended") return sha(o.sha256);
+  if (o.t === "never") return true;
+  if (o.t !== "about" || !Number.isSafeInteger(o.n) || typeof o.abs !== "string") return false;
+  const c = o.copy as Record<string, unknown> | string | undefined | null;
+  if (c === undefined || c === "absent" || c === "failed") return true;
+  return typeof c === "object" && c !== null && typeof c.name === "string" && COPY_NAME.test(c.name) && sha(c.sha256) && Number.isSafeInteger(c.mode);
+}
+
+// One row appended, a tail that does not end in a line break given one first, as the conversation file's mend does
+// (transcript.ts), so a torn row stays one skipped line. A write the system takes only part of is carried on until the
+// row is whole; one that cannot go on throws, and its error is the answer (Codex round 1, point 3, the user's choice).
+// Answers the error, or null.
+function append(dir: string, row: Row): string | null {
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const fd = openSync(path.join(dir, LIST), "a+", 0o600);
+    try {
+      const { size } = fstatSync(fd);
+      const last = Buffer.alloc(1);
+      if (size) readSync(fd, last, 0, 1, size - 1);
+      const text = Buffer.from(`${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
+      for (let done = 0; done < text.length; ) {
+        const wrote = writeSync(fd, text, done);
+        // A write that makes no progress would never end (Codex round 1's re-check, point A, the user's choice).
+        if (wrote === 0) throw new Error(REWIND_WORDS.wroteNothing);
+        done += wrote;
+      }
+    } finally {
+      closeSync(fd);
+    }
+    return null;
+  } catch (err) {
+    return errorText(err);
+  }
+}
+
+// A copy of this store's own, by its exact name; one that cannot be removed sits unused, never named by a row that
+// counts.
+function drop(dir: string, name: string | undefined): void {
+  if (name === undefined) return;
+  try {
+    unlinkSync(path.join(dir, name));
+  } catch {}
+}
+
+// The copies of prompts no longer among the 100 most recent, `n` being the newest (the prompt a copy is now taken
+// under), removed by the exact names their rows give: only plain files the folder lists by one of those names.
+function prune(dir: string, rows: Row[], n: number): void {
+  const old = new Set(rows.flatMap((r) => (r.t === "about" && typeof r.copy === "object" && r.n <= n - KEPT ? [r.copy.name] : [])));
+  if (!old.size) return;
+  try {
+    for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isFile() && old.has(e.name)) drop(dir, e.name);
+  } catch {}
+}
+
+// The prompt the marker file names, its reason and its cause; undefined when there is none. One that is not whole is
+// `damaged`, with no reason (step 12's review, round 4, the user's one rule): one that cannot be read, or is cut before
+// its number's line break, names every prompt, as digits may be lost; one cut inside its reason line, or whose reason
+// line is not JSON text, or whose cause line is cut short or neither cause, names its prompt. A whole one with no cause
+// line (the older form) has no cause, which is the list's; a file cut at the line break after its reason line looks the
+// same, a known limit. `unread`: it could not be read at all.
+function markOf(folder: string): { n: number; reason?: string; cause?: Cause; damaged?: true; unread?: true } | undefined {
+  let text: string;
+  try {
+    text = readFileSync(path.join(folder, INCOMPLETE), "utf8");
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : { n: Number.POSITIVE_INFINITY, damaged: true, unread: true };
+  }
+  const m = /^(\d+)\n(?:(.*)\n([\s\S]*))?/.exec(text);
+  if (!m) return { n: Number.POSITIVE_INFINITY, damaged: true };
+  const json = (s: string | undefined): unknown => {
+    try {
+      return s === undefined ? undefined : JSON.parse(s);
+    } catch {
+      return undefined;
+    }
+  };
+  const n = Number(m[1]);
+  const reason = json(m[2]);
+  if (typeof reason !== "string") return { n, damaged: true };
+  // What follows the reason line: nothing in the older form, the list's; else the cause line.
+  const rest = m[3] ?? "";
+  const line = /^(.*)\n$/.exec(rest);
+  const cause = line ? json(line[1]) : undefined;
+  if (rest === "") return { n, reason };
+  return cause === "list" || cause === "unsaved" ? { n, reason, cause } : { n, damaged: true };
+}

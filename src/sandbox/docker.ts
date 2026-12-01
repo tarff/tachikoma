@@ -2,6 +2,8 @@
 // DockerRun, which tests replace with a stand-in that records its calls and gives set answers (choice 69), so no test
 // writes or runs a fake docker program, or changes PATH.
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { type FileHandle, open, unlink } from "node:fs/promises";
 import { commandEnv, onPath } from "../exec/env.js";
 import { collect, killTree } from "../exec/local.js";
 
@@ -15,10 +17,33 @@ import { collect, killTree } from "../exec/local.js";
 // console window; when docker alone was ended, buildx went on to finish the build and save the image (measured
 // 2026-11-06; ending the tree made Docker cancel the build). Only the build asks for it, as taskkill took 2-4 s where it
 // was measured, which would slow every stop of a command in the box (choice 125).
-export type DockerRun = (
-  args: string[],
-  opts?: { line?: (line: string) => void; data?: (text: string) => void; input?: Buffer; signal?: AbortSignal; cut?: boolean; tree?: boolean },
-) => Promise<{ code: number; out: string; err: string } | "missing">;
+// `from` and `to` are the raw-byte route (release 9 plan, step 10, Q1 (a)): `from` a host file whose bytes go to stdin as
+// they are, `to` a new host file (never one already there) that stdout's bytes are written to as they are, its SHA-256
+// given as `sha256` and `out` then empty; both streamed, so neither file is held whole in memory, and `to` flushed to
+// disk. A failure reading `from` or writing `to` stops the program and rejects with a HostFileError, which says the
+// host's file failed and not Docker. `to` is there only once the run has resolved: every rejection removes it.
+export interface RunOptions {
+  line?: (line: string) => void;
+  data?: (text: string) => void;
+  input?: Buffer;
+  from?: string;
+  to?: string;
+  signal?: AbortSignal;
+  cut?: boolean;
+  tree?: boolean;
+}
+export type DockerRun = (args: string[], opts?: RunOptions) => Promise<{ code: number; out: string; err: string; sha256?: string } | "missing">;
+
+// The host's own file failing on the raw-byte route, with the system's error. `started`: whether the program had been
+// started by then; a host file that cannot even be opened starts none (step 10's review, round 3).
+export class HostFileError extends Error {
+  constructor(
+    readonly error: NodeJS.ErrnoException,
+    readonly started = true,
+  ) {
+    super(error.message);
+  }
+}
 
 // The real docker, by its full path (onPath), never by its bare name, with the environment commands get, without the API
 // keys. It rejects when docker cannot be started, is stopped by the signal, or is ended by a signal. With `tree` on
@@ -26,14 +51,30 @@ export type DockerRun = (
 export const docker: DockerRun = (args, opts = {}) => {
   const exe = onPath("docker");
   if (!exe) return Promise.resolve("missing");
+  return launch(exe, args, opts);
+};
+
+// docker's start of its program and the wiring of its pipes, for any program by its full path (release 9 plan, step 10):
+// a test gives Node's own. The host's files are opened before the program starts, so one that cannot be opened starts
+// nothing; without them the program starts at once, within this call, as it always has.
+export async function launch(exe: string, args: string[], opts: RunOptions = {}): Promise<{ code: number; out: string; err: string; sha256?: string }> {
   const tree = opts.tree === true && process.platform === "win32";
-  if (tree && opts.signal?.aborted) return Promise.reject(new Error("docker was stopped"));
+  if (tree && opts.signal?.aborted) throw new Error("docker was stopped");
+  const hostFile = (e: unknown, started = true) => new HostFileError(e as NodeJS.ErrnoException, started);
+  const from = opts.from === undefined ? undefined : await open(opts.from, "r").catch((e) => Promise.reject(hostFile(e, false)));
+  let to: FileHandle | undefined;
+  try {
+    to = opts.to === undefined ? undefined : await open(opts.to, "wx");
+  } catch (e) {
+    await from?.close();
+    throw hostFile(e, false);
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, {
       env: commandEnv(),
       windowsHide: true,
       signal: tree ? undefined : opts.signal,
-      stdio: [opts.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+      stdio: [opts.input === undefined && !from ? "ignore" : "pipe", "pipe", "pipe"],
     });
     // docker itself too, should taskkill fail; a kill of a docker that has exited does nothing.
     const stop = () => {
@@ -47,32 +88,65 @@ export const docker: DockerRun = (args, opts = {}) => {
     const errLines = opts.line && lineSplitter(opts.line);
     const outCut = opts.cut && collect(child.stdout!);
     const errCut = opts.cut && collect(child.stderr!);
-    child.stdout!.setEncoding("utf8").on("data", (d: string) => {
-      if (!outCut) out += d;
-      outLines?.add(d);
-      opts.data?.(d);
-    });
+    // The host's file failing: the first failure is kept and the program stopped; once the program has ended, nothing
+    // more counts as one.
+    let failed: Error | undefined;
+    let ended = false;
+    const fail = (e: Error) => {
+      if (ended) return;
+      failed ??= e;
+      child.kill();
+    };
+    const hash = to && createHash("sha256");
+    // The streams close the host's files themselves: a file handle waits for its streams before it closes. `to` is
+    // flushed to disk first (`flush`), as copy mode's files are.
+    const sink = to?.createWriteStream({ flush: true });
+    const written = new Promise<void>((done) => (sink ? sink.on("close", done).on("error", fail) : done()));
+    if (sink) {
+      child.stdout!.on("data", (d: Buffer) => hash!.update(d)).pipe(sink);
+    } else {
+      child.stdout!.setEncoding("utf8").on("data", (d: string) => {
+        if (!outCut) out += d;
+        outLines?.add(d);
+        opts.data?.(d);
+      });
+    }
     child.stderr!.setEncoding("utf8").on("data", (d: string) => {
       if (!errCut) err += d;
       errLines?.add(d);
       opts.data?.(d);
     });
     // A docker that exits before reading all its stdin makes the write fail; its exit code says what went wrong.
-    child.stdin?.on("error", () => {}).end(opts.input);
-    child.on("error", (error) => {
+    child.stdin?.on("error", () => {});
+    const source = from?.createReadStream({ start: 0 }).on("error", fail);
+    if (source) source.pipe(child.stdin!);
+    else child.stdin?.end(opts.input);
+    // Once: the host's files closed, and `to` removed unless the run resolves.
+    let settled = false;
+    const settle = async (error: Error | undefined, result?: { code: number; out: string; err: string; sha256?: string }) => {
+      if (settled) return;
+      settled = true;
       opts.signal?.removeEventListener("abort", stop);
-      reject(error);
-    });
+      if (error) sink?.destroy();
+      await written;
+      if (!error && failed) error = hostFile(failed);
+      ended = true;
+      source?.destroy();
+      if (error && opts.to !== undefined) await unlink(opts.to).catch(() => undefined);
+      if (error) reject(error);
+      else resolve({ ...result!, ...(hash ? { sha256: hash.digest("hex") } : {}) });
+    };
+    child.on("error", (error) => void settle(error));
     child.on("close", (code, signal) => {
-      opts.signal?.removeEventListener("abort", stop);
       outLines?.end();
       errLines?.end();
-      if (tree && opts.signal?.aborted) reject(new Error("docker was stopped"));
-      else if (code === null) reject(new Error(`docker was ended by ${signal}`));
-      else resolve({ code, out: outCut ? outCut() : out, err: errCut ? errCut() : err });
+      if (failed) void settle(hostFile(failed));
+      else if (tree && opts.signal?.aborted) void settle(new Error("docker was stopped"));
+      else if (code === null) void settle(new Error(`docker was ended by ${signal}`));
+      else void settle(undefined, { code, out: outCut ? outCut() : out, err: errCut ? errCut() : err });
     });
   });
-};
+}
 
 export type DockerState = "ready" | "missing" | "stopped" | "denied" | "windows";
 

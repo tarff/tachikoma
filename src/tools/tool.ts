@@ -17,6 +17,17 @@ export interface ToolContext {
   // `passed`, whether it has since ended with exit code 0, which the lesson ask reads at the turn's end and then takes
   // it for one that worked (the user's choice "Only if it passed", 2026-11-22).
   running?: (passed?: () => boolean) => void;
+  // The lead's file copies (release 9 plan, step 12; Q2 (a)), given by the window's lead session alone: write_file and
+  // edit_file call it after the permission answer and the stop check, just before the write, with the path they write.
+  changing?: (abs: string) => Promise<Changing>;
+}
+
+// The answer to "about to change this file": `refused`, why the file must not be written, as no record of a missing
+// copy could be kept anywhere (Q20 (a)); `ended`, told how the write ended: the fingerprint of the bytes written,
+// "threw", or "never" when a stop came while the copy was taken, so nothing was written (rev 3).
+export interface Changing {
+  refused?: string;
+  ended(how: { sha256: string } | "threw" | "never"): void;
 }
 
 export interface Tool {

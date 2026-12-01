@@ -3,13 +3,15 @@
 // stdin, so the image need not change with each Tachikoma version. Docker is reached only through a DockerRun (choice
 // 69).
 import { readFileSync } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
-import type { Match, Workspace } from "../exec/workspace.js";
+import type { Looked, Seen, Skipped } from "../exec/local.js";
+import type { Flight, Left, Match, Unknown, Workspace } from "../exec/workspace.js";
 import { BINARY_TEST_BYTES, LINE_CUT } from "../tools/search.js";
 import { docker, type DockerRun } from "./docker.js";
-import { BoxState, inGroup, NO_DOCKER } from "./executor.js";
-import { helper, type Request } from "./helper.js";
+import { BoxState, inGroup, NO_DOCKER, rawInGroup } from "./executor.js";
+import { helper, type Opened, type Request, type Started } from "./helper.js";
 
 // What `node -e` runs in the box: it reads the call's JSON from stdin, {code, request}, runs the code with the request
 // and Node's require, and writes one JSON answer, {ok} or {error, code}.
@@ -17,6 +19,41 @@ export const LOADER =
   'let s="";process.stdin.setEncoding("utf8").on("data",(d)=>{s+=d}).on("end",async()=>{let a;try{const{code,request}=JSON.parse(s);' +
   'a={ok:await new Function("request","require",code)(request,require)}}catch(e){a={error:String(e&&e.message||e),code:e&&e.code}}' +
   "process.stdout.write(JSON.stringify(a))})";
+
+// The raw-byte program (release 9 plan, step 10, Q19 (a)), what `node -e` runs in the box for the bytes of a copy out or
+// a swap: `node -e RAW out <file>` streams the file's bytes to stdout; `node -e RAW in <file> <bits>` makes the new file
+// (never one already there) with those bits asked for, as local.ts's swapIn makes it, but with the owner's read and write
+// added, so the helper's finish can open it to check it whatever the bits are (step 10's review: 0o200 or 0o000 would
+// refuse that open, where the host checks through the handle it wrote with); the finish then sets the bits outright, on
+// the handle it opened, before it reads. It writes stdin's bytes into it, flushed to disk. Its instructions are its
+// arguments alone, and its pipes carry the bytes alone. It opens the one file
+// with no link followed and checks nothing else: the walk and every check are the helper's. Its result is one JSON line on
+// stderr, the identity of the file it opened and the SHA-256 of the bytes, {file, sha256}, or its error, {error, code},
+// with exit code 1.
+export const RAW =
+  'const fs=require("node:fs"),k=fs.constants,[way,file,mode]=process.argv.slice(1),h=require("node:crypto").createHash("sha256");let bad=false;' +
+  'const say=(a)=>process.stderr.write(JSON.stringify(a)+"\\n"),no=(e)=>{bad=true;process.exitCode=1;say({error:String(e&&e.message||e),code:e&&e.code})};' +
+  'const id=(fd)=>{const s=fs.fstatSync(fd,{bigint:true});return s.dev+":"+s.ino};' +
+  'try{if(way==="out"){const fd=fs.openSync(file,k.O_RDONLY|(k.O_NOFOLLOW||0)),at=id(fd);' +
+  'fs.createReadStream("",{fd}).on("error",no).on("data",(d)=>h.update(d)).on("end",()=>bad||say({file:at,sha256:h.digest("hex")})).pipe(process.stdout)}' +
+  'else{const fd=fs.openSync(file,k.O_WRONLY|k.O_CREAT|k.O_EXCL|(k.O_NOFOLLOW||0),process.platform==="win32"?undefined:Number(mode)|k.S_IRUSR|k.S_IWUSR);' +
+  'process.stdin.on("data",(d)=>{if(bad)return;try{h.update(d);for(let o=0;o<d.length;)o+=fs.writeSync(fd,d,o)}catch(e){no(e);process.stdin.destroy()}})' +
+  '.on("end",()=>{if(bad)return;try{fs.fsyncSync(fd);const at=id(fd);fs.closeSync(fd);say({file:at,sha256:h.digest("hex")})}catch(e){no(e)}})}}catch(e){no(e)}';
+
+// What the raw program said: the file it opened and the bytes' fingerprint, or its error.
+type RawAnswer = { file: string; sha256: string } | { error: string; code?: string };
+// Its error as an error, as #call makes the helper's.
+const failure = (a: { error: string; code?: string }) => Object.assign(new Error(a.error), a.code ? { code: a.code } : {});
+// An error the helper answered with, and a call that never reached the box (inGroup's unreached: no Docker program, or
+// it could not be started; or the box already stopped, round 3), each told apart from a call that ran and gave no
+// answer (swapIn's finish; step 13's review, round 2).
+class Answered extends Error {}
+class Unreached extends Error {}
+// A copy out's file gone, or turned into a link, before the raw program opened it, which the host's copy out finds when
+// it opens the file and calls "replaced" (local.ts, opened): ELOOP is a link at the file, with O_NOFOLLOW.
+const REPLACED = ["ENOENT", "ENOTDIR", "ELOOP"];
+// A copy out whose bytes arrived, but not the ones the raw program sent (release 9 plan, step 10).
+const NOT_WHOLE = "the copy did not arrive whole";
 
 // The code a call sends: the `ignore` library, then the helper's own source, as this process was given it. `ignore`'s
 // index.js is found as Node finds the package from here: in a global install, in the node_modules of Tachikoma's own
@@ -44,6 +81,12 @@ export class BoxWorkspace implements Workspace {
     readonly root = "/work",
     private readonly state = new BoxState(id, run),
   ) {}
+
+  // Whether the box is known to have stopped: its state broken, as every call then throws the stopped error (release 9
+  // plan, step 14, the user's choice).
+  get stopped(): boolean {
+    return this.state.broken !== undefined;
+  }
 
   // `trusted` is the host's, for instruction files, which are read before the box starts.
   async resolve(p: string, _opts?: { trusted?: boolean }) {
@@ -75,32 +118,163 @@ export class BoxWorkspace implements Workspace {
     return this.#branch;
   }
 
+  // Release 9 plan, step 10: LocalWorkspace's three exact-byte jobs (local.ts), in the box, with the same answers. The
+  // walk and every check are ordinary helper calls; the bytes alone go through the raw program (RAW). `signal` is a stop,
+  // which only the box's jobs take.
+  async look(abs: string, signal?: AbortSignal): Promise<Looked> {
+    return (await this.#call({ op: "look", path: abs }, signal)) as Looked;
+  }
+
+  // The helper's check, then the raw program streaming the file out into `to`. The copy counts only when whole: that
+  // program ended with exit code 0 and opened the very file the check saw, `to` was written and closed, and the
+  // fingerprint it worked out is the one the host worked out while writing `to`; otherwise `to` is removed, and the job
+  // skips ("replaced", as the host's does for another file) or fails.
+  async copyOut(abs: string, to: string, expect?: { folder: string; file: string }, signal?: AbortSignal): Promise<Seen | Skipped> {
+    const seen = (await this.#call({ op: "copyOut", path: abs, expect }, signal)) as Seen | Skipped | Opened;
+    if (seen.kind !== "open") return seen;
+    const got = await this.#raw(["out", seen.abs], { to, signal });
+    if ("error" in got.answer || got.answer.file !== seen.file || got.answer.sha256 !== got.sha256) await unlink(to);
+    if ("error" in got.answer) {
+      if (REPLACED.includes(got.answer.code ?? "")) return { kind: "skipped", why: "replaced" };
+      throw failure(got.answer);
+    }
+    if (got.answer.file !== seen.file) return { kind: "skipped", why: "replaced" };
+    if (got.answer.sha256 !== got.sha256) throw new Error(NOT_WHOLE);
+    return { kind: "file", real: seen.real, folder: seen.folder, file: seen.file, names: seen.names, sha256: got.answer.sha256, mode: seen.mode };
+  }
+
+  // local.ts's swapIn, split at its bytes: the helper's start (the walk, missing folders made, the check before staging,
+  // the new file named), the raw program writing the bytes into the new file, then the helper's finish (the bits set
+  // outright, the new file's fingerprint checked, the last check with `expect`'s identities, the rename or the delete).
+  // A raw write that fails or is stopped has the helper remove the new file and the folders the start made, as a skip
+  // does. Once begun, the finish runs to its end, so a stop cannot fall between its rename and its answer. `step` is a
+  // test's, called between the raw write and the finish. `flight` is told what the swap may leave once the start has
+  // answered, the new file's identity once the raw program has, and that it ended only once the helper's finish or
+  // clean-up has answered, so Docker stopping part way leaves a record of what is left (release 9 plan, step 13; step
+  // 10's proposal (a), the user's choice).
+  async swapIn(
+    abs: string,
+    bytes: { from: string; sha256: string; mode: number } | undefined,
+    expect: { folder?: string; file?: { id: string; sha256: string } },
+    opts: { step?: (at: "staged") => void | Promise<void>; signal?: AbortSignal; flight?: Flight } = {},
+  ): Promise<{ kind: "done" } | Skipped | Unknown> {
+    const { signal } = opts;
+    const start = (await this.#call({ op: "swapStart", path: abs, bytes: bytes && { mode: bytes.mode }, expect }, signal)) as Started | Skipped;
+    if (start.kind === "skipped") return start;
+    const flight = start.staged !== undefined || start.made.length ? opts.flight : undefined;
+    flight?.started(start.staged, start.made);
+    let staged: { path: string; file: string; sha256: string } | undefined;
+    // Whether the new file, if there, is the raw program's: not when it found the name already taken.
+    let ours = true;
+    try {
+      if (start.staged) {
+        const got = await this.#raw(["in", start.staged, String(start.mode)], { from: bytes!.from, signal });
+        if ("error" in got.answer) {
+          ours = got.answer.code !== "EEXIST";
+          throw failure(got.answer);
+        }
+        flight?.wrote(got.answer.file);
+        staged = { path: start.staged, file: got.answer.file, sha256: bytes!.sha256 };
+      }
+      await opts.step?.("staged");
+      if (signal?.aborted) throw new Error("Cancelled");
+    } catch (err) {
+      // A box that has stopped can remove neither; its failure must not hide the one that got here, and keeps the
+      // swap's record open.
+      await this.#call({ op: "swapDrop", staged: ours ? start.staged : undefined, made: start.made }).then(() => flight?.ended(), () => undefined);
+      throw err;
+    }
+    const end = { op: "swapEnd", path: start.abs, expect, folder: start.folder, staged, mode: start.mode, made: start.made } as const;
+    let answer: { kind: "done" } | Skipped;
+    try {
+      answer = (await this.#call(end)) as { kind: "done" } | Skipped;
+    } catch (err) {
+      // An error the helper answered with comes only before its rename (helper.ts, swapEnd), and a call that never
+      // reached the box ran nothing; a call that ran with no answer of its own leaves whether the rename was done not
+      // known, and the swap's record open (step 13's review, round 2).
+      if (err instanceof Answered || err instanceof Unreached) throw err;
+      return { kind: "unknown", error: err instanceof Error ? err.message : String(err) };
+    }
+    flight?.ended();
+    return answer;
+  }
+
+  // local.ts's unstage, in the box: what a record of a swap in flight holds removed by the helper's own checks.
+  // `signal`: the user's stop, which ends a call that hangs (release 9 plan, step 15's re-check, the user's choice
+  // (a)).
+  async unstage(left: Left, signal?: AbortSignal): Promise<void> {
+    await this.#call({ op: "unstage", ...left }, signal);
+  }
+
   // One call, in a process group of its own, as DockerExecutor.exec runs a command (executor.ts, inGroup), so an abort
   // kills the whole group in the box. Docker failing stops the box's shell and file tools, as the executor's does. An
   // answer that is not JSON asks first whether the box still runs (choice 106): while it does, only this call fails,
   // naming the memory limit when the box's memory-kill count rose, as the executor's out-of-memory line does.
   async #call(request: DistributiveOmit<Request, "root">, signal?: AbortSignal): Promise<unknown> {
     const { state } = this;
-    if (state.broken) throw state.broken;
+    // A box already stopped: the call is never sent (step 13's review, round 3).
+    if (state.broken) throw new Unreached(state.broken.message);
     if (signal?.aborted) throw new Error("Cancelled");
     const before = state.oomKills;
     const input = Buffer.from(JSON.stringify({ code: (code ??= helperCode()), request: { ...request, root: this.root } }), "utf8");
     const got = await inGroup(this.run, this.id, ["-i"], "node -e", LOADER, { input, signal });
     if ("cancelled" in got) throw new Error("Cancelled");
-    if ("unreached" in got) throw state.fail(got.unreached);
+    if ("unreached" in got) throw new Unreached(state.fail(got.unreached).message);
     let answer: { ok?: unknown; error?: string; code?: string };
     try {
       answer = JSON.parse(got.out);
     } catch {
-      const gone = await state.gone();
-      if (gone === NO_DOCKER) throw state.fail(NO_DOCKER);
-      if (gone !== undefined) throw state.fail(got.err.trim() || gone);
-      const words = (await state.outOfMemory(before, got.code)) ? `it used more than ${state.memoryLine()}` : got.err.trim() || `exit code ${got.code}`;
-      throw new Error(`The file tool stopped in the box before it answered: ${words}${words.endsWith(".") ? "" : "."}`);
+      return this.#noAnswer(got, before);
     }
-    if (answer.error !== undefined) throw Object.assign(new Error(answer.error), answer.code ? { code: answer.code } : {});
+    if (answer.error !== undefined) throw Object.assign(new Answered(answer.error), answer.code ? { code: answer.code } : {});
     return answer.ok ?? null;
   }
+
+  // One run of the raw program, as #call runs the helper (release 9 plan, step 10): the four ways it can end kept apart.
+  // The host's file failing (reading `from`, writing `to`) fails only this job, with the system's error, and the box
+  // stays on; the program's own error is its answer; the user's stop is Cancelled; Docker failing stops the box, as
+  // #call's. An answer that is not its one JSON line is what #call does for one. `to` is left only when this returns.
+  async #raw(args: string[], opts: { from?: string; to?: string; signal?: AbortSignal }): Promise<{ answer: RawAnswer; sha256?: string }> {
+    const { state } = this;
+    if (state.broken) throw state.broken;
+    if (opts.signal?.aborted) throw new Error("Cancelled");
+    const before = state.oomKills;
+    const got = await rawInGroup(this.run, this.id, RAW, args, opts);
+    if ("cancelled" in got) throw new Error("Cancelled");
+    if ("unreached" in got) throw state.fail(got.unreached);
+    if ("host" in got) throw got.host;
+    const answer = rawAnswer(got);
+    // A stop after the program's end still says Cancelled, as the shell's exec does.
+    if (answer && !opts.signal?.aborted) return { answer, sha256: got.sha256 };
+    if (opts.to !== undefined) await unlink(opts.to);
+    if (opts.signal?.aborted) throw new Error("Cancelled");
+    return this.#noAnswer(got, before);
+  }
+
+  // A call into the box that gave no answer asks first whether the box still runs (choice 106): while it does, only this
+  // call fails, naming the memory limit when the box's memory-kill count rose since `before`.
+  async #noAnswer(got: { code: number; err: string }, before: number | null | undefined): Promise<never> {
+    const { state } = this;
+    const gone = await state.gone();
+    if (gone === NO_DOCKER) throw state.fail(NO_DOCKER);
+    if (gone !== undefined) throw state.fail(got.err.trim() || gone);
+    const words = (await state.outOfMemory(before, got.code)) ? `it used more than ${state.memoryLine()}` : got.err.trim() || `exit code ${got.code}`;
+    throw new Error(`The file tool stopped in the box before it answered: ${words}${words.endsWith(".") ? "" : "."}`);
+  }
+}
+
+// The raw program's last line on stderr, when it is its answer: {file, sha256} with exit code 0, or {error} without.
+function rawAnswer(got: { code: number; err: string }): RawAnswer | undefined {
+  let a: { file?: unknown; sha256?: unknown; error?: unknown; code?: unknown };
+  try {
+    a = JSON.parse(got.err.trimEnd().split("\n").at(-1)!);
+  } catch {
+    return undefined;
+  }
+  if (typeof a !== "object" || a === null) return undefined;
+  if (got.code === 0 && typeof a.file === "string" && typeof a.sha256 === "string") return { file: a.file, sha256: a.sha256 };
+  if (got.code !== 0 && typeof a.error === "string") return { error: a.error, ...(typeof a.code === "string" ? { code: a.code } : {}) };
+  return undefined;
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
