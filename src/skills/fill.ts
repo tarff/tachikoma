@@ -16,7 +16,8 @@ export interface FillValues {
 
 // The arguments one by one, with shell-style quoting: apart at spaces outside quotes; text in single or double quotes is
 // kept whole without the quotes and joins the word it touches (`ab"c d"` is `abc d`). A quote with no closing partner
-// later in the text is an ordinary character (the user's choice after step 6's review): `don't stop` is two arguments.
+// later in the text is an ordinary character, and a single quote opens a quoted part only at the start of a word, so
+// an apostrophe is a letter (the user's choices after step 6's review): `don't touch 'config'` is three arguments.
 // A backslash is an ordinary character, inside quotes or out.
 const split = (args: string) => {
   const parts: string[] = [];
@@ -25,7 +26,7 @@ const split = (args: string) => {
   for (let i = 0; i < args.length; i++) {
     const c = args.charAt(i);
     if (quote && c === quote) quote = "";
-    else if (!quote && (c === '"' || c === "'") && args.includes(c, i + 1)) {
+    else if (!quote && (c === '"' || (c === "'" && word === undefined)) && args.includes(c, i + 1)) {
       quote = c;
       word ??= "";
     } else if (!quote && /\s/.test(c)) {
