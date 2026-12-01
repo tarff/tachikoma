@@ -48,6 +48,11 @@ v7.0.2 (https://github.com/obra/superpowers/tree/v7.0.2), including its porting 
 - **Tachikoma's own skills:** all four in the main design (all four offered were chosen).
 - **Hook events:** both (option chosen: "Both").
 - **The clean-up leftovers:** in this release (option chosen: "Fold into release 10").
+- **After the outside review** (six findings on 477ce4f, all checked against the code and taken):
+  a skill that moves a turn to another provider asks first (option chosen: "Ask when provider
+  differs"); a fork skill may have `` !`command` `` lines, run through the ask before the subagent
+  starts (option chosen: "Allowed, through the ask"); an offer that comes late waits for the turn
+  under way and is dropped when the conversation changes (option chosen: "Hold, drop on change").
 
 ## Where skills come from, and what the model sees
 
@@ -107,7 +112,17 @@ then through the normal shell ask, as a command the model runs would. It runs in
 PowerShell when the skill says `shell: powershell`, with Claude Code's 2-minute limit. If one is
 declined or fails, the skill does not run, and one line says which command stopped it.
 
-**`disallowed-tools`** takes those tools away until the turn ends.
+It runs where the shell tool runs. With the sandbox on, that is inside the box, which has bash
+only: a `shell: powershell` skill fails there with one line, and never falls back to the user's
+machine. The box sees the project's folder alone, so a command there that uses
+`${CLAUDE_SKILL_DIR}` for a built-in or user skill finds nothing and fails as any failed command
+does; the box is not widened for it (a known limit).
+
+**`disallowed-tools`** takes those tools away until the turn ends, in two places: they are left out
+of the tools offered with each request, MCP tools found later included, and a call to one is
+refused when it comes. Calls the model made in the same reply as the skill call are not touched,
+since they were chosen before the skill loaded. A fork skill's subagent has the same tools taken
+away.
 
 **`model` and `effort`** apply when the user runs the skill with `/name`, as in Claude Code, for
 that turn only; the lead then goes back to what it was. The skill may name a model as
@@ -115,14 +130,25 @@ that turn only; the lead then goes back to what it was. The skill may name a mod
 mean, from its model configuration page on 2026-12-02 for Anthropic's own API: `opus` Opus 5.5,
 `sonnet` Sonnet 5.5, `haiku` Haiku 5.5, `fable` Fable 5.2. The table is kept in one place with that
 date, since Claude Code says the names move to newer models. If the model's provider has no key,
-the turn stays on the lead and a line says why. `effort` applies only when the turn's model is
+the turn stays on the lead and a line says why.
+
+A model of another provider than the lead's means the conversation so far is sent to that
+provider, so Tachikoma asks first: "This skill runs on `<provider:model>`, which will be sent this
+conversation. Go ahead? (y/n)". On no, the turn stays on the lead. Another model of the lead's own
+provider is not asked about. The user's PreModelSwitch hooks run for either, and can stop it, the
+turn then staying on the lead. Their `source` today is `command` or `picker`; the value for a
+skill's switch is taken from Claude Code's hooks page before the build, or put to the user if it
+names none. With `-p` there is no one to ask: a skill naming another provider
+stays on the lead, with one line. `effort` applies only when the turn's model is
 Anthropic's, as the effort setting does today.
 
 **`context: fork`** gives the skill's filled-in text to the read-only subagent as its whole task.
 The subagent does not see the conversation, and its summary comes back when it is done.
 `background` works as in Claude Code: on unless the skill says otherwise, and always waited for
 with `-p`. A fork skill that needs changes made reports what to change for the lead to do;
-release 12's writing subagents take fork skills over.
+release 12's writing subagents take fork skills over. A fork skill's `` !`command` `` lines run
+before the subagent starts, through the hooks and the ask as above, and their output is part of
+its task; the subagent itself only reads. The README says so.
 
 **Read but not acted on**, each named in the README with its reason: `allowed-tools` and `hooks`
 (they would grant trust), `agent` (Tachikoma has one kind of subagent), and `license`,
@@ -174,13 +200,19 @@ The user approves each one's full text before it is committed.
 **When Tachikoma offers by itself.** At the end of a turn in which a tool call failed and a later
 call doing the same job worked (the moment the lesson request already uses), or in which a stored
 lesson was attached to an error (a lesson that came back), Tachikoma sends the lead one more
-request, apart from the conversation, as the lesson request is sent. It holds the failed call, the
-call that worked and any lessons involved. The reply is "none", or one line saying why this is
-worth a skill. On "none" the user sees nothing. There is no count and no cap: every such turn is
+request, apart from the conversation, as the lesson request is sent. It holds the failed call, its
+error, the call that worked when there was one, and the lessons involved; a lesson that came back
+with no later call working sends the failed call, its error and the lesson. The reply is "none",
+or one line saying why this is worth a skill. On "none" the user sees nothing. There is no count and no cap: every such turn is
 asked about.
 
 **The offer** comes after the turn, never during it: "This could be a skill: <the lead's reason>.
 Draft it? (y/n)".
+
+**An offer that comes late** belongs to the session and the turn that raised it. If another turn
+has started by the time the lead answers, the offer waits and is shown when that turn ends. After
+`/clear`, `/resume` or `/rewind` its conversation is gone, and it is dropped. The draft is always
+made from the turn that raised the offer.
 
 **`/new-skill [what it should cover]`** goes straight to the draft.
 
@@ -196,7 +228,14 @@ that match the subject; with memory off, on the session alone.
 - drop it.
 
 When the name is taken in the folder chosen, the user picks between replacing that skill and giving
-another name. Nothing is replaced without asking.
+another name; the question names the file that would be replaced. Nothing is replaced without
+asking.
+
+**Where a save can write.** The model picks the name, and the user's edit can change it, so the
+name is checked after the edit, as Claude Code's name rules check it, and the place it resolves to
+must be inside the chosen skills folder: a save that would leave it through a link or junction is
+refused, with one line. Replacing a skill writes its `SKILL.md` only; the files beside it are left
+as they are.
 
 **In every mode.** Nothing is saved without the user's yes, `never` mode included, and the auto
 mode's judge cannot give that yes. With `-p` there is no one to ask: no offers are made, and
@@ -208,7 +247,12 @@ lesson request's was.
 ## Hooks, tests and docs
 
 **UserPromptExpansion** runs when the user types `/skill-name`, or an MCP server's prompt as a
-command (release 8c), after the arguments are filled in and before anything reaches the model. Its
+command (release 8c). It runs after UserPromptSubmit and before anything the command would set
+going: no `` !`command` `` line has run, no MCP prompt has been fetched and no fork subagent has
+started, so a blocked command starts none of them. This keeps today's order, where
+UserPromptSubmit runs before an MCP prompt is fetched (src/core/session.ts). Claude Code's input
+has a `prompt` field; if its docs mean the expanded text, which does not exist yet at that point,
+what Tachikoma sends there is put to the user before the build. Its
 input has Claude Code's fields: `expansion_type` (`slash_command` for a skill, `mcp_prompt` for an
 MCP prompt), `command_name`, `command_args`, `command_source` and `prompt`. The matcher matches
 `command_name`. A hook blocks the skill with `decision: "block"` and a reason the user sees, or
@@ -226,7 +270,13 @@ goes to the user.
 frontmatter, two skills with one name, the listing limits); `paths` switching on; every argument
 substitution; `` !`command` `` lines through the hook and the ask, and stopping the skill when
 declined or failed; fork skills, the model switch and `disallowed-tools`; the offer and the draft,
-with `-p` and `never` mode; both hook events. The touched test files run during the build, and the
+with `-p` and `never` mode; both hook events. And, from the outside review: a blocked expansion
+runs no command, fetches no MCP prompt and starts no subagent; a `shell: powershell` skill in the
+sandbox never runs on the user's machine; a disallowed tool is neither offered nor run, an MCP
+tool found later included, in the lead and in a fork's subagent; the question before another
+provider, its no, and a PreModelSwitch hook's stop; a save through a link or junction refused,
+and a replace leaving the files beside `SKILL.md`; a late offer held during a turn and dropped
+after `/clear`, `/resume` and `/rewind`. The touched test files run during the build, and the
 whole suite once at the end.
 
 **With a real model, only after asking the user:** superpowers' acceptance test. Then a short
@@ -272,6 +322,8 @@ and its cause is still unknown (cleanup design, "As built").
 - Superpowers' skills that fetch pages or search the web have no tool for it.
 - Fork skills only read until release 12; the delegating skill grows then too.
 - `allowed-tools`, `hooks` and `agent` are read but not acted on.
+- In the sandbox, `` !`command` `` lines run in bash only, and cannot reach a built-in or user
+  skill's own folder.
 
 ## Not in this release
 
