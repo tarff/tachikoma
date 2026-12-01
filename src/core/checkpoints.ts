@@ -10,6 +10,7 @@ import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, r
 import path from "node:path";
 import { LocalWorkspace, type Skipped } from "../exec/local.js";
 import type { Workspace } from "../exec/workspace.js";
+import { REWIND_WORDS } from "./rewindWords.js";
 import { CHECKPOINTS, INCOMPLETE } from "./sessions.js";
 import type { Cause, Read } from "./transcript.js";
 import { errorText } from "./types.js";
@@ -332,7 +333,12 @@ function append(dir: string, row: Row): string | null {
       const last = Buffer.alloc(1);
       if (size) readSync(fd, last, 0, 1, size - 1);
       const text = Buffer.from(`${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
-      for (let done = 0; done < text.length; ) done += writeSync(fd, text, done);
+      for (let done = 0; done < text.length; ) {
+        const wrote = writeSync(fd, text, done);
+        // A write that makes no progress would never end (Codex round 1's re-check, point A, the user's choice).
+        if (wrote === 0) throw new Error(REWIND_WORDS.wroteNothing);
+        done += wrote;
+      }
     } finally {
       closeSync(fd);
     }

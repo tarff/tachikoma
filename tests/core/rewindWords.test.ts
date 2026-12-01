@@ -74,6 +74,8 @@ describe("rewind words", () => {
       "The rewind was saved, but the session could not be read back (bad line). This conversation takes no more prompts; start Tachikoma again with -c to carry on.",
     );
     expect(w.divider).toBe("The conversation as it now stands:");
+    // Codex round 1's re-check, point A: in a system error's place when a write makes no progress (the user's words).
+    expect(w.wroteNothing).toBe("the system wrote nothing");
   });
 
   it("holds the session's lines, the tool's refusal, the resume's line and the summaries' first lines", () => {

@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realp
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
+import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { CHECKPOINTS, INCOMPLETE } from "../../src/core/sessions.js";
 import type { Prompt } from "../../src/core/transcript.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
@@ -13,18 +14,32 @@ import { fakeWorkspace, tempDir } from "../helpers.js";
 const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 
 // Codex round 1, point 3: a stand-in for the system's writeSync that, while `short.on`, writes only half of what each
-// call asks (at least one byte), as a call that returns short without an error does; otherwise the real one.
-const short = vi.hoisted(() => ({ on: false }));
+// call asks (at least one byte), as a call that returns short without an error does; otherwise the real one. While
+// `short.zero` (the re-check's point A) it writes nothing and says 0; a second call on the same open file after that
+// marks `looped` and throws, so a loop that never ends fails the test instead of holding it (closeSync ends the file).
+const short = vi.hoisted(() => ({ on: false, zero: false, pending: false, looped: false }));
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>();
+  const closeSync = (fd: number) => {
+    short.pending = false;
+    fs.closeSync(fd);
+  };
   const writeSync = (fd: number, data: string | NodeJS.ArrayBufferView, ...rest: unknown[]): number => {
+    if (short.zero) {
+      if (short.pending) {
+        short.looped = true;
+        throw new Error("the stand-in was asked again after writing nothing");
+      }
+      short.pending = true;
+      return 0;
+    }
     if (!short.on) return (fs.writeSync as (...a: unknown[]) => number)(fd, data, ...rest);
     const bytes = typeof data === "string" ? Buffer.from(data) : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     const from = typeof data === "string" || typeof rest[0] !== "number" ? 0 : rest[0];
     const end = typeof data !== "string" && typeof rest[1] === "number" ? from + rest[1] : bytes.length;
     return fs.writeSync(fd, bytes, from, Math.max(1, Math.floor((end - from) / 2)));
   };
-  return { ...fs, writeSync };
+  return { ...fs, writeSync, closeSync };
 });
 
 // A workspace whose copies all fail, as a full disk would make them.
@@ -245,6 +260,24 @@ describe("the store of file copies", () => {
     expect(store.open(folder, { accepted: all("A", 1), incomplete: [] }).list(1)).toEqual([
       { path: at("a.txt"), put: { from: expect.any(String), sha256: sha("v0"), mode: expect.any(Number) }, last: { sha256: sha("v1") } },
     ]);
+  });
+
+  // Codex round 1's re-check, point A (the user's choice): a write that makes no progress ends the row's write with an
+  // error, which is the answer, never a loop.
+  it("answers a failure, and never writes again, when the system writes nothing of a row", async () => {
+    const { folder, ws, at } = setup();
+    const store = new Checkpoints(ws, "A");
+    writeFileSync(at("a.txt"), "v0");
+    const a = await store.before(folder, 1, at("a.txt"));
+    Object.assign(short, { zero: true, pending: false, looped: false });
+    let failed: string | null;
+    try {
+      failed = store.ended(folder, a.change, sha("v1"));
+    } finally {
+      short.zero = false;
+    }
+    expect(short.looped).toBe(false);
+    expect(failed).toBe(REWIND_WORDS.wroteNothing);
   });
 
   // Codex round 1, point 1 (the user's choice): the marker's number never goes down, so a later failure under an

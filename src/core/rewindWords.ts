@@ -112,6 +112,9 @@ export const REWIND_WORDS = {
   // The summary message's first line, to the model: Summarize up to here's is shorten.ts's (newHistory).
   summaryBefore: "This conversation was shortened. A summary of everything before this point:",
   summaryAfter: "The later part of this conversation was summarized. A summary of everything after this point:",
+  // In a system error's place when a write of a row makes no progress, with no error of its own (Codex round 1's
+  // re-check, point A; the user's words).
+  wroteNothing: "the system wrote nothing",
   // Why a file is skipped, inside notPutBack; any other is the system's own error.
   reasons: {
     link: "it is a link",

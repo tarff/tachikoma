@@ -361,7 +361,12 @@ function append(file: string, row: object): string | null {
       const last = Buffer.alloc(1);
       if (size) readSync(fd, last, 0, 1, size - 1);
       const text = Buffer.from(`${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
-      for (let done = 0; done < text.length; ) done += writeSync(fd, text, done);
+      for (let done = 0; done < text.length; ) {
+        const wrote = writeSync(fd, text, done);
+        // A write that makes no progress would never end (Codex round 1's re-check, point A, the user's choice).
+        if (wrote === 0) throw new Error(REWIND_WORDS.wroteNothing);
+        done += wrote;
+      }
     } finally {
       closeSync(fd);
     }
