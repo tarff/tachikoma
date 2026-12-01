@@ -266,6 +266,34 @@ describe("the box's exact-byte jobs give the host's answers (release 9 plan, ste
     });
   });
 
+  // Codex round 1, point 5 (the user's choice): the new file is checked again before the rename, its identity and its
+  // bytes, on the host as in the box.
+  it("skips a swap whose new file is changed after staging, leaving the target whole, and removes the new file", async () => {
+    const got = await same({ "src/a.txt": "the lead's" }, async ({ store, at }, ws) => {
+      const { expect: was } = await lookFile(ws, at("src/a.txt"));
+      const got = await ws.swapIn(at("src/a.txt"), await copyOf(store, "new", "old"), was, async () => {
+        await writeFile(path.join(at("src"), (await leftovers(at("src")))[0]!), "not the copy");
+      });
+      return [got, await readFile(at("src/a.txt"), "utf8"), await leftovers(at("src"))];
+    });
+    expect(got).toEqual([{ kind: "skipped", why: "staged" }, "the lead's", []]);
+  });
+
+  // Codex round 1, points 5 and 6 (the user's choices): another file put at the new file's name, even with the very
+  // bytes expected, is not renamed into place, and a failed swap leaves it, as it is not the file the swap made.
+  it("skips a swap whose new file is replaced after staging by another with the same bytes, and leaves that other file", async () => {
+    const got = await same({ "src/a.txt": "the lead's" }, async ({ store, at }, ws) => {
+      const { expect: was } = await lookFile(ws, at("src/a.txt"));
+      const got = await ws.swapIn(at("src/a.txt"), await copyOf(store, "new", "old"), was, async () => {
+        await writeFile(at("other.tmp"), "old");
+        await rename(at("other.tmp"), path.join(at("src"), (await leftovers(at("src")))[0]!));
+      });
+      const left = await leftovers(at("src"));
+      return [got, await readFile(at("src/a.txt"), "utf8"), left.length, await Promise.all(left.map((n) => readFile(path.join(at("src"), n), "utf8")))];
+    });
+    expect(got).toEqual([{ kind: "skipped", why: "staged" }, "the lead's", 1, ["old"]]);
+  });
+
   it("skips a swap when the parent folder is replaced, after staging, by another holding a file with the same bytes", async () => {
     await same({ "src/a.txt": "same" }, async ({ store, at }, ws) => {
       const { expect: was } = await lookFile(ws, at("src/a.txt"));

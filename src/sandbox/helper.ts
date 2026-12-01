@@ -355,8 +355,13 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       done = true;
       return { kind: "done" };
     } finally {
-      // Only the new file, by its name; a failure to remove it must not hide the one that got here.
-      if (!done && r.staged) await fsp.unlink(r.staged.path).catch(() => undefined);
+      // Only the new file, by its name, and only while it is still the very file the raw program made (Codex round 1,
+      // point 6, the user's choice): another put at its name is left. A failure to remove it must not hide the one
+      // that got here.
+      if (!done && r.staged) {
+        const st = await fsp.lstat(r.staged.path, { bigint: true }).catch(() => undefined);
+        if (st?.isFile() && id(st) === r.staged.file) await fsp.unlink(r.staged.path).catch(() => undefined);
+      }
       if (!done) await unmake(r.made);
     }
   };

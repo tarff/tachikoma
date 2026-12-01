@@ -270,6 +270,8 @@ export class LocalWorkspace implements Workspace {
     const source = bytes ? await open(bytes.from, "r") : undefined;
     let staged: string | undefined;
     const made: Made[] = [];
+    // The new file's identity once written, so only that file is renamed into place or removed again.
+    let mine: string | undefined;
     let done = false;
     let flight: Flight | undefined;
     try {
@@ -288,13 +290,30 @@ export class LocalWorkspace implements Workspace {
           sha256 = await streamed(source!, out);
           if (!windows) await out.chmod(mode);
           await out.sync();
-          flight?.wrote(id(await out.stat({ bigint: true })));
+          mine = id(await out.stat({ bigint: true }));
+          flight?.wrote(mine);
         } finally {
           await out.close();
         }
         if (sha256 !== bytes.sha256) return { kind: "skipped", why: "staged" };
       }
       await step?.("staged");
+      // The new file looked at again before the last check, as the box's finish does (helper.ts, swapEnd): still the
+      // very file written, with the bytes expected (Codex round 1, point 5, the user's choice).
+      if (staged) {
+        const seen = await opened(staged);
+        if (!seen || id(seen.st) !== mine) {
+          await seen?.handle.close();
+          // Gone, or another: its folder may have been swapped away with it, which the last check names.
+          const why = await judge(await walk(this.root, abs), expect, was.folder, true);
+          return why.kind === "skipped" ? why : { kind: "skipped", why: "staged" };
+        }
+        try {
+          if ((await streamed(seen.handle)) !== bytes!.sha256) return { kind: "skipped", why: "staged" };
+        } finally {
+          await seen.handle.close();
+        }
+      }
       const again = await walk(this.root, abs);
       const last = await judge(again, expect, was.folder, true);
       if (last.kind === "skipped") return last;
@@ -308,9 +327,10 @@ export class LocalWorkspace implements Workspace {
       done = true;
       return { kind: "done" };
     } finally {
-      // Only the new file made above, by its name; a failure to remove it must not hide the one that got here, and
-      // keeps the swap's record open.
-      const left = staged !== undefined && (await unlink(staged).then(() => false, () => true));
+      // Only the new file made above, by its name, and only while it is still that file, as unstage checks (Codex round
+      // 1, point 6, the user's choice): another put at its name is left. A failure to remove it must not hide the one
+      // that got here, and keeps the swap's record open.
+      const left = staged !== undefined && (await dropMine(staged, mine));
       if (!done) await unmake(made);
       await source?.close();
       if (!left) flight?.ended();
@@ -515,6 +535,19 @@ async function judge(
     await seen.handle.close();
   }
   return { kind: "ok", folder, present: true, mode };
+}
+
+// A swap's new file at `file` removed when it is still the plain file `mine` names (any plain file there when no
+// identity was taken, as unstage takes it); another file there is left. Whether the new file may still be there.
+async function dropMine(file: string, mine: string | undefined): Promise<boolean> {
+  try {
+    const st = await lstat(file, { bigint: true }).catch(gone);
+    if (!st?.isFile() || (mine !== undefined && id(st) !== mine)) return false;
+    await unlink(file);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 // A path that is not there, or whose folder is a file, reads as nothing there.
