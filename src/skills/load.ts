@@ -45,6 +45,9 @@ const NO_LINKS = "Tachikoma does not follow links in skills folders";
 
 // A name that can be typed as `/name`: no space, no `/` and no `:` (plan Q20 (a)), and not empty.
 const typeable = (name: string) => name !== "" && !/[\s/:]/.test(name);
+// A name with a control character, "<" or ">" is refused (the user's choice after step 8's review): the name reaches the
+// model's list as written, and the list's text is cleaned of these as Claude Code's skills page says.
+const plain = (name: string) => !/[\p{Cc}<>]/u.test(name);
 
 // The fields that take something away from a skill: one of the wrong kind skips the whole skill, so a restriction is
 // never lost without a word (the user's choice after step 5's review). Any other field of the wrong kind is not used.
@@ -63,6 +66,7 @@ export function skillFrom(text: string, folder: string, source: Source): Loaded 
   const name = f.fields.name ?? dir;
   if (name === "") return { lines: [skipped(folder, "its name is empty, so it cannot be typed as a command")] };
   if (!typeable(name)) return { lines: [skipped(folder, `its name "${visible(name)}" cannot be typed as a command (it has a space, "/" or ":")`)] };
+  if (!plain(name)) return { lines: [skipped(folder, `its name "${visible(name)}" has a control character, "<" or ">", which a skill name may not have`)] };
   const restriction = f.ignored.find((i) => RESTRICTIONS.includes(i.field));
   if (restriction)
     return { lines: [skipped(folder, `its "${restriction.field}" field is not ${restriction.want}, and a skill is not loaded without its restrictions`)] };
@@ -79,7 +83,7 @@ export function skillFrom(text: string, folder: string, source: Source): Loaded 
   const { name: _, ...fields } = f.fields;
   const skill: Skill = {
     name,
-    ...(dir !== name && typeable(dir) ? { alias: dir } : {}),
+    ...(dir !== name && typeable(dir) && plain(dir) ? { alias: dir } : {}),
     ...fields,
     description: f.fields.description ?? f.body.split(/\r?\n/).map((l) => l.trim()).find((l) => l !== "") ?? "",
     arguments: f.fields.arguments ?? [],

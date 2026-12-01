@@ -25,10 +25,12 @@ export interface ListingInput {
   active: ReadonlySet<string>;
 }
 
-// A skill's text cleaned as Claude Code's skills page says it cleans it: control characters are removed (here each one,
-// line breaks among them, becomes one space with the blanks around it, so an entry stays one line), and in text that
-// reaches the model angle brackets are escaped, so the text cannot imitate the request's own formatting.
-const clean = (text: string) => text.replace(/\s*\p{Cc}[\s\p{Cc}]*/gu, " ").trim();
+// A skill's text cleaned as Claude Code's skills page says it cleans it: control characters are removed, and in text
+// that reaches the model angle brackets are escaped, so the text cannot imitate the request's own formatting. A control
+// character with no blank or line break beside it is removed, so a word stays whole; a run of them with a blank or a
+// line break (U+0085 counts as one) becomes one space, so words do not merge and an entry stays one line (the user's
+// choice after step 8's review).
+const clean = (text: string) => text.replace(/[\s\p{Cc}]*\p{Cc}[\s\p{Cc}]*/gu, (run) => (/[\s\u0085]/u.test(run) ? " " : "")).trim();
 const ESCAPES: Record<string, string> = { "<": "&lt;", ">": "&gt;" };
 
 // One entry's text, escaped and then cut at ENTRY_LIMIT characters of the listing text: each character is kept whole,

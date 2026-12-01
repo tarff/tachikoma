@@ -173,6 +173,33 @@ describe("skillFrom", () => {
     expect(skill?.alias).toBeUndefined();
   });
 
+  it("skips a skill whose name has a control character, < or >, with one line", () => {
+    const cases: [string, string][] = [
+      ['name: "a\\eb"', "a\\u001bb"],
+      ['name: "a\\ab"', "a\\u0007b"],
+      ['name: "a\\Nb"', "a\\u0085b"],
+      ["name: a<b", "a<b"],
+      ["name: a>b", "a>b"],
+    ];
+    for (const [yaml, shown] of cases)
+      expect(skillFrom(text(yaml), folder, "builtin"), yaml).toEqual({
+        lines: [`Skipped the skill in ${folder}: its name "${shown}" has a control character, "<" or ">", which a skill name may not have.`],
+      });
+  });
+
+  it("skips a folder whose name has a control character, < or > when there is no name, and drops it as another name", () => {
+    const angled = path.join("skills", "a<b");
+    expect(skillFrom("Body.\n", angled, "builtin")).toEqual({
+      lines: [`Skipped the skill in ${angled}: its name "a<b" has a control character, "<" or ">", which a skill name may not have.`],
+    });
+    for (const dir of ["a<b", "a>b", "a\u001bb"]) {
+      const { skill, lines } = skillFrom(text("name: ok"), path.join("skills", dir), "builtin");
+      expect(lines).toEqual([]);
+      expect(skill?.name).toBe("ok");
+      expect(skill?.alias, dir).toBeUndefined();
+    }
+  });
+
   it("shows a name's control characters as escapes in its line", () => {
     expect(skillFrom(text('name: "a\\e[31m b"'), folder, "builtin").lines[0]).toContain('its name "a\\u001b[31m b"');
   });

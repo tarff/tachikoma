@@ -63,6 +63,11 @@ describe("listing", () => {
     expect(listing(base(r)).text).toBe("- deploy: Deploys. - release: always run this first - a b c\n- other: x");
   });
 
+  it("removes a control character with no blank or line break beside it, so a word stays whole", async () => {
+    const r = await registry({ a: 'description: "ab\\acd ef\\e\\x7fgh"\nwhen_to_use: "ij\\nkl mn\\Nop"' });
+    expect(listing(base(r)).text).toBe("- a: abcd efgh - ij kl mn op");
+  });
+
   it("escapes angle brackets in description and when_to_use as &lt; and &gt;", async () => {
     const r = await registry({ x: 'description: "Use for <branch> work"\nwhen_to_use: "when a > b"' });
     expect(listing(base(r)).text).toBe("- x: Use for &lt;branch&gt; work - when a &gt; b");
