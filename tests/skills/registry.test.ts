@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -140,6 +140,15 @@ describe("Registry", () => {
     expect(r.kept.project).toEqual({ real: dot, id: await idOf(dot), missing: ["skills"] });
     expect(r.skills).toEqual([]);
     expect(r.lines).toEqual([]);
+  });
+
+  it("reads a skills folder whose name differs only in letter case where the file system ignores case", async () => {
+    const m = await machine();
+    await m.put("home/.Tachikoma/Skills/one/SKILL.md", "description: d");
+    const r = await m.open();
+    if (!existsSync(m.at("home/.tachikoma"))) return expect(r.skills).toEqual([]); // letter case counts here
+    expect(r.lines).toEqual([]);
+    expect(r.skills.map((s) => [s.name, s.folder])).toEqual([["one", path.join(realpathSync(m.at("home/.Tachikoma/Skills")), "one")]]);
   });
 
   it("refuses a skills folder that is a junction at launch, with one line, and reads nothing from it", async () => {

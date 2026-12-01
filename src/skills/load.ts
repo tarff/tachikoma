@@ -44,7 +44,11 @@ export interface Loaded {
 const NO_LINKS = "Tachikoma does not follow links in skills folders";
 
 // A name that can be typed as `/name`: no space, no `/` and no `:` (plan Q20 (a)), and not empty.
-const typeable =(name: string) => name !== "" && !/[\s/:]/.test(name);
+const typeable = (name: string) => name !== "" && !/[\s/:]/.test(name);
+
+// The fields that take something away from a skill: one of the wrong kind skips the whole skill, so a restriction is
+// never lost without a word (the user's choice after step 5's review). Any other field of the wrong kind is not used.
+const RESTRICTIONS = ["disable-model-invocation", "disallowed-tools"];
 
 export const skipped = (folder: string, why: string) => `Skipped the skill in ${visible(folder)}: ${why}.`;
 
@@ -53,10 +57,17 @@ export function skillFrom(text: string, folder: string, source: Source): Loaded 
   const f = readFrontmatter(text);
   const dir = path.basename(folder);
   const name = f.fields.name ?? dir;
+  if (name === "") return { lines: [skipped(folder, "its name is empty, so it cannot be typed as a command")] };
   if (!typeable(name)) return { lines: [skipped(folder, `its name "${visible(name)}" cannot be typed as a command (it has a space, "/" or ":")`)] };
+  const restriction = f.ignored.find((i) => RESTRICTIONS.includes(i.field));
+  if (restriction)
+    return { lines: [skipped(folder, `its "${restriction.field}" field is not ${restriction.want}, and a skill is not loaded without its restrictions`)] };
   const lines: string[] = [];
   if (f.broken !== undefined)
-    lines.push(`The skill in ${visible(folder)} has frontmatter that is not valid YAML, so it loads with no settings (${visible(f.broken)}).`);
+    lines.push(
+      `The skill in ${visible(folder)} has frontmatter that is not valid YAML, so it loads with no settings. The YAML reader said: ${visible(f.broken)}.`,
+    );
+  if (f.notFields) lines.push(`The skill in ${visible(folder)} has frontmatter that is not a set of fields, so it loads with no settings.`);
   for (const i of f.ignored) lines.push(`The skill in ${visible(folder)}: its "${i.field}" field is not ${i.want}, so it is not used.`);
   const { name: _, ...fields } = f.fields;
   const skill: Skill = {

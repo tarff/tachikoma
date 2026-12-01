@@ -24,13 +24,15 @@ export interface Fields {
 }
 
 // `notActedOn`: the fields given that are read but not acted on (the design, "Read but not acted on"). `ignored`: a
-// field of the wrong kind, left out, and what it should have been. `broken`: why the frontmatter gave no settings.
+// field of the wrong kind, left out, and what it should have been. `broken`: the YAML reader's first line, when the
+// YAML is not valid; `notFields`: set when it is valid but not a set of fields. Either gives no settings.
 export interface Frontmatter {
   fields: Fields;
   notActedOn: string[];
   ignored: { field: string; want: string }[];
   body: string;
   broken?: string;
+  notFields?: true;
 }
 
 const NOT_ACTED_ON = ["allowed-tools", "hooks", "agent", "license", "compatibility", "metadata"];
@@ -50,6 +52,8 @@ const byCommas = (text: string) =>
     .filter(Boolean);
 // Names apart by spaces or commas, a pattern's brackets kept whole: `Bash(rm *), Write` is two.
 const byTools = (text: string) => text.match(/[^\s,(]+(?:\([^)]*\))?/g) ?? [];
+// True or false, also written as the text "true" or "false" (the user's choice after step 5's review).
+const flag = (v: unknown) => (typeof v === "boolean" ? v : v === "true" ? true : v === "false" ? false : undefined);
 
 // Each field the design acts on: its YAML name, where it goes, and how its value is read. The YAML reads Claude Code's
 // own argument-hint example, `[issue-number]`, as a list, so a list of text is put back as it was written.
@@ -59,22 +63,22 @@ const FIELDS: [string, keyof Fields, string, (v: unknown) => unknown][] = [
   ["when_to_use", "whenToUse", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["arguments", "arguments", WORDS, (v) => words(v, bySpaces)],
   ["argument-hint", "argumentHint", TEXT, (v) => (typeof v === "string" ? v : words(v, () => [])?.map((w) => `[${w}]`).join(" "))],
-  ["disable-model-invocation", "disableModelInvocation", FLAG, (v) => (typeof v === "boolean" ? v : undefined)],
-  ["user-invocable", "userInvocable", FLAG, (v) => (typeof v === "boolean" ? v : undefined)],
+  ["disable-model-invocation", "disableModelInvocation", FLAG, flag],
+  ["user-invocable", "userInvocable", FLAG, flag],
   ["disallowed-tools", "disallowedTools", WORDS, (v) => words(v, byTools)],
   ["shell", "shell", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["context", "context", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["model", "model", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["effort", "effort", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["paths", "paths", WORDS, (v) => words(v, byCommas)],
-  ["background", "background", FLAG, (v) => (typeof v === "boolean" ? v : undefined)],
+  ["background", "background", FLAG, flag],
 ];
 
 // `---` on the first line, then the YAML, then `---` on a line of its own; a file without them is all body.
-const FENCE = /^﻿?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
+const FENCE = /^\uFEFF?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
 
 export function readFrontmatter(text: string): Frontmatter {
-  const out: Frontmatter = { fields: {}, notActedOn: [], ignored: [], body: text.replace(/^﻿/, "") };
+  const out: Frontmatter = { fields: {}, notActedOn: [], ignored: [], body: text.replace(/^\uFEFF/, "") };
   const m = FENCE.exec(text);
   if (!m) return out;
   out.body = text.slice(m[0].length);
@@ -87,7 +91,7 @@ export function readFrontmatter(text: string): Frontmatter {
   }
   if (data === null || data === undefined) return out;
   if (typeof data !== "object" || Array.isArray(data)) {
-    out.broken = "it is not a set of fields";
+    out.notFields = true;
     return out;
   }
   const given = data as Record<string, unknown>;

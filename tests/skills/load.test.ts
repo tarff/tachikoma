@@ -96,9 +96,15 @@ describe("skillFrom", () => {
     const { skill, lines } = skillFrom(text("name: deploy\ndescription: [a] [b]", "Run it.\n"), folder, "builtin");
     expect(skill).toMatchObject({ name: "deploy-staging", description: "Run it.", userInvocable: true, body: "Run it.\n" });
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatch(
-      new RegExp(`^The skill in ${folder.replaceAll("\\", "\\\\")} has frontmatter that is not valid YAML, so it loads with no settings \\(Unexpected flow-seq-start.*\\)\\.$`),
+    expect(lines[0]).toBe(
+      `The skill in ${folder} has frontmatter that is not valid YAML, so it loads with no settings. The YAML reader said: Unexpected flow-seq-start at node end at line 2, column 18.`,
     );
+  });
+
+  it("loads a skill whose frontmatter is not a set of fields with no settings, and one line says so", () => {
+    const { skill, lines } = skillFrom(text("- one\n- two", "Run it.\n"), folder, "builtin");
+    expect(skill).toMatchObject({ name: "deploy-staging", description: "Run it." });
+    expect(lines).toEqual([`The skill in ${folder} has frontmatter that is not a set of fields, so it loads with no settings.`]);
   });
 
   it("says which field of the wrong kind it leaves out", () => {
@@ -107,14 +113,33 @@ describe("skillFrom", () => {
     expect(lines).toEqual([`The skill in ${folder}: its "user-invocable" field is not true or false, so it is not used.`]);
   });
 
+  it("skips the whole skill, with one line, when a restriction field is of the wrong kind", () => {
+    const cases: [string, string, string][] = [
+      ['disable-model-invocation: "yes"', "disable-model-invocation", "true or false"],
+      ["disable-model-invocation: 1", "disable-model-invocation", "true or false"],
+      ["disallowed-tools: 3", "disallowed-tools", "text or a list of text"],
+      ["disallowed-tools: [Bash, 2]", "disallowed-tools", "text or a list of text"],
+    ];
+    for (const [yaml, field, want] of cases)
+      expect(skillFrom(text(`description: d\n${yaml}`), folder, "builtin"), yaml).toEqual({
+        lines: [`Skipped the skill in ${folder}: its "${field}" field is not ${want}, and a skill is not loaded without its restrictions.`],
+      });
+    expect(skillFrom(text('disable-model-invocation: "true"'), folder, "builtin").skill?.disableModelInvocation).toBe(true);
+  });
+
   it("loads any name that can be typed, and skips one that cannot, with one line", () => {
     expect(skillFrom(text("name: Deploy_Now.v2"), folder, "builtin").skill?.name).toBe("Deploy_Now.v2");
-    for (const name of ["deploy now", "deploy/now", "deploy:now", '""']) {
-      const shown = name === '""' ? "" : name;
+    for (const name of ["deploy now", "deploy/now", "deploy:now"]) {
       expect(skillFrom(text(`name: ${name}`), folder, "builtin")).toEqual({
-        lines: [`Skipped the skill in ${folder}: its name "${shown}" cannot be typed as a command (it has a space, "/" or ":").`],
+        lines: [`Skipped the skill in ${folder}: its name "${name}" cannot be typed as a command (it has a space, "/" or ":").`],
       });
     }
+  });
+
+  it("skips a skill whose name is empty, with its own reason", () => {
+    expect(skillFrom(text('name: ""'), folder, "builtin")).toEqual({
+      lines: [`Skipped the skill in ${folder}: its name is empty, so it cannot be typed as a command.`],
+    });
   });
 
   it("skips a folder whose name cannot be typed when there is no name, and drops such a folder name as another name", () => {

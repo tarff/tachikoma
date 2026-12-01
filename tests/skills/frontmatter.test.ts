@@ -14,7 +14,7 @@ describe("readFrontmatter", () => {
   });
 
   it("reads a file with Windows line endings and a byte order mark", () => {
-    const f = readFrontmatter("﻿---\r\nname: deploy\r\n---\r\nSteps.\r\n");
+    const f = readFrontmatter("\uFEFF---\r\nname: deploy\r\n---\r\nSteps.\r\n");
     expect(f.fields).toEqual({ name: "deploy" });
     expect(f.body).toBe("Steps.\r\n");
   });
@@ -123,9 +123,17 @@ describe("readFrontmatter", () => {
     expect(f.broken).not.toContain("\n");
   });
 
-  it("gives frontmatter that is not a set of fields as broken", () => {
+  it("gives frontmatter that is not a set of fields as no settings, apart from broken YAML", () => {
     const f = readFrontmatter(skill("- one\n- two"));
     expect(f.fields).toEqual({});
-    expect(f.broken).toBe("it is not a set of fields");
+    expect(f.broken).toBeUndefined();
+    expect(f.notFields).toBe(true);
+  });
+
+  it("takes the text true or false as true or false", () => {
+    const f = readFrontmatter(skill('disable-model-invocation: "true"\nuser-invocable: "false"\nbackground: "false"'));
+    expect(f.fields).toEqual({ disableModelInvocation: true, userInvocable: false, background: false });
+    expect(f.ignored).toEqual([]);
+    expect(readFrontmatter(skill('disable-model-invocation: "yes"')).ignored).toEqual([{ field: "disable-model-invocation", want: "true or false" }]);
   });
 });
