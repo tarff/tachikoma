@@ -346,6 +346,19 @@ describe("Restore code (release 9 plan, step 13)", () => {
     expect(leftovers(s.root)).toEqual([]);
   });
 
+  // The final review (the user's choice): a file that appears where the question saw none is another file too.
+  it("says a file was replaced when another file appears at its path where the question saw none", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    unlinkSync(s.at("a.txt"));
+    const { got, asked } = await restore(s, 1, { hooks: { begun: () => put(s, "a.txt", "another") } });
+    expect(asked).toEqual([[s.at("a.txt")]]);
+    expect(done(got)).toMatchObject({ put: 0, notPut: [{ path: s.at("a.txt"), reason: R.replaced }] });
+    expect(text(s, "a.txt")).toBe("another");
+    expect(leftovers(s.root)).toEqual([]);
+  });
+
   // Step 13's review (the user's choice): with no restore folder, no file is touched, one to be made again included.
   it("touches no file when the restore's folder cannot be made, not even one that would be made again", async () => {
     const s = setup();

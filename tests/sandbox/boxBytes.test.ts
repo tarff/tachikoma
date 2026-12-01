@@ -332,8 +332,9 @@ describe("the box's exact-byte jobs give the host's answers (release 9 plan, ste
     });
   });
 
+  // The final review (the user's choice): a file that appears where none was expected is another file, "replaced".
   it("puts a file back where none is, making its folders, and skips one where a file has appeared", async () => {
-    await same({}, async ({ store, at }, ws) => {
+    const got = await same({}, async ({ store, at }, ws) => {
       const out: unknown[] = [await ws.look(at("new/deeper/a.txt"))];
       out.push(await ws.swapIn(at("new/deeper/a.txt"), await copyOf(store, "a", "back"), {}), await readFile(at("new/deeper/a.txt"), "utf8"));
       const there = await ws.look(at("new/deeper/b.txt"));
@@ -343,6 +344,7 @@ describe("the box's exact-byte jobs give the host's answers (release 9 plan, ste
       out.push(await readFile(at("new/deeper/b.txt"), "utf8"), await leftovers(at("new/deeper")));
       return out;
     });
+    expect(got).toMatchObject([{ kind: "absent" }, { kind: "done" }, "back", { kind: "skipped", why: "replaced" }, "the user's", []]);
   });
 
   it("removes the empty folders a skipped put-back made, and only those", async () => {
@@ -353,7 +355,7 @@ describe("the box's exact-byte jobs give the host's answers (release 9 plan, ste
   });
 
   it("keeps a folder a skipped put-back made once something appears in it, and one put in its place", async () => {
-    await same({}, async ({ store, at }, ws) => {
+    const got = await same({}, async ({ store, at }, ws) => {
       const first = await ws.swapIn(at("new/deeper/a.txt"), await copyOf(store, "a", "back"), {}, async () => {
         await writeFile(at("new/deeper/a.txt"), "the user's");
       });
@@ -363,6 +365,7 @@ describe("the box's exact-byte jobs give the host's answers (release 9 plan, ste
       });
       return [first, await readFile(at("new/deeper/a.txt"), "utf8"), await readdir(at("new/deeper")), second, await readdir(at("other/inner"))];
     });
+    expect(got).toMatchObject([{ kind: "skipped", why: "replaced" }, "the user's", ["a.txt"], { kind: "skipped", why: "folder" }, []]);
   });
 
   // Release 9 plan, step 13, with step 10's proposal (a), the user's choice: what a swap tells the restore's record of

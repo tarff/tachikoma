@@ -237,7 +237,8 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     const abs = path.join(w.folder, w.name);
     if (w.entry === undefined) return expect.file ? { kind: "skipped", why: "changed" } : { kind: "ok", folder, present: false };
     if (w.entry !== "file") return { kind: "skipped", why: w.entry === "link" ? "link" : "other", at: abs };
-    if (!expect.file) return { kind: "skipped", why: "changed" };
+    // A file where none was expected is another file (the final review, the user's choice).
+    if (!expect.file) return { kind: "skipped", why: "replaced" };
     const st = await fsp.lstat(abs, { bigint: true }).catch(gone);
     if (!st?.isFile()) return { kind: "skipped", why: "changed" };
     if (id(st) !== expect.file.id) return { kind: "skipped", why: "replaced" };

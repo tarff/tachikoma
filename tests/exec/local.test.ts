@@ -567,6 +567,7 @@ describe("LocalWorkspace's exact-byte jobs", () => {
     }
   });
 
+  // The final review (the user's choice): a file that appears where none was expected is another file, "replaced".
   it("puts a file back where none is, making its folders, and skips one where a file has appeared", async () => {
     const { store, at, ws } = await project({});
     const seen = await ws.look(at("new/deeper/a.txt"));
@@ -577,7 +578,7 @@ describe("LocalWorkspace's exact-byte jobs", () => {
     const there = await ws.look(at("new/deeper/b.txt"));
     if (there.kind !== "absent") throw new Error(`expected absent, got ${there.kind}`);
     await writeFile(at("new/deeper/b.txt"), "the user's");
-    expect(await ws.swapIn(at("new/deeper/b.txt"), await copyOf(store, "b", "back"), { folder: there.folder })).toEqual({ kind: "skipped", why: "changed" });
+    expect(await ws.swapIn(at("new/deeper/b.txt"), await copyOf(store, "b", "back"), { folder: there.folder })).toEqual({ kind: "skipped", why: "replaced" });
     expect(await readFile(at("new/deeper/b.txt"), "utf8")).toBe("the user's");
     expect(await leftovers(at("new/deeper"))).toEqual([]);
   });
@@ -601,7 +602,7 @@ describe("LocalWorkspace's exact-byte jobs", () => {
       await writeFile(at("new/deeper/a.txt"), "the user's");
     } });
     expect(seenMade).toBe(true);
-    expect(got).toEqual({ kind: "skipped", why: "changed" });
+    expect(got).toEqual({ kind: "skipped", why: "replaced" });
     expect(await readFile(at("new/deeper/a.txt"), "utf8")).toBe("the user's");
     expect(await readdir(at("new/deeper"))).toEqual(["a.txt"]);
     // A made folder swapped for another, empty one of the same name: not the job's own, so kept.
