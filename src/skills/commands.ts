@@ -84,12 +84,16 @@ const notRun = (name: string, command: string, reason: string) =>
 const ranAnyway = (name: string, command: string) => `Ran anyway in /${visible(name)}: ${visible(command)} (hook failed)`;
 // Exit code 1 is a result, not a failure, from these (Claude Code's tools reference, "Output limits"; for PowerShell, its
 // "Exit code 1 from searches and git diff in PowerShell"); 2 or more still fails. The program is the command's first
-// word, and git's the word after it, as written; PowerShell ignores letter case in them.
+// word, and git's the word after it, as written; PowerShell ignores letter case in them. Only for one simple command,
+// as the exit code is the whole line's (the user's choice in step 10's second review): a line with `;`, `&`, `|`, a
+// backtick, `$(`, `<(`, `>(` or a line break anywhere, even in quotes, is not one.
 const BENIGN: Record<Shell, readonly string[]> = {
   bash: ["grep", "rg", "egrep", "fgrep", "find", "diff", "test", "[", "git diff", "git grep"],
   powershell: ["grep", "rg", "egrep", "fgrep", "findstr", "git grep", "git diff"],
 };
+const NOT_SIMPLE = /[;&|`\r\n]|\$\(|<\(|>\(/;
 function benign(command: string, shell: Shell): boolean {
+  if (NOT_SIMPLE.test(command.trim())) return false;
   const words = command.trim().split(/\s+/).map((w) => (shell === "powershell" ? w.toLowerCase() : w));
   return BENIGN[shell].includes(words[0] === "git" ? `git ${words[1] ?? ""}` : (words[0] ?? ""));
 }

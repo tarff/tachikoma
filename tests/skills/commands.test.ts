@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { type Mode, PermissionGate } from "../../src/core/permissions.js";
+import { type Mode, PermissionGate, visible } from "../../src/core/permissions.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { gitBash } from "../../src/exec/env.js";
 import { LocalExecutor } from "../../src/exec/local.js";
@@ -195,9 +195,9 @@ describe("expand", () => {
 
   // Claude Code's tools reference, "Output limits", and for PowerShell "Exit code 1 from searches and git diff in
   // PowerShell": exit 1 from these is a result, not a failure; 2 or more still fails.
-  it("takes exit code 1 from a search or comparison as a result, by the command's first word, and git's subcommand", async () => {
+  it("takes exit code 1 from one simple search or comparison as a result, by its first word, and git's subcommand", async () => {
     const one = { code: 1, signal: null, stdout: "", stderr: "" };
-    const bash = ["grep -n x a", "rg x", "egrep x a", "fgrep x a", "find . -name x", "diff a b", "test -f a", "[ -f a ]", "git diff --quiet", "git grep x"];
+    const bash = ["grep -n x a", "rg x", "egrep x a", "fgrep x a", "find . -name x", "diff a b", "test -f a", "[ -f a ]", "git diff --quiet", "git grep x", "grep -c x f"];
     for (const command of bash) {
       const s = setup(`A !\`${command}\` B`, { results: { [command]: { ...one, stdout: "none\n" } } });
       expect(await expand(s.e), command).toEqual({ text: "A none B", notes: [] });
@@ -207,14 +207,23 @@ describe("expand", () => {
       const s = setup(`!\`${command}\``, { results: { [command]: one }, skill: { shell: "powershell" }, more: { platform: "win32" } });
       expect(await expand(s.e), command).toEqual({ text: "", notes: [] });
     }
-    // Exit 1 from anything else, the first word only counting, PowerShell's own list, and exit 2 from a search, all fail.
+    // Exit 1 from anything else, from more than one simple command (the user's choice in step 10's second review: the exit
+    // code is the whole line's), PowerShell's own list, and exit 2 from a search, all fail.
     const fails: [string, Shell, number][] = [
-      ["jq -e .a f", "bash", 1], ["cmp a b", "bash", 1], ["git status", "bash", 1], ["echo x | grep y", "bash", 1], ["grep x a", "bash", 2],
+      ["jq -e .a f", "bash", 1], ["cmp a b", "bash", 1], ["git status", "bash", 1], ["grep y f | sort", "bash", 1], ["grep x a", "bash", 2],
+      ["test -d a && false", "bash", 1], ["grep -q x f; exit 1", "bash", 1], ["find . -name x; false", "bash", 1], ["grep x f || true", "bash", 1],
+      ["grep x f &", "bash", 1], ["grep x $(cat f)", "bash", 1], ["diff <(sort a) b", "bash", 1], ["diff a >(cat)", "bash", 1],
+      ["findstr x a; exit 1", "powershell", 1],
       ["GREP x a", "bash", 1], ["find . -name x", "powershell", 1], ["diff a b", "powershell", 1], ["git diff", "powershell", 2],
     ];
     for (const [command, shell, code] of fails) {
       const s = setup(`!\`${command}\``, { results: { [command]: { ...one, code } }, skill: { shell }, more: { platform: "win32", gitBash: () => "C:/Git/bin/bash.exe" } });
       expect(await expand(s.e), command).toEqual({ refused: `Shell command failed for pattern "${command}"` });
+    }
+    // A backtick, and a ```! block of several lines, each a search: still not one simple command.
+    for (const command of ["grep x `cat f`", "grep x a\ngrep y b"]) {
+      const s = setup(["```!", command, "```"].join("\n"), { results: { [command]: one } });
+      expect(await expand(s.e), command).toEqual({ refused: `Shell command failed for pattern "${visible(command)}"` });
     }
   });
 
