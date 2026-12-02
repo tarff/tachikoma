@@ -109,7 +109,9 @@ export async function turnModel(i: TurnModelInput): Promise<Chosen | undefined> 
   if (i.hooks) {
     const match = canonicalName(spec);
     const fields = switchFields({
-      from: lead.id, to: spec, source: "skill", requested: null, contextTokens: i.contextTokens ?? null,
+      // requested_model: the skill's `model` as written, as hooks.md's "an alias such as `opus`, a full model ID"
+      // (step 16's review round 2).
+      from: lead.id, to: spec, source: "skill", requested: skill.model ?? null, contextTokens: i.contextTokens ?? null,
       lastReply: i.lastReply,
     });
     let c;

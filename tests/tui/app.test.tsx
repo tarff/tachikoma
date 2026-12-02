@@ -9678,6 +9678,35 @@ describe("App's live settings", () => {
     expect([turn.sent, lead.effort, lead.sent]).toEqual([["low", "max"], "max", []]);
   });
 
+  // Step 16's review round 2: under a lead that is not Anthropic's, a skill's turn on an Anthropic model starts at the
+  // effort set live, not the launch's its model was made with.
+  it("starts a skill's turn on an Anthropic model at the live effort, under a lead not Anthropic's", async () => {
+    class Sends extends FakeProvider {
+      effort: Provider["effort"] = "low"; // the launch's, as makeProvider gives it
+      readonly sent: (string | undefined)[] = [];
+      setEffort(effort: Provider["effort"]) {
+        this.effort = effort;
+      }
+      override async complete(req: Parameters<FakeProvider["complete"]>[0]) {
+        this.sent.push(this.effort);
+        return super.complete(req);
+      }
+    }
+    const turn = Object.assign(new Sends("s", [reply("done")]), { id: "anthropic:claude-sonnet-5-5" });
+    const h = tempDir("tachi-skills-home-");
+    mkdirSync(path.join(h, ".tachikoma", "skills", "alpha"), { recursive: true });
+    const text = "---\nname: alpha\ndescription: does alpha\nmodel: sonnet\n---\nalpha $ARGUMENTS\n";
+    writeFileSync(path.join(h, ".tachikoma", "skills", "alpha", "SKILL.md"), text);
+    const { app, write } = await watching([], {}, { makeLead: () => turn, skills: { home: h } });
+    write({ effort: "max" });
+    await sees(app, `effort is now max ${FROM}`);
+    await type(app, "/alpha now");
+    await sees(app, "ahead? [y/n]"); // the question's box breaks its line before "ahead"
+    await press(app, "y");
+    await until(app, "done");
+    expect(turn.sent).toEqual(["max"]);
+  });
+
   // As at launch (cli.tsx, makeProvider), the fallback and the subagents' worker take the effort too, not only the
   // lead.
   it("sends a changed effort to the fallback and the subagents' worker as well as the lead", async () => {

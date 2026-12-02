@@ -417,6 +417,9 @@ export class Session {
   // Whether a live effort change reaches #turnModel too: an Anthropic model whose skill named no effort of its own
   // (step 16's review, the user's rule).
   #turnFollows = false;
+  // The latest live effort change (effortChanged), none before the first: what a following turn's model starts at,
+  // whatever leads (step 16's review round 2).
+  #effortNow: { effort: Effort | undefined } | undefined;
   #fallback: Provider | undefined;
   #running = false;
   // Shrunk copies of the conversation's pictures, kept for the session; each request, to the lead or the fallback,
@@ -1310,6 +1313,9 @@ export class Session {
       this.takeAway(r.taken);
       this.#turnModel = r.model;
       this.#turnFollows = r.followsEffort === true;
+      // A live change made since its model was made, while the user or a hook was asked, or before it under a lead
+      // that is not Anthropic's (whose model was made at the launch's effort), is not lost (step 16's review round 2).
+      if (this.#turnFollows && this.#effortNow) r.model?.setEffort?.(this.#effortNow.effort);
       expanded.push({ type: "text", text: r.text, from: "skill" });
     }
     // A typed prompt of the lead's, numbered after every number its conversation holds, memory on or off, the number and
@@ -1752,6 +1758,7 @@ export class Session {
   // too, from its next request, when the skill named no effort of its own; a skill's own effort holds for its turn
   // (step 16's review, the user's rule). The lead's own effort is set by the caller, as before.
   effortChanged(effort: Effort | undefined): void {
+    this.#effortNow = { effort };
     if (this.#turnFollows) this.#turnModel?.setEffort?.(effort);
   }
 

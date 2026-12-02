@@ -134,7 +134,7 @@ describe("turnModel", () => {
       expect(s.fired).toEqual([{
         event: "PreModelSwitch",
         fields: expect.objectContaining({
-          from_model: "claude-opus-5-5", to_model: "claude-haiku-5-5", source: "skill", requested_model: null,
+          from_model: "claude-opus-5-5", to_model: "claude-haiku-5-5", source: "skill", requested_model: "haiku",
         }),
         opts: { match: "claude-haiku-5-5" },
       }]);
@@ -267,6 +267,16 @@ describe("turnModel", () => {
     expect(s.fired[0]!.fields).toEqual(expect.objectContaining({
       context_tokens: 1000, estimated_cache_write_usd: 0.0025, pricing: "catalog",
     }));
+  });
+
+  // Step 16's review round 2: requested_model is the model the skill named, as written (hooks.md: "an alias such as
+  // `opus`, a full model ID, or `null` when the request was for the default model").
+  it("sends PreModelSwitch the skill's model as written for requested_model", async () => {
+    const short = setup({ model: "sonnet" });
+    await turnModel(short.i);
+    const full = setup({ model: GPT, answers: [true] });
+    await turnModel(full.i);
+    expect([short.fired[0]!.fields.requested_model, full.fired[0]!.fields.requested_model]).toEqual(["sonnet", GPT]);
   });
 
   // Step 16's review (the user's rule): a live effort change reaches the turn's model only when it is Anthropic's and

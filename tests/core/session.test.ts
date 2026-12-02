@@ -8738,7 +8738,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
         await s.typed("/alpha now", front("model: fake:b\n"), "now");
         expect([b.seen.length, s.lead.seen.length]).toEqual([0, 1]);
         expect(s.inputs()).toEqual([expect.objectContaining({
-          hook_event_name: "PreModelSwitch", source: "skill", from_model: "a", to_model: "b", requested_model: null,
+          hook_event_name: "PreModelSwitch", source: "skill", from_model: "a", to_model: "b", requested_model: "fake:b",
         })]);
         expect(s.notes).toEqual(["/alpha stays on the lead: the switch to fake:b was stopped by a hook: No."]);
       });
@@ -8817,6 +8817,27 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       const errors = collectErrors(s.bus);
       await s.typed("/alpha now", front("model: fake:b\n"), "now");
       expect(errors.map((e) => [e.attempted, e.lead])).toEqual([["request to fake:b", "fake:b"]]);
+    });
+
+    // Review round 2: a live effort change while the user is asked about the skill's model is not lost, and under a
+    // lead that is not Anthropic's the turn starts at the effort set live, not the launch's that its model was made
+    // with.
+    it("starts the turn at an effort changed live while its model's question is open", async () => {
+      const sonnet = "anthropic:claude-sonnet-5-5";
+      const turn = new Sending(sonnet, [reply("done")], "low"); // "low": the launch's, as makeProvider gives it
+      const s = await setup({ turns: [], make: maker({ [sonnet]: turn }).make });
+      const ask = async () => (s.session.effortChanged("max"), true);
+      await s.typed("/alpha now", front("model: sonnet\n"), "now", ask);
+      expect(turn.sent).toEqual(["max"]);
+    });
+
+    it("starts the turn at the effort set live before it, under a lead that is not Anthropic's", async () => {
+      const sonnet = "anthropic:claude-sonnet-5-5";
+      const turn = new Sending(sonnet, [reply("done")], "low"); // "low": the launch's, as makeProvider gives it
+      const s = await setup({ turns: [], make: maker({ [sonnet]: turn }).make });
+      s.session.effortChanged("max");
+      await s.typed("/alpha now", front("model: sonnet\n"), "now", async () => true);
+      expect(turn.sent).toEqual(["max"]);
     });
   });
 });
