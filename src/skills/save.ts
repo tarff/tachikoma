@@ -87,9 +87,10 @@ export interface Hooks {
 
 // The write, handed the look's report, in the plan's order: (A) the walk again and the comparison, before anything is
 // made; (B) the missing folders made, top down, each only inside a folder (A) confirmed or this write made; (C) the
-// file handed to swapIn; (D) anything but "done" undoes only what this write made, and says "changed". `making` and
-// `madeFolder`: a test's, called before each folder is made and right after; `step`: swapIn's, passed through. An
-// error that is not a change (one that cannot be read or made) is thrown, after the same undoing.
+// file handed to swapIn; (D) anything but "done" undoes only what this write made, and says "changed". `making`: a
+// test's, called before each folder is made; `madeFolder`: a test's, called only after a folder is made and recorded,
+// before its check; `step`: swapIn's, passed through. An error that is not a change (one that cannot be read or made)
+// is thrown, after the same undoing.
 export async function write(r: Report, hooks: Hooks = {}): Promise<Written> {
   const made: Passed[] = [];
   let temp: string | undefined;
