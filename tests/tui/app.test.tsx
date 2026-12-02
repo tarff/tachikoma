@@ -361,6 +361,9 @@ async function mount(
     ? {
       find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed, lookup: (n) => registry.lookup(n),
       kept: registry.kept, read: () => registry.read(),
+      get lines() {
+        return registry.lines;
+      },
     }
     : undefined;
   const historyFile = opts.historyFile ?? path.join(histories, `${nextHistory++}.jsonl`);
@@ -18654,8 +18657,7 @@ describe("App's review of a draft", { timeout: 30_000 }, () => {
   const OLD = "---\nname: deploy-check\ndescription: Use when deploying\n---\nOld steps.\n";
   const QUESTION = "What to do with this draft:";
   const USER = `Save to your skills folder, ${path.join("~", ".tachikoma", "skills")}`;
-  const PROJECT =
-    `Save to this project's skills folder, ${path.join(".tachikoma", "skills")}, for everyone who clones it`;
+  const PROJECT = `Save to this project's skills folder, ${path.join(".tachikoma", "skills")}`;
   const EDIT = "Edit it in the editor first";
   const DROP = "Drop it";
   const DROPPED = "The draft was dropped; nothing was saved.";
@@ -18893,11 +18895,63 @@ describe("App's review of a draft", { timeout: 30_000 }, () => {
 
   it.each(["never", "auto"] as const)("still asks in %s mode before saving anything", async (mode) => {
     const { app, home } = await reviewing([GOOD], { mode });
-    await tick();
+    await until(app, USER); // the choices on screen
     expect(existsSync(path.join(home, ".tachikoma"))).toBe(false);
     await press(app, "\r");
     await said(app, `Saved ${real(home, "deploy-check")}`);
   });
+
+  // Step 25's review: the saved line comes before the skills are read again, and a read that fails says its own line.
+  it("says the saved line before a read of the skills that fails, then that read's error escaped, and goes on",
+    async () => {
+      const { app, home } = await reviewing([GOOD], { turns: [reply("next turn")] });
+      const spy = vi.spyOn(Registry.prototype, "read").mockRejectedValueOnce(new Error("disk gone\u001b[31m"));
+      onTestFinished(() => spy.mockRestore());
+      await press(app, "\r");
+      await said(app, "disk gone\\u001b[31m");
+      const shown = bare(app.lastFrame()!);
+      const saved = shown.indexOf(bare(`Saved ${real(home, "deploy-check")}; type /deploy-check to run it.`));
+      expect(saved).toBeGreaterThan(-1);
+      expect(shown.indexOf(bare("disk gone\\u001b[31m"))).toBeGreaterThan(saved);
+      expect(app.lastFrame()).not.toContain("disk gone\u001b[31m");
+      expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(GOOD);
+      await type(app, "go");
+      await until(app, "next turn");
+    });
+
+  it("says any other error escaped, and goes on", async () => {
+    const { app } = await reviewing([GOOD], { turns: [reply("next turn")], newSkill: false });
+    // Only the review's look-up of the draft's name breaks; the window's own, of a typed command, works.
+    const original = Registry.prototype.lookup;
+    const spy = vi.spyOn(Registry.prototype, "lookup").mockImplementation(function (this: Registry, n: string) {
+      if (n === "deploy-check") throw new Error("lookup broke\u001b[31m");
+      return original.call(this, n);
+    });
+    onTestFinished(() => spy.mockRestore());
+    await type(app, "/new-skill deploys");
+    await said(app, "lookup broke\\u001b[31m");
+    expect(app.lastFrame()).not.toContain("lookup broke\u001b[31m");
+    expect(app.lastFrame()).not.toContain(QUESTION);
+    await type(app, "go");
+    await until(app, "next turn");
+  });
+
+  // The user's choice at step 25's review ("Show warnings"): a line the read after a save gives that it did not
+  // before is shown grey, as at launch.
+  it("shows the registry's line for a skill saved under a built-in command's name, and the plain saved line",
+    async () => {
+      const named = GOOD.replace('name: "deploy-check"', 'name: "clear"');
+      const { app, home } = await reviewing([named]);
+      await press(app, "\r");
+      const file = real(home, "clear");
+      await said(app, `Saved ${file}.`);
+      const line = `The skill "clear" in ${path.dirname(file)} has the name of the built-in command /clear: typing ` +
+        "/clear runs the command, and the model can still use the skill.";
+      await said(app, line);
+      expect(bare(app.lastFrame()!)).not.toContain(bare("type /clear to run it"));
+      expect(bare(app.lastFrame()!).indexOf(bare(line))).toBeGreaterThan(bare(app.lastFrame()!).indexOf(bare("Saved")));
+      expect(readFileSync(skillFile(home, "clear"), "utf8")).toBe(named);
+    });
 
   it("reviews the draft an offer's yes asked for", async () => {
     const { app, home, bus } = await reviewing([GOOD], { offers: true, newSkill: false });

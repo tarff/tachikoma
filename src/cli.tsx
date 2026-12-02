@@ -1237,6 +1237,9 @@ if (parsed.print !== undefined) {
       skills: {
         find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed,
         lookup: (n) => registry.lookup(n), kept: registry.kept, read: () => registry.read(),
+        get lines() {
+          return registry.lines; // the last read's, which each read replaces
+        },
       },
       // Memory's closing as the window is left (8d plan, step 27; Q16): the lesson requests cancelled, the saver's
       // last chance, then the hub left.
