@@ -43,7 +43,7 @@ import type { Effort } from "../../src/providers/anthropic.js";
 import { fitted, LIMITS } from "../../src/providers/pictures.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
-import { Registry, SUPERPOWERS } from "../../src/skills/registry.js";
+import { Registry, SUPERPOWERS, TACHIKOMA } from "../../src/skills/registry.js";
 import { sessionStart } from "../../src/skills/start.js";
 import { DEFAULT_TIMEOUT, shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
@@ -9117,8 +9117,9 @@ describe("Session, using-superpowers at session start", { timeout: 15_000 }, () 
     expect(given(lead.seen[0]!)).toEqual([]);
   });
 
-  // Q13: the setting off sends nothing, and the skill tool still lists the 15 built-in skills.
-  it("sends no text with the superpowers setting false, the 15 skills still listed", async () => {
+  // Q13: the setting off sends nothing, and the skill tool lists the 19 built-in skills, the superpowers copy's 15 and
+  // Tachikoma's four, with the setting off or on.
+  it("sends no text with the superpowers setting false, the 19 built-in skills listed with it off or on", async () => {
     const dir = tempDir("tachi-start-");
     const registry = await Registry.open({ home: path.join(dir, "home"), root: path.join(dir, "proj"), commands: [] });
     const where = { platform: "linux", where: "host", gitBash: () => null } as const;
@@ -9126,15 +9127,19 @@ describe("Session, using-superpowers at session start", { timeout: 15_000 }, () 
       registry, uses: new Map(), active: new Set(), takeAway: () => {}, note: () => {},
       context: () => { throw new Error("not used"); },
     });
-    const off = sessionStart({ superpowers: false, registry, ...where });
-    const { session, lead } = await launched({ superpowers: off, skills });
-    session.start("startup");
-    await session.send("go");
-    expect(lead.seen[0]!.at(-1)!.parts).toEqual([typedPart("go")]);
-    const listed = lead.tools[0]!.find((t) => t.name === "skill")!.description;
-    const names = readdirSync(SUPERPOWERS, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
-    expect(names).toHaveLength(15);
-    for (const name of names) expect(listed, name).toContain(name);
+    const folders = (at: string) =>
+      readdirSync(at, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+    const names = [...folders(SUPERPOWERS), ...folders(TACHIKOMA)];
+    expect(names).toHaveLength(19);
+    for (const setting of [false, true]) {
+      const superpowers = sessionStart({ superpowers: setting, registry, ...where });
+      const { session, lead } = await launched({ superpowers, skills });
+      session.start("startup");
+      await session.send("go");
+      if (!setting) expect(lead.seen[0]!.at(-1)!.parts).toEqual([typedPart("go")]);
+      const listed = lead.tools[0]!.find((t) => t.name === "skill")!.description;
+      for (const name of names) expect(listed, `${setting} ${name}`).toContain(`\n- ${name}`);
+    }
   });
 
   it("gives a user's own using-superpowers in place of the built-in, with the built-in tool map", async () => {

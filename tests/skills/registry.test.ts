@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { mkdir, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { Registry } from "../../src/skills/registry.js";
+import { Registry, TACHIKOMA } from "../../src/skills/registry.js";
 import { tempDir } from "../helpers.js";
 
 // The one registry of skills (release 10 plan, step 5): the three places, which skill wins a name (the design, "Two
@@ -239,14 +239,16 @@ describe("Registry", () => {
     expect(r.lookup("fresh")?.description).toBe("new");
   });
 
-  it("loads the 15 skills of the real superpowers copy with no warning", async () => {
+  it("loads the 19 built-in skills, the superpowers copy's 15 and Tachikoma's four, with no warning", async () => {
     const dir = tempDir("tachi-registry-");
     await mkdir(path.join(dir, "home"));
     await mkdir(path.join(dir, "proj"));
     const r = await Registry.open({ home: path.join(dir, "home"), root: path.join(dir, "proj"), commands: COMMANDS });
     expect(r.lines).toEqual([]);
-    expect(r.skills).toHaveLength(15);
+    expect(r.skills).toHaveLength(19);
     expect(r.skills.every((s) => s.source === "builtin" && s.description !== "")).toBe(true);
+    for (const name of ["memory-and-lessons", "reviewing-sandbox-work", "engineering-rules", "delegating"])
+      expect(r.lookup(name)?.folder, name).toBe(path.join(TACHIKOMA, name));
     expect(r.lookup("superpowers:using-superpowers")?.name).toBe("using-superpowers");
   });
 });

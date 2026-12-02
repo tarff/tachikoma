@@ -10,8 +10,10 @@ import { walk } from "./walk.js";
 // The one registry of skills for the process (release 10 plan, step 5): it reads the three places (the design, "Where
 // skills are read from") and answers every later question about them. Nothing else reads a skills folder.
 
-// The built-in skills, found from the package root as src/memory/paths.ts finds its shipped file.
+// The superpowers copy's built-in skills, found from the package root as src/memory/paths.ts finds its shipped file.
 export const SUPERPOWERS = fileURLToPath(new URL("../../skills/superpowers", import.meta.url));
+// Tachikoma's own four (release 10 plan, step 21b), found the same way.
+export const TACHIKOMA = fileURLToPath(new URL("../../skills/tachikoma", import.meta.url));
 
 const SKILLS = "skills";
 // superpowers' own hook and its skills name each other `superpowers:<name>`, so that spelling finds whatever is listed
@@ -98,7 +100,7 @@ export class Registry {
   async read(): Promise<void> {
     const lines: string[] = [];
     const builtIn: Skill[] = [];
-    for (const dir of this.places.builtIn ?? [SUPERPOWERS]) {
+    for (const dir of this.places.builtIn ?? [SUPERPOWERS, TACHIKOMA]) {
       const r = await readPlace(dir, "builtin");
       builtIn.push(...r.skills);
       lines.push(...r.lines);
