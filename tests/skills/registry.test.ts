@@ -1,8 +1,8 @@
 import { existsSync, realpathSync } from "node:fs";
-import { mkdir, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { Registry, TACHIKOMA } from "../../src/skills/registry.js";
+import { Registry, SUPERPOWERS, TACHIKOMA } from "../../src/skills/registry.js";
 import { tempDir } from "../helpers.js";
 
 // The one registry of skills (release 10 plan, step 5): the three places, which skill wins a name (the design, "Two
@@ -250,5 +250,33 @@ describe("Registry", () => {
     for (const name of ["memory-and-lessons", "reviewing-sandbox-work", "engineering-rules", "delegating"])
       expect(r.lookup(name)?.folder, name).toBe(path.join(TACHIKOMA, name));
     expect(r.lookup("superpowers:using-superpowers")?.name).toBe("using-superpowers");
+  });
+
+  // The step 21b review (the user's choice): `superpowers:` takes only a name the superpowers copy itself has, and then
+  // finds whatever is listed under it (Q4), so not Tachikoma's own skills nor a user's skill of another name.
+  it("takes superpowers:<name> only for a name the superpowers copy has, in lookup and in find", async () => {
+    const dir = tempDir("tachi-registry-");
+    const home = path.join(dir, "home");
+    await mkdir(path.join(dir, "proj"));
+    for (const name of ["brainstorming", "mine"]) {
+      const folder = path.join(home, ".tachikoma", "skills", name);
+      await mkdir(folder, { recursive: true });
+      await writeFile(path.join(folder, "SKILL.md"), `---\ndescription: the user's ${name}\n---\nx\n`);
+    }
+    const open = () => Registry.open({ home, root: path.join(dir, "proj"), commands: COMMANDS });
+    let r = await open();
+    expect(r.lookup("mine")?.description).toBe("the user's mine");
+    expect(r.lookup("brainstorming")?.description).toBe("the user's brainstorming");
+    for (const spelling of ["superpowers:delegating", "superpowers:engineering-rules", "superpowers:mine"]) {
+      expect(r.lookup(spelling), spelling).toBeUndefined();
+      expect(r.find(spelling), spelling).toBeUndefined();
+      expect(r.find(spelling.toUpperCase()), spelling).toBeUndefined();
+    }
+    expect(r.lookup("superpowers:brainstorming")?.description).toBe("the user's brainstorming");
+    expect(r.find("SuperPowers:BrainStorming")?.description).toBe("the user's brainstorming");
+    await rm(path.join(home, ".tachikoma", "skills", "brainstorming"), { recursive: true });
+    r = await open();
+    expect(r.lookup("superpowers:brainstorming")?.folder).toBe(path.join(SUPERPOWERS, "brainstorming"));
+    expect(r.find("SuperPowers:BrainStorming")?.folder).toBe(path.join(SUPERPOWERS, "brainstorming"));
   });
 });

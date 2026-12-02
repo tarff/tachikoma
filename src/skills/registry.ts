@@ -17,13 +17,14 @@ export const TACHIKOMA = fileURLToPath(new URL("../../skills/tachikoma", import.
 
 const SKILLS = "skills";
 // superpowers' own hook and its skills name each other `superpowers:<name>`, so that spelling finds whatever is listed
-// under the bare name (plan Q4, the user's answer on 2026-12-02).
+// under the bare name (plan Q4, the user's answer on 2026-12-02), but only a name the superpowers copy itself has (the
+// step 21b review, the user's choice).
 const PREFIX = "superpowers:";
 const NO_LINKS = "Tachikoma does not follow links in skills folders";
 
 // `home` and `root` (the project folder on the host, never the box's /work) are the caller's, never read from the
 // environment here. `commands`: the built-in commands as typed, such as `/clear` (Q18 (a)). `builtIn`: the folders of
-// built-in skills.
+// built-in skills, the superpowers copy's first.
 export interface Places {
   home: string;
   root: string;
@@ -84,6 +85,8 @@ export class Registry {
   lines: string[] = [];
   private by = new Map<string, Skill>();
   private commandNamed = new Set<Skill>();
+  // The names and folder names the superpowers copy has: the only ones `superpowers:` takes.
+  private superpowers = new Set<string>();
 
   private constructor(
     private readonly places: Places,
@@ -100,10 +103,12 @@ export class Registry {
   async read(): Promise<void> {
     const lines: string[] = [];
     const builtIn: Skill[] = [];
-    for (const dir of this.places.builtIn ?? [SUPERPOWERS, TACHIKOMA]) {
+    const ours = new Set<string>();
+    for (const [i, dir] of (this.places.builtIn ?? [SUPERPOWERS, TACHIKOMA]).entries()) {
       const r = await readPlace(dir, "builtin");
       builtIn.push(...r.skills);
       lines.push(...r.lines);
+      if (i === 0) for (const s of r.skills) for (const n of [s.name, s.alias]) if (n !== undefined) ours.add(n);
     }
     const user = await readKept(this.kept.user, path.join(this.places.home, SETTINGS_DIR, SKILLS), "userSettings");
     const project = await readKept(this.kept.project, path.join(this.places.root, SETTINGS_DIR, SKILLS), "projectSettings");
@@ -138,12 +143,14 @@ export class Registry {
     for (const s of listed) if (s.alias !== undefined && !this.by.has(s.alias)) this.by.set(s.alias, s);
     this.skills = listed;
     this.lines = lines;
+    this.superpowers = ours;
   }
 
-  // The skill a spelling names: its listed name, its folder's name, or `superpowers:` and either.
+  // The skill a spelling names: its listed name, its folder's name, or `superpowers:` and either when the superpowers
+  // copy has that name.
   lookup(spelling: string): Skill | undefined {
     const bare = spelling.startsWith(PREFIX) ? spelling.slice(PREFIX.length) : undefined;
-    return this.by.get(spelling) ?? (bare !== undefined && !bare.includes(":") ? this.by.get(bare) : undefined);
+    return this.by.get(spelling) ?? (bare !== undefined && this.superpowers.has(bare) ? this.by.get(bare) : undefined);
   }
 
   // The skill a typed `/word` names, its letter case ignored (release 10 plan, step 15's review, the user's choice):
@@ -157,7 +164,8 @@ export class Registry {
       [...this.by].find(([name, s]) => this.typable(s) && name.toLowerCase() === word)?.[1];
     const lower = spelling.toLowerCase();
     const bare = lower.startsWith(PREFIX) ? lower.slice(PREFIX.length) : undefined;
-    return any(lower) ?? (bare !== undefined && !bare.includes(":") ? any(bare) : undefined);
+    const ours = bare !== undefined && [...this.superpowers].some((n) => n.toLowerCase() === bare);
+    return any(lower) ?? (bare !== undefined && ours ? any(bare) : undefined);
   }
 
   // A skill the user may type: one they may run whose name no built-in command has.
