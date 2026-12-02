@@ -20,7 +20,8 @@ export interface ErrorEvent {
   sent?: true;
 }
 
-// How a tool call ended. "declined": the user said no, or the mode refused it. "cancelled": the turn
+// How a tool call ended. "declined": the user said no, the mode refused it, or a skill's disallowed-tools took the tool
+// away (release 10 plan, step 11). "cancelled": the turn
 // was stopped (Esc or Ctrl-C) while the call ran, waited at its question, or had not started.
 export type ToolOutcome = "ok" | "failed" | "declined" | "cancelled";
 

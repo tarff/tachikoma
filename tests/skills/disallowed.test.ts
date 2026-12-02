@@ -41,6 +41,14 @@ describe("toolsTaken", () => {
     expect(toolsTaken("deploy", ["mcp__docs__*", "memory_*", "*"])).toEqual({ names: ["mcp__docs__*", "memory_*", "*"], lines: [] });
   });
 
+  // Step 11's second review: a pattern on a name ending in `*` names every tool it takes, not one.
+  it("takes every tool a name ending in * starts for a pattern on it, with a line saying so", () => {
+    expect(toolsTaken("deploy", ["mcp__docs__*(x)"])).toEqual({
+      names: ["mcp__docs__*"],
+      lines: ['/deploy takes every mcp__docs__* tool away for "mcp__docs__*(x)": Tachikoma cannot take away part of a tool.'],
+    });
+  });
+
   it("warns of a * that starts no tool Tachikoma knows, or stands anywhere but at the end, and takes nothing for it", () => {
     expect(toolsTaken("deploy", ["Web*", "Bash*", "mcp__*__lookup", "mem*ory_save"])).toEqual({
       names: [],

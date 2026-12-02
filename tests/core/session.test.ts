@@ -7933,6 +7933,41 @@ describe("Session, tools a skill takes away", () => {
     expect(outputs(session.messages[4]!)).toEqual([forTurn("mcp__docs__lookup"), "found"]);
   });
 
+  // Step 11's second review, the user's choices: a tool in both sets gets the session's words; a refusal is no error and
+  // looks up no lessons, as a tool that does not exist does.
+  it("refuses a tool taken away both for the turn and for the session in the session's words", async () => {
+    let session!: Session;
+    const skill = defineTool("skill", "Runs a skill", z.object({ skill: z.string() }), async () => (session.takeAway(["echo"]), "the skill's text"));
+    const lead = new Offers("a", [callTool("c1", "skill", { skill: "deploy" }), callTool("c2", "echo", { text: "x" }), reply("done")]);
+    session = new Session({ lead, tools: [skill, echo], system: "t", ctx: await tempContext(), bus: new Bus(), takenAway: ["echo"] });
+    await session.send("go");
+    expect(outputs(session.messages[4]!)).toEqual([forSession("echo")]);
+  });
+
+  it("reports no error and looks up no lessons for a call to a tool taken away", async () => {
+    const searched: string[] = [];
+    const palace = { search: async (query: string) => (searched.push(query), { is: "found" as const, hits: [] }) } as unknown as Palace;
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    let session!: Session;
+    const skill = defineTool("skill", "Runs a skill", z.object({ skill: z.string() }), async () => (session.takeAway(["boom"]), "the skill's text"));
+    const lead = new Offers("a", [
+      callTool("c1", "skill", { skill: "deploy" }),
+      calls(["c2", "boom", {}], ["c3", "echo", { text: "x" }], ["c4", "nope", {}]),
+      reply("done"),
+    ]);
+    session = new Session({
+      lead, tools: [skill, echo, boom], system: "t", ctx: await tempContext(), bus, takenAway: ["echo"],
+      lessons: { memory: { on: () => true, palace }, timeout: 10_000 },
+    });
+    await session.send("go");
+    expect(outputs(session.messages[4]!)).toEqual([forTurn("boom"), forSession("echo"), "Unknown tool: nope"]);
+    // Only the tool that does not exist is an error with a lessons lookup.
+    expect(errors.map((e) => e.message)).toEqual(["Unknown tool: nope"]);
+    expect(searched).toHaveLength(1);
+    expect(searched[0]).toContain("nope");
+  });
+
   it("takes a set given for the whole session away from every request of every turn, an MCP server's tools included", async () => {
     const lead = new Offers("a", [
       callTool("c1", "echo", { text: "x" }),
