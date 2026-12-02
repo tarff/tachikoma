@@ -424,6 +424,20 @@ describe("the check before any save is offered", () => {
     expect(problem(front('name: "a"\ndescription: [x]'))).toBe(`${SAID} its "description" field is not text.`);
     expect(problem(front('name: "a"\ndescription: " "'))).toBe(`${SAID} its "description" field is empty.`);
   });
+
+  // Step 25's review (the user's choice): a restriction of the wrong kind, for which the loader would skip the skill.
+  it("says what is wrong with a restriction of the wrong kind, and passes one of the right kind", () => {
+    const restricted = (field: string, want: string) =>
+      `${SAID} its "${field}" field is not ${want}, and a skill is not loaded without its restrictions.`;
+    expect(problem(front('name: "a"\ndescription: "x"\ndisable-model-invocation: "maybe"'))).toBe(
+      restricted("disable-model-invocation", "true or false"));
+    expect(problem(front('name: "a"\ndescription: "x"\ndisallowed-tools: 3'))).toBe(
+      restricted("disallowed-tools", "text or a list of text"));
+    expect(checked(front('name: "a"\ndescription: "x"\ndisable-model-invocation: "true"\ndisallowed-tools: [Bash]')))
+      .toEqual({ name: "a", description: "x" });
+    expect(checked(front('name: "a"\ndescription: "x"\nuser-invocable: "maybe"')))
+      .toEqual({ name: "a", description: "x" });
+  });
 });
 
 // Wait until `check` holds.

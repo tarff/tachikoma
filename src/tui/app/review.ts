@@ -10,7 +10,7 @@ import type { Kept } from "../../skills/registry.js";
 import { look, write } from "../../skills/save.js";
 import type { Fns } from "../App.js";
 import type { Line } from "../describe.js";
-import { gray, NAMES } from "./constants.js";
+import { gray } from "./constants.js";
 import type { UI } from "./state.js";
 
 // The review of a skill's draft (release 10 plan, step 25; the design's "The user's review"): the draft shown whole,
@@ -132,24 +132,22 @@ export const review = (ui: UI, fns: Fns) => {
     return why === "link" ? W.link(file) : W.other(file);
   };
 
-  // How the skill just saved will be typed, worked out before the skills are read again, by the registry's own rules:
-  // `project:name` for a project skill whose name a built-in or user skill has; none when it cannot be typed, as its
-  // name is a built-in command's (registry.ts, Q18 (a)) or its frontmatter says `user-invocable: false`.
-  const typedAs = (place: Place, name: string, draft: string) => {
-    const there = ui.skills!.lookup(name);
-    const taken = there !== undefined && there.name === name && there.source !== "projectSettings";
-    if (NAMES.some((c) => c.toLowerCase() === `/${name}`) || readFrontmatter(draft).fields.userInvocable === false) {
-      return undefined;
-    }
-    return place === "project" && taken ? `project:${name}` : name;
-  };
+  // How the skill saved in `folder` is typed, as the read just made lists it: under its name, or `project:name`, when
+  // that name is this very folder's skill and the user may type it; none otherwise, as for a skill named like a
+  // built-in command or one the read skipped (step 25's second review, the user's choice).
+  const typedAs = (folder: string, name: string) =>
+    [name, `project:${name}`].find((n) => {
+      const s = ui.skills!.lookup(n);
+      return s !== undefined && s.name === n && s.folder === folder && ui.skills!.find(n) === s;
+    });
 
   // A save to `place`: the look, then for a name already there the question, then the write. Undefined once saved:
-  // the saved line at once, then the skills read again so the `/` menu, a typed `/name` and the model's list have it,
-  // and any line that read gives that the last did not, grey as at launch (step 25's review, the user's choice: "Show
-  // warnings"); a read that fails says its own red line after the saved one. Otherwise the draft to come back to the
-  // choices with, renamed when it was. An error from the look or the write (a folder removed meanwhile, one that cannot
-  // be written) says its line, as a refusal and a change do.
+  // the skills read again, so the `/` menu, a typed `/name` and the model's list have it, then the saved line, naming
+  // `/name` only when that read lists the file under it, then any line that read gives that the last did not, grey
+  // as at launch (step 25's review, the user's choice: "Show warnings"); a read that fails gives the plain saved line,
+  // then its own red line. Otherwise the draft to come back to the choices with, renamed when it was. An error from
+  // the look or the write (a folder removed meanwhile, one that cannot be written) says its line, as a refusal and a
+  // change do.
   const save = async (signal: AbortSignal, place: Place, first: string): Promise<string | undefined> => {
     const skills = ui.skills!;
     const kept = skills.kept[place];
@@ -179,16 +177,16 @@ export const review = (ui: UI, fns: Fns) => {
       const written = await write(found).catch((err: unknown) => ({ error: err }));
       if ("error" in written) return failed(written.error);
       if (written.kind === "changed") return stopped(W.changed(file));
-      fns.say(gray(W.saved(file, typedAs(place, found.name, draft))));
       const before = new Set(skills.lines);
       try {
         await skills.read();
       } catch (err) {
-        fns.say(red(visible(errorText(err))));
+        fns.say(gray(W.saved(file)), red(visible(errorText(err))));
         return undefined;
       }
+      const folder = path.join(found.passed[0]!.path, ...found.below.slice(0, -1));
       const fresh = skills.lines.filter((l) => !before.has(l));
-      if (fresh.length) fns.say(...fresh.map(gray));
+      fns.say(gray(W.saved(file, typedAs(folder, found.name))), ...fresh.map(gray));
       return undefined;
     }
   };

@@ -3,6 +3,7 @@ import { visible } from "../core/permissions.js";
 import { type Session, truncate } from "../core/session.js";
 import { errorText, type Message, type Turn } from "../core/types.js";
 import { readFrontmatter } from "./frontmatter.js";
+import { RESTRICTIONS } from "./load.js";
 import { type Kept, type Offer, offerRequest } from "./offer.js";
 
 // The draft of a skill (release 10 plan, step 23; the design's "The draft" and "/new-skill"): one request to the lead
@@ -80,13 +81,16 @@ const WRONG = {
     `its name "${visible(name)}" is not 1 to 64 characters of lowercase letters a to z, digits 0 to 9 and hyphens, ` +
     "with no hyphen at the start or end and no two hyphens in a row",
   emptyDescription: 'its "description" field is empty',
+  restriction: (field: string, want: string) =>
+    `its "${field}" field is not ${want}, and a skill is not loaded without its restrictions`,
 };
 
 export type Checked = { name: string; description: string } | { problem: string };
 
 // The check before any save is offered: the draft read with step 5's reader, its frontmatter there and parsed, its
-// name text that passes the rules for saving, its description text that is not blank; the first thing wrong, when one
-// is.
+// name text that passes the rules for saving, its description text that is not blank, and no restriction of the wrong
+// kind, for which the loader would skip the skill (load.ts, skillFrom; step 25's review, the user's choice); the first
+// thing wrong, when one is.
 export function checked(draft: string): Checked {
   const f = readFrontmatter(draft);
   const wrong = (why: string) => ({ problem: `This draft cannot be saved: ${why}.` });
@@ -100,6 +104,8 @@ export function checked(draft: string): Checked {
   if (!savable(name)) return wrong(WRONG.name(name));
   if (description === undefined) return absent("description");
   if (!description.trim()) return wrong(WRONG.emptyDescription);
+  const restriction = f.ignored.find((i) => RESTRICTIONS.includes(i.field));
+  if (restriction) return wrong(WRONG.restriction(restriction.field, restriction.want));
   return { name, description };
 }
 

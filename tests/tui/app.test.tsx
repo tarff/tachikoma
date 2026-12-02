@@ -18488,6 +18488,10 @@ describe("App's /new-skill", { timeout: 30_000 }, () => {
       'This draft cannot be saved: its name "Deploy--Check" is not 1 to 64 characters'],
     ["no description", '---\nname: "deploy-check"\n---\nSteps.',
       'This draft cannot be saved: its frontmatter has no "description" field.'],
+    ["a restriction of the wrong kind",
+      '---\nname: "deploy-check"\ndescription: "d"\ndisable-model-invocation: "maybe"\n---\nSteps.',
+      'This draft cannot be saved: its "disable-model-invocation" field is not true or false, and a skill is not ' +
+      "loaded without its restrictions."],
   ])("shows a draft with %s, its line, and only the choices edit and drop (step 25)", async (_, draft, line) => {
     const lead = new DraftLead([reply("next turn")]);
     const { app } = await mount([], { lead, skills: { home: tempDir("tachi-skills-home-") } });
@@ -18910,7 +18914,8 @@ describe("App's review of a draft", { timeout: 30_000 }, () => {
       await press(app, "\r");
       await said(app, "disk gone\\u001b[31m");
       const shown = bare(app.lastFrame()!);
-      const saved = shown.indexOf(bare(`Saved ${real(home, "deploy-check")}; type /deploy-check to run it.`));
+      expect(shown).not.toContain(bare("type /deploy-check"));
+      const saved = shown.indexOf(bare(`Saved ${real(home, "deploy-check")}.`));
       expect(saved).toBeGreaterThan(-1);
       expect(shown.indexOf(bare("disk gone\\u001b[31m"))).toBeGreaterThan(saved);
       expect(app.lastFrame()).not.toContain("disk gone\u001b[31m");
@@ -18951,6 +18956,25 @@ describe("App's review of a draft", { timeout: 30_000 }, () => {
       expect(bare(app.lastFrame()!)).not.toContain(bare("type /clear to run it"));
       expect(bare(app.lastFrame()!).indexOf(bare(line))).toBeGreaterThan(bare(app.lastFrame()!).indexOf(bare("Saved")));
       expect(readFileSync(skillFile(home, "clear"), "utf8")).toBe(named);
+    });
+
+  // Step 25's second review (the user's choice): the saved line names /name only when the read lists this very file
+  // under it, so a skill the read skips gets the plain line, then the registry's line saying why.
+  it("says the plain saved line, then the registry's skip line, for a name a folder sorting first already has",
+    async () => {
+      const { app, home } = await reviewing([GOOD], {
+        made: (h) => put(skillFile(h, "aaa"), "---\nname: deploy-check\ndescription: d\n---\nFirst.\n"),
+      });
+      await press(app, "\r");
+      const file = real(home, "deploy-check");
+      await said(app, `Saved ${file}.`);
+      const line = `Skipped the skill in ${path.dirname(file)}: the name "deploy-check" is already used by the skill ` +
+        `in ${path.dirname(real(home, "aaa"))}.`;
+      await said(app, line);
+      const shown = bare(app.lastFrame()!);
+      expect(shown).not.toContain(bare("type /deploy-check"));
+      expect(shown.indexOf(bare(line))).toBeGreaterThan(shown.indexOf(bare(`Saved ${file}.`)));
+      expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(GOOD);
     });
 
   it("reviews the draft an offer's yes asked for", async () => {
