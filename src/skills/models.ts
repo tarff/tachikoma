@@ -1,0 +1,124 @@
+import { visible } from "../core/permissions.js";
+import { errorText, type Provider } from "../core/types.js";
+import type { Hooks } from "../hooks/hooks.js";
+import { type Effort, EFFORTS } from "../providers/anthropic.js";
+import { parseLead } from "../providers/registry.js";
+import { canonicalName, type LastReply, switchFields } from "../providers/switching.js";
+import type { Skill } from "./load.js";
+
+// A skill's `model` and `effort`, for the one turn the user types it in (release 10 plan, step 16; design, "`model` and
+// `effort`"; Q8, Q9, Q24). The shared path (invoke.ts) chooses the turn's model here, so the window and -p choose
+// alike.
+
+// Claude Code's short model names, as its model configuration page (code.claude.com/docs/en/model-config.md) gave them
+// for Anthropic's own API on 2026-12-02. Claude Code says the names move to newer models, so they are kept here, in one
+// place, with that date (plan Q8 (a); the IDs are the plan's).
+export const SHORT_NAMES: Record<string, string> = {
+  opus: "claude-opus-5-5",
+  sonnet: "claude-sonnet-5-5",
+  haiku: "claude-haiku-5-5",
+  fable: "claude-fable-5-2",
+};
+
+// The `provider:model` a skill's `model` names: `inherit` the lead's own, a short name or a full Claude model name
+// Anthropic's, `provider:model` as it is; undefined for a name in none of these forms.
+export function specOf(model: string, lead: string): string | undefined {
+  if (model === "inherit") return lead;
+  if (Object.hasOwn(SHORT_NAMES, model)) return `anthropic:${SHORT_NAMES[model]}`;
+  if (model.startsWith("claude-")) return `anthropic:${model}`;
+  try {
+    parseLead(model);
+    return model;
+  } catch {
+    return undefined;
+  }
+}
+
+// What choosing needs from the launch: the session's lead now, how a provider is made (cli.tsx's makeProvider, which
+// says when one is not set up), and the lead's last reply, for PreModelSwitch's prompt_cache_warm.
+export interface Choosing {
+  lead: Provider;
+  make: (spec: string) => Provider;
+  lastReply?: LastReply;
+}
+
+// `ask`: the caller's way to ask the user, a yes or no; none with -p.
+export interface TurnModelInput extends Choosing {
+  skill: Pick<Skill, "name" | "model" | "effort">;
+  hooks?: Pick<Hooks, "fire">;
+  ask?: (question: string) => Promise<boolean>;
+  signal?: AbortSignal;
+}
+
+const anthropic = (spec: string) => parseLead(spec).kind === "anthropic";
+
+// The turn's model, none when the turn stays on the lead as it is, and the lines for the user; undefined when the
+// user's stop came while the user or a PreModelSwitch hook was asked. A model of another provider than the lead's is
+// asked about first, the conversation being sent to it; one of the lead's own provider is not. PreModelSwitch fires for
+// either, with source "skill", and can stop it. The effort goes only to an Anthropic model, and never by changing the
+// lead's own provider object: a turn with an effort runs on one made for it, `inherit` included.
+export async function turnModel(i: TurnModelInput): Promise<{ model?: Provider; notes: string[] } | undefined> {
+  const { skill, lead } = i;
+  const notes: string[] = [];
+  const name = visible(skill.name);
+  const stays = (why: string) => ({ notes: [...notes, `/${name} stays on the lead: ${why}`] });
+  let effort: Effort | undefined;
+  if (skill.effort !== undefined) {
+    const levels = EFFORTS.join(", ");
+    if ((EFFORTS as string[]).includes(skill.effort)) effort = skill.effort as Effort;
+    else notes.push(`/${name}'s effort "${visible(skill.effort)}" is left out: it is not one of ${levels}.`);
+  }
+  if (skill.model === undefined && effort === undefined) return { notes };
+  const spec = specOf(skill.model ?? "inherit", lead.id);
+  if (spec === undefined) return stays(`Tachikoma does not know the model "${visible(skill.model!)}".`);
+  const shown = visible(spec);
+  if (effort !== undefined && !anthropic(spec)) {
+    notes.push(`/${name}'s effort is left out: ${shown} is not an Anthropic model.`);
+    effort = undefined;
+  }
+  if (spec === lead.id && effort === undefined) return { notes };
+  let model: Provider;
+  try {
+    model = i.make(spec);
+  } catch (err) {
+    return stays(`${shown} is not set up (${visible(errorText(err))}).`);
+  }
+  // The effort in force, the lead's when it is Anthropic's (as /lead's new lead takes it), else the launch's that make
+  // gave.
+  if (effort !== undefined) model.setEffort?.(effort);
+  else if (anthropic(spec) && anthropic(lead.id)) model.setEffort?.(lead.effort);
+  if (spec === lead.id) return { model, notes };
+  const stopped = () => i.signal?.aborted;
+  if (parseLead(spec).kind !== parseLead(lead.id).kind) {
+    if (!i.ask) return stays(`with -p there is no one to ask before this conversation is sent to ${shown}.`);
+    const yes = await i.ask(`This skill runs on \`${shown}\`, which will be sent this conversation. Go ahead`);
+    if (stopped()) return undefined;
+    if (!yes) return stays(`you said no to ${shown}.`);
+  }
+  if (i.hooks) {
+    const match = canonicalName(spec);
+    const fields = switchFields({
+      from: lead.id, to: spec, source: "skill", requested: null, contextTokens: null, lastReply: i.lastReply,
+    });
+    let c;
+    try {
+      const opts = { ...(match === undefined ? { every: true } : { match }), ...(i.signal && { signal: i.signal }) };
+      c = await i.hooks.fire("PreModelSwitch", fields, opts);
+    } catch (err) {
+      if (stopped()) return undefined;
+      throw err;
+    }
+    if (stopped()) return undefined;
+    // As /lead's line gives the reason: a full stop after it unless it ends in one, or in ! or ? (queue.ts).
+    const reason = c.reason ? `: ${visible(c.reason)}${/[.!?]$/.test(c.reason) ? "" : "."}` : ".";
+    if (c.decision === "deny" || (c.decision === "ask" && !i.ask)) {
+      return stays(`the switch to ${shown} was stopped by a hook${reason}`);
+    }
+    if (c.decision === "ask") {
+      const yes = await i.ask!(`A hook asks${reason} Switch to ${shown}`);
+      if (stopped()) return undefined;
+      if (!yes) return stays(`you said no to ${shown}.`);
+    }
+  }
+  return { model, notes };
+}

@@ -815,6 +815,8 @@ const skill = skillTool({
     cwd: where.root,
     where: box ? "box" : "host",
     timeout: DEFAULT_TIMEOUT,
+    // A typed skill's model for its turn (release 10 plan, step 16): the lead now, made as /lead makes one.
+    models: { lead: session.lead, lastReply: session.lastReply, make: makeProvider },
   }),
   takeAway: (names) => session.takeAway(names),
   note: (line) => bus.emit("note", line),

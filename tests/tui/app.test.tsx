@@ -331,6 +331,12 @@ async function mount(
     context: () => ({
       sessionId: session.id, projectDir: ctx.root, effort: "", gate, ...(hooks ? { hooks } : {}),
       executor: ctx.executor, cwd: ctx.root, where: "host", timeout: DEFAULT_TIMEOUT,
+      // A typed skill's model, made as /lead makes one here (release 10 plan, step 16).
+      models: {
+        lead: session.lead,
+        lastReply: session.lastReply,
+        make: (spec: string) => opts.makeLead?.(spec) ?? opts.newLead ?? new FakeProvider("b", []),
+      },
     }),
     takeAway: (names) => session.takeAway(names),
     note: (line) => bus.emit("note", line),
@@ -17897,5 +17903,53 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
     await until(app, REWIND_WORDS.rewoundConversation(2));
     expect(app.lastFrame()).toMatch(/^\u203a \/alpha the plan$/m);
     expect(session.messages.flatMap(texts)).toEqual(["one", "One."]);
+  });
+
+  // Step 16: a typed skill's model of another provider is asked about first, in the design's words, the window adding
+  // its "? [y/n]"; a stop at the question gives the words back.
+  describe("model", () => {
+    const QUESTION = "This skill runs on `other:x`, which will be sent this conversation. Go ahead? [y/n]";
+    const other = (turns: Turn[]) => Object.assign(new FakeProvider("x", turns), { id: "other:x" });
+
+    it("asks before a typed skill's model of another provider, runs the turn there on y, and the next on the lead",
+      async () => {
+        const lead = new FakeProvider("a", [reply("from a")]);
+        const x = other([reply("from x")]);
+        const h = home((d) => skill(d, "alpha", "model: other:x\n", "alpha $ARGUMENTS"));
+        const { app, session } = await mount([], { lead, makeLead: () => x, skills: { home: h } });
+        await type(app, "/alpha now");
+        await until(app, QUESTION);
+        await press(app, "y");
+        await until(app, "from x");
+        expect([x.seen.length, lead.seen.length, session.lead]).toEqual([1, 0, lead]);
+        await type(app, "more");
+        await until(app, "from a");
+        expect([x.seen.length, lead.seen.length, session.lead]).toEqual([1, 1, lead]);
+      });
+
+    it("keeps the lead on n, saying so", async () => {
+      const lead = new FakeProvider("a", [reply("from a")]);
+      const x = other([reply("from x")]);
+      const h = home((d) => skill(d, "alpha", "model: other:x\n", "alpha $ARGUMENTS"));
+      const { app } = await mount([], { lead, makeLead: () => x, skills: { home: h } });
+      await type(app, "/alpha now");
+      await until(app, QUESTION);
+      await press(app, "n");
+      await until(app, "from a");
+      await waitFor(() => shown(app, "/alpha stays on the lead: you said no to other:x."));
+      expect([x.seen.length, lead.seen.length]).toEqual([0, 1]);
+    });
+
+    it("gives the words back at Ctrl-C on the question, sending nothing", async () => {
+      const lead = new FakeProvider("a", [reply("never")]);
+      const x = other([reply("never")]);
+      const h = home((d) => skill(d, "alpha", "model: other:x\n", "alpha $ARGUMENTS"));
+      const { app, session } = await mount([], { lead, makeLead: () => x, skills: { home: h } });
+      await type(app, "/alpha now");
+      await until(app, QUESTION);
+      await press(app, "\u0003"); // Ctrl-C
+      await waitFor(() => /^\u203a \/alpha now$/m.test(app.lastFrame()!));
+      expect([x.seen, lead.seen, session.messages]).toEqual([[], [], []]);
+    });
   });
 });

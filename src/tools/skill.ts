@@ -29,7 +29,7 @@ export interface SkillToolOptions {
   registry: Pick<Registry, "model" | "lookup" | "kept">;
   uses: Map<string, number>;
   active: Set<string>;
-  context: () => Omit<Invoking, "skill" | "args" | "invokedBy" | "signal">;
+  context: () => Omit<Invoking, "skill" | "args" | "invokedBy" | "signal" | "ask">;
   takeAway: (names: readonly string[]) => void;
   note: (line: string) => void;
 }
@@ -40,11 +40,12 @@ export interface SkillToolOptions {
 // matches join `active` (step 14; skills/paths.ts), `rel` the file's path from the project's root.
 // `typed`: a skill the user typed as `/name args` (release 10 plan, step 15), whatever its spelling, the caller having
 // found it one the user may type: its UserPromptExpansion fields (A2; the checks' answer 3), and its run through the
-// shared path as the user's, one use counted when it runs. The session fires the event, then runs it.
+// shared path as the user's, one use counted when it runs. The session fires the event, then runs it. `ask`: the
+// window's way to ask the user, for the question before a model of another provider (step 16); none with -p.
 export interface SkillTool extends Tool {
   listed(window: number | null, tokens: (chars: number) => number | null): { spec: ToolSpec; over?: string };
   switchOn(rel: string): void;
-  typed(skill: Skill, args: string): TypedSkill;
+  typed(skill: Skill, args: string, ask?: (question: string) => Promise<boolean>): TypedSkill;
 }
 
 export function skillTool(o: SkillToolOptions): SkillTool {
@@ -85,7 +86,7 @@ export function skillTool(o: SkillToolOptions): SkillTool {
     return { spec: { ...tool.spec, description: DESCRIPTION + l.text }, ...(l.over !== undefined && { over: l.over }) };
   };
   const switched = (rel: string) => switchOn(o.registry, o.active, rel);
-  const typed = (skill: Skill, args: string): TypedSkill => ({
+  const typed = (skill: Skill, args: string, ask?: (question: string) => Promise<boolean>): TypedSkill => ({
     fields: {
       expansion_type: "slash_command",
       command_name: skill.name,
@@ -93,7 +94,8 @@ export function skillTool(o: SkillToolOptions): SkillTool {
       command_source: skill.source,
     },
     run: async (signal) => {
-      const r = await invoke({ ...o.context(), skill, args, invokedBy: "user", ...(signal && { signal }) });
+      const asking = ask && { ask };
+      const r = await invoke({ ...o.context(), skill, args, invokedBy: "user", ...asking, ...(signal && { signal }) });
       if (!("refused" in r)) o.uses.set(skill.name, (o.uses.get(skill.name) ?? 0) + 1);
       return r;
     },

@@ -4,7 +4,8 @@ import { parseLead } from "./registry.js";
 // What a lead switch is described by, written once for PreModelSwitch and PostModelSwitch alike (release 8e plan, step
 // 12; design, "Switching the lead model"; Q20). Plain functions, handed what they need: none reads the window's state.
 
-export type SwitchSource = "command" | "picker" | "resume";
+// "skill": a skill's model for its turn, a value of Tachikoma's own (release 10 plan, step 16; the checks' answer 2).
+export type SwitchSource = "command" | "picker" | "resume" | "skill";
 // When the lead's last conversation request got its reply, and which lead that was (Session.lastReply).
 export interface LastReply {
   lead: string;

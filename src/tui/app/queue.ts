@@ -294,8 +294,11 @@ export const queue = (ui: UI, fns: Fns) => {
             return null;
           };
           // A typed skill, its arguments the rest of the line, run by the session once UserPromptSubmit and
-          // UserPromptExpansion have let it through (release 10 plan, step 15).
-          const typed = skill && ui.skills!.typed(skill, text.slice(first.length).trim());
+          // UserPromptExpansion have let it through (release 10 plan, step 15), the window's question its way to ask
+          // before its model of another provider is sent the conversation (step 16).
+          const ask = (question: string) =>
+            ui.asking.current?.(question, undefined, undefined, true) ?? Promise.resolve(false);
+          const typed = skill && ui.skills!.typed(skill, text.slice(first.length).trim(), ask);
           // The turn's end, whatever came back, starts the idle wait (idle, above).
           const ended = await ui.session.send(read.parts, signal, ui.mcp ? got : undefined, sent, typed).finally(idle);
           if (ended && "unsupplied" in ended) {

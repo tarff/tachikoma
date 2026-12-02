@@ -39,6 +39,7 @@ import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { type Ran, runHook } from "../../src/hooks/run.js";
 import type { Offered } from "../../src/mcp/servers.js";
 import type { McpTools } from "../../src/mcp/tools.js";
+import type { Effort } from "../../src/providers/anthropic.js";
 import { fitted, LIMITS } from "../../src/providers/pictures.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
@@ -8371,8 +8372,12 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
   type Says = { event: Event; stdout: string; code?: number; wait?: number };
   // The skill tool as the launch makes it, each command ending at once with `out of <command>`, exit code 1 when
   // `o.fails`, every command allowed unless `o.no`; hooks at `o.says`, each matching every command; `o.recall`, the
-  // note from memory.
-  async function setup(o: { says?: Says[]; turns: Turn[]; no?: boolean; fails?: boolean; recall?: SessionRecall }) {
+  // note from memory. With `o.make`, how a skill's model is made, the shared path chooses a typed skill's model for its
+  // turn, through the same hooks (step 16); `o.lead` leads in place of the stand-in, `o.fallback` rescues a refusal.
+  async function setup(o: {
+    says?: Says[]; turns: Turn[]; no?: boolean; fails?: boolean; recall?: SessionRecall;
+    make?: (spec: string) => Provider; lead?: Provider; fallback?: Provider;
+  }) {
     const own = await tempDir("tachi-typed-");
     const script = path.join(own, "hook.cjs");
     writeFileSync(script, SCRIPT);
@@ -8406,6 +8411,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     };
     let session!: Session;
     const kept = { user: { refused: "not used" }, project: { refused: "not used" } };
+    const hooked = hooks.length ? new Hooks({ hooks, off: false, leftOut: [] }, where, bus) : undefined;
     const tool = skillTool({
       registry: { model: () => [], lookup: () => undefined, kept },
       uses: new Map(),
@@ -8421,22 +8427,27 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
         timeout: DEFAULT_TIMEOUT,
         platform: "linux",
         gitBash: () => null,
+        ...(o.make && {
+          models: { lead: session.lead, lastReply: session.lastReply, make: o.make },
+          ...(hooked && { hooks: hooked }),
+        }),
       }),
       takeAway: (names) => session.takeAway(names),
       note: (line) => bus.emit("note", line),
     });
     const lead = new Offers("a", o.turns);
     session = new Session({
-      lead, tools: [tool, writeFileTool, echo], system: "t", ctx, bus, skills: tool,
-      ...(hooks.length && { hooks: new Hooks({ hooks, off: false, leftOut: [] }, where, bus) }),
+      lead: o.lead ?? lead, tools: [tool, writeFileTool, echo], system: "t", ctx, bus, skills: tool,
+      ...(hooked && { hooks: hooked }),
       ...(o.recall && { recall: o.recall }),
+      ...(o.fallback && { fallback: o.fallback }),
     });
     const lines = () => (existsSync(out) ? readFileSync(out, "utf8").split("\n").filter(Boolean) : []);
     const inputs = () => lines().map((l) => JSON.parse(l) as Record<string, unknown>);
-    // The prompt `line`, typing `skill` with `args`.
-    const typed = (line: string, skill: Skill, args: string) =>
-      session.send(line, undefined, undefined, undefined, tool.typed(skill, args));
-    return { session, lead, tool, ran, notes, inputs, typed };
+    // The prompt `line`, typing `skill` with `args`, the user asked through `ask` when given.
+    const typed = (line: string, skill: Skill, args: string, ask?: (question: string) => Promise<boolean>) =>
+      session.send(line, undefined, undefined, undefined, tool.typed(skill, args, ask));
+    return { session, lead, tool, ran, notes, inputs, typed, bus };
   }
   const answer = (fields: object) =>
     JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptExpansion", ...fields } });
@@ -8610,4 +8621,160 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       expect(await sent).toEqual({ cancelled: true });
       expect([s.lead.seen, s.session.messages, s.session.prompts]).toEqual([[], [], []]);
     });
+
+  // Step 16: a skill's `model` and `effort` for the one turn it is typed in (Q8, Q9 (a), Q24 (a)).
+  describe("its model", () => {
+    const QUESTION = "This skill runs on `other:x`, which will be sent this conversation. Go ahead";
+    // A stand-in model with the id given, holding an effort as Anthropic's does, and asked its window, each ask kept.
+    class Model extends FakeProvider {
+      effort: Effort | undefined;
+      readonly windows: number[] = [];
+      constructor(id: string, turns: Turn[], effort?: Effort) {
+        super("", turns);
+        (this as { id: string }).id = id;
+        this.effort = effort;
+      }
+      setEffort(effort: Effort | undefined): void {
+        this.effort = effort;
+      }
+      async contextWindow(): Promise<number | null> {
+        this.windows.push(1);
+        return null;
+      }
+    }
+    // Makes each spec from `models`, recording which.
+    const maker = (models: Record<string, Provider>) => {
+      const made: string[] = [];
+      return { made, make: (spec: string) => (made.push(spec), models[spec]!) };
+    };
+    const front = (lines: string) => skillOf("alpha", "userSettings", lines);
+
+    it("runs the turn on the skill's model and the next turn on the lead, the lead never switched", async () => {
+      const b = new Model("fake:b", [reply("from b")]);
+      const m = maker({ "fake:b": b });
+      const s = await setup({ turns: [reply("from a")], make: m.make });
+      const switched: string[] = [];
+      s.bus.on("lead", (id) => switched.push(id));
+      const used: string[] = [];
+      s.bus.on("usage", (u) => used.push(u.provider));
+      expect(await s.typed("/alpha now", front("model: fake:b\n"), "now")).toBeUndefined();
+      // The skill's model got the request, after its window was asked, and its usage is its own.
+      expect([b.seen.length, b.windows.length, s.lead.seen.length]).toEqual([1, 1, 0]);
+      expect(b.seen[0]!.at(-1)!.parts[0]).toEqual({ type: "text", text: "/alpha now" });
+      expect(s.session.messages.at(-1)!.lead).toBe("fake:b");
+      await s.session.send("more");
+      expect([b.seen.length, s.lead.seen.length]).toEqual([1, 1]);
+      expect([s.session.lead, switched, used, m.made]).toEqual([s.lead, [], ["fake:b", "fake:a"], ["fake:b"]]);
+    });
+
+    it("asks before another provider's model, and on a no keeps the lead, saying so", async () => {
+      const x = new Model("other:x", [reply("from x")]);
+      const s = await setup({ turns: [reply("from a")], make: maker({ "other:x": x }).make });
+      const asked: string[] = [];
+      const no = async (question: string) => (asked.push(question), false);
+      await s.typed("/alpha now", front("model: other:x\n"), "now", no);
+      expect(asked).toEqual([QUESTION]);
+      expect([x.seen.length, s.lead.seen.length, s.ran]).toEqual([0, 1, ["echo alpha"]]);
+      expect(s.notes).toEqual(["/alpha stays on the lead: you said no to other:x."]);
+    });
+
+    it("runs on another provider's model on a yes, and asks nothing for the lead's own provider", async () => {
+      const x = new Model("other:x", [reply("from x")]);
+      const b = new Model("fake:b", [reply("from b")]);
+      const s = await setup({ turns: [], make: maker({ "other:x": x, "fake:b": b }).make });
+      const asked: string[] = [];
+      const yes = async (question: string) => (asked.push(question), true);
+      await s.typed("/alpha now", front("model: other:x\n"), "now", yes);
+      await s.typed("/alpha now", front("model: fake:b\n"), "now", yes);
+      expect([asked, x.seen.length, b.seen.length, s.lead.seen.length]).toEqual([[QUESTION], 1, 1, 0]);
+    });
+
+    it("keeps the lead with its line when there is no way to ask, as with -p", async () => {
+      const x = new Model("other:x", [reply("from x")]);
+      const s = await setup({ turns: [reply("from a")], make: maker({ "other:x": x }).make });
+      await s.typed("/alpha now", front("model: other:x\n"), "now");
+      expect([x.seen.length, s.lead.seen.length]).toEqual([0, 1]);
+      expect(s.notes).toEqual([
+        "/alpha stays on the lead: with -p there is no one to ask before this conversation is sent to other:x.",
+      ]);
+    });
+
+    it("keeps the lead with its line when the skill's model is not set up", async () => {
+      const make = (spec: string): Provider => {
+        throw new Error(`Set OTHER_KEY to use ${spec}`);
+      };
+      const s = await setup({ turns: [reply("from a")], make });
+      await s.typed("/alpha now", front("model: other:x\n"), "now", async () => true);
+      expect(s.lead.seen.length).toBe(1);
+      expect(s.notes).toEqual(["/alpha stays on the lead: other:x is not set up (Set OTHER_KEY to use other:x)."]);
+    });
+
+    it("gives the words back at a stop during the model's question, running no command and sending nothing",
+      async () => {
+        const abort = new AbortController();
+        const x = new Model("other:x", [reply("from x")]);
+        const s = await setup({ turns: [reply("from a")], make: maker({ "other:x": x }).make });
+        const stop = async () => (abort.abort(), false); // Ctrl-C at the question cancels it, and the turn
+        const typed = s.tool.typed(front("model: other:x\n"), "now", stop);
+        expect(await s.session.send("/alpha now", abort.signal, undefined, undefined, typed)).toEqual({
+          cancelled: true,
+        });
+        expect([s.ran, x.seen, s.lead.seen, s.session.messages, s.session.prompts]).toEqual([[], [], [], [], []]);
+      });
+
+    it("keeps the lead with its line when a PreModelSwitch hook stops the switch, the hook sent source skill",
+      async () => {
+        const deny = JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: "PreModelSwitch", permissionDecision: "deny", permissionDecisionReason: "No",
+          },
+        });
+        const b = new Model("fake:b", [reply("from b")]);
+        const s = await setup({
+          says: [{ event: "PreModelSwitch", stdout: deny }],
+          turns: [reply("from a")],
+          make: maker({ "fake:b": b }).make,
+        });
+        await s.typed("/alpha now", front("model: fake:b\n"), "now");
+        expect([b.seen.length, s.lead.seen.length]).toEqual([0, 1]);
+        expect(s.inputs()).toEqual([expect.objectContaining({
+          hook_event_name: "PreModelSwitch", source: "skill", from_model: "a", to_model: "b", requested_model: null,
+        })]);
+        expect(s.notes).toEqual(["/alpha stays on the lead: the switch to fake:b was stopped by a hook: No."]);
+      });
+
+    it("runs inherit with an effort on a model made for the turn, the lead's own effort unchanged after it",
+      async () => {
+        const opus = "anthropic:claude-opus-5-5";
+        const own = new Model(opus, [reply("from the lead")], "low");
+        const turn = new Model(opus, [reply("with effort")]);
+        const m = maker({ [opus]: turn });
+        const s = await setup({ turns: [], lead: own, make: m.make });
+        await s.typed("/alpha now", front("model: inherit\neffort: high\n"), "now");
+        expect([turn.seen.length, turn.effort, own.seen.length, own.effort]).toEqual([1, "high", 0, "low"]);
+        expect(m.made).toEqual([opus]);
+        await s.session.send("more");
+        expect([turn.seen.length, own.seen.length, own.effort, s.session.lead]).toEqual([1, 1, "low", own]);
+      });
+
+    it("leaves the effort out with its line on a model that is not Anthropic's", async () => {
+      const b = new Model("fake:b", [reply("from b")]);
+      const s = await setup({ turns: [], make: maker({ "fake:b": b }).make });
+      await s.typed("/alpha now", front("model: fake:b\neffort: high\n"), "now");
+      expect([b.seen.length, b.effort]).toEqual([1, undefined]);
+      expect(s.notes).toEqual(["/alpha's effort is left out: fake:b is not an Anthropic model."]);
+    });
+
+    // Q24 (a): the configured fallback rescues a refusal by the skill's model with no further question.
+    it("has the configured fallback rescue a refusal by the skill's model, asking nothing more", async () => {
+      const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+      const x = new Model("other:x", [refused]);
+      const rescue = new Model("third:c", [reply("rescued")]);
+      const s = await setup({ turns: [], make: maker({ "other:x": x }).make, fallback: rescue });
+      const asked: string[] = [];
+      await s.typed("/alpha now", front("model: other:x\n"), "now", async (question) => (asked.push(question), true));
+      expect([asked, x.seen.length, rescue.seen.length, s.lead.seen.length]).toEqual([[QUESTION], 1, 1, 0]);
+      expect(s.session.messages.at(-1)!.lead).toBe("third:c");
+    });
+  });
 });

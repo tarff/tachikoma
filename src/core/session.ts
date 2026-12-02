@@ -410,6 +410,9 @@ export class Session {
   // so the window keeps their rows unfolded, live and once resumed (release 8c plan, Task 15). Refilled in place by a load.
   readonly asked = new Set<string>();
   #lead: Provider;
+  // The model a typed skill runs its turn on, for that turn alone, the lead never changed (release 10 plan, step 16; Q9
+  // (a)): everything in the turn that reads the lead reads it, and none is written to the transcript.
+  #turnModel: Provider | undefined;
   #fallback: Provider | undefined;
   #running = false;
   // Shrunk copies of the conversation's pictures, kept for the session; each request, to the lead or the fallback,
@@ -1122,6 +1125,7 @@ export class Session {
       return await this.#turn(typed, signal, supply, sent, skill);
     } finally {
       this.#dropTakenAway();
+      this.#turnModel = undefined; // the next turn is the lead's again
       this.#running = false;
       this.#ended();
       this.#askLesson();
@@ -1291,6 +1295,7 @@ export class Session {
         return r ? { unexpanded: r.refused, ...(r.declined && { declined: true as const }) } : { cancelled: true };
       }
       this.takeAway(r.taken);
+      this.#turnModel = r.model;
       expanded.push({ type: "text", text: r.text, from: "skill" });
     }
     // A typed prompt of the lead's, numbered after every number its conversation holds, memory on or off, the number and
@@ -1324,7 +1329,8 @@ export class Session {
     let blocks = 0;
     let kept = false;
     for (;;) {
-      const lead = this.#lead;
+      // A typed skill's model for this turn, when it names one (step 16), its window, size check, requests and usage.
+      const lead = this.#turnModel ?? this.#lead;
       // Not waited for when the lead has no window to look up. A test-timing constraint: app.test.tsx's "hands the lead a
       // failure during its turn" has a subagent whose request fails at once reach the lead's next request, which an extra
       // wait before that subagent's request would make it miss.
@@ -1716,7 +1722,7 @@ export class Session {
     const offer = this.opts.mcp?.offer();
     this.#offered = (offer?.defined ?? []).filter((o) => !this.#gone(o.spec.name));
     this.#search = offer?.search && !this.#gone(offer.search.spec.name) ? offer.search : undefined;
-    const lead = this.#lead;
+    const lead = this.#turnModel ?? this.#lead; // a typed skill's model's, during its turn (step 16)
     const listed = this.opts.skills?.listed(window, (chars) => this.#sizes.estimate(lead.id, chars));
     this.#listed = listed?.spec;
     if (listed?.over !== undefined && !this.#overSaid) {

@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { PermissionGate } from "../../src/core/permissions.js";
+import type { Provider } from "../../src/core/types.js";
 import type { ExecResult, Executor } from "../../src/exec/executor.js";
 import { combine } from "../../src/hooks/answer.js";
 import type { Hooks } from "../../src/hooks/hooks.js";
 import { type Invoking, invoke } from "../../src/skills/invoke.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
 import { DEFAULT_TIMEOUT } from "../../src/tools/commands.js";
-import { standInRun } from "../helpers.js";
+import { FakeProvider, standInRun } from "../helpers.js";
 
 // The one path every way of running a skill takes (release 10 plan, step 12): it fills the text, runs the commands
 // (step 10) and gives back the text with the tools the skill's disallowed-tools take away (step 11), or the one line
@@ -83,5 +84,53 @@ describe("invoke", () => {
     const s = setup(skillOf("---\nname: deploy\ndescription: Deploys\ncontext: fork\n---\nDeploy: !`git status`\n"));
     expect(await invoke(s.i)).toEqual({ refused: FORK });
     expect(s.log).toEqual([]);
+  });
+
+  // Step 16: a typed skill's `model` is chosen in this path, before its commands run, so the window and -p choose
+  // alike; the model's own call keeps the session's model.
+  const MODEL = "---\nname: deploy\ndescription: Deploys\nmodel: other:x\n---\nDeploy $ARGUMENTS: !`git status`\n";
+  const choosing = (s: ReturnType<typeof setup>, stop?: AbortController) => {
+    const made: Provider = { id: "other:x", complete: () => Promise.reject(new Error("not used")) };
+    const i: Invoking = {
+      ...s.i,
+      models: { lead: new FakeProvider("a", []), make: (spec) => (s.log.push(`make ${spec}`), made) },
+      ask: async (question) => {
+        s.log.push(`question ${question}`);
+        stop?.abort();
+        return true;
+      },
+      ...(stop && { signal: stop.signal }),
+    };
+    return { i, made };
+  };
+
+  it("chooses the model of a skill the user runs before its commands, its lines first", async () => {
+    const s = setup(skillOf(MODEL));
+    const { i, made } = choosing(s);
+    const r = await invoke({ ...i, invokedBy: "user" });
+    expect(r).toEqual({ text: "Deploy staging: out of git status\n", taken: [], notes: [], model: made });
+    expect(s.log).toEqual([
+      "make other:x",
+      "question This skill runs on `other:x`, which will be sent this conversation. Go ahead",
+      "ask run for /deploy: git status",
+      "run git status",
+    ]);
+    expect(s.fields.map((f) => f.source ?? f.invoked_by)).toEqual(["skill", "user"]);
+  });
+
+  it("keeps the session's model for the model's own call, choosing nothing", async () => {
+    const s = setup(skillOf(MODEL));
+    const plain = { text: "Deploy staging: out of git status\n", taken: [], notes: [] };
+    expect(await invoke(choosing(s).i)).toEqual(plain);
+    expect(s.log).toEqual(["ask run for /deploy: git status", "run git status"]);
+  });
+
+  it("runs no command when the user's stop comes at the model's question", async () => {
+    const s = setup(skillOf(MODEL));
+    await expect(invoke({ ...choosing(s, new AbortController()).i, invokedBy: "user" })).rejects.toThrow("Cancelled");
+    expect(s.log).toEqual([
+      "make other:x",
+      "question This skill runs on `other:x`, which will be sent this conversation. Go ahead",
+    ]);
   });
 });
