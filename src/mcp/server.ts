@@ -461,6 +461,13 @@ export class Server {
       await this.#close(conn);
       return false;
     }
+    // A refusal that came while it started, on a request other than its tools list, fails it as at any other time
+    // (the cleanup design, "A refusal during start").
+    if (conn.refused) {
+      this.#state = failed(conn.refused.message);
+      await this.#close(conn);
+      return false;
+    }
     conn.ready = true;
     this.#instructions = conn.client.getInstructions();
     this.#state = { is: "ready", tools: got.tools };
@@ -562,6 +569,11 @@ export class Server {
         this.#retire(r.from);
         this.#onChange();
         return { is: "dropped" };
+      }
+      // As at a start: a refusal while it opened fails the refresh with the refusal's message.
+      if (conn.refused) {
+        await this.#close(conn);
+        return this.#refreshFailed(r, conn.refused.message, conn.refused.message, false);
       }
       conn.ready = true;
       this.#conn = conn;

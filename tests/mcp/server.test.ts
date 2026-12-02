@@ -645,6 +645,55 @@ describe("a remote server with the allowed sites", () => {
     await vi.waitFor(() => expect(server.state).toEqual({ is: "failed", reason: local }), WAIT);
   });
 
+  // The cleanup design, "A refusal during start": a refusal while the server starts or refreshes leaves it not ready,
+  // as at any other time. Here the connection's event stream is refused, and its tools list is held until then, so the
+  // list itself works and the refusal comes first.
+  const refusedFirst = (port: number): CheckedFetch => (refused) => {
+    let listing = () => {};
+    const refusal = new Promise<void>((done) => (listing = done));
+    const sites = listed(port);
+    const connect = (_address: string, p: number) => net.connect(p, "127.0.0.1");
+    const told: typeof refused = (err) => (refused(err), listing());
+    const plain = sitesFetch({ sites, own: [], refused: told, lookup: async () => [PUBLIC], connect });
+    const local = sitesFetch({ sites, own: [], refused: told, lookup: async () => ["10.0.0.5"], connect });
+    return async (input, init) => {
+      if (init?.method === "GET") return local(input, init);
+      if (String(init?.body).includes('"tools/list"')) await refusal;
+      return plain(input, init);
+    };
+  };
+
+  it("fails a server refused while it starts with W5, its tools never offered", async () => {
+    const { dir, make } = await setup();
+    const fake = await httpFake(dir);
+    const server = make(remote(named(fake.port)), { checked: refusedFirst(fake.port) });
+    await server.start();
+    expect(server.state).toEqual({ is: "failed", reason: `mcp.example:${fake.port} points at a local address` });
+  });
+
+  it("fails a server refused while it refreshes with W5, its new connection never ready", async () => {
+    const { dir, make, log } = await setup();
+    const token = path.join(dir, "token.txt");
+    await writeFile(token, "t1");
+    const fake = await httpFake(dir, { log, tokenFile: token });
+    const helper = fakeHelper(dir);
+    helper.give({ "x-token": "t1" });
+    let made = 0;
+    const checked: CheckedFetch = (refused) =>
+      (++made === 1 ? checking(listed(fake.port)).checked : refusedFirst(fake.port))(refused);
+    const server = make(remote(named(fake.port), {}, helper.command), {
+      checked, helper: { cwd: tmpdir(), project: false },
+    });
+    await server.start();
+    expect(names(server)).toEqual(TOOLS);
+    await writeFile(token, "t2");
+    helper.give({ "x-token": "t2" });
+    await expect(server.callTool("echo", { text: "x" }, {})).rejects.toThrow();
+    const local = `mcp.example:${fake.port} points at a local address`;
+    expect(await server.refreshing).toEqual({ is: "failed", reason: local, helper: false });
+    expect(server.state).toEqual({ is: "failed", reason: local });
+  });
+
   // The outside review of PR #25, finding 2: a call still on an old connection, whose 401 sends the library to the
   // entry's authServerMetadataUrl once a refresh has opened a new connection, is refused on its own connection; the
   // new one stays ready. A server of its own: `wait` is held, `deny` answered 403, which starts the refresh.
