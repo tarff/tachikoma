@@ -19,6 +19,7 @@ import type { Effort } from "../providers/anthropic.js";
 import type { Cache } from "../providers/pictures.js";
 import { canonicalName, type LastReply } from "../providers/switching.js";
 import type { Invoked } from "../skills/invoke.js";
+import { askOffer, keptOf, offerRequest, type Tried } from "../skills/offer.js";
 import { fromRoot } from "../skills/paths.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
 import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
@@ -363,17 +364,23 @@ export interface SessionOptions {
   // skills/start.ts): with the first message after a launch or /clear, and in the new history after a shortening,
   // whether or not hooks are set. None while the `superpowers` setting is false (Q13). The lead's alone (A8).
   superpowers?: () => string | undefined;
+  // The offer of a skill at a turn's end (release 10 plan, step 22b): the window's alone, as -p has no one to ask; each
+  // offer said on the bus. None from a subagent's session.
+  offers?: boolean;
 }
 
 // A call of the turn as the lesson ask sees it (step 26): the call's place in the record of calls, which a hook's
 // rewrite replaces, how it ended, and for a failure the plain error, before any lessons are added to it; `running`,
 // when its command or subagent was still running as it returned, whether it has not passed since, read at the turn's
 // end (PR #26 review, finding 5; the user's choice "Only if it passed", 2026-11-22).
+// `lessons`: each lesson attached to its error, as it was attached, for the offer of a skill (release 10 plan, step
+// 22b).
 interface Called {
   entry: { name: string; input: unknown };
   outcome?: ToolOutcome;
   error?: string;
   running?: () => boolean;
+  lessons?: string[];
 }
 
 // A saved or new conversation for the session to take (release 8a plan, choice 1). `prompts` and `calls` come from the
@@ -501,8 +508,14 @@ export class Session {
   // Whether the next message sent is the first of a launch's or /clear's new conversation, which the using-superpowers
   // text goes with (release 10 plan, step 20; A8); never after a resume or /branch (Q25 (a)).
   #superpowersDue = false;
-  // The turn's calls in the order of its replies, for the lesson ask at its end (8d plan, step 26); none without it.
+  // The turn's calls in the order of its replies, for the lesson ask at its end (8d plan, step 26) and the offer of a
+  // skill (release 10 plan, step 22b); none without either.
   #called: Called[] | undefined;
+  // The conversation's count, one more at each change of conversation that drops an offer of a skill (Q29 (a)): an
+  // offer is said, and shown, only under the count its request was sent under. And the offers' requests on their way,
+  // each with its stop (release 10 plan, step 22b).
+  #conversation = 0;
+  readonly #offering = new Set<AbortController>();
   // When the lead's own last conversation request got its reply, a refusal included, and which lead it was, for a
   // switch's prompt_cache_warm (release 8e plan, step 12; Q11); never a judge's, a summary's or a fallback rescue's. A
   // subagent's are its own session's. None before the first reply.
@@ -625,6 +638,7 @@ export class Session {
     }
     this.#transcript = c.transcript;
     this.#refill(c);
+    this.#changed(); // /clear's, /resume's and /branch's conversation drops the offers of a skill (Q29 (a))
     this.#hookText.splice(0); // the last conversation's hook text, not yet sent, is not this one's (Task 6's code review)
     this.#nextText.splice(0); // nor is the text waiting for its next request: SessionStart fires after the load (Task 10)
     this.#stopStarting(); // nor the text of SessionStart's hooks still running for it, which are stopped (Task 10's code review)
@@ -749,6 +763,7 @@ export class Session {
   async end(reason: "prompt_input_exit" | "clear" | "resume" | "other", signal?: AbortSignal): Promise<void> {
     if (this.#running && reason !== "prompt_input_exit") throw new Error("A turn is already running");
     this.#stopStarting();
+    this.#stopOffers(); // the offers' requests on their way (release 10 plan, step 22b)
     try {
       await this.opts.hooks?.fire("SessionEnd", { reason }, { match: reason, signal });
     } catch (err) {
@@ -1103,6 +1118,7 @@ export class Session {
   // steps 5 and 7); "unreadable" when it cannot be read back, Q14's line said, which refuses every later prompt, rewind and
   // summary (Q14 (a)).
   #takeBack(t: Transcript, reads: NonNullable<SessionOptions["rewinding"]>): "done" | "unreadable" {
+    this.#changed(); // the line is saved: the rewind or the summary drops the offers of a skill (Q29 (a))
     const c = reads.reread(t);
     if ("reason" in c) {
       this.#unreadable = REWIND_WORDS.unreadable(c.reason);
@@ -1146,7 +1162,8 @@ export class Session {
     // A rewind's saved line that could not be read back (Q14 (a)).
     if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
     this.#running = true;
-    this.#called = this.opts.lessonAsk && !this.opts.subagent ? [] : undefined;
+    this.#called = (this.opts.lessonAsk || this.opts.offers) && !this.opts.subagent ? [] : undefined;
+    const prompts = this.numbers.length; // a prompt typed in this turn is numbered after them (step 22b)
     this.#dropTakenAway();
     try {
       const typed: Part[] = typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text;
@@ -1157,8 +1174,21 @@ export class Session {
       this.#turnFollows = false;
       this.#running = false;
       this.#ended();
-      this.#askLesson();
+      const calls = this.#turnCalls();
+      this.#askLesson(calls);
+      this.#askOffer(calls, this.numbers.length > prompts ? this.numbers.at(-1) : undefined);
     }
+  }
+
+  // The turn's calls as the lesson ask and the offer of a skill see them, the record of calls cleared (8d plan, step
+  // 26; release 10 plan, step 22b): those that ended, but a failure of one of the three memory tools' own.
+  #turnCalls(): Tried[] | undefined {
+    const called = this.#called;
+    this.#called = undefined;
+    return called
+      ?.flatMap((c) => (c.outcome === undefined ? [] : [{ ...c.entry, outcome: c.outcome, error: c.error,
+        running: c.running?.(), lessons: c.lessons }]))
+      .filter((c) => !(c.outcome === "failed" && MEMORY_TOOLS.has(c.name)));
   }
 
   // The lesson ask, at the end of a turn, typed or not, however it ended (8d plan, step 26): only while memory is on
@@ -1166,15 +1196,9 @@ export class Session {
   // job that worked. One request, owned by memory and never waited on, with the calls and the error cut as the error
   // log cuts them; its lesson stored in the lessons as record_lesson stores one, its text alone, the project and the
   // day in its label.
-  #askLesson(): void {
-    const called = this.#called;
-    this.#called = undefined;
+  #askLesson(calls: Tried[] | undefined): void {
     const a = this.opts.lessonAsk;
-    if (!a || !called || !a.memory.on()) return;
-    const calls = called
-      .flatMap((c) => (c.outcome === undefined ? [] : [{ ...c.entry, outcome: c.outcome, error: c.error,
-        running: c.running?.() }]))
-      .filter((c) => !(c.outcome === "failed" && MEMORY_TOOLS.has(c.name)));
+    if (!a || !calls || !a.memory.on()) return;
     const pair = pairOf(calls, this.opts.ctx.root);
     if (!pair) return;
     const shown = (c: { name: string; input: unknown }) => truncate(`${c.name} ${JSON.stringify(c.input)}`);
@@ -1185,6 +1209,40 @@ export class Session {
       (signal) => askLesson(lead, text, signal, bus),
       (palace, lesson: string) => palace.add(LESSONS, lessonLabel(a.room), lesson, a.timeout),
     );
+  }
+
+  // The offer of a skill, at the end of a turn, typed or not, however it ended (release 10 plan, step 22b): the
+  // window's, memory on or off (Q11 (a)), when a failed call was followed by a call doing the same job that worked, or
+  // had a lesson attached. One request, the session's, sent as the lesson ask's is, the calls and the error cut as it
+  // cuts them, never waited on, with a stop of its own and no time limit: stopped at a change of conversation (Q29 (a))
+  // and at the session's end. Its reason is said on the bus only under the count it was sent under.
+  #askOffer(calls: Tried[] | undefined, turn: number | undefined): void {
+    if (!this.opts.offers || !calls) return;
+    const kept = keptOf(calls, this.opts.ctx.root, turn);
+    if (!kept) return;
+    const shown = (c: { name: string; input: unknown }) => truncate(`${c.name} ${JSON.stringify(c.input)}`);
+    const text = offerRequest(shown(kept.failed), kept.error, kept.worked && shown(kept.worked), kept.lessons);
+    const { bus } = this.opts;
+    const stop = new AbortController();
+    this.#offering.add(stop);
+    const under = this.#conversation;
+    const live = () => under === this.#conversation;
+    void askOffer(this.#lead, text, stop.signal, bus).then((reason) => {
+      this.#offering.delete(stop);
+      if (reason !== undefined && !stop.signal.aborted && live()) bus.emit("offer", { reason, kept, live });
+    });
+  }
+
+  // A change of conversation that drops the offers of a skill (Q29 (a)): the count goes up, so an offer said before it
+  // is no longer live, and the requests on their way are stopped.
+  #changed(): void {
+    this.#conversation++;
+    this.#stopOffers();
+  }
+
+  #stopOffers(): void {
+    for (const stop of this.#offering) stop.abort();
+    this.#offering.clear();
   }
 
   // A typed turn's end, however it ended (8d plan, step 22; Q4, Q22): its boundary line, then the turn to the saver
@@ -2067,7 +2125,7 @@ export class Session {
     const tool = this.#tool(call.name);
     if (!tool) {
       const unknown = `Unknown tool: ${call.name}`;
-      return withLessons(fail(unknown), await this.#lessons(call.name, entry.input, unknown, signal));
+      return withLessons(fail(unknown), await this.#lessons(call.name, entry.input, unknown, signal), called);
     }
     const { hooks } = this.opts;
     let parts: unknown; // the result's parts as the tool reported them, for the shape hooks are sent (choice 12)
@@ -2150,7 +2208,7 @@ export class Session {
         const fields = { error: errorOf(call.name, failed[0].output, parts), is_interrupt: false, duration_ms: Date.now() - started };
         await this.#postToolUse(hooks, "PostToolUseFailure", call, entry, fields, round);
       }
-      return withLessons(failed, await lessons);
+      return withLessons(failed, await lessons, called);
     }
     // The call worked: a file it acted on inside the project counts, by its path from the root it was resolved against.
     for (const t of touched) if (!t.outside) this.opts.skills?.switchOn?.(fromRoot(this.opts.ctx.root, t.abs));
@@ -2704,10 +2762,13 @@ function result(call: ToolCall, output: string, isError: boolean): ToolResult {
 
 // A failed call's result with its lessons after the error, under the label, each in memory_search's form (8d plan,
 // step 25; Q23): whole, closest first, each only if the whole, with it, stays within the cap. The error is as it was,
-// a cut one included; with no lesson that fits, the result is as it was, byte for byte.
-function withLessons([res, outcome]: [ToolResult, ToolOutcome], lessons: Hit[]): [ToolResult, ToolOutcome] {
+// a cut one included; with no lesson that fits, the result is as it was, byte for byte. Each lesson attached is kept
+// on the call's place too, as its own text, for the offer of a skill (release 10 plan, step 22b).
+function withLessons([res, outcome]: [ToolResult, ToolOutcome], lessons: Hit[], called: Called):
+  [ToolResult, ToolOutcome] {
   const text = (hits: Hit[]) => `${res.output}\n\n${LESSON_LABEL}\n${hits.map(matchText).join("\n\n")}`;
   const kept: Hit[] = [];
   for (const h of lessons) if (text([...kept, h]).length <= MAX_TOOL_OUTPUT) kept.push(h);
+  if (kept.length) called.lessons = kept.map(matchText);
   return kept.length ? [{ ...res, output: text(kept) }, outcome] : [res, outcome];
 }

@@ -43,12 +43,14 @@ import type { Effort } from "../../src/providers/anthropic.js";
 import { fitted, LIMITS } from "../../src/providers/pictures.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
+import { type Offer, OFFER_REQUEST } from "../../src/skills/offer.js";
 import { Registry, SUPERPOWERS, TACHIKOMA } from "../../src/skills/registry.js";
 import { sessionStart } from "../../src/skills/start.js";
 import { DEFAULT_TIMEOUT, shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool, readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS } from "../../src/tools/index.js";
+import { matchText } from "../../src/tools/memory.js";
 import { shellText } from "../../src/tools/shell.js";
 import { skillTool } from "../../src/tools/skill.js";
 import { defineTool, type Tool, type ToolContext } from "../../src/tools/tool.js";
@@ -3181,6 +3183,24 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
         expect.objectContaining({ hook_event_name: "PostCompact", trigger: "manual", compact_summary: "S" }),
       ]);
       expect(errors).toEqual([]);
+    });
+
+    // Release 10 plan, step 22b (Q29 (a)): the rewind menu's summarize changes the conversation.
+    it("drops an offer of a skill waiting and throws away one answered after it", async () => {
+      const lead = new OfferLead("a", [...fixedTurn("One."), ...fixedTurn("Two."), reply("Three."), summaryOf("S")]);
+      const { session, bus } = await started(lead, { tools: [flaky()], offers: true });
+      const said = offersOn(bus);
+      await session.send("one");
+      lead.offers[0]!.answer("first");
+      await sleep(0);
+      await talk(session, "two", "three");
+      expect(said[0]!.live()).toBe(true);
+      expect(await session.summarize(2, "up to")).toEqual({ summary: "S" });
+      expect(said[0]!.live()).toBe(false);
+      expect(lead.offers[1]!.stopped()).toBe(true);
+      lead.offers[1]!.answer("second");
+      await sleep(0);
+      expect(said.map((o) => o.reason)).toEqual(["first"]);
     });
 
     // The step's review (the user's choice): a PreCompact hook's plain text joins the summary's instructions, as at /compact.
@@ -6984,6 +7004,143 @@ describe("Session, the lesson ask", { timeout: 15_000 }, () => {
   });
 });
 
+// The offer of a skill (release 10 plan, step 22b): a lead whose conversation turns are scripted, each offer request
+// held until the test answers it, its stop kept; an answer the test gives after a stop is still given, as a provider
+// may give one.
+class OfferLead extends FakeProvider {
+  readonly offers: { request: Omit<CompletionRequest, "signal" | "shrunk" | "leftOut">; stopped: () => boolean;
+    answer: (text: string) => void }[] = [];
+  override complete(req: CompletionRequest): Promise<Turn> {
+    if (req.system !== OFFER_REQUEST) return super.complete(req);
+    const { signal, shrunk: _shrunk, leftOut: _leftOut, ...kept } = req;
+    return new Promise((resolve) => {
+      this.offers.push({ request: structuredClone(kept), stopped: () => signal?.aborted === true,
+        answer: (text) => resolve(reply(text)) });
+    });
+  }
+}
+// A tool of that name whose first call fails, its second works, and so on.
+const flaky = (name = "flaky") => {
+  let n = 0;
+  return defineTool(name, "Fails every other call", z.object({}), async () => {
+    if (n++ % 2 === 0) throw new Error(`${name} broke`);
+    return "worked";
+  });
+};
+// One turn of flaky's: its call fails, the same call works, then the model says `done`.
+const fixedTurn = (done = "done") => [callTool("f1", "flaky", {}), callTool("f2", "flaky", {}), reply(done)];
+// The offers said on the bus.
+const offersOn = (bus: Bus) => {
+  const said: Offer[] = [];
+  bus.on("offer", (o) => said.push(o));
+  return said;
+};
+const FIXED = "Failed call: flaky {}\nIts error: flaky broke\nThe call that worked: flaky {}";
+
+describe("Session, the offer of a skill (release 10 plan, step 22b)", { timeout: 15_000 }, () => {
+  const gate = () =>
+    ({ root: path.resolve("made-up-project"), gate: new PermissionGate("never", async () => false) }) as unknown as
+      Omit<ToolContext, "signal">;
+  const empty: Conversation = { id: "x", messages: [], system: "t", prompts: [], calls: [], nextPicture: 1,
+    nextTask: 1 };
+
+  function offering(tools: Tool[], turns: Turn[], more: Partial<ConstructorParameters<typeof Session>[0]> = {}) {
+    const bus = new Bus();
+    const lead = new OfferLead("a", turns);
+    const session = new Session({ lead, tools, system: "t", ctx: gate(), bus, offers: true, ...more });
+    return { session, lead, bus, said: offersOn(bus) };
+  }
+
+  it("asks the lead about a failed call a later call of the same job fixed, with memory off (Q11 (a)), apart from " +
+    "the conversation, and says its reason with the turn it kept", async () => {
+    const s = offering([flaky()], [...fixedTurn(), reply("Next.")]);
+    await s.session.send("go");
+    const messages = structuredClone(s.session.messages);
+    expect(s.lead.offers.map((o) => o.request)).toEqual([{ system: OFFER_REQUEST, tools: [], cache: false,
+      messages: [{ role: "user", parts: [{ type: "text", text: FIXED }] }] }]);
+    s.lead.offers[0]!.answer("retrying a flaky tool once");
+    await sleep(0);
+    expect(s.said).toEqual([{ reason: "retrying a flaky tool once", live: expect.any(Function), kept: {
+      failed: { name: "flaky", input: {} }, error: "flaky broke", worked: { name: "flaky", input: {} }, lessons: [],
+      turn: 1 } }]);
+    expect(s.said[0]!.live()).toBe(true);
+    // Neither the request nor its answer joins the conversation, nor the next request.
+    expect(s.session.messages).toEqual(messages);
+    await s.session.send("more");
+    expect(JSON.stringify(s.lead.seen.at(-1))).not.toMatch(/Failed call|retrying a flaky/);
+  });
+
+  it("asks about a failed call a stored lesson was attached to, with no later call working, from the lesson's own " +
+    "text as it was attached", async () => {
+    const lesson: Hit = { text: "Run git pull before pushing.", wing: WING, room: LESSONS, distance: 0.1,
+      label: "tachikoma lesson, agent-harness-3f9a1c2b, 2026-11-19", date: "2026-11-19T10:00:00" };
+    const palace = { search: async () => ({ is: "found" as const, hits: [lesson] }) } as unknown as Palace;
+    const s = offering([flaky()], [callTool("f1", "flaky", {}), reply("done")],
+      { lessons: { memory: { on: () => true, palace }, timeout: 10_000 } });
+    await s.session.send("go");
+    const result = s.session.messages.flatMap((m) => m.parts.flatMap((p) => (p.type === "tool_result" ? [p] : [])))[0]!;
+    expect(result.output).toContain(lesson.text); // attached to the error the model saw
+    const text = `Failed call: flaky {}\nIts error: flaky broke\nLesson attached to the error: ${matchText(lesson)}`;
+    expect(s.lead.offers.map((o) => o.request.messages)).toEqual([[{ role: "user", parts: [{ type: "text", text }] }]]);
+    s.lead.offers[0]!.answer("pushing after the remote moved");
+    await sleep(0);
+    expect(s.said.map((o) => o.kept)).toEqual([{ failed: { name: "flaky", input: {} }, error: "flaky broke",
+      lessons: [matchText(lesson)], turn: 1 }]);
+  });
+
+  it("asks nothing after a turn with neither a fixed failure nor a lesson attached", async () => {
+    const s = offering([flaky(), echo], [callTool("f1", "flaky", {}), callTool("e1", "echo", { text: "hi" }),
+      reply("done"), callTool("e2", "echo", { text: "hi" }), reply("done")]);
+    await s.session.send("one");
+    await s.session.send("two");
+    expect(s.lead.offers).toEqual([]);
+  });
+
+  it.each([["none"], ["None."], [""]])("says nothing when the lead answers %j", async (answer) => {
+    const s = offering([flaky()], fixedTurn());
+    await s.session.send("go");
+    s.lead.offers[0]!.answer(answer);
+    await sleep(0);
+    expect(s.said).toEqual([]);
+  });
+
+  it("sends nothing without offers, as with -p, nor from a subagent's session", async () => {
+    for (const more of [{ offers: false }, { subagent: true }]) {
+      const s = offering([flaky()], fixedTurn(), more);
+      await s.session.send("go");
+      expect(s.lead.offers).toEqual([]);
+    }
+  });
+
+  it("stops the request at the session's end, an answer after it saying nothing", async () => {
+    const s = offering([flaky()], fixedTurn());
+    await s.session.send("go");
+    await s.session.end("prompt_input_exit");
+    expect(s.lead.offers[0]!.stopped()).toBe(true);
+    s.lead.offers[0]!.answer("too late");
+    await sleep(0);
+    expect(s.said).toEqual([]);
+  });
+
+  // Q29 (a): /clear, /resume and /branch each load the conversation they open.
+  it.each([["/clear's new conversation", {}], ["/resume's conversation", {}], ["/branch's copy", { keepRuns: true }]])(
+    "drops an offer waiting and throws away one answered after loading %s", async (_, opts) => {
+      const s = offering([flaky()], [...fixedTurn("One."), ...fixedTurn("Two.")]);
+      await s.session.send("one");
+      s.lead.offers[0]!.answer("first");
+      await sleep(0);
+      await s.session.send("two");
+      expect(s.said[0]!.live()).toBe(true);
+      s.session.load(empty, opts);
+      expect(s.said[0]!.live()).toBe(false);
+      expect(s.lead.offers[1]!.stopped()).toBe(true);
+      s.lead.offers[1]!.answer("second");
+      await sleep(0);
+      expect(s.said.map((o) => o.reason)).toEqual(["first"]);
+    },
+  );
+});
+
 // Release 8e plan, step 14: PostModelSwitch, fired when a caller hands setLead the switch's fields, its text going with the
 // next request, a prompt's first one waiting for it up to 5 s from when the window started sending the prompt. The runs of
 // the events named to standIn are stood in, each answering when the test says, so a fake clock can time them.
@@ -7617,6 +7774,44 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
     expect(await session.restoreCode(3, async () => true)).toMatchObject({ kind: "done", put: 1, notPut: [] });
     expect(readFileSync(a, "utf8")).toBe("two");
     expect(existsSync(path.join(dir, id, RESTORES))).toBe(true);
+  });
+
+  // Release 10 plan, step 22b (Q29 (a)): a rewind of the conversation changes it, a code-only restore does not.
+  async function offered(more: Partial<ConstructorParameters<typeof Session>[0]> = {}) {
+    const { t, id } = saving();
+    const lead = new OfferLead("a", [...fixedTurn("One."), ...fixedTurn("Two.")]);
+    const bus = new Bus();
+    const said = offersOn(bus);
+    const session = new Session({ lead, tools: [flaky()], system: "t", ctx: more.ctx ?? (await tempContext()), bus, id,
+      transcript: t, rewinding: rereads(), offers: true, ...more });
+    await session.send("one");
+    lead.offers[0]!.answer("first");
+    await sleep(0);
+    await session.send("two");
+    return { session, lead, said };
+  }
+
+  it("drops an offer of a skill waiting and throws away one answered after a rewind", async () => {
+    const { session, lead, said } = await offered();
+    expect(said[0]!.live()).toBe(true);
+    expect(session.rewind(2)).toBe("done");
+    expect(said[0]!.live()).toBe(false);
+    expect(lead.offers[1]!.stopped()).toBe(true);
+    lead.offers[1]!.answer("second");
+    await sleep(0);
+    expect(said.map((o) => o.reason)).toEqual(["first"]);
+  });
+
+  it("keeps an offer of a skill waiting, and one on its way, through a code-only restore", async () => {
+    const ctx = await tempContext();
+    const { session, lead, said } = await offered({ ctx, copies: "off",
+      checkpoints: new Checkpoints(ctx.workspace, "off") });
+    expect(await session.restoreCode(1, async () => true)).toMatchObject({ kind: "done" });
+    expect(said[0]!.live()).toBe(true);
+    expect(lead.offers[1]!.stopped()).toBe(false);
+    lead.offers[1]!.answer("second");
+    await sleep(0);
+    expect(said.map((o) => o.reason)).toEqual(["first", "second"]);
   });
 
   // Release 9 plan, step 15 (review point 8): Restore code and conversation together.

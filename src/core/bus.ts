@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { MemoryState } from "../memory/memory.js";
+import type { Offer } from "../skills/offer.js";
 import type { TodoItem } from "../tools/todo.js";
 import type { Message, Usage } from "./types.js";
 
@@ -49,6 +50,8 @@ export interface Events {
   "mcp-note": [line: string];
   // Long-term memory's state, at each change (8d plan, step 21).
   memory: [MemoryState];
+  // An offer of a skill, for the window to ask once it is free (release 10 plan, step 22b).
+  offer: [Offer];
 }
 
 // The session emits; the interface, status line, headless output and error log listen.

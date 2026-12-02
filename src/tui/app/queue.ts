@@ -25,6 +25,7 @@ import { canonicalName, switchFields, type SwitchSource } from "../../providers/
 import { dropIfNothing } from "../../sandbox/copies.js";
 import { copyLock } from "../../sandbox/snapshot.js";
 import { SETTINGS, shownFile } from "../../settings.js";
+import { NOT_DRAFTED_YET, type Offer, offerQuestion } from "../../skills/offer.js";
 import { firstLine } from "../../tools/commands.js";
 import { failed, HELD, late, LESSON_TOO_LONG, lessonLabel, NOT_READY, OFF, refused } from "../../tools/memory.js";
 import type { Fns, WindowMemory } from "../App.js";
@@ -89,6 +90,7 @@ export const queue = (ui: UI, fns: Fns) => {
   const next = () => {
     const h = ui.happening();
     if (h.phase.kind === "ended" || h.phase.kind === "review" || h.working || h.waiting) return;
+    if (offerNow()) return; // an offer of a skill first, as it waited for the turn that raised it, or the next, to end
     const w = ui.waiting.current;
     const lead = w.lead;
     w.lead = undefined;
@@ -116,6 +118,30 @@ export const queue = (ui: UI, fns: Fns) => {
     if (ui.owner.busy && command === 0 && /^\/(screen|settings|keybindings)$/i.test(q[0]!.text)) return;
     ui.view.current = FOLLOWING; // sending a prompt goes to the bottom (release 5 design, "Scrolling")
     void fns.submit(joined(q.splice(0, command === 0 ? 1 : command === -1 ? q.length : command), "\n\n"));
+  };
+  // The offers of a skill the session said (release 10 plan, step 22b), once the window is free: the first whose
+  // conversation is still the session's is asked, those before it dropped (Q29 (a)). True when one is asked.
+  const offerNow = () => {
+    const offers = ui.offers.current;
+    let o = offers.shift();
+    while (o && !o.live()) o = offers.shift();
+    if (!o) return false;
+    void offerAsked(o);
+    return true;
+  };
+  // An offer, as the window's own yes or no, in every mode the user's to answer, never the judge's; the lead's reason
+  // escaped as a hook's words are. Its own stop, as a turn's, so one the last turn left stopped refuses nothing; the
+  // queue waits for it, as for /memory's question. A yes says the draft is not built yet (step 23 replaces it).
+  const offerAsked = async (o: Offer) => {
+    ui.working.current = true;
+    ui.abort.current = new AbortController();
+    try {
+      const question = visible(offerQuestion(o.reason), { tabs: true });
+      if (await (ui.asking.current?.(question, undefined, undefined, true) ?? false)) fns.say(gray(NOT_DRAFTED_YET));
+    } finally {
+      ui.working.current = false;
+      fns.next();
+    }
   };
   // The skill a first word types, when it is one the user may type, as the `/` menu lists them (release 10 plan, step
   // 15): by its name as listed or any other spelling the registry knows, `project:name` and `superpowers:name` among

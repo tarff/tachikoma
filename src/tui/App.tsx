@@ -20,6 +20,7 @@ import type { UserRules } from "../safety/rules.js";
 import type { Shell } from "../safety/split.js";
 import { SETTINGS, type Settings, shownFile } from "../settings.js";
 import { watchSettings } from "../settingsWatch.js";
+import type { Offer as SkillOffer } from "../skills/offer.js";
 import type { Registry } from "../skills/registry.js";
 import { noted } from "../tools/files.js";
 import type { SkillTool } from "../tools/skill.js";
@@ -503,6 +504,12 @@ export function App(props: AppProps) {
     // Long-term memory's changes redraw the status line's marker (8d plan, step 28).
     const onMemory = () => ui.rerender((n) => n + 1);
     ui.bus.on("memory", onMemory);
+    // An offer of a skill waits until the window is free, then is asked (release 10 plan, step 22b; queue.ts, next).
+    const onOffer = (o: SkillOffer) => {
+      ui.offers.current.push(o);
+      latest.current.next();
+    };
+    ui.bus.on("offer", onOffer);
     // A server's forms (release 8c plan, Task 12; choice 29): each field asked in the prompt's place, as the detail view
     // closes and a printed-out view comes back for a question; a stop of the form's signal takes it away. A visit request
     // is the window's own yes or no. The form open, its server's and its kind, is kept for Notification's wait, and its
@@ -608,6 +615,7 @@ export function App(props: AppProps) {
       ui.bus.off("hook-status", onHookStatus);
       ui.bus.off("mcp-note", onMcpNote);
       ui.bus.off("memory", onMemory);
+      ui.bus.off("offer", onOffer);
       unbindForms?.();
       // However the screen closes, /exit or Ctrl-C or Ctrl-D twice, no subagent goes on spending; nor does a turn, which
       // Ink ending on a drawing error would leave with nothing on screen. Commands stop unrecorded, so a resume reports

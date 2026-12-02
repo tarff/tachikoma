@@ -38,6 +38,7 @@ import { NO_UV } from "../src/memory/memory.js";
 import { memoryPaths, roomName } from "../src/memory/paths.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
 import { NOT_BUILT, NOT_INSTALLED, NOT_RUNNING } from "../src/sandbox/image.js";
+import { OFFER_REQUEST } from "../src/skills/offer.js";
 import { removeTree, tempDir } from "./helpers.js";
 import { type FakeOptions, fakeHelper, fakeServer, httpFake, readLog, signInFake } from "./mcp/fake.js";
 
@@ -3112,9 +3113,11 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
       res.writeHead(200, { "content-length": MODEL_BYTES.length }).end(MODEL_BYTES),
     );
     // The lead: a turn whose prompt holds FUMBLE reads a file that is not there, then one that is, then says "done";
-    // any other turn says "done" at once. A lesson request is counted, and answered at once or once released.
+    // any other turn says "done" at once. A lesson request is counted, and answered at once or once released; an offer
+    // of a skill's is counted and answered "none" (release 10 plan, step 22b).
     const sent: { tools?: { function: { name: string } }[]; messages: { role: string; content: unknown }[] }[] = [];
     let lessonAsks = 0;
+    let offerAsks = 0;
     const heldLessons: (() => void)[] = [];
     let lessonsGo = !o.holdLesson;
     const answer = (res: http.ServerResponse, message: object) => {
@@ -3140,6 +3143,10 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
           if (lessonsGo) go();
           else heldLessons.push(go);
           return;
+        }
+        if (JSON.stringify(asked.messages).includes(OFFER_REQUEST.slice(0, 40))) {
+          offerAsks++;
+          return void answer(res, { content: "none" });
         }
         sent.push(asked);
         if (o.upFirst && !up) return void waiting.push(() => reply(asked, res));
@@ -3288,6 +3295,7 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
     return {
       top, proj, data, paths, env, run, sent, control, added, calls: callsMade, dropped, serving, hubPids, uvPids,
       lessonAsks: () => lessonAsks,
+      offerAsks: () => offerAsks,
       releaseLessons: () => {
         lessonsGo = true;
         for (const go of heldLessons.splice(0)) go();
@@ -3437,6 +3445,20 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
     expect(await p.closed).toBe(0);
     expect(c.sent).toHaveLength(6);
     expect(c.lessonAsks()).toBe(0);
+  });
+
+  // Release 10 plan, step 22b: the offer of a skill is the window's, with memory off too (Q11 (a)); -p sends none.
+  it("asks the lead whether a fixed failure is worth a skill in the window, memory off, and never in -p", async () => {
+    const c = await memoryCase();
+    const w = c.run(true);
+    await answered(w, "n");
+    await w.type("please FUMBLE");
+    await vi.waitFor(() => expect(c.offerAsks()).toBe(1), WAIT);
+    expect(await w.exit()).toBe(0);
+    expect(w.plain()).not.toContain("This could be a skill"); // its answer was "none"
+    const p = c.run(false, "-p", "please FUMBLE");
+    expect(await p.closed).toBe(0);
+    expect(c.offerAsks()).toBe(1);
   });
 
   // The hub's start fails only once the run has answered, while its exit waits for the start (option A).

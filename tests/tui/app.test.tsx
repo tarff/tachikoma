@@ -52,6 +52,7 @@ import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS } from "../../src/tools/index.js";
 import { skillTool } from "../../src/tools/skill.js";
+import { NOT_DRAFTED_YET, OFFER_REQUEST } from "../../src/skills/offer.js";
 import { Registry } from "../../src/skills/registry.js";
 import type { Event as HookEvent, Hook, HooksConfig } from "../../src/hooks/config.js";
 import { Hooks } from "../../src/hooks/hooks.js";
@@ -240,6 +241,7 @@ async function mount(
     // folder, whose skills `project` writes first, and the built-in folders given, none unless given; none when not
     // given.
     skills?: { home: string; builtIn?: string[]; project?: (root: string) => void };
+    offers?: boolean; // the offer of a skill, as cli.tsx gives the window's session (release 10 plan, step 22b)
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -316,6 +318,7 @@ async function mount(
     ...(opts.copies ? { copies: place, checkpoints: new Checkpoints(ctx.workspace, place) } : {}),
     // A rewind's two reads of the session's file, as cli.tsx gives the window's (release 9 plan, step 5).
     rewinding: windowSessions,
+    ...(opts.offers ? { offers: true } : {}),
   });
   // The skill tool's run of a typed skill, as cli.tsx makes it: asked about through the session's own gate, run in the
   // project folder.
@@ -18165,5 +18168,107 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
         expect([x.seen.length, worker.seen]).toEqual([1, [task(`${at(h, "forky")}Look at again.\n`)]]);
         expect(lastSent(lead, 1)[1]).toEqual({ type: "text", text: "from w", from: "skill" });
       });
+  });
+});
+
+// The offer of a skill (release 10 plan, step 22b): asked after the turn that raised it, in the window's yes/no form,
+// in every mode the user's own question; held while another turn runs; never asked once its conversation is gone.
+describe("App's offers of a skill", { timeout: 30_000 }, () => {
+  // The lead: the conversation's turns in order, each a turn or one still to come; each offer request held until the
+  // test answers it.
+  class OfferLead implements Provider {
+    readonly id = "fake:a";
+    readonly offers: { answer: (text: string) => void; stopped: () => boolean }[] = [];
+    constructor(private readonly turns: (Turn | Promise<Turn>)[]) {}
+    complete(req: CompletionRequest): Promise<Turn> {
+      if (req.system === OFFER_REQUEST) {
+        return new Promise((resolve) =>
+          this.offers.push({ answer: (text) => resolve(reply(text)), stopped: () => req.signal?.aborted === true }));
+      }
+      const next = this.turns.shift();
+      return next ? Promise.resolve(next) : Promise.reject(new Error("ran out of turns"));
+    }
+  }
+  // A turn whose read of a file not there fails and whose read of one there works, then `done`.
+  const fumbled = (done = "done") => [
+    callTool("r1", "read_file", { path: "missing.txt" }),
+    callTool("r2", "read_file", { path: "there.txt" }),
+    reply(done),
+  ];
+  const QUESTION = "This could be a skill: reading the right file. Draft it? [y/n]";
+  async function offering(turns: (Turn | Promise<Turn>)[], more: Parameters<typeof mount>[1] = {}) {
+    const lead = new OfferLead(turns);
+    const m = await mount([], { lead, offers: true, ...more });
+    writeFileSync(path.join(m.ctx.root, "there.txt"), "the text\n");
+    return { ...m, lead };
+  }
+
+  it("asks after the turn, in the window's form, the lead's reason escaped; a no says only the answer", async () => {
+    const { app, lead } = await offering(fumbled());
+    await type(app, "go");
+    await until(app, "done");
+    await waitFor(() => lead.offers.length === 1);
+    lead.offers[0]!.answer("reading the right file\u001b[31m");
+    await until(app, "This could be a skill: reading the right file\\u001b[31m. Draft it? [y/n]");
+    await press(app, "n");
+    await until(app, "This could be a skill: reading the right file\\u001b[31m. Draft it: no");
+    expect(app.lastFrame()).not.toContain(NOT_DRAFTED_YET);
+  });
+
+  it("says on a yes that drafting comes in a later step", async () => {
+    const { app, lead } = await offering(fumbled());
+    await type(app, "go");
+    await waitFor(() => lead.offers.length === 1);
+    lead.offers[0]!.answer("reading the right file");
+    await until(app, QUESTION);
+    await press(app, "y");
+    await until(app, NOT_DRAFTED_YET);
+  });
+
+  it("holds an offer that comes during the next turn until that turn ends", async () => {
+    let finish!: (t: Turn) => void;
+    const { app, lead } = await offering([...fumbled("first done"), new Promise<Turn>((r) => (finish = r))]);
+    await type(app, "one");
+    await until(app, "first done");
+    await type(app, "two");
+    await waitFor(() => lead.offers.length === 1);
+    lead.offers[0]!.answer("reading the right file");
+    await tick();
+    expect(app.lastFrame()).not.toContain("This could be a skill");
+    finish(reply("second done"));
+    await until(app, "second done");
+    await until(app, QUESTION);
+  });
+
+  it.each(["never", "auto"] as const)("asks the user in %s mode, never the judge", async (mode) => {
+    const judge = new FakeProvider("j", []);
+    const { app, lead } = await offering(fumbled(), { mode, judge });
+    await type(app, "go");
+    await waitFor(() => lead.offers.length === 1);
+    lead.offers[0]!.answer("reading the right file");
+    await until(app, QUESTION);
+    expect(judge.seen).toEqual([]);
+  });
+
+  it("shows nothing for an answer that comes after /clear, which stopped its request", async () => {
+    const { app, lead } = await offering(fumbled());
+    await type(app, "go");
+    await waitFor(() => lead.offers.length === 1);
+    await type(app, "/clear");
+    await until(app, "Started a new session");
+    expect(lead.offers[0]!.stopped()).toBe(true);
+    lead.offers[0]!.answer("reading the right file");
+    await tick();
+    expect(app.lastFrame()).not.toContain("This could be a skill");
+  });
+
+  it("does not ask an offer whose conversation is gone by the time the window is free", async () => {
+    const { app, bus } = await offering([]);
+    const kept = { failed: { name: "read_file", input: {} }, error: "ENOENT", lessons: [] };
+    bus.emit("offer", { reason: "gone by now", kept, live: () => false });
+    await tick();
+    expect(app.lastFrame()).not.toContain("This could be a skill");
+    bus.emit("offer", { reason: "reading the right file", kept, live: () => true });
+    await until(app, QUESTION);
   });
 });

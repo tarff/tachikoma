@@ -934,6 +934,8 @@ const { session, pictures } = leadSession({
   setup: { now: setupNow, today: () => localDate(), root, platform: process.platform },
   // A rewind's two reads of the session's file, the window's alone, as only the window rewinds (release 9 plan, step 5).
   ...(interactive && { rewinding: windowSessions }),
+  // The offer of a skill at a turn's end, the window's alone, as -p has no one to ask (release 10 plan, step 22b).
+  ...(interactive && { offers: true }),
   // The lead's file copies, and the place marked on each typed prompt's line (release 9 plan, step 12).
   ...(checkpoints && { checkpoints, copies: checkpoints.place }),
   ...(leftovers && { leftovers }), // the interrupted restore's clean-up, which Restore code waits for (step 15's review)
