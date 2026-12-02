@@ -175,8 +175,9 @@ const unlessStopped = <T>(p: Promise<T>, signal?: AbortSignal) =>
 // not got, or a stop came while it was being got, so nothing was sent or saved (release 8c plan, Task 13);
 // `unexpanded`, when a typed skill did not run, with the one line saying why, and `declined` when it was refused rather
 // than failed, nothing sent or saved either (release 10 plan, step 15); `cancelled`, when the user's stop came while a
-// UserPromptSubmit or UserPromptExpansion hook ran, or, for a typed skill, during the waits before its commands or
-// while they ran, nothing sent or saved, so the window gives the words back (step 15's review, the user's choices).
+// UserPromptSubmit or UserPromptExpansion hook ran, during the note's search or the switch's wait, or while a typed
+// skill's commands ran, nothing sent or saved, so the window gives the words back (step 15's review, the user's
+// choices).
 export type Ended =
   | { blocked: string }
   | { stopped: string; unsent?: true }
@@ -1255,11 +1256,11 @@ export class Session {
     // next prompt.
     const due = this.#recallDue;
     const recalled = words ? await this.#recall(words, signal) : [];
-    // A typed skill's words come back at a stop here and at the switch's wait (step 15's review, the user's choice).
-    const stopped = skill ? ({ cancelled: true } as const) : undefined;
+    // A prompt's words come back at a stop here and at the switch's wait (step 15's review rounds 1 and 2, the user's
+    // choices).
     if (!recalled) {
       if (before) hooks!.restoreRuns(before);
-      return stopped;
+      return { cancelled: true };
     }
     // A prompt of the user's waits for the latest switch's PostModelSwitch hooks until 5 s after the window started sending
     // it, and no longer, before anything is kept or taken, so a stop meanwhile ends the turn as one during UserPromptSubmit
@@ -1270,7 +1271,7 @@ export class Session {
       if (before) hooks!.restoreRuns(before);
       // The note is still due for the message that does go, as at a stop during the search (Codex review 3 of 8e, point 2).
       this.#recallDue = due;
-      return stopped;
+      return { cancelled: true };
     }
     // A typed skill's text follows the typed line, marked a skill's (Q32 (a)), and its `disallowed-tools` go from the
     // turn's first request (step 11). One that does not run, or the user's stop while it runs, sends and saves nothing,

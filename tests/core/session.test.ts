@@ -7186,7 +7186,7 @@ describe("Session, PostModelSwitch (release 8e plan, step 14)", { timeout: 15_00
     const sent = s.session.send("go", stop.signal, undefined, Date.now());
     await wait(1_000);
     stop.abort();
-    expect(await sent).toBeUndefined();
+    expect(await sent).toEqual({ cancelled: true }); // the words back (step 15's review round 2)
     expect([b.seen, s.session.prompts, s.session.messages, waiting]).toEqual([[], [], [], ["t1 finished"]]);
     expect(s.hooks.runs).toBe(listed);
     runs[0]!.finish(ran("b leads now"));
@@ -8579,5 +8579,35 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       abort.abort();
       expect(await sent).toEqual({ cancelled: true });
       expect([s.ran, s.lead.seen, s.session.messages]).toEqual([[], [], []]);
+    });
+
+  // Step 15's review round 2 (the user's choice): an ordinary prompt stopped at either wait gives its words back too.
+  it("gives an ordinary prompt's words back at a stop during the search for the note from memory", async () => {
+    const abort = new AbortController();
+    const searched: string[] = [];
+    const palace = { searchTwo: (words: string) => (searched.push(words), new Promise(() => {})) } as unknown as Palace;
+    const recall = { memory: { on: () => true, palace }, room: "r", timeout: 1_000 };
+    const s = await setup({ turns: [reply("ok")], recall });
+    s.session.start("startup");
+    const sent = s.session.send("hello there", abort.signal);
+    for (let i = 0; !searched.length; i++) {
+      if (i === 500) throw new Error("the search never started");
+      await sleep(20);
+    }
+    abort.abort();
+    expect(await sent).toEqual({ cancelled: true });
+    expect([s.lead.seen, s.session.messages, s.session.prompts]).toEqual([[], [], []]);
+  });
+
+  it("gives an ordinary prompt's words back at a stop while the switch's PostModelSwitch hook is waited for",
+    async () => {
+      const abort = new AbortController();
+      const s = await setup({ says: [{ event: "PostModelSwitch", stdout: "", wait: 3_000 }], turns: [reply("ok")] });
+      s.session.setLead(s.lead, { from_model: "a", to_model: "a", requested_model: "fake:a", source: "command" });
+      const sent = s.session.send("hello there", abort.signal, undefined, Date.now());
+      await sleep(500); // well inside the 5 s wait (SWITCH_WAIT)
+      abort.abort();
+      expect(await sent).toEqual({ cancelled: true });
+      expect([s.lead.seen, s.session.messages, s.session.prompts]).toEqual([[], [], []]);
     });
 });

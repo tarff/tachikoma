@@ -108,6 +108,24 @@ describe("Registry", () => {
     expect(r.lookup("DEPLOY")).toBeUndefined();
   });
 
+  // Step 15's review round 2 (the user's choice): the case-free fold looks only at skills the user may type, so a
+  // hidden one (`user-invocable: false`, or named like a built-in command) listed first does not shadow a visible one.
+  // An exact spelling of a skill the user may type still wins.
+  it("finds in any letter case only a skill the user may type, passing over a hidden one listed first", async () => {
+    const m = await machine();
+    await m.put("home/.tachikoma/skills/a/SKILL.md", "name: Alpha\ndescription: hidden\nuser-invocable: false");
+    await m.put("home/.tachikoma/skills/b/SKILL.md", "name: alpha\ndescription: shown");
+    await m.put("home/.tachikoma/skills/c/SKILL.md", "name: Clear\ndescription: named like /clear");
+    await m.put("home/.tachikoma/skills/e/SKILL.md", "name: Beta\ndescription: upper");
+    await m.put("home/.tachikoma/skills/f/SKILL.md", "name: beta\ndescription: lower");
+    const r = await m.open();
+    expect(r.find("ALPHA")?.description).toBe("shown");
+    expect(r.find("Alpha")?.description).toBe("shown");
+    expect(r.find("CLEAR")).toBeUndefined();
+    expect(r.find("beta")?.description).toBe("lower");
+    expect(r.find("Beta")?.description).toBe("upper");
+  });
+
   it("skips a second skill of the same name from one place, with one line", async () => {
     const m = await machine();
     await m.put("home/.tachikoma/skills/a/SKILL.md", "name: same\ndescription: first");

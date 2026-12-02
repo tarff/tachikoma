@@ -147,19 +147,26 @@ export class Registry {
   // The skill a typed `/word` names, its letter case ignored (release 10 plan, step 15's review, the user's choice):
   // its exact spelling first, as lookup; otherwise the first listed name, in list order, then the first folder's name,
   // that matches it in any case, `superpowers:` in any case too. The model's `skill` tool keeps exact names (lookup).
+  // Only skills the user may type count, so a hidden one never shadows another (step 15's review round 2).
   find(spelling: string): Skill | undefined {
     const exact = this.lookup(spelling);
-    if (exact) return exact;
-    const any = (word: string) => [...this.by].find(([name]) => name.toLowerCase() === word)?.[1];
+    if (exact && this.typable(exact)) return exact;
+    const any = (word: string) =>
+      [...this.by].find(([name, s]) => this.typable(s) && name.toLowerCase() === word)?.[1];
     const lower = spelling.toLowerCase();
     const bare = lower.startsWith(PREFIX) ? lower.slice(PREFIX.length) : undefined;
     return any(lower) ?? (bare !== undefined && !bare.includes(":") ? any(bare) : undefined);
   }
 
-  // The `/` menu's skills: those the user may run whose name no built-in command has.
+  // A skill the user may type: one they may run whose name no built-in command has.
+  private typable(s: Skill): boolean {
+    return s.userInvocable && !this.commandNamed.has(s);
+  }
+
+  // The `/` menu's skills: those the user may type.
   menu(): MenuEntry[] {
     return this.skills
-      .filter((s) => s.userInvocable && !this.commandNamed.has(s))
+      .filter((s) => this.typable(s))
       .map((s) => ({ name: s.name, description: s.description, hint: s.argumentHint }));
   }
 
