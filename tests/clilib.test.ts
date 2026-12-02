@@ -67,12 +67,14 @@ import {
   systemAgain,
   tidyOpened,
   tilde,
+  typedInPrint,
   unreadReason,
   waitForBackground,
   WindowSessions,
 } from "../src/clilib.js";
 import { type Ended, Session } from "../src/core/session.js";
 import { setupNote } from "../src/core/setup.js";
+import type { Skill } from "../src/skills/load.js";
 import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "../src/tools/commands.js";
 import { writeFileTool } from "../src/tools/files.js";
 import { SEGMENTS } from "../src/tui/segments.js";
@@ -1046,6 +1048,27 @@ describe("turnAnswer", () => {
     expect(turnAnswer(saved.at(-1), [...saved, user("again")])).toBeUndefined();
     expect(turnAnswer(saved.at(-1), [...saved, user("again"), model("a", "b")])).toBe("a\nb");
     expect(turnAnswer(undefined, [user("hi"), model("new")])).toBe("new");
+  });
+});
+
+// Release 10 plan, step 18 (Q3 (a)): -p reads its first word only, against the skills the user may type, found as the
+// window finds them; `find` stands in for the registry's.
+describe("typedInPrint", () => {
+  const alpha = { name: "alpha" } as Skill;
+  const find = (spelling: string) => (spelling.toLowerCase() === "alpha" ? alpha : undefined);
+  it("gives the skill the first word types, the rest of the text its arguments", () => {
+    expect(typedInPrint("/alpha  the plan\nand more ", find)).toEqual({ skill: alpha, args: "the plan\nand more" });
+    expect(typedInPrint("/Alpha", find)).toEqual({ skill: alpha, args: "" });
+  });
+  it("gives /new-skill in any letter case, whatever follows it", () => {
+    for (const text of ["/new-skill", "/New-Skill a skill for deploys"]) {
+      expect(typedInPrint(text, find)).toBe("new-skill");
+    }
+  });
+  it("gives nothing for any other text, a /word that names no skill included", () => {
+    for (const text of ["hello /alpha", "/beta now", "/tmp is full", "alpha", "/new-skills"]) {
+      expect(typedInPrint(text, find)).toBeUndefined();
+    }
   });
 });
 

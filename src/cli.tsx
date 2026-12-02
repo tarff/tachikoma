@@ -35,6 +35,7 @@ import {
   MAX_TASKS,
   mcpLines,
   networkLine,
+  NEW_SKILL_IN_PRINT,
   newSaved,
   openSaved,
   placeOf,
@@ -55,6 +56,7 @@ import {
   tidyOpened,
   tilde,
   turnAnswer,
+  typedInPrint,
   waitForBackground,
   WindowSessions,
 } from "./clilib.js";
@@ -955,7 +957,8 @@ if (parsed.print !== undefined) {
   if (parsed.json) {
     // A hook's grey lines too, each a line of its own (release 8b plan, Task 8; the user's choice, 2026-11-09), and the MCP
     // ones (release 8c plan, choice 26).
-    for (const event of ["message", "usage", "error", "lead", "hook-note", "mcp-note"] as const) {
+    // The window's grey notes too, a skill's lines among them (release 10 plan, step 18).
+    for (const event of ["message", "usage", "error", "lead", "hook-note", "mcp-note", "note"] as const) {
       bus.on(event, (data: unknown) => console.log(jsonLine(event, data)));
     }
   } else {
@@ -973,12 +976,16 @@ if (parsed.print !== undefined) {
     bus.on("hook-note", (line) => console.error(`note: ${visible(line, { tabs: true })}`));
     // An MCP grey line so too (choice 26); a failure is `mcp: <line>`, as every other kind's (above).
     bus.on("mcp-note", (line) => console.error(`note: ${visible(line, { tabs: true })}`));
+    // The window's grey notes so too: a skill's lines, the skills list's over its budget (release 10 plan, step 18).
+    bus.on("note", (line) => console.error(`note: ${visible(line, { tabs: true })}`));
   }
   // Started once the listeners are on, before the prompt is sent, which waits for them (choice 25). Memory too, in the
   // background, which the prompt never waits for (Q9).
   servers.startAll();
   memory.start();
   for (const line of mcpLines(servers, { print: true })) bus.emit("mcp-note", line);
+  // The skills skipped or warned of at load, grey, as the window says them at its launch (release 10 plan, step 18).
+  for (const line of registry.lines) console.error(gray(line));
   // Loaded once the error listeners are on, so a start line or mend that failed is said now, not at the first write.
   for (const line of said) console.error(gray(line.text));
   opened.shown(); // before the load, which says a write that failed (release 9 plan, step 15)
@@ -1014,7 +1021,19 @@ if (parsed.print !== undefined) {
     if (note) console.error(note);
   };
   const before = session.messages.at(-1);
-  const first = await session.send(parsed.print, stop.signal);
+  // -p's first word (release 10 plan, step 18; Q3 (a)): `/new-skill` is refused with its line and fails the run. A
+  // skill the user may type runs through the window's path with no way to ask: a model of another provider stays
+  // unasked (skills/models.ts), and a command the gate would ask about reaches the launch's ask, which declines it. A
+  // skill that did not run says its one line, as the window does, and the run fails, as at a blocked prompt.
+  const typed = typedInPrint(parsed.print, (spelling) => registry.find(spelling));
+  if (typed === "new-skill") {
+    console.error(NEW_SKILL_IN_PRINT);
+    failed = true;
+  }
+  const typedSkill = typed && typed !== "new-skill" ? skill.typed(typed.skill, typed.args) : undefined;
+  const first =
+    typed === "new-skill" ? undefined : await session.send(parsed.print, stop.signal, undefined, undefined, typedSkill);
+  if (first && "unexpanded" in first) console.error(prose(first.unexpanded));
   printAnswer(before);
   // Then the wait while background commands run, a turn for each ending, unless the first turn ended the run; either way
   // what is left stops as the window's close stops it (background commands design, "With -p"; plan, choices 25 and 29).

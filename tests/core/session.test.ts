@@ -8371,12 +8371,14 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
   }
   type Says = { event: Event; stdout: string; code?: number; wait?: number };
   // The skill tool as the launch makes it, each command ending at once with `out of <command>`, exit code 1 when
-  // `o.fails`, every command allowed unless `o.no`; hooks at `o.says`, each matching every command; `o.recall`, the
-  // note from memory. With `o.make`, how a skill's model is made, the shared path chooses a typed skill's model for its
-  // turn, through the same hooks (step 16); `o.lead` leads in place of the stand-in, `o.fallback` rescues a refusal.
+  // `o.fails`, every command allowed unless `o.no`; hooks at `o.says`, each matching every command, handed to the
+  // shared path too; `o.recall`, the note from memory. With `o.make`, how a skill's model is made, the shared path
+  // chooses a typed skill's model for its turn (step 16); `o.lead` leads in place of the stand-in, `o.fallback` rescues
+  // a refusal.
+  // With `o.worker`, a fork skill's subagent runs on it and is waited for, as with -p (step 18).
   async function setup(o: {
     says?: Says[]; turns: Turn[]; no?: boolean; fails?: boolean; recall?: SessionRecall;
-    make?: (spec: string) => Provider; lead?: Provider; fallback?: Provider;
+    make?: (spec: string) => Provider; lead?: Provider; fallback?: Provider; worker?: Provider;
   }) {
     const own = await tempDir("tachi-typed-");
     const script = path.join(own, "hook.cjs");
@@ -8412,6 +8414,8 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     let session!: Session;
     const kept = { user: { refused: "not used" }, project: { refused: "not used" } };
     const hooked = hooks.length ? new Hooks({ hooks, off: false, leftOut: [] }, where, bus) : undefined;
+    const worker = o.worker;
+    const tasks = worker && new Tasks({ bus, max: 1, worker: () => worker, system: "sub", tools: [], ctx });
     const tool = skillTool({
       registry: { model: () => [], lookup: () => undefined, kept },
       uses: new Map(),
@@ -8427,10 +8431,9 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
         timeout: DEFAULT_TIMEOUT,
         platform: "linux",
         gitBash: () => null,
-        ...(o.make && {
-          models: { lead: session.lead, lastReply: session.lastReply, make: o.make },
-          ...(hooked && { hooks: hooked }),
-        }),
+        ...(o.make && { models: { lead: session.lead, lastReply: session.lastReply, make: o.make } }),
+        ...(hooked && { hooks: hooked }),
+        ...(tasks && { fork: { tasks, wait: true } }),
       }),
       takeAway: (names) => session.takeAway(names),
       note: (line) => bus.emit("note", line),
@@ -8831,6 +8834,45 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       s.session.effortChanged("max");
       await s.typed("/alpha now", front("model: sonnet\n"), "now", async () => true);
       expect(turn.sent).toEqual(["max"]);
+    });
+  });
+
+  // Step 18: -p types a skill through the same path with no way to ask (cli.tsx). Each kind of stop ends the turn with
+  // no request to the model and its line; a skill's model of the lead's own provider, and another provider's, are the
+  // "its model" tests above that pass no way to ask.
+  describe("with no way to ask, as with -p", () => {
+    const stdout = (o: object) => JSON.stringify(o);
+    type Case = [string, { says?: Says[]; no?: boolean; fails?: boolean }, object, string[], string[]];
+    it.each<Case>([
+      ["a UserPromptExpansion hook's block", { says: [{ event: "UserPromptExpansion",
+        stdout: stdout({ decision: "block", reason: "not today" }) }] }, { blocked: "not today" }, [],
+      ["A UserPromptExpansion hook blocked /alpha: not today"]],
+      ["a command the gate declines", { no: true }, {
+        unexpanded: 'Shell command permission check failed for pattern "echo alpha"', declined: true }, [], []],
+      ["a failed command", { fails: true }, {
+        unexpanded: 'Shell command failed for pattern "echo alpha":\nout of echo alpha' }, ["echo alpha"], []],
+      ["a PreSkillShellCommand hook's continue: false", { says: [{ event: "PreSkillShellCommand",
+        stdout: stdout({ continue: false, stopReason: "halt" }) }] }, {
+        unexpanded: "Operation stopped by hook: halt", declined: true }, [], []],
+    ])("ends the turn at %s with no request to the model and its line", async (_name, o, ended, ran, notes) => {
+      const s = await setup({ ...o, turns: [reply("ok")] });
+      expect(await s.typed("/alpha now", skillOf("alpha"), "now")).toEqual(ended);
+      expect([s.ran, s.lead.seen, s.session.messages, s.notes]).toEqual([ran, [], [], notes]);
+    });
+
+    it("waits for a fork skill's subagent and sends the lead its answer after the typed line", async () => {
+      const worker = new FakeProvider("w", [reply("found it")]);
+      const s = await setup({ turns: [reply("ok")], worker });
+      const forky = skillOf("forky", "userSettings", "context: fork\n");
+      expect(await s.typed("/forky now", forky, "now")).toBeUndefined();
+      const task = { role: "user", parts: [{ type: "text", text: "forky now: out of echo forky\n" }] };
+      expect(worker.seen).toEqual([[task]]); // the filled text alone, none of the conversation
+      expect(s.lead.seen).toHaveLength(1);
+      expect(s.lead.seen[0]!.at(-1)!.parts).toEqual([
+        { type: "text", text: "/forky now" },
+        { type: "text", text: "found it", from: "skill" },
+      ]);
+      expect(s.notes).toEqual([]); // waited for: no "started in the background" line
     });
   });
 });

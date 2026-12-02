@@ -955,6 +955,108 @@ process.stdin.resume().on("end", () => {
     expect(await w.exit()).toBe(0);
     expect(said().split("Skippedtheskillin")).toHaveLength(2);
   });
+
+  // Release 10 plan, step 18 (Q3 (a), Q32 (a)): a skill typed with -p. The lead is a stand-in for OpenAI's chat
+  // completions on the loopback address, as above, answering "done" and keeping each request's last message; the skills
+  // are the pretend home's, each folder's SKILL.md the text given ("" leaves the folder without one); `hooks` are made
+  // with the test's own folder, where a skill's command would write.
+  async function typedRun(o: { prompt: string; skills?: Record<string, string>; hooks?: (top: string) => object }) {
+    const top = tempDir("tachi-cli-typed-");
+    const proj = path.join(top, "proj");
+    mkdirSync(proj);
+    const home = homeWith(JSON.stringify(o.hooks ? { hooks: o.hooks(top) } : {}));
+    for (const [name, text] of Object.entries(o.skills ?? {})) {
+      const dir = path.join(home.HOME, ".tachikoma", "skills", name);
+      mkdirSync(dir, { recursive: true });
+      if (text) writeFileSync(path.join(dir, "SKILL.md"), text);
+    }
+    const sent: { role: string; content?: unknown }[] = [];
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        sent.push((JSON.parse(body) as { messages: (typeof sent)[number][] }).messages.at(-1)!);
+        const choice = { index: 0, finish_reason: "stop", message: { role: "assistant", content: "done" } };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const answer = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const env = { cwd: proj, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, ...home };
+    return { ...(await tachiLater("--lead", "openai:lead", "-p", o.prompt, env)), sent, proj };
+  }
+  const skillText = (name: string, front: string, body: string) =>
+    `---\nname: ${name}\ndescription: does ${name}\n${front}---\n${body}`;
+
+  it("with -p, sends a typed skill's line, then the skill's text", { timeout: 60_000 }, async () => {
+    const skills = { alpha: skillText("alpha", "", "Look at $ARGUMENTS.\n") };
+    const r = await typedRun({ prompt: "/alpha the plan", skills });
+    expect([r.code, r.stdout, r.stderr]).toEqual([0, "done\n", ""]);
+    expect(r.sent).toHaveLength(1);
+    expect(r.sent[0]!.role).toBe("user");
+    expect(r.sent[0]!.content).toMatch(/^\/alpha the plan\nLook at the plan\.\n/);
+  });
+
+  it("with -p, refuses /new-skill with its line and exit code 1, sending nothing", { timeout: 60_000 }, async () => {
+    const r = await typedRun({ prompt: "/new-skill a skill for deploys" });
+    expect(r).toMatchObject({
+      code: 1,
+      stdout: "",
+      stderr: "/new-skill does not run with -p: there is no one to ask before a skill is saved.\n",
+    });
+    expect(r.sent).toEqual([]);
+  });
+
+  it("with -p, fails a typed skill a UserPromptExpansion hook blocks with its line, sending nothing",
+    { timeout: 60_000 }, async () => {
+      const block = JSON.stringify({ decision: "block", reason: "not today" });
+      const hooks = (top: string) => {
+        const script = path.join(top, "block.cjs");
+        writeFileSync(script, `process.stdout.write(${JSON.stringify(block)});`);
+        return { UserPromptExpansion: [{ hooks: [{ type: "command", command: process.execPath, args: [script] }] }] };
+      };
+      const skills = { alpha: skillText("alpha", "", "alpha $ARGUMENTS\n") };
+      const r = await typedRun({ prompt: "/alpha now", skills, hooks });
+      const line = "note: A UserPromptExpansion hook blocked /alpha: not today\n";
+      expect(r).toMatchObject({ code: 1, stdout: "", stderr: line });
+      expect(r.sent).toEqual([]);
+    });
+
+  // The plan's case 4: the skill's command needs approval in ask mode, so -p's own ask declines it, and the run's exit
+  // status is the one headlessExit gives a declined run.
+  it("with -p, declines a typed skill's command that needs approval: nothing runs or is sent, exit code 1",
+    { timeout: 60_000 }, async () => {
+      const skills = { marking: skillText("marking", "", "!`echo made > marker.txt`\n") };
+      const r = await typedRun({ prompt: "/marking", skills });
+      expect([r.code, r.stdout]).toEqual([1, ""]);
+      expect(r.stderr).toContain("declined, nobody to ask in -p mode");
+      expect(r.stderr).toContain('Shell command permission check failed for pattern "echo made > marker.txt"\n');
+      expect(existsSync(path.join(r.proj, "marker.txt"))).toBe(false);
+      expect(r.sent).toEqual([]);
+    });
+
+  // Step 12's review: with -p the skills skipped at load are said on the error output, grey as the launch's other
+  // lines, and a skill's lines as notes; here a skill naming another provider's model stays on the lead, with its line.
+  it("with -p, says the skills skipped at load and a typed skill's lines on its error output", { timeout: 60_000 },
+    async () => {
+      const skills = { broken: "", alpha: skillText("alpha", "model: ollama:none\n", "alpha $ARGUMENTS\n") };
+      const r = await typedRun({ prompt: "/alpha now", skills });
+      expect([r.code, r.stdout, r.sent.length]).toEqual([0, "done\n", 1]);
+      const lines = r.stderr.split("\n");
+      const broken = (l: string) => l.startsWith("Skipped the skill in ") && l.endsWith("broken: it has no SKILL.md.");
+      expect(lines.filter(broken)).toHaveLength(1);
+      expect(lines).toContain(
+        "note: /alpha stays on the lead: with -p there is no one to ask before this conversation is sent to " +
+          "ollama:none.",
+      );
+    });
 });
 
 // Release 8a plan, Task 6: saved sessions at launch. The model is a stand-in for OpenAI's chat completions served by the

@@ -44,6 +44,7 @@ import type { Site } from "./sandbox/sites.js";
 import { checkSites, holdLine, leftLine, removeSitesNet, startSitesNet } from "./sandbox/sitesNet.js";
 import { MANIFEST, type Manifest, PENDING, removeCopySync, snapshot } from "./sandbox/snapshot.js";
 import type { SandboxLimits, Settings } from "./settings.js";
+import type { Skill } from "./skills/load.js";
 import { screen } from "./tui/describe.js";
 import { gitBranch } from "./tui/git.js";
 import { Pictures } from "./tui/pictures.js";
@@ -279,6 +280,20 @@ export function turnAnswer(before: Message | undefined, messages: Message[]): st
   const last = messages.at(-1);
   if (!last || last === before || last.role !== "assistant") return undefined;
   return last.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
+}
+
+// -p's first word (release 10 plan, step 18; Q3 (a)): `/new-skill`, in any letter case as the window's commands, which
+// -p refuses with this line; a skill the user may type, found as the window finds it (`find`, the registry's), the rest
+// of the text its arguments; or nothing, and the text is sent as it is, a `/word` that names no skill included.
+export const NEW_SKILL_IN_PRINT = "/new-skill does not run with -p: there is no one to ask before a skill is saved.";
+export function typedInPrint(
+  text: string,
+  find: (spelling: string) => Skill | undefined,
+): "new-skill" | { skill: Skill; args: string } | undefined {
+  const [first = ""] = text.split(/\s+/);
+  if (first.toLowerCase() === "/new-skill") return "new-skill";
+  const skill = first.startsWith("/") ? find(first.slice(1)) : undefined;
+  return skill && { skill, args: text.slice(first.length).trim() };
 }
 
 // Claude Code's headless page, "Background tasks at exit": -p's waiting line after 5 s (background commands plan, "Numbers
