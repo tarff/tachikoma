@@ -942,6 +942,19 @@ process.stdin.resume().on("end", () => {
     const r = tachi("-p", "hi", { ...homeWith('{"lead": "openai:none"}'), OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" });
     expect(r.stderr).toContain("Could not reach http://127.0.0.1:9/v1");
   });
+
+  // Release 10 plan, step 12's review (the user's choice): the lines for skills skipped at load are said once, grey, at
+  // the window's launch.
+  it("says a skill skipped at load once in the window's launch lines", { timeout: 60_000 }, async () => {
+    const home = homeWith("{}");
+    mkdirSync(path.join(home.HOME, ".tachikoma", "skills", "broken"), { recursive: true }); // a skill with no SKILL.md
+    const w = windowLater("--lead", "ollama:none", home);
+    // Run together, as the window wraps a long line.
+    const said = () => stripVTControlCharacters(w.stdout()).replace(/\s+/g, "");
+    await vi.waitFor(() => expect(said()).toContain("broken:ithasnoSKILL.md."), { timeout: 15_000 });
+    expect(await w.exit()).toBe(0);
+    expect(said().split("Skippedtheskillin")).toHaveLength(2);
+  });
 });
 
 // Release 8a plan, Task 6: saved sessions at launch. The model is a stand-in for OpenAI's chat completions served by the

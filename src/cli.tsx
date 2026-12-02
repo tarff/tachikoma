@@ -1148,8 +1148,12 @@ if (parsed.print !== undefined) {
       // tool rows folded as they were live (release 8c plan, Task 15), with the live lines' marks (TUI design pass, Task 3).
       intro: [
         ...startLines,
-        // Memory's line without uv after the sandbox's (8d plan, step 27).
-        ...[instructionsLine(instructions, os.homedir()), ...(box?.lines ?? []), ...(noUv ? [noUv] : [])].flatMap(
+        // Memory's line without uv after the sandbox's (8d plan, step 27), then the skills skipped or warned of at load
+        // (release 10 plan, step 12's review).
+        ...[
+          instructionsLine(instructions, os.homedir()), ...(box?.lines ?? []), ...(noUv ? [noUv] : []),
+          ...registry.lines,
+        ].flatMap(
           (text) => (text === null ? [] : [{ text, color: "muted" as const }]),
         ),
         ...conversationLines(opened.conversation.messages, { asked: new Set(opened.conversation.asked), shell, names: mcpNames(servers), palette: colours, root: workspace.root }, width),
