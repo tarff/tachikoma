@@ -795,7 +795,8 @@ export const queue = (ui: UI, fns: Fns) => {
   const drafting = async (make: (signal: AbortSignal) => Promise<Drafted | undefined>) => {
     const { got, signal } = await between(make);
     if (signal.aborted || !got) return;
-    if ("line" in got) return fns.say({ text: got.line, color: "error" });
+    // A failed request's line grey, as approved; too long and a tool call red (step 23's review).
+    if ("line" in got) return fns.say(got.grey ? gray(got.line) : { text: got.line, color: "error" });
     const lines: Line[] = got.draft.split(/\r?\n/).map((text) => ({ text: visible(text, { tabs: true }) }));
     if ("problem" in got.checked) lines.push({ text: got.checked.problem, color: "error" });
     fns.say(...lines);

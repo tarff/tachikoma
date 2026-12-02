@@ -18538,6 +18538,62 @@ describe("App's /new-skill", { timeout: 30_000 }, () => {
     expect(inputs).toEqual([expect.objectContaining({ hook_event_name: "UserPromptSubmit", prompt: "go" })]);
   });
 
+  // Step 23's review: the colours approved: a failed request's line and an empty conversation's grey, too long, a tool
+  // call and a draft that cannot be saved red.
+  it("shows each line in its approved colour", async () => {
+    await inColour(1, async () => {
+      const lead = new DraftLead();
+      const { app } = await mount([], { lead });
+      const coloured = (code: string, line: string) =>
+        waitFor(() => app.lastFrame()!.includes(`${code}${line.slice(0, 30)}`));
+      const GREY = "\u001b[90m";
+      const RED = "\u001b[31m";
+      await type(app, "/new-skill");
+      await coloured(GREY, NOTHING_TO_DRAFT);
+      await type(app, "/new-skill deploys");
+      await waitFor(() => lead.drafts.length === 1);
+      lead.drafts[0]!.answer(new Error("connection reset"));
+      await coloured(GREY, "The skill could not be drafted (connection reset)");
+      await type(app, "/new-skill deploys");
+      await waitFor(() => lead.drafts.length === 2);
+      lead.drafts[1]!.answer(callTool("w1", "write_file", { path: "new.txt", content: "x" }));
+      await coloured(RED, TOOL_CALL_DRAFT);
+      await type(app, "/new-skill deploys");
+      await waitFor(() => lead.drafts.length === 3);
+      lead.drafts[2]!.answer(reply('---\nname: "deploy-check"\n---\nSteps.'));
+      await coloured(RED, 'This draft cannot be saved: its frontmatter has no "description" field.');
+      lead.contextWindow = async () => 10;
+      lead.countTokens = async () => 5_000;
+      await type(app, "/new-skill deploys");
+      await coloured(RED, TOO_LONG_TO_DRAFT);
+    });
+  });
+
+  it("escapes the draft's control characters and keeps its tabs", async () => {
+    const lead = new DraftLead();
+    const { app } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    lead.drafts[0]!.answer(reply(`${GOOD}\n2. Then\u001b[31m red\tand on.`));
+    await until(app, "2. Then\\u001b[31m red");
+    expect(app.lastFrame()).not.toContain("\u001b[31m red");
+    expect(app.lastFrame()).not.toContain(String.fromCharCode(0x21e5)); // the arrow a tab escaped would show as
+  });
+
+  // A conversation -c or -r opens, as cli.tsx loads it, holds messages, so a bare /new-skill drafts from it.
+  it("drafts from a resumed conversation for a bare /new-skill", async () => {
+    const lead = new DraftLead();
+    const { app, session } = await mount([], { lead, restored: true });
+    session.load({ id: "r", system: "t", prompts: ["hello"], calls: [], nextPicture: 1, nextTask: 1, messages: [
+      { role: "user", parts: [{ type: "text", text: "hello" }] },
+      { role: "assistant", parts: [{ type: "text", text: "Hi." }] },
+    ] });
+    await type(app, "/new-skill");
+    await waitFor(() => lead.drafts.length === 1);
+    expect(lead.drafts[0]!.req.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(flat(app)).not.toContain(NOTHING_TO_DRAFT);
+  });
+
   it("runs the command, not a user's skill named new-skill", async () => {
     const h = tempDir("tachi-skills-home-");
     const folder = path.join(h, ".tachikoma", "skills", "new-skill");

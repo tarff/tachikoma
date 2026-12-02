@@ -68,6 +68,14 @@ describe("the call a turn offers about", () => {
       error: "read_file failed", lessons: ["L1", "L2"] });
   });
 
+  // Step 23's review: the error cut at 30,000 characters, as the calls are, so the offer request and the draft's both
+  // send it cut.
+  it("keeps the error cut at 30,000 characters", () => {
+    const long = { ...failed("shell", { command: "npm test" }), error: "e".repeat(30_010) };
+    expect(keptOf([long, ok("shell", { command: "npm test -w" })], ROOT)!.error)
+      .toBe(`${"e".repeat(30_000)}\n[cut: 10 more characters]`);
+  });
+
   it("is none when no call was fixed and none had a lesson", () => {
     expect(keptOf([failed("shell", { command: "npm test" }), ok("read_file", { path: "a" })], ROOT)).toBeUndefined();
     expect(keptOf([failed("shell", { command: "npm test" }, [])], ROOT)).toBeUndefined();

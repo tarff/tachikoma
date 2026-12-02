@@ -1,4 +1,5 @@
 import type { Bus } from "../core/bus.js";
+import { truncate } from "../core/session.js";
 import type { Message, Provider, Turn } from "../core/types.js";
 import { lessonIn, pairOf, type Ran } from "../memory/lessons.js";
 
@@ -58,7 +59,7 @@ export function keptOf(calls: Tried[], root: string, turn?: number): Kept | unde
   const ran = (c: Ran) => ({ name: c.name, input: c.input });
   return {
     failed: ran(failed),
-    error: failed.error ?? "",
+    error: truncate(failed.error ?? ""), // cut at 30,000 characters, as the calls are (step 23's review)
     ...(pair && { worked: ran(pair.worked) }),
     lessons: failed.lessons ?? [],
     ...(turn !== undefined && { turn }),

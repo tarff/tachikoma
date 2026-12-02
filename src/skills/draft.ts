@@ -57,8 +57,12 @@ export const TOO_LONG_TO_DRAFT = "This conversation is too long to draft a skill
   "or type /new-skill <what it should cover>.";
 export const TOOL_CALL_DRAFT = "The model answered with a tool call instead of a skill draft; nothing was run or " +
   "saved. Try /new-skill again.";
-// A request that failed, or a reply cut off or empty.
-export const notDrafted = (reason: string) => `The skill could not be drafted (${reason}); nothing was saved.`;
+// A request that failed, or a reply cut off or empty: grey, as approved; the reason, which can be a provider's words,
+// escaped as the draft is, tabs kept (step 23's review).
+export const notDrafted = (reason: string) => ({
+  line: `The skill could not be drafted (${visible(reason, { tabs: true })}); nothing was saved.`,
+  grey: true as const,
+});
 const EMPTY = "the draft came back empty";
 
 // A name by the rules for saving (Q20 (a); before-build checks, section D, item 14, and the user's answer): 1 to 64
@@ -100,15 +104,15 @@ export function checked(draft: string): Checked {
 }
 
 // A draft and its check, or one line saying why there is none.
-export type Drafted = { draft: string; checked: Checked } | { line: string };
+export type Drafted = { draft: string; checked: Checked } | { line: string; grey?: true };
 
 // The answer (step 22a, part 3): the whole reply's text, its parts joined, is the draft; a reply cut off, or with no
 // text, has none, and one with only a tool call says so, the call never run.
 export function draftOf(turn: Turn): Drafted {
-  if (turn.cutOff) return { line: notDrafted(turn.cutOff.detail) };
+  if (turn.cutOff) return notDrafted(turn.cutOff.detail);
   const draft = turn.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("").trim();
   if (draft) return { draft, checked: checked(draft) };
-  return { line: turn.parts.some((p) => p.type === "tool_call") ? TOOL_CALL_DRAFT : notDrafted(EMPTY) };
+  return turn.parts.some((p) => p.type === "tool_call") ? { line: TOOL_CALL_DRAFT } : notDrafted(EMPTY);
 }
 
 type Drafting = Pick<Session, "lead" | "skillLessons" | "newSkill" | "live">;
@@ -129,7 +133,7 @@ export async function draftAfterOffer(s: Drafting, o: Offer, bus: Bus, signal: A
     const messages: Message[] = [{ role: "user", parts: [{ type: "text", text }] }];
     turn = await lead.complete({ system: draftRequest(AFTER_OFFER), messages, tools: [], signal, cache: false });
   } catch (err) {
-    return signal.aborted ? undefined : { line: notDrafted(errorText(err)) };
+    return signal.aborted ? undefined : notDrafted(errorText(err));
   }
   for (const d of turn.declined ?? []) bus.emit("usage", { ...d, lesson: true });
   bus.emit("usage", { provider: turn.servedBy ?? lead.id, usage: turn.usage, lesson: true });
@@ -148,7 +152,7 @@ export async function draftAfterCommand(s: Drafting, words: string, signal: Abor
   try {
     turn = await s.newSkill(text, signal);
   } catch (err) {
-    return signal.aborted ? undefined : { line: notDrafted(errorText(err)) };
+    return signal.aborted ? undefined : notDrafted(errorText(err));
   }
   if (turn === undefined || signal.aborted || !live()) return undefined;
   return turn === "too long" ? { line: TOO_LONG_TO_DRAFT } : draftOf(turn);

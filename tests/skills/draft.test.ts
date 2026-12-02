@@ -10,7 +10,7 @@ import {
   AFTER_NEW_SKILL, AFTER_OFFER, checked, draftAfterCommand, draftAfterOffer, draftOf, draftRequest, NOTHING_TO_DRAFT,
   TOO_LONG_TO_DRAFT, TOOL_CALL_DRAFT,
 } from "../../src/skills/draft.js";
-import type { Offer } from "../../src/skills/offer.js";
+import { keptOf, type Offer } from "../../src/skills/offer.js";
 import { matchText } from "../../src/tools/memory.js";
 import { defineTool, type ToolContext } from "../../src/tools/tool.js";
 import { callTool, reply, usage } from "../helpers.js";
@@ -45,6 +45,7 @@ const AFTER_THE_COMMAND = `${OPENING}\n\n${MIDDLE_B}\n\n${REST}`;
 
 const GOOD = "---\nname: \"deploy-check\"\ndescription: \"Use when deploying\"\n---\n\n1. Check the branch.\n";
 const GOOD_CHECKED = { name: "deploy-check", description: "Use when deploying" };
+const PNG = Buffer.from("iVBORw0KGgo=", "base64"); // a picture's data, never read here
 
 // A provider that keeps each request whole, but what cannot be copied, and answers each from `answers` in order, or
 // holds it until the test answers it once `answers` runs out.
@@ -189,6 +190,18 @@ describe("the draft after an offer", () => {
     expect(textOf(lead.requests[0]!)).not.toContain(far.text);
   });
 
+  // Step 23's review: the error is cut at 30,000 characters where the turn is kept, as the calls are.
+  it("sends the error cut at 30,000 characters, as the offer request cuts it", async () => {
+    const error = "e".repeat(30_010);
+    const kept = keptOf([{ name: "shell", input: { command: "git push" }, outcome: "failed", error },
+      { name: "shell", input: { command: "git push -u" }, outcome: "ok" }], ".")!;
+    const lead = new Recording([reply(GOOD)]);
+    const { session, bus } = sessionOf(lead);
+    await draftAfterOffer(session, { reason: "pushing", kept, live: () => true }, bus, going());
+    expect(textOf(lead.requests[0]!)).toContain(
+      `Its error: ${"e".repeat(30_000)}\n[cut: 10 more characters]\nThe call that worked: `);
+  });
+
   it("adds no lesson and searches nothing with memory off", async () => {
     const { palace, searched } = palaceOf([hit("Push with -u the first time.", 0.2)]);
     const lead = new Recording([reply(GOOD)]);
@@ -285,12 +298,41 @@ describe("the draft after /new-skill", () => {
     expect(await draftAfterCommand(session, "deploys", going())).toEqual({ line: TOO_LONG_TO_DRAFT });
   });
 
-  it("says one line for a request that failed", async () => {
+  it("says one grey line for a request that failed", async () => {
     const lead = new Recording([new Error("connection reset")]);
     const { session } = sessionOf(lead);
     expect(await draftAfterCommand(session, "deploys", going())).toEqual({
       line: "The skill could not be drafted (connection reset); nothing was saved.",
+      grey: true,
     });
+  });
+
+  // Step 23's review: the provider's words are escaped as the draft's are, tabs kept.
+  it("escapes the reason a request failed, keeping its tabs", async () => {
+    const lead = new Recording([new Error("reset\u001b[31m\tnow")]);
+    const { session } = sessionOf(lead);
+    expect(await draftAfterCommand(session, "deploys", going())).toEqual({
+      line: "The skill could not be drafted (reset\\u001b[31m\tnow); nothing was saved.",
+      grey: true,
+    });
+  });
+
+  // Step 23's review: the pictures go with the request as with the conversation's own (#req): the image in its
+  // message, and the session's one store of shrunk copies.
+  it("carries the conversation's pictures, with the session's shrunk copies", async () => {
+    const shrunk: unknown[] = [];
+    const lead = new Recording([reply("Seen."), reply(GOOD)]);
+    const complete = lead.complete.bind(lead);
+    lead.complete = (req) => (shrunk.push(req.shrunk), complete(req));
+    const { session } = sessionOf(lead);
+    const image = { type: "image" as const, id: 1, mediaType: "image/png" as const, data: PNG };
+    await session.send([{ type: "text", text: "look at " }, image]);
+    await draftAfterCommand(session, "", going());
+    expect(lead.requests[1]!.messages[0]!.parts.map((p) => [p.type, "id" in p ? p.id : undefined]))
+      .toEqual([["text", undefined], ["image", 1]]);
+    expect(shrunk).toHaveLength(2);
+    expect(shrunk[1]).toBeInstanceOf(Map);
+    expect(shrunk[1]).toBe(shrunk[0]);
   });
 
   it("gives nothing once stopped, and an answer that comes after changes nothing", async () => {
@@ -335,12 +377,12 @@ describe("the answer", () => {
     expect(draftOf(callTool("c1", "write_file", { path: "a", content: "b" }))).toEqual({ line: TOOL_CALL_DRAFT });
   });
 
-  it("is one line for a reply cut off or empty", () => {
+  it("is one grey line for a reply cut off or empty", () => {
     const cut = { kind: "max_tokens" as const, detail: "The response hit the output limit" };
-    expect(draftOf(turn([{ type: "text", text: GOOD }], cut)))
-      .toEqual({ line: "The skill could not be drafted (The response hit the output limit); nothing was saved." });
+    expect(draftOf(turn([{ type: "text", text: GOOD }], cut))).toEqual(
+      { line: "The skill could not be drafted (The response hit the output limit); nothing was saved.", grey: true });
     expect(draftOf(turn([{ type: "text", text: " \n" }])))
-      .toEqual({ line: "The skill could not be drafted (the draft came back empty); nothing was saved." });
+      .toEqual({ line: "The skill could not be drafted (the draft came back empty); nothing was saved.", grey: true });
   });
 });
 
