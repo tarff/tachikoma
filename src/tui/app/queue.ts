@@ -790,16 +790,13 @@ export const queue = (ui: UI, fns: Fns) => {
   };
   // A draft of a skill (release 10 plan, step 23), asked for as /compact asks for its summary (between): what is typed
   // waits in the queue, and Esc or Ctrl-C stops it, saying nothing, an answer that comes after changing nothing. The
-  // draft is shown whole, escaped as a hook's words are, then, for one that cannot be saved, the line saying why; until
-  // step 25, that is all.
+  // draft goes to the user's review (review.ts, step 25), which shows it whole.
   const drafting = async (make: (signal: AbortSignal) => Promise<Drafted | undefined>) => {
     const { got, signal } = await between(make);
     if (signal.aborted || !got) return;
     // A failed request's line grey, as approved; too long and a tool call red (step 23's review).
     if ("line" in got) return fns.say(got.grey ? gray(got.line) : { text: got.line, color: "error" });
-    const lines: Line[] = got.draft.split(/\r?\n/).map((text) => ({ text: visible(text, { tabs: true }) }));
-    if ("problem" in got.checked) lines.push({ text: got.checked.problem, color: "error" });
-    fns.say(...lines);
+    await fns.reviewDraft(got.draft);
   };
   // /new-skill [what it should cover] (release 10 plan, step 23): straight to the draft, never a prompt, so neither
   // UserPromptSubmit nor UserPromptExpansion fires. With no words and no message in the conversation (a launch, /clear,

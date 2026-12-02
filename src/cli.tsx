@@ -1232,8 +1232,12 @@ if (parsed.print !== undefined) {
       mcp: { servers, project: projectServers },
       shell,
       // The skills for the `/` menu and a typed `/name args`, run through the skill tool's shared path (release 10
-      // plan, step 15).
-      skills: { find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed },
+      // plan, step 15); and for a draft's save, the folders kept at launch and the read of the three places after it
+      // (step 25).
+      skills: {
+        find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed,
+        lookup: (n) => registry.lookup(n), kept: registry.kept, read: () => registry.read(),
+      },
       // Memory's closing as the window is left (8d plan, step 27; Q16): the lesson requests cancelled, the saver's
       // last chance, then the hub left.
       ...(saveLast ? { closeMemory: () => memory.close({ lessons: "cancel", save: saveLast }) } : {}),

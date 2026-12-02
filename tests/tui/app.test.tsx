@@ -76,6 +76,7 @@ import { App, type AppProps } from "../../src/tui/App.js";
 import { Bindings, type Context, DEFAULTS, tableOf } from "../../src/tui/bindings.js";
 import { Clipboard, type Reader, readImage } from "../../src/tui/clipboard.js";
 import { asBlock } from "../../src/tui/describe.js";
+import type { Runner } from "../../src/tui/external.js";
 import { conversationLines, mcpNames } from "../../src/tui/fold.js";
 import { mcpRow } from "../../src/tui/McpList.js";
 import { Pictures, type Read } from "../../src/tui/pictures.js";
@@ -242,9 +243,12 @@ async function mount(
     copies?: boolean | string;
     // The skills, as cli.tsx makes them (release 10 plan, step 15): the registry over `home`, the mount's project
     // folder, whose skills `project` writes first, and the built-in folders given, none unless given; none when not
-    // given.
-    skills?: { home: string; builtIn?: string[]; project?: (root: string) => void };
+    // given. `listed`: the skill tool's list goes with each request, as cli.tsx gives it the session (step 25).
+    skills?: { home: string; builtIn?: string[]; project?: (root: string) => void; listed?: boolean };
     offers?: boolean; // the offer of a skill, as cli.tsx gives the window's session (release 10 plan, step 22b)
+    // The editor's start for a draft's edit (release 10 plan, step 25): one that fails when not given, so no test
+    // starts a real editor.
+    editorRun?: AppProps["editorRun"];
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -303,28 +307,8 @@ async function mount(
   const mcp = opts.mcp && { project: [], ...opts.mcp(bus) };
   if (mcp) onTestFinished(() => mcp.servers.stopAll());
   if (mcp && hooks) mcp.servers.forms.useHooks(hooks); // as cli.tsx gives the servers' forms the hooks (release 8c plan, Task 12)
-  const session = new Session({
-    lead,
-    tools,
-    system: "t",
-    // The instruction files read again (release 8a plan, choice 3), and those they put in (release 8e plan, step 15).
-    systemNow: async () => ({ system: "t, read again", files: opts.instructions ?? [] }),
-    ctx: { ...ctx, gate },
-    bus,
-    pictures,
-    tasks,
-    inbox: () => [...windowSessions.lost(), ...tasks.take()],
-    ask: (...a) => ask(...a), // as cli.tsx gives it
-    ...(hooks ? { hooks } : {}),
-    ...(opts.servers ? { servers: opts.servers } : {}),
-    ...(mcp ? { servers: mcp.servers, mcp: mcpTools(mcp.servers, bus, approveOf(mcp.servers)) } : {}),
-    ...(opts.copies ? { copies: place, checkpoints: new Checkpoints(ctx.workspace, place) } : {}),
-    // A rewind's two reads of the session's file, as cli.tsx gives the window's (release 9 plan, step 5).
-    rewinding: windowSessions,
-    ...(opts.offers ? { offers: true } : {}),
-  });
   // The skill tool's run of a typed skill, as cli.tsx makes it: asked about through the session's own gate, run in the
-  // project folder.
+  // project folder. Made before the session, which takes its list with `listed` (step 25).
   opts.skills?.project?.(ctx.root);
   const places = opts.skills && {
     home: opts.skills.home, root: ctx.root, commands: NAMES, builtIn: opts.skills.builtIn ?? [],
@@ -351,8 +335,33 @@ async function mount(
     takeAway: (names) => session.takeAway(names),
     note: (line) => bus.emit("note", line),
   });
+  const session = new Session({
+    lead,
+    tools: skill && opts.skills?.listed ? [...tools, skill] : tools, // the skill tool among them, as cli.tsx has it
+    system: "t",
+    // The instruction files read again (release 8a plan, choice 3), and those they put in (release 8e plan, step 15).
+    systemNow: async () => ({ system: "t, read again", files: opts.instructions ?? [] }),
+    ctx: { ...ctx, gate },
+    bus,
+    pictures,
+    tasks,
+    inbox: () => [...windowSessions.lost(), ...tasks.take()],
+    ask: (...a) => ask(...a), // as cli.tsx gives it
+    ...(hooks ? { hooks } : {}),
+    ...(opts.servers ? { servers: opts.servers } : {}),
+    ...(mcp ? { servers: mcp.servers, mcp: mcpTools(mcp.servers, bus, approveOf(mcp.servers)) } : {}),
+    ...(opts.copies ? { copies: place, checkpoints: new Checkpoints(ctx.workspace, place) } : {}),
+    // A rewind's two reads of the session's file, as cli.tsx gives the window's (release 9 plan, step 5).
+    rewinding: windowSessions,
+    ...(opts.offers ? { offers: true } : {}),
+    ...(skill && opts.skills?.listed ? { skills: skill } : {}),
+  });
+  // As cli.tsx hands them to the window, with what a save needs (step 25).
   const typing: AppProps["skills"] = registry && skill
-    ? { find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed }
+    ? {
+      find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed, lookup: (n) => registry.lookup(n),
+      kept: registry.kept, read: () => registry.read(),
+    }
     : undefined;
   const historyFile = opts.historyFile ?? path.join(histories, `${nextHistory++}.jsonl`);
   if (opts.past) writeFileSync(historyFile, opts.past.map((p) => `${JSON.stringify(p)}\n`).join(""));
@@ -422,6 +431,7 @@ async function mount(
       {...(mcp ? { mcp } : {})}
       memory={opts.memory}
       skills={typing}
+      editorRun={opts.editorRun ?? (async () => Promise.reject(new Error("no editor in this test")))}
     />
   );
   const app = render(themed(tree, opts.theme));
@@ -18475,15 +18485,21 @@ describe("App's /new-skill", { timeout: 30_000 }, () => {
       'This draft cannot be saved: its name "Deploy--Check" is not 1 to 64 characters'],
     ["no description", '---\nname: "deploy-check"\n---\nSteps.',
       'This draft cannot be saved: its frontmatter has no "description" field.'],
-  ])("shows a draft with %s, its line, and no choice", async (_, draft, line) => {
+  ])("shows a draft with %s, its line, and only the choices edit and drop (step 25)", async (_, draft, line) => {
     const lead = new DraftLead([reply("next turn")]);
-    const { app } = await mount([], { lead });
+    const { app } = await mount([], { lead, skills: { home: tempDir("tachi-skills-home-") } });
     await type(app, "/new-skill deploys");
     await waitFor(() => lead.drafts.length === 1);
     lead.drafts[0]!.answer(reply(draft));
     await until(app, "Steps.");
     await said(app, line);
+    await until(app, "What to do with this draft:");
+    expect(app.lastFrame()).toContain("Edit it in the editor first");
+    expect(app.lastFrame()).toContain("Drop it");
+    expect(app.lastFrame()).not.toContain("Save to");
     expect(app.lastFrame()).not.toContain("? [y/n]");
+    await press(app, "\u001b");
+    await said(app, "The draft was dropped; nothing was saved.");
     await type(app, "go");
     await until(app, "next turn");
   });
@@ -18532,6 +18548,8 @@ describe("App's /new-skill", { timeout: 30_000 }, () => {
     await waitFor(() => lead.drafts.length === 1);
     lead.drafts[0]!.answer(reply(GOOD));
     await until(app, "1. Check the branch.");
+    await until(app, "What to do with this draft:");
+    await press(app, "\u001b"); // the draft dropped (step 25)
     await type(app, "go");
     for (let i = 0; i < 200 && !app.lastFrame()?.includes("next turn"); i++) await tick(); // a hook may be slow
     const inputs = readFileSync(out, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as object);
@@ -18562,6 +18580,8 @@ describe("App's /new-skill", { timeout: 30_000 }, () => {
       await waitFor(() => lead.drafts.length === 3);
       lead.drafts[2]!.answer(reply('---\nname: "deploy-check"\n---\nSteps.'));
       await coloured(RED, 'This draft cannot be saved: its frontmatter has no "description" field.');
+      await until(app, "What to do with this draft:");
+      await press(app, "\u001b"); // the draft dropped (step 25)
       lead.contextWindow = async () => 10;
       lead.countTokens = async () => 5_000;
       await type(app, "/new-skill deploys");
@@ -18604,5 +18624,322 @@ describe("App's /new-skill", { timeout: 30_000 }, () => {
     await type(app, "/new-skill deploys");
     await waitFor(() => lead.drafts.length === 1);
     expect(JSON.stringify(lead.drafts[0]!.req.messages)).not.toContain("Not this.");
+  });
+});
+
+// The review of a draft (release 10 plan, step 25; the design's "The user's review" and "Where a save can write"): the
+// draft shown whole with its choices, asked as a server's form asks a pick (Field.tsx); each save through step 24's
+// look and write, from the skills folders kept at launch. The editor is a stand-in run function handed to editText, so
+// no real editor starts.
+describe("App's review of a draft", { timeout: 30_000 }, () => {
+  // The lead: each draft request, after /new-skill or an offer's yes, answered with the next draft given; every other
+  // request kept and answered with the next turn.
+  class ReviewLead implements Provider {
+    readonly id = "fake:a";
+    readonly seen: CompletionRequest[] = [];
+    constructor(private readonly drafts: string[], private readonly turns: Turn[] = []) {}
+    complete(req: CompletionRequest): Promise<Turn> {
+      const last = req.messages.at(-1)?.parts.at(-1);
+      if (req.system?.startsWith(DRAFT_OPENING) || (last?.type === "text" && last.text.startsWith(DRAFT_OPENING))) {
+        const draft = this.drafts.shift();
+        return draft === undefined ? Promise.reject(new Error("no draft left")) : Promise.resolve(reply(draft));
+      }
+      this.seen.push(structuredClone({ ...req, signal: undefined, shrunk: undefined, leftOut: undefined }));
+      const next = this.turns.shift();
+      return next ? Promise.resolve(next) : Promise.reject(new Error("ran out of turns"));
+    }
+  }
+  const GOOD = '---\nname: "deploy-check"\ndescription: "Use when deploying"\n---\n\n1. Check the branch.';
+  const NEWER = '---\nname: "deploy-check"\ndescription: "Use when deploying"\n---\n\n1. Check the tag.';
+  const OLD = "---\nname: deploy-check\ndescription: Use when deploying\n---\nOld steps.\n";
+  const QUESTION = "What to do with this draft:";
+  const USER = `Save to your skills folder, ${path.join("~", ".tachikoma", "skills")}`;
+  const PROJECT =
+    `Save to this project's skills folder, ${path.join(".tachikoma", "skills")}, for everyone who clones it`;
+  const EDIT = "Edit it in the editor first";
+  const DROP = "Drop it";
+  const DROPPED = "The draft was dropped; nothing was saved.";
+  const THERE = "There is already a skill at";
+  const DOWN = "\u001b[B";
+  // A line that may wrap, looked for without colours, blanks or line breaks, as the typed skills' tests look.
+  const bare = (s: string) => stripVTControlCharacters(s).replace(/\s/g, "");
+  const said = (app: ReturnType<typeof render>, line: string) =>
+    waitFor(() => bare(app.lastFrame()!).includes(bare(line)));
+  const count = (app: ReturnType<typeof render>, line: string) => bare(app.lastFrame()!).split(bare(line)).length - 1;
+  // A skill's SKILL.md in the skills folder of the home or project folder `base`, and that file as the look names it.
+  const skillFile = (base: string, name: string) => path.join(base, ".tachikoma", "skills", name, "SKILL.md");
+  const real = (base: string, name: string) =>
+    path.join(realpathSync.native(base), ".tachikoma", "skills", name, "SKILL.md");
+  const put = (file: string, text: string) => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, text);
+  };
+  // The editor: each run saves the next text given, or fails when none is left; the text each run was given is kept.
+  function editor(edits: string[]) {
+    const given: string[] = [];
+    const run: Runner = async (_exe, args) => {
+      const file = /"([^"]*prompt\.md)"/.exec(args.at(-1)!)?.[1] ?? args.at(-1)!;
+      given.push(readFileSync(file, "utf8"));
+      const next = edits.shift();
+      if (next === undefined) return { code: 1, signal: null };
+      writeFileSync(file, next);
+      return { code: 0, signal: null };
+    };
+    return { run, given };
+  }
+  // A window whose home is the test's own, its skills read and listed as cli.tsx reads and lists them, with the draft
+  // given after `/new-skill deploys` and its choices up; `made` puts files in the home first.
+  async function reviewing(drafts: string[], more: {
+    turns?: Turn[]; edits?: string[]; made?: (home: string) => void; mode?: Mode; offers?: boolean; newSkill?: false;
+  } = {}) {
+    const home = tempDir("tachi-review-home-");
+    more.made?.(home);
+    const lead = new ReviewLead(drafts, more.turns);
+    const ed = editor(more.edits ?? []);
+    const m = await mount([], {
+      lead, skills: { home, listed: true }, editorRun: ed.run, ...(more.mode && { mode: more.mode }),
+      ...(more.offers && { offers: true }),
+    });
+    if (more.newSkill !== false) {
+      await type(m.app, "/new-skill deploys");
+      await until(m.app, QUESTION);
+    }
+    return { ...m, lead, home, editor: ed };
+  }
+
+  it("shows the draft with four choices and saves it to the user's skills folder on Enter; the / menu, a typed /name " +
+    "and the next request's list then have it", async () => {
+    const { app, home, ctx, lead } = await reviewing([GOOD], { turns: [reply("hi"), reply("ran it")] });
+    expect(app.lastFrame()).toContain("1. Check the branch.");
+    for (const choice of [USER, PROJECT, EDIT, DROP]) expect(app.lastFrame()).toContain(choice);
+    expect(existsSync(path.join(home, ".tachikoma"))).toBe(false);
+    await press(app, "\r");
+    await said(app, `Saved ${real(home, "deploy-check")}; type /deploy-check to run it.`);
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(GOOD);
+    expect(existsSync(path.join(ctx.root, ".tachikoma"))).toBe(false);
+    await press(app, "/dep");
+    await until(app, "  /deploy-check  Use when deploying\n");
+    await press(app, "\u0015");
+    await type(app, "hello");
+    await until(app, "hi");
+    expect(JSON.stringify(lead.seen[0]!.tools)).toContain("deploy-check");
+    await type(app, "/deploy-check");
+    await until(app, "ran it");
+    expect(JSON.stringify(lead.seen[1]!.messages.at(-1))).toContain("1. Check the branch.");
+  });
+
+  it("saves to the project's skills folder on the host, saying project:name when the name is taken", async () => {
+    const { app, home, ctx } = await reviewing([GOOD], { made: (h) => put(skillFile(h, "deploy-check"), OLD) });
+    await said(app,
+      "deploy-check is taken, so in this project's skills folder it would be listed as project:deploy-check.");
+    await press(app, DOWN, "\r");
+    await said(app, `Saved ${real(ctx.root, "deploy-check")}; type /project:deploy-check to run it.`);
+    expect(readFileSync(skillFile(ctx.root, "deploy-check"), "utf8")).toBe(GOOD);
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(OLD);
+    await press(app, "/proj");
+    await until(app, "/project:deploy-check");
+  });
+
+  it("hands the draft to the editor and comes back to the choices with the edited text, shown and checked again",
+    async () => {
+      const { app, home, editor: ed } = await reviewing([GOOD], { edits: [NEWER] });
+      await press(app, DOWN, DOWN, "\r");
+      await until(app, "1. Check the tag.");
+      expect(ed.given).toEqual([GOOD]);
+      await until(app, USER);
+      await press(app, "\r");
+      await said(app, `Saved ${real(home, "deploy-check")}`);
+      expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(NEWER);
+    });
+
+  it("takes the save choices away after a broken edit, and gives them back after a good one", async () => {
+    const broken = '---\nname: "deploy-check"\n---\nNo description.';
+    const { app, home } = await reviewing([GOOD], { edits: [broken, NEWER] });
+    await press(app, DOWN, DOWN, "\r");
+    await said(app, 'This draft cannot be saved: its frontmatter has no "description" field.');
+    await until(app, QUESTION);
+    expect(app.lastFrame()).not.toContain(USER);
+    expect(app.lastFrame()).not.toContain(PROJECT);
+    expect(app.lastFrame()).toContain(EDIT);
+    expect(app.lastFrame()).toContain(DROP);
+    await press(app, "\r"); // the edit, now first
+    await until(app, "1. Check the tag.");
+    await until(app, USER);
+    expect(existsSync(path.join(home, ".tachikoma"))).toBe(false);
+  });
+
+  it("says the editor failed and comes back to the choices with the draft as it was", async () => {
+    const { app, home } = await reviewing([GOOD]);
+    await press(app, DOWN, DOWN, "\r");
+    await said(app, `The editor failed (exit code 1). Set VISUAL or EDITOR, or "editor" in ${shownFile()}.`);
+    await until(app, USER);
+    await press(app, "\r");
+    await said(app, `Saved ${real(home, "deploy-check")}`);
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(GOOD);
+  });
+
+  it("drops the draft on Drop it and on Esc, saving nothing, and the next prompt runs", async () => {
+    const { app, home, ctx } = await reviewing([GOOD, GOOD], { turns: [reply("next turn")] });
+    await press(app, DOWN, DOWN, DOWN, "\r");
+    await said(app, DROPPED);
+    await type(app, "/new-skill deploys");
+    await until(app, QUESTION);
+    await press(app, "\u001b");
+    await waitFor(() => count(app, DROPPED) === 2);
+    await type(app, "go");
+    await until(app, "next turn");
+    expect(existsSync(path.join(home, ".tachikoma"))).toBe(false);
+    expect(existsSync(path.join(ctx.root, ".tachikoma"))).toBe(false);
+  });
+
+  it("asks replace or another name for a taken name, naming the file; a replace writes SKILL.md only, and the next " +
+    "typed /name runs the new text", async () => {
+    const { app, home, lead } = await reviewing([GOOD], {
+      turns: [reply("ran it")],
+      made: (h) => {
+        put(skillFile(h, "deploy-check"), OLD);
+        put(path.join(h, ".tachikoma", "skills", "deploy-check", "beside.md"), "beside\n");
+      },
+    });
+    await press(app, "\r");
+    await said(app, `${THERE} ${real(home, "deploy-check")}:`);
+    expect(app.lastFrame()).toContain("Replace it");
+    expect(app.lastFrame()).toContain("Give this one another name");
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(OLD);
+    await press(app, "\r");
+    await said(app, `Saved ${real(home, "deploy-check")}; type /deploy-check to run it.`);
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(GOOD);
+    expect(readFileSync(path.join(home, ".tachikoma", "skills", "deploy-check", "beside.md"), "utf8")).toBe("beside\n");
+    await type(app, "/deploy-check");
+    await until(app, "ran it");
+    const sentNow = JSON.stringify(lead.seen.at(-1)!.messages.at(-1));
+    expect(sentNow).toContain("1. Check the branch.");
+    expect(sentNow).not.toContain("Old steps.");
+  });
+
+  it("gives another name, asking again for one that breaks the rules, and saves under it with the frontmatter's name " +
+    "changed", async () => {
+    const { app, home } = await reviewing([GOOD], { made: (h) => put(skillFile(h, "deploy-check"), OLD) });
+    await press(app, "\r");
+    await said(app, THERE);
+    await press(app, DOWN, "\r");
+    await until(app, "Another name:");
+    await type(app, "Bad--Name");
+    await said(app, 'This draft cannot be saved: its name "Bad--Name" is not 1 to 64 characters');
+    await until(app, "Another name: Bad--Name");
+    await press(app, ..."Bad--Name".split("").map(() => "\u007f"));
+    await waitFor(() => !app.lastFrame()!.includes("Another name: B"));
+    await type(app, "deploy-tag");
+    await said(app, "The draft's name is now deploy-tag.");
+    await said(app, `Saved ${real(home, "deploy-tag")}; type /deploy-tag to run it.`);
+    expect(readFileSync(skillFile(home, "deploy-tag"), "utf8")).toBe(
+      '---\nname: "deploy-tag"\ndescription: "Use when deploying"\n---\n\n1. Check the branch.');
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(OLD);
+  });
+
+  it("says a place that changed while the replace question was up, saves nothing, and asks again", async () => {
+    const { app, home } = await reviewing([GOOD], { made: (h) => put(skillFile(h, "deploy-check"), OLD) });
+    await press(app, "\r");
+    await said(app, THERE);
+    writeFileSync(skillFile(home, "deploy-check"), "edited meanwhile\n");
+    await press(app, "\r");
+    await said(app, `Nothing was saved: ${real(home, "deploy-check")} changed while you were asked.`);
+    await until(app, QUESTION);
+    await until(app, USER);
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe("edited meanwhile\n");
+  });
+
+  it("says an error at the write and at the look, saves nothing, asks again, and goes on", async () => {
+    const { app, home } = await reviewing([GOOD], {
+      turns: [reply("next turn")], made: (h) => put(skillFile(h, "deploy-check"), OLD),
+    });
+    await press(app, "\r");
+    await said(app, THERE);
+    rmSync(path.join(home, ".tachikoma", "skills"), { recursive: true }); // the skills folder gone before the write
+    await press(app, "\r");
+    await said(app, "The skill could not be saved (ENOENT");
+    await until(app, USER);
+    await press(app, "\r"); // the look, now, finds no skills folder where it was at launch
+    await waitFor(() => count(app, "The skill could not be saved (ENOENT") === 2);
+    await until(app, QUESTION);
+    await press(app, "\u001b");
+    await said(app, DROPPED);
+    await type(app, "go");
+    await until(app, "next turn");
+    expect(existsSync(path.join(home, ".tachikoma", "skills"))).toBe(false);
+  });
+
+  it("says why for a link on the way and for a file in the skill folder's place, and asks again", async () => {
+    const elsewhere = tempDir("tachi-review-elsewhere-");
+    const { app, home } = await reviewing([GOOD], {
+      made: (h) => {
+        mkdirSync(path.join(h, ".tachikoma", "skills"), { recursive: true });
+        symlinkSync(elsewhere, path.join(h, ".tachikoma", "skills", "deploy-check"), "junction");
+      },
+    });
+    await press(app, "\r");
+    await said(app, `Nothing was saved: ${real(home, "deploy-check")}, or a folder on the way to it, is a link or ` +
+      "junction, and Tachikoma does not follow links in skills folders.");
+    await until(app, USER);
+    expect(readdirSync(elsewhere)).toEqual([]);
+    const other = await reviewing([GOOD], {
+      made: (h) => put(path.join(h, ".tachikoma", "skills", "deploy-check"), "a file\n"),
+    });
+    await press(other.app, "\r");
+    await said(other.app, `Nothing was saved: something on the way to ${real(other.home, "deploy-check")} is not a ` +
+      "folder, or the file there is not a plain file.");
+    await until(other.app, USER);
+  });
+
+  it.each(["never", "auto"] as const)("still asks in %s mode before saving anything", async (mode) => {
+    const { app, home } = await reviewing([GOOD], { mode });
+    await tick();
+    expect(existsSync(path.join(home, ".tachikoma"))).toBe(false);
+    await press(app, "\r");
+    await said(app, `Saved ${real(home, "deploy-check")}`);
+  });
+
+  it("reviews the draft an offer's yes asked for", async () => {
+    const { app, home, bus } = await reviewing([GOOD], { offers: true, newSkill: false });
+    const kept = { failed: { name: "read_file", input: {} }, error: "ENOENT", lessons: [] };
+    bus.emit("offer", { reason: "reading the right file", kept, live: () => true });
+    await until(app, "This could be a skill: reading the right file. Draft it? [y/n]");
+    await press(app, "y");
+    await until(app, QUESTION);
+    await press(app, "\r");
+    await said(app, `Saved ${real(home, "deploy-check")}`);
+  });
+
+  // The colours proposed: a save, a drop and a new name grey; what stopped a save red.
+  it("shows each line in its colour", async () => {
+    await inColour(1, async () => {
+      const { app, home } =
+        await reviewing([GOOD, GOOD, GOOD], { made: (h) => put(skillFile(h, "deploy-check"), OLD) });
+      const coloured = (code: string, line: string) => waitFor(() => app.lastFrame()!.includes(`${code}${line}`));
+      const GREY = "\u001b[90m";
+      const RED = "\u001b[31m";
+      await press(app, "\r");
+      await said(app, THERE);
+      writeFileSync(skillFile(home, "deploy-check"), "edited meanwhile\n");
+      await press(app, "\r");
+      await coloured(RED, "Nothing was saved: ");
+      await until(app, USER);
+      await press(app, "\r");
+      await said(app, THERE);
+      await press(app, DOWN, "\r");
+      await until(app, "Another name:");
+      await type(app, "deploy-tag");
+      await coloured(GREY, "The draft's name is now deploy-tag.");
+      await coloured(GREY, "Saved ");
+      await type(app, "/new-skill deploys");
+      await until(app, QUESTION);
+      await press(app, "\u001b");
+      await coloured(GREY, DROPPED);
+      rmSync(path.join(home, ".tachikoma", "skills"), { recursive: true });
+      await type(app, "/new-skill deploys");
+      await until(app, QUESTION);
+      await press(app, "\r");
+      await coloured(RED, "The skill could not be saved (");
+    });
   });
 });

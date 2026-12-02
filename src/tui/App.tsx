@@ -34,6 +34,7 @@ import { output } from "./app/output.js";
 import { pictureReads } from "./app/pictureReads.js";
 import { promptKeys } from "./app/promptKeys.js";
 import { queue } from "./app/queue.js";
+import { review } from "./app/review.js";
 import { rewind } from "./app/rewind.js";
 import { useAppState } from "./app/state.js";
 import { type Bindings, keyText } from "./bindings.js";
@@ -41,6 +42,7 @@ import { type Clipboard, imagePaths } from "./clipboard.js";
 import { Conversation, Linked, Printed } from "./Conversation.js";
 import { describe, fileShown, gapAfter, type Line, notice as noticeLine, previewStyles, screen as escaped, target } from "./describe.js";
 import { DetailView, keyRow, searchFor } from "./DetailView.js";
+import type { Runner } from "./external.js";
 import { Field } from "./Field.js";
 import { History } from "./history.js";
 import type { Mouse } from "./input.js";
@@ -183,8 +185,12 @@ export interface AppProps {
   shell?: Shell;
   // The skills (cli.tsx), for the `/` menu and a typed `/name args` (release 10 plan, step 15): the registry's look-up
   // of a typed name and menu, and the skill tool's run of a typed skill; without them, as in most tests, none can be
-  // typed.
-  skills?: Pick<Registry, "find" | "menu"> & Pick<SkillTool, "typed">;
+  // typed. A draft's save (step 25) takes the skills folders kept at launch, the exact look-up of a name, and the read
+  // of the three places again after it; without them a draft can only be edited or dropped.
+  skills?: Pick<Registry, "find" | "menu" | "lookup" | "kept" | "read"> & Pick<SkillTool, "typed">;
+  // The editor's start for a draft's edit (external.ts, Runner; release 10 plan, step 25): a test's stand-in, so none
+  // starts a real editor; the system's when not given.
+  editorRun?: Runner;
 }
 
 type OutputArea = ReturnType<typeof output>;
@@ -196,6 +202,7 @@ type KeyRoutingArea = ReturnType<typeof keyRouting>;
 type MouseArea = ReturnType<typeof mouse>;
 type PromptKeysArea = ReturnType<typeof promptKeys>;
 type RewindArea = ReturnType<typeof rewind>;
+type ReviewArea = ReturnType<typeof review>;
 // The type of `fns` (App, below), made from each area's own functions. An interface, not a type alias: every area's
 // `fns` names it, and with an alias the type checker would need the areas' types to work out this one, and this one
 // to work out theirs (TS2456).
@@ -216,6 +223,7 @@ export interface Fns {
   printOut: HandoverArea["printOut"]; reader: HandoverArea["reader"]; comeBack: HandoverArea["comeBack"];
   switchScreen: HandoverArea["switchScreen"]; away: HandoverArea["away"]; editorFailed: HandoverArea["editorFailed"];
   externalEditor: HandoverArea["externalEditor"]; openFile: HandoverArea["openFile"];
+  editDraft: HandoverArea["editDraft"];
   onSettings: LiveEditsArea["onSettings"]; onKeys: LiveEditsArea["onKeys"]; applyEntry: LiveEditsArea["applyEntry"];
   fileLead: LiveEditsArea["fileLead"]; setVim: LiveEditsArea["setVim"];
   route: KeyRoutingArea["route"]; lookUp: KeyRoutingArea["lookUp"]; chordKeys: KeyRoutingArea["chordKeys"];
@@ -235,6 +243,7 @@ export interface Fns {
   shown: PromptKeysArea["shown"]; endSearch: PromptKeysArea["endSearch"]; searchKey: PromptKeysArea["searchKey"];
   rewindOpen: RewindArea["rewindOpen"]; rewindOffer: RewindArea["rewindOffer"]; rewindPick: RewindArea["rewindPick"];
   rewindEnd: RewindArea["rewindEnd"];
+  reviewDraft: ReviewArea["reviewDraft"];
 }
 
 export function App(props: AppProps) {
@@ -253,6 +262,7 @@ export function App(props: AppProps) {
     mouse(ui, fns),
     promptKeys(ui, fns),
     rewind(ui, fns),
+    review(ui, fns),
   );
   // Its warning a notice, as the start-up's are (TUI design pass, Task 3's review).
   ui.history.current ??= new History(ui.historyFile, (line) => fns.say(noticeLine({ text: line, color: "accent" }, ui.palette)));

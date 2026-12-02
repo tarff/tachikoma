@@ -281,8 +281,17 @@ export const handover = (ui: UI, fns: Fns) => {
     const ran = await fns.away((command) => editFile(file, command));
     if (ran && "failed" in ran.got) fns.editorFailed(ran.command, ran.got.failed);
   };
+  // A skill's draft in the editor (release 10 plan, step 25), handed over as Ctrl+G's prompt is: its text in a private
+  // temporary file, and what the editor saved there; none when the editor failed, which says its line, or when Ink
+  // ended meanwhile. The editor's start is the App's own when a test gives one (editorRun).
+  const editDraft = async (text: string): Promise<string | undefined> => {
+    const ran = await fns.away((command) => editText(text, command, ui.editorRun));
+    if (!ran) return undefined;
+    if ("failed" in ran.got) return void fns.editorFailed(ran.command, ran.got.failed);
+    return ran.got.text;
+  };
   return {
     unselect, openDetail, closeDetail, printOut, reader, comeBack, switchScreen, away, editorFailed, externalEditor,
-    openFile,
+    openFile, editDraft,
   };
 };
