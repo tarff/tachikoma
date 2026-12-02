@@ -35,6 +35,21 @@ describe("toolsTaken", () => {
     });
   });
 
+  // The user's choice at step 11's review: a name ending in `*` takes every tool whose name starts with the part before
+  // it; a `*` anywhere else is not read. A bare `*` takes every tool, being stricter, never looser.
+  it("keeps a name ending in * that starts an MCP name or a Tachikoma tool's, a bare * included", () => {
+    expect(toolsTaken("deploy", ["mcp__docs__*", "memory_*", "*"])).toEqual({ names: ["mcp__docs__*", "memory_*", "*"], lines: [] });
+  });
+
+  it("warns of a * that starts no tool Tachikoma knows, or stands anywhere but at the end, and takes nothing for it", () => {
+    expect(toolsTaken("deploy", ["Web*", "Bash*", "mcp__*__lookup", "mem*ory_save"])).toEqual({
+      names: [],
+      lines: ["Web*", "Bash*", "mcp__*__lookup", "mem*ory_save"].map(
+        (name) => `/deploy names "${name}" in disallowed-tools, which is not a tool Tachikoma knows; nothing is taken away for it.`,
+      ),
+    });
+  });
+
   it("shows a control character in the skill's name and in a tool's name as an escape", () => {
     expect(toolsTaken("de\u001bploy", ["Web\nFetch"]).lines).toEqual([
       '/de\\u001bploy names "Web\u23ceFetch" in disallowed-tools, which is not a tool Tachikoma knows; nothing is taken away for it.',

@@ -1611,9 +1611,16 @@ export class Session {
     for (const name of names) this.#awayNext.add(name);
   }
 
-  // Whether a tool is taken away: for the turn by a skill, or for the session's whole run (release 10 plan, step 11).
-  #gone(name: string): boolean {
-    return this.#away.has(name) || (this.opts.takenAway?.includes(name) ?? false);
+  // Whether a tool is taken away, and for how long: for the session's whole run, or for the turn by a skill (release 10
+  // plan, step 11). A name ending in `*` takes every tool whose name starts with the part before it (the user's choice at
+  // step 11's review).
+  #gone(name: string): "session" | "turn" | undefined {
+    const takes = (taken: Iterable<string>) => {
+      for (const t of taken) if (t === name || (t.endsWith("*") && name.startsWith(t.slice(0, -1)))) return true;
+      return false;
+    };
+    if (this.opts.takenAway && takes(this.opts.takenAway)) return "session";
+    return takes(this.#away) ? "turn" : undefined;
   }
 
   // A turn's tools taken away end with it, as Claude Code's restriction clears at the next message (release 10 plan, step
@@ -1851,6 +1858,13 @@ export class Session {
       called.error = message; // the plain error, for the lesson ask (8d plan, step 26)
       return [result(call, message, true), "failed"];
     };
+    // A tool taken away is refused in words of its own, as a refusal, not an error (release 10 plan, step 11's review: the
+    // user's wording for the turn's).
+    const gone = this.#gone(call.name);
+    if (gone) {
+      const text = gone === "turn" ? `Tool ${call.name} is not available for the rest of this turn.` : `Tool ${call.name} is not available in this session.`;
+      return [result(call, text, true), "declined"];
+    }
     const tool = this.#tool(call.name);
     if (!tool) {
       const unknown = `Unknown tool: ${call.name}`;

@@ -7867,14 +7867,18 @@ describe("Session, tools a skill takes away", () => {
     spec: { name: "mcp__docs__lookup", description: "Looks a word up", inputSchema: { type: "object" } },
     server: "docs", tool: "lookup", connection: 1, definition: "{}", forJudge: "Looks a word up", forNote: "Looks a word up",
   };
+  const other: Offered = { ...lookup, spec: { ...lookup.spec, name: "mcp__other__x" }, server: "other", tool: "x" };
   const search = defineTool("tool_search", "Finds MCP tools", z.object({ query: z.string() }), async () => "none");
-  // The MCP tool is offered once `found.now` is set.
-  const mcpOf = (found: { now: boolean }): McpTools => ({
+  // `lookup` is offered once `found.now` is set, after the MCP tools offered from the start.
+  const mcpOf = (found: { now: boolean }, early: Offered[] = []): McpTools => ({
     loaded: new Set(),
-    offer: () => ({ defined: found.now ? [lookup] : [], search }),
+    offer: () => ({ defined: [...early, ...(found.now ? [lookup] : [])], search }),
     tool: (o) => ({ spec: o.spec, run: async () => "found" }),
   });
   const outputs = (m: Message) => m.parts.map((p) => (p.type === "tool_result" ? p.output : ""));
+  // The user's wording at step 11's review, and the session-long one's.
+  const forTurn = (name: string) => `Tool ${name} is not available for the rest of this turn.`;
+  const forSession = (name: string) => `Tool ${name} is not available in this session.`;
 
   it("runs every call of the skill's reply, then offers and runs none of its tools until the turn ends", async () => {
     const found = { now: false };
@@ -7894,7 +7898,7 @@ describe("Session, tools a skill takes away", () => {
     const together = { ...defineTool("together", "Runs beside its kind", z.object({}), async () => (await ran, "alongside")), parallel: true };
     const lead = new Offers("a", [
       calls(["c1", "skill", { skill: "deploy" }], ["c2", "together", {}], ["c3", "echo", { text: "after" }]),
-      calls(["c4", "echo", { text: "x" }], ["c5", "mcp__docs__lookup", {}]),
+      calls(["c4", "echo", { text: "x" }], ["c5", "mcp__docs__lookup", {}], ["c7", "nope", {}]),
       reply("done"),
       callTool("c6", "echo", { text: "back" }),
       reply("ok"),
@@ -7902,23 +7906,48 @@ describe("Session, tools a skill takes away", () => {
     session = new Session({ lead, tools: [skill, together, echo], system: "t", ctx: await tempContext(), bus: new Bus(), mcp: mcpOf(found) });
     await session.send("go");
     expect(outputs(session.messages[2]!)).toEqual(["the skill's text", "alongside", "after"]);
-    expect(outputs(session.messages[4]!)).toEqual(["Unknown tool: echo", "Unknown tool: mcp__docs__lookup"]);
+    expect(outputs(session.messages[4]!)).toEqual([forTurn("echo"), forTurn("mcp__docs__lookup"), "Unknown tool: nope"]);
     expect(lead.offered).toEqual([["skill", "together", "echo", "tool_search"], ["skill"], ["skill"]]);
     await session.send("again");
     expect(lead.offered.slice(3)).toEqual(Array(2).fill(["skill", "together", "echo", "tool_search", "mcp__docs__lookup"]));
     expect(outputs(session.messages.at(-2)!)).toEqual(["back"]);
   });
 
-  it("takes a set given for the whole session away from every request of every turn, an MCP tool's included", async () => {
-    const lead = new Offers("a", [callTool("c1", "echo", { text: "x" }), reply("done"), callTool("c2", "mcp__docs__lookup", {}), reply("ok")]);
+  // The user's choice at step 11's review: a name ending in `*` takes every tool whose name starts with the part before it.
+  it("takes every tool a name ending in * starts, an MCP tool found later included, and leaves the others", async () => {
+    const found = { now: false };
+    let session!: Session;
+    const skill = defineTool("skill", "Runs a skill", z.object({ skill: z.string() }), async () => {
+      session.takeAway(["mcp__docs__*"]);
+      found.now = true;
+      return "the skill's text";
+    });
+    const lead = new Offers("a", [
+      callTool("c1", "skill", { skill: "deploy" }),
+      calls(["c2", "mcp__docs__lookup", {}], ["c3", "mcp__other__x", {}]),
+      reply("done"),
+    ]);
+    session = new Session({ lead, tools: [skill], system: "t", ctx: await tempContext(), bus: new Bus(), mcp: mcpOf(found, [other]) });
+    await session.send("go");
+    expect(lead.offered).toEqual(Array(3).fill(["skill", "tool_search", "mcp__other__x"]));
+    expect(outputs(session.messages[4]!)).toEqual([forTurn("mcp__docs__lookup"), "found"]);
+  });
+
+  it("takes a set given for the whole session away from every request of every turn, an MCP server's tools included", async () => {
+    const lead = new Offers("a", [
+      callTool("c1", "echo", { text: "x" }),
+      reply("done"),
+      calls(["c2", "mcp__docs__lookup", {}], ["c3", "mcp__other__x", {}]),
+      reply("ok"),
+    ]);
     const session = new Session({
-      lead, tools: [echo, boom], system: "t", ctx: await tempContext(), bus: new Bus(), mcp: mcpOf({ now: true }),
-      takenAway: ["echo", "mcp__docs__lookup"],
+      lead, tools: [echo, boom], system: "t", ctx: await tempContext(), bus: new Bus(), mcp: mcpOf({ now: true }, [other]),
+      takenAway: ["echo", "mcp__docs__*"],
     });
     await session.send("go");
     await session.send("again");
-    expect(lead.offered).toEqual(Array(4).fill(["boom", "tool_search"]));
-    expect(outputs(session.messages[2]!)).toEqual(["Unknown tool: echo"]);
-    expect(outputs(session.messages[6]!)).toEqual(["Unknown tool: mcp__docs__lookup"]);
+    expect(lead.offered).toEqual(Array(4).fill(["boom", "tool_search", "mcp__other__x"]));
+    expect(outputs(session.messages[2]!)).toEqual([forSession("echo")]);
+    expect(outputs(session.messages[6]!)).toEqual([forSession("mcp__docs__lookup"), "found"]);
   });
 });
