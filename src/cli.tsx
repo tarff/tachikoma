@@ -1024,15 +1024,17 @@ if (parsed.print !== undefined) {
   // -p's first word (release 10 plan, step 18; Q3 (a)): `/new-skill` is refused with its line and fails the run. A
   // skill the user may type runs through the window's path with no way to ask: a model of another provider stays
   // unasked (skills/models.ts), and a command the gate would ask about reaches the launch's ask, which declines it. A
-  // skill that did not run says its one line, as the window does, and the run fails, as at a blocked prompt.
+  // skill that did not run says its one line, as the window does, and the run fails, as at a blocked prompt. A skill's
+  // typed line is the text trimmed, as the window's is; any other text goes as it is.
   const typed = typedInPrint(parsed.print, (spelling) => registry.find(spelling));
   if (typed === "new-skill") {
     console.error(NEW_SKILL_IN_PRINT);
     failed = true;
   }
   const typedSkill = typed && typed !== "new-skill" ? skill.typed(typed.skill, typed.args) : undefined;
+  const text = typed && typed !== "new-skill" ? typed.line : parsed.print;
   const first =
-    typed === "new-skill" ? undefined : await session.send(parsed.print, stop.signal, undefined, undefined, typedSkill);
+    typed === "new-skill" ? undefined : await session.send(text, stop.signal, undefined, undefined, typedSkill);
   if (first && "unexpanded" in first) console.error(prose(first.unexpanded));
   printAnswer(before);
   // Then the wait while background commands run, a turn for each ending, unless the first turn ended the run; either way

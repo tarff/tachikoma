@@ -1051,17 +1051,20 @@ describe("turnAnswer", () => {
   });
 });
 
-// Release 10 plan, step 18 (Q3 (a)): -p reads its first word only, against the skills the user may type, found as the
-// window finds them; `find` stands in for the registry's.
+// Release 10 plan, step 18 (Q3 (a)): -p reads its first word only, from the text trimmed as the window trims a line,
+// against the skills the user may type, found as the window finds them; `find` stands in for the registry's.
 describe("typedInPrint", () => {
   const alpha = { name: "alpha" } as Skill;
   const find = (spelling: string) => (spelling.toLowerCase() === "alpha" ? alpha : undefined);
-  it("gives the skill the first word types, the rest of the text its arguments", () => {
-    expect(typedInPrint("/alpha  the plan\nand more ", find)).toEqual({ skill: alpha, args: "the plan\nand more" });
-    expect(typedInPrint("/Alpha", find)).toEqual({ skill: alpha, args: "" });
+  it("gives the skill the first word types, the rest of the text its arguments, and the trimmed text its line", () => {
+    expect(typedInPrint("/alpha  the plan\nand more ", find)).toEqual({
+      skill: alpha, args: "the plan\nand more", line: "/alpha  the plan\nand more",
+    });
+    expect(typedInPrint("/Alpha", find)).toEqual({ skill: alpha, args: "", line: "/Alpha" });
+    expect(typedInPrint("  \n/alpha now ", find)).toEqual({ skill: alpha, args: "now", line: "/alpha now" });
   });
-  it("gives /new-skill in any letter case, whatever follows it", () => {
-    for (const text of ["/new-skill", "/New-Skill a skill for deploys"]) {
+  it("gives /new-skill in any letter case, whatever is around it", () => {
+    for (const text of ["/new-skill", "/New-Skill a skill for deploys", "  /new-skill"]) {
       expect(typedInPrint(text, find)).toBe("new-skill");
     }
   });
