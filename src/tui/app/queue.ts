@@ -119,9 +119,9 @@ export const queue = (ui: UI, fns: Fns) => {
   };
   // The skill a first word types, when it is one the user may type, as the `/` menu lists them (release 10 plan, step
   // 15): by its name as listed or any other spelling the registry knows, `project:name` and `superpowers:name` among
-  // them, so it wins over an MCP server's prompt spelled the same (Q4 (a)).
+  // them, in any letter case (step 15's review), so it wins over an MCP server's prompt spelled the same (Q4 (a)).
   const typable = (first: string) => {
-    const s = first.startsWith("/") ? ui.skills?.lookup(first.slice(1)) : undefined;
+    const s = first.startsWith("/") ? ui.skills?.find(first.slice(1)) : undefined;
     return s && ui.skills!.menu().some((m) => m.name === s.name) ? s : undefined;
   };
   // The subagent or command whose record `text` opens in the detail view: in full screen, `/tasks t3` with a task of that
@@ -302,12 +302,15 @@ export const queue = (ui: UI, fns: Fns) => {
             if (refused) fns.say({ text: refused.line, color: "error", block: true }); // the words-back line goes under it
             fns.giveBack(read.draft, before, refused?.said ?? false);
           }
-          // A typed skill that did not run: its one line in red, then the words back, as a prompt's missing argument's;
-          // at a stop while it ran, the words back alone, as at one while a server's prompt is got.
+          // A typed skill that did not run: its one line, then the words back, as a prompt's missing argument's; grey
+          // for a refusal (the user's no, the gate, a hook's continue: false), red for a failure (step 15's review).
           else if (ended && "unexpanded" in ended) {
-            if (ended.unexpanded) fns.say({ text: ended.unexpanded, color: "error", block: true });
-            fns.giveBack(read.draft, before, ended.unexpanded !== "");
+            fns.say({ text: ended.unexpanded, color: ended.declined ? "muted" : "error", block: true });
+            fns.giveBack(read.draft, before);
           }
+          // The user's stop before anything was sent, the words back alone, as at one while a server's prompt is got
+          // (step 15's review, the user's choices).
+          else if (ended && "cancelled" in ended) fns.giveBack(read.draft, before, false);
           // A prompt a UserPromptSubmit hook blocked or stopped was not sent (approved by the user, 2026-11-09).
           else if (ended && ("blocked" in ended || ended.unsent)) fns.giveBack(read.draft, before);
         }

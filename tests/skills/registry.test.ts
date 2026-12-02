@@ -87,6 +87,27 @@ describe("Registry", () => {
     expect(r.skills.map((s) => s.name)).toEqual(["deploy", "ship", "ship-it"]);
   });
 
+  // Release 10 plan, step 15's review (the user's choice): a typed name ignores letter case. Its exact spelling comes
+  // first; otherwise the first name, in list order, then the first folder's name, that matches in any case. The model's
+  // tool keeps exact names (lookup).
+  it("finds a typed spelling in any letter case, an exact one first, else the first in list order", async () => {
+    const m = await machine();
+    await m.put("builtin/brainstorming/SKILL.md", "description: built in");
+    await m.put("home/.tachikoma/skills/a/SKILL.md", "name: Deploy\ndescription: upper");
+    await m.put("home/.tachikoma/skills/b/SKILL.md", "name: deploy\ndescription: lower");
+    await m.put("home/.tachikoma/skills/ship-it/SKILL.md", "name: ship\ndescription: aliased");
+    await m.put("proj/.tachikoma/skills/brainstorming/SKILL.md", "description: the project's");
+    const r = await m.open();
+    expect(r.find("deploy")?.description).toBe("lower");
+    expect(r.find("Deploy")?.description).toBe("upper");
+    expect(r.find("DEPLOY")?.description).toBe("upper");
+    expect(r.find("SuperPowers:BrainStorming")?.description).toBe("built in");
+    expect(r.find("Project:BRAINSTORMING")?.description).toBe("the project's");
+    expect(r.find("Ship-It")?.description).toBe("aliased");
+    expect(r.find("SuperPowers:Project:brainstorming")).toBeUndefined();
+    expect(r.lookup("DEPLOY")).toBeUndefined();
+  });
+
   it("skips a second skill of the same name from one place, with one line", async () => {
     const m = await machine();
     await m.put("home/.tachikoma/skills/a/SKILL.md", "name: same\ndescription: first");

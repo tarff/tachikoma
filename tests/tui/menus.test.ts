@@ -108,25 +108,30 @@ describe("commandMenu", () => {
     expect(commandMenu("", 0)).toBeNull();
   });
 
-  // Release 10 plan, step 15: the skills the user may type follow the built-in commands, before the MCP servers'
-  // prompts, each with its argument-hint, escaped, as its note; one with no hint has none. They narrow as the commands
-  // do.
-  it("lists the skills after the commands and before the servers' prompts, each with its argument-hint", () => {
+  // Release 10 plan, step 15 and its review (the user's choice): the skills the user may type follow the built-in
+  // commands, before the MCP servers' prompts, as the built-ins are: the label `/name` and the first line of its
+  // argument-hint, when it has one; the note the first line of its description, cleaned as the model's list cleans it,
+  // then escaped. They narrow by the name as the commands do.
+  it("lists the skills after the commands and before the servers' prompts, each as the built-ins are", () => {
     const skills = () => [
-      { name: "fix-issue", hint: "[issue-number]\nsecond line" },
-      { name: "brainstorming" },
-      { name: "Odd", hint: "a\u001b" },
+      { name: "fix-issue", description: "Fixes one issue\nat length", hint: "[issue-number]\nsecond line" },
+      { name: "brainstorming", description: "Explores ideas before building" },
+      { name: "Odd", description: "a\u0007b <c> d\u202ee", hint: "x\u001by" },
+      { name: "bare", description: "" },
     ];
     const prompts = () => [{ server: "fake", prompt: { name: "greet" }, command: "/fake:greet" }];
     const m = commandMenu("/", 1, prompts, skills)!;
-    expect(m.entries.slice(-4)).toEqual([
-      { label: "/fix-issue", note: "[issue-number]", fill: "/fix-issue ", run: "/fix-issue" },
-      { label: "/brainstorming", fill: "/brainstorming ", run: "/brainstorming" },
-      { label: "/Odd", note: "a\\u001b", fill: "/Odd ", run: "/Odd" },
+    expect(m.entries.slice(-5)).toEqual([
+      { label: "/fix-issue [issue-number]", note: "Fixes one issue", fill: "/fix-issue ", run: "/fix-issue" },
+      {
+        label: "/brainstorming", note: "Explores ideas before building", fill: "/brainstorming ", run: "/brainstorming",
+      },
+      { label: "/Odd xy", note: "ab <c> d\\u202ee", fill: "/Odd ", run: "/Odd" },
+      { label: "/bare", fill: "/bare ", run: "/bare" },
       { label: "/fake:greet", fill: "/fake:greet ", run: "/fake:greet" },
     ]);
-    expect(labels(commandMenu("/F", 2, prompts, skills))).toEqual(["/fix-issue", "/fake:greet"]);
-    expect(labels(commandMenu("/o", 2, prompts, skills))).toEqual(["/Odd"]);
+    expect(labels(commandMenu("/F", 2, prompts, skills))).toEqual(["/fix-issue [issue-number]", "/fake:greet"]);
+    expect(labels(commandMenu("/o", 2, prompts, skills))).toEqual(["/Odd xy"]);
     expect(commandMenu("/b x", 4, prompts, skills)).toBeNull();
   });
 });

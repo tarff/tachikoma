@@ -29,8 +29,9 @@ export interface ListingInput {
 // that reaches the model angle brackets are escaped, so the text cannot imitate the request's own formatting. A control
 // character with no blank or line break beside it is removed, so a word stays whole; a run of them with a blank or a
 // line break (U+0085 counts as one) becomes one space, so words do not merge and an entry stays one line (the user's
-// choice after step 8's review).
-const clean = (text: string) => text.replace(/[\s\p{Cc}]*\p{Cc}[\s\p{Cc}]*/gu, (run) => (/[\s\u0085]/u.test(run) ? " " : "")).trim();
+// choice after step 8's review). The `/` menu cleans a skill's text with it too (menus.ts; step 15's review).
+export const clean = (text: string) =>
+  text.replace(/[\s\p{Cc}]*\p{Cc}[\s\p{Cc}]*/gu, (run) => (/[\s\u0085]/u.test(run) ? " " : "")).trim();
 const ESCAPES: Record<string, string> = { "<": "&lt;", ">": "&gt;" };
 
 // One entry's text, escaped and then cut at ENTRY_LIMIT characters of the listing text: each character is kept whole,

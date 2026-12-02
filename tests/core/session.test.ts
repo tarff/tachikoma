@@ -4163,6 +4163,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect(s.lead.seen[0]!.at(-1)!.parts).toEqual(next);
   });
 
+  // Step 15's review (the user's choice): the stop gives the words back, so `cancelled`, nothing sent or saved.
   it("sends nothing and saves nothing when the user stops the turn while a UserPromptSubmit hook runs", async () => {
     const root = await folder();
     const abort = new AbortController();
@@ -4174,7 +4175,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       await pause(20);
     }
     abort.abort();
-    expect(await sent).toBeUndefined();
+    expect(await sent).toEqual({ cancelled: true });
     expect([s.session.messages, s.session.prompts, s.lead.seen, s.notes, s.errors]).toEqual([[], [], [], [], []]);
   });
 
@@ -4691,7 +4692,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     const sent = s.session.send("again", abort.signal);
     await started(s, 2);
     abort.abort();
-    expect(await sent).toBeUndefined();
+    expect(await sent).toEqual({ cancelled: true }); // the words back (step 15's review)
     expect(s.given.runs).toBe(last);
   });
 
@@ -8346,15 +8347,14 @@ describe("Session, the skill tool", () => {
 // UserPromptExpansion gets the command's fields, and only then do the skill's commands run; the model is given the
 // typed line, then the skill's text, marked a skill's (Q32 (a)).
 describe("Session, a typed skill", { timeout: 15_000 }, () => {
-  // The hook appends its input to the file named by its first argument, then prints its second and exits with its
-  // third.
+  // The hook appends its input to the file named by its first argument, then, its fourth in ms later, prints its second
+  // and exits with its third.
   const SCRIPT = `const fs = require("fs");
-const [out, stdout, code] = process.argv.slice(2);
+const [out, stdout, code, wait] = process.argv.slice(2);
 let text = "";
 process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () => {
   fs.appendFileSync(out, text + "\\n");
-  process.stdout.write(stdout);
-  process.exit(Number(code));
+  setTimeout(() => (process.stdout.write(stdout), process.exit(Number(code))), Number(wait));
 });`;
   const skillOf = (name: string, source: Skill["source"] = "userSettings", front = "") => {
     const text = `---\nname: ${name}\ndescription: does ${name}\n${front}---\n${name} $ARGUMENTS: !\`echo ${name}\`\n`;
@@ -8368,10 +8368,11 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       return super.complete(req);
     }
   }
-  type Says = { event: Event; stdout: string; code?: number };
+  type Says = { event: Event; stdout: string; code?: number; wait?: number };
   // The skill tool as the launch makes it, each command ending at once with `out of <command>`, exit code 1 when
-  // `o.fails`, every command allowed unless `o.no`; hooks at `o.says`, each matching every command.
-  async function setup(o: { says?: Says[]; turns: Turn[]; no?: boolean; fails?: boolean }) {
+  // `o.fails`, every command allowed unless `o.no`; hooks at `o.says`, each matching every command; `o.recall`, the
+  // note from memory.
+  async function setup(o: { says?: Says[]; turns: Turn[]; no?: boolean; fails?: boolean; recall?: SessionRecall }) {
     const own = await tempDir("tachi-typed-");
     const script = path.join(own, "hook.cjs");
     writeFileSync(script, SCRIPT);
@@ -8380,7 +8381,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       event: s.event,
       matcher: { all: true },
       command: process.execPath,
-      args: [script, out, s.stdout, String(s.code ?? 0)],
+      args: [script, out, s.stdout, String(s.code ?? 0), String(s.wait ?? 0)],
       async: false,
       where: "",
     }));
@@ -8428,6 +8429,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     session = new Session({
       lead, tools: [tool, writeFileTool, echo], system: "t", ctx, bus, skills: tool,
       ...(hooks.length && { hooks: new Hooks({ hooks, off: false, leftOut: [] }, where, bus) }),
+      ...(o.recall && { recall: o.recall }),
     });
     const lines = () => (existsSync(out) ? readFileSync(out, "utf8").split("\n").filter(Boolean) : []);
     const inputs = () => lines().map((l) => JSON.parse(l) as Record<string, unknown>);
@@ -8439,6 +8441,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
   const answer = (fields: object) =>
     JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptExpansion", ...fields } });
   const hookText = (event: Event, text: string) => ({ type: "text", text: `${event} hook:\n${text}`, from: "hooks" });
+  type SessionRecall = ConstructorParameters<typeof Session>[0]["recall"];
 
   it("fires UserPromptExpansion after UserPromptSubmit, with the typed line and the skill's fields, from each source",
     async () => {
@@ -8511,6 +8514,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     const declined = await setup({ turns: [reply("ok")], no: true });
     expect(await declined.typed("/alpha", skillOf("alpha"), "")).toEqual({
       unexpanded: 'Shell command permission check failed for pattern "echo alpha"',
+      declined: true,
     });
     expect([declined.ran, declined.lead.seen]).toEqual([[], []]);
     // A fork skill is refused, until step 17 builds it, with the shared path's line.
@@ -8528,4 +8532,52 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     await noted.session.send("/alpha", undefined, undefined, undefined, stopped);
     expect(noted.notes).toEqual(["Not run in /alpha: echo zero (blocked by hook)"]);
   });
+
+  // Step 15's review (the user's choices): a stop during UserPromptExpansion's hook, the note's search or the switch's
+  // wait runs none of the skill's commands, sends nothing, and gives the words back (`cancelled`).
+  it("runs no command and gives the words back at a stop during the UserPromptExpansion hook", async () => {
+    const abort = new AbortController();
+    const s = await setup({ says: [{ event: "UserPromptExpansion", stdout: "", wait: 3_000 }], turns: [reply("ok")] });
+    const typed = s.tool.typed(skillOf("alpha"), "now");
+    const sent = s.session.send("/alpha now", abort.signal, undefined, undefined, typed);
+    for (let i = 0; !s.inputs().length; i++) {
+      if (i === 500) throw new Error("the hook never started");
+      await sleep(20);
+    }
+    abort.abort();
+    expect(await sent).toEqual({ cancelled: true });
+    expect([s.ran, s.lead.seen, s.session.messages, s.session.prompts]).toEqual([[], [], [], []]);
+  });
+
+  it("runs no command and gives the words back at a stop during the search for the note from memory", async () => {
+    const abort = new AbortController();
+    const searched: string[] = [];
+    const palace = { searchTwo: (words: string) => (searched.push(words), new Promise(() => {})) } as unknown as Palace;
+    const recall = { memory: { on: () => true, palace }, room: "r", timeout: 1_000 };
+    const s = await setup({ turns: [reply("ok")], recall });
+    s.session.start("startup");
+    const typed = s.tool.typed(skillOf("alpha"), "now");
+    const sent = s.session.send("/alpha now", abort.signal, undefined, undefined, typed);
+    for (let i = 0; !searched.length; i++) {
+      if (i === 500) throw new Error("the search never started");
+      await sleep(20);
+    }
+    abort.abort();
+    expect(await sent).toEqual({ cancelled: true });
+    expect([searched, s.ran, s.lead.seen, s.session.messages]).toEqual([["/alpha now"], [], [], []]);
+  });
+
+  it("runs no command and gives the words back at a stop while the switch's PostModelSwitch hook is waited for",
+    async () => {
+      const abort = new AbortController();
+      const s = await setup({ says: [{ event: "PostModelSwitch", stdout: "", wait: 3_000 }], turns: [reply("ok")] });
+      const fields = { from_model: "a", to_model: "a", requested_model: "fake:a", source: "command" };
+      s.session.setLead(s.lead, fields);
+      const typed = s.tool.typed(skillOf("alpha"), "now");
+      const sent = s.session.send("/alpha now", abort.signal, undefined, Date.now(), typed);
+      await sleep(500); // well inside the 5 s wait (SWITCH_WAIT)
+      abort.abort();
+      expect(await sent).toEqual({ cancelled: true });
+      expect([s.ran, s.lead.seen, s.session.messages]).toEqual([[], [], []]);
+    });
 });

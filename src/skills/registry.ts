@@ -144,6 +144,18 @@ export class Registry {
     return this.by.get(spelling) ?? (bare !== undefined && !bare.includes(":") ? this.by.get(bare) : undefined);
   }
 
+  // The skill a typed `/word` names, its letter case ignored (release 10 plan, step 15's review, the user's choice):
+  // its exact spelling first, as lookup; otherwise the first listed name, in list order, then the first folder's name,
+  // that matches it in any case, `superpowers:` in any case too. The model's `skill` tool keeps exact names (lookup).
+  find(spelling: string): Skill | undefined {
+    const exact = this.lookup(spelling);
+    if (exact) return exact;
+    const any = (word: string) => [...this.by].find(([name]) => name.toLowerCase() === word)?.[1];
+    const lower = spelling.toLowerCase();
+    const bare = lower.startsWith(PREFIX) ? lower.slice(PREFIX.length) : undefined;
+    return any(lower) ?? (bare !== undefined && !bare.includes(":") ? any(bare) : undefined);
+  }
+
   // The `/` menu's skills: those the user may run whose name no built-in command has.
   menu(): MenuEntry[] {
     return this.skills

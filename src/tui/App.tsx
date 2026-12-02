@@ -181,8 +181,9 @@ export interface AppProps {
   // host's when not given.
   shell?: Shell;
   // The skills (cli.tsx), for the `/` menu and a typed `/name args` (release 10 plan, step 15): the registry's look-up
-  // and menu, and the skill tool's run of a typed skill; without them, as in most tests, none can be typed.
-  skills?: Pick<Registry, "lookup" | "menu"> & Pick<SkillTool, "typed">;
+  // of a typed name and menu, and the skill tool's run of a typed skill; without them, as in most tests, none can be
+  // typed.
+  skills?: Pick<Registry, "find" | "menu"> & Pick<SkillTool, "typed">;
 }
 
 type OutputArea = ReturnType<typeof output>;

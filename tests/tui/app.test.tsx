@@ -336,7 +336,7 @@ async function mount(
     note: (line) => bus.emit("note", line),
   });
   const typing: AppProps["skills"] = registry && skill
-    ? { lookup: (n) => registry.lookup(n), menu: () => registry.menu(), typed: skill.typed }
+    ? { find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed }
     : undefined;
   const historyFile = opts.historyFile ?? path.join(histories, `${nextHistory++}.jsonl`);
   if (opts.past) writeFileSync(historyFile, opts.past.map((p) => `${JSON.stringify(p)}\n`).join(""));
@@ -17726,7 +17726,8 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
     return h;
   };
 
-  it("lists the skills the user may type in the / menu with their argument-hints, not one with user-invocable: false",
+  // Step 15's review (the user's choice): the label and note as the built-ins have them.
+  it("lists the skills the user may type in the / menu as the built-ins, not one with user-invocable: false",
     async () => {
       const h = home((d) => {
         skill(d, "alpha", "argument-hint: \"[topic]\"\n", "a");
@@ -17735,9 +17736,9 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
       });
       const { app } = await mount([], { skills: { home: h } });
       await press(app, "/al");
-      await until(app, "  /alpha  [topic]\n");
+      await until(app, "  /alpha [topic]  does alpha\n");
       await press(app, "\u0015", "/be"); // Ctrl+U empties the prompt
-      await until(app, "  /beta\n");
+      await until(app, "  /beta  does beta\n");
       await press(app, "\u0015", "/h");
       await until(app, "/hooks");
       expect(app.lastFrame()).not.toContain("/hidden");
@@ -17782,6 +17783,23 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
     ]);
   });
 
+  // Step 15's review (the user's choice): a typed name, in each of its spellings, ignores letter case. With words after
+  // it, so the `/` menu, which narrows in any case, is closed and Enter sends the line as typed.
+  it("reaches a typed skill whatever the letter case of its name or its project: spelling", async () => {
+    const lead = new FakeProvider("a", [reply("one"), reply("two")]);
+    const h = home((d) => skill(d, "alpha", "", "user alpha $ARGUMENTS"));
+    const project = (root: string) => skill(path.join(root, ".tachikoma", "skills"), "alpha", "", "project alpha $0");
+    const { app } = await mount([], { lead, skills: { home: h, project } });
+    await type(app, "/Alpha x");
+    await until(app, "one");
+    await type(app, "/PROJECT:Alpha y");
+    await until(app, "two");
+    expect([lastSent(lead, 0), lastSent(lead, 1)]).toEqual([
+      [{ type: "text", text: "/Alpha x" }, { type: "text", text: "user alpha x\n", from: "skill" }],
+      [{ type: "text", text: "/PROJECT:Alpha y" }, { type: "text", text: "project alpha y\n", from: "skill" }],
+    ]);
+  });
+
   it("runs a paths skill typed by its name before any file has switched it on", async () => {
     const lead = new FakeProvider("a", [reply("ran")]);
     const h = home((d) => skill(d, "lazy", "paths: src/**/*.ts\n", "lazy $ARGUMENTS"));
@@ -17815,6 +17833,55 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
       expect(lead.seen).toEqual([]);
     });
   });
+
+  // Step 15's review (the user's choice): a refusal (the user's no, the gate, a hook's continue: false) is grey, a
+  // failure red; the words come back either way.
+  it("says in grey that a typed skill was declined at its command's question, and gives the words back", async () => {
+    await inColour(1, async () => {
+      const lead = new FakeProvider("a", [reply("never")]);
+      const h = home((d) => skill(d, "asker", "", "!`echo hi`"));
+      const { app } = await mount([], { lead, skills: { home: h } });
+      await type(app, "/asker now");
+      await until(app, "Allow run for /asker: echo hi?");
+      await press(app, "n");
+      await waitFor(() => shown(app, BACK));
+      expect(app.lastFrame()).toContain('\u001b[90mShell command permission check failed for pattern "echo hi"');
+      expect(app.lastFrame()).toContain("\u203a /asker now");
+      expect(lead.seen).toEqual([]);
+    });
+  });
+
+  // Step 15's review (the user's choices): Esc while a UserPromptSubmit or UserPromptExpansion hook runs gives the
+  // words back, nothing sent.
+  it.each([
+    ["UserPromptSubmit", "hello there"],
+    ["UserPromptSubmit", "/alpha now"],
+    ["UserPromptExpansion", "/alpha now"],
+  ] as const)(
+    "gives the words back at Esc while a %s hook runs: %s",
+    async (event, line) => {
+      const dir = tempDir("tachi-skills-esc-");
+      const out = path.join(dir, "inputs.jsonl");
+      const script = path.join(dir, "hook.cjs");
+      const append = `require("fs").appendFileSync(${JSON.stringify(out)}, s)`;
+      const held = `(${append}, setTimeout(() => {}, 3000))`; // its run lasts 3 s unless stopped
+      writeFileSync(script, `let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => ${held});`);
+      const hooks: Hook[] = [
+        { event, matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" },
+      ];
+      const lead = new FakeProvider("a", [reply("never")]);
+      const h = home((d) => skill(d, "alpha", "", "!`echo hi`"));
+      const { app } = await mount([], { lead, hooks, mode: "never", skills: { home: h } });
+      const box = new RegExp(`^\u203a ${line}$`, "m");
+      await type(app, line);
+      await waitFor(() => existsSync(out));
+      expect(app.lastFrame()).not.toMatch(box);
+      await press(app, "\u001b");
+      await waitFor(() => box.test(app.lastFrame()!));
+      expect(lead.seen).toEqual([]);
+      expect(app.lastFrame()).not.toContain("Allow run");
+    },
+  );
 
   it("puts the typed skill's line back in the prompt box at a rewind to its turn, not the skill's text", async () => {
     const lead = new FakeProvider("a", [reply("One."), reply("Two.")]);

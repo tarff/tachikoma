@@ -173,13 +173,16 @@ const unlessStopped = <T>(p: Promise<T>, signal?: AbortSignal) =>
 
 // How a turn ended, when a hook ended it (Session.send); `unsupplied`, when what the MCP servers supply for the prompt was
 // not got, or a stop came while it was being got, so nothing was sent or saved (release 8c plan, Task 13);
-// `unexpanded`, when a typed skill did not run, with the one line saying why, "" for a stop while it ran, nothing sent
-// or saved either (release 10 plan, step 15).
+// `unexpanded`, when a typed skill did not run, with the one line saying why, and `declined` when it was refused rather
+// than failed, nothing sent or saved either (release 10 plan, step 15); `cancelled`, when the user's stop came while a
+// UserPromptSubmit or UserPromptExpansion hook ran, or, for a typed skill, during the waits before its commands or
+// while they ran, nothing sent or saved, so the window gives the words back (step 15's review, the user's choices).
 export type Ended =
   | { blocked: string }
   | { stopped: string; unsent?: true }
   | { unsupplied: true }
-  | { unexpanded: string };
+  | { unexpanded: string; declined?: true }
+  | { cancelled: true };
 
 // UserPromptExpansion's fields for a typed command that becomes a prompt, but `prompt`, which the session gives as the
 // line typed (release 10 plan, step 15; A2 and the checks' answer 3).
@@ -1215,7 +1218,7 @@ export class Session {
     const prompted = words && !this.opts.subagent && hooks ? await this.#userPromptSubmit(hooks, words, signal) : [];
     if (!Array.isArray(prompted)) {
       if (before) hooks!.restoreRuns(before);
-      return prompted;
+      return prompted ?? { cancelled: true }; // the user's stop gives the words back (step 15's review)
     }
     // UserPromptExpansion, for a typed command that becomes a prompt, after UserPromptSubmit and before anything the
     // command sets going: a typed skill's commands, or an MCP prompt's fetch, which `supply` makes only once this has
@@ -1227,32 +1230,14 @@ export class Session {
       if (!words || this.opts.subagent || !hooks) return true;
       const e = await this.#userPromptExpansion(hooks, { ...fields, prompt: words }, signal);
       if (Array.isArray(e)) expansion.push(...e);
-      else unexpanded = e;
+      else unexpanded = e ?? { cancelled: true }; // the user's stop gives the words back (step 15's review)
       return Array.isArray(e);
     };
-    // A typed skill's text follows the typed line, marked a skill's (Q32 (a)), and its `disallowed-tools` go from the
-    // turn's first request (step 11). One that does not run, or the user's stop while it runs, sends and saves nothing,
-    // the lines gathered before it stopped said.
-    const expanded: Part[] = [];
-    if (skill) {
-      if (!(await expanding(skill.fields))) {
-        if (before) hooks!.restoreRuns(before);
-        return unexpanded;
-      }
-      let r: Invoked;
-      try {
-        r = await skill.run(signal);
-      } catch (err) {
-        if (!signal?.aborted) throw err;
-        r = { refused: "" };
-      }
-      for (const line of r.notes ?? []) bus.emit("note", line);
-      if ("refused" in r) {
-        if (before) hooks!.restoreRuns(before);
-        return { unexpanded: r.refused };
-      }
-      this.takeAway(r.taken);
-      expanded.push({ type: "text", text: r.text, from: "skill" });
+    // A typed skill's UserPromptExpansion fires here; its commands run only once the waits below are over (step 15's
+    // review), so a stop before then runs none of them.
+    if (skill && !(await expanding(skill.fields))) {
+      if (before) hooks!.restoreRuns(before);
+      return unexpanded;
     }
     // Got only now, once the servers the first prompt waits for have started and a hook has let the prompt through, so a
     // blocked prompt asks no server for anything (Task 13); one not got sends and saves nothing, as a block does.
@@ -1270,9 +1255,11 @@ export class Session {
     // next prompt.
     const due = this.#recallDue;
     const recalled = words ? await this.#recall(words, signal) : [];
+    // A typed skill's words come back at a stop here and at the switch's wait (step 15's review, the user's choice).
+    const stopped = skill ? ({ cancelled: true } as const) : undefined;
     if (!recalled) {
       if (before) hooks!.restoreRuns(before);
-      return;
+      return stopped;
     }
     // A prompt of the user's waits for the latest switch's PostModelSwitch hooks until 5 s after the window started sending
     // it, and no longer, before anything is kept or taken, so a stop meanwhile ends the turn as one during UserPromptSubmit
@@ -1283,7 +1270,27 @@ export class Session {
       if (before) hooks!.restoreRuns(before);
       // The note is still due for the message that does go, as at a stop during the search (Codex review 3 of 8e, point 2).
       this.#recallDue = due;
-      return;
+      return stopped;
+    }
+    // A typed skill's text follows the typed line, marked a skill's (Q32 (a)), and its `disallowed-tools` go from the
+    // turn's first request (step 11). One that does not run, or the user's stop while it runs, sends and saves nothing,
+    // the lines gathered before it stopped said, and the note from memory still due.
+    const expanded: Part[] = [];
+    if (skill) {
+      let r: Invoked | undefined;
+      try {
+        r = await skill.run(signal);
+      } catch (err) {
+        if (!signal?.aborted) throw err;
+      }
+      for (const line of r?.notes ?? []) bus.emit("note", line);
+      if (!r || "refused" in r) {
+        if (before) hooks!.restoreRuns(before);
+        this.#recallDue = due;
+        return r ? { unexpanded: r.refused, ...(r.declined && { declined: true as const }) } : { cancelled: true };
+      }
+      this.takeAway(r.taken);
+      expanded.push({ type: "text", text: r.text, from: "skill" });
     }
     // A typed prompt of the lead's, numbered after every number its conversation holds, memory on or off, the number and
     // the place file copies are taken in saved on its line (release 9 plan, step 3).
