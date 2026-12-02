@@ -269,6 +269,37 @@ describe("a folder made by something else between the comparison and the make", 
   });
 });
 
+describe("a folder this write made, changed or stopped before its check (step 24's review)", () => {
+  it("replaced by another folder: not gone into, the other's and the moved one left as they are", async () => {
+    const p = await places({ home: [".tachikoma/skills"] });
+    const skills = path.join(p.home, ".tachikoma", "skills");
+    const alpha = path.join(skills, "alpha");
+    const r = reportOf(await look(p.registry.kept.user, DRAFT));
+    const madeFolder = async (folder: string) => {
+      await rename(folder, path.join(skills, "moved"));
+      await mkdir(folder);
+    };
+    const { calls, hooks } = reached();
+    expect(await write(r, { ...hooks, madeFolder })).toEqual({ kind: "changed" });
+    // Stopped at its own check, before swapIn.
+    expect(calls()).toEqual([alpha]);
+    expect(await readdir(alpha)).toEqual([]);
+    expect(await readdir(path.join(skills, "moved"))).toEqual([]);
+    expect((await readdir(skills)).sort()).toEqual(["alpha", "moved"]);
+  });
+
+  it("a stop between the make and the check: every folder this write made is removed", async () => {
+    const p = await places();
+    await writeFile(path.join(p.home, "mine.txt"), "mine");
+    const r = reportOf(await look(p.registry.kept.user, DRAFT));
+    const madeFolder = (folder: string) => {
+      if (path.basename(folder) === "alpha") throw new Error("stopped");
+    };
+    await expect(write(r, { madeFolder })).rejects.toThrow("stopped");
+    expect(await readdir(p.home)).toEqual(["mine.txt"]);
+  });
+});
+
 describe("a change between staging and the move, caught by swapIn's last check", () => {
   it("the target swapped", async () => {
     const p = await places({ home: [".tachikoma/skills/alpha"] });

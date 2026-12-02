@@ -81,14 +81,15 @@ export async function look(kept: Kept, draft: string): Promise<Looked> {
 
 export interface Hooks {
   making?: (folder: string) => void | Promise<void>;
+  madeFolder?: (folder: string) => void | Promise<void>;
   step?: (at: "staged" | "checked") => void | Promise<void>;
 }
 
 // The write, handed the look's report, in the plan's order: (A) the walk again and the comparison, before anything is
 // made; (B) the missing folders made, top down, each only inside a folder (A) confirmed or this write made; (C) the
-// file handed to swapIn; (D) anything but "done" undoes only what this write made, and says "changed". `making`: a
-// test's, called before each folder is made; `step`: swapIn's, passed through. An error that is not a change (one
-// that cannot be read or made) is thrown, after the same undoing.
+// file handed to swapIn; (D) anything but "done" undoes only what this write made, and says "changed". `making` and
+// `madeFolder`: a test's, called before each folder is made and right after; `step`: swapIn's, passed through. An
+// error that is not a change (one that cannot be read or made) is thrown, after the same undoing.
 export async function write(r: Report, hooks: Hooks = {}): Promise<Written> {
   const made: Passed[] = [];
   let temp: string | undefined;
@@ -116,9 +117,16 @@ export async function write(r: Report, hooks: Hooks = {}): Promise<Written> {
         },
       );
       if (!ours) return CHANGED;
+      // Recorded as made at once, with the identity lstat gives the new folder (step 24's review), so (D) weighs it
+      // whatever comes next; something that is no folder by then is not this write's to remove.
+      const st = await lstat(at, { bigint: true }).catch(gone);
+      if (!st?.isDirectory()) return CHANGED;
+      const mine = { path: at, id: `${st.dev}:${st.ino}` };
+      made.push(mine);
+      await hooks.madeFolder?.(at);
+      // Its folder must list it as a folder, the very one made, or it is another's and not gone into.
       const m = await walk(folder, name);
-      if (m.entry !== "folder") return CHANGED;
-      made.push(m.passed.at(-1)!);
+      if (m.entry !== "folder" || m.passed.at(-1)!.id !== mine.id) return CHANGED;
       folder = m.passed.at(-1)!.path;
     }
     // (C) The new text in a private temp folder of the write's own (as src/tui/external.ts's editText makes one), with
