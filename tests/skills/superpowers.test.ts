@@ -46,6 +46,13 @@ describe("the superpowers copy", () => {
     }
   });
 
+  // Tachikoma's tool map beside the other harnesses' (release 10 plan, steps 19 and 20; Q26), and nothing else.
+  it("lists exactly one file added by Tachikoma, its tool map, which is there", () => {
+    const { addedByTachikoma } = readManifest();
+    expect(addedByTachikoma).toEqual(["using-superpowers/references/tachikoma-tools.md"]);
+    expect(existsSync(path.join(ROOT, addedByTachikoma[0]!))).toBe(true);
+  });
+
   it("has no file the manifest does not list", () => {
     const { files, addedByTachikoma } = readManifest();
     const listed = new Set(["MANIFEST.json", ...files.map((f) => f.path), ...addedByTachikoma]);

@@ -123,6 +123,10 @@ const keptTooOften = (id: string | undefined) =>
 // The grey line for SessionStart's text left out of a shortening it would no longer let fit (release 8b plan, "Lines this
 // plan adds"; Task 11).
 const LEFT_OUT = "SessionStart hook text was left out: with it, the shortened conversation would not fit the model's window.";
+// Its like for the using-superpowers text (release 10 plan, step 20; approved by the user).
+const SUPERPOWERS_LEFT_OUT =
+  "The using-superpowers skill's text was left out: with it, the shortened conversation would not fit the " +
+  "model's window.";
 // How long a prompt's first request waits for PostModelSwitch's hooks, from when the window started sending the prompt:
 // Claude Code's "up to 5 seconds" (release 8e design, "Switching the lead model"; plan, step 14).
 const SWITCH_WAIT = 5_000;
@@ -355,6 +359,10 @@ export interface SessionOptions {
     listed(window: number | null, tokens: (chars: number) => number | null): { spec: ToolSpec; over?: string };
     switchOn?(rel: string): void;
   };
+  // The using-superpowers text and Tachikoma's tool map, as it is when given (release 10 plan, step 20;
+  // skills/start.ts): with the first message after a launch or /clear, and in the new history after a shortening,
+  // whether or not hooks are set. None while the `superpowers` setting is false (Q13). The lead's alone (A8).
+  superpowers?: () => string | undefined;
 }
 
 // A call of the turn as the lesson ask sees it (step 26): the call's place in the record of calls, which a hook's
@@ -490,6 +498,9 @@ export class Session {
   // Whether the next typed message is the first of a launch's or /clear's new conversation, or the first after a
   // shortening, which the note from long-term memory goes in front of once memory is on (8d plan, step 24; Q9).
   #recallDue = false;
+  // Whether the next message sent is the first of a launch's or /clear's new conversation, which the using-superpowers
+  // text goes with (release 10 plan, step 20; A8); never after a resume or /branch (Q25 (a)).
+  #superpowersDue = false;
   // The turn's calls in the order of its replies, for the lesson ask at its end (8d plan, step 26); none without it.
   #called: Called[] | undefined;
   // When the lead's own last conversation request got its reply, a refusal included, and which lead it was, for a
@@ -707,6 +718,8 @@ export class Session {
     // A launch's or /clear's new conversation gets the note from long-term memory; a resumed or copied one does not
     // (8d plan, step 24).
     this.#recallDue = source === "startup" || source === "clear";
+    // So does the using-superpowers text, hooks or none (release 10 plan, step 20; Q25 (a)).
+    this.#superpowersDue = this.#recallDue;
     const { hooks } = this.opts;
     if (!hooks) return;
     const stop = new AbortController();
@@ -1332,7 +1345,15 @@ export class Session {
     if (!own.length) return;
     // The text waiting for the next request goes first (Task 8), taken so it goes into exactly one message, a switch's
     // after it (release 8e plan, step 14); the note from long-term memory goes in front of the prompt (8d plan, step 24).
-    const parts: Part[] = [...this.#hookParts(this.#nextText), ...this.#switchParts(by), ...recalled, ...own, ...this.#notes()];
+    // Before them all, the using-superpowers text when it is due (release 10 plan, step 20; the user's answer).
+    const parts: Part[] = [
+      ...this.#superpowersParts(),
+      ...this.#hookParts(this.#nextText),
+      ...this.#switchParts(by),
+      ...recalled,
+      ...own,
+      ...this.#notes(),
+    ];
     // The turn's request, kept for a shortening during the turn: after a first one it is no longer in the history.
     const asked: Message = { role: "user", parts };
     this.#push(asked, true, prompt);
@@ -1933,6 +1954,23 @@ export class Session {
         else leftOut = true;
       }
     }
+    // The using-superpowers text, hooks or none (release 10 plan, step 20): first in the message, checked for room
+    // after SessionStart's text, which keeps its place (the user's answers at step 20); one that no longer fits is left
+    // out with its own line, never cut. None for a subagent, and none added when the request kept whole holds it.
+    let superpowersLeftOut = false;
+    const sp = this.opts.subagent ? undefined : this.opts.superpowers?.();
+    if (sp !== undefined && !message.parts.some((p) => p.type === "text" && p.from === "skill" && p.text === sp)) {
+      const joined: Message = { ...message, parts: [{ type: "text", text: sp, from: "skill" }, ...message.parts] };
+      let room: boolean;
+      try {
+        room = await fit(s, joined);
+      } catch (err) {
+        if (signal?.aborted) return { problem: CANCELLED }; // fits() lets a stop through
+        throw err;
+      }
+      if (room) message = joined;
+      else superpowersLeftOut = true;
+    }
     // The new history goes with the system prompt built afresh above, both in one line with that prompt's date and
     // setup, so the shortening is saved whole or not at all (choices 3 and 4; system prompt plan, Task 9). A line that
     // cannot be written changes nothing, though the hooks above have run (a known limit, Task 13).
@@ -1948,6 +1986,7 @@ export class Session {
     // the model was told"), as a resume reads it from the line (transcript.ts).
     if (this.#told && fresh.setup) this.#told = toldAfter({ date: fresh.date, setup: fresh.setup }, message.parts);
     if (leftOut) bus.emit("hook-note", LEFT_OUT);
+    if (superpowersLeftOut) bus.emit("note", SUPERPOWERS_LEFT_OUT);
     // The files read for the new prompt, now it is in force, saved (release 8e plan, step 15): in the turn that shortened,
     // or outside one for /compact's and /lead's, made between turns.
     this.instructionsLoaded(fresh.files, "compact", when === "between");
@@ -2287,6 +2326,15 @@ export class Session {
   // The paths hooks are sent: the launch's, or without them ctx.root's on the host (SessionOptions.paths).
   #hookPaths(): Paths {
     return this.opts.paths ?? pathsFor(this.opts.ctx.root, null);
+  }
+
+  // The using-superpowers text, marked a skill's text, when it is due, taken so it goes with exactly one message
+  // (release 10 plan, step 20); none for a subagent (A8) or while the setting is false.
+  #superpowersParts(): Part[] {
+    if (!this.#superpowersDue || this.opts.subagent) return [];
+    this.#superpowersDue = false;
+    const text = this.opts.superpowers?.();
+    return text === undefined ? [] : [{ type: "text", text, from: "skill" }];
   }
 
   // The text the tool hooks handed the model during the reply, or the text in `held`, one part each, headed by its event

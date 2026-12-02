@@ -409,5 +409,7 @@
       "executable": true
     }
   ],
-  "addedByTachikoma": []
+  "addedByTachikoma": [
+    "using-superpowers/references/tachikoma-tools.md"
+  ]
 }

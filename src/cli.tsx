@@ -71,6 +71,7 @@ import { localDate } from "./core/setup.js";
 import { Stats } from "./core/stats.js";
 import { Tasks } from "./core/tasks.js";
 import { errorText, type Message, type Provider, type Setup } from "./core/types.js";
+import { gitBash } from "./exec/env.js";
 import { LocalExecutor, LocalWorkspace, shellFor } from "./exec/local.js";
 import { Hooks } from "./hooks/hooks.js";
 import { pathsFor } from "./hooks/tools.js";
@@ -99,6 +100,7 @@ import { NO_RULES } from "./safety/rules.js";
 import { shellOf } from "./safety/split.js";
 import { hooksOf, loadSettings, SETTINGS, shownFile } from "./settings.js";
 import { Registry } from "./skills/registry.js";
+import { sessionStart } from "./skills/start.js";
 import { DEFAULT_TIMEOUT, HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "./tools/commands.js";
 import { delegateTool } from "./tools/delegate.js";
 import { editFileTool } from "./tools/files.js";
@@ -828,6 +830,15 @@ const skill = skillTool({
   takeAway: (names) => session.takeAway(names),
   note: (line) => bus.emit("note", line),
 });
+// The using-superpowers text the lead is given at a launch, /clear and after a shortening (release 10 plan, step 20),
+// none with the `superpowers` setting false, read at the launch (Q13 (a)); the Git Bash line only outside the box.
+const superpowers = sessionStart({
+  superpowers: loaded.settings.superpowers,
+  registry,
+  platform: process.platform,
+  where: box ? "box" : "host",
+  gitBash,
+});
 const tools = [
   ...TOOLS.flatMap((t) => (t === editFileTool ? [t, ...commandTools] : [t])),
   todoTool((items) => bus.emit("todo", items)),
@@ -908,6 +919,7 @@ const { session, pictures } = leadSession({
   ctx: { root: where.root, executor, workspace, gate },
   bus,
   skills: skill, // the skill tool's list, taken for each request (release 10 plan, step 12)
+  ...(superpowers && { superpowers }), // the using-superpowers text (step 20)
   inbox: () => [...windowSessions.lost(), ...tasks.take()],
   ask: (...a) => ask(...a), // read at each call, as the gate's: the App binds its own once it starts
   tasks,

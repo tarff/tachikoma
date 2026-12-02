@@ -145,6 +145,15 @@ function launch(args: (string | Record<string, string>)[]) {
   };
 }
 
+// A new conversation's first message begins with the using-superpowers text, wrapped as superpowers' hook wraps it
+// (release 10 plan, step 20): the rest of the message's text, after it and the line break that parts them.
+function afterStart(content: unknown): string {
+  const text = String(content);
+  const end = "\n</EXTREMELY_IMPORTANT>\n";
+  expect(text.startsWith("<EXTREMELY_IMPORTANT>\nYou have superpowers.\n")).toBe(true);
+  return text.slice(text.indexOf(end) + end.length);
+}
+
 // A pretend home folder holding ~/.tachikoma/settings.json, given to tachi() as its HOME and USERPROFILE.
 function homeWith(settings: string) {
   const home = tempDir("tachi-cli-home-");
@@ -1004,7 +1013,7 @@ process.stdin.resume().on("end", () => {
     // With the sandbox off, the skill's text begins with its folder on the host (step 19b).
     const folder = path.join(realpathSync.native(r.home), ".tachikoma", "skills", "alpha");
     const begins = `/alpha the plan\nBase directory for this skill: ${folder}\n\nLook at the plan.\n`;
-    expect(String(r.sent[0]!.content).slice(0, begins.length)).toBe(begins);
+    expect(afterStart(r.sent[0]!.content).slice(0, begins.length)).toBe(begins);
   });
 
   it("with -p, refuses /new-skill with its line and exit code 1, sending nothing", { timeout: 60_000 }, async () => {
@@ -1215,8 +1224,11 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     expect(days).toContain(lines[0].date);
     const again = await tachiLater("--lead", "openai:lead", "-p", "again", "-c", env);
     expect(again).toMatchObject({ code: 0, stdout: "done\n", stderr: "Resumed: first run.\n" });
-    expect(sent[1]!.messages.slice(1)).toEqual([
-      { role: "user", content: "hi" },
+    // The first run's message holds the using-superpowers text; the resumed run's has none (release 10 plan, step 20).
+    const history = sent[1]!.messages.slice(1);
+    expect(afterStart(history[0]!.content)).toBe("hi");
+    expect(history).toEqual([
+      { role: "user", content: history[0]!.content },
       { role: "assistant", content: "done" },
       { role: "user", content: "again" },
     ]);
@@ -1433,7 +1445,9 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     ]);
     expect(inputs.filter((i) => i.hook_event_name === "SessionStart").map((i) => i.model)).toEqual(["openai:lead", "openai:lead", "openai:lead"]);
     // Each run's request holds its own SessionStart's text, before its prompt; a saved one's is sent again on a resume.
-    expect(sent.map((s) => (s.messages.at(-1)!.content as string))).toEqual([
+    // The new conversation's begins with the using-superpowers text; a resume's and a copy's have none (step 20).
+    const lasts = sent.map((s) => s.messages.at(-1)!.content as string);
+    expect([afterStart(lasts[0]), ...lasts.slice(1)]).toEqual([
       "SessionStart hook:\nstarted by startup\nhi",
       "SessionStart hook:\nstarted by resume\nagain",
       "SessionStart hook:\nstarted by fork\nmore",

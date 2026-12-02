@@ -21,7 +21,7 @@ export type Part =
   // prompt plan, Task 3; design, "Notes to the model"). `from: "memory"`: the close matches from long-term memory put
   // in front of a conversation's first message, not the user's words, never drawn and left out of /export (8d plan,
   // step 24; Q10). `from: "skill"`: a typed skill's text, sent after the typed `/name args` and never part of it, as a
-  // prompt command's (release 10 plan, step 15; Q32 (a)).
+  // prompt command's (release 10 plan, step 15; Q32 (a)); and the using-superpowers text at session start (step 20).
   | {
       type: "text";
       text: string;

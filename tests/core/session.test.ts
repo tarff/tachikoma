@@ -43,6 +43,8 @@ import type { Effort } from "../../src/providers/anthropic.js";
 import { fitted, LIMITS } from "../../src/providers/pictures.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
+import { Registry, SUPERPOWERS } from "../../src/skills/registry.js";
+import { sessionStart } from "../../src/skills/start.js";
 import { DEFAULT_TIMEOUT, shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool, readFileTool, writeFileTool } from "../../src/tools/files.js";
@@ -2271,7 +2273,9 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
   it("fires PreCompact and PostCompact for a subagent's shortening, with its agent fields, and no SessionStart", async () => {
     const lead = new Lead("fake:w", [measured("noted"), new TooLong("prompt is too long"), summaryOf("Sub summary."), reply("done")], 1_000_000);
     const said: Said[] = [{ event: "PreCompact" }, { event: "PostCompact" }, { event: "SessionStart", stdout: "not for a subagent" }];
-    const { session, errors, notes, inputs } = await setup(lead, { subagent: true, id: "t1" }, said, { id: "t1" });
+    // No using-superpowers text either (release 10 plan, step 20; A8).
+    const more = { subagent: true, id: "t1", superpowers: () => "SP" };
+    const { session, errors, notes, inputs } = await setup(lead, more, said, { id: "t1" });
     await session.send(big);
     await session.send("brief");
     const agent = { agent_id: "t1", agent_type: "Explore" };
@@ -2353,6 +2357,64 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect(notes).toEqual([LEFT_OUT]);
     expect(savedLines(transcript).find((l) => l.t === "shortened")).toEqual({ t: "shortened", at: expect.any(String), system: "t, read again", message });
     expect([errors, texts(session.messages.at(-1)!)]).toEqual([[], ["done"]]);
+  });
+
+  // Release 10 plan, step 20: after a shortening the using-superpowers text joins the new history's one message,
+  // first, with hooks or none; SessionStart hooks' text is checked for room first, as before, then this text, left out
+  // with its own line when it does not fit (the user's answers at step 20), never cut, never twice.
+  const SP_LEFT_OUT =
+    "The using-superpowers skill's text was left out: with it, the shortened conversation would not fit the " +
+    "model's window.";
+  const spPart = (text: string): Part => ({ type: "text", text, from: "skill" });
+  const skillParts = (messages: Message[]) =>
+    messages.flatMap((m) => m.parts).filter((p) => p.type === "text" && p.from === "skill");
+  const summed: Part = { type: "text", text: shortened("The user sent many x.", "now this") };
+  // The session's text, and the grey notes (not hook notes) it says.
+  async function withSuperpowers(lead: Provider, text: string, said?: Said[]) {
+    const made = await setup(lead, { superpowers: () => text }, said);
+    const spNotes: string[] = [];
+    made.bus.on("note", (line) => spNotes.push(line));
+    return { ...made, spNotes };
+  }
+
+  it.each([false, true])("puts the superpowers text first in a shortened message, once (hooks: %s)", async (hooked) => {
+    const turns = [measured("noted"), summaryOf("The user sent many x."), reply("done"), reply("ok")];
+    const lead = new Lead("fake:a", turns, 700);
+    const hook: Said = { event: "SessionStart", names: ["compact"], stdout: "plain words" };
+    const said = hooked ? [hook] : undefined;
+    const { session, errors, notes, transcript, spNotes } = await withSuperpowers(lead, "SP", said);
+    await session.send(big);
+    await session.send("now this");
+    await session.send("and then");
+    expect(lead.seen.map(isSummary)).toEqual([false, true, false, false]);
+    const hookParts = hooked ? [sessionText("plain words")] : [];
+    const message: Message = { role: "user", parts: [spPart("SP"), ...hookParts, summed] };
+    expect(lead.seen[2]!.messages).toEqual([message]);
+    expect(skillParts(lead.seen[3]!.messages)).toEqual([spPart("SP")]);
+    expect([errors, notes, spNotes]).toEqual([[], [], []]);
+    expect(savedLines(transcript).find((l) => l.t === "shortened")).toEqual(expect.objectContaining({ message }));
+  });
+
+  it("keeps SessionStart's text and leaves out the superpowers text, with its line, when both do not fit", async () => {
+    const lead = new Lead("fake:a", [measured("noted"), summaryOf("The user sent many x."), reply("done")], 700);
+    const said: Said[] = [{ event: "SessionStart", names: ["compact"], stdout: "plain words" }];
+    const { session, errors, notes, transcript, spNotes } = await withSuperpowers(lead, "z".repeat(1000), said);
+    await session.send(big);
+    await session.send("now this");
+    const message: Message = { role: "user", parts: [sessionText("plain words"), summed] };
+    expect(lead.seen[2]!.messages).toEqual([message]);
+    expect([errors, notes, spNotes]).toEqual([[], [], [SP_LEFT_OUT]]);
+    expect(savedLines(transcript).find((l) => l.t === "shortened")).toEqual(expect.objectContaining({ message }));
+  });
+
+  it("does not add the superpowers text twice when a shortened message keeps the turn's first message", async () => {
+    const turns: Script[] = [measured("", callTool("c1", "echo", { text: big })), summaryOf("Echoed."), reply("done")];
+    const lead = new Lead("fake:a", turns, 700);
+    const { session, errors } = await withSuperpowers(lead, "SP");
+    session.start("startup");
+    await session.send("go");
+    expect([lead.seen.map(isSummary), errors]).toEqual([[false, true, false], []]);
+    expect(skillParts(lead.seen[2]!.messages)).toEqual([spPart("SP")]);
   });
 
   // System prompt plan, Task 9 (decisions 8, 9 and 13; design, "What the model was told"): a shortening's fresh prompt,
@@ -8881,5 +8943,207 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       ]);
       expect(s.notes).toEqual([]); // waited for: no "started in the background" line
     });
+  });
+});
+
+// Release 10 plan, step 20 (Q13, Q26, Q28): the text given at session start, in superpowers' own form (the user's
+// choice at step 19): the listed using-superpowers skill's text as written, then the built-in tool map, then on a
+// Windows host with the sandbox off the line giving Git Bash's path.
+describe("Session, using-superpowers at session start", { timeout: 15_000 }, () => {
+  const MAP_FILE = path.join(SUPERPOWERS, "using-superpowers", "references", "tachikoma-tools.md");
+  const BOLD =
+    "**Below is the full content of your 'superpowers:using-superpowers' skill - your introduction to using skills. " +
+    "For all other skills, use the 'skill' tool:**";
+  const blankEnds = (text: string) => text.replace(/^\n+|\n+$/g, "");
+  const wrapped = (body: string, bash?: string) => {
+    const map = blankEnds(readFileSync(MAP_FILE, "utf8"));
+    const parts = ["<EXTREMELY_IMPORTANT>\nYou have superpowers.", BOLD, body, map, ...(bash ? [bash] : [])];
+    return `${parts.join("\n\n")}\n</EXTREMELY_IMPORTANT>`;
+  };
+  // The built-in using-superpowers' text, its frontmatter removed.
+  const builtIn = () => {
+    const file = readFileSync(path.join(SUPERPOWERS, "using-superpowers", "SKILL.md"), "utf8");
+    return blankEnds(file.slice(file.indexOf("\n---\n") + 5));
+  };
+  // A registry over the real built-in skills, with a user's own using-superpowers when `own` gives its SKILL.md.
+  const registryWith = async (own?: string) => {
+    const dir = tempDir("tachi-start-");
+    const home = path.join(dir, "home");
+    if (own !== undefined) {
+      const folder = path.join(home, ".tachikoma", "skills", "using-superpowers");
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, "SKILL.md"), own);
+    }
+    return Registry.open({ home, root: path.join(dir, "proj"), commands: [] });
+  };
+  const linux = { platform: "linux", where: "host", gitBash: () => null } as const;
+
+  it("wraps the built-in using-superpowers, its frontmatter removed, then the built-in tool map", async () => {
+    const start = sessionStart({ superpowers: undefined, registry: await registryWith(), ...linux });
+    expect(start?.()).toBe(wrapped(builtIn()));
+  });
+
+  it("holds a user's own using-superpowers as written, nothing filled in or run, and the built-in map", async () => {
+    const own =
+      "---\nname: using-superpowers\ndescription: Mine.\n---\n\nMy rules for $ARGUMENTS in ${CLAUDE_SKILL_DIR}.\n" +
+      "!`echo hi`\n\n";
+    const start = sessionStart({ superpowers: true, registry: await registryWith(own), ...linux });
+    expect(start?.()).toBe(wrapped("My rules for $ARGUMENTS in ${CLAUDE_SKILL_DIR}.\n!`echo hi`"));
+  });
+
+  it("is not given when the superpowers setting is false", async () => {
+    expect(sessionStart({ superpowers: false, registry: await registryWith(), ...linux })).toBeUndefined();
+  });
+
+  // Q28 part 1, narrowed at step 19 (the user's approval): only on a Windows host, with the sandbox off, and Git Bash
+  // found; inside the quotes a ' in the path is written twice, as PowerShell needs.
+  it("ends with the Git Bash line only on a Windows host with the sandbox off and Git Bash found", async () => {
+    const registry = await registryWith();
+    const found = "C:\\Program Files\\Git's\\bin\\bash.exe";
+    const line =
+      "On this Windows host Git Bash is at C:\\Program Files\\Git's\\bin\\bash.exe. To run a skill's script with it " +
+      "from PowerShell: & 'C:\\Program Files\\Git''s\\bin\\bash.exe' '<the script's full path>' <arguments>";
+    const text = (platform: NodeJS.Platform, where: "host" | "box", bash: string | null) =>
+      sessionStart({ superpowers: true, registry, platform, where, gitBash: () => bash })?.();
+    expect(text("win32", "host", found)).toBe(wrapped(builtIn(), line));
+    expect(text("win32", "host", null)).toBe(wrapped(builtIn()));
+    expect(text("win32", "box", found)).toBe(wrapped(builtIn()));
+    expect(text("linux", "host", found)).toBe(wrapped(builtIn()));
+    expect(text("darwin", "host", found)).toBe(wrapped(builtIn()));
+  });
+
+  // Given to the lead with the next message at a launch and after /clear (A8), first, before SessionStart hooks' text
+  // (the user's answer at step 20); never at a resume or /branch (Q25 (a)), never for a subagent; marked a skill's
+  // text.
+  const SP = "the superpowers text";
+  const sp: Part = { type: "text", text: SP, from: "skill" };
+  const typedPart = (text: string): Part => ({ type: "text", text });
+  const given = (seen: Message[]) =>
+    seen.flatMap((m) => m.parts).filter((p) => p.type === "text" && p.from === "skill");
+  const conversation = (id: string, messages: Message[] = []): Conversation => ({
+    id, messages, system: "t", prompts: [], calls: [], nextPicture: 1, nextTask: 1,
+  });
+  // A SessionStart hook in a folder of the test's own that reads its input and prints `stdout`.
+  const startHook = (stdout: string): Hooks => {
+    const root = tempDir("tachi-start-hook-");
+    const script = path.join(root, "hook.cjs");
+    writeFileSync(script, `process.stdin.resume().on("end", () => process.stdout.write(${JSON.stringify(stdout)}));`);
+    const hook: Hook = {
+      event: "SessionStart", matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "",
+    };
+    const where: Where = {
+      sessionId: () => "s1", transcript: () => undefined, root, mode: () => "never", effort: () => undefined,
+      lead: () => "fake:a",
+    };
+    return new Hooks({ hooks: [hook], off: false, leftOut: [] }, where, new Bus());
+  };
+  // The text's builder is `superpowers` when given, even as none, `SP` otherwise.
+  type Launch = {
+    superpowers?: () => string | undefined; hooks?: Hooks; subagent?: boolean; skills?: ReturnType<typeof skillTool>;
+  };
+  async function launched(o: Launch = {}) {
+    const bus = new Bus();
+    const lead = new Offers("a", [reply("ok"), reply("ok"), reply("ok")]);
+    const ctx = await tempContext();
+    const superpowers = "superpowers" in o ? o.superpowers : () => SP;
+    const session = new Session({
+      lead, tools: [echo, ...(o.skills ? [o.skills] : [])], system: "t", ctx, bus,
+      ...(superpowers && { superpowers }),
+      ...(o.hooks && { hooks: o.hooks }),
+      ...(o.subagent && { subagent: true }),
+      ...(o.skills && { skills: o.skills }),
+    });
+    return { session, lead };
+  }
+  // Each request's tools, beside the scripted replies.
+  class Offers extends FakeProvider {
+    readonly tools: ToolSpec[][] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.tools.push(structuredClone(req.tools));
+      return super.complete(req);
+    }
+  }
+
+  it("with no hooks, gives the text first in the first message after a launch, and only once", async () => {
+    const { session, lead } = await launched();
+    session.start("startup");
+    await session.send("go");
+    await session.send("again");
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([sp, typedPart("go")]);
+    expect(lead.seen[1]!.at(-1)!.parts).toEqual([typedPart("again")]);
+    expect(given(lead.seen[1]!)).toEqual([sp]); // the history's one, from the first message
+  });
+
+  it("with no hooks, gives the text again with the first message after /clear", async () => {
+    const { session, lead } = await launched();
+    session.start("startup");
+    await session.send("go");
+    session.load(conversation("c2"));
+    session.start("clear");
+    await session.send("after");
+    expect(lead.seen[1]).toEqual([{ role: "user", parts: [sp, typedPart("after")] }]);
+  });
+
+  it.each(["resume", "fork"] as const)("gives no text at a %s, at launch or before any prompt", async (source) => {
+    const earlier: Message[] = [
+      { role: "user", parts: [typedPart("before")] },
+      { role: "assistant", parts: reply("done").parts },
+    ];
+    // A launch that resumes: the conversation loaded, then SessionStart's source.
+    const { session, lead } = await launched();
+    session.load(conversation("c1", earlier));
+    session.start(source);
+    await session.send("go");
+    // A launch, then a /resume or /branch before any prompt.
+    session.start("startup");
+    session.load(conversation("c2", earlier));
+    session.start(source);
+    await session.send("go");
+    expect([given(lead.seen[0]!), given(lead.seen[1]!)]).toEqual([[], []]);
+  });
+
+  it("with hooks, gives the text first, before SessionStart hooks' own text", async () => {
+    const { session, lead } = await launched({ hooks: startHook("from the hook") });
+    session.start("startup");
+    await session.send("go");
+    const hookText: Part = { type: "text", text: "SessionStart hook:\nfrom the hook", from: "hooks" };
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([sp, hookText, typedPart("go")]);
+  });
+
+  it("gives a subagent's session no text", async () => {
+    const { session, lead } = await launched({ subagent: true });
+    session.start("startup");
+    await session.send("brief");
+    expect(given(lead.seen[0]!)).toEqual([]);
+  });
+
+  // Q13: the setting off sends nothing, and the skill tool still lists the 15 built-in skills.
+  it("sends no text with the superpowers setting false, the 15 skills still listed", async () => {
+    const dir = tempDir("tachi-start-");
+    const registry = await Registry.open({ home: path.join(dir, "home"), root: path.join(dir, "proj"), commands: [] });
+    const where = { platform: "linux", where: "host", gitBash: () => null } as const;
+    const skills = skillTool({
+      registry, uses: new Map(), active: new Set(), takeAway: () => {}, note: () => {},
+      context: () => { throw new Error("not used"); },
+    });
+    const off = sessionStart({ superpowers: false, registry, ...where });
+    const { session, lead } = await launched({ superpowers: off, skills });
+    session.start("startup");
+    await session.send("go");
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([typedPart("go")]);
+    const listed = lead.tools[0]!.find((t) => t.name === "skill")!.description;
+    const names = readdirSync(SUPERPOWERS, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+    expect(names).toHaveLength(15);
+    for (const name of names) expect(listed, name).toContain(name);
+  });
+
+  it("gives a user's own using-superpowers in place of the built-in, with the built-in tool map", async () => {
+    const own = "---\nname: using-superpowers\ndescription: Mine.\n---\nMy rules.\n";
+    const registry = await registryWith(own);
+    const { session, lead } = await launched({ superpowers: sessionStart({ superpowers: true, registry, ...linux }) });
+    session.start("startup");
+    await session.send("go");
+    const text: Part = { type: "text", text: wrapped("My rules."), from: "skill" };
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([text, typedPart("go")]);
   });
 });
