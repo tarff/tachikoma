@@ -44,12 +44,14 @@ export interface Choosing {
   contextTokens?: number;
 }
 
-// `ask`: the caller's way to ask the user, a yes or no; none with -p.
+// `ask`: the caller's way to ask the user, a yes or no; none with -p. `fork`: the model is a fork skill's subagent's
+// (release 10 plan, step 17), `lead` then the model that would otherwise run it, which is sent the skill's text alone.
 export interface TurnModelInput extends Choosing {
   skill: Pick<Skill, "name" | "model" | "effort">;
   hooks?: Pick<Hooks, "fire">;
   ask?: (question: string) => Promise<boolean>;
   signal?: AbortSignal;
+  fork?: true;
 }
 
 const anthropic = (spec: string) => parseLead(spec).kind === "anthropic";
@@ -71,7 +73,11 @@ export async function turnModel(i: TurnModelInput): Promise<Chosen | undefined> 
   const { skill, lead } = i;
   const notes: string[] = [];
   const name = visible(skill.name);
-  const stays = (why: string) => ({ notes: [...notes, `/${name} stays on the lead: ${why}`] });
+  const who = i.fork ? `/${name}'s subagent stays on ${visible(lead.id)}` : `/${name} stays on the lead`;
+  const stays = (why: string) => ({ notes: [...notes, `${who}: ${why}`] });
+  const sent = i.fork
+    ? "the skill's filled-in text and its commands' output, not the conversation"
+    : "this conversation";
   let effort: Effort | undefined;
   if (skill.effort !== undefined) {
     const levels = EFFORTS.join(", ");
@@ -101,8 +107,9 @@ export async function turnModel(i: TurnModelInput): Promise<Chosen | undefined> 
   if (spec === lead.id) return chosen;
   const stopped = () => i.signal?.aborted;
   if (parseLead(spec).kind !== parseLead(lead.id).kind) {
-    if (!i.ask) return stays(`with -p there is no one to ask before this conversation is sent to ${shown}.`);
-    const yes = await i.ask(`This skill runs on \`${shown}\`, which will be sent this conversation. Go ahead`);
+    const what = i.fork ? "the skill's text" : "this conversation";
+    if (!i.ask) return stays(`with -p there is no one to ask before ${what} is sent to ${shown}.`);
+    const yes = await i.ask(`This skill runs on \`${shown}\`, which will be sent ${sent}. Go ahead`);
     if (stopped()) return undefined;
     if (!yes) return stays(`you said no to ${shown}.`);
   }

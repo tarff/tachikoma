@@ -8528,13 +8528,6 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       declined: true,
     });
     expect([declined.ran, declined.lead.seen]).toEqual([[], []]);
-    // A fork skill is refused, until step 17 builds it, with the shared path's line.
-    const fork = await setup({ turns: [reply("ok")] });
-    expect(await fork.typed("/alpha", skillOf("alpha", "userSettings", "context: fork\n"), "")).toEqual({
-      unexpanded: "Skill alpha has `context: fork` in frontmatter, which Tachikoma does not run yet " +
-        "(built in a later step)",
-    });
-    expect(fork.lead.seen).toEqual([]);
     // The lines gathered before it stopped are said.
     const noted = await setup({ turns: [reply("ok")] });
     const stopped = { ...noted.tool.typed(skillOf("alpha"), ""), run: async () => ({

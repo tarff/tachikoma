@@ -23,13 +23,14 @@ const DESCRIPTION =
 
 // `uses`: each skill's uses in this session, by listed name, which the call counts and the list drops descriptions by
 // (Q7 (a)); `active`: the `paths` skills switched on (step 14). `context`: what the shared path needs from the launch,
-// read at each call, the session's own gate among it. `takeAway`: the tools the skill's `disallowed-tools` take away,
-// for the rest of the turn (step 11); `note`: a line for the user.
+// read at each call, the session's own gate among it, and the window's way to ask, for a fork skill's model the model
+// calls (step 17; A5), none with -p. `takeAway`: the tools the skill's `disallowed-tools` take away, for the rest of
+// the turn (step 11); `note`: a line for the user.
 export interface SkillToolOptions {
   registry: Pick<Registry, "model" | "lookup" | "kept">;
   uses: Map<string, number>;
   active: Set<string>;
-  context: () => Omit<Invoking, "skill" | "args" | "invokedBy" | "signal" | "ask">;
+  context: () => Omit<Invoking, "skill" | "args" | "invokedBy" | "signal">;
   takeAway: (names: readonly string[]) => void;
   note: (line: string) => void;
 }
@@ -78,6 +79,8 @@ export function skillTool(o: SkillToolOptions): SkillTool {
       o.uses.set(skill.name, (o.uses.get(skill.name) ?? 0) + 1);
       for (const line of r.notes) o.note(line);
       o.takeAway(r.taken);
+      // A fork skill's subagent started in the background: not a call that worked, for the lesson ask, as delegate's.
+      if (r.started !== undefined) ctx.running?.();
       return r.text;
     },
   );

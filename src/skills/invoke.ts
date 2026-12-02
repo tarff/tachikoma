@@ -1,4 +1,6 @@
 import { visible } from "../core/permissions.js";
+import { truncateLeaving } from "../core/session.js";
+import type { Result, Tasks } from "../core/tasks.js";
 import type { Provider } from "../core/types.js";
 import { type Expanding, expand } from "./commands.js";
 import { toolsTaken } from "./disallowed.js";
@@ -9,31 +11,35 @@ import { type Choosing, turnModel } from "./models.js";
 // 15) and -p (step 18). It fills the skill's text and runs its commands (commands.ts), and holds no window state: what
 // it needs comes from its caller, the session's own gate among it. `models`: what choosing a typed skill's model for
 // its turn needs (step 16; models.ts), none where no model is chosen; `ask`: the caller's way to ask the user, none
-// with -p.
+// with -p. `fork`: what a fork skill's subagent needs (step 17).
 export type Invoking = Omit<Expanding, "skill"> & {
   skill: Skill;
   models?: Choosing;
   ask?: (question: string) => Promise<boolean>;
+  fork?: Forking;
 };
+
+// A fork skill's subagent (release 10 plan, step 17; Q10): started through the subagents' `tasks`, whose `worker` is
+// the model that would otherwise run it (the configured subagent model, or the session's lead); `wait`: with -p, which
+// has no later turn to read a background answer in, it is always waited for (as delegate.ts does).
+export interface Forking {
+  tasks: Pick<Tasks, "start" | "worker">;
+  wait: boolean;
+}
 
 // The filled text; the tools its `disallowed-tools` take away, by Tachikoma's names (disallowed.ts), for the caller to
 // take away for the turn; and the lines for the user, the commands' `Not run` and `Ran anyway` lines, then those about
 // its `disallowed-tools`. Or the one line that says why the skill did not run, with the lines gathered before it
 // stopped, and `declined` when it was refused rather than failed (commands.ts, Expanded). `model`: the model a skill
 // the user typed runs its turn on, none for the lead as it is (step 16), and `followsEffort` when a live effort change
-// reaches it too (models.ts).
+// reaches it too (models.ts). For a fork skill the text is its subagent's answer, or, with `started` its id, the line
+// that it started in the background; its tools are taken from the subagent, none from the lead (step 17).
 export type Invoked =
-  | { text: string; taken: string[]; notes: string[]; model?: Provider; followsEffort?: true }
+  | { text: string; taken: string[]; notes: string[]; model?: Provider; followsEffort?: true; started?: string }
   | { refused: string; notes?: string[]; declined?: true };
 
-const LATER = "(built in a later step)";
-
 export async function invoke(i: Invoking): Promise<Invoked> {
-  // A fork skill runs in a subagent, which step 17 builds.
-  if (i.skill.context === "fork") {
-    const name = visible(i.skill.name);
-    return { refused: `Skill ${name} has \`context: fork\` in frontmatter, which Tachikoma does not run yet ${LATER}` };
-  }
+  if (i.skill.context === "fork") return forked(i);
   // A skill the user typed has its turn's model chosen first, so a question about it comes before its commands run, and
   // a stop there runs none of them. The model's own call keeps the session's model, as in Claude Code.
   const chosen = i.invokedBy === "user" && i.models
@@ -49,4 +55,50 @@ export async function invoke(i: Invoking): Promise<Invoked> {
   const follows = chosen.followsEffort && { followsEffort: true as const };
   const model = chosen.model && { model: chosen.model, ...follows };
   return { text: r.text, taken: taken.names, notes: [...chosen.notes, ...r.notes, ...taken.lines], ...model };
+}
+
+// A fork skill (design, "`context: fork`"; A5, A6): its subagent's model chosen first, however the skill was started,
+// against the model that would otherwise run it, which sees no conversation, only the skill's text; then its commands
+// run through the ask and the hooks; then the filled text is the read-only subagent's whole task, its
+// `disallowed-tools` taken from it for its whole run. In the background unless the skill says otherwise or the caller
+// must wait; a subagent waited for stops with the caller's turn, and its answer is given as delegate gives one.
+async function forked(i: Invoking): Promise<Invoked> {
+  const { tasks, wait } = i.fork!;
+  const choosing = i.models && { lead: tasks.worker, make: i.models.make };
+  const chosen = choosing
+    ? await turnModel({ ...choosing, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal, fork: true })
+    : { notes: [] };
+  if (!chosen) throw new Error("Cancelled");
+  const r = await expand(i);
+  if ("refused" in r) {
+    const notes = [...chosen.notes, ...(r.notes ?? [])];
+    return { ...r, ...(notes.length && { notes }) };
+  }
+  const taken = toolsTaken(i.skill.name, i.skill.disallowedTools);
+  const notes = [...chosen.notes, ...r.notes, ...taken.lines];
+  const background = i.skill.background && !wait;
+  const name = visible(i.skill.name);
+  const t = tasks.start(r.text, {
+    description: `skill ${name}`,
+    background,
+    ...(chosen.model && { model: chosen.model }),
+    ...(taken.names.length && { takenAway: taken.names }),
+    ...(!background && i.signal && { signal: i.signal }),
+  });
+  if (background) {
+    // A typed skill's start is said to the user, whose prompt row shows nothing of it; a call's result row says it.
+    const said = i.invokedBy === "user" ? [`/${name} started ${t.id} in the background.`] : [];
+    const text = `Started ${t.id} in the background; its answer will come in a later message.`; // delegate's words
+    return { text, taken: [], notes: [...notes, ...said], started: t.id };
+  }
+  const done = await t.done;
+  if (i.signal?.aborted) throw new Error("Cancelled");
+  return { text: answerOf(t.id, done), taken: [], notes };
+}
+
+// A subagent's answer as delegate gives it: a failure the answer too, and a hook's stop after the answer with the
+// stop's line kept whole after a cut answer (release 8b plan, Task 9's re-check).
+function answerOf(id: string, r: Result): string {
+  if (r.stop) return `${truncateLeaving(r.stop.answer, r.stop.line.length + 1)}\n${r.stop.line}`;
+  return r.state === "failed" ? `${id} failed: ${r.text}` : r.text;
 }

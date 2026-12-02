@@ -818,6 +818,10 @@ const skill = skillTool({
     // A typed skill's model for its turn (release 10 plan, step 16): the lead now, made as /lead makes one, and the
     // status line's context number for PreModelSwitch, as /lead sends it (step 16's review).
     models: { lead: session.lead, lastReply: session.lastReply, make: makeProvider, contextTokens: stats.context },
+    // A fork skill's subagent, always waited for with -p (step 17), and the window's question before its model of
+    // another provider when the model calls it; none with -p, where nobody can answer.
+    fork: { tasks, wait: !interactive },
+    ...(interactive && { ask: (question: string) => ask(question, undefined, undefined, true) }),
   }),
   takeAway: (names) => session.takeAway(names),
   note: (line) => bus.emit("note", line),

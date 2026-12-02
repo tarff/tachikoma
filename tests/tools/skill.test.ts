@@ -2,14 +2,18 @@ import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { Declined, PermissionGate } from "../../src/core/permissions.js";
+import { Session } from "../../src/core/session.js";
+import { Tasks } from "../../src/core/tasks.js";
+import type { Provider } from "../../src/core/types.js";
 import type { ExecResult, Executor } from "../../src/exec/executor.js";
 import { combine } from "../../src/hooks/answer.js";
 import type { Hooks } from "../../src/hooks/hooks.js";
+import type { Invoking } from "../../src/skills/invoke.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
 import type { Kept } from "../../src/skills/registry.js";
 import { DEFAULT_TIMEOUT } from "../../src/tools/commands.js";
 import { skillTool } from "../../src/tools/skill.js";
-import { standInRun, tempContext, tempDir } from "../helpers.js";
+import { Bus, callTool, FakeProvider, reply, standInRun, tempContext, tempDir } from "../helpers.js";
 
 // The `skill` tool (release 10 plan, step 12; Q6 (a)): its description holds the list of skills the model may use
 // (step 8), and a call runs a listed skill through the shared path (skills/invoke.ts) with invoked_by "claude".
@@ -35,6 +39,7 @@ interface Stand {
   blocked?: Record<string, string>;
   fails?: string[];
   kept?: { user: Kept; project: Kept };
+  more?: () => Partial<Omit<Invoking, "skill" | "args" | "invokedBy" | "signal">>; // more of what the launch gives
 }
 function setup(skills: Skill[], answers: boolean[] = [], o: Stand = {}) {
   const ran: string[] = [];
@@ -79,6 +84,7 @@ function setup(skills: Skill[], answers: boolean[] = [], o: Stand = {}) {
       timeout: DEFAULT_TIMEOUT,
       platform: "linux",
       gitBash: () => null,
+      ...o.more?.(),
     }),
     takeAway: (names) => taken.push([...names]),
     note: (line) => notes.push(line),
@@ -127,18 +133,13 @@ describe("skill tool", () => {
   });
 
   it("gives the one line when the skill does not run, counting no use and taking nothing away", async () => {
-    const s = setup([skillOf("alpha", 'disallowed-tools: ["Bash"]\n'), skillOf("forked", "context: fork\n")], [false]);
+    const s = setup([skillOf("alpha", 'disallowed-tools: ["Bash"]\n')], [false]);
     const ctx = await tempContext();
     // A refusal, the user's no here, is a declined call, as the shell tool's own (step 12's review); the rest fail.
     const declined = 'Shell command permission check failed for pattern "echo alpha"';
     const no = s.tool.run({ skill: "alpha" }, ctx);
     await expect(no).rejects.toThrow(declined);
     await expect(no).rejects.toBeInstanceOf(Declined);
-    const fork = s.tool.run({ skill: "forked" }, ctx);
-    await expect(fork).rejects.toThrow(
-      "Skill forked has `context: fork` in frontmatter, which Tachikoma does not run yet (built in a later step)",
-    );
-    await expect(fork).rejects.not.toBeInstanceOf(Declined);
     expect([s.ran, [...s.uses], s.taken, s.notes]).toEqual([[], [], [], []]);
   });
 
@@ -176,5 +177,56 @@ describe("skill tool", () => {
     await expect(other.tool.run({ skill: "alpha", file: "ref.md" }, ctx)).rejects.toThrow(
       "ref.md was not read: the skills folder of the skill alpha is not the one found at launch.",
     );
+  });
+
+  // Step 17: a fork skill the model calls runs in a subagent through the shared path, in the background unless it says
+  // otherwise, and always waited for when the caller must wait (-p).
+  it("runs a fork skill in a subagent, in the background as delegate starts one, or waited for", async () => {
+    const ctx = await tempContext();
+    const worker = new FakeProvider("w", [reply("found it"), reply("found it again")]);
+    const tasks = new Tasks({ bus: new Bus(), max: 1, worker: () => worker, system: "sub", tools: [], ctx });
+    let wait = false;
+    const s = setup([skillOf("forky", "context: fork\n")], [], { more: () => ({ fork: { tasks, wait } }) });
+    const running: unknown[] = [];
+    const started = await s.tool.run({ skill: "forky", args: "now" }, { ...ctx, running: () => running.push(1) });
+    expect(started).toBe("Started t1 in the background; its answer will come in a later message.");
+    expect(running).toHaveLength(1); // not a call that worked yet, for the lesson ask
+    expect(await tasks.all[0]!.done).toEqual({ state: "done", text: "found it" });
+    const task = (text: string) => [{ role: "user", parts: [{ type: "text", text }] }];
+    expect(worker.seen[0]).toEqual(task("forky now: out of echo forky\n"));
+    wait = true;
+    expect(await s.tool.run({ skill: "forky", args: "again" }, ctx)).toBe("found it again");
+    expect([s.ran, [...s.uses], s.taken, s.notes]).toEqual([
+      ["echo forky", "echo forky"], [["forky", 2]], [[], []], [],
+    ]);
+  });
+
+  // Step 17: with no subagent model configured, the model that would otherwise run a fork's subagent is the session's
+  // lead (cli.tsx: worker ?? session.lead), even during a turn a typed skill runs on a model of its own (step 16).
+  it("compares a fork skill's model with the session's lead, not the model a typed skill's turn runs on", async () => {
+    const ctx = await tempContext();
+    const bus = new Bus();
+    const lead = new FakeProvider("a", [reply("the fork's answer")]);
+    const b = new FakeProvider("b", [callTool("c1", "skill", { skill: "forky" }), reply("done")]);
+    const x: Provider = { id: "other:x", complete: () => Promise.reject(new Error("not used")) };
+    const tasks = new Tasks({ bus, max: 1, worker: () => session.lead, system: "sub", tools: [], ctx });
+    const asked: string[] = [];
+    const more = () => ({
+      models: { lead: session.lead, make: (spec: string) => (spec === "fake:b" ? b : x) },
+      fork: { tasks, wait: true },
+      ask: async (question: string) => (asked.push(question), false),
+    });
+    const inline = skillOf("inline", "model: fake:b\n");
+    const s = setup([inline, skillOf("forky", "context: fork\nmodel: other:x\n")], [], { more });
+    const session: Session = new Session({ lead, tools: [s.tool], system: "t", ctx, bus, skills: s.tool });
+    await session.send("/inline", undefined, undefined, undefined, s.tool.typed(inline, ""));
+    expect(asked).toEqual([
+      "This skill runs on `other:x`, which will be sent the skill's filled-in text and its commands' output, not the " +
+        "conversation. Go ahead",
+    ]);
+    expect(s.notes).toEqual(["/forky's subagent stays on fake:a: you said no to other:x."]);
+    // The subagent ran on the lead, sent its task alone, none of the conversation; the turn ran on b.
+    expect(lead.seen).toEqual([[{ role: "user", parts: [{ type: "text", text: "forky : out of echo forky\n" }] }]]);
+    expect(b.seen).toHaveLength(2);
   });
 });

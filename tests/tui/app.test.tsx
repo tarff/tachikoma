@@ -338,6 +338,9 @@ async function mount(
         make: (spec: string) => opts.makeLead?.(spec) ?? opts.newLead ?? new FakeProvider("b", []),
         contextTokens: stats.context,
       },
+      // A fork skill's subagent, and the window's question for one the model calls (step 17).
+      fork: { tasks, wait: false },
+      ask: (question: string) => ask(question, undefined, undefined, true),
     }),
     takeAway: (names) => session.takeAway(names),
     note: (line) => bus.emit("note", line),
@@ -17894,15 +17897,15 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
   it("says in red why a typed skill did not run, sends nothing, and gives the words back", async () => {
     await inColour(1, async () => {
       const lead = new FakeProvider("a", [reply("never")]);
-      const h = home((d) => skill(d, "forky", "context: fork\n", "f"));
+      const h = home((d) => skill(d, "shelly", "shell: zsh\n", "!`echo hi`"));
       const { app } = await mount([], { lead, skills: { home: h } });
-      await type(app, "/forky now");
+      await type(app, "/shelly now");
       await waitFor(() => shown(app, BACK));
-      const line = "Skill forky has `context: fork` in frontmatter, which Tachikoma does not run yet " +
-        "(built in a later step)";
+      const line =
+        "Skill shelly has `shell: zsh` in frontmatter, but a skill's commands run only in bash or powershell";
       expect(app.lastFrame()).toContain(`\u001b[31m${line.slice(0, 20)}`);
       expect(shown(app, `${line}${BACK}`)).toBe(true);
-      expect(app.lastFrame()).toContain("\u203a /forky now");
+      expect(app.lastFrame()).toContain("\u203a /shelly now");
       expect(lead.seen).toEqual([]);
     });
   });
@@ -18061,5 +18064,95 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
       // The lead's reply: 10 tokens in and 5 out (helpers.ts, usage); Sonnet 5.5 writes its cache at $2.50 a million.
       expect([input.source, input.context_tokens, input.estimated_cache_write_usd]).toEqual(["skill", 15, 0.0000375]);
     });
+  });
+
+  // Step 17 (A6): a typed fork skill's filled text is a subagent's whole task. In the background, the lead is told it
+  // started and its answer wakes the lead later; with `background: false` the turn waits and the answer is its message.
+  describe("fork", () => {
+    const STARTED = "Started t1 in the background; its answer will come in a later message.";
+    const task = (text: string) => [{ role: "user", parts: [{ type: "text", text }] }];
+
+    it("starts a typed fork skill's subagent in the background, the lead told, its answer waking the lead later",
+      async () => {
+        const worker = new Held("fake:w");
+        const lead = new FakeProvider("a", [reply("noted"), reply("read it")]);
+        const h = home((d) => skill(d, "forky", "context: fork\n", "Look at $ARGUMENTS."));
+        const { app, tasks } = await mount([], { lead, worker, skills: { home: h } });
+        await type(app, "/forky the plan");
+        await until(app, "noted");
+        await waitFor(() => shown(app, "/forky started t1 in the background."));
+        expect(lastSent(lead)).toEqual([
+          { type: "text", text: "/forky the plan" },
+          { type: "text", text: STARTED, from: "skill" },
+        ]);
+        await waitFor(() => worker.asked.length === 1);
+        expect(worker.asked[0]!.messages).toEqual(task("Look at the plan.\n"));
+        const started = tasks.all.map((t) => (t.kind === "subagent" ? [t.id, t.description, t.background] : t.id));
+        expect(started).toEqual([["t1", "skill forky", true]]);
+        worker.answer("found it");
+        await until(app, "read it");
+        expect(JSON.stringify(lead.seen[1])).toContain("Background task t1 (skill forky) finished:\\nfound it");
+      });
+
+    it("waits for a typed fork skill with background: false, its answer the turn's message", async () => {
+      const worker = new FakeProvider("w", [reply("found it")]);
+      const lead = new FakeProvider("a", [reply("read it")]);
+      const h = home((d) => skill(d, "forky", "context: fork\nbackground: false\n", "Look at $ARGUMENTS."));
+      const { app } = await mount([], { lead, worker, skills: { home: h } });
+      await type(app, "/forky the plan");
+      await until(app, "read it");
+      expect(lastSent(lead)).toEqual([
+        { type: "text", text: "/forky the plan" },
+        { type: "text", text: "found it", from: "skill" },
+      ]);
+      expect(worker.seen).toEqual([task("Look at the plan.\n")]);
+    });
+
+    it("starts no subagent when a UserPromptExpansion hook blocks the typed fork skill", async () => {
+      const dir = tempDir("tachi-skills-fork-");
+      const script = path.join(dir, "hook.cjs");
+      const block = JSON.stringify({ decision: "block", reason: "not today" });
+      writeFileSync(script, `process.stdin.resume().on("end", () => process.stdout.write(${JSON.stringify(block)}));`);
+      const hooks: Hook[] = [
+        { event: "UserPromptExpansion", matcher: { all: true }, command: process.execPath, args: [script], async: false,
+          where: "" },
+      ];
+      const worker = new FakeProvider("w", [reply("never")]);
+      const lead = new FakeProvider("a", [reply("never")]);
+      const h = home((d) => skill(d, "forky", "context: fork\n", "Look at $ARGUMENTS."));
+      const { app, tasks } = await mount([], { lead, worker, hooks, skills: { home: h } });
+      await type(app, "/forky the plan");
+      await waitFor(() => shown(app, "A UserPromptExpansion hook blocked /forky: not today"));
+      await waitFor(() => /^\u203a \/forky the plan$/m.test(app.lastFrame()!));
+      expect([tasks.all, worker.seen, lead.seen]).toEqual([[], [], []]);
+    });
+
+    it("asks before a fork skill's model of another provider, naming what is sent, the subagent's model on y",
+      async () => {
+        const question =
+          "This skill runs on `other:x`, which will be sent the skill's filled-in text and its commands' output, not " +
+          "the conversation. Go ahead? [y/n]";
+        const worker = new FakeProvider("w", [reply("from w")]);
+        const x = Object.assign(new FakeProvider("x", [reply("from x")]), { id: "other:x" });
+        const lead = new FakeProvider("a", [reply("one"), reply("two")]);
+        const front = "context: fork\nbackground: false\nmodel: other:x\n";
+        const h = home((d) => skill(d, "forky", front, "Look at $ARGUMENTS."));
+        const { app } = await mount([], { lead, worker, makeLead: () => x, skills: { home: h } });
+        // The question's box: its words looked for without its side borders.
+        const asked = () => bare(app.lastFrame()!).replace(/\u2502/g, "").includes(bare(question));
+        await type(app, "/forky the plan");
+        await waitFor(asked);
+        await press(app, "y");
+        await until(app, "one");
+        expect([x.seen, worker.seen]).toEqual([[task("Look at the plan.\n")], []]);
+        expect(lastSent(lead)[1]).toEqual({ type: "text", text: "from x", from: "skill" });
+        await type(app, "/forky again");
+        await waitFor(asked);
+        await press(app, "n");
+        await until(app, "two");
+        await waitFor(() => shown(app, "/forky's subagent stays on fake:w: you said no to other:x."));
+        expect([x.seen.length, worker.seen]).toEqual([1, [task("Look at again.\n")]]);
+        expect(lastSent(lead, 1)[1]).toEqual({ type: "text", text: "from w", from: "skill" });
+      });
   });
 });

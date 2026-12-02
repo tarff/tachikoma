@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PermissionGate } from "../../src/core/permissions.js";
+import type { Result, SubagentTask, Tasks } from "../../src/core/tasks.js";
 import type { Provider } from "../../src/core/types.js";
 import type { ExecResult, Executor } from "../../src/exec/executor.js";
 import { combine } from "../../src/hooks/answer.js";
@@ -58,8 +59,6 @@ function setup(skill: Skill, answers: boolean[] = []) {
 const DEPLOY =
   '---\nname: deploy\ndescription: Deploys\ndisallowed-tools: ["Bash(rm *)", Write]\n---\n' +
   "Deploy $ARGUMENTS: !`git status`\n";
-const FORK =
-  "Skill deploy has `context: fork` in frontmatter, which Tachikoma does not run yet (built in a later step)";
 
 describe("invoke", () => {
   it("gives the filled text with each output in place, the tools taken away and the lines for the user", async () => {
@@ -78,12 +77,6 @@ describe("invoke", () => {
     const refused = 'Shell command permission check failed for pattern "git status"';
     expect(await invoke(s.i)).toEqual({ refused, declined: true });
     expect(s.log).toEqual(["ask run for /deploy: git status"]);
-  });
-
-  it("refuses a fork skill until it is built, asking and running nothing", async () => {
-    const s = setup(skillOf("---\nname: deploy\ndescription: Deploys\ncontext: fork\n---\nDeploy: !`git status`\n"));
-    expect(await invoke(s.i)).toEqual({ refused: FORK });
-    expect(s.log).toEqual([]);
   });
 
   // Step 16: a typed skill's `model` is chosen in this path, before its commands run, so the window and -p choose
@@ -132,5 +125,160 @@ describe("invoke", () => {
       "make other:x",
       "question This skill runs on `other:x`, which will be sent this conversation. Go ahead",
     ]);
+  });
+});
+
+// Release 10 plan, step 17 (Q10, A5, A6): a fork skill runs in a read-only subagent, its filled text, the commands'
+// output in place, its whole task; its `disallowed-tools` go from the subagent for its whole run, and its `model` is
+// the subagent's, however the skill was started, compared with the model that would otherwise run it.
+describe("invoke, a fork skill", () => {
+  const FORKED =
+    "---\nname: deploy\ndescription: Deploys\ncontext: fork\ndisallowed-tools: [Write]\n---\n" +
+    "Deploy $ARGUMENTS: !`git status`\n";
+  const TASK = "Deploy staging: out of git status\n";
+  const STARTED = "Started t1 in the background; its answer will come in a later message.";
+  const QUESTION =
+    "This skill runs on `other:x`, which will be sent the skill's filled-in text and its commands' output, not the " +
+    "conversation. Go ahead";
+  const front = (lines: string) => FORKED.replace("context: fork\n", `context: fork\n${lines}`);
+
+  // A stand-in for the subagents' tasks: each start recorded in `started` and the log, its signal as "signal"; the
+  // worker `fake:w`, the model that would otherwise run it; a subagent waited for ends with `ends`.
+  function forking(s: ReturnType<typeof setup>, o: { wait?: boolean; ends?: Result } = {}) {
+    const started: { task: string; opts: Record<string, unknown> }[] = [];
+    const worker = new FakeProvider("w", []);
+    const tasks: Pick<Tasks, "start" | "worker"> = {
+      worker,
+      start: (task, opts) => {
+        s.log.push(`start ${task}`);
+        started.push({ task, opts: { ...opts, ...(opts.signal && { signal: "signal" }) } });
+        const done = Promise.resolve(o.ends ?? { state: "done" as const, text: "found it" });
+        return { id: "t1", background: opts.background, done } as SubagentTask;
+      },
+    };
+    return { fork: { tasks, wait: o.wait ?? false }, started, worker };
+  }
+  // The skill's model `other:x` made on request; the user's answer `answer`, none for no way to ask.
+  const models = (s: ReturnType<typeof setup>, answer?: boolean) => {
+    const made: Provider = { id: "other:x", complete: () => Promise.reject(new Error("not used")) };
+    const ask = answer !== undefined && {
+      ask: async (question: string) => (s.log.push(`question ${question}`), answer),
+    };
+    return { models: { lead: new FakeProvider("a", []), make: (spec: string) => (s.log.push(`make ${spec}`), made) },
+      ...ask, made };
+  };
+
+  it("starts its subagent in the background, the filled text its whole task, its tools taken away for its run",
+    async () => {
+      const s = setup(skillOf(FORKED));
+      const f = forking(s);
+      expect(await invoke({ ...s.i, fork: f.fork })).toEqual({ text: STARTED, taken: [], notes: [], started: "t1" });
+      expect(f.started).toEqual([
+        { task: TASK, opts: { description: "skill deploy", background: true, takenAway: ["write_file"] } },
+      ]);
+      expect(s.log).toEqual(["ask run for /deploy: git status", "run git status", `start ${TASK}`]);
+    });
+
+  it("says a typed fork skill's start to the user, and keeps the lead's model for the turn", async () => {
+    const s = setup(skillOf(FORKED));
+    const f = forking(s);
+    const { models: m } = models(s);
+    expect(await invoke({ ...s.i, invokedBy: "user", fork: f.fork, models: m })).toEqual({
+      text: STARTED, taken: [], notes: ["/deploy started t1 in the background."], started: "t1",
+    });
+  });
+
+  it("waits for its subagent with background: false or when told to (-p), its answer or its failure the text",
+    async () => {
+      const s = setup(skillOf(front("background: false\n")));
+      const f = forking(s);
+      const signal = new AbortController().signal;
+      expect(await invoke({ ...s.i, fork: f.fork, signal })).toEqual({ text: "found it", taken: [], notes: [] });
+      expect(f.started[0]!.opts).toEqual({
+        description: "skill deploy", background: false, takenAway: ["write_file"], signal: "signal",
+      });
+      const p = setup(skillOf(FORKED));
+      const failed = forking(p, { wait: true, ends: { state: "failed", text: "it ended without an answer" } });
+      expect(await invoke({ ...p.i, fork: failed.fork })).toEqual({
+        text: "t1 failed: it ended without an answer", taken: [], notes: [],
+      });
+      expect(failed.started[0]!.opts.background).toBe(false);
+      // A hook's stop after the answer keeps its line after it, as delegate gives it.
+      const line = "t1 was stopped by a hook: halt";
+      const stop = { state: "stopped" as const, text: `found\n${line}`, stop: { answer: "found", line } };
+      const h = setup(skillOf(FORKED));
+      expect(await invoke({ ...h.i, fork: forking(h, { wait: true, ends: stop }).fork })).toMatchObject({
+        text: `found\n${line}`,
+      });
+    });
+
+  it("runs its subagent on the skill's model, asked first in the fork's words, however the skill was started",
+    async () => {
+      for (const invokedBy of ["claude", "user"] as const) {
+        const s = setup(skillOf(front("model: other:x\n")));
+        const f = forking(s);
+        const { made, ...m } = models(s, true);
+        const r = await invoke({ ...s.i, ...m, invokedBy, fork: f.fork });
+        expect(r).not.toHaveProperty("model"); // the lead's turn keeps its model
+        expect(f.started[0]!.opts.model).toBe(made);
+        expect(s.log).toEqual([
+          "make other:x", `question ${QUESTION}`, "ask run for /deploy: git status", "run git status", `start ${TASK}`,
+        ]);
+        // PreModelSwitch, from the model that would otherwise run it, which sees no conversation.
+        expect(s.fields[0]).toMatchObject({
+          source: "skill", from_model: "w", to_model: "x", requested_model: "other:x", context_tokens: null,
+          prompt_cache_warm: false,
+        });
+      }
+    });
+
+  it("runs its subagent on the model that would otherwise run it at a no, a hook's stop, or no way to ask",
+    async () => {
+      const subagent = "/deploy's subagent stays on fake:w: ";
+      const no = setup(skillOf(front("model: other:x\n")));
+      const nf = forking(no);
+      const r = await invoke({ ...no.i, ...models(no, false), fork: nf.fork });
+      expect(r).toEqual({ text: STARTED, taken: [], notes: [`${subagent}you said no to other:x.`], started: "t1" });
+      expect(nf.started[0]!.opts).not.toHaveProperty("model");
+      const none = setup(skillOf(front("model: other:x\n")));
+      const pf = forking(none, { wait: true });
+      expect((await invoke({ ...none.i, ...models(none), fork: pf.fork })).notes).toEqual([
+        `${subagent}with -p there is no one to ask before the skill's text is sent to other:x.`,
+      ]);
+      expect(pf.started[0]!.opts).not.toHaveProperty("model");
+      const hooked = setup(skillOf(front("model: other:x\n")));
+      const deny = { ...combine("PreModelSwitch", []), decision: "deny" as const, reason: "Too costly" };
+      const hooks = { fire: async () => deny } as unknown as Hooks;
+      const hf = forking(hooked);
+      const stopped = await invoke({ ...hooked.i, ...models(hooked, true), hooks, fork: hf.fork });
+      expect(stopped).toMatchObject({
+        notes: [`${subagent}the switch to other:x was stopped by a hook: Too costly.`],
+      });
+      expect(hf.started[0]!.opts).not.toHaveProperty("model");
+    });
+
+  it("starts no subagent when its command is refused, and none when the user's stop comes at its question",
+    async () => {
+      const s = setup(skillOf(FORKED), [false]);
+      const f = forking(s);
+      expect(await invoke({ ...s.i, fork: f.fork })).toEqual({
+        refused: 'Shell command permission check failed for pattern "git status"', declined: true,
+      });
+      const stop = new AbortController();
+      const q = setup(skillOf(front("model: other:x\n")));
+      const qf = forking(q);
+      const ask = async () => (stop.abort(), true);
+      const asked = invoke({ ...q.i, ...models(q), ask, signal: stop.signal, fork: qf.fork });
+      await expect(asked).rejects.toThrow("Cancelled");
+      expect([f.started, qf.started]).toEqual([[], []]);
+    });
+
+  it("throws Cancelled when the user's stop comes while its subagent is waited for", async () => {
+    const s = setup(skillOf(front("background: false\n")));
+    const stop = new AbortController();
+    const f = forking(s);
+    const start = f.fork.tasks.start;
+    f.fork.tasks.start = (task, opts) => (stop.abort(), start(task, opts));
+    await expect(invoke({ ...s.i, fork: f.fork, signal: stop.signal })).rejects.toThrow("Cancelled");
   });
 });

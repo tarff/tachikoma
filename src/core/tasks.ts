@@ -157,9 +157,20 @@ export class Tasks {
     this.#next = Math.max(this.#next, n);
   }
 
-  // `signal` is the lead's turn, for a subagent it waits for: stopping the turn stops it too.
-  start(task: string, opts: { description?: string; background: boolean; signal?: AbortSignal }): SubagentTask {
-    const provider = this.#worker();
+  // `signal` is the lead's turn, for a subagent it waits for: stopping the turn stops it too. A fork skill's subagent
+  // (release 10 plan, step 17; Q10) may have `model` in place of the worker, and `takenAway`, tools taken away for its
+  // whole run, its MCP tools and tool_search included (step 11's set for the session); delegate gives neither.
+  start(
+    task: string,
+    opts: {
+      description?: string;
+      background: boolean;
+      signal?: AbortSignal;
+      model?: Provider;
+      takenAway?: readonly string[];
+    },
+  ): SubagentTask {
+    const provider = opts.model ?? this.#worker();
     const id = `t${this.#next++}`;
     const stop = new AbortController();
     opts.signal?.addEventListener("abort", () => stop.abort(), { once: true });
@@ -171,7 +182,7 @@ export class Tasks {
     };
     const t = made as Omit<SubagentTask, "done"> as SubagentTask;
     this.all.push(t);
-    t.done = this.#run(t, provider, this.#fallback, stop.signal);
+    t.done = this.#run(t, provider, this.#fallback, stop.signal, opts.takenAway);
     this.#changed();
     return t;
   }
@@ -298,7 +309,13 @@ export class Tasks {
     this.#changed();
   }
 
-  async #run(t: SubagentTask, provider: Provider, fallback: Provider | undefined, signal: AbortSignal): Promise<Result> {
+  async #run(
+    t: SubagentTask,
+    provider: Provider,
+    fallback: Provider | undefined,
+    signal: AbortSignal,
+    takenAway?: readonly string[],
+  ): Promise<Result> {
     // Its own file, <id>/subagents/<tN>.jsonl beside the lead's pictures folder, named by a line in the lead's (release 8a
     // design, "Saving sessions"). The lead's line is written before the first wait; the subagent's own file only with its
     // first message or its ended line, and a missing file reads as unfinished. So from start, before delegate says it
@@ -311,7 +328,7 @@ export class Tasks {
     lead?.write({ t: "subagent", id: t.id, description: t.description, file: `${t.id}.jsonl` });
     const file = (l: Transcript) => path.join(pathsOf(l.file).subagents, `${t.id}.jsonl`);
     const own = lead && !lead.failed ? new Transcript(file(lead), pathsOf(file(lead)).pictures, { inherits: true }) : undefined;
-    const result = (await this.#place(signal)) ? await this.#work(t, provider, fallback, signal, own) : null;
+    const result = (await this.#place(signal)) ? await this.#work(t, provider, fallback, signal, own, takenAway) : null;
     const stopped = this.#stops.get(t.id)!;
     // A hook's stop comes with its own result and its stopReason (#work).
     // The words, said after "was stopped": a stop by stop_task says so (choice 27, the user's, 2026-11-13).
@@ -349,6 +366,7 @@ export class Tasks {
     fallback: Provider | undefined,
     signal: AbortSignal,
     own: Transcript | undefined,
+    takenAway: readonly string[] | undefined,
   ): Promise<(Result & { hook?: string }) | null> {
     const bus = new Bus();
     let failure: ErrorEvent | undefined;
@@ -394,6 +412,7 @@ export class Tasks {
       ...(this.opts.paths ? { paths: this.opts.paths } : {}),
       // A reconnect's grey line goes to the lead's bus, which shows it, as the servers' own lines do.
       ...(this.opts.mcp ? { mcp: mcpTools(this.opts.mcp, this.opts.bus, approveOf(this.opts.mcp), { trustedOnly: true }) } : {}),
+      ...(takenAway ? { takenAway } : {}),
     });
     t.messages = session.messages;
     t.state = "running";
