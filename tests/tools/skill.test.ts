@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { Declined, PermissionGate } from "../../src/core/permissions.js";
@@ -6,6 +6,7 @@ import type { ExecResult, Executor } from "../../src/exec/executor.js";
 import { combine } from "../../src/hooks/answer.js";
 import type { Hooks } from "../../src/hooks/hooks.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
+import type { Kept } from "../../src/skills/registry.js";
 import { DEFAULT_TIMEOUT } from "../../src/tools/commands.js";
 import { skillTool } from "../../src/tools/skill.js";
 import { standInRun, tempContext, tempDir } from "../helpers.js";
@@ -33,6 +34,7 @@ const OVER =
 interface Stand {
   blocked?: Record<string, string>;
   fails?: string[];
+  kept?: { user: Kept; project: Kept };
 }
 function setup(skills: Skill[], answers: boolean[] = [], o: Stand = {}) {
   const ran: string[] = [];
@@ -61,6 +63,7 @@ function setup(skills: Skill[], answers: boolean[] = [], o: Stand = {}) {
     registry: {
       model: () => skills.filter((s) => !s.disableModelInvocation),
       lookup: (n) => skills.find((s) => s.name === n),
+      kept: o.kept ?? { user: { refused: "not used" }, project: { refused: "not used" } },
     },
     uses,
     active,
@@ -157,7 +160,10 @@ describe("skill tool", () => {
     await mkdir(folder);
     await writeFile(path.join(folder, "ref.md"), "the reference");
     const alpha = skillFrom("---\nname: alpha\ndescription: does alpha\n---\n!`echo alpha`\n", folder, "userSettings");
-    const s = setup([alpha.skill!, skillOf("hidden", "disable-model-invocation: true\n")]);
+    const st = await stat(path.dirname(folder), { bigint: true });
+    const kept = { real: path.dirname(folder), id: `${st.dev}:${st.ino}`, missing: [] };
+    const hidden = skillOf("hidden", "disable-model-invocation: true\n");
+    const s = setup([alpha.skill!, hidden], [], { kept: { user: kept, project: { refused: "not used" } } });
     const ctx = await tempContext();
     expect(await s.tool.run({ skill: "alpha", file: "ref.md" }, ctx)).toBe("the reference");
     const missing = s.tool.run({ skill: "alpha", file: "nope.md" }, ctx);
@@ -165,5 +171,10 @@ describe("skill tool", () => {
     await expect(missing).rejects.not.toBeInstanceOf(Declined);
     await expect(s.tool.run({ skill: "hidden", file: "ref.md" }, ctx)).rejects.toThrow("Unknown skill: hidden");
     expect([s.ran, [...s.uses], s.taken, s.notes]).toEqual([[], [], [], []]);
+    // The user's skills folder kept at launch is the one the file is read from (step 13's review).
+    const other = setup([alpha.skill!], [], { kept: { user: { ...kept, id: "0:0" }, project: kept } });
+    await expect(other.tool.run({ skill: "alpha", file: "ref.md" }, ctx)).rejects.toThrow(
+      "ref.md was not read: the skills folder of the skill alpha is not the one found at launch.",
+    );
   });
 });

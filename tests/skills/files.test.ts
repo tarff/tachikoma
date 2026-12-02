@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { skillFile } from "../../src/skills/files.js";
+import { Registry } from "../../src/skills/registry.js";
 import { tempDir } from "../helpers.js";
 
 // One of a skill's own files, read by Tachikoma for the `skill` tool (release 10 plan, step 13; Q5 part 1 (a)): walked
@@ -107,13 +108,87 @@ describe("skillFile", () => {
     }
   });
 
-  it("returns only the first MAX_TOOL_OUTPUT bytes of a larger file, never half a character", async () => {
+  it("returns a file of MAX_TOOL_OUTPUT bytes whole, with no end line", async () => {
     const p = await place();
+    await writeFile(path.join(p.alpha, "full.md"), "a".repeat(MAX_TOOL_OUTPUT));
+    expect(await skillFile(p.skill, "full.md")).toEqual({ text: "a".repeat(MAX_TOOL_OUTPUT) });
+  });
+
+  // Review round 1: a cut file ends with a line saying how much more there is, the two within the session's cut.
+  it("cuts a larger file, ending it with a line of the bytes left, all within MAX_TOOL_OUTPUT", async () => {
+    const p = await place();
+    const size = MAX_TOOL_OUTPUT + 100;
     await writeFile(path.join(p.alpha, "big.md"), `${"a".repeat(MAX_TOOL_OUTPUT)}${"b".repeat(100)}`);
-    expect(await skillFile(p.skill, "big.md")).toEqual({ text: "a".repeat(MAX_TOOL_OUTPUT) });
-    // A two-byte character across the cut is left out whole.
-    await writeFile(path.join(p.alpha, "wide.md"), `${"a".repeat(MAX_TOOL_OUTPUT - 1)}\u00e9tc`);
-    expect(await skillFile(p.skill, "wide.md")).toEqual({ text: "a".repeat(MAX_TOOL_OUTPUT - 1) });
+    const r = await skillFile(p.skill, "big.md");
+    const text = "text" in r ? r.text : "";
+    const m = /^(a+)\n\[Cut here: the file has (\d+) more bytes\.\]$/.exec(text);
+    expect(m).not.toBeNull();
+    expect(Number(m![2])).toBe(size - m![1]!.length);
+    expect(text.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT);
+    expect(text.length).toBeGreaterThan(MAX_TOOL_OUTPUT - 60);
+  });
+
+  it("never cuts a character in half, counting the bytes left from the last whole one", async () => {
+    const p = await place();
+    // Two bytes each, so the cut falls inside one whenever the room for text is odd.
+    const wide = "\u00e9".repeat(MAX_TOOL_OUTPUT);
+    await writeFile(path.join(p.alpha, "wide.md"), wide);
+    const r = await skillFile(p.skill, "wide.md");
+    const text = "text" in r ? r.text : "";
+    const m = /^(\u00e9+)\n\[Cut here: the file has (\d+) more bytes\.\]$/.exec(text);
+    expect(m).not.toBeNull();
+    expect(Number(m![2])).toBe(2 * MAX_TOOL_OUTPUT - 2 * m![1]!.length);
+    expect(text.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT);
+  });
+
+  // Review round 1: the model sees the error's code only, never Node's message, which names the host path.
+  it("gives only the error's code when a read fails, or the word unknown, never the path", async () => {
+    const p = await place();
+    const file = path.join(p.alpha, "beside.md");
+    swaps.set(file, async () => {
+      throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES" });
+    });
+    const failed = (why: string) => ({ refused: `Could not read beside.md in the skill alpha (${why}).` });
+    expect(await skillFile(p.skill, "beside.md")).toEqual(failed("EACCES"));
+    swaps.set(file, async () => {
+      throw new Error(`broken at ${file}`);
+    });
+    expect(await skillFile(p.skill, "beside.md")).toEqual(failed("unknown"));
+  });
+
+  // Review round 1 (Q22, made exact): a user or project skill's file is reached from the skills folder kept at launch.
+  it("reads from the skills folder kept at launch, and refuses once a junction stands in its place", async () => {
+    const home = realpathSync.native(tempDir("tachi-files-home-"));
+    const skills = path.join(home, ".tachikoma", "skills");
+    await mkdir(path.join(skills, "alpha"), { recursive: true });
+    await writeFile(path.join(skills, "alpha", "SKILL.md"), "---\nname: alpha\ndescription: does alpha\n---\nalpha\n");
+    await writeFile(path.join(skills, "alpha", "ref.md"), "ref");
+    const root = realpathSync.native(tempDir("tachi-files-proj-"));
+    const registry = await Registry.open({ home, root, commands: [], builtIn: [] });
+    const alpha = registry.lookup("alpha")!;
+    expect(await skillFile(alpha, "ref.md", registry.kept.user)).toEqual({ text: "ref" });
+    // Another skills folder, holding the same names, put in place as a junction.
+    const away = path.join(home, "away");
+    await mkdir(path.join(away, "alpha"), { recursive: true });
+    await writeFile(path.join(away, "alpha", "ref.md"), "private");
+    await rename(skills, path.join(home, ".tachikoma", "skills-was"));
+    await symlink(away, skills, "junction");
+    expect(await skillFile(alpha, "ref.md", registry.kept.user)).toEqual({
+      refused: "ref.md was not read: the skills folder of the skill alpha is not the one found at launch.",
+    });
+  });
+
+  it("reads from a skills folder made after launch, walking down from its kept parent", async () => {
+    const home = realpathSync.native(tempDir("tachi-files-home-"));
+    const root = realpathSync.native(tempDir("tachi-files-proj-"));
+    const registry = await Registry.open({ home, root, commands: [], builtIn: [] });
+    expect(registry.kept.user).toMatchObject({ missing: [".tachikoma", "skills"] });
+    const folder = path.join(home, ".tachikoma", "skills", "alpha");
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, "SKILL.md"), "---\nname: alpha\ndescription: does alpha\n---\nalpha\n");
+    await writeFile(path.join(folder, "ref.md"), "ref");
+    await registry.read();
+    expect(await skillFile(registry.lookup("alpha")!, "ref.md", registry.kept.user)).toEqual({ text: "ref" });
   });
 
   it("refuses a file swapped for a hard link or a junction between the walk and the open, reading none", async () => {

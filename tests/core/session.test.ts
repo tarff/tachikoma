@@ -8023,6 +8023,7 @@ describe("Session, the skill tool", () => {
       registry: {
         model: () => list.filter((s) => !s.disableModelInvocation),
         lookup: (n) => list.find((s) => s.name === n),
+        kept: { user: { refused: "not used" }, project: { refused: "not used" } },
       },
       uses: new Map(),
       active,

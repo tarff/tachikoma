@@ -23,7 +23,7 @@ const DESCRIPTION =
 // read at each call, the session's own gate among it. `takeAway`: the tools the skill's `disallowed-tools` take away,
 // for the rest of the turn (step 11); `note`: a line for the user.
 export interface SkillToolOptions {
-  registry: Pick<Registry, "model" | "lookup">;
+  registry: Pick<Registry, "model" | "lookup" | "kept">;
   uses: Map<string, number>;
   active: ReadonlySet<string>;
   context: () => Omit<Invoking, "skill" | "args" | "invokedBy" | "signal">;
@@ -51,7 +51,9 @@ export function skillTool(o: SkillToolOptions): SkillTool {
       }
       // One of the skill's own files, read by Tachikoma (step 13): the skill does not run, and no use is counted.
       if (file !== undefined) {
-        const f = await skillFile(skill, file);
+        // A user or project skill's file is reached from its skills folder as kept at launch (step 13's review).
+        const place = skill.source === "userSettings" ? "user" : "project";
+        const f = await skillFile(skill, file, skill.source === "builtin" ? undefined : o.registry.kept[place]);
         if ("refused" in f) throw new Error(f.refused);
         return f.text;
       }
