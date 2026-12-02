@@ -25,7 +25,8 @@ import { canonicalName, switchFields, type SwitchSource } from "../../providers/
 import { dropIfNothing } from "../../sandbox/copies.js";
 import { copyLock } from "../../sandbox/snapshot.js";
 import { SETTINGS, shownFile } from "../../settings.js";
-import { NOT_DRAFTED_YET, type Offer, offerQuestion } from "../../skills/offer.js";
+import { draftAfterCommand, draftAfterOffer, type Drafted, NOTHING_TO_DRAFT } from "../../skills/draft.js";
+import { type Offer, offerQuestion } from "../../skills/offer.js";
 import { firstLine } from "../../tools/commands.js";
 import { failed, HELD, late, LESSON_TOO_LONG, lessonLabel, NOT_READY, OFF, refused } from "../../tools/memory.js";
 import type { Fns, WindowMemory } from "../App.js";
@@ -131,13 +132,14 @@ export const queue = (ui: UI, fns: Fns) => {
   };
   // An offer, as the window's own yes or no, in every mode the user's to answer, never the judge's; the lead's reason
   // escaped as a hook's words are. Its own stop, as a turn's, so one the last turn left stopped refuses nothing; the
-  // queue waits for it, as for /memory's question. A yes says the draft is not built yet (step 23 replaces it).
+  // queue waits for it, as for /memory's question. A yes asks for the draft, from the turn the offer kept (step 23).
   const offerAsked = async (o: Offer) => {
     ui.working.current = true;
     ui.abort.current = new AbortController();
     try {
       const question = visible(offerQuestion(o.reason), { tabs: true });
-      if (await (ui.asking.current?.(question, undefined, undefined, true) ?? false)) fns.say(gray(NOT_DRAFTED_YET));
+      if (await (ui.asking.current?.(question, undefined, undefined, true) ?? false))
+        await drafting((signal) => draftAfterOffer(ui.session, o, ui.bus, signal));
     } finally {
       ui.working.current = false;
       fns.next();
@@ -216,6 +218,8 @@ export const queue = (ui: UI, fns: Fns) => {
       // Release 8a plan, Task 13: /compact's words are all that follows it, line breaks and all.
       if (command === "/compact") return await compact(text.slice(first.length).trim());
       if (command === "/autocompact") return autoCompact(words);
+      // Release 10 plan, step 23: /new-skill's words are all that follows it, line breaks and all, as /compact's.
+      if (command === "/new-skill") return await newSkill(text.slice(first.length).trim());
       // Long-term memory (8d plan, step 28): /memory, /memory setup and /lesson <text>, whose words are all that
       // follows it, line breaks and all. Each may wait on the palace or a question: what is typed meanwhile waits in
       // the queue, as during /export.
@@ -783,6 +787,25 @@ export const queue = (ui: UI, fns: Fns) => {
     if (!ui.session.messages.length) return fns.say(gray(SHORTEN_WORDS.nothing));
     const { got: problem } = await between((signal) => ui.session.compact(focus, signal));
     if (problem === CANCELLED) fns.say({ text: `✗ ${cannot(CANCELLED)}`, color: "error" });
+  };
+  // A draft of a skill (release 10 plan, step 23), asked for as /compact asks for its summary (between): what is typed
+  // waits in the queue, and Esc or Ctrl-C stops it, saying nothing, an answer that comes after changing nothing. The
+  // draft is shown whole, escaped as a hook's words are, then, for one that cannot be saved, the line saying why; until
+  // step 25, that is all.
+  const drafting = async (make: (signal: AbortSignal) => Promise<Drafted | undefined>) => {
+    const { got, signal } = await between(make);
+    if (signal.aborted || !got) return;
+    if ("line" in got) return fns.say({ text: got.line, color: "error" });
+    const lines: Line[] = got.draft.split(/\r?\n/).map((text) => ({ text: visible(text, { tabs: true }) }));
+    if ("problem" in got.checked) lines.push({ text: got.checked.problem, color: "error" });
+    fns.say(...lines);
+  };
+  // /new-skill [what it should cover] (release 10 plan, step 23): straight to the draft, never a prompt, so neither
+  // UserPromptSubmit nor UserPromptExpansion fires. With no words and no message in the conversation (a launch, /clear,
+  // a rewind to before the first prompt) there is nothing to draft from.
+  const newSkill = async (words: string) => {
+    if (!words && !ui.session.messages.length) return fns.say(gray(NOTHING_TO_DRAFT));
+    await drafting((signal) => draftAfterCommand(ui.session, words, signal));
   };
   // /autocompact <tokens> or off (choice 26): digits with an optional k or m, k 1,000 and m 1,000,000 as Claude Code's
   // `/autocompact 500k` (plan, "Numbers in this plan"); this window only, saving nothing, as /vim.

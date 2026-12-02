@@ -1245,6 +1245,50 @@ export class Session {
     this.#offering.clear();
   }
 
+  // Whether the conversation is still the one it is now: false once a change of conversation that drops an offer of a
+  // skill has come (Q29 (a)), for a draft's answer (release 10 plan, step 23).
+  live(): () => boolean {
+    const under = this.#conversation;
+    return () => under === this.#conversation;
+  }
+
+  // The lessons a draft of a skill draws on (release 10 plan, step 23): with memory on, one search of the lessons by
+  // `words`, as a failed call's, its values borrowed (Q12 (a)), each lesson found in memory_search's form. Those in
+  // `attached` (already in the request) are left out first, then the closest LESSONS_KEPT of the rest kept (the user's
+  // answer at step 23).
+  async skillLessons(words: string, signal: AbortSignal, attached: readonly string[] = []): Promise<string[]> {
+    const found = (await this.#lessonsBy(words, signal)).map(matchText);
+    return found.filter((l) => !attached.includes(l)).slice(0, LESSONS_KEPT);
+  }
+
+  // `/new-skill`'s request (release 10 plan, step 23), made as a summary request is (shorten.ts, ask): to the lead,
+  // with the conversation's own system prompt, tools and messages, as the next request would send them (#req), then
+  // `text` as the user's, joined to the last message when that is the user's (sentAll). Its usage counted as a
+  // summary's, apart from the conversation's context. "too long" when it would not fit the lead's window, by the turn's
+  // own check (fits), or the lead says so; it is never split. Undefined when stopped. Not a turn: the conversation is
+  // unchanged.
+  async newSkill(text: string, signal: AbortSignal): Promise<Turn | "too long" | undefined> {
+    const lead = this.#lead;
+    const window = await this.#window(lead, signal);
+    if (window === undefined) return undefined;
+    this.#offer(window); // the skill tool's list for the lead's window, as a summary's (summarize)
+    const ask: Message = { role: "user", parts: [{ type: "text", text }] };
+    const req = this.#req(lead, signal, { messages: [...this.messages, ask], under: (m) => this.#under.get(m) });
+    let turn: Turn;
+    try {
+      if (window !== null && (await fits(lead, req, this.#sizes, window)) === false) return "too long";
+      turn = await lead.complete(req);
+    } catch (err) {
+      if (signal.aborted) return undefined; // fits() lets a stop through
+      if (lead.tooLong?.(err)) return "too long";
+      throw err;
+    }
+    const { bus } = this.opts;
+    for (const d of turn.declined ?? []) bus.emit("usage", { ...d, summary: true });
+    bus.emit("usage", { provider: turn.servedBy ?? lead.id, usage: turn.usage, summary: true });
+    return signal.aborted ? undefined : turn;
+  }
+
   // A typed turn's end, however it ended (8d plan, step 22; Q4, Q22): its boundary line, then the turn to the saver
   // when the model wrote any text, never waited on. Only once its boundary line is written: a resume could give a turn
   // without one its number again (PR #26 review, finding 2; the user's choice "Don't save it", 2026-11-22).
@@ -2676,15 +2720,21 @@ export class Session {
   // the time limit, by the call's query (lessonQuery.ts); its hits closest first, those inside the cut-off, up to the
   // count. None for a subagent or a memory tool, when the search fails or passes the limit, or at a stop.
   async #lessons(tool: string, input: unknown, error: string, signal: AbortSignal): Promise<Hit[]> {
+    if (MEMORY_TOOLS.has(tool)) return [];
+    return (await this.#lessonsBy(lessonQuery(tool, input, error), signal)).slice(0, LESSONS_KEPT);
+  }
+
+  // One search of the lessons by `query`, as #lessons makes it, for LESSON_HITS hits: every hit inside the cut-off,
+  // closest first, the caller keeping LESSONS_KEPT; also the draft of a skill's, by its subject (release 10 plan, step
+  // 23; Q12 (a)).
+  async #lessonsBy(query: string, signal: AbortSignal): Promise<Hit[]> {
     const l = this.opts.lessons;
-    if (!l || this.opts.subagent || MEMORY_TOOLS.has(tool) || !l.memory.on()) return [];
+    if (!l || this.opts.subagent || !l.memory.on()) return [];
     const palace = l.memory.palace;
     if (!palace) return [];
-    const query = lessonQuery(tool, input, error);
     const found = await unlessStopped(palace.search(query, { room: LESSONS }, LESSON_HITS, l.timeout), signal);
     if (found?.is !== "found") return [];
-    const close = found.hits.filter((h) => h.distance <= LESSON_CUT_OFF).sort((a, b) => a.distance - b.distance);
-    return close.slice(0, LESSONS_KEPT);
+    return found.hits.filter((h) => h.distance <= LESSON_CUT_OFF).sort((a, b) => a.distance - b.distance);
   }
 
   #waiting(): Part[] {

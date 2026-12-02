@@ -48,6 +48,12 @@ const COMMANDS: { label: string; run: string; note: string }[] = [
   { label: "/mcp", run: "/mcp", note: "List the MCP servers" }, // release 8c plan, "Lines this plan adds"
   { label: "/memory", run: "/memory", note: MEMORY_WORDS.memoryNote }, // 8d plan, step 28
   { label: "/lesson <text>", run: "/lesson", note: MEMORY_WORDS.lessonNote },
+  // Release 10 plan, step 23.
+  {
+    label: "/new-skill [words]",
+    run: "/new-skill",
+    note: "Draft a skill from this conversation, or from what you say it should cover",
+  },
   { label: "/errors", run: "/errors", note: "Summarise the error log" },
   { label: "/screen", run: "/screen", note: "Switch between full screen and classic" },
   { label: "/settings", run: "/settings", note: "Open the settings file in your editor" },

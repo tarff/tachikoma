@@ -17,14 +17,14 @@ describe("commandMenu", () => {
       ...["/lead <provider:model>", "/model", "/login chatgpt", "/logout chatgpt"],
       ...["/clear", "/resume", "/branch [name]", "/rename <name>", "/export [file]", "/compact [words]", "/autocompact <tokens>"],
       "/rewind",
-      ...["/tasks", "/hooks", "/mcp", "/memory", "/lesson <text>", "/errors", "/screen", "/settings", "/keybindings"],
-      ...["/vim", "/exit"],
+      ...["/tasks", "/hooks", "/mcp", "/memory", "/lesson <text>", "/new-skill [words]", "/errors"],
+      ...["/screen", "/settings", "/keybindings", "/vim", "/exit"],
     ]);
     expect(m!.entries[0]).toMatchObject({ note: "Switch the lead model; alone, pick it from a list", fill: "/lead ", run: "/lead" });
-    expect(m!.entries[19]).toMatchObject({
+    expect(m!.entries[20]).toMatchObject({
       note: "Open the settings file in your editor", fill: "/settings ", run: "/settings",
     });
-    expect(m!.entries[20]).toMatchObject({
+    expect(m!.entries[21]).toMatchObject({
       note: "Open the keys file in your editor", fill: "/keybindings ", run: "/keybindings",
     });
   });
@@ -35,6 +35,17 @@ describe("commandMenu", () => {
       { label: "/memory", note: "Show long-term memory's state", fill: "/memory ", run: "/memory" },
       { label: "/lesson <text>", note: "Record a lesson for next time", fill: "/lesson ", run: "/lesson" },
     ]);
+  });
+
+  // Release 10 plan, step 23: /new-skill after /lesson.
+  it("lists /new-skill after /lesson, saying what it does", () => {
+    expect(commandMenu("/", 1)!.entries[17]).toEqual({
+      label: "/new-skill [words]",
+      note: "Draft a skill from this conversation, or from what you say it should cover",
+      fill: "/new-skill ",
+      run: "/new-skill",
+    });
+    expect(labels(commandMenu("/new", 4))).toEqual(["/new-skill [words]"]);
   });
 
   // Release 8a plan, Task 13 (choice 25; constants.ts, SHORTEN_WORDS).

@@ -62,7 +62,7 @@ export const isFile = (file: string) => {
 export const COMMANDS =
   "/lead <provider:model>, /model, /login chatgpt, /logout chatgpt, /clear, /resume, /branch [name], /rename <name>, " +
   "/export [file], /compact [words], /autocompact <tokens>, /rewind, /tasks, /hooks, /mcp, /memory, /lesson <text>, " +
-  "/errors, /screen, /settings, /keybindings, /vim, /exit";
+  "/new-skill [words], /errors, /screen, /settings, /keybindings, /vim, /exit";
 // Release 8a plan, Task 7's words, approved by the user on 2026-11-06: the `/` menu's notes; /resume with no other
 // session saved; /branch before any prompt, or once saving has stopped (session.ts, "Saving fails"), and /rename then, as
 // nothing they wrote would be saved; and the in-window list's hint, whose Esc closes the list where `tachi -r`'s quits.
@@ -159,6 +159,7 @@ export const NAMES = [
   "/clear", "/resume", "/branch", "/rename", "/export", "/compact", "/autocompact",
   "/memory", "/lesson", // 8d plan, step 28: so `/lesson some words` is a command, not a paid prompt
   "/rewind", "/undo", "/checkpoint", // release 9 plan, step 17: so `/rewind now` is a command, never a paid prompt
+  "/new-skill", // release 10 plan, step 23: so `/new-skill some words` is a command, and wins over a skill of that name
 ];
 export const isCommand = (text: string, skill: (first: string) => boolean = () => false) =>
   NAMES.includes(text.split(/\s+/)[0]!.toLowerCase()) || /^\/[a-z]+$/i.test(text) || /^\/[^\s/:]+:\S/.test(text) ||

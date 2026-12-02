@@ -52,7 +52,10 @@ import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS } from "../../src/tools/index.js";
 import { skillTool } from "../../src/tools/skill.js";
-import { NOT_DRAFTED_YET, OFFER_REQUEST } from "../../src/skills/offer.js";
+import {
+  AFTER_OFFER, DRAFT_OPENING, draftRequest, NOTHING_TO_DRAFT, TOO_LONG_TO_DRAFT, TOOL_CALL_DRAFT,
+} from "../../src/skills/draft.js";
+import { OFFER_REQUEST } from "../../src/skills/offer.js";
 import { Registry } from "../../src/skills/registry.js";
 import type { Event as HookEvent, Hook, HooksConfig } from "../../src/hooks/config.js";
 import { Hooks } from "../../src/hooks/hooks.js";
@@ -15886,7 +15889,7 @@ describe("long-term memory in the window", () => {
 
   it("names /memory and /lesson <text> in the unknown command's list", async () => {
     const { app } = await memoryOf(undefined, "/nope");
-    await shows(app, "/mcp, /memory, /lesson <text>, /errors, /screen");
+    await shows(app, "/mcp, /memory, /lesson <text>, /new-skill [words], /errors, /screen");
   });
 
   // As -p prints it (the user's choice at step 27): the line names memory itself.
@@ -18179,11 +18182,17 @@ describe("App's offers of a skill", { timeout: 30_000 }, () => {
   class OfferLead implements Provider {
     readonly id = "fake:a";
     readonly offers: { answer: (text: string) => void; stopped: () => boolean }[] = [];
+    // Each draft request after a yes (step 23), held until the test answers it.
+    readonly drafts: { req: CompletionRequest; answer: (text: string) => void }[] = [];
     constructor(private readonly turns: (Turn | Promise<Turn>)[]) {}
     complete(req: CompletionRequest): Promise<Turn> {
       if (req.system === OFFER_REQUEST) {
         return new Promise((resolve) =>
           this.offers.push({ answer: (text) => resolve(reply(text)), stopped: () => req.signal?.aborted === true }));
+      }
+      if (req.system === draftRequest(AFTER_OFFER)) {
+        const kept = structuredClone({ ...req, signal: undefined, shrunk: undefined, leftOut: undefined });
+        return new Promise((resolve) => this.drafts.push({ req: kept, answer: (text) => resolve(reply(text)) }));
       }
       const next = this.turns.shift();
       return next ? Promise.resolve(next) : Promise.reject(new Error("ran out of turns"));
@@ -18212,17 +18221,31 @@ describe("App's offers of a skill", { timeout: 30_000 }, () => {
     await until(app, "This could be a skill: reading the right file\\u001b[31m. Draft it? [y/n]");
     await press(app, "n");
     await until(app, "This could be a skill: reading the right file\\u001b[31m. Draft it: no");
-    expect(app.lastFrame()).not.toContain(NOT_DRAFTED_YET);
+    await tick();
+    expect(lead.drafts).toEqual([]);
   });
 
-  it("says on a yes that drafting comes in a later step", async () => {
-    const { app, lead } = await offering(fumbled());
+  // Step 23: a yes asks for the draft, from the turn the offer kept, apart from the conversation, and shows it whole.
+  it("drafts on a yes from the turn the offer kept, apart from the conversation, and shows the draft", async () => {
+    const { app, lead, session } = await offering(fumbled());
     await type(app, "go");
     await waitFor(() => lead.offers.length === 1);
     lead.offers[0]!.answer("reading the right file");
     await until(app, QUESTION);
+    const before = structuredClone(session.messages);
     await press(app, "y");
-    await until(app, NOT_DRAFTED_YET);
+    await waitFor(() => lead.drafts.length === 1);
+    expect(lead.drafts[0]!.req).toMatchObject({ tools: [], cache: false, messages: [{ role: "user", parts: [{
+      type: "text",
+      text: expect.stringMatching(new RegExp('^Failed call: read_file \\{"path":"missing\\.txt"\\}\\nIts error: .+\\n' +
+        'The call that worked: read_file \\{"path":"there\\.txt"\\}\\nWhy it is worth a skill: reading the right file$',
+      "s")),
+    }] }] });
+    lead.drafts[0]!.answer('---\nname: "read-right"\ndescription: "Use when a file is missing"\n---\n\n1. List first.');
+    await until(app, 'description: "Use when a file is missing"');
+    await until(app, "1. List first.");
+    expect(session.messages).toEqual(before);
+    expect(app.lastFrame()).not.toContain("? [y/n]");
   });
 
   it("holds an offer that comes during the next turn until that turn ends", async () => {
@@ -18281,15 +18304,15 @@ describe("App's offers of a skill", { timeout: 30_000 }, () => {
   });
 
   it("takes Esc at the offer as a no, saying nothing more, and the next turn runs", async () => {
-    const { app, bus } = await offering([reply("next turn")]);
+    const { app, bus, lead } = await offering([reply("next turn")]);
     bus.emit("offer", { reason: "reading the right file", kept: KEPT, live: () => true });
     await until(app, QUESTION);
     await press(app, "\u001b");
     await until(app, "This could be a skill: reading the right file. Draft it: no");
-    expect(app.lastFrame()).not.toContain(NOT_DRAFTED_YET);
     await type(app, "go");
     await until(app, "next turn");
     expect(app.lastFrame()).not.toContain(QUESTION);
+    expect(lead.drafts).toEqual([]);
   });
 
   it("holds an offer that comes while a permission question is up until the turn ends, not only the question",
@@ -18337,5 +18360,193 @@ describe("App's offers of a skill", { timeout: 30_000 }, () => {
     expect(app.lastFrame()).not.toContain("This could be a skill");
     bus.emit("offer", { reason: "reading the right file", kept, live: () => true });
     await until(app, QUESTION);
+  });
+});
+
+// /new-skill [what it should cover] (release 10 plan, step 23): a command, never a prompt, straight to the draft, which
+// is shown whole, with one line for one that cannot be saved; Esc stops it.
+describe("App's /new-skill", { timeout: 30_000 }, () => {
+  // The lead: the conversation's turns in order; each draft request, told by the request's text at its end, held until
+  // the test answers it, or stopped.
+  class DraftLead implements Provider {
+    readonly id = "fake:a";
+    readonly drafts: { req: CompletionRequest; answer: (t: Turn | Error) => void; stopped: () => boolean }[] = [];
+    contextWindow?: () => Promise<number>;
+    countTokens?: () => Promise<number>;
+    constructor(private readonly turns: Turn[] = []) {}
+    complete(req: CompletionRequest): Promise<Turn> {
+      const last = req.messages.at(-1)?.parts.at(-1);
+      if (last?.type === "text" && last.text.startsWith(DRAFT_OPENING)) {
+        const kept = structuredClone({ ...req, signal: undefined, shrunk: undefined, leftOut: undefined });
+        return new Promise((resolve, reject) => this.drafts.push({
+          req: kept,
+          answer: (t) => (t instanceof Error ? reject(t) : resolve(t)),
+          stopped: () => req.signal?.aborted === true,
+        }));
+      }
+      const next = this.turns.shift();
+      return next ? Promise.resolve(next) : Promise.reject(new Error("ran out of turns"));
+    }
+  }
+  const GOOD = '---\nname: "deploy-check"\ndescription: "Use when deploying"\n---\n\n1. Check the branch.';
+  const lastText = (req: CompletionRequest) => (req.messages.at(-1)!.parts.at(-1) as { text: string }).text;
+  // The screen's text with each wrapped line joined again.
+  const flat = (app: ReturnType<typeof render>) => app.lastFrame()!.replaceAll(/ *\n */g, " ");
+  // Wait until the screen shows `line`, which may wrap.
+  const said = (app: ReturnType<typeof render>, line: string) => waitFor(() => flat(app).includes(line));
+
+  it("is a command: its words go to the draft, not to the conversation, and the draft is shown whole", async () => {
+    const lead = new DraftLead();
+    const { app, session } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    expect(lead.drafts[0]!.req.messages).toHaveLength(1);
+    expect(lastText(lead.drafts[0]!.req).endsWith("\n\nWhat the user asked the skill to cover: deploys")).toBe(true);
+    lead.drafts[0]!.answer(reply(GOOD));
+    await until(app, 'name: "deploy-check"');
+    await until(app, "1. Check the branch.");
+    expect(session.messages).toEqual([]);
+    expect(app.lastFrame()).not.toContain("? [y/n]");
+  });
+
+  it("drafts from the conversation for a bare /new-skill after some work", async () => {
+    const lead = new DraftLead([reply("Hi.")]);
+    const { app } = await mount([], { lead });
+    await type(app, "hello");
+    await until(app, "Hi.");
+    await type(app, "/new-skill");
+    await waitFor(() => lead.drafts.length === 1);
+    expect(lead.drafts[0]!.req.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(lastText(lead.drafts[0]!.req).startsWith(DRAFT_OPENING)).toBe(true);
+    expect(lastText(lead.drafts[0]!.req)).not.toContain("What the user asked");
+  });
+
+  it("says the approved line for a bare /new-skill at launch and after /clear, sending nothing", async () => {
+    const lead = new DraftLead([reply("Hi.")]);
+    const { app } = await mount([], { lead });
+    await type(app, "/new-skill");
+    await said(app, NOTHING_TO_DRAFT);
+    await type(app, "hello");
+    await until(app, "Hi.");
+    await type(app, "/clear");
+    await until(app, "Started a new session");
+    await type(app, "/new-skill");
+    await waitFor(() => flat(app).split(NOTHING_TO_DRAFT).length === 3);
+    expect(lead.drafts).toEqual([]);
+  });
+
+  it("says the approved line for a bare /new-skill after a rewind to before the first prompt", async () => {
+    const lead = new DraftLead([reply("Hi.")]);
+    const { app, session } = await mount([], { lead, save: true });
+    await type(app, "hello");
+    await until(app, "Hi.");
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\r", "\r"); // the first prompt, then "Restore conversation", first with no copies taken
+    await until(app, REWIND_WORDS.rewoundConversation(1));
+    expect(session.messages).toEqual([]);
+    await press(app, "\u0015"); // Ctrl+U empties the prompt of the words given back
+    await type(app, "/new-skill");
+    await said(app, NOTHING_TO_DRAFT);
+    expect(lead.drafts).toEqual([]);
+  });
+
+  it("is stopped by Esc, showing no draft, and an answer that comes after changes nothing", async () => {
+    const lead = new DraftLead([reply("next turn")]);
+    const { app, session } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    await press(app, "\u001b");
+    await waitFor(() => lead.drafts[0]!.stopped());
+    lead.drafts[0]!.answer(reply(GOOD));
+    await tick();
+    expect(app.lastFrame()).not.toContain("deploy-check");
+    await type(app, "go");
+    await until(app, "next turn");
+    await tick();
+    expect(app.lastFrame()).not.toContain("deploy-check");
+    expect(session.messages).toHaveLength(2);
+  });
+
+  it.each([
+    ["broken frontmatter", '---\nname: "a"\ndescription: Use when: deploying\n---\nSteps.',
+      "This draft cannot be saved: its frontmatter is not valid YAML. The YAML reader said:"],
+    ["a bad name", '---\nname: "Deploy--Check"\ndescription: "Use when deploying"\n---\nSteps.',
+      'This draft cannot be saved: its name "Deploy--Check" is not 1 to 64 characters'],
+    ["no description", '---\nname: "deploy-check"\n---\nSteps.',
+      'This draft cannot be saved: its frontmatter has no "description" field.'],
+  ])("shows a draft with %s, its line, and no choice", async (_, draft, line) => {
+    const lead = new DraftLead([reply("next turn")]);
+    const { app } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    lead.drafts[0]!.answer(reply(draft));
+    await until(app, "Steps.");
+    await said(app, line);
+    expect(app.lastFrame()).not.toContain("? [y/n]");
+    await type(app, "go");
+    await until(app, "next turn");
+  });
+
+  it("says the approved line for a reply with only a tool call, which is not run", async () => {
+    const lead = new DraftLead();
+    const { app, ctx } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    lead.drafts[0]!.answer(callTool("w1", "write_file", { path: "new.txt", content: "x" }));
+    await said(app, TOOL_CALL_DRAFT);
+    expect(existsSync(path.join(ctx.root, "new.txt"))).toBe(false);
+    expect(app.lastFrame()).not.toContain("Allow write");
+  });
+
+  it("says the approved line for a conversation too long for the lead's window, sending nothing", async () => {
+    const lead = new DraftLead();
+    lead.contextWindow = async () => 10;
+    lead.countTokens = async () => 5_000;
+    const { app } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await said(app, TOO_LONG_TO_DRAFT);
+    expect(lead.drafts).toEqual([]);
+  });
+
+  it("says one line for a request that failed", async () => {
+    const lead = new DraftLead();
+    const { app } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    lead.drafts[0]!.answer(new Error("connection reset"));
+    await said(app, "The skill could not be drafted (connection reset); nothing was saved.");
+  });
+
+  it("fires neither UserPromptSubmit nor UserPromptExpansion", async () => {
+    const dir = tempDir("tachi-new-skill-");
+    const out = path.join(dir, "inputs.jsonl");
+    const script = path.join(dir, "hook.cjs");
+    const append = `require("fs").appendFileSync(${JSON.stringify(out)}, s + "\\n")`;
+    writeFileSync(script, `let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => ${append});`);
+    const hook = (event: HookEvent): Hook =>
+      ({ event, matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" });
+    const lead = new DraftLead([reply("next turn")]);
+    const { app } = await mount([], { lead, hooks: [hook("UserPromptSubmit"), hook("UserPromptExpansion")] });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    lead.drafts[0]!.answer(reply(GOOD));
+    await until(app, "1. Check the branch.");
+    await type(app, "go");
+    for (let i = 0; i < 200 && !app.lastFrame()?.includes("next turn"); i++) await tick(); // a hook may be slow
+    const inputs = readFileSync(out, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as object);
+    expect(inputs).toEqual([expect.objectContaining({ hook_event_name: "UserPromptSubmit", prompt: "go" })]);
+  });
+
+  it("runs the command, not a user's skill named new-skill", async () => {
+    const h = tempDir("tachi-skills-home-");
+    const folder = path.join(h, ".tachikoma", "skills", "new-skill");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, "SKILL.md"), "---\nname: new-skill\ndescription: d\n---\nNot this.\n");
+    const lead = new DraftLead();
+    const { app } = await mount([], { lead, skills: { home: h } });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    expect(JSON.stringify(lead.drafts[0]!.req.messages)).not.toContain("Not this.");
   });
 });

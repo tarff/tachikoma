@@ -26,8 +26,6 @@ export const offerRequest = (failed: string, error: string, worked: string | und
 
 // The question, handed to the window with no "?", as the window adds "? [y/n]" itself (the user's choice at step 22a).
 export const offerQuestion = (reason: string) => `This could be a skill: ${reason}. Draft it`;
-// The line a yes gives until the draft is built (step 23 replaces it).
-export const NOT_DRAFTED_YET = "Tachikoma does not draft skills yet (built in a later step).";
 
 // A call of the turn as the offer sees it: the lesson ask's, with each lesson attached to its error, as it was attached
 // (session.ts, withLessons).
