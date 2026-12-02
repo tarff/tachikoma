@@ -270,7 +270,8 @@ export function App(props: AppProps) {
 
   useEffect(() => {
     // The window's question (permissions.ts, Ask); `page`, the open form a server's page request asks for, which only the
-    // forms' visit below gives (release 8e plan, step 17).
+    // forms' visit below gives (release 8e plan, step 17), and `withdrawn`, that request's own stop (release 10 plan,
+    // step 26).
     const ask = (
       text: string,
       detail?: string,
@@ -281,11 +282,12 @@ export function App(props: AppProps) {
       oneRow?: boolean,
       tool?: string,
       page?: OpenForm,
+      withdrawn?: AbortSignal,
     ): Promise<boolean> => {
       // A tool still finishing after Ctrl-C must not ask about a turn the user has stopped, nor a
       // stopped subagent about anything.
       const signal = owner ? owner.signal : ui.abort.current?.signal;
-      if (signal?.aborted) return Promise.resolve(false);
+      if (signal?.aborted || withdrawn?.aborted) return Promise.resolve(false);
       // The lead's own question comes from its call running now, the last to start: delegate's calls, which ask only
       // through their subagents, start before the rest (session.ts; release 7 plan, choice 66).
       const asking = owner || plain ? undefined : ui.calls.current.at(-1);
@@ -327,6 +329,8 @@ export function App(props: AppProps) {
         // When its owner stops (Esc or Ctrl-C for the lead's turn, /tasks stop, a failure), the
         // question goes from the line, on screen or not, answered as cancelled.
         const cancel = () => q.answer(false, plain ? "cancelled" : "This was cancelled.");
+        // A server's page request it withdraws goes the same way, saying nothing here: the forms code says so.
+        const withdraw = () => q.answer(false, "");
         // A subagent's plain question, only an MCP server's visit request (release 8c plan, Task 12's re-check), names the
         // subagent itself, its id first, so it is not named again here; its owner still stops and cancels it.
         const named = owner && !plain;
@@ -349,6 +353,7 @@ export function App(props: AppProps) {
             if (!open) return;
             open = false;
             signal?.removeEventListener("abort", cancel);
+            withdrawn?.removeEventListener("abort", withdraw);
             const typedAt = ui.questions.current[0] === q && ui.asked.current;
             ui.questions.current = ui.questions.current.filter((x) => x !== q);
             // As at the opening (below): a chord half typed at the question on screen, which one cancelled can leave,
@@ -366,8 +371,8 @@ export function App(props: AppProps) {
             // result row is left out under its tool line, as this line says it, and is otherwise the answer alone, so the
             // results keep their places in call order (choice 67); the model is still told its full message. A plain
             // question keeps its own record.
-            if (q.plain) latest.current.say({ text: `${q.short ?? q.text}: ${how}`, color: "muted" });
-            else {
+            if (q.plain && how) latest.current.say({ text: `${q.short ?? q.text}: ${how}`, color: "muted" });
+            else if (!q.plain) {
               const said = [how, ...q.warnings].join(" ");
               const under = q.call !== undefined && ui.toolLine.current === q.call;
               if (!ok && q.call !== undefined) ui.answered.current.set(q.call, under ? null : how);
@@ -379,6 +384,7 @@ export function App(props: AppProps) {
           },
         };
         signal?.addEventListener("abort", cancel, { once: true });
+        withdrawn?.addEventListener("abort", withdraw, { once: true });
         // A question closes the detail view: y and n answer it, and n is "next match" there (release 5 design, "The detail
         // view"). Closed here, before it is drawn, so its first drawing places the conversation's view (release 5 plan,
         // Task 11).
@@ -545,7 +551,10 @@ export function App(props: AppProps) {
           ui.setForm({ id, field, ...(given !== undefined && { given }), done });
           void latest.current.comeBack();
         }),
-      visit: (question, owner) => ask(question, undefined, owner, true, undefined, undefined, undefined, undefined, ui.formOpen.current ?? undefined),
+      visit: (question, owner, signal) => {
+        const page = ui.formOpen.current ?? undefined;
+        return ask(question, undefined, owner, true, undefined, undefined, undefined, undefined, page, signal);
+      },
       opened: (server, kind) => {
         const open: OpenForm = { server, kind, closed: false };
         ui.formOpen.current = open;

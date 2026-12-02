@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
@@ -428,7 +429,8 @@ describe("a visit request", LIMIT, () => {
 // is driven as a Server drives it, its request's stop the server's cancel, with no server running.
 describe("a form's opening and closing", () => {
   // The window's questions, each waiting until `answer`; a field is taken away by its form's stop, as App.tsx's is, and a
-  // visit's question is not, as the window's yes or no is not given that stop. Each report is kept, in order.
+  // visit's question is not here, that stop left to the window's yes or no (release 10 plan, step 26, below). Each
+  // report is kept, in order.
   function reported() {
     const said: string[] = [];
     let answer: (a: string | null | boolean) => void = () => {};
@@ -484,5 +486,100 @@ describe("a form's opening and closing", () => {
     t.answer(true);
     expect(await answer).toEqual({ action: "cancel" });
     expect(t.said).toEqual(["open s page", "close s page"]);
+  });
+});
+
+// Release 10 plan, step 26 (cleanup design, "A cancelled page request"): a server's cancel of its page request takes
+// the question away with no key, as the window's yes or no is given the request's stop; the page is never opened, and
+// one grey line says the server withdrew it. Forms is driven as a Server drives it, its request's stop the server's
+// cancel.
+describe("a withdrawn page request", () => {
+  // The window's yes or no, each waiting until `answer`, or taken away (no) by the request's stop or its subagent's, as
+  // App.tsx's is. Each question asked is kept, and each grey line and each address opened.
+  function withdrawing() {
+    const bus = new Bus();
+    const notes: string[] = [];
+    bus.on("mcp-note", (line) => notes.push(line));
+    const opened: string[] = [];
+    const visited: string[] = [];
+    let answer: (yes: boolean) => void = () => {};
+    const ui: FormUI = {
+      field: async () => null,
+      visit: (question, owner, signal) =>
+        new Promise((resolve) => {
+          visited.push(question);
+          answer = resolve;
+          for (const stop of [signal, owner?.signal]) {
+            stop?.addEventListener("abort", () => resolve(false), { once: true });
+          }
+        }),
+    };
+    const openBrowser = (url: string) => void opened.push(url);
+    const forms = new Forms({ bus, headless: false, openBrowser, lead: () => "fake:a" });
+    forms.bind(ui);
+    return { forms, notes, opened, visited, answer: (yes: boolean) => answer(yes) };
+  }
+  const page = (url: string) => ({ mode: "url", message: "Sign there", elicitationId: "e1", url }) as const;
+
+  it("takes the question away at the server's cancel, never opens the page, says so once, asks the next", async () => {
+    const t = withdrawing();
+    const server = new AbortController();
+    const first = t.forms.answer("s", page("https://example.com/x"), { signal: server.signal });
+    const next = t.forms.answer("s", page("https://example.com/y"), { signal: new AbortController().signal });
+    await until(() => t.visited.length === 1);
+    server.abort();
+    expect(await first).toEqual({ action: "cancel" });
+    await until(() => t.visited.length === 2);
+    expect(t.visited[1]).toContain("https://example.com/y");
+    t.answer(false);
+    expect(await next).toEqual({ action: "decline" });
+    expect([t.opened, t.notes]).toEqual([[], ["s withdrew its request to open a page."]]);
+  });
+
+  it("changes nothing at a cancel that comes after the user's answer", async () => {
+    const t = withdrawing();
+    const server = new AbortController();
+    const asked = t.forms.answer("s", page("https://example.com/x"), { signal: server.signal });
+    await until(() => t.visited.length === 1);
+    t.answer(true);
+    expect(await asked).toEqual({ action: "accept" });
+    server.abort();
+    expect([t.opened, t.notes]).toEqual([["https://example.com/x"], []]);
+  });
+
+  // A closed connection stops the request too, with the library's own error (step 26, the user's choice (b)): the
+  // question goes, answered no, and nothing is said here, the server's stopping having its own line.
+  it("takes the question away at a closed connection, never opens the page, and says no withdrawal", async () => {
+    const t = withdrawing();
+    const server = new AbortController();
+    const asked = t.forms.answer("s", page("https://example.com/x"), { signal: server.signal });
+    await until(() => t.visited.length === 1);
+    server.abort(new SdkError(SdkErrorCode.ConnectionClosed, "Connection closed"));
+    expect(await asked).toEqual({ action: "cancel" });
+    expect([t.opened, t.notes]).toEqual([[], []]);
+  });
+
+  // A subagent's page request withdrawn: the line starts with its id, as its form's other lines do (choice 29).
+  it("puts a subagent's id before the withdrawal's line", async () => {
+    const t = withdrawing();
+    const server = new AbortController();
+    const owner: Owner = { name: "t1 (look around)", signal: new AbortController().signal, stop: () => {} };
+    const asked = t.forms.answer("s", page("https://example.com/x"), { signal: server.signal, owner });
+    await until(() => t.visited.length === 1);
+    server.abort();
+    expect(await asked).toEqual({ action: "cancel" });
+    expect([t.opened, t.notes]).toEqual([[], ["t1: s withdrew its request to open a page."]]);
+  });
+
+  // A subagent's stop takes its question away as before, through its owner, and is no withdrawal.
+  it("says no withdrawal at a subagent's stop", async () => {
+    const t = withdrawing();
+    const stop = new AbortController();
+    const owner: Owner = { name: "t1 (look around)", signal: stop.signal, stop: () => stop.abort() };
+    const asked = t.forms.answer("s", page("https://example.com/x"), { signal: new AbortController().signal, owner });
+    await until(() => t.visited.length === 1);
+    stop.abort();
+    expect(await asked).toEqual({ action: "cancel" });
+    expect([t.opened, t.notes]).toEqual([[], []]);
   });
 });

@@ -1,4 +1,9 @@
-import type { ElicitRequestFormParams, ElicitRequestURLParams } from "@modelcontextprotocol/client";
+import {
+  type ElicitRequestFormParams,
+  type ElicitRequestURLParams,
+  SdkError,
+  SdkErrorCode,
+} from "@modelcontextprotocol/client";
 import type { Bus } from "../core/bus.js";
 import { type Owner, visible } from "../core/permissions.js";
 import type { Hooks } from "../hooks/hooks.js";
@@ -25,11 +30,13 @@ export type Field = { name: string; question: string; note?: string; required: b
 // `signal`; `given`, what the field was last answered with, when it is asked again after a wrong answer. `visit` is the
 // window's own yes or no, a subagent's with its `owner`, so its stop takes the question away and Ctrl-C there stops it;
 // the question already starts with the subagent's id, as its heading does (Task 12's quality review and re-check).
+// Its `signal`, the request's own stop, the server's cancel, takes the question away too, answered no (release 10 plan,
+// step 26).
 // `opened`: a form opens, its first question about to be put, with its server's name and its kind, a form to fill in or a
 // page to open; the function it gives is called once as the form closes (release 8e plan, step 17; Codex round 1, point 8).
 export interface FormUI {
   field(field: Field, given: string | string[] | undefined, signal: AbortSignal): Promise<string | string[] | null>;
-  visit(question: string, owner: Owner | undefined): Promise<boolean>;
+  visit(question: string, owner: Owner | undefined, signal: AbortSignal): Promise<boolean>;
   opened?(server: string, kind: "form" | "page"): () => void;
 }
 
@@ -158,7 +165,7 @@ export class Forms {
       if (first.action === "decline") say(`An Elicitation hook declined ${visible(name)}'s form.`);
       return answerOf(first);
     }
-    const run = this.#line.then(() => this.#ask(name, form, opts.owner, tag, say, signal));
+    const run = this.#line.then(() => this.#ask(name, form, opts.owner, tag, say, signal, opts.signal));
     this.#line = run.catch(() => {});
     const got = await run;
     if (signal.aborted) return { action: "cancel" };
@@ -175,8 +182,13 @@ export class Forms {
 
   // The user's answer: -p's decline ("-p"), or one where the window has gone; a visit asks its question, its id first for a
   // subagent's, only for a web address, and opens the address as parsed; a form says its heading, then asks each field
-  // until it takes the answer, saying each answer taken under its question. `say` puts the tag first.
-  async #ask(name: string, form: Form, owner: Owner | undefined, tag: string, say: (line: string) => void, signal: AbortSignal): Promise<Answer | "-p"> {
+  // until it takes the answer, saying each answer taken under its question. `say` puts the tag first. `request`, the
+  // request's own stop, which `signal` joins to a subagent's: a visit's question it takes away is the server's to
+  // withdraw.
+  async #ask(
+    name: string, form: Form, owner: Owner | undefined, tag: string, say: (line: string) => void,
+    signal: AbortSignal, request: AbortSignal,
+  ): Promise<Answer | "-p"> {
     const ui = this.#ui;
     const who = visible(name);
     if (!ui) return this.#headless ? "-p" : { action: "decline" };
@@ -190,8 +202,17 @@ export class Forms {
         return { action: "decline" };
       }
       const close = this.#opened(ui, name, "page", signal);
-      const yes = await ui.visit(`${tag}${who} asks you to open ${shown(form.url)} in your browser: ${shown(form.message)}. Open it`, owner).finally(close);
-      if (signal.aborted) return { action: "cancel" };
+      const question =
+        `${tag}${who} asks you to open ${shown(form.url)} in your browser: ${shown(form.message)}. Open it`;
+      const yes = await ui.visit(question, owner, request).finally(close);
+      if (signal.aborted) {
+        // The server's cancel took the question away: said once, grey (release 10 plan, step 26; cleanup design). A
+        // closed connection stops the request with the library's error and says nothing here, as the server's stopping
+        // has its own line (step 26, the user's choice (b)).
+        const closed = request.reason instanceof SdkError && request.reason.code === SdkErrorCode.ConnectionClosed;
+        if (request.aborted && !closed) say(`${who} withdrew its request to open a page.`);
+        return { action: "cancel" };
+      }
       if (yes) this.#openBrowser(parsed.href);
       return { action: yes ? "accept" : "decline" };
     }
@@ -226,8 +247,8 @@ export class Forms {
   }
 
   // Tells the window the form opens (FormUI.opened), and gives its closing, said once: as the form ends, or at once when
-  // its stop comes, the server's cancel or its subagent's, as a page's question is not taken away by that stop and would
-  // otherwise end only once the user answers it (release 8e plan, step 17; Codex round 2, point 7; round 3, point 6).
+  // its stop comes, the server's cancel or its subagent's, before the window takes a page's question away (release 8e
+  // plan, step 17; Codex round 2, point 7; round 3, point 6; release 10 plan, step 26).
   #opened(ui: FormUI, server: string, kind: "form" | "page", signal: AbortSignal): () => void {
     const closing = ui.opened?.(server, kind);
     let open = true;

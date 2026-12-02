@@ -15010,6 +15010,59 @@ describe("App's MCP", () => {
     expect(answerOf(session)).toEqual({ action: "accept" });
   });
 
+  // Release 10 plan, step 26 (cleanup design, "A cancelled page request"): a server's cancel of its page request takes
+  // the question away with no key, the page never opened, and one grey line says the server withdrew it; the request
+  // waiting behind it is asked next. A cancel after the answer changes nothing. Forms is driven as a Server drives it,
+  // its request's stop the server's cancel.
+  it("takes a page request's question away when its server withdraws it, says so once, and asks the next", async () => {
+    const { config, servers } = await mcpSetup();
+    const opened: string[] = [];
+    const openBrowser = (u: string) => void opened.push(u);
+    const { app, mcp } = await mount([], { mcp: servers([await config("s")], { openBrowser }) });
+    await soon(() => expect(states(mcp!.servers)).toEqual(["s ready"]));
+    const page = (url: string) => ({ mode: "url", message: "Sign there", elicitationId: "e1", url }) as const;
+    const question = (url: string) => `s asks you to open ${url} in your browser: Sign there. Open it? [y/n]`;
+    const withdrawn = "s withdrew its request to open a page.";
+    const server = new AbortController();
+    const later = new AbortController();
+    const first = mcp!.servers.forms.answer("s", page("https://example.com/x"), { signal: server.signal });
+    const next = mcp!.servers.forms.answer("s", page("https://example.com/y"), { signal: later.signal });
+    await soon(() => expect(flat(app)).toContain(question("https://example.com/x")));
+    server.abort();
+    expect(await first).toEqual({ action: "cancel" });
+    await soon(() => expect(flat(app)).toContain(question("https://example.com/y")));
+    expect(flat(app)).not.toContain(question("https://example.com/x"));
+    expect(flat(app).split(withdrawn)).toHaveLength(2);
+    expect(flat(app)).not.toContain("Open it: "); // no answer line of the question's own
+    await press(app, "y");
+    expect(await next).toEqual({ action: "accept" });
+    later.abort();
+    await shows(app, "Open it: ");
+    expect(opened).toEqual(["https://example.com/y"]);
+    expect(flat(app).split(withdrawn)).toHaveLength(2);
+  });
+
+  // Step 26, the user's choice (b): a server stopped while its page request's question is up closes the connection,
+  // which stops the request too; the question goes with no key, the page never opened, and no withdrawal is said.
+  it("takes a page request's question away when its server's connection closes, saying no withdrawal", async () => {
+    const { config, servers } = await mcpSetup();
+    const opened: string[] = [];
+    const openBrowser = (u: string) => void opened.push(u);
+    const { app, mcp } = await mount([], { mcp: servers([await config("s")], { openBrowser }) });
+    await soon(() => expect(states(mcp!.servers)).toEqual(["s ready"]));
+    const page = { mode: "url", message: "Sign there", elicitationId: "e1", url: "https://example.com/x" };
+    const question = "s asks you to open https://example.com/x in your browser: Sign there. Open it? [y/n]";
+    const s = mcp!.servers.server("s")!;
+    const asked = s.callTool("ask", { method: "elicitation/create", params: page }, {}).catch(() => "ended");
+    await soon(() => expect(flat(app)).toContain(question));
+    await s.stop();
+    await soon(() => expect(flat(app)).not.toContain(question));
+    await asked;
+    expect(opened).toEqual([]);
+    expect(flat(app)).not.toContain("withdrew");
+    expect(flat(app)).not.toContain("Open it: ");
+  });
+
   // Clickable links plan, Task 5: the visit question's address is a link in the accent, the rest of its line in the
   // warning colour, its id `q-<the address's start in the question's line>`; with links off, the box as before.
   describe("a visit question's link", () => {
@@ -17428,24 +17481,22 @@ describe("App's Notification hooks (release 8e plan, step 17)", { timeout: 60_00
     });
   });
 
-  // Codex round 2, point 7; round 3, point 6: the page request's question is not taken away by its server's cancel, so
-  // it stays up until answered, as before this step; from the cancel on it is a question of no notifying kind.
-  it("fires nothing for a page request its server cancels at 3 s, its question left unanswered on screen past 6 s and 12 s", async () => {
+  // Codex round 2, point 7; round 3, point 6: the page request's question is taken away by its server's cancel, with no
+  // key (release 10 plan, step 26), and nothing fires for it past 6 s and 12 s.
+  it("fires nothing for a page request its server cancels at 3 s, its question gone, past 6 s and 12 s", async () => {
     const w = await notifying();
     await clocked(async () => {
       const page = w.request(PAGE);
       await shows(w.app, PAGE_ASKED);
       await wait(3_000);
       page.cancel();
+      expect(await page.answer).toEqual({ action: "cancel" });
       await wait(); // the screen is drawn again for the closing, in the next turn of the event loop
       await wait(3_500);
       expect(fired(w.runs)).toEqual([]);
-      expect(w.app.lastFrame()).toContain(PAGE_ASKED);
+      expect(w.app.lastFrame()).not.toContain(PAGE_ASKED);
       await wait(6_000);
       expect(fired(w.runs)).toEqual([]);
-      expect(w.app.lastFrame()).toContain(PAGE_ASKED);
-      await keys(w.app, "y");
-      expect(await page.answer).toEqual({ action: "cancel" });
     });
   });
 
