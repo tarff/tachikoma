@@ -74,7 +74,8 @@ describe("invoke", () => {
 
   it("gives the one line when a command is refused, having run nothing and taken nothing away", async () => {
     const s = setup(skillOf(DEPLOY), [false]);
-    expect(await invoke(s.i)).toEqual({ refused: 'Shell command permission check failed for pattern "git status"' });
+    const refused = 'Shell command permission check failed for pattern "git status"';
+    expect(await invoke(s.i)).toEqual({ refused, declined: true });
     expect(s.log).toEqual(["ask run for /deploy: git status"]);
   });
 

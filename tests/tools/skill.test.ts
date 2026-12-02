@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { PermissionGate } from "../../src/core/permissions.js";
+import { Declined, PermissionGate } from "../../src/core/permissions.js";
 import type { ExecResult, Executor } from "../../src/exec/executor.js";
+import { combine } from "../../src/hooks/answer.js";
+import type { Hooks } from "../../src/hooks/hooks.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
 import { DEFAULT_TIMEOUT } from "../../src/tools/commands.js";
 import { skillTool } from "../../src/tools/skill.js";
@@ -23,7 +25,12 @@ const OVER =
   "The skills list is over its budget of 1% of the model's context window even with every description left out, so " +
   "every name is still sent.";
 
-function setup(skills: Skill[], answers: boolean[] = []) {
+// `blocked`: the commands a stand-in PreSkillShellCommand hook blocks, with its reason; `fails`: those that exit 1.
+interface Stand {
+  blocked?: Record<string, string>;
+  fails?: string[];
+}
+function setup(skills: Skill[], answers: boolean[] = [], o: Stand = {}) {
   const ran: string[] = [];
   const taken: string[][] = [];
   const notes: string[] = [];
@@ -34,11 +41,18 @@ function setup(skills: Skill[], answers: boolean[] = []) {
     start: (handed) => {
       const command = handed.replace(/^exec 2>&1\n/, "");
       ran.push(command);
-      const end: ExecResult = { code: 0, signal: null, stdout: `out of ${command}\n`, stderr: "" };
+      const code = o.fails?.includes(command) ? 1 : 0;
+      const end: ExecResult = { code, signal: null, stdout: `out of ${command}\n`, stderr: "" };
       return standInRun(Promise.resolve(end));
     },
   };
   const gate = new PermissionGate("project", async () => answers.shift() ?? true);
+  const hooks = {
+    fire: async (_event: string, fields: { tool_input: { command: string } }) => {
+      const block = o.blocked?.[fields.tool_input.command];
+      return { ...combine("PreSkillShellCommand", []), ...(block !== undefined && { block }) };
+    },
+  } as unknown as Hooks;
   const tool = skillTool({
     registry: {
       model: () => skills.filter((s) => !s.disableModelInvocation),
@@ -51,6 +65,7 @@ function setup(skills: Skill[], answers: boolean[] = []) {
       projectDir: "/work",
       effort: "",
       gate,
+      hooks,
       executor,
       cwd: "/work",
       where: "host",
@@ -107,11 +122,28 @@ describe("skill tool", () => {
   it("gives the one line when the skill does not run, counting no use and taking nothing away", async () => {
     const s = setup([skillOf("alpha", 'disallowed-tools: ["Bash"]\n'), skillOf("forked", "context: fork\n")], [false]);
     const ctx = await tempContext();
+    // A refusal, the user's no here, is a declined call, as the shell tool's own (step 12's review); the rest fail.
     const declined = 'Shell command permission check failed for pattern "echo alpha"';
-    await expect(s.tool.run({ skill: "alpha" }, ctx)).rejects.toThrow(declined);
-    await expect(s.tool.run({ skill: "forked" }, ctx)).rejects.toThrow(
+    const no = s.tool.run({ skill: "alpha" }, ctx);
+    await expect(no).rejects.toThrow(declined);
+    await expect(no).rejects.toBeInstanceOf(Declined);
+    const fork = s.tool.run({ skill: "forked" }, ctx);
+    await expect(fork).rejects.toThrow(
       "Skill forked has `context: fork` in frontmatter, which Tachikoma does not run yet (built in a later step)",
     );
+    await expect(fork).rejects.not.toBeInstanceOf(Declined);
     expect([s.ran, [...s.uses], s.taken, s.notes]).toEqual([[], [], [], []]);
+  });
+
+  // Step 12's review (the user's choice): the lines gathered before the skill stopped still reach the user.
+  it("says the lines gathered before a skill that then does not run, its failure no refusal", async () => {
+    const text = "---\nname: pair\ndescription: two\n---\n!`echo one`\n!`echo two`\n";
+    const pair = skillFrom(text, "/skills/pair", "userSettings");
+    const s = setup([pair.skill!], [], { blocked: { "echo one": "nope" }, fails: ["echo two"] });
+    const failed = s.tool.run({ skill: "pair" }, await tempContext());
+    await expect(failed).rejects.toThrow('Shell command failed for pattern "echo two":\nout of echo two');
+    await expect(failed).rejects.not.toBeInstanceOf(Declined);
+    expect([s.ran, s.notes]).toEqual([["echo two"], ["Not run in /pair: echo one (blocked by hook: nope)"]]);
+    expect([[...s.uses], s.taken]).toEqual([[], []]);
   });
 });

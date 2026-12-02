@@ -36,8 +36,9 @@ export interface Expanding {
 }
 
 // The skill's text with each command's output in its place, and a `Not run in /<name>` line for each command a hook
-// blocked; or the one line that says why the skill did not run.
-export type Expanded = { text: string; notes: string[] } | { refused: string };
+// blocked; or the one line that says why the skill did not run, with the lines gathered before it stopped, and
+// `declined` when it was refused (the user's no, the gate's or a hook's stop) rather than failed (step 12's review).
+export type Expanded = { text: string; notes: string[] } | { refused: string; notes?: string[]; declined?: true };
 
 type Piece = { text: string } | { command: string };
 
@@ -160,6 +161,7 @@ export async function expand(e: Expanding): Promise<Expanded> {
   const commands = filled.filter((p): p is { command: string } => "command" in p);
   const outputs = new Map<Piece, string>();
   const notes: string[] = [];
+  const kept = () => (notes.length ? { notes } : {}); // the lines so far, for a skill that stops
   if (commands.length) {
     const shell = shellOf(e);
     if (typeof shell !== "string") return shell;
@@ -169,7 +171,7 @@ export async function expand(e: Expanding): Promise<Expanded> {
       try {
         await e.gate.fresh().require(action, e.signal);
       } catch (err) {
-        if (err instanceof Declined) return { refused: declined(command) };
+        if (err instanceof Declined) return { refused: declined(command), declined: true };
         throw err;
       }
     }
@@ -188,7 +190,7 @@ export async function expand(e: Expanding): Promise<Expanded> {
         invoked_by: e.invokedBy,
       };
       const a = await e.hooks.fire("PreSkillShellCommand", fields, { match: tool, ...(e.signal ? { signal: e.signal } : {}) });
-      if (a.stop !== undefined) return { refused: stopped(a.stop) };
+      if (a.stop !== undefined) return { refused: stopped(a.stop), declined: true };
       if (a.block !== undefined) blocked.set(c, a.block);
       else if (a.failures.length) hookFailed.add(c);
     }
@@ -210,10 +212,12 @@ export async function expand(e: Expanding): Promise<Expanded> {
         run.stop();
         await run.done;
         if (way === "cancelled") throw new Error("Cancelled");
-        return { refused: timedOut(c.command, e.timeout, windows) };
+        return { refused: timedOut(c.command, e.timeout, windows), ...kept() };
       }
       const { code } = way.end;
-      if (code !== 0 && !(code === 1 && benign(c.command, shell))) return { refused: failed(c.command, outputOf(way.end)) };
+      if (code !== 0 && !(code === 1 && benign(c.command, shell))) {
+        return { refused: failed(c.command, outputOf(way.end)), ...kept() };
+      }
       outputs.set(c, outputOf(way.end));
       if (hookFailed.has(c)) notes.push(ranAnyway(skill.name, c.command));
     }

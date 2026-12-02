@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { Declined } from "../core/permissions.js";
 import type { ToolSpec } from "../core/types.js";
 import { type Invoking, invoke } from "../skills/invoke.js";
 import { listing } from "../skills/listing.js";
@@ -47,7 +48,12 @@ export function skillTool(o: SkillToolOptions): SkillTool {
       }
       const signal = ctx.signal && { signal: ctx.signal };
       const r = await invoke({ ...o.context(), skill, args: args ?? "", invokedBy: "claude", ...signal });
-      if ("refused" in r) throw new Error(r.refused);
+      if ("refused" in r) {
+        // The lines gathered before it stopped still reach the user; a refusal is a declined call, as the shell tool's
+        // own, with no error logged and no PostToolUseFailure, and a failure a failed one (step 12's review).
+        for (const line of r.notes ?? []) o.note(line);
+        throw r.declined ? new Declined(r.refused) : new Error(r.refused);
+      }
       o.uses.set(skill.name, (o.uses.get(skill.name) ?? 0) + 1);
       for (const line of r.notes) o.note(line);
       o.takeAway(r.taken);

@@ -150,24 +150,27 @@ describe("expand", () => {
 
   it("stops the whole skill at a no on the second command: nothing has run and no hook saw either", async () => {
     const s = setup("!`first`\n!`second`", { answers: [true, false] });
-    expect(await expand(s.e)).toEqual({ refused: 'Shell command permission check failed for pattern "second"' });
+    const refused = 'Shell command permission check failed for pattern "second"';
+    expect(await expand(s.e)).toEqual({ refused, declined: true });
     expect(s.log).toEqual(["ask run for /demo: first", "ask run for /demo: second"]);
   });
 
   it("stops the skill with the same line at auto mode's refusal and at never mode's refusal of a dangerous command", async () => {
     const auto = setup("!`first`", { mode: "auto" });
-    expect(await expand(auto.e)).toEqual({ refused: 'Shell command permission check failed for pattern "first"' });
+    const refused = 'Shell command permission check failed for pattern "first"';
+    expect(await expand(auto.e)).toEqual({ refused, declined: true });
     const never = setup("!`eval 'git push --force'`", { mode: "never", more: { platform: "win32", gitBash: () => "C:/Git/bin/bash.exe" } });
-    expect(await expand(never.e)).toEqual({ refused: `Shell command permission check failed for pattern "eval 'git push --force'"` });
+    const dangerous = `Shell command permission check failed for pattern "eval 'git push --force'"`;
+    expect(await expand(never.e)).toEqual({ refused: dangerous, declined: true });
     expect([...auto.log, ...never.log]).toEqual([]);
   });
 
   it("fails the whole skill on a continue false at the second of two commands, the first not run", async () => {
     const s = setup("!`first`\n!`second`", { hooks: { second: { stop: "halt" } } });
-    expect(await expand(s.e)).toEqual({ refused: "Operation stopped by hook: halt" });
+    expect(await expand(s.e)).toEqual({ refused: "Operation stopped by hook: halt", declined: true });
     expect(s.log.filter((l) => l.startsWith("run "))).toEqual([]);
     const bare = setup("!`first`", { hooks: { first: { stop: "" } } });
-    expect(await expand(bare.e)).toEqual({ refused: "Operation stopped by hook" });
+    expect(await expand(bare.e)).toEqual({ refused: "Operation stopped by hook", declined: true });
   });
 
   it("leaves a blocked command's marker in its place, runs the rest, and says it was not run", async () => {
@@ -190,6 +193,16 @@ describe("expand", () => {
     const loud = setup("!`first`", { results: { first: { code: 1, signal: null, stdout: `a\u001b[31m\tb\n${long}`, stderr: "" } } });
     expect(await expand(loud.e)).toEqual({
       refused: `Shell command failed for pattern "first":\na\\u001b[31m\tb\n${long.slice(0, MAX_TOOL_OUTPUT - 9)}\n[cut: 14 more characters]`,
+    });
+  });
+
+  // Step 12's review (the user's choice): a skill that does not run keeps the lines gathered before it stopped, for the
+  // user, and a failure is not marked declined.
+  it("keeps the lines gathered before a failed command with its refusal, which is not marked declined", async () => {
+    const s = setup("!`first`\n!`second`", { hooks: { first: { block: "nope" } }, results: { second: failed(1) } });
+    expect(await expand(s.e)).toEqual({
+      refused: 'Shell command failed for pattern "second":\nbroken',
+      notes: ["Not run in /demo: first (blocked by hook: nope)"],
     });
   });
 

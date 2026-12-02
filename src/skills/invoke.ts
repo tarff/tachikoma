@@ -10,8 +10,11 @@ export type Invoking = Omit<Expanding, "skill"> & { skill: Skill };
 
 // The filled text; the tools its `disallowed-tools` take away, by Tachikoma's names (disallowed.ts), for the caller to
 // take away for the turn; and the lines for the user, the commands' `Not run` and `Ran anyway` lines, then those about
-// its `disallowed-tools`. Or the one line that says why the skill did not run.
-export type Invoked = { text: string; taken: string[]; notes: string[] } | { refused: string };
+// its `disallowed-tools`. Or the one line that says why the skill did not run, with the lines gathered before it
+// stopped, and `declined` when it was refused rather than failed (commands.ts, Expanded).
+export type Invoked =
+  | { text: string; taken: string[]; notes: string[] }
+  | { refused: string; notes?: string[]; declined?: true };
 
 const LATER = "(built in a later step)";
 

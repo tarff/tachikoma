@@ -8008,15 +8008,15 @@ describe("Session, the skill tool", () => {
   }
   const described = (tools: ToolSpec[]) => tools.find((t) => t.name === "skill")?.description;
   const outputs = (m: Message) => m.parts.map((p) => (p.type === "tool_result" ? p.output : ""));
-  // The tool as the launch makes it, over `list`, each command ending at once with `out of <command>`, every command
-  // allowed; its tools taken away by the session `of` gives.
-  function toolOf(list: Skill[], of: () => Session) {
+  // The tool as the launch makes it, over `list`, each command ending at once with `out of <command>`, exit code 1 when
+  // `o.fails`, every command allowed unless `o.no`; its tools taken away by the session `of` gives.
+  function toolOf(list: Skill[], of: () => Session, o: { no?: boolean; fails?: boolean } = {}) {
     const active = new Set<string>();
     const executor: Executor = {
       exec: () => Promise.reject(new Error("not used")),
       start: (handed) => {
         const stdout = `out of ${handed.replace(/^exec 2>&1\n/, "")}\n`;
-        return standInRun(Promise.resolve<ExecResult>({ code: 0, signal: null, stdout, stderr: "" }));
+        return standInRun(Promise.resolve<ExecResult>({ code: o.fails ? 1 : 0, signal: null, stdout, stderr: "" }));
       },
     };
     const tool = skillTool({
@@ -8030,7 +8030,7 @@ describe("Session, the skill tool", () => {
         sessionId: of().id,
         projectDir: "/work",
         effort: "",
-        gate: new PermissionGate("project", async () => true),
+        gate: new PermissionGate("project", async () => !o.no),
         executor,
         cwd: "/work",
         where: "host",
@@ -8125,6 +8125,47 @@ describe("Session, the skill tool", () => {
       [5_000, null], // a loaded conversation starts afresh (fit.ts, Sizes)
     ]);
     expect(notes).toEqual(["the list is over"]);
+  });
+
+  // Step 12's review (the user's choice): a skill refused at its command's question ends as the shell tool's refusal
+  // does, declined, with no error, no lessons search and no PostToolUseFailure; a command that fails is a failed call.
+  it("ends a skill refused at its command's question as declined, and one whose command fails as failed", async () => {
+    const run = async (o: { no?: boolean; fails?: boolean }) => {
+      let session!: Session;
+      const { tool } = toolOf([skillOf("alpha")], () => session, o);
+      const searched: string[] = [];
+      const search = async (q: string) => (searched.push(q), { is: "found" as const, hits: [] });
+      const palace = { search } as unknown as Palace;
+      const bus = new Bus();
+      const errors = collectErrors(bus);
+      const outcomes: string[] = [];
+      bus.on("tool-end", (e) => outcomes.push(e.outcome));
+      const ctx = await tempContext();
+      const where: Where = {
+        sessionId: () => "s1", transcript: () => undefined, root: ctx.root, mode: () => "project",
+        effort: () => undefined, lead: () => "fake:a",
+      };
+      const post: Hook = {
+        event: "PostToolUseFailure", matcher: { all: true }, command: process.execPath, args: ["-e", ""], async: false,
+        where: '"PostToolUseFailure"',
+      };
+      const hooks = new Hooks({ hooks: [post], off: false, leftOut: [] }, where, bus);
+      const lead = new FakeProvider("a", [callTool("c1", "skill", { skill: "alpha" }), reply("done")]);
+      const lessons = { memory: { on: () => true, palace }, timeout: 10_000 };
+      session = new Session({ lead, tools: [tool], system: "t", ctx, bus, skills: tool, hooks, lessons });
+      await session.send("go");
+      const fired = hooks.runs.map((r) => r.event);
+      const result = outputs(session.messages[2]!);
+      return { outcomes, errors: errors.map((e) => e.message), searched: searched.length, fired, result };
+    };
+    const declined = 'Shell command permission check failed for pattern "echo alpha"';
+    expect(await run({ no: true })).toEqual({
+      outcomes: ["declined"], errors: [], searched: 0, fired: [], result: [declined],
+    });
+    const failed = 'Shell command failed for pattern "echo alpha":\nout of echo alpha';
+    expect(await run({ fails: true })).toEqual({
+      outcomes: ["failed"], errors: [failed], searched: 1, fired: ["PostToolUseFailure"], result: [failed],
+    });
   });
 
   it("gives a subagent no skill tool", async () => {
