@@ -647,28 +647,36 @@ describe("a remote server with the allowed sites", () => {
 
   // The cleanup design, "A refusal during start": a refusal while the server starts or refreshes leaves it not ready,
   // as at any other time. Here the connection's event stream is refused, and its tools list is held until then, so the
-  // list itself works and the refusal comes first.
-  const refusedFirst = (port: number): CheckedFetch => (refused) => {
-    let listing = () => {};
-    const refusal = new Promise<void>((done) => (listing = done));
-    const sites = listed(port);
-    const connect = (_address: string, p: number) => net.connect(p, "127.0.0.1");
-    const told: typeof refused = (err) => (refused(err), listing());
-    const plain = sitesFetch({ sites, own: [], refused: told, lookup: async () => [PUBLIC], connect });
-    const local = sitesFetch({ sites, own: [], refused: told, lookup: async () => ["10.0.0.5"], connect });
-    return async (input, init) => {
-      if (init?.method === "GET") return local(input, init);
-      if (String(init?.body).includes('"tools/list"')) await refusal;
-      return plain(input, init);
+  // list itself works and the refusal comes first. `closed`: whether the connection was closed since, which aborts the
+  // signal its transport gave the event stream's request.
+  const refusedFirst = (port: number) => {
+    let stream: AbortSignal | undefined;
+    const checked: CheckedFetch = (refused) => {
+      let listing = () => {};
+      const refusal = new Promise<void>((done) => (listing = done));
+      const sites = listed(port);
+      const connect = (_address: string, p: number) => net.connect(p, "127.0.0.1");
+      const told: typeof refused = (err) => (refused(err), listing());
+      const plain = sitesFetch({ sites, own: [], refused: told, lookup: async () => [PUBLIC], connect });
+      const local = sitesFetch({ sites, own: [], refused: told, lookup: async () => ["10.0.0.5"], connect });
+      return async (input, init) => {
+        if (init?.method === "GET") return (stream = init.signal ?? undefined), local(input, init);
+        if (String(init?.body).includes('"tools/list"')) await refusal;
+        return plain(input, init);
+      };
     };
+    return { checked, closed: () => stream?.aborted === true };
   };
 
   it("fails a server refused while it starts with W5, its tools never offered", async () => {
     const { dir, make } = await setup();
     const fake = await httpFake(dir);
-    const server = make(remote(named(fake.port)), { checked: refusedFirst(fake.port) });
+    const first = refusedFirst(fake.port);
+    const server = make(remote(named(fake.port)), { checked: first.checked });
     await server.start();
     expect(server.state).toEqual({ is: "failed", reason: `mcp.example:${fake.port} points at a local address` });
+    await expect(server.callTool("echo", { text: "x" }, {})).rejects.toThrow("Not connected");
+    expect(first.closed()).toBe(true);
   });
 
   it("fails a server refused while it refreshes with W5, its new connection never ready", async () => {
@@ -679,8 +687,9 @@ describe("a remote server with the allowed sites", () => {
     const helper = fakeHelper(dir);
     helper.give({ "x-token": "t1" });
     let made = 0;
+    const second = refusedFirst(fake.port);
     const checked: CheckedFetch = (refused) =>
-      (++made === 1 ? checking(listed(fake.port)).checked : refusedFirst(fake.port))(refused);
+      (++made === 1 ? checking(listed(fake.port)).checked : second.checked)(refused);
     const server = make(remote(named(fake.port), {}, helper.command), {
       checked, helper: { cwd: tmpdir(), project: false },
     });
@@ -692,6 +701,7 @@ describe("a remote server with the allowed sites", () => {
     const local = `mcp.example:${fake.port} points at a local address`;
     expect(await server.refreshing).toEqual({ is: "failed", reason: local, helper: false });
     expect(server.state).toEqual({ is: "failed", reason: local });
+    expect(second.closed()).toBe(true);
   });
 
   // The outside review of PR #25, finding 2: a call still on an old connection, whose 401 sends the library to the
