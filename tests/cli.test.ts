@@ -3447,7 +3447,9 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
     expect(c.lessonAsks()).toBe(0);
   });
 
-  // Release 10 plan, step 22b: the offer of a skill is the window's, with memory off too (Q11 (a)); -p sends none.
+  // Release 10 plan, step 22b: the offer of a skill is the window's, with memory off too (Q11 (a)); -p sends none. The
+  // -p half is a check of the whole run only: the request is never waited for and the session's end stops it, so a
+  // request sent there could miss the stand-in. That a session made as -p's sends none is shown in session.test.ts.
   it("asks the lead whether a fixed failure is worth a skill in the window, memory off, and never in -p", async () => {
     const c = await memoryCase();
     const w = c.run(true);

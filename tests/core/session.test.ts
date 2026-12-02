@@ -2051,6 +2051,59 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect([summaries, errors]).toEqual([["Compacted."], []]);
   });
 
+  // Release 10 plan, step 22b: /compact and the automatic shortening are no change of conversation that drops an offer
+  // of a skill (the user's answer at the step: only Q29's five drop one). A lead each offer request of which is held
+  // until the test answers it; two turns of flaky's, the first offer said, the second on its way.
+  class OffersHeld extends Lead {
+    readonly offers: { stopped: () => boolean; answer: (text: string) => void }[] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      if (req.system !== OFFER_REQUEST) return super.complete(req);
+      return new Promise((resolve) =>
+        this.offers.push({ stopped: () => req.signal?.aborted === true, answer: (text) => resolve(reply(text)) }));
+    }
+  }
+  // A call of flaky's whose usage reports one token a character, as measured() does for a reply.
+  const measuredCall = (id: string) => (req: CompletionRequest): Turn => ({
+    ...callTool(id, "flaky", {}),
+    usage: { input: characters(req.system, req.messages, req.tools), output: 0, cacheRead: 0, cacheWrite: 0 },
+  });
+  const twoOffered = async (lead: OffersHeld) => {
+    const { session, bus, summaries } = await setup(lead, { tools: [flaky()], offers: true });
+    const said = offersOn(bus);
+    await session.send(big);
+    lead.offers[0]!.answer("first");
+    await sleep(0);
+    await session.send("again");
+    return { session, said, summaries };
+  };
+  const fixedMeasured = (done: string) => [measuredCall("f1"), measuredCall("f2"), measured(done)];
+  const keptBoth = async (lead: OffersHeld, said: Offer[]) => {
+    expect(said[0]!.live()).toBe(true);
+    expect(lead.offers[1]!.stopped()).toBe(false);
+    lead.offers[1]!.answer("second");
+    await sleep(0);
+    expect(said.map((o) => o.reason)).toEqual(["first", "second"]);
+  };
+
+  it("keeps an offer of a skill waiting, and one on its way, through /compact", async () => {
+    const lead = new OffersHeld("fake:a", [...fixedMeasured("One."), ...fixedMeasured("Two."), summaryOf("C.")],
+      1_000_000);
+    const { session, said, summaries } = await twoOffered(lead);
+    expect(await session.compact("")).toBeUndefined();
+    expect(summaries).toEqual(["C."]);
+    await keptBoth(lead, said);
+  });
+
+  it("keeps an offer of a skill waiting, and one on its way, through the automatic shortening", async () => {
+    const lead = new OffersHeld("fake:a", [...fixedMeasured("One."), ...fixedMeasured("Two."), summaryOf("S."),
+      reply("after")]);
+    const { session, said, summaries } = await twoOffered(lead);
+    session.autoCompact = 700;
+    await session.send("now this");
+    expect(summaries).toEqual(["S."]);
+    await keptBoth(lead, said);
+  });
+
   it("says a failed /compact in the line, the conversation unchanged; a stop is the caller's to say", async () => {
     const refusal = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
     const stop = new AbortController();
@@ -7111,6 +7164,24 @@ describe("Session, the offer of a skill (release 10 plan, step 22b)", { timeout:
       expect(s.lead.offers).toEqual([]);
     }
   });
+
+  // The step's review: -p's session as cli.tsx makes it, with no `offers` given and the lesson ask on, so the turn's
+  // calls are recorded. The offer's request would start inside the turn's end, before send() returns (askOffer calls
+  // the lead at once, as the cases above read lead.offers straight after send), so none is missed by waiting too
+  // little.
+  it("sends nothing from a session made as -p's, no offers given, though its calls are recorded for the lesson ask",
+    async () => {
+      const bus = new Bus();
+      const asked: unknown[] = [];
+      const memory = { on: () => true, lesson: (ask: unknown) => void asked.push(ask) };
+      const lead = new OfferLead("a", fixedTurn());
+      const session = new Session({ lead, tools: [flaky()], system: "t", ctx: gate(), bus,
+        lessonAsk: { memory, room: "r", timeout: 1_000 } });
+      const said = offersOn(bus);
+      await session.send("go");
+      expect(asked).toHaveLength(1); // the lesson ask saw the fixed failure
+      expect([lead.offers, said]).toEqual([[], []]);
+    });
 
   it("stops the request at the session's end, an answer after it saying nothing", async () => {
     const s = offering([flaky()], fixedTurn());

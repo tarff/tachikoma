@@ -18262,6 +18262,73 @@ describe("App's offers of a skill", { timeout: 30_000 }, () => {
     expect(app.lastFrame()).not.toContain("This could be a skill");
   });
 
+  // The step's review: two offers, Esc, and an offer that comes while a permission question or /rewind's list is up.
+  const KEPT = { failed: { name: "read_file", input: {} }, error: "ENOENT", lessons: [] };
+  const asked = (reason: string) => `This could be a skill: ${reason}. Draft it? [y/n]`;
+
+  it("asks two offers one after the other, then runs what is typed", async () => {
+    const { app, bus } = await offering([reply("after both")]);
+    bus.emit("offer", { reason: "first reason", kept: KEPT, live: () => true });
+    bus.emit("offer", { reason: "second reason", kept: KEPT, live: () => true });
+    await until(app, asked("first reason"));
+    expect(app.lastFrame()).not.toContain(asked("second reason"));
+    await press(app, "n");
+    await until(app, asked("second reason"));
+    await press(app, "n");
+    await until(app, "This could be a skill: second reason. Draft it: no");
+    await type(app, "go");
+    await until(app, "after both");
+  });
+
+  it("takes Esc at the offer as a no, saying nothing more, and the next turn runs", async () => {
+    const { app, bus } = await offering([reply("next turn")]);
+    bus.emit("offer", { reason: "reading the right file", kept: KEPT, live: () => true });
+    await until(app, QUESTION);
+    await press(app, "\u001b");
+    await until(app, "This could be a skill: reading the right file. Draft it: no");
+    expect(app.lastFrame()).not.toContain(NOT_DRAFTED_YET);
+    await type(app, "go");
+    await until(app, "next turn");
+    expect(app.lastFrame()).not.toContain(QUESTION);
+  });
+
+  it("holds an offer that comes while a permission question is up until the turn ends, not only the question",
+    async () => {
+      let finish!: (t: Turn) => void;
+      const write = callTool("w1", "write_file", { path: "new.txt", content: "x" });
+      const { app, lead, ctx } = await offering([...fumbled(), write, new Promise<Turn>((r) => (finish = r))]);
+      await type(app, "one");
+      await until(app, "done");
+      await waitFor(() => lead.offers.length === 1);
+      await type(app, "two");
+      await until(app, `Allow write ${path.join(ctx.root, "new.txt")}? [y/n]`);
+      lead.offers[0]!.answer("reading the right file");
+      await tick();
+      expect(app.lastFrame()).not.toContain("This could be a skill");
+      await press(app, "y");
+      await waitFor(() => !app.lastFrame()!.includes("? [y/n]")); // the permission question answered
+      await tick();
+      expect(app.lastFrame()).not.toContain("This could be a skill"); // the turn still runs
+      finish(reply("written"));
+      await until(app, "written");
+      await until(app, QUESTION);
+    });
+
+  it("holds an offer that comes while /rewind's list is up until the list closes", async () => {
+    const { app, lead } = await offering(fumbled(), { save: true });
+    await type(app, "one");
+    await until(app, "done");
+    await waitFor(() => lead.offers.length === 1);
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    lead.offers[0]!.answer("reading the right file");
+    await tick();
+    expect(app.lastFrame()).not.toContain("This could be a skill");
+    await press(app, "\u001b"); // closes the list
+    await until(app, QUESTION);
+    expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+  });
+
   it("does not ask an offer whose conversation is gone by the time the window is free", async () => {
     const { app, bus } = await offering([]);
     const kept = { failed: { name: "read_file", input: {} }, error: "ENOENT", lessons: [] };
