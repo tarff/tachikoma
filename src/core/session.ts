@@ -313,6 +313,12 @@ export interface SessionOptions {
   // subagent's, its skill's `disallowed-tools` (step 17). None are offered, its MCP tools included, and a call to one is
   // refused, as with a skill's tools taken away for a turn (takeAway).
   takenAway?: readonly string[];
+  // The `skill` tool's list of skills (release 10 plan, step 12; Q6 (a)): the tool's spec for one request, its list cut
+  // for the lead's window and tokens per character, and the line saying the names alone are over the list's budget.
+  // Taken once as each request is put together (#offer). The lead's alone (tools/skill.ts, listed).
+  skills?: {
+    listed(window: number | null, tokens: (chars: number) => number | null): { spec: ToolSpec; over?: string };
+  };
 }
 
 // A call of the turn as the lesson ask sees it (step 26): the call's place in the record of calls, which a hook's
@@ -411,6 +417,11 @@ export class Session {
   // and every later one in the turn neither offer nor run. So every call of the reply that ran the skill runs untouched.
   readonly #awayNext = new Set<string>();
   readonly #away = new Set<string>();
+  // The `skill` tool's spec the request being made, or last made, offers, its list taken once for it, so its fit check,
+  // the request and the tools line saved all hold one list (release 10 plan, step 12); and whether the line saying the
+  // list is over its budget was said, once for the session's whole run (the user's answer at step 12).
+  #listed: ToolSpec | undefined;
+  #overSaid = false;
   // What each reply was made under, its request's system prompt and tools (types.ts, madeUnder), so each request sends
   // thinking only on the trailing run of replies made under its own (keepThinking); and the tools the transcript was last
   // saved under, so a request under others writes its tools line first, which a resume reads each reply's from (release
@@ -735,11 +746,11 @@ export class Session {
     this.#keptSize = undefined;
     try {
       if (!this.messages.length) return;
-      this.#offer();
       const lead = this.#lead;
       const now = await this.#window(lead, signal);
       const then = await this.#window(next, signal);
       if (now === undefined || then === undefined) return CANCELLED;
+      this.#offer(now); // the skill tool's list for the lead's window (release 10 plan, step 12)
       if (then === null || (now !== null && then >= now)) return;
       const over = await this.#over(lead, then, signal);
       if (over === undefined) return CANCELLED;
@@ -769,9 +780,9 @@ export class Session {
     if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
     this.#running = true;
     try {
-      this.#offer();
       const lead = this.#lead;
       const window = await this.#window(lead, signal);
+      this.#offer(window ?? null); // the skill tool's list for the lead's window (release 10 plan, step 12)
       const r = window === undefined ? { problem: CANCELLED } : await this.#shorten(lead, "between", window, signal, undefined, focus);
       const problem = r === "done" ? undefined : r === "unsaved" ? UNSAVED : r.problem;
       if (problem !== undefined && problem !== CANCELLED) this.#say(lead, cannot(problem));
@@ -971,11 +982,11 @@ export class Session {
       const [part, kept] = side === "from" ? [split.from, split.before] : [split.before, plain];
       const made = madeUnder(this.system, read.tools);
       const under = (m: Message) => (m.role === "assistant" ? made : undefined);
-      this.#offer();
       const lead = this.#lead;
-      const tools = this.#specs();
       const window = await this.#window(lead, signal);
       if (window === undefined) return { problem: CANCELLED, through };
+      this.#offer(window); // the skill tool's list for the lead's window (release 10 plan, step 12)
+      const tools = this.#specs();
       for (const f of this.onShorten) f();
       const { bus, hooks } = this.opts;
       // Its plain text joins the summary's instructions, as at /compact (the step's review, the user's choice).
@@ -1224,8 +1235,9 @@ export class Session {
       // wait before that subagent's request would make it miss.
       const window = lead.contextWindow ? await this.#window(lead, signal) : null;
       if (window === undefined) return; // stopped
-      // This request's MCP tools, which its size check, any shortening for it, a fallback's answer and its calls share.
-      this.#offer();
+      // This request's MCP tools, which its size check, any shortening for it, a fallback's answer and its calls share,
+      // and the skill tool's list (release 10 plan, step 12).
+      this.#offer(window);
       // The check before the request, against the window and the /autocompact size; with neither known there is none, and
       // the "too long" answer is the safety net (design, "When to shorten").
       const limit = Math.min(window ?? Infinity, (autoFailed ? null : this.autoCompact) ?? Infinity);
@@ -1585,7 +1597,10 @@ export class Session {
   // and 37), leaving out those taken away (release 10 plan, step 11).
   #specs(): ToolSpec[] {
     const own = this.opts.tools.filter((t) => !this.#gone(t.spec.name));
-    return [...own.map((t) => t.spec), ...(this.#search ? [this.#search.spec] : []), ...this.#offered.map((o) => o.spec)];
+    // The skill tool's with the list this request took (#offer).
+    const listed = this.#listed;
+    const specs = own.map((t) => (listed && t.spec.name === listed.name ? listed : t.spec));
+    return [...specs, ...(this.#search ? [this.#search.spec] : []), ...this.#offered.map((o) => o.spec)];
   }
 
   // The history as a request under `tools` sends it: Anthropic's thinking only on the trailing run of replies made under
@@ -1596,13 +1611,23 @@ export class Session {
   }
 
   // The MCP tools for the request about to be made, taken once for it (choice 9). The tools a skill took away since the
-  // last request join those in force now, and none taken away is offered (release 10 plan, step 11).
-  #offer(): void {
+  // last request join those in force now, and none taken away is offered (release 10 plan, step 11). The `skill` tool's
+  // list is taken once for it too, for `window`, the lead's, by the lead's tokens per character: none before the lead's
+  // first reply in this conversation, so that request sends the list whole (release 10 plan, step 12; the user's
+  // answer).
+  #offer(window: number | null): void {
     for (const name of this.#awayNext) this.#away.add(name);
     this.#awayNext.clear();
     const offer = this.opts.mcp?.offer();
     this.#offered = (offer?.defined ?? []).filter((o) => !this.#gone(o.spec.name));
     this.#search = offer?.search && !this.#gone(offer.search.spec.name) ? offer.search : undefined;
+    const lead = this.#lead;
+    const listed = this.opts.skills?.listed(window, (chars) => this.#sizes.estimate(lead.id, chars));
+    this.#listed = listed?.spec;
+    if (listed?.over !== undefined && !this.#overSaid) {
+      this.#overSaid = true;
+      this.opts.bus.emit("note", listed.over);
+    }
   }
 
   // A skill's `disallowed-tools`, by their Tachikoma names, taken away from the next request of this turn on (release 10

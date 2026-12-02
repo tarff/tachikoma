@@ -1,0 +1,62 @@
+import { z } from "zod";
+import type { ToolSpec } from "../core/types.js";
+import { type Invoking, invoke } from "../skills/invoke.js";
+import { listing } from "../skills/listing.js";
+import type { Registry } from "../skills/registry.js";
+import { defineTool, type Tool } from "./tool.js";
+
+// The `skill` tool (release 10 plan, step 12): the model runs a skill with it, by the skill's name and its arguments,
+// the input Claude Code's Skill tool takes (the user's answer to step 1, item 15). Its description holds the list of
+// skills the model may use (Q6 (a)), cut per request by the session (listed). The lead's alone: subagents never get it.
+
+const DESCRIPTION =
+  "Run a skill: instructions for one kind of task, returned for you to follow. When one of the skills below fits the " +
+  "task, call this before you start, with the skill's name, and in args anything the skill should be given.\n\n" +
+  "Skills:\n";
+
+// `uses`: each skill's uses in this session, by listed name, which the call counts and the list drops descriptions by
+// (Q7 (a)); `active`: the `paths` skills switched on (step 14). `context`: what the shared path needs from the launch,
+// read at each call, the session's own gate among it. `takeAway`: the tools the skill's `disallowed-tools` take away,
+// for the rest of the turn (step 11); `note`: a line for the user.
+export interface SkillToolOptions {
+  registry: Pick<Registry, "model" | "lookup">;
+  uses: Map<string, number>;
+  active: ReadonlySet<string>;
+  context: () => Omit<Invoking, "skill" | "args" | "invokedBy" | "signal">;
+  takeAway: (names: readonly string[]) => void;
+  note: (line: string) => void;
+}
+
+// `listed`: the tool's spec for one request, its list cut for the lead's window and tokens per character (listing.ts),
+// with the line to show when the names alone are over the list's budget. `spec` is the list whole, as it is when no
+// size is known yet, at the launch's start line.
+export interface SkillTool extends Tool {
+  listed(window: number | null, tokens: (chars: number) => number | null): { spec: ToolSpec; over?: string };
+}
+
+export function skillTool(o: SkillToolOptions): SkillTool {
+  const tool = defineTool(
+    "skill",
+    DESCRIPTION,
+    z.object({ skill: z.string().min(1), args: z.string().optional() }),
+    async ({ skill: name, args }, ctx) => {
+      const skill = o.registry.lookup(name);
+      // Only a skill on the model's list: none with disable-model-invocation, nor a `paths` skill not yet switched on.
+      if (!skill || skill.disableModelInvocation || (skill.paths.length > 0 && !o.active.has(skill.name))) {
+        throw new Error(`Unknown skill: ${name}`);
+      }
+      const signal = ctx.signal && { signal: ctx.signal };
+      const r = await invoke({ ...o.context(), skill, args: args ?? "", invokedBy: "claude", ...signal });
+      if ("refused" in r) throw new Error(r.refused);
+      o.uses.set(skill.name, (o.uses.get(skill.name) ?? 0) + 1);
+      for (const line of r.notes) o.note(line);
+      o.takeAway(r.taken);
+      return r.text;
+    },
+  );
+  const listed = (window: number | null, tokens: (chars: number) => number | null) => {
+    const l = listing({ registry: o.registry, window, tokens, uses: o.uses, active: o.active });
+    return { spec: { ...tool.spec, description: DESCRIPTION + l.text }, ...(l.over !== undefined && { over: l.over }) };
+  };
+  return { ...tool, spec: listed(null, () => null).spec, listed };
+}

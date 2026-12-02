@@ -27,9 +27,10 @@ import {
   type Provider,
   sentAll,
   type Setup,
+  type ToolSpec,
   type Turn,
 } from "../../src/core/types.js";
-import { type Executor, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
+import { type ExecResult, type Executor, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Unknown } from "../../src/exec/workspace.js";
 import { type Event, type Hook, readHooks } from "../../src/hooks/config.js";
@@ -39,10 +40,13 @@ import type { Offered } from "../../src/mcp/servers.js";
 import type { McpTools } from "../../src/mcp/tools.js";
 import { fitted, LIMITS } from "../../src/providers/pictures.js";
 import { judgeOf } from "../../src/safety/judge.js";
-import { shellTools } from "../../src/tools/commands.js";
+import { type Skill, skillFrom } from "../../src/skills/load.js";
+import { DEFAULT_TIMEOUT, shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool, readFileTool, writeFileTool } from "../../src/tools/files.js";
+import { SUBAGENT_TOOLS } from "../../src/tools/index.js";
 import { shellText } from "../../src/tools/shell.js";
+import { skillTool } from "../../src/tools/skill.js";
 import { defineTool, type Tool, type ToolContext } from "../../src/tools/tool.js";
 import { screen, withoutTrailingRows } from "../../src/tui/describe.js";
 import { Pictures } from "../../src/tui/pictures.js";
@@ -7984,5 +7988,193 @@ describe("Session, tools a skill takes away", () => {
     expect(lead.offered).toEqual(Array(4).fill(["boom", "tool_search", "mcp__other__x"]));
     expect(outputs(session.messages[2]!)).toEqual([forSession("echo")]);
     expect(outputs(session.messages[6]!)).toEqual([forSession("mcp__docs__lookup"), "found"]);
+  });
+});
+
+// Release 10 plan, step 12: the `skill` tool, its list of skills in its description, taken once for each request (Q6
+// (a)), whole until the lead's tokens per character are known (the user's answer at step 12).
+describe("Session, the skill tool", () => {
+  const skillOf = (name: string, front = ""): Skill => {
+    const text = `---\nname: ${name}\ndescription: does ${name}\n${front}---\n${name} $ARGUMENTS: !\`echo ${name}\`\n`;
+    return skillFrom(text, `/skills/${name}`, "userSettings").skill!;
+  };
+  // Each request's tools, beside the scripted replies.
+  class Offers extends FakeProvider {
+    readonly tools: ToolSpec[][] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.tools.push(structuredClone(req.tools));
+      return super.complete(req);
+    }
+  }
+  const described = (tools: ToolSpec[]) => tools.find((t) => t.name === "skill")?.description;
+  const outputs = (m: Message) => m.parts.map((p) => (p.type === "tool_result" ? p.output : ""));
+  // The tool as the launch makes it, over `list`, each command ending at once with `out of <command>`, every command
+  // allowed; its tools taken away by the session `of` gives.
+  function toolOf(list: Skill[], of: () => Session) {
+    const active = new Set<string>();
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("not used")),
+      start: (handed) => {
+        const stdout = `out of ${handed.replace(/^exec 2>&1\n/, "")}\n`;
+        return standInRun(Promise.resolve<ExecResult>({ code: 0, signal: null, stdout, stderr: "" }));
+      },
+    };
+    const tool = skillTool({
+      registry: {
+        model: () => list.filter((s) => !s.disableModelInvocation),
+        lookup: (n) => list.find((s) => s.name === n),
+      },
+      uses: new Map(),
+      active,
+      context: () => ({
+        sessionId: of().id,
+        projectDir: "/work",
+        effort: "",
+        gate: new PermissionGate("project", async () => true),
+        executor,
+        cwd: "/work",
+        where: "host",
+        timeout: DEFAULT_TIMEOUT,
+        platform: "linux",
+        gitBash: () => null,
+      }),
+      takeAway: (names) => of().takeAway(names),
+      note: () => {},
+    });
+    return { tool, active };
+  }
+  const startLine = (id: string, tools: ToolSpec[]): Omit<Extract<Line, { t: "start" }>, "at"> => ({
+    t: "start", v: 1, id, project: "C:\\a project", lead: "fake:a", version: "0.8.0", print: false, system: "t", tools,
+  });
+  // The list each start and tools line saved, in order.
+  const savedLists = (file: string) =>
+    readFileSync(file, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Line)
+      .flatMap((l) => (l.t === "start" || l.t === "tools" ? [described(l.tools)] : []));
+
+  it("sends the list in its description, runs the skill called and takes its tools from the next request", async () => {
+    let session!: Session;
+    const { tool } = toolOf([skillOf("alpha", 'disallowed-tools: ["Write"]\n')], () => session);
+    const lead = new Offers("a", [
+      callTool("c1", "skill", { skill: "alpha", args: "now" }),
+      callTool("c2", "write_file", { path: "a.txt", content: "x" }),
+      reply("done"),
+    ]);
+    const ctx = await tempContext();
+    session = new Session({ lead, tools: [tool, writeFileTool, echo], system: "t", ctx, bus: new Bus(), skills: tool });
+    await session.send("go");
+    expect(described(lead.tools[0]!)).toContain("\n\nSkills:\n- alpha: does alpha");
+    expect(outputs(session.messages[2]!)).toEqual(["alpha now: out of echo alpha\n"]);
+    const names = lead.tools.map((t) => t.map((s) => s.name));
+    expect(names).toEqual([["skill", "write_file", "echo"], ["skill", "echo"], ["skill", "echo"]]);
+    expect(outputs(session.messages[4]!)).toEqual(["Tool write_file is not available for the rest of this turn."]);
+  });
+
+  it("takes the list once a request: fit check, request and tools line agree as a skill switches on", async () => {
+    let session!: Session;
+    const { tool, active } = toolOf([skillOf("alpha"), skillOf("lazy", "paths: src/**\n")], () => session);
+    const counted: (string | undefined)[] = [];
+    const lead = Object.assign(new Offers("a", [callTool("c1", "echo", { text: "x" }), reply("done")]), {
+      contextWindow: async () => 1_000_000,
+      // The fit check's exact count, while there is no ratio yet: the `paths` skill switches on during it.
+      countTokens: async (req: CompletionRequest) => {
+        counted.push(described(req.tools));
+        active.add("lazy");
+        return 1;
+      },
+    });
+    const dir = tempDir("tachi-skill-");
+    const file = path.join(dir, "s1.jsonl");
+    const transcript = new Transcript(file, path.join(dir, "s1", "pictures"));
+    // The launch's start line holds the tools as made, the list whole (cli.tsx), which the first request's matches.
+    transcript.write(startLine("s1", [tool.spec, echo.spec]));
+    const ctx = await tempContext();
+    session = new Session({ lead, tools: [tool, echo], system: "t", ctx, bus: new Bus(), skills: tool, transcript });
+    await session.send("go");
+    const [first, second] = lead.tools.map(described);
+    expect(first).not.toContain("lazy");
+    expect(counted).toEqual([first]);
+    expect(second).toContain("- alpha: does alpha\n- lazy: does lazy");
+    expect(savedLists(file)).toEqual([first, second]);
+  });
+
+  it("takes the list for the lead's window and tokens per character, none before a reply; says over once", async () => {
+    const seen: [number | null, number | null][] = [];
+    const notes: string[] = [];
+    const stand = defineTool("skill", "Runs a skill", z.object({ skill: z.string() }), async () => "text");
+    const skills = {
+      listed: (window: number | null, tokens: (chars: number) => number | null) => {
+        seen.push([window, tokens(1000)]);
+        return { spec: { ...stand.spec, description: `list ${seen.length}` }, over: "the list is over" };
+      },
+    };
+    const turns = [callTool("c1", "echo", { text: "x" }), reply("done"), reply("again")];
+    const lead = Object.assign(new Offers("a", turns), { contextWindow: async () => 5_000 });
+    const bus = new Bus();
+    bus.on("note", (line) => notes.push(line));
+    const session = new Session({ lead, tools: [stand, echo], system: "t", ctx: await tempContext(), bus, skills });
+    await session.send("go");
+    session.load({ id: "c", messages: [], system: "t", prompts: [], calls: [], nextPicture: 1, nextTask: 1 });
+    await session.send("more");
+    expect(lead.tools.map(described)).toEqual(["list 1", "list 2", "list 3"]);
+    expect(seen.map(([window, tokens]) => [window, tokens === null ? null : "known"])).toEqual([
+      [5_000, null],
+      [5_000, "known"],
+      [5_000, null], // a loaded conversation starts afresh (fit.ts, Sizes)
+    ]);
+    expect(notes).toEqual(["the list is over"]);
+  });
+
+  it("gives a subagent no skill tool", async () => {
+    let session!: Session;
+    const { tool } = toolOf([skillOf("alpha")], () => session);
+    const worker = new Offers("w", [reply("found")]);
+    const ctx = await tempContext();
+    // As the launch makes them: SUBAGENT_TOOLS, and no `skills` (cli.tsx).
+    const tasks = new Tasks({
+      bus: new Bus(), max: 8, worker: () => worker, system: "sub", tools: SUBAGENT_TOOLS, ctx,
+    });
+    const lead = new Offers("a", [callTool("c1", "delegate", { description: "look", task: "find x" }), reply("done")]);
+    const tools = [tool, delegateTool(tasks, { headless: false })];
+    session = new Session({ lead, tools, system: "t", ctx, bus: new Bus(), skills: tool });
+    await session.send("go");
+    expect(lead.tools[0]!.map((t) => t.name)).toEqual(["skill", "delegate"]);
+    expect(worker.tools[0]!.map((t) => t.name)).toEqual(["read_file", "find_files", "search_files"]);
+  });
+
+  it("loads a session saved with one list, resumed with another, writing one tools line for it", async () => {
+    const dir = tempDir("tachi-skill-");
+    const file = path.join(dir, "s1.jsonl");
+    const pictures = path.join(dir, "s1", "pictures");
+    let session!: Session;
+    const before = toolOf([skillOf("alpha")], () => session).tool;
+    // The launch's start line holds the tools as made, the list whole (cli.tsx).
+    const saved = new Transcript(file, pictures);
+    saved.write(startLine("s1", [before.spec, echo.spec]));
+    const first = new FakeProvider("a", [reply("hi")]);
+    const ctx = await tempContext();
+    const opts = { tools: [before, echo], system: "t", ctx, bus: new Bus(), skills: before, transcript: saved };
+    session = new Session({ lead: first, ...opts });
+    await session.send("go");
+    const was = before.spec.description;
+    expect(savedLists(file)).toEqual([was]);
+
+    // A new launch, a skill added since.
+    const after = toolOf([skillOf("alpha"), skillOf("beta")], () => session).tool;
+    const lead = new Offers("a", [reply("again")]);
+    const again = await tempContext();
+    session = new Session({ lead, tools: [after, echo], system: "t", ctx: again, bus: new Bus(), skills: after });
+    const r = readTranscript(file, pictures);
+    if ("problem" in r) throw new Error(r.problem);
+    const transcript = new Transcript(file, pictures);
+    const { messages, system, prompts, calls, nextPicture, nextTask, tools } = r;
+    session.load({ id: r.start.id, messages, system, transcript, prompts, calls, nextPicture, nextTask, tools });
+    await session.send("more");
+    const sent = described(lead.tools[0]!);
+    expect(sent).toContain("- alpha: does alpha\n- beta: does beta");
+    expect(savedLists(file)).toEqual([was, sent]);
+    expect(session.messages.map((m) => texts(m))).toEqual([["go"], ["hi"], ["more"], ["again"]]);
   });
 });

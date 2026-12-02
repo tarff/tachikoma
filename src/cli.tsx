@@ -96,13 +96,15 @@ import { judgeOf } from "./safety/judge.js";
 import { NO_RULES } from "./safety/rules.js";
 import { shellOf } from "./safety/split.js";
 import { hooksOf, loadSettings, SETTINGS, shownFile } from "./settings.js";
-import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "./tools/commands.js";
+import { Registry } from "./skills/registry.js";
+import { DEFAULT_TIMEOUT, HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "./tools/commands.js";
 import { delegateTool } from "./tools/delegate.js";
 import { editFileTool } from "./tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS } from "./tools/index.js";
 import { memoryTools } from "./tools/memory.js";
+import { skillTool } from "./tools/skill.js";
 import { todoTool } from "./tools/todo.js";
-import { MEMORY_WORDS, NOT_GONE } from "./tui/app/constants.js";
+import { MEMORY_WORDS, NAMES, NOT_GONE } from "./tui/app/constants.js";
 import { Clipboard, runTool, systemTool } from "./tui/clipboard.js";
 import { asBlock } from "./tui/describe.js";
 import { historyFile } from "./tui/history.js";
@@ -794,10 +796,34 @@ const tasks = new Tasks({
 // bash, whatever the host. The shell tool keeps its place after edit_file, so the order the model sees is as before,
 // shell_output and stop_task just after it (background commands plan, Tasks 5 and 6).
 const commandTools = shellTools(tasks, { shell: box ? "bash" : shellFor().name, headless: !interactive });
+// The one registry of skills, made once at the launch with the real home and the host's project folder (release 10
+// plan, steps 5 and 12), and the lead's `skill` tool over it: a skill's commands are asked about through the session's
+// own gate and run where the shell tool runs, and the tools its `disallowed-tools` take away go for the rest of the
+// turn.
+const registry = await Registry.open({ home: os.homedir(), root, commands: NAMES });
+const skill = skillTool({
+  registry,
+  uses: new Map(),
+  active: new Set(),
+  context: () => ({
+    sessionId: session.id,
+    projectDir: where.root,
+    effort: session.lead.effort ?? "",
+    gate,
+    hooks,
+    executor,
+    cwd: where.root,
+    where: box ? "box" : "host",
+    timeout: DEFAULT_TIMEOUT,
+  }),
+  takeAway: (names) => session.takeAway(names),
+  note: (line) => bus.emit("note", line),
+});
 const tools = [
   ...TOOLS.flatMap((t) => (t === editFileTool ? [t, ...commandTools] : [t])),
   todoTool((items) => bus.emit("todo", items)),
   delegateTool(tasks, { headless: !interactive }),
+  skill,
   ...(remembering ? [remembering.search, remembering.save, remembering.lesson] : []), // last, on at the launch (Q1)
 ];
 // The session's transcript (release 8a plan, Task 6): a new one's start line, with -p marked so, or the saved session
@@ -872,6 +898,7 @@ const { session, pictures } = leadSession({
   ),
   ctx: { root: where.root, executor, workspace, gate },
   bus,
+  skills: skill, // the skill tool's list, taken for each request (release 10 plan, step 12)
   inbox: () => [...windowSessions.lost(), ...tasks.take()],
   ask: (...a) => ask(...a), // read at each call, as the gate's: the App binds its own once it starts
   tasks,

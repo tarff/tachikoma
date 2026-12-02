@@ -6,7 +6,15 @@ import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import type { Event, Hook } from "../../src/hooks/config.js";
 import type { Run } from "../../src/hooks/hooks.js";
 import type { Ran } from "../../src/hooks/run.js";
-import { callLines, lastTurn, describe as lines, previewStyles, screen, withoutTrailingRows } from "../../src/tui/describe.js";
+import {
+  callLines,
+  lastTurn,
+  describe as lines,
+  previewStyles,
+  screen,
+  target,
+  withoutTrailingRows,
+} from "../../src/tui/describe.js";
 import { palette } from "../../src/tui/theme.js";
 import { textWidth } from "../../src/tui/view.js";
 
@@ -532,5 +540,13 @@ describe("callLines", () => {
     const result = shellResult("", "out");
     expect(record("read_file", { path: "log.txt" }, result)).toBe(`● read_file\n  path: log.txt\n  ⎿ ${result}`);
     expect(record("mcp__s__shell", {}, result)).toBe(`● s shell\n  ⎿ ${result}`);
+  });
+});
+
+// Release 10 plan, step 12: a skill call's row names the skill, as a delegate call's names its description.
+describe("target", () => {
+  it("gives a skill call's skill name, and a delegate call's description", () => {
+    expect(target("skill", { skill: "brainstorming", args: "a new page" })).toBe("brainstorming");
+    expect(target("delegate", { description: "find x", task: "find where x is set" })).toBe("find x");
   });
 });
