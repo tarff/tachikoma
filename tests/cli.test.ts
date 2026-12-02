@@ -1235,6 +1235,60 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     expect(readdirSync(dir).filter((n) => n.endsWith(".jsonl"))).toEqual([file]);
   });
 
+  // Release 10 plan, step 20's review (the user's addition): -p says the approved line when a shortening leaves the
+  // using-superpowers text out, on its error output and as a --json note. A fresh -p run's first message holds the
+  // text, so a shortening in its turn keeps it already; a -p -r run's does not. Only an Anthropic lead knows its window
+  // at a stand-in's address (providers/openai.ts gives none there), so the stand-in speaks Anthropic's API: the window
+  // (50,000), token counts (100,000 for a request holding the saved history or the text, 10 otherwise, so the resumed
+  // request is shortened and the shortened one fits without the text) and streamed replies. Test-only numbers.
+  it.each([false, true])("with -p -r, says a shortening left the superpowers text out (json: %s)", async (json) => {
+    const LINE =
+      "The using-superpowers skill's text was left out: with it, the shortened conversation would not fit the " +
+      "model's window.";
+    const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+    const model = "claude-stand-in";
+    const streamed = (text: string) => [
+      event("message_start", {
+        message: { id: "m", type: "message", role: "assistant", model, content: [], stop_reason: null, usage },
+      }),
+      event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+      event("content_block_delta", { index: 0, delta: { type: "text_delta", text } }),
+      event("content_block_stop", { index: 0 }),
+      event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
+      event("message_stop", {}),
+    ].join("");
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        const json = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o));
+        const at = req.url ?? "";
+        if (at.startsWith("/v1/models/")) return json({ type: "model", id: model, max_input_tokens: 50_000 });
+        if (at.startsWith("/v1/messages/count_tokens")) {
+          return json({ input_tokens: /HISTORY-MARK|You have superpowers/.test(body) ? 100_000 : 10 });
+        }
+        const text = body.includes("Summarise this conversation") ? "The user sent a long history." : "done";
+        res.writeHead(200, { "content-type": "text/event-stream" }).end(streamed(text));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const { proj, data, dir } = place();
+    const lead = `anthropic:${model}`;
+    write(dir, "long", [start("long", lead), message("user", "HISTORY-MARK"), message("assistant", "one")]);
+    const env = { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url };
+    const r = await tachiLater("--lead", lead, "-p", "next", "-r", "long", ...(json ? ["--json"] : []), env);
+    expect(r.code).toBe(0);
+    if (json) expect(r.stdout.split("\n")).toContain(JSON.stringify({ event: "note", data: LINE }));
+    else expect([r.stderr, r.stdout]).toEqual([`Resumed: HISTORY-MARK.\nnote: ${LINE}\n`, "done\n"]);
+  });
+
   // These stop before any session is written, so none makes a folder private.
   it("says when there is nothing to continue or resume, or no such session, and that -r alone needs a terminal", () => {
     const { proj, data } = place();
