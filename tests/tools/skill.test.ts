@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { Declined, PermissionGate } from "../../src/core/permissions.js";
 import type { ExecResult, Executor } from "../../src/exec/executor.js";
@@ -6,7 +8,7 @@ import type { Hooks } from "../../src/hooks/hooks.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
 import { DEFAULT_TIMEOUT } from "../../src/tools/commands.js";
 import { skillTool } from "../../src/tools/skill.js";
-import { standInRun, tempContext } from "../helpers.js";
+import { standInRun, tempContext, tempDir } from "../helpers.js";
 
 // The `skill` tool (release 10 plan, step 12; Q6 (a)): its description holds the list of skills the model may use
 // (step 8), and a call runs a listed skill through the shared path (skills/invoke.ts) with invoked_by "claude".
@@ -19,7 +21,9 @@ const skillOf = (name: string, front = ""): Skill => {
 // The tool's own words, before the list.
 const HEAD =
   "Run a skill: instructions for one kind of task, returned for you to follow. When one of the skills below fits the " +
-  "task, call this before you start, with the skill's name, and in args anything the skill should be given.\n\n" +
+  "task, call this before you start, with the skill's name, and in args anything the skill should be given. To read " +
+  "a file that a skill's text names, call this with the skill's name and in file the file's path inside the skill's " +
+  "folder; that returns the file and does not run the skill.\n\n" +
   "Skills:\n";
 const OVER =
   "The skills list is over its budget of 1% of the model's context window even with every description left out, so " +
@@ -145,5 +149,21 @@ describe("skill tool", () => {
     await expect(failed).rejects.not.toBeInstanceOf(Declined);
     expect([s.ran, s.notes]).toEqual([["echo two"], ["Not run in /pair: echo one (blocked by hook: nope)"]]);
     expect([[...s.uses], s.taken]).toEqual([[], []]);
+  });
+
+  // Step 13 (Q5 part 1 (a)): one of a skill's own files, which Tachikoma reads itself (skills/files.ts).
+  it("reads one of a listed skill's files with file, running nothing and counting no use", async () => {
+    const folder = path.join(tempDir("tachi-skilltool-"), "alpha");
+    await mkdir(folder);
+    await writeFile(path.join(folder, "ref.md"), "the reference");
+    const alpha = skillFrom("---\nname: alpha\ndescription: does alpha\n---\n!`echo alpha`\n", folder, "userSettings");
+    const s = setup([alpha.skill!, skillOf("hidden", "disable-model-invocation: true\n")]);
+    const ctx = await tempContext();
+    expect(await s.tool.run({ skill: "alpha", file: "ref.md" }, ctx)).toBe("the reference");
+    const missing = s.tool.run({ skill: "alpha", file: "nope.md" }, ctx);
+    await expect(missing).rejects.toThrow("The skill alpha has no file nope.md.");
+    await expect(missing).rejects.not.toBeInstanceOf(Declined);
+    await expect(s.tool.run({ skill: "hidden", file: "ref.md" }, ctx)).rejects.toThrow("Unknown skill: hidden");
+    expect([s.ran, [...s.uses], s.taken, s.notes]).toEqual([[], [], [], []]);
   });
 });

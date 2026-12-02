@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { Declined } from "../core/permissions.js";
 import type { ToolSpec } from "../core/types.js";
+import { skillFile } from "../skills/files.js";
 import { type Invoking, invoke } from "../skills/invoke.js";
 import { listing } from "../skills/listing.js";
 import type { Registry } from "../skills/registry.js";
@@ -12,7 +13,9 @@ import { defineTool, type Tool } from "./tool.js";
 
 const DESCRIPTION =
   "Run a skill: instructions for one kind of task, returned for you to follow. When one of the skills below fits the " +
-  "task, call this before you start, with the skill's name, and in args anything the skill should be given.\n\n" +
+  "task, call this before you start, with the skill's name, and in args anything the skill should be given. To read " +
+  "a file that a skill's text names, call this with the skill's name and in file the file's path inside the skill's " +
+  "folder; that returns the file and does not run the skill.\n\n" +
   "Skills:\n";
 
 // `uses`: each skill's uses in this session, by listed name, which the call counts and the list drops descriptions by
@@ -39,12 +42,18 @@ export function skillTool(o: SkillToolOptions): SkillTool {
   const tool = defineTool(
     "skill",
     DESCRIPTION,
-    z.object({ skill: z.string().min(1), args: z.string().optional() }),
-    async ({ skill: name, args }, ctx) => {
+    z.object({ skill: z.string().min(1), args: z.string().optional(), file: z.string().min(1).optional() }),
+    async ({ skill: name, args, file }, ctx) => {
       const skill = o.registry.lookup(name);
       // Only a skill on the model's list: none with disable-model-invocation, nor a `paths` skill not yet switched on.
       if (!skill || skill.disableModelInvocation || (skill.paths.length > 0 && !o.active.has(skill.name))) {
         throw new Error(`Unknown skill: ${name}`);
+      }
+      // One of the skill's own files, read by Tachikoma (step 13): the skill does not run, and no use is counted.
+      if (file !== undefined) {
+        const f = await skillFile(skill, file);
+        if ("refused" in f) throw new Error(f.refused);
+        return f.text;
       }
       const signal = ctx.signal && { signal: ctx.signal };
       const r = await invoke({ ...o.context(), skill, args: args ?? "", invokedBy: "claude", ...signal });
