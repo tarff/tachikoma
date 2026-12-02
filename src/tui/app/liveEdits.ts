@@ -207,6 +207,8 @@ export const liveEdits = (ui: UI, fns: Fns) => {
       // As at launch (cli.tsx, makeProvider), the fallback and the subagents' worker take it too.
       ui.session.fallback?.setEffort?.(now.effort);
       ui.tasks.worker.setEffort?.(now.effort);
+      // And a skill's turn on an Anthropic model whose skill named no effort (release 10 plan, step 16's review).
+      ui.session.effortChanged(now.effort);
       line(now.effort ?? "the model's default");
     } else if (key === "fallback") {
       const p = model(now.fallback);

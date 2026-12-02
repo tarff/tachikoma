@@ -8629,7 +8629,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     class Model extends FakeProvider {
       effort: Effort | undefined;
       readonly windows: number[] = [];
-      constructor(id: string, turns: Turn[], effort?: Effort) {
+      constructor(id: string, turns: (Turn | Error)[], effort?: Effort) {
         super("", turns);
         (this as { id: string }).id = id;
         this.effort = effort;
@@ -8775,6 +8775,48 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       await s.typed("/alpha now", front("model: other:x\n"), "now", async (question) => (asked.push(question), true));
       expect([asked, x.seen.length, rescue.seen.length, s.lead.seen.length]).toEqual([[QUESTION], 1, 1, 0]);
       expect(s.session.messages.at(-1)!.lead).toBe("third:c");
+    });
+
+    // Review round 1 (the user's rule): a live effort change during a skill's turn on an Anthropic model reaches that
+    // model from its next request when the skill named no effort of its own; a skill's own effort holds for its turn.
+    // The lead takes the change either way.
+    class Sending extends Model {
+      readonly sent: (Effort | undefined)[] = [];
+      first?: () => void; // called once, while the first request is out
+      override async complete(req: CompletionRequest): Promise<Turn> {
+        this.sent.push(this.effort);
+        const first = this.first;
+        this.first = undefined;
+        first?.();
+        return super.complete(req);
+      }
+    }
+    it.each([
+      ["names no effort, takes a live change from its next request", "", ["low", "max"]],
+      ["names its own effort, keeps it for its turn", "effort: high\n", ["high", "high"]],
+    ] as const)("has a turn on an Anthropic model whose skill %s, the lead taking the change either way",
+      async (_name, effort, sent) => {
+        const opus = "anthropic:claude-opus-5-5";
+        const sonnet = "anthropic:claude-sonnet-5-5";
+        const own = new Model(opus, [], "low");
+        const turn = new Sending(sonnet, [callTool("c1", "echo", { text: "hi" }), reply("done")]);
+        const s = await setup({ turns: [], lead: own, make: maker({ [sonnet]: turn }).make });
+        // As the window's settings watch makes a live change (liveEdits.ts): the lead's, then the turn's.
+        turn.first = () => {
+          own.setEffort("max");
+          s.session.effortChanged("max");
+        };
+        await s.typed("/alpha now", front(`model: sonnet\n${effort}`), "now");
+        expect([turn.sent, own.effort]).toEqual([sent, "max"]);
+      });
+
+    // Review round 1: an error row written during a skill's turn names the turn's model as its lead.
+    it("names the turn's model as the lead of an error row written during the turn", async () => {
+      const b = new Model("fake:b", [new Error("down")]);
+      const s = await setup({ turns: [reply("from a")], make: maker({ "fake:b": b }).make });
+      const errors = collectErrors(s.bus);
+      await s.typed("/alpha now", front("model: fake:b\n"), "now");
+      expect(errors.map((e) => [e.attempted, e.lead])).toEqual([["request to fake:b", "fake:b"]]);
     });
   });
 });

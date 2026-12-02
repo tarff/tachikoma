@@ -20,9 +20,10 @@ export type Invoking = Omit<Expanding, "skill"> & {
 // take away for the turn; and the lines for the user, the commands' `Not run` and `Ran anyway` lines, then those about
 // its `disallowed-tools`. Or the one line that says why the skill did not run, with the lines gathered before it
 // stopped, and `declined` when it was refused rather than failed (commands.ts, Expanded). `model`: the model a skill
-// the user typed runs its turn on, none for the lead as it is (step 16).
+// the user typed runs its turn on, none for the lead as it is (step 16), and `followsEffort` when a live effort change
+// reaches it too (models.ts).
 export type Invoked =
-  | { text: string; taken: string[]; notes: string[]; model?: Provider }
+  | { text: string; taken: string[]; notes: string[]; model?: Provider; followsEffort?: true }
   | { refused: string; notes?: string[]; declined?: true };
 
 const LATER = "(built in a later step)";
@@ -45,6 +46,7 @@ export async function invoke(i: Invoking): Promise<Invoked> {
     return { ...r, ...(notes.length && { notes }) };
   }
   const taken = toolsTaken(i.skill.name, i.skill.disallowedTools);
-  const model = chosen.model && { model: chosen.model };
+  const follows = chosen.followsEffort && { followsEffort: true as const };
+  const model = chosen.model && { model: chosen.model, ...follows };
   return { text: r.text, taken: taken.names, notes: [...chosen.notes, ...r.notes, ...taken.lines], ...model };
 }

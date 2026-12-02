@@ -15,6 +15,7 @@ import { askLesson, lessonRequest, pairOf } from "../memory/lessons.js";
 import type { Memory } from "../memory/memory.js";
 import { LESSONS } from "../memory/paths.js";
 import type { Turn as SavedTurn } from "../memory/saver.js";
+import type { Effort } from "../providers/anthropic.js";
 import type { Cache } from "../providers/pictures.js";
 import { canonicalName, type LastReply } from "../providers/switching.js";
 import type { Invoked } from "../skills/invoke.js";
@@ -413,6 +414,9 @@ export class Session {
   // The model a typed skill runs its turn on, for that turn alone, the lead never changed (release 10 plan, step 16; Q9
   // (a)): everything in the turn that reads the lead reads it, and none is written to the transcript.
   #turnModel: Provider | undefined;
+  // Whether a live effort change reaches #turnModel too: an Anthropic model whose skill named no effort of its own
+  // (step 16's review, the user's rule).
+  #turnFollows = false;
   #fallback: Provider | undefined;
   #running = false;
   // Shrunk copies of the conversation's pictures, kept for the session; each request, to the lead or the fallback,
@@ -538,6 +542,12 @@ export class Session {
 
   get lead(): Provider {
     return this.#lead;
+  }
+
+  // The model leading now: a typed skill's for its turn (step 16), the lead's otherwise. Error rows written during the
+  // turn name it (step 16's review).
+  get #leading(): Provider {
+    return this.#turnModel ?? this.#lead;
   }
 
   get transcript(): Transcript | undefined {
@@ -1080,7 +1090,9 @@ export class Session {
     const c = reads.reread(t);
     if ("reason" in c) {
       this.#unreadable = REWIND_WORDS.unreadable(c.reason);
-      this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message: this.#unreadable, lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "saving", attempted: t.file, message: this.#unreadable, lead: this.#leading.id,
+      });
       return "unreadable";
     }
     this.#refill(c);
@@ -1126,6 +1138,7 @@ export class Session {
     } finally {
       this.#dropTakenAway();
       this.#turnModel = undefined; // the next turn is the lead's again
+      this.#turnFollows = false;
       this.#running = false;
       this.#ended();
       this.#askLesson();
@@ -1296,6 +1309,7 @@ export class Session {
       }
       this.takeAway(r.taken);
       this.#turnModel = r.model;
+      this.#turnFollows = r.followsEffort === true;
       expanded.push({ type: "text", text: r.text, from: "skill" });
     }
     // A typed prompt of the lead's, numbered after every number its conversation holds, memory on or off, the number and
@@ -1330,7 +1344,7 @@ export class Session {
     let kept = false;
     for (;;) {
       // A typed skill's model for this turn, when it names one (step 16), its window, size check, requests and usage.
-      const lead = this.#turnModel ?? this.#lead;
+      const lead = this.#leading;
       // Not waited for when the lead has no window to look up. A test-timing constraint: app.test.tsx's "hands the lead a
       // failure during its turn" has a subagent whose request fails at once reach the lead's next request, which an extra
       // wait before that subagent's request would make it miss.
@@ -1373,7 +1387,10 @@ export class Session {
       let answeredBy = lead;
       let turn = await this.#request(lead, signal);
       if (!turn) return;
-      if (!("failed" in turn) && !("tooLong" in turn)) this.#lastReply = { lead: lead.id, at: Date.now() };
+      // The lead's own model's reply only, so a skill's turn on another model leaves the lead's cache as it was (step
+      // 16's review).
+      const onLead = lead.id === this.#lead.id;
+      if (onLead && !("failed" in turn) && !("tooLong" in turn)) this.#lastReply = { lead: lead.id, at: Date.now() };
       // The lead's request failed: StopFailure by its HTTP status (release 8e plan, step 10). A subagent fires none, and at
       // each of StopFailure's places here it does not call #stopFailure at all, so its ending keeps the timing it had
       // before StopFailure (see the test-timing note above; step 13's review, the user).
@@ -1658,7 +1675,7 @@ export class Session {
       kind: "provider" as const,
       attempted: `request to ${provider.id}`,
       message: errorText(err),
-      lead: this.#lead.id,
+      lead: this.#leading.id,
     };
     const shown: ErrorEvent = typeof status === "number" ? { ...error, status } : error;
     this.opts.bus.emit("error", shown);
@@ -1722,13 +1739,20 @@ export class Session {
     const offer = this.opts.mcp?.offer();
     this.#offered = (offer?.defined ?? []).filter((o) => !this.#gone(o.spec.name));
     this.#search = offer?.search && !this.#gone(offer.search.spec.name) ? offer.search : undefined;
-    const lead = this.#turnModel ?? this.#lead; // a typed skill's model's, during its turn (step 16)
+    const lead = this.#leading; // a typed skill's model's, during its turn (step 16)
     const listed = this.opts.skills?.listed(window, (chars) => this.#sizes.estimate(lead.id, chars));
     this.#listed = listed?.spec;
     if (listed?.over !== undefined && !this.#overSaid) {
       this.#overSaid = true;
       this.opts.bus.emit("note", listed.over);
     }
+  }
+
+  // A live effort change (the window's settings watch, liveEdits.ts): a skill's turn on an Anthropic model takes it
+  // too, from its next request, when the skill named no effort of its own; a skill's own effort holds for its turn
+  // (step 16's review, the user's rule). The lead's own effort is set by the caller, as before.
+  effortChanged(effort: Effort | undefined): void {
+    if (this.#turnFollows) this.#turnModel?.setEffort?.(effort);
   }
 
   // A skill's `disallowed-tools`, by their Tachikoma names, taken away from the next request of this turn on (release 10
@@ -1953,7 +1977,7 @@ export class Session {
   // A shortening's red line, which ends the turn, except past the /autocompact size alone (#turn) and for /compact.
   // `sent`: the request was sent as it is after it, so -p's run does not fail for it (cli.tsx).
   #say(lead: Provider, message: string, sent = false): void {
-    const error = { kind: "shortening" as const, attempted: `request to ${lead.id}`, message, lead: this.#lead.id };
+    const error = { kind: "shortening" as const, attempted: `request to ${lead.id}`, message, lead: this.#leading.id };
     this.opts.bus.emit("error", sent ? { ...error, sent: true } : error);
   }
 
@@ -1980,7 +2004,10 @@ export class Session {
     const fail = (message: string): [ToolResult, ToolOutcome] => {
       // Capped like the message: a failed write_file's input is the whole file. The input that ran, a hook's rewrite among
       // them, as the record of calls holds it (Task 6's code review).
-      this.opts.bus.emit("error", { kind: "tool", attempted: truncate(`${call.name} ${JSON.stringify(entry.input)}`), message, lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "tool", attempted: truncate(`${call.name} ${JSON.stringify(entry.input)}`),
+        message, lead: this.#leading.id,
+      });
       called.error = message; // the plain error, for the lesson ask (8d plan, step 26)
       return [result(call, message, true), "failed"];
     };
@@ -2122,7 +2149,9 @@ export class Session {
     if (a.failed && !this.#copySaid.has(copy)) {
       this.#copySaid.add(copy);
       const why = "error" in a.failed ? a.failed.error : skipped(a.failed);
-      this.opts.bus.emit("error", { kind: "saving", attempted: abs, message: REWIND_WORDS.copyNotKept(abs, why), lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "saving", attempted: abs, message: REWIND_WORDS.copyNotKept(abs, why), lead: this.#leading.id,
+      });
     }
     return {
       ended: (how) => {
@@ -2156,7 +2185,9 @@ export class Session {
     if (row !== undefined && !this.#listSaid.has(key)) {
       this.#listSaid.add(key);
       const list = path.join(folder, CHECKPOINTS, LIST);
-      this.opts.bus.emit("error", { kind: "saving", attempted: list, message: REWIND_WORDS.listNotWritten(row), lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "saving", attempted: list, message: REWIND_WORDS.listNotWritten(row), lead: this.#leading.id,
+      });
     }
     return undefined;
   }
@@ -2181,7 +2212,7 @@ export class Session {
       if (round.signal.aborted) return undefined;
       // Such as a listener of the hooks' lines that throws: a hook failure's red line, in its words with the error's own.
       const message = `${event} hook failed: ${errorText(err)}`;
-      this.opts.bus.emit("error", { kind: "hook", attempted: `${event} hook`, message, lead: this.#lead.id });
+      this.opts.bus.emit("error", { kind: "hook", attempted: `${event} hook`, message, lead: this.#leading.id });
       return undefined;
     }
     this.#hookText.push(...c.context);
@@ -2211,7 +2242,9 @@ export class Session {
     } catch (err) {
       if (round.signal.aborted) return false;
       const message = `PermissionDenied hook failed: ${errorText(err)}`;
-      this.opts.bus.emit("error", { kind: "hook", attempted: "PermissionDenied hook", message, lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "hook", attempted: "PermissionDenied hook", message, lead: this.#leading.id,
+      });
       return false;
     }
     return c.retry === true && judged.noVerdict === undefined;
@@ -2239,7 +2272,7 @@ export class Session {
     } catch (err) {
       if (signal?.aborted) return undefined;
       const message = `PostToolBatch hook failed: ${errorText(err)}`;
-      this.opts.bus.emit("error", { kind: "hook", attempted: "PostToolBatch hook", message, lead: this.#lead.id });
+      this.opts.bus.emit("error", { kind: "hook", attempted: "PostToolBatch hook", message, lead: this.#leading.id });
       return undefined;
     }
   }
@@ -2467,7 +2500,9 @@ export class Session {
     } catch (err) {
       if (round.signal.aborted) throw err;
       const message = `PermissionRequest hook failed: ${errorText(err)}`;
-      this.opts.bus.emit("error", { kind: "hook", attempted: "PermissionRequest hook", message, lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "hook", attempted: "PermissionRequest hook", message, lead: this.#leading.id,
+      });
       return undefined;
     }
     if (c.updatedPermissions) say("A PermissionRequest hook's updatedPermissions was ignored: Tachikoma has no permission rules.");
@@ -2595,7 +2630,7 @@ export class Session {
         "A resumed session will report its answer as lost, and its conversation will end with an error if it grows too long for the model."
       : `Saving this session stopped: ${t.file} could not be written (${t.failed}). ` +
         "It cannot be resumed, and a conversation too long for the model will end with an error.";
-    this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message, lead: this.#lead.id });
+    this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message, lead: this.#leading.id });
   }
 }
 

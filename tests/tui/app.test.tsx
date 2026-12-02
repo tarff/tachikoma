@@ -336,6 +336,7 @@ async function mount(
         lead: session.lead,
         lastReply: session.lastReply,
         make: (spec: string) => opts.makeLead?.(spec) ?? opts.newLead ?? new FakeProvider("b", []),
+        contextTokens: stats.context,
       },
     }),
     takeAway: (names) => session.takeAway(names),
@@ -9640,6 +9641,43 @@ describe("App's live settings", () => {
     expect(await tasks.start("two", { background: false }).done).toEqual({ state: "failed", text: "declined" });
   });
 
+  // Release 10 plan, step 16's review (the user's rule): a live effort change during a skill's turn on an Anthropic
+  // model, its skill naming no effort of its own, reaches that model from its next request; the lead takes it too.
+  it("sends a live effort change to a skill's turn on an Anthropic model from its next request", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    // Records the effort each request goes with, as AnthropicProvider sends it; the first waits for `held`.
+    class Sends extends FakeProvider {
+      effort: Provider["effort"];
+      readonly sent: (string | undefined)[] = [];
+      setEffort(effort: Provider["effort"]) {
+        this.effort = effort;
+      }
+      override async complete(req: Parameters<FakeProvider["complete"]>[0]) {
+        this.sent.push(this.effort);
+        if (this.sent.length === 1) await held;
+        return super.complete(req);
+      }
+    }
+    const lead = Object.assign(new Sends("a", []), { id: "anthropic:claude-opus-5-5" });
+    const turns = [callTool("c1", "nope", {}), reply("done")];
+    const turn = Object.assign(new Sends("s", turns), { id: "anthropic:claude-sonnet-5-5" });
+    const h = tempDir("tachi-skills-home-");
+    mkdirSync(path.join(h, ".tachikoma", "skills", "alpha"), { recursive: true });
+    const text = "---\nname: alpha\ndescription: does alpha\nmodel: sonnet\n---\nalpha $ARGUMENTS\n";
+    writeFileSync(path.join(h, ".tachikoma", "skills", "alpha", "SKILL.md"), text);
+    const { app, write } = await watching([], {}, { lead, makeLead: () => turn, skills: { home: h } });
+    write({ effort: "low" });
+    await sees(app, `effort is now low ${FROM}`);
+    await type(app, "/alpha now");
+    await waitFor(() => turn.sent.length === 1);
+    write({ effort: "max" });
+    await sees(app, `effort is now max ${FROM}`);
+    release();
+    await until(app, "done");
+    expect([turn.sent, lead.effort, lead.sent]).toEqual([["low", "max"], "max", []]);
+  });
+
   // As at launch (cli.tsx, makeProvider), the fallback and the subagents' worker take the effort too, not only the
   // lead.
   it("sends a changed effort to the fallback and the subagents' worker as well as the lead", async () => {
@@ -17950,6 +17988,49 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
       await press(app, "\u0003"); // Ctrl-C
       await waitFor(() => /^\u203a \/alpha now$/m.test(app.lastFrame()!));
       expect([x.seen, lead.seen, session.messages]).toEqual([[], [], []]);
+    });
+
+    // Step 16's review: a skill's turn on another provider leaves the lead's cache as it was, for a /lead after it.
+    it("reports the lead's cache warm at a /lead's PreModelSwitch after a skill's turn on another provider",
+      async () => {
+        const runs = switchRuns();
+        const opus = { id: "anthropic:claude-opus-5-5" };
+        const lead = Object.assign(new FakeProvider("a", [reply("from the lead")]), opus);
+        const x = other([reply("from x")]);
+        const h = home((d) => skill(d, "alpha", "model: other:x\n", "alpha $ARGUMENTS"));
+        const makeLead = (spec: string) => (spec === "other:x" ? x : new FakeProvider("b", []));
+        const { app } = await mount([], { lead, makeLead, hooks: [switchHook()], skills: { home: h } });
+        await type(app, "hello");
+        await until(app, "from the lead");
+        await type(app, "/alpha now");
+        await until(app, QUESTION);
+        await press(app, "y");
+        await until(app, "from x");
+        await type(app, "/lead fake:b");
+        await waitFor(() => preRuns(runs).length === 2);
+        expect(preRuns(runs).map((r) => [r.input.source, r.input.prompt_cache_warm])).toEqual([
+          ["skill", true],
+          ["command", true],
+        ]);
+      });
+
+    // Step 16's review: a skill's PreModelSwitch gets the status line's context number, as /lead's does, and the
+    // cache write priced by it.
+    it("sends a skill's PreModelSwitch the status line's context number and the cache write it prices", async () => {
+      const runs = switchRuns();
+      const lead = Object.assign(new FakeProvider("a", [reply("from the lead")]), { id: "anthropic:claude-opus-5-5" });
+      const sonnet = Object.assign(new FakeProvider("s", [reply("from sonnet")]), {
+        id: "anthropic:claude-sonnet-5-5",
+      });
+      const h = home((d) => skill(d, "alpha", "model: sonnet\n", "alpha $ARGUMENTS"));
+      const { app } = await mount([], { lead, makeLead: () => sonnet, hooks: [switchHook()], skills: { home: h } });
+      await type(app, "hello");
+      await until(app, "from the lead");
+      await type(app, "/alpha now");
+      await until(app, "from sonnet");
+      const input = preRuns(runs)[0]!.input;
+      // The lead's reply: 10 tokens in and 5 out (helpers.ts, usage); Sonnet 5.5 writes its cache at $2.50 a million.
+      expect([input.source, input.context_tokens, input.estimated_cache_write_usd]).toEqual(["skill", 15, 0.0000375]);
     });
   });
 });

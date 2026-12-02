@@ -35,11 +35,13 @@ export function specOf(model: string, lead: string): string | undefined {
 }
 
 // What choosing needs from the launch: the session's lead now, how a provider is made (cli.tsx's makeProvider, which
-// says when one is not set up), and the lead's last reply, for PreModelSwitch's prompt_cache_warm.
+// says when one is not set up), and the lead's last reply and the status line's context number, for PreModelSwitch's
+// prompt_cache_warm, context_tokens and estimated_cache_write_usd, as /lead sends them (step 16's review).
 export interface Choosing {
   lead: Provider;
   make: (spec: string) => Provider;
   lastReply?: LastReply;
+  contextTokens?: number;
 }
 
 // `ask`: the caller's way to ask the user, a yes or no; none with -p.
@@ -52,12 +54,20 @@ export interface TurnModelInput extends Choosing {
 
 const anthropic = (spec: string) => parseLead(spec).kind === "anthropic";
 
+export interface Chosen {
+  model?: Provider;
+  notes: string[];
+  followsEffort?: true;
+}
+
 // The turn's model, none when the turn stays on the lead as it is, and the lines for the user; undefined when the
 // user's stop came while the user or a PreModelSwitch hook was asked. A model of another provider than the lead's is
 // asked about first, the conversation being sent to it; one of the lead's own provider is not. PreModelSwitch fires for
 // either, with source "skill", and can stop it. The effort goes only to an Anthropic model, and never by changing the
-// lead's own provider object: a turn with an effort runs on one made for it, `inherit` included.
-export async function turnModel(i: TurnModelInput): Promise<{ model?: Provider; notes: string[] } | undefined> {
+// lead's own provider object: a turn with an effort runs on one made for it, `inherit` included. `followsEffort`: the
+// turn's model is Anthropic's and the skill named no effort of its own, so a live effort change reaches it too (step
+// 16's review, the user's rule).
+export async function turnModel(i: TurnModelInput): Promise<Chosen | undefined> {
   const { skill, lead } = i;
   const notes: string[] = [];
   const name = visible(skill.name);
@@ -87,7 +97,8 @@ export async function turnModel(i: TurnModelInput): Promise<{ model?: Provider; 
   // gave.
   if (effort !== undefined) model.setEffort?.(effort);
   else if (anthropic(spec) && anthropic(lead.id)) model.setEffort?.(lead.effort);
-  if (spec === lead.id) return { model, notes };
+  const chosen = { model, notes, ...(effort === undefined && anthropic(spec) && { followsEffort: true as const }) };
+  if (spec === lead.id) return chosen;
   const stopped = () => i.signal?.aborted;
   if (parseLead(spec).kind !== parseLead(lead.id).kind) {
     if (!i.ask) return stays(`with -p there is no one to ask before this conversation is sent to ${shown}.`);
@@ -98,7 +109,8 @@ export async function turnModel(i: TurnModelInput): Promise<{ model?: Provider; 
   if (i.hooks) {
     const match = canonicalName(spec);
     const fields = switchFields({
-      from: lead.id, to: spec, source: "skill", requested: null, contextTokens: null, lastReply: i.lastReply,
+      from: lead.id, to: spec, source: "skill", requested: null, contextTokens: i.contextTokens ?? null,
+      lastReply: i.lastReply,
     });
     let c;
     try {
@@ -120,5 +132,5 @@ export async function turnModel(i: TurnModelInput): Promise<{ model?: Provider; 
       if (!yes) return stays(`you said no to ${shown}.`);
     }
   }
-  return { model, notes };
+  return chosen;
 }

@@ -34,6 +34,7 @@ interface Stand {
   hook?: Partial<Combined>; // what the PreModelSwitch hooks answer; nothing when not given
   fails?: Record<string, string>; // what making a spec throws, by spec
   stop?: AbortController; // stopped when the user is asked
+  context?: number; // the status line's context number handed in
 }
 // The input turnModel is given, and what it did: the specs made, the questions asked, the hooks' calls.
 function setup(o: Stand) {
@@ -54,6 +55,7 @@ function setup(o: Stand) {
       ...(o.effort !== undefined && { effort: o.effort }),
     },
     lead,
+    ...(o.context !== undefined && { contextTokens: o.context }),
     make: (spec) => {
       const why = o.fails?.[spec];
       if (why !== undefined) throw new Error(why);
@@ -257,6 +259,24 @@ describe("turnModel", () => {
     expect(await turnModel(s.i)).toBeUndefined();
     expect(s.fired).toEqual([]);
   });
+
+  // Step 16's review: PreModelSwitch gets the context number as /lead's does, and the cache write it prices.
+  it("sends PreModelSwitch the context number handed in, and the cache write priced by it", async () => {
+    const s = setup({ model: "sonnet", context: 1000 });
+    await turnModel(s.i);
+    expect(s.fired[0]!.fields).toEqual(expect.objectContaining({
+      context_tokens: 1000, estimated_cache_write_usd: 0.0025, pricing: "catalog",
+    }));
+  });
+
+  // Step 16's review (the user's rule): a live effort change reaches the turn's model only when it is Anthropic's and
+  // the skill named no effort of its own.
+  it("marks the turn's model as taking live effort changes only when it is Anthropic's and the skill names none",
+    async () => {
+      expect((await turnModel(setup({ model: "haiku" }).i))?.followsEffort).toBe(true);
+      expect((await turnModel(setup({ model: "haiku", effort: "max" }).i))?.followsEffort).toBeUndefined();
+      expect((await turnModel(setup({ model: GPT, answers: [true] }).i))?.followsEffort).toBeUndefined();
+    });
 
   it("escapes what the skill's file names in its lines and its question", async () => {
     const s = setup({ model: "x\u001b[31m" });
