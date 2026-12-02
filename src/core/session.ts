@@ -17,6 +17,7 @@ import { LESSONS } from "../memory/paths.js";
 import type { Turn as SavedTurn } from "../memory/saver.js";
 import type { Cache } from "../providers/pictures.js";
 import { canonicalName, type LastReply } from "../providers/switching.js";
+import { fromRoot } from "../skills/paths.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
 import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
@@ -315,9 +316,12 @@ export interface SessionOptions {
   takenAway?: readonly string[];
   // The `skill` tool's list of skills (release 10 plan, step 12; Q6 (a)): the tool's spec for one request, its list cut
   // for the lead's window and tokens per character, and the line saying the names alone are over the list's budget.
-  // Taken once as each request is put together (#offer). The lead's alone (tools/skill.ts, listed).
+  // Taken once as each request is put together (#offer). The lead's alone (tools/skill.ts, listed). `switchOn`: the
+  // `paths` skills a file matches, by its path from the project's root, switched on once the lead's file tool worked on
+  // it (step 14; A7).
   skills?: {
     listed(window: number | null, tokens: (chars: number) => number | null): { spec: ToolSpec; over?: string };
+    switchOn?(rel: string): void;
   };
 }
 
@@ -1897,6 +1901,12 @@ export class Session {
     }
     const { hooks } = this.opts;
     let parts: unknown; // the result's parts as the tool reported them, for the shape hooks are sent (choice 12)
+    // The path a file tool acted on, as it resolved it, and whether it is outside the project, told for every call of
+    // the lead's, hooks or none, never a subagent's: once the call has worked, it switches on the `paths` skills it
+    // matches (release 10 plan, step 14; A7).
+    const touched: { abs: string; outside: boolean }[] = [];
+    const touching: Pick<ToolContext, "touched"> = this.opts.subagent || !this.opts.skills?.switchOn ? {}
+      : { touched: (abs, outside) => void touched.push({ abs, outside }) };
     let started: number | undefined; // unset: the tool never started
     let text: string;
     let ms: number;
@@ -1929,7 +1939,9 @@ export class Session {
       started = Date.now();
       const running = (passed?: () => boolean) => void (called.running = () => !passed?.());
       const changing = this.#changing();
-      const ran = await tool.run(pre.input, { ...this.opts.ctx, gate: pre.gate, signal, ...report, running, ...(changing && { changing }) });
+      const ran = await tool.run(pre.input, {
+        ...this.opts.ctx, gate: pre.gate, signal, ...report, running, ...(changing && { changing }), ...touching,
+      });
       const before = round.pictures.length; // #pictured adds this call's at once, so those after `before` are its own
       text = typeof ran === "string" ? truncate(ran) : this.#pictured(ran, round);
       pictures = round.pictures.slice(before);
@@ -1970,6 +1982,8 @@ export class Session {
       }
       return withLessons(failed, await lessons);
     }
+    // The call worked: a file it acted on inside the project counts, by its path from the root it was resolved against.
+    for (const t of touched) if (!t.outside) this.opts.skills?.switchOn?.(fromRoot(this.opts.ctx.root, t.abs));
     // A call a stop came during keeps its own result, such as a stopped delegate's, and no hook after it runs.
     if (!hooks || signal.aborted) return [result(call, text, false), "ok"];
     const fields = { tool_response: responseOf(call.name, text, parts, this.#hookPaths()), duration_ms: ms };

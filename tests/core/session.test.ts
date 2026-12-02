@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { symlink } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -8218,5 +8219,125 @@ describe("Session, the skill tool", () => {
     expect(sent).toContain("- alpha: does alpha\n- beta: does beta");
     expect(savedLists(file)).toEqual([was, sent]);
     expect(session.messages.map((m) => texts(m))).toEqual([["go"], ["hi"], ["more"], ["again"]]);
+  });
+
+  // Release 10 plan, step 14 (A7): a `paths` skill joins the list at the next request once the lead's own read_file,
+  // write_file or edit_file has worked on a file inside the project that its patterns match, hooks or none. In a
+  // project holding src/a.ts, x.ts and notes.txt, and src/out, a junction to a folder outside it holding a.ts: each
+  // request's list after the lead's `calls`, how each call ended, and the skills switched on. `o.mode` is the gate's,
+  // with its `answers`; `o.rewrite`, a PreToolUse hook's new file_path for every call, from the project's root.
+  async function lazily(calls: Turn[], o: { mode?: "ask" | "never"; answers?: boolean[]; rewrite?: string } = {}) {
+    let session!: Session;
+    const { tool, active } = toolOf([skillOf("alpha"), skillOf("lazy", "paths: src/**/*.ts\n")], () => session);
+    const made = await tempContext(o.mode ?? "never", o.answers ?? []);
+    const { root } = made;
+    mkdirSync(path.join(root, "src"));
+    for (const f of ["src/a.ts", "x.ts", "notes.txt"]) writeFileSync(path.join(root, f), "one\n");
+    const away = tempDir("tachi-away-");
+    writeFileSync(path.join(away, "a.ts"), "one\n");
+    await symlink(away, path.join(root, "src", "out"), "junction");
+    // The shell's commands end at once, running nothing.
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("not used")),
+      start: () => standInRun(Promise.resolve<ExecResult>({ code: 0, signal: null, stdout: "one\n", stderr: "" })),
+    };
+    const ctx = { ...made, executor };
+    const tasks = new Tasks({
+      bus: new Bus(), max: 8, worker: () => new FakeProvider("w", []), system: "sub", tools: [], ctx,
+    });
+    onTestFinished(() => void tasks.stop());
+    const bus = new Bus();
+    const outcomes: string[] = [];
+    bus.on("tool-end", (e) => outcomes.push(e.outcome));
+    let hooks: Hooks | undefined;
+    if (o.rewrite !== undefined) {
+      const updatedInput = { file_path: path.join(root, o.rewrite) };
+      const answer = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput } });
+      const pre: Hook = {
+        event: "PreToolUse", matcher: { all: true }, command: process.execPath,
+        args: ["-e", `process.stdin.resume().on("end", () => process.stdout.write(${JSON.stringify(answer)}))`],
+        async: false, where: '"PreToolUse"',
+      };
+      const where: Where = {
+        sessionId: () => "s1", transcript: () => undefined, root, mode: () => o.mode ?? "never",
+        effort: () => undefined, lead: () => "fake:a",
+      };
+      hooks = new Hooks({ hooks: [pre], off: false, leftOut: [] }, where, bus);
+    }
+    const lead = new Offers("a", [...calls, reply("done")]);
+    const shells = shellTools(tasks, { shell: "sh", headless: false });
+    const tools = [tool, readFileTool, writeFileTool, editFileTool, ...shells];
+    session = new Session({ lead, tools, system: "t", ctx, bus, skills: tool, ...(hooks && { hooks }) });
+    await session.send("go");
+    return { lists: lead.tools.map(described), outcomes, active: [...active] };
+  }
+
+  it.each<[string, Turn]>([
+    ["a read", callTool("c1", "read_file", { path: "src/a.ts" })],
+    ["a write", callTool("c1", "write_file", { path: "src/b.ts", content: "x" })],
+    ["an edit", callTool("c1", "edit_file", { path: "src/a.ts", old_text: "one", new_text: "two" })],
+  ])("switches a paths skill on for the next request after %s of a file it matches, with no hooks", async (_, call) => {
+    const { lists, outcomes, active } = await lazily([call]);
+    expect(outcomes).toEqual(["ok"]);
+    expect(lists[0]).toContain("- alpha: does alpha");
+    expect(lists[0]).not.toContain("lazy");
+    expect(lists[1]).toContain("- alpha: does alpha\n- lazy: does lazy");
+    expect(active).toEqual(["lazy"]);
+  });
+
+  it("switches nothing on for a refused or failed read, a file outside the project, one not matched, or a command",
+    async () => {
+      const cases: [Turn, Parameters<typeof lazily>[1], string][] = [
+        [callTool("c1", "read_file", { path: "src/out/a.ts" }), { mode: "ask", answers: [false] }, "declined"],
+        [callTool("c1", "read_file", { path: "src/missing.ts" }), {}, "failed"],
+        [callTool("c1", "read_file", { path: "src/out/a.ts" }), {}, "ok"],
+        [callTool("c1", "read_file", { path: "notes.txt" }), {}, "ok"],
+        [callTool("c1", "shell", { command: "cat src/a.ts" }), {}, "ok"],
+      ];
+      for (const [call, o, ended] of cases) {
+        const { lists, outcomes, active } = await lazily([call], o);
+        expect([outcomes, lists.filter((l) => l?.includes("lazy")), active]).toEqual([[ended], [], []]);
+      }
+    });
+
+  it("judges `..` in the model's path by where it really leads", async () => {
+    expect((await lazily([callTool("c1", "read_file", { path: "./lib/../src/a.ts" })])).active).toEqual(["lazy"]);
+    expect((await lazily([callTool("c1", "read_file", { path: "src/../x.ts" })])).active).toEqual([]);
+  });
+
+  it("goes by the path a PreToolUse hook's rewrite gave the call", async () => {
+    const to = await lazily([callTool("c1", "read_file", { path: "notes.txt" })], { rewrite: "src/a.ts" });
+    expect([to.outcomes, to.active]).toEqual([["ok"], ["lazy"]]);
+    expect(to.lists[1]).toContain("- lazy: does lazy");
+    const from = await lazily([callTool("c1", "read_file", { path: "src/a.ts" })], { rewrite: "notes.txt" });
+    expect([from.outcomes, from.active]).toEqual([["ok"], []]);
+  });
+
+  it("switches nothing on for a subagent's read of a matching file", async () => {
+    let session!: Session;
+    const { tool, active } = toolOf([skillOf("lazy", "paths: src/**/*.ts\n")], () => session);
+    const ctx = await tempContext();
+    mkdirSync(path.join(ctx.root, "src"));
+    writeFileSync(path.join(ctx.root, "src", "a.ts"), "one\n");
+    const read = () => [callTool("w1", "read_file", { path: "src/a.ts" }), reply("found")];
+    // Through delegate, as the launch makes a subagent (cli.tsx): SUBAGENT_TOOLS and no `skills`.
+    const worker = new FakeProvider("w", read());
+    const tasks = new Tasks({
+      bus: new Bus(), max: 8, worker: () => worker, system: "sub", tools: SUBAGENT_TOOLS, ctx,
+    });
+    const delegating = callTool("c1", "delegate", { description: "look", task: "read src/a.ts" });
+    const lead = new Offers("a", [delegating, reply("done")]);
+    const tools = [tool, delegateTool(tasks, { headless: false })];
+    session = new Session({ lead, tools, system: "t", ctx, bus: new Bus(), skills: tool });
+    await session.send("go");
+    expect(lead.tools.map(described).filter((l) => l?.includes("lazy"))).toEqual([]);
+    // And a session marked as a subagent's, even one handed the skills.
+    const sub = new Session({
+      lead: new FakeProvider("w", read()), tools: [tool, readFileTool], system: "sub", ctx, bus: new Bus(),
+      skills: tool, subagent: true,
+    });
+    await sub.send("read it");
+    expect(outputs(sub.messages[2]!)).toEqual(["     1\tone"]);
+    expect([...active]).toEqual([]);
   });
 });

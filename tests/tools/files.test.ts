@@ -592,6 +592,69 @@ describe("the file tools through the Workspace", () => {
   });
 });
 
+// Release 10 plan, step 14: each file tool tells the session the path it acted on, and whether that is outside the
+// project, once its work has succeeded, for the `paths` skills a file switches on; a call refused or failed tells
+// nothing. It costs no read: write_file reads the file first only for `report`, a hook after the call.
+describe("the file tools' word of the path they acted on", () => {
+  const root = path.resolve("/made/up/project");
+  const [a, far] = [path.join(root, "a.txt"), path.resolve(root, "../b.txt")];
+  const project = () => fakeWorkspace(root, { [a]: "one\ntwo\n", [far]: "far" });
+  const listening = () => {
+    const told: [string, boolean][] = [];
+    return { told, touched: (abs: string, outside: boolean) => void told.push([abs, outside]) };
+  };
+
+  it("is given once by each tool after its work, with the path and whether it is outside the project", async () => {
+    const { workspace, files } = project();
+    const { told, touched } = listening();
+    const ctx = { ...(await tempContext("ask", [true, true, true])), root, workspace, touched };
+    await readFileTool.run({ path: "a.txt" }, ctx);
+    await readFileTool.run({ path: "../b.txt" }, ctx);
+    await writeFileTool.run({ path: "../b.txt", content: "new" }, ctx);
+    await editFileTool.run({ path: "a.txt", old_text: "two", new_text: "three" }, ctx);
+    expect(told).toEqual([[a, false], [far, true], [far, true], [a, false]]);
+    expect(files).toEqual({ [a]: "one\nthree\n", [far]: "new" });
+  });
+
+  it("is not given when the gate declines, the file is missing or an edit's text is not found", async () => {
+    const { workspace } = project();
+    const { told, touched } = listening();
+    const ctx = { ...(await tempContext("ask", [false, false, false])), root, workspace, touched };
+    await expect(readFileTool.run({ path: "../b.txt" }, ctx)).rejects.toThrow("The user declined");
+    await expect(writeFileTool.run({ path: "a.txt", content: "new" }, ctx)).rejects.toThrow("The user declined");
+    const edit = { path: "a.txt", old_text: "two", new_text: "three" };
+    await expect(editFileTool.run(edit, ctx)).rejects.toThrow("The user declined");
+    const lost = editFileTool.run({ ...edit, old_text: "four" }, ctx);
+    await expect(lost).rejects.toThrow("old_text was not found in a.txt");
+    const real = { ...(await tempContext("never")), touched };
+    await expect(readFileTool.run({ path: "missing.txt" }, real)).rejects.toHaveProperty("code", "ENOENT");
+    expect(told).toEqual([]);
+  });
+
+  it("leaves each tool's result and the files as they were when nobody listens", async () => {
+    const run = async (heard: boolean) => {
+      const { workspace, files } = project();
+      const ctx = { ...(await tempContext("ask", [true, true])), root, workspace, ...(heard && { touched: () => {} }) };
+      return [
+        await readFileTool.run({ path: "a.txt" }, ctx),
+        await writeFileTool.run({ path: "c.txt", content: "new" }, ctx),
+        await editFileTool.run({ path: "a.txt", old_text: "two", new_text: "three" }, ctx),
+        files,
+      ];
+    };
+    expect(await run(true)).toEqual(await run(false));
+  });
+
+  it("lets write_file write without reading the file first when only this word is listened for", async () => {
+    const { workspace, calls } = project();
+    const { told, touched } = listening();
+    const ctx = { ...(await tempContext("never")), root, workspace, touched };
+    await writeFileTool.run({ path: "a.txt", content: "new" }, ctx);
+    expect(calls).toEqual(["resolve a.txt", `writeText ${a}`]);
+    expect(told).toEqual([[a, false]]);
+  });
+});
+
 // Release 9 plan, step 12: the lead's file copies, through the tool context's pair of calls. "About to change" comes
 // after the answer and the stop check, just before the write; "how it ended" gets the fingerprint of the bytes written,
 // "threw", or "never" when a stop came while the copy was taken. A refusal from the first writes nothing (Q20 (a)).

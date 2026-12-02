@@ -20,6 +20,10 @@ export interface ToolContext {
   // The lead's file copies (release 9 plan, step 12; Q2 (a)), given by the window's lead session alone: write_file and
   // edit_file call it after the permission answer and the stop check, just before the write, with the path they write.
   changing?: (abs: string) => Promise<Changing>;
+  // The path read_file, write_file or edit_file acted on, as resolved, and whether it is outside the project, told once
+  // the read came back or the write was made, for the `paths` skills a file switches on (release 10 plan, step 14; A7).
+  // Given by the lead's session alone, for every call, hooks or none; unlike `report` it costs no read.
+  touched?: (abs: string, outside: boolean) => void;
 }
 
 // The answer to "about to change this file": `refused`, why the file must not be written, as no record of a missing

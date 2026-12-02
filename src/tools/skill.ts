@@ -4,6 +4,7 @@ import type { ToolSpec } from "../core/types.js";
 import { skillFile } from "../skills/files.js";
 import { type Invoking, invoke } from "../skills/invoke.js";
 import { listing } from "../skills/listing.js";
+import { switchOn } from "../skills/paths.js";
 import type { Registry } from "../skills/registry.js";
 import { defineTool, type Tool } from "./tool.js";
 
@@ -25,7 +26,7 @@ const DESCRIPTION =
 export interface SkillToolOptions {
   registry: Pick<Registry, "model" | "lookup" | "kept">;
   uses: Map<string, number>;
-  active: ReadonlySet<string>;
+  active: Set<string>;
   context: () => Omit<Invoking, "skill" | "args" | "invokedBy" | "signal">;
   takeAway: (names: readonly string[]) => void;
   note: (line: string) => void;
@@ -33,9 +34,11 @@ export interface SkillToolOptions {
 
 // `listed`: the tool's spec for one request, its list cut for the lead's window and tokens per character (listing.ts),
 // with the line to show when the names alone are over the list's budget. `spec` is the list whole, as it is when no
-// size is known yet, at the launch's start line.
+// size is known yet, at the launch's start line. `switchOn`: the `paths` skills a file the lead's file tool worked on
+// matches join `active` (step 14; skills/paths.ts), `rel` the file's path from the project's root.
 export interface SkillTool extends Tool {
   listed(window: number | null, tokens: (chars: number) => number | null): { spec: ToolSpec; over?: string };
+  switchOn(rel: string): void;
 }
 
 export function skillTool(o: SkillToolOptions): SkillTool {
@@ -75,5 +78,6 @@ export function skillTool(o: SkillToolOptions): SkillTool {
     const l = listing({ registry: o.registry, window, tokens, uses: o.uses, active: o.active });
     return { spec: { ...tool.spec, description: DESCRIPTION + l.text }, ...(l.over !== undefined && { over: l.over }) };
   };
-  return { ...tool, spec: listed(null, () => null).spec, listed };
+  const switched = (rel: string) => switchOn(o.registry, o.active, rel);
+  return { ...tool, spec: listed(null, () => null).spec, listed, switchOn: switched };
 }
