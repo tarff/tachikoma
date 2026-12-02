@@ -1,5 +1,6 @@
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { readPlace, skillFrom } from "../../src/skills/load.js";
 import { tempDir } from "../helpers.js";
@@ -270,5 +271,21 @@ describe("readPlace", () => {
     expect(r.skills).toEqual([]);
     expect(r.lines).toHaveLength(1);
     expect(r.lines[0]).toMatch(new RegExp(`^Could not read the skills folder ${p.at("nowhere").replaceAll("\\", "\\\\")} \\(ENOENT.*\\)\\.$`));
+  });
+
+  // Tachikoma's own four skills (release 10 plan, step 21b). Git may check them out with Windows line endings, so the
+  // same text with CRLF must load the same.
+  it("loads Tachikoma's four own skills as built-in skills with no line, with LF or CRLF line endings", async () => {
+    const r = await readPlace(fileURLToPath(new URL("../../skills/tachikoma", import.meta.url)), "builtin");
+    expect(r.lines).toEqual([]);
+    const names = ["delegating", "engineering-rules", "memory-and-lessons", "reviewing-sandbox-work"];
+    expect(r.skills.map((s) => s.name)).toEqual(names);
+    expect(r.skills.every((s) => s.source === "builtin" && s.description !== "")).toBe(true);
+    for (const s of r.skills) {
+      const lf = (await readFile(path.join(s.folder, "SKILL.md"), "utf8")).replaceAll("\r\n", "\n");
+      const crlf = skillFrom(lf.replaceAll("\n", "\r\n"), s.folder, "builtin");
+      expect(crlf.lines).toEqual([]);
+      expect([crlf.skill?.name, crlf.skill?.description]).toEqual([s.name, s.description]);
+    }
   });
 });
