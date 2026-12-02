@@ -17801,6 +17801,11 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
     made(path.join(h, ".tachikoma", "skills"));
     return h;
   };
+  // The line naming a skill's folder that its text begins with on the host (step 19b): the skill `name` in the skills
+  // folder of the home or project `base`, as the registry finds it, or in the folder `dir` as given.
+  const folderLine = (dir: string) => `Base directory for this skill: ${dir}\n\n`;
+  const at = (base: string, name: string) =>
+    folderLine(path.join(realpathSync.native(base), ".tachikoma", "skills", name));
 
   // Step 15's review (the user's choice): the label and note as the built-ins have them.
   it("lists the skills the user may type in the / menu as the built-ins, not one with user-invocable: false",
@@ -17828,7 +17833,7 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
     await until(app, "thought");
     expect(lastSent(lead)).toEqual([
       { type: "text", text: "/alpha the  plan" },
-      { type: "text", text: "Think about the  plan.\n", from: "skill" },
+      { type: "text", text: `${at(h, "alpha")}Think about the  plan.\n`, from: "skill" },
     ]);
     expect(app.lastFrame()).toContain("\n\u203a /alpha the  plan\n");
     expect(app.lastFrame()).not.toContain("Think about");
@@ -17844,7 +17849,8 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
       skill(d, "folder", "", "x");
       writeFileSync(path.join(d, "folder", "SKILL.md"), "---\nname: renamed\ndescription: d\n---\nby its folder\n");
     });
-    const project = (root: string) => skill(path.join(root, ".tachikoma", "skills"), "alpha", "", "project alpha");
+    let root = "";
+    const project = (r: string) => skill(path.join((root = r), ".tachikoma", "skills"), "alpha", "", "project alpha");
     const { app } = await mount([], { lead, skills: { home: h, builtIn: [builtIn], project } });
     await type(app, "/project:alpha now");
     await until(app, "one");
@@ -17853,9 +17859,9 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
     await type(app, "/folder");
     await until(app, "three");
     expect([1, 2, 3].map((n) => lastSent(lead, n - 1)[1])).toEqual([
-      { type: "text", text: "project alpha\n\n\nARGUMENTS: now", from: "skill" },
-      { type: "text", text: "built-in beta\n", from: "skill" },
-      { type: "text", text: "by its folder\n", from: "skill" },
+      { type: "text", text: `${at(root, "alpha")}project alpha\n\n\nARGUMENTS: now`, from: "skill" },
+      { type: "text", text: `${folderLine(path.join(builtIn, "beta"))}built-in beta\n`, from: "skill" },
+      { type: "text", text: `${at(h, "folder")}by its folder\n`, from: "skill" },
     ]);
   });
 
@@ -17864,15 +17870,20 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
   it("reaches a typed skill whatever the letter case of its name or its project: spelling", async () => {
     const lead = new FakeProvider("a", [reply("one"), reply("two")]);
     const h = home((d) => skill(d, "alpha", "", "user alpha $ARGUMENTS"));
-    const project = (root: string) => skill(path.join(root, ".tachikoma", "skills"), "alpha", "", "project alpha $0");
+    let root = "";
+    const project = (r: string) =>
+      skill(path.join((root = r), ".tachikoma", "skills"), "alpha", "", "project alpha $0");
     const { app } = await mount([], { lead, skills: { home: h, project } });
     await type(app, "/Alpha x");
     await until(app, "one");
     await type(app, "/PROJECT:Alpha y");
     await until(app, "two");
     expect([lastSent(lead, 0), lastSent(lead, 1)]).toEqual([
-      [{ type: "text", text: "/Alpha x" }, { type: "text", text: "user alpha x\n", from: "skill" }],
-      [{ type: "text", text: "/PROJECT:Alpha y" }, { type: "text", text: "project alpha y\n", from: "skill" }],
+      [{ type: "text", text: "/Alpha x" }, { type: "text", text: `${at(h, "alpha")}user alpha x\n`, from: "skill" }],
+      [
+        { type: "text", text: "/PROJECT:Alpha y" },
+        { type: "text", text: `${at(root, "alpha")}project alpha y\n`, from: "skill" },
+      ],
     ]);
   });
 
@@ -17882,7 +17893,7 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
     const { app } = await mount([], { lead, skills: { home: h } });
     await type(app, "/lazy now");
     await until(app, "ran");
-    expect(lastSent(lead)[1]).toEqual({ type: "text", text: "lazy now\n", from: "skill" });
+    expect(lastSent(lead)[1]).toEqual({ type: "text", text: `${at(h, "lazy")}lazy now\n`, from: "skill" });
   });
 
   it("still says an unknown /word is no command, sending nothing, and says the / menu has the skills", async () => {
@@ -18086,7 +18097,7 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
           { type: "text", text: STARTED, from: "skill" },
         ]);
         await waitFor(() => worker.asked.length === 1);
-        expect(worker.asked[0]!.messages).toEqual(task("Look at the plan.\n"));
+        expect(worker.asked[0]!.messages).toEqual(task(`${at(h, "forky")}Look at the plan.\n`));
         const started = tasks.all.map((t) => (t.kind === "subagent" ? [t.id, t.description, t.background] : t.id));
         expect(started).toEqual([["t1", "skill forky", true]]);
         worker.answer("found it");
@@ -18105,7 +18116,7 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
         { type: "text", text: "/forky the plan" },
         { type: "text", text: "found it", from: "skill" },
       ]);
-      expect(worker.seen).toEqual([task("Look at the plan.\n")]);
+      expect(worker.seen).toEqual([task(`${at(h, "forky")}Look at the plan.\n`)]);
     });
 
     it("starts no subagent when a UserPromptExpansion hook blocks the typed fork skill", async () => {
@@ -18144,14 +18155,14 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
         await waitFor(asked);
         await press(app, "y");
         await until(app, "one");
-        expect([x.seen, worker.seen]).toEqual([[task("Look at the plan.\n")], []]);
+        expect([x.seen, worker.seen]).toEqual([[task(`${at(h, "forky")}Look at the plan.\n`)], []]);
         expect(lastSent(lead)[1]).toEqual({ type: "text", text: "from x", from: "skill" });
         await type(app, "/forky again");
         await waitFor(asked);
         await press(app, "n");
         await until(app, "two");
         await waitFor(() => shown(app, "/forky's subagent stays on fake:w: you said no to other:x."));
-        expect([x.seen.length, worker.seen]).toEqual([1, [task("Look at again.\n")]]);
+        expect([x.seen.length, worker.seen]).toEqual([1, [task(`${at(h, "forky")}Look at again.\n`)]]);
         expect(lastSent(lead, 1)[1]).toEqual({ type: "text", text: "from w", from: "skill" });
       });
   });

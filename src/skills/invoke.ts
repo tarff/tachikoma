@@ -2,7 +2,7 @@ import { visible } from "../core/permissions.js";
 import { truncateLeaving } from "../core/session.js";
 import type { Result, Tasks } from "../core/tasks.js";
 import type { Provider } from "../core/types.js";
-import { type Expanding, expand } from "./commands.js";
+import { type Expanded, type Expanding, expand } from "./commands.js";
 import { toolsTaken } from "./disallowed.js";
 import type { Skill } from "./load.js";
 import { type Choosing, turnModel } from "./models.js";
@@ -46,7 +46,7 @@ export async function invoke(i: Invoking): Promise<Invoked> {
     ? await turnModel({ ...i.models, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal })
     : { notes: [] };
   if (!chosen) throw new Error("Cancelled"); // as a stop while a command runs (commands.ts)
-  const r = await expand(i);
+  const r = await expanded(i);
   if ("refused" in r) {
     const notes = [...chosen.notes, ...(r.notes ?? [])];
     return { ...r, ...(notes.length && { notes }) };
@@ -55,6 +55,17 @@ export async function invoke(i: Invoking): Promise<Invoked> {
   const follows = chosen.followsEffort && { followsEffort: true as const };
   const model = chosen.model && { model: chosen.model, ...follows };
   return { text: r.text, taken: taken.names, notes: [...chosen.notes, ...r.notes, ...taken.lines], ...model };
+}
+
+// The skill's filled text (commands.ts), after one line naming the skill's folder on the host and a blank line, as
+// Claude Code begins a skill's text, so the model can run the skill's scripts by their full paths (step 19b, the
+// user's choice after step 19). Before an inline skill's text, the model's call and a typed one alike, and a fork's
+// task; none before a file read with `file` (tools/skill.ts), which does not come here. In the sandbox the host's
+// folder is not there (sandbox/mounts.ts), so no line: `where` is "box" exactly when the sandbox is on (cli.tsx).
+async function expanded(i: Invoking): Promise<Expanded> {
+  const r = await expand(i);
+  if ("refused" in r || i.where === "box") return r;
+  return { ...r, text: `Base directory for this skill: ${visible(i.skill.folder)}\n\n${r.text}` };
 }
 
 // A fork skill (design, "`context: fork`"; A5, A6): its subagent's model chosen first, however the skill was started,
@@ -69,7 +80,7 @@ async function forked(i: Invoking): Promise<Invoked> {
     ? await turnModel({ ...choosing, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal, fork: true })
     : { notes: [] };
   if (!chosen) throw new Error("Cancelled");
-  const r = await expand(i);
+  const r = await expanded(i);
   if ("refused" in r) {
     const notes = [...chosen.notes, ...(r.notes ?? [])];
     return { ...r, ...(notes.length && { notes }) };

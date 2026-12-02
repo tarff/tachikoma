@@ -15,6 +15,8 @@ import { FakeProvider, standInRun } from "../helpers.js";
 // saying why the skill did not run.
 
 const skillOf = (text: string): Skill => skillFrom(text, "/skills/deploy", "userSettings").skill!;
+// The line naming the skill's folder that its text begins with on the host (step 19b).
+const FOLDER = "Base directory for this skill: /skills/deploy\n\n";
 
 // A stand-in gate answering `answers` in turn (yes when none is left), executor (each command ends at once with
 // `out of <command>`) and hooks, each recording what it did in `log`; the hooks' input in `fields`.
@@ -64,7 +66,7 @@ describe("invoke", () => {
   it("gives the filled text with each output in place, the tools taken away and the lines for the user", async () => {
     const s = setup(skillOf(DEPLOY));
     expect(await invoke(s.i)).toEqual({
-      text: "Deploy staging: out of git status\n",
+      text: `${FOLDER}Deploy staging: out of git status\n`,
       taken: ["shell", "write_file"],
       notes: ['/deploy takes the whole shell tool away for "Bash(rm *)": Tachikoma cannot take away part of a tool.'],
     });
@@ -101,7 +103,7 @@ describe("invoke", () => {
     const s = setup(skillOf(MODEL));
     const { i, made } = choosing(s);
     const r = await invoke({ ...i, invokedBy: "user" });
-    expect(r).toEqual({ text: "Deploy staging: out of git status\n", taken: [], notes: [], model: made });
+    expect(r).toEqual({ text: `${FOLDER}Deploy staging: out of git status\n`, taken: [], notes: [], model: made });
     expect(s.log).toEqual([
       "make other:x",
       "question This skill runs on `other:x`, which will be sent this conversation. Go ahead",
@@ -113,7 +115,7 @@ describe("invoke", () => {
 
   it("keeps the session's model for the model's own call, choosing nothing", async () => {
     const s = setup(skillOf(MODEL));
-    const plain = { text: "Deploy staging: out of git status\n", taken: [], notes: [] };
+    const plain = { text: `${FOLDER}Deploy staging: out of git status\n`, taken: [], notes: [] };
     expect(await invoke(choosing(s).i)).toEqual(plain);
     expect(s.log).toEqual(["ask run for /deploy: git status", "run git status"]);
   });
@@ -135,7 +137,7 @@ describe("invoke, a fork skill", () => {
   const FORKED =
     "---\nname: deploy\ndescription: Deploys\ncontext: fork\ndisallowed-tools: [Write]\n---\n" +
     "Deploy $ARGUMENTS: !`git status`\n";
-  const TASK = "Deploy staging: out of git status\n";
+  const TASK = `${FOLDER}Deploy staging: out of git status\n`;
   const STARTED = "Started t1 in the background; its answer will come in a later message.";
   const QUESTION =
     "This skill runs on `other:x`, which will be sent the skill's filled-in text and its commands' output, not the " +

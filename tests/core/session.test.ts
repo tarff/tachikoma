@@ -8070,7 +8070,9 @@ describe("Session, the skill tool", () => {
     session = new Session({ lead, tools: [tool, writeFileTool, echo], system: "t", ctx, bus: new Bus(), skills: tool });
     await session.send("go");
     expect(described(lead.tools[0]!)).toContain("\n\nSkills:\n- alpha: does alpha");
-    expect(outputs(session.messages[2]!)).toEqual(["alpha now: out of echo alpha\n"]);
+    expect(outputs(session.messages[2]!)).toEqual([
+      "Base directory for this skill: /skills/alpha\n\nalpha now: out of echo alpha\n",
+    ]);
     const names = lead.tools.map((t) => t.map((s) => s.name));
     expect(names).toEqual([["skill", "write_file", "echo"], ["skill", "echo"], ["skill", "echo"]]);
     expect(outputs(session.messages[4]!)).toEqual(["Tool write_file is not available for the rest of this turn."]);
@@ -8487,7 +8489,11 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       expect(s.lead.seen).toHaveLength(1);
       expect(s.lead.seen[0]!.at(-1)!.parts).toEqual([
         { type: "text", text: "/alpha now" },
-        { type: "text", text: "alpha now: out of echo alpha\n", from: "skill" },
+        {
+          type: "text",
+          text: "Base directory for this skill: /skills/alpha\n\nalpha now: out of echo alpha\n",
+          from: "skill",
+        },
         hookText("UserPromptExpansion", "mind the tests"),
       ]);
       expect(s.ran).toEqual(["echo alpha"]);
@@ -8865,7 +8871,8 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       const s = await setup({ turns: [reply("ok")], worker });
       const forky = skillOf("forky", "userSettings", "context: fork\n");
       expect(await s.typed("/forky now", forky, "now")).toBeUndefined();
-      const task = { role: "user", parts: [{ type: "text", text: "forky now: out of echo forky\n" }] };
+      const text = "Base directory for this skill: /skills/forky\n\nforky now: out of echo forky\n";
+      const task = { role: "user", parts: [{ type: "text", text }] };
       expect(worker.seen).toEqual([[task]]); // the filled text alone, none of the conversation
       expect(s.lead.seen).toHaveLength(1);
       expect(s.lead.seen[0]!.at(-1)!.parts).toEqual([

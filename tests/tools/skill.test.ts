@@ -1,4 +1,4 @@
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { Declined, PermissionGate } from "../../src/core/permissions.js";
@@ -10,7 +10,7 @@ import { combine } from "../../src/hooks/answer.js";
 import type { Hooks } from "../../src/hooks/hooks.js";
 import type { Invoking } from "../../src/skills/invoke.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
-import type { Kept } from "../../src/skills/registry.js";
+import { type Kept, Registry, SUPERPOWERS } from "../../src/skills/registry.js";
 import { DEFAULT_TIMEOUT } from "../../src/tools/commands.js";
 import { skillTool } from "../../src/tools/skill.js";
 import { Bus, callTool, FakeProvider, reply, standInRun, tempContext, tempDir } from "../helpers.js";
@@ -22,6 +22,8 @@ const skillOf = (name: string, front = ""): Skill => {
   const text = `---\nname: ${name}\ndescription: does ${name}\n${front}---\n${name} $ARGUMENTS: !\`echo ${name}\`\n`;
   return skillFrom(text, `/skills/${name}`, "userSettings").skill!;
 };
+// The line naming a skill's folder, then a blank line, that its text begins with on the host (step 19b).
+const line = (folder: string) => `Base directory for this skill: ${folder}\n\n`;
 
 // The tool's own words, before the list.
 const HEAD =
@@ -40,6 +42,7 @@ interface Stand {
   fails?: string[];
   kept?: { user: Kept; project: Kept };
   more?: () => Partial<Omit<Invoking, "skill" | "args" | "invokedBy" | "signal">>; // more of what the launch gives
+  registry?: Registry; // a real one, in place of the stand-in over `skills`
 }
 function setup(skills: Skill[], answers: boolean[] = [], o: Stand = {}) {
   const ran: string[] = [];
@@ -65,7 +68,7 @@ function setup(skills: Skill[], answers: boolean[] = [], o: Stand = {}) {
     },
   } as unknown as Hooks;
   const tool = skillTool({
-    registry: {
+    registry: o.registry ?? {
       model: () => skills.filter((s) => !s.disableModelInvocation),
       lookup: (n) => skills.find((s) => s.name === n),
       kept: o.kept ?? { user: { refused: "not used" }, project: { refused: "not used" } },
@@ -110,14 +113,16 @@ describe("skill tool", () => {
   it("runs a listed skill: its text with output in place, a use counted, its tools taken, its lines said", async () => {
     const s = setup([skillOf("alpha", 'disallowed-tools: ["Bash(rm *)"]\n')]);
     const ctx = await tempContext();
-    expect(await s.tool.run({ skill: "alpha", args: "now" }, ctx)).toBe("alpha now: out of echo alpha\n");
+    expect(await s.tool.run({ skill: "alpha", args: "now" }, ctx)).toBe(
+      `${line("/skills/alpha")}alpha now: out of echo alpha\n`,
+    );
     expect(s.ran).toEqual(["echo alpha"]);
     expect([...s.uses]).toEqual([["alpha", 1]]);
     expect(s.taken).toEqual([["shell"]]);
     expect(s.notes).toEqual([
       '/alpha takes the whole shell tool away for "Bash(rm *)": Tachikoma cannot take away part of a tool.',
     ]);
-    expect(await s.tool.run({ skill: "alpha" }, ctx)).toBe("alpha : out of echo alpha\n");
+    expect(await s.tool.run({ skill: "alpha" }, ctx)).toBe(`${line("/skills/alpha")}alpha : out of echo alpha\n`);
     expect([...s.uses]).toEqual([["alpha", 2]]);
   });
 
@@ -129,7 +134,7 @@ describe("skill tool", () => {
     }
     expect([s.ran, [...s.uses], s.taken, s.notes]).toEqual([[], [], [], []]);
     s.active.add("lazy");
-    expect(await s.tool.run({ skill: "lazy" }, ctx)).toBe("lazy : out of echo lazy\n");
+    expect(await s.tool.run({ skill: "lazy" }, ctx)).toBe(`${line("/skills/lazy")}lazy : out of echo lazy\n`);
   });
 
   it("gives the one line when the skill does not run, counting no use and taking nothing away", async () => {
@@ -193,7 +198,7 @@ describe("skill tool", () => {
     expect(running).toHaveLength(1); // not a call that worked yet, for the lesson ask
     expect(await tasks.all[0]!.done).toEqual({ state: "done", text: "found it" });
     const task = (text: string) => [{ role: "user", parts: [{ type: "text", text }] }];
-    expect(worker.seen[0]).toEqual(task("forky now: out of echo forky\n"));
+    expect(worker.seen[0]).toEqual(task(`${line("/skills/forky")}forky now: out of echo forky\n`));
     wait = true;
     expect(await s.tool.run({ skill: "forky", args: "again" }, ctx)).toBe("found it again");
     expect([s.ran, [...s.uses], s.taken, s.notes]).toEqual([
@@ -226,7 +231,94 @@ describe("skill tool", () => {
     ]);
     expect(s.notes).toEqual(["/forky's subagent stays on fake:a: you said no to other:x."]);
     // The subagent ran on the lead, sent its task alone, none of the conversation; the turn ran on b.
-    expect(lead.seen).toEqual([[{ role: "user", parts: [{ type: "text", text: "forky : out of echo forky\n" }] }]]);
+    const text = `${line("/skills/forky")}forky : out of echo forky\n`;
+    expect(lead.seen).toEqual([[{ role: "user", parts: [{ type: "text", text }] }]]);
     expect(b.seen).toHaveLength(2);
+  });
+});
+
+// Step 19b (the user's choice after step 19; the approved drafts/skill-folder-line.md): with the sandbox off, a skill's
+// filled text begins with one line naming its folder on the host, then a blank line, as Claude Code begins it, so the
+// model can run the skill's scripts by their full paths. In the sandbox the host's folder is not there: no line.
+describe("skill tool, the skill's folder line", () => {
+  const task = (text: string) => [{ role: "user", parts: [{ type: "text", text }] }];
+
+  it("begins what a skill the model calls gives with the line naming its folder, then a blank line", async () => {
+    const s = setup([skillOf("alpha")]);
+    const ctx = await tempContext();
+    expect(await s.tool.run({ skill: "alpha", args: "now" }, ctx)).toBe(
+      `${line("/skills/alpha")}alpha now: out of echo alpha\n`,
+    );
+  });
+
+  it("puts the line after the typed line for a skill the user types, before the skill's text", async () => {
+    const ctx = await tempContext();
+    const lead = new FakeProvider("a", [reply("ok")]);
+    const alpha = skillOf("alpha");
+    const s = setup([alpha]);
+    const session = new Session({ lead, tools: [s.tool], system: "t", ctx, bus: new Bus(), skills: s.tool });
+    await session.send("/alpha now", undefined, undefined, undefined, s.tool.typed(alpha, "now"));
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([
+      { type: "text", text: "/alpha now" },
+      { type: "text", text: `${line("/skills/alpha")}alpha now: out of echo alpha\n`, from: "skill" },
+    ]);
+  });
+
+  it("begins a fork skill's subagent task, its whole task, with the line", async () => {
+    const ctx = await tempContext();
+    const worker = new FakeProvider("w", [reply("found it")]);
+    const tasks = new Tasks({ bus: new Bus(), max: 1, worker: () => worker, system: "sub", tools: [], ctx });
+    const s = setup([skillOf("forky", "context: fork\n")], [], { more: () => ({ fork: { tasks, wait: true } }) });
+    expect(await s.tool.run({ skill: "forky", args: "now" }, ctx)).toBe("found it");
+    expect(worker.seen[0]).toEqual(task(`${line("/skills/forky")}forky now: out of echo forky\n`));
+  });
+
+  it("adds no line in the sandbox: not to a skill the model calls, one the user types, or a fork's task", async () => {
+    const ctx = await tempContext();
+    const lead = new FakeProvider("a", [reply("ok")]);
+    const worker = new FakeProvider("w", [reply("found it")]);
+    const tasks = new Tasks({ bus: new Bus(), max: 1, worker: () => worker, system: "sub", tools: [], ctx });
+    const alpha = skillOf("alpha");
+    const more = () => ({ where: "box" as const, fork: { tasks, wait: true } });
+    const s = setup([alpha, skillOf("forky", "context: fork\n")], [], { more });
+    expect(await s.tool.run({ skill: "alpha", args: "now" }, ctx)).toBe("alpha now: out of echo alpha\n");
+    const session = new Session({ lead, tools: [s.tool], system: "t", ctx, bus: new Bus(), skills: s.tool });
+    await session.send("/alpha now", undefined, undefined, undefined, s.tool.typed(alpha, "now"));
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([
+      { type: "text", text: "/alpha now" },
+      { type: "text", text: "alpha now: out of echo alpha\n", from: "skill" },
+    ]);
+    expect(await s.tool.run({ skill: "forky", args: "now" }, ctx)).toBe("found it");
+    expect(worker.seen[0]).toEqual(task("forky now: out of echo forky\n"));
+  });
+
+  it("adds no line to a skill's file read with file, which is a file and not the skill's text", async () => {
+    const folder = path.join(tempDir("tachi-skilltool-"), "alpha");
+    await mkdir(folder);
+    await writeFile(path.join(folder, "ref.md"), "the reference");
+    const alpha = skillFrom("---\nname: alpha\ndescription: does alpha\n---\nalpha\n", folder, "userSettings");
+    const st = await stat(path.dirname(folder), { bigint: true });
+    const kept = { real: path.dirname(folder), id: `${st.dev}:${st.ino}`, missing: [] };
+    const s = setup([alpha.skill!], [], { kept: { user: kept, project: { refused: "not used" } } });
+    expect(await s.tool.run({ skill: "alpha", file: "ref.md" }, await tempContext())).toBe("the reference");
+  });
+
+  it("names the real folder on the host: a built-in skill's in the install, a user's and a project's", async () => {
+    const home = tempDir("tachi-skillhome-");
+    const root = tempDir("tachi-skillroot-");
+    for (const [base, name] of [[home, "mine"], [root, "ours"]] as const) {
+      const folder = path.join(base, ".tachikoma", "skills", name);
+      await mkdir(folder, { recursive: true });
+      await writeFile(path.join(folder, "SKILL.md"), `---\ndescription: does ${name}\n---\n${name}\n`);
+    }
+    const registry = await Registry.open({ home, root, commands: [] });
+    const s = setup([], [], { registry });
+    const ctx = await tempContext();
+    const begins = async (name: string) => String(await s.tool.run({ skill: name }, ctx)).split("\n\n")[0];
+    expect(await begins("brainstorming")).toBe(line(path.join(SUPERPOWERS, "brainstorming")).trimEnd());
+    const user = path.join(await realpath(home), ".tachikoma", "skills", "mine");
+    const project = path.join(await realpath(root), ".tachikoma", "skills", "ours");
+    expect(await begins("mine")).toBe(line(user).trimEnd());
+    expect(await begins("ours")).toBe(line(project).trimEnd());
   });
 });

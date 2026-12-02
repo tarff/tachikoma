@@ -990,7 +990,7 @@ process.stdin.resume().on("end", () => {
     });
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
     const env = { cwd: proj, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, ...home };
-    return { ...(await tachiLater("--lead", "openai:lead", "-p", o.prompt, env)), sent, proj };
+    return { ...(await tachiLater("--lead", "openai:lead", "-p", o.prompt, env)), sent, proj, home: home.HOME };
   }
   const skillText = (name: string, front: string, body: string) =>
     `---\nname: ${name}\ndescription: does ${name}\n${front}---\n${body}`;
@@ -1001,7 +1001,10 @@ process.stdin.resume().on("end", () => {
     expect([r.code, r.stdout, r.stderr]).toEqual([0, "done\n", ""]);
     expect(r.sent).toHaveLength(1);
     expect(r.sent[0]!.role).toBe("user");
-    expect(r.sent[0]!.content).toMatch(/^\/alpha the plan\nLook at the plan\.\n/);
+    // With the sandbox off, the skill's text begins with its folder on the host (step 19b).
+    const folder = path.join(realpathSync.native(r.home), ".tachikoma", "skills", "alpha");
+    const begins = `/alpha the plan\nBase directory for this skill: ${folder}\n\nLook at the plan.\n`;
+    expect(String(r.sent[0]!.content).slice(0, begins.length)).toBe(begins);
   });
 
   it("with -p, refuses /new-skill with its line and exit code 1, sending nothing", { timeout: 60_000 }, async () => {
