@@ -107,6 +107,28 @@ describe("commandMenu", () => {
     expect(commandMenu("/le", 1)).toBeNull();
     expect(commandMenu("", 0)).toBeNull();
   });
+
+  // Release 10 plan, step 15: the skills the user may type follow the built-in commands, before the MCP servers'
+  // prompts, each with its argument-hint, escaped, as its note; one with no hint has none. They narrow as the commands
+  // do.
+  it("lists the skills after the commands and before the servers' prompts, each with its argument-hint", () => {
+    const skills = () => [
+      { name: "fix-issue", hint: "[issue-number]\nsecond line" },
+      { name: "brainstorming" },
+      { name: "Odd", hint: "a\u001b" },
+    ];
+    const prompts = () => [{ server: "fake", prompt: { name: "greet" }, command: "/fake:greet" }];
+    const m = commandMenu("/", 1, prompts, skills)!;
+    expect(m.entries.slice(-4)).toEqual([
+      { label: "/fix-issue", note: "[issue-number]", fill: "/fix-issue ", run: "/fix-issue" },
+      { label: "/brainstorming", fill: "/brainstorming ", run: "/brainstorming" },
+      { label: "/Odd", note: "a\\u001b", fill: "/Odd ", run: "/Odd" },
+      { label: "/fake:greet", fill: "/fake:greet ", run: "/fake:greet" },
+    ]);
+    expect(labels(commandMenu("/F", 2, prompts, skills))).toEqual(["/fix-issue", "/fake:greet"]);
+    expect(labels(commandMenu("/o", 2, prompts, skills))).toEqual(["/Odd"]);
+    expect(commandMenu("/b x", 4, prompts, skills)).toBeNull();
+  });
 });
 
 describe("pathMenu", () => {

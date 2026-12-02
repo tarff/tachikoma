@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { Declined } from "../core/permissions.js";
+import type { TypedSkill } from "../core/session.js";
 import type { ToolSpec } from "../core/types.js";
 import { skillFile } from "../skills/files.js";
 import { type Invoking, invoke } from "../skills/invoke.js";
 import { listing } from "../skills/listing.js";
+import type { Skill } from "../skills/load.js";
 import { switchOn } from "../skills/paths.js";
 import type { Registry } from "../skills/registry.js";
 import { defineTool, type Tool } from "./tool.js";
@@ -36,9 +38,13 @@ export interface SkillToolOptions {
 // with the line to show when the names alone are over the list's budget. `spec` is the list whole, as it is when no
 // size is known yet, at the launch's start line. `switchOn`: the `paths` skills a file the lead's file tool worked on
 // matches join `active` (step 14; skills/paths.ts), `rel` the file's path from the project's root.
+// `typed`: a skill the user typed as `/name args` (release 10 plan, step 15), whatever its spelling, the caller having
+// found it one the user may type: its UserPromptExpansion fields (A2; the checks' answer 3), and its run through the
+// shared path as the user's, one use counted when it runs. The session fires the event, then runs it.
 export interface SkillTool extends Tool {
   listed(window: number | null, tokens: (chars: number) => number | null): { spec: ToolSpec; over?: string };
   switchOn(rel: string): void;
+  typed(skill: Skill, args: string): TypedSkill;
 }
 
 export function skillTool(o: SkillToolOptions): SkillTool {
@@ -79,5 +85,18 @@ export function skillTool(o: SkillToolOptions): SkillTool {
     return { spec: { ...tool.spec, description: DESCRIPTION + l.text }, ...(l.over !== undefined && { over: l.over }) };
   };
   const switched = (rel: string) => switchOn(o.registry, o.active, rel);
-  return { ...tool, spec: listed(null, () => null).spec, listed, switchOn: switched };
+  const typed = (skill: Skill, args: string): TypedSkill => ({
+    fields: {
+      expansion_type: "slash_command",
+      command_name: skill.name,
+      command_args: args,
+      command_source: skill.source,
+    },
+    run: async (signal) => {
+      const r = await invoke({ ...o.context(), skill, args, invokedBy: "user", ...(signal && { signal }) });
+      if (!("refused" in r)) o.uses.set(skill.name, (o.uses.get(skill.name) ?? 0) + 1);
+      return r;
+    },
+  });
+  return { ...tool, spec: listed(null, () => null).spec, listed, switchOn: switched, typed };
 }

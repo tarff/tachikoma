@@ -20,7 +20,9 @@ import type { UserRules } from "../safety/rules.js";
 import type { Shell } from "../safety/split.js";
 import { SETTINGS, type Settings, shownFile } from "../settings.js";
 import { watchSettings } from "../settingsWatch.js";
+import type { Registry } from "../skills/registry.js";
 import { noted } from "../tools/files.js";
+import type { SkillTool } from "../tools/skill.js";
 import type { TodoItem } from "../tools/todo.js";
 import { characters, contextsOf, FROM, gray, isFile, type OpenForm, type Question, REWIND_WORDS, SHORTEN_WORDS, STOPPING, visualSelection } from "./app/constants.js";
 import { handover } from "./app/handover.js";
@@ -178,6 +180,9 @@ export interface AppProps {
   // The shell the shell tool runs in (split.ts, shellOf), by which its commands' rows fold (release 8c plan, Task 15); the
   // host's when not given.
   shell?: Shell;
+  // The skills (cli.tsx), for the `/` menu and a typed `/name args` (release 10 plan, step 15): the registry's look-up
+  // and menu, and the skill tool's run of a typed skill; without them, as in most tests, none can be typed.
+  skills?: Pick<Registry, "lookup" | "menu"> & Pick<SkillTool, "typed">;
 }
 
 type OutputArea = ReturnType<typeof output>;

@@ -8341,3 +8341,191 @@ describe("Session, the skill tool", () => {
     expect([...active]).toEqual([]);
   });
 });
+
+// Release 10 plan, step 15: a skill typed as `/name args`. UserPromptSubmit sees the typed line, then
+// UserPromptExpansion gets the command's fields, and only then do the skill's commands run; the model is given the
+// typed line, then the skill's text, marked a skill's (Q32 (a)).
+describe("Session, a typed skill", { timeout: 15_000 }, () => {
+  // The hook appends its input to the file named by its first argument, then prints its second and exits with its
+  // third.
+  const SCRIPT = `const fs = require("fs");
+const [out, stdout, code] = process.argv.slice(2);
+let text = "";
+process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () => {
+  fs.appendFileSync(out, text + "\\n");
+  process.stdout.write(stdout);
+  process.exit(Number(code));
+});`;
+  const skillOf = (name: string, source: Skill["source"] = "userSettings", front = "") => {
+    const text = `---\nname: ${name}\ndescription: does ${name}\n${front}---\n${name} $ARGUMENTS: !\`echo ${name}\`\n`;
+    return skillFrom(text, `/skills/${name}`, source).skill!;
+  };
+  // Each request's tools' names, beside the scripted replies.
+  class Offers extends FakeProvider {
+    readonly tools: string[][] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.tools.push(req.tools.map((t) => t.name));
+      return super.complete(req);
+    }
+  }
+  type Says = { event: Event; stdout: string; code?: number };
+  // The skill tool as the launch makes it, each command ending at once with `out of <command>`, exit code 1 when
+  // `o.fails`, every command allowed unless `o.no`; hooks at `o.says`, each matching every command.
+  async function setup(o: { says?: Says[]; turns: Turn[]; no?: boolean; fails?: boolean }) {
+    const own = await tempDir("tachi-typed-");
+    const script = path.join(own, "hook.cjs");
+    writeFileSync(script, SCRIPT);
+    const out = path.join(own, "inputs.jsonl");
+    const hooks: Hook[] = (o.says ?? []).map((s) => ({
+      event: s.event,
+      matcher: { all: true },
+      command: process.execPath,
+      args: [script, out, s.stdout, String(s.code ?? 0)],
+      async: false,
+      where: "",
+    }));
+    const ran: string[] = [];
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("not used")),
+      start: (handed) => {
+        const command = handed.replace(/^exec 2>&1\n/, "");
+        ran.push(command);
+        const done: ExecResult = { code: o.fails ? 1 : 0, signal: null, stdout: `out of ${command}\n`, stderr: "" };
+        return standInRun(Promise.resolve(done));
+      },
+    };
+    const bus = new Bus();
+    const notes: string[] = [];
+    bus.on("note", (line) => notes.push(line));
+    bus.on("hook-note", (line) => notes.push(line));
+    const ctx = await tempContext();
+    const where: Where = {
+      sessionId: () => "s1", transcript: () => undefined, root: ctx.root, mode: () => "never", effort: () => undefined,
+      lead: () => "fake:a",
+    };
+    let session!: Session;
+    const kept = { user: { refused: "not used" }, project: { refused: "not used" } };
+    const tool = skillTool({
+      registry: { model: () => [], lookup: () => undefined, kept },
+      uses: new Map(),
+      active: new Set(),
+      context: () => ({
+        sessionId: session.id,
+        projectDir: "/work",
+        effort: "",
+        gate: new PermissionGate("project", async () => !o.no),
+        executor,
+        cwd: "/work",
+        where: "host",
+        timeout: DEFAULT_TIMEOUT,
+        platform: "linux",
+        gitBash: () => null,
+      }),
+      takeAway: (names) => session.takeAway(names),
+      note: (line) => bus.emit("note", line),
+    });
+    const lead = new Offers("a", o.turns);
+    session = new Session({
+      lead, tools: [tool, writeFileTool, echo], system: "t", ctx, bus, skills: tool,
+      ...(hooks.length && { hooks: new Hooks({ hooks, off: false, leftOut: [] }, where, bus) }),
+    });
+    const lines = () => (existsSync(out) ? readFileSync(out, "utf8").split("\n").filter(Boolean) : []);
+    const inputs = () => lines().map((l) => JSON.parse(l) as Record<string, unknown>);
+    // The prompt `line`, typing `skill` with `args`.
+    const typed = (line: string, skill: Skill, args: string) =>
+      session.send(line, undefined, undefined, undefined, tool.typed(skill, args));
+    return { session, lead, tool, ran, notes, inputs, typed };
+  }
+  const answer = (fields: object) =>
+    JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptExpansion", ...fields } });
+  const hookText = (event: Event, text: string) => ({ type: "text", text: `${event} hook:\n${text}`, from: "hooks" });
+
+  it("fires UserPromptExpansion after UserPromptSubmit, with the typed line and the skill's fields, from each source",
+    async () => {
+      const says: Says[] = [{ event: "UserPromptSubmit", stdout: "" }, { event: "UserPromptExpansion", stdout: "" }];
+      const cases: [Skill, string][] = [
+        [skillOf("alpha", "builtin"), "builtin"],
+        [skillOf("alpha", "userSettings"), "userSettings"],
+        [{ ...skillOf("alpha", "projectSettings"), name: "project:alpha" }, "projectSettings"],
+      ];
+      for (const [skill, source] of cases) {
+        const s = await setup({ says, turns: [reply("ok")] });
+        const prompt = `/${skill.name}   two words`;
+        await s.typed(prompt, skill, "two words");
+        expect(s.inputs()).toEqual([
+          expect.objectContaining({ hook_event_name: "UserPromptSubmit", prompt }),
+          expect.objectContaining({
+            hook_event_name: "UserPromptExpansion", expansion_type: "slash_command", command_name: skill.name,
+            command_args: "two words", command_source: source, prompt,
+          }),
+        ]);
+      }
+    });
+
+  it("sends the typed line, then the skill's text marked a skill's, once each, and a UserPromptExpansion hook's text",
+    async () => {
+      const says: Says[] = [{ event: "UserPromptExpansion", stdout: answer({ additionalContext: "mind the tests" }) }];
+      const s = await setup({ says, turns: [reply("ok")] });
+      expect(await s.typed("/alpha now", skillOf("alpha"), "now")).toBeUndefined();
+      expect(s.lead.seen).toHaveLength(1);
+      expect(s.lead.seen[0]!.at(-1)!.parts).toEqual([
+        { type: "text", text: "/alpha now" },
+        { type: "text", text: "alpha now: out of echo alpha\n", from: "skill" },
+        hookText("UserPromptExpansion", "mind the tests"),
+      ]);
+      expect(s.ran).toEqual(["echo alpha"]);
+      // What was typed is the prompt, by the rules rewind and memory already have.
+      expect(s.session.prompts).toEqual(["/alpha now"]);
+    });
+
+  it.each([
+    ["a block", JSON.stringify({ decision: "block", reason: "not today" }), 0, { blocked: "not today" },
+      "A UserPromptExpansion hook blocked /alpha: not today"],
+    ["exit 2 with no error output", "", 2, { blocked: "" }, "A UserPromptExpansion hook blocked /alpha."],
+    ["a continue: false", JSON.stringify({ continue: false, stopReason: "halt" }), 0, { stopped: "halt", unsent: true },
+      "A UserPromptExpansion hook stopped the turn: halt"],
+  ] as const)("runs no command and sends nothing at a UserPromptExpansion hook's %s",
+    async (_name, stdout, code, ended, line) => {
+      const s = await setup({ says: [{ event: "UserPromptExpansion", stdout, code }], turns: [reply("ok")] });
+      expect(await s.typed("/alpha now", skillOf("alpha"), "now")).toEqual(ended);
+      expect([s.ran, s.lead.seen, s.session.messages, s.session.prompts, s.notes]).toEqual([[], [], [], [], [line]]);
+    });
+
+  it("takes the skill's disallowed-tools away from the turn's first request, and gives them back at the next turn",
+    async () => {
+      const s = await setup({ turns: [reply("ok"), reply("again")] });
+      await s.typed("/alpha now", skillOf("alpha", "userSettings", 'disallowed-tools: ["Write"]\n'), "now");
+      await s.session.send("more");
+      expect(s.lead.tools).toEqual([["skill", "echo"], ["skill", "write_file", "echo"]]);
+    });
+
+  it("starts no request for a skill that does not run, giving its one line, its notes said", async () => {
+    const says: Says[] = [{ event: "UserPromptSubmit", stdout: "" }];
+    const failing = await setup({ turns: [reply("ok")], fails: true, says });
+    const two = { ...skillOf("alpha"), body: "!`echo one`\n!`echo two`\n" };
+    expect(await failing.typed("/alpha", two, "")).toEqual({
+      unexpanded: 'Shell command failed for pattern "echo one":\nout of echo one',
+    });
+    const after = [failing.ran, failing.lead.seen, failing.session.messages, failing.session.prompts];
+    expect(after).toEqual([["echo one"], [], [], []]);
+    const declined = await setup({ turns: [reply("ok")], no: true });
+    expect(await declined.typed("/alpha", skillOf("alpha"), "")).toEqual({
+      unexpanded: 'Shell command permission check failed for pattern "echo alpha"',
+    });
+    expect([declined.ran, declined.lead.seen]).toEqual([[], []]);
+    // A fork skill is refused, until step 17 builds it, with the shared path's line.
+    const fork = await setup({ turns: [reply("ok")] });
+    expect(await fork.typed("/alpha", skillOf("alpha", "userSettings", "context: fork\n"), "")).toEqual({
+      unexpanded: "Skill alpha has `context: fork` in frontmatter, which Tachikoma does not run yet " +
+        "(built in a later step)",
+    });
+    expect(fork.lead.seen).toEqual([]);
+    // The lines gathered before it stopped are said.
+    const noted = await setup({ turns: [reply("ok")] });
+    const stopped = { ...noted.tool.typed(skillOf("alpha"), ""), run: async () => ({
+      refused: "it stopped", notes: ["Not run in /alpha: echo zero (blocked by hook)"],
+    }) };
+    await noted.session.send("/alpha", undefined, undefined, undefined, stopped);
+    expect(noted.notes).toEqual(["Not run in /alpha: echo zero (blocked by hook)"]);
+  });
+});

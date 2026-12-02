@@ -28,7 +28,7 @@ import type { Workspace } from "../../src/exec/workspace.js";
 import { cannot, Session, type SessionOptions } from "../../src/core/session.js";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
-import { DOUBLE_PRESS_MS } from "../../src/tui/app/constants.js";
+import { DOUBLE_PRESS_MS, NAMES } from "../../src/tui/app/constants.js";
 import { projectFile } from "../../src/core/datadir.js";
 import { attachErrorLog } from "../../src/core/errorlog.js";
 import { exportText } from "../../src/core/exportText.js";
@@ -47,10 +47,12 @@ import { LESSONS } from "../../src/memory/paths.js";
 import { Saver } from "../../src/memory/saver.js";
 import { lessonLabel } from "../../src/tools/memory.js";
 import { Tasks } from "../../src/core/tasks.js";
-import { shellTools } from "../../src/tools/commands.js";
+import { DEFAULT_TIMEOUT, shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS } from "../../src/tools/index.js";
+import { skillTool } from "../../src/tools/skill.js";
+import { Registry } from "../../src/skills/registry.js";
 import type { Event as HookEvent, Hook, HooksConfig } from "../../src/hooks/config.js";
 import { Hooks } from "../../src/hooks/hooks.js";
 import { type Ran, runHook } from "../../src/hooks/run.js";
@@ -234,6 +236,10 @@ async function mount(
     // The lead's file copies taken in "off" through the project's workspace, as cli.tsx gives them (release 9 plan, step
     // 12), or in the place named; none when not given.
     copies?: boolean | string;
+    // The skills, as cli.tsx makes them (release 10 plan, step 15): the registry over `home`, the mount's project
+    // folder, whose skills `project` writes first, and the built-in folders given, none unless given; none when not
+    // given.
+    skills?: { home: string; builtIn?: string[]; project?: (root: string) => void };
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -311,6 +317,27 @@ async function mount(
     // A rewind's two reads of the session's file, as cli.tsx gives the window's (release 9 plan, step 5).
     rewinding: windowSessions,
   });
+  // The skill tool's run of a typed skill, as cli.tsx makes it: asked about through the session's own gate, run in the
+  // project folder.
+  opts.skills?.project?.(ctx.root);
+  const places = opts.skills && {
+    home: opts.skills.home, root: ctx.root, commands: NAMES, builtIn: opts.skills.builtIn ?? [],
+  };
+  const registry = places && (await Registry.open(places));
+  const skill = registry && skillTool({
+    registry,
+    uses: new Map(),
+    active: new Set(),
+    context: () => ({
+      sessionId: session.id, projectDir: ctx.root, effort: "", gate, ...(hooks ? { hooks } : {}),
+      executor: ctx.executor, cwd: ctx.root, where: "host", timeout: DEFAULT_TIMEOUT,
+    }),
+    takeAway: (names) => session.takeAway(names),
+    note: (line) => bus.emit("note", line),
+  });
+  const typing: AppProps["skills"] = registry && skill
+    ? { lookup: (n) => registry.lookup(n), menu: () => registry.menu(), typed: skill.typed }
+    : undefined;
   const historyFile = opts.historyFile ?? path.join(histories, `${nextHistory++}.jsonl`);
   if (opts.past) writeFileSync(historyFile, opts.past.map((p) => `${JSON.stringify(p)}\n`).join(""));
   const screen = new Screen(
@@ -378,6 +405,7 @@ async function mount(
       hooks={hooks}
       {...(mcp ? { mcp } : {})}
       memory={opts.memory}
+      skills={typing}
     />
   );
   const app = render(themed(tree, opts.theme));
@@ -15214,6 +15242,73 @@ describe("App's MCP", () => {
     expect(lead.seen).toEqual([]);
   });
 
+  // Release 10 plan, step 15: UserPromptExpansion for a typed MCP prompt, its fields per A2 and the checks' answer 3,
+  // after UserPromptSubmit and before the prompt is fetched; and for a typed skill beside it, which leaves the MCP
+  // prompts typed as before. A built-in command fires nothing.
+  it("fires UserPromptExpansion for a typed MCP prompt and a typed skill, after UserPromptSubmit, none for /hooks",
+    async () => {
+      const { dir, config, servers } = await mcpSetup();
+      const out = path.join(dir, "inputs.jsonl");
+      const script = path.join(dir, "hook.cjs");
+      const append = `require("fs").appendFileSync(${JSON.stringify(out)}, s + "\\n")`;
+      writeFileSync(script, `let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => ${append});`);
+      const hook = (event: HookEvent): Hook =>
+        ({ event, matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" });
+      const lead = new FakeProvider("a", [reply("greeted"), reply("thought")]);
+      const h = tempDir("tachi-skills-home-");
+      const alpha = path.join(h, ".tachikoma", "skills", "alpha");
+      mkdirSync(alpha, { recursive: true });
+      writeFileSync(path.join(alpha, "SKILL.md"), "---\nname: alpha\ndescription: d\n---\nThink.\n");
+      const hooks = [hook("UserPromptSubmit"), hook("UserPromptExpansion")];
+      const mcp = servers([await config("fake", { prompts: [GREET] })]);
+      const m = await mount([], { lead, hooks, skills: { home: h }, mcp });
+      await soon(() => expect(states(m.mcp!.servers)).toEqual(["fake ready"]));
+      await type(m.app, "/fake:greet Ann");
+      await shows(m.app, "greeted");
+      expect(lastSent(lead)).toEqual([
+        { type: "text", text: "/fake:greet Ann" },
+        { type: "text", text: "Say hello to Ann.", from: "server" },
+      ]);
+      await type(m.app, "/hooks");
+      await type(m.app, "/alpha  now");
+      await shows(m.app, "thought");
+      const inputs = readFileSync(out, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as object);
+      expect(inputs).toEqual([
+        expect.objectContaining({ hook_event_name: "UserPromptSubmit", prompt: "/fake:greet Ann" }),
+        expect.objectContaining({
+          hook_event_name: "UserPromptExpansion", expansion_type: "mcp_prompt", command_name: "fake:greet",
+          command_args: "Ann", command_source: "mcp", prompt: "/fake:greet Ann",
+        }),
+        expect.objectContaining({ hook_event_name: "UserPromptSubmit", prompt: "/alpha  now" }),
+        expect.objectContaining({
+          hook_event_name: "UserPromptExpansion", expansion_type: "slash_command", command_name: "alpha",
+          command_args: "now", command_source: "userSettings", prompt: "/alpha  now",
+        }),
+      ]);
+    });
+
+  it("fetches no prompt a UserPromptExpansion hook blocks, and gives the words back", async () => {
+    const { dir, config, servers } = await mcpSetup();
+    const log = path.join(dir, "log.jsonl");
+    const script = path.join(dir, "block.cjs");
+    const answer = JSON.stringify({ decision: "block", reason: "not yet" });
+    writeFileSync(script, `process.stdin.resume().on("end", () => process.stdout.write(${JSON.stringify(answer)}));`);
+    const hooks: Hook[] = [{
+      event: "UserPromptExpansion", matcher: { all: true }, command: process.execPath, args: [script], async: false,
+      where: "",
+    }];
+    const lead = new FakeProvider("a", [reply("never")]);
+    const fake = servers([await config("fake", { prompts: [GREET], log })]);
+    const { app, mcp } = await mount([], { lead, hooks, mcp: fake });
+    await soon(() => expect(states(mcp!.servers)).toEqual(["fake ready"]));
+    await type(app, "/fake:greet Ann");
+    await soon(() => expect(plain(app)).toContain("A UserPromptExpansion hook blocked /fake:greet: not yet"));
+    await soon(() => expect(plain(app)).toContain(BACK));
+    expect(app.lastFrame()).toContain("\u203a /fake:greet Ann");
+    expect(readLog(log).map((m) => m.method).filter((m) => m === "prompts/get")).toEqual([]);
+    expect(lead.seen).toEqual([]);
+  });
+
   // A dropped remote server is connected again before the read, and a read that never reached it goes once more on a new
   // connection, as a tool call does (choices 13, 33).
   it("connects a dropped remote server again before reading from it, and reads once more when the read never reached it", async () => {
@@ -17606,5 +17701,134 @@ describe("App's Notification hooks (release 8e plan, step 17)", { timeout: 60_00
         expect(fired(w.runs)).toEqual([]);
       });
     });
+  });
+});
+
+// Release 10 plan, step 15: a skill typed as `/name args` in the window. The `/` menu lists the skills the user may
+// type; a typed skill's line and then its text go to the model, the window and rewind keeping the typed line; one
+// that does not run sends nothing, says why and gives the words back.
+describe("App's typed skills", { timeout: 30_000 }, () => {
+  const BACK = "Your words are back in the prompt box.";
+  const lastSent = (lead: FakeProvider, i = 0) => lead.seen[i]!.at(-1)!.parts;
+  // A red line may wrap: its words looked for without colours, blanks or line breaks.
+  const bare = (s: string) => stripVTControlCharacters(s).replace(/\s/g, "");
+  const shown = (app: ReturnType<typeof render>, line: string) => bare(app.lastFrame()!).includes(bare(line));
+  // The skill `name` in the skills folder `dir`, with `front` in its frontmatter and `body` as its text.
+  const skill = (dir: string, name: string, front: string, body: string) => {
+    mkdirSync(path.join(dir, name), { recursive: true });
+    const text = `---\nname: ${name}\ndescription: does ${name}\n${front}---\n${body}\n`;
+    writeFileSync(path.join(dir, name, "SKILL.md"), text);
+  };
+  // A home whose skills folder holds `made`'s skills.
+  const home = (made: (dir: string) => void) => {
+    const h = tempDir("tachi-skills-home-");
+    made(path.join(h, ".tachikoma", "skills"));
+    return h;
+  };
+
+  it("lists the skills the user may type in the / menu with their argument-hints, not one with user-invocable: false",
+    async () => {
+      const h = home((d) => {
+        skill(d, "alpha", "argument-hint: \"[topic]\"\n", "a");
+        skill(d, "beta", "", "b");
+        skill(d, "hidden", "user-invocable: false\n", "h");
+      });
+      const { app } = await mount([], { skills: { home: h } });
+      await press(app, "/al");
+      await until(app, "  /alpha  [topic]\n");
+      await press(app, "\u0015", "/be"); // Ctrl+U empties the prompt
+      await until(app, "  /beta\n");
+      await press(app, "\u0015", "/h");
+      await until(app, "/hooks");
+      expect(app.lastFrame()).not.toContain("/hidden");
+    });
+
+  it("sends a typed skill's line as typed, then its text, once each, and shows only the typed line", async () => {
+    const lead = new FakeProvider("a", [reply("thought")]);
+    const h = home((d) => skill(d, "alpha", "", "Think about $ARGUMENTS."));
+    const { app, session } = await mount([], { lead, skills: { home: h } });
+    await type(app, "/alpha the  plan");
+    await until(app, "thought");
+    expect(lastSent(lead)).toEqual([
+      { type: "text", text: "/alpha the  plan" },
+      { type: "text", text: "Think about the  plan.\n", from: "skill" },
+    ]);
+    expect(app.lastFrame()).toContain("\n\u203a /alpha the  plan\n");
+    expect(app.lastFrame()).not.toContain("Think about");
+    expect(session.prompts).toEqual(["/alpha the  plan"]);
+  });
+
+  it("reaches a typed skill by project:name, superpowers:name and its folder's name", async () => {
+    const lead = new FakeProvider("a", [reply("one"), reply("two"), reply("three")]);
+    const builtIn = tempDir("tachi-skills-builtin-");
+    skill(builtIn, "beta", "", "built-in beta");
+    const h = home((d) => {
+      skill(d, "alpha", "", "user alpha");
+      skill(d, "folder", "", "x");
+      writeFileSync(path.join(d, "folder", "SKILL.md"), "---\nname: renamed\ndescription: d\n---\nby its folder\n");
+    });
+    const project = (root: string) => skill(path.join(root, ".tachikoma", "skills"), "alpha", "", "project alpha");
+    const { app } = await mount([], { lead, skills: { home: h, builtIn: [builtIn], project } });
+    await type(app, "/project:alpha now");
+    await until(app, "one");
+    await type(app, "/superpowers:beta");
+    await until(app, "two");
+    await type(app, "/folder");
+    await until(app, "three");
+    expect([1, 2, 3].map((n) => lastSent(lead, n - 1)[1])).toEqual([
+      { type: "text", text: "project alpha\n\n\nARGUMENTS: now", from: "skill" },
+      { type: "text", text: "built-in beta\n", from: "skill" },
+      { type: "text", text: "by its folder\n", from: "skill" },
+    ]);
+  });
+
+  it("runs a paths skill typed by its name before any file has switched it on", async () => {
+    const lead = new FakeProvider("a", [reply("ran")]);
+    const h = home((d) => skill(d, "lazy", "paths: src/**/*.ts\n", "lazy $ARGUMENTS"));
+    const { app } = await mount([], { lead, skills: { home: h } });
+    await type(app, "/lazy now");
+    await until(app, "ran");
+    expect(lastSent(lead)[1]).toEqual({ type: "text", text: "lazy now\n", from: "skill" });
+  });
+
+  it("still says an unknown /word is no command, sending nothing, and says the / menu has the skills", async () => {
+    const h = home((d) => skill(d, "alpha", "", "a"));
+    const { app, session } = await mount([], { skills: { home: h } });
+    await type(app, "/nope");
+    await until(app, "Unknown command: /nope.");
+    await waitFor(() => shown(app, "/vim, /exit. Type / to see the skills as well."));
+    expect(session.messages).toEqual([]);
+  });
+
+  it("says in red why a typed skill did not run, sends nothing, and gives the words back", async () => {
+    await inColour(1, async () => {
+      const lead = new FakeProvider("a", [reply("never")]);
+      const h = home((d) => skill(d, "forky", "context: fork\n", "f"));
+      const { app } = await mount([], { lead, skills: { home: h } });
+      await type(app, "/forky now");
+      await waitFor(() => shown(app, BACK));
+      const line = "Skill forky has `context: fork` in frontmatter, which Tachikoma does not run yet " +
+        "(built in a later step)";
+      expect(app.lastFrame()).toContain(`\u001b[31m${line.slice(0, 20)}`);
+      expect(shown(app, `${line}${BACK}`)).toBe(true);
+      expect(app.lastFrame()).toContain("\u203a /forky now");
+      expect(lead.seen).toEqual([]);
+    });
+  });
+
+  it("puts the typed skill's line back in the prompt box at a rewind to its turn, not the skill's text", async () => {
+    const lead = new FakeProvider("a", [reply("One."), reply("Two.")]);
+    const h = home((d) => skill(d, "alpha", "", "Think about $ARGUMENTS."));
+    const { app, session } = await mount([], { lead, save: true, skills: { home: h } });
+    await type(app, "one");
+    await until(app, "One.");
+    await type(app, "/alpha the plan");
+    await until(app, "Two.");
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\r", "\r"); // the newest prompt: Restore conversation
+    await until(app, REWIND_WORDS.rewoundConversation(2));
+    expect(app.lastFrame()).toMatch(/^\u203a \/alpha the plan$/m);
+    expect(session.messages.flatMap(texts)).toEqual(["one", "One."]);
   });
 });

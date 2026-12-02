@@ -91,11 +91,23 @@ export function offers(servers: Pick<Servers, "list" | "server"> | undefined): O
 // A slash at the start of the prompt and the word after it, with the cursor at the end: commands
 // count only there, so "/tmp is full" is a message. The MCP servers' prompts follow Tachikoma's commands, each with the
 // first line of its description, escaped, as the label is (Menu.tsx); `prompts` is called only when the text opens the
-// menu, as building the offers reads every server's lists.
-export function commandMenu(text: string, cursor: number, prompts: () => Offers["prompts"] = () => []): Menu | null {
+// menu, as building the offers reads every server's lists. The skills the user may type come between the two, each
+// with the first line of its argument-hint, escaped, as its note (release 10 plan, step 15).
+export function commandMenu(
+  text: string,
+  cursor: number,
+  prompts: () => Offers["prompts"] = () => [],
+  skills: () => { name: string; hint?: string }[] = () => [],
+): Menu | null {
   if (cursor !== text.length || !/^\/\S*$/.test(text)) return null;
   const typed = text.toLowerCase();
   const entries: Entry[] = COMMANDS.filter((c) => c.run.startsWith(typed)).map((c) => ({ label: c.label, note: c.note, fill: `${c.run.split(" ")[0]} `, run: c.run }));
+  for (const s of skills()) {
+    const command = `/${s.name}`;
+    if (!command.toLowerCase().startsWith(typed)) continue;
+    const note = s.hint?.split(/\r?\n/)[0];
+    entries.push({ label: command, ...(note && { note: visible(note) }), fill: `${command} `, run: command });
+  }
   for (const p of prompts()) {
     if (!p.command.toLowerCase().startsWith(typed)) continue;
     const note = p.prompt.description?.split(/\r?\n/)[0];

@@ -182,7 +182,10 @@ export const promptKeys = (ui: UI, fns: Fns) => {
     // Built only when the text opens a menu, and once for both (Task 13's re-check).
     let served: Offers | undefined;
     const got = () => (served ??= offers(ui.mcp?.servers));
-    return commandMenu(e.text, e.cursor, () => got().prompts) ?? pathMenu(e.text, e.cursor, fns.list, () => got().resources);
+    // The skills the user may type, between the commands and the servers' prompts (release 10 plan, step 15).
+    const skills = () => ui.skills?.menu() ?? [];
+    return commandMenu(e.text, e.cursor, () => got().prompts, skills)
+      ?? pathMenu(e.text, e.cursor, fns.list, () => got().resources);
   };
   const list = (folder: string) => {
     if (ui.listed.current?.folder !== folder) ui.listed.current = { folder, listing: listFolder(ui.root, folder) };

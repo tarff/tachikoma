@@ -1189,6 +1189,9 @@ if (parsed.print !== undefined) {
       hooks,
       mcp: { servers, project: projectServers },
       shell,
+      // The skills for the `/` menu and a typed `/name args`, run through the skill tool's shared path (release 10
+      // plan, step 15).
+      skills: { lookup: (n) => registry.lookup(n), menu: () => registry.menu(), typed: skill.typed },
       // Memory's closing as the window is left (8d plan, step 27; Q16): the lesson requests cancelled, the saver's
       // last chance, then the hub left.
       ...(saveLast ? { closeMemory: () => memory.close({ lessons: "cancel", save: saveLast }) } : {}),

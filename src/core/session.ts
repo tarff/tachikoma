@@ -17,6 +17,7 @@ import { LESSONS } from "../memory/paths.js";
 import type { Turn as SavedTurn } from "../memory/saver.js";
 import type { Cache } from "../providers/pictures.js";
 import { canonicalName, type LastReply } from "../providers/switching.js";
+import type { Invoked } from "../skills/invoke.js";
 import { fromRoot } from "../skills/paths.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
 import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
@@ -171,13 +172,39 @@ const unlessStopped = <T>(p: Promise<T>, signal?: AbortSignal) =>
   });
 
 // How a turn ended, when a hook ended it (Session.send); `unsupplied`, when what the MCP servers supply for the prompt was
-// not got, or a stop came while it was being got, so nothing was sent or saved (release 8c plan, Task 13).
-export type Ended = { blocked: string } | { stopped: string; unsent?: true } | { unsupplied: true };
+// not got, or a stop came while it was being got, so nothing was sent or saved (release 8c plan, Task 13);
+// `unexpanded`, when a typed skill did not run, with the one line saying why, "" for a stop while it ran, nothing sent
+// or saved either (release 10 plan, step 15).
+export type Ended =
+  | { blocked: string }
+  | { stopped: string; unsent?: true }
+  | { unsupplied: true }
+  | { unexpanded: string };
+
+// UserPromptExpansion's fields for a typed command that becomes a prompt, but `prompt`, which the session gives as the
+// line typed (release 10 plan, step 15; A2 and the checks' answer 3).
+export interface Expansion {
+  expansion_type: "slash_command" | "mcp_prompt";
+  command_name: string;
+  command_args: string;
+  command_source: string;
+}
+// Fires UserPromptExpansion for a command just before it is expanded; false when a hook blocked or stopped it, or the
+// user's stop came, the session then ending the turn as the event's answer says.
+export type Expanding = (fields: Expansion) => Promise<boolean>;
 
 // What the MCP servers supply for a prompt, after its typed words (release 8c plan, Task 13; choice 34): a picked
 // resource's text and pictures and a prompt command's messages, got under the turn's signal once the first prompt's wait
-// for the servers and UserPromptSubmit are done; null when they could not be got, the caller saying why.
-export type Supply = (signal?: AbortSignal) => Promise<Part[] | null>;
+// for the servers and UserPromptSubmit are done; null when they could not be got, the caller saying why. A prompt
+// command is fetched only once `expanding` has let it through (release 10 plan, step 15).
+export type Supply = (signal?: AbortSignal, expanding?: Expanding) => Promise<Part[] | null>;
+
+// A skill typed as `/name args` (release 10 plan, step 15): its UserPromptExpansion fields, and its run through the
+// shared path (skills/invoke.ts), started once UserPromptSubmit and UserPromptExpansion have let it through.
+export interface TypedSkill {
+  fields: Expansion;
+  run(signal?: AbortSignal): Promise<Invoked>;
+}
 
 // One reply's calls (release 8b plan, Task 7): they run under `signal`, the reply's own, joined to the turn's; `stop` is a
 // hook's continue: false, which stops them as a user's stop does, and `stopped` the first hook that said it. `pictures`:
@@ -1070,7 +1097,15 @@ export class Session {
   // `supply`: the MCP servers' parts for the prompt (release 8c plan, Task 13), the window's only. `sent`: when the window
   // started sending the prompt, from which its first request waits up to 5 s for PostModelSwitch's text (release 8e plan,
   // step 14; Q23); without it, as for a turn of background answers alone, the turn takes only the text already there (Q24).
-  async send(text: string | Part[], signal?: AbortSignal, supply?: Supply, sent?: number): Promise<Ended | void> {
+  // `skill`: the skill the prompt types, as `/name args`, run once UserPromptSubmit and UserPromptExpansion have let it
+  // through (release 10 plan, step 15); `unexpanded` when it did not run.
+  async send(
+    text: string | Part[],
+    signal?: AbortSignal,
+    supply?: Supply,
+    sent?: number,
+    skill?: TypedSkill,
+  ): Promise<Ended | void> {
     // Two turns at once would interleave their messages and tool results in the history.
     if (this.#running) throw new Error("A turn is already running");
     // A rewind's saved line that could not be read back (Q14 (a)).
@@ -1079,7 +1114,8 @@ export class Session {
     this.#called = this.opts.lessonAsk && !this.opts.subagent ? [] : undefined;
     this.#dropTakenAway();
     try {
-      return await this.#turn(typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text, signal, supply, sent);
+      const typed: Part[] = typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text;
+      return await this.#turn(typed, signal, supply, sent, skill);
     } finally {
       this.#dropTakenAway();
       this.#running = false;
@@ -1139,7 +1175,13 @@ export class Session {
     if (!this.opts.subagent) this.opts.memory?.hand({ session: this.id, ...turn, record });
   }
 
-  async #turn(typed: Part[], signal?: AbortSignal, supply?: Supply, sent?: number): Promise<Ended | void> {
+  async #turn(
+    typed: Part[],
+    signal?: AbortSignal,
+    supply?: Supply,
+    sent?: number,
+    skill?: TypedSkill,
+  ): Promise<Ended | void> {
     const { bus, hooks } = this.opts;
     // SessionStart's hooks answer first, so their text goes with this request; a stop meanwhile sends and saves nothing and
     // says nothing, as a stop during UserPromptSubmit's does, and their text waits for the next one (Task 10).
@@ -1175,9 +1217,50 @@ export class Session {
       if (before) hooks!.restoreRuns(before);
       return prompted;
     }
+    // UserPromptExpansion, for a typed command that becomes a prompt, after UserPromptSubmit and before anything the
+    // command sets going: a typed skill's commands, or an MCP prompt's fetch, which `supply` makes only once this has
+    // let it through (release 10 plan, step 15). Its text for the model goes beside the expanded prompt; a block or a
+    // stop ends the turn as UserPromptSubmit's do, nothing sent or saved.
+    const expansion: Part[] = [];
+    let unexpanded: Ended | undefined;
+    const expanding: Expanding = async (fields) => {
+      if (!words || this.opts.subagent || !hooks) return true;
+      const e = await this.#userPromptExpansion(hooks, { ...fields, prompt: words }, signal);
+      if (Array.isArray(e)) expansion.push(...e);
+      else unexpanded = e;
+      return Array.isArray(e);
+    };
+    // A typed skill's text follows the typed line, marked a skill's (Q32 (a)), and its `disallowed-tools` go from the
+    // turn's first request (step 11). One that does not run, or the user's stop while it runs, sends and saves nothing,
+    // the lines gathered before it stopped said.
+    const expanded: Part[] = [];
+    if (skill) {
+      if (!(await expanding(skill.fields))) {
+        if (before) hooks!.restoreRuns(before);
+        return unexpanded;
+      }
+      let r: Invoked;
+      try {
+        r = await skill.run(signal);
+      } catch (err) {
+        if (!signal?.aborted) throw err;
+        r = { refused: "" };
+      }
+      for (const line of r.notes ?? []) bus.emit("note", line);
+      if ("refused" in r) {
+        if (before) hooks!.restoreRuns(before);
+        return { unexpanded: r.refused };
+      }
+      this.takeAway(r.taken);
+      expanded.push({ type: "text", text: r.text, from: "skill" });
+    }
     // Got only now, once the servers the first prompt waits for have started and a hook has let the prompt through, so a
     // blocked prompt asks no server for anything (Task 13); one not got sends and saves nothing, as a block does.
-    const supplied = supply ? await supply(signal) : [];
+    const supplied = supply ? await supply(signal, expanding) : [];
+    if (unexpanded) {
+      if (before) hooks!.restoreRuns(before);
+      return unexpanded;
+    }
     if (supply && (supplied === null || signal?.aborted)) {
       if (before) hooks!.restoreRuns(before);
       return { unsupplied: true };
@@ -1212,7 +1295,7 @@ export class Session {
     }
     // A typed turn, under its prompt's number (Q4), for the saver (8d plan, step 22).
     if (prompt && this.opts.memory) this.#turnNow = { n: prompt.n, typed: words, texts: [] };
-    const own: Part[] = [...typed, ...(supplied ?? []), ...prompted, ...this.#waiting()];
+    const own: Part[] = [...typed, ...expanded, ...(supplied ?? []), ...prompted, ...expansion, ...this.#waiting()];
     if (!own.length) return;
     // The text waiting for the next request goes first (Task 8), taken so it goes into exactly one message, a switch's
     // after it (release 8e plan, step 14); the note from long-term memory goes in front of the prompt (8d plan, step 24).
@@ -2213,6 +2296,34 @@ export class Session {
     // No reason: its own words (approved by the user, 2026-11-09).
     if (c.block !== undefined) {
       this.opts.bus.emit("hook-note", c.block ? `A UserPromptSubmit hook blocked the prompt: ${c.block}` : "A UserPromptSubmit hook blocked the prompt.");
+      return { blocked: c.block };
+    }
+    return this.#hookParts([...c.context]);
+  }
+
+  // UserPromptExpansion before a typed command is expanded (release 10 plan, step 15; A2), sent its fields and the
+  // typed line as `prompt`, matched on its command_name, under the turn's signal, with UserPromptSubmit's prompt id. As
+  // #userPromptSubmit: its text for the model; how the turn ended, at a block or a continue: false, with its grey line
+  // naming the command; or undefined when the user's stop ended its hooks.
+  async #userPromptExpansion(
+    hooks: Hooks,
+    fields: Expansion & { prompt: string },
+    signal?: AbortSignal,
+  ): Promise<Part[] | Ended | undefined> {
+    let c: Combined;
+    try {
+      c = await hooks.fire("UserPromptExpansion", fields, { match: fields.command_name, signal });
+    } catch (err) {
+      if (signal?.aborted) return undefined;
+      throw err;
+    }
+    if (c.stop !== undefined) {
+      this.opts.bus.emit("hook-note", stoppedTurn("UserPromptExpansion", c.stop));
+      return { stopped: c.stop, unsent: true };
+    }
+    if (c.block !== undefined) {
+      const blocked = `A UserPromptExpansion hook blocked /${fields.command_name}`;
+      this.opts.bus.emit("hook-note", c.block ? `${blocked}: ${c.block}` : `${blocked}.`);
       return { blocked: c.block };
     }
     return this.#hookParts([...c.context]);

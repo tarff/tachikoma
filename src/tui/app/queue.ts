@@ -7,7 +7,7 @@ import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
 import { type Protection, visible } from "../../core/permissions.js";
-import { cannot, truncate } from "../../core/session.js";
+import { cannot, type Expanding, truncate } from "../../core/session.js";
 import { listSessions } from "../../core/sessions.js";
 import { CANCELLED } from "../../core/shorten.js";
 import type { CommandTask, Task } from "../../core/tasks.js";
@@ -108,7 +108,7 @@ export const queue = (ui: UI, fns: Fns) => {
     }
     if (ui.tasks.wakes()) return void fns.submit({ text: "", spans: [] }, true);
     const q = ui.queue.current;
-    const command = q.findIndex((d) => isCommand(d.text));
+    const command = q.findIndex((d) => isCommand(d.text, (first) => typable(first) !== undefined));
     if (!h.queued) return;
     // /resume's list too, which would open under the printed view (release 8a plan, Task 7), /mcp's (release 8c plan,
     // Task 10), and /rewind's under any of its names (release 9 plan, step 17's review, the user's choice).
@@ -116,6 +116,13 @@ export const queue = (ui: UI, fns: Fns) => {
     if (ui.owner.busy && command === 0 && /^\/(screen|settings|keybindings)$/i.test(q[0]!.text)) return;
     ui.view.current = FOLLOWING; // sending a prompt goes to the bottom (release 5 design, "Scrolling")
     void fns.submit(joined(q.splice(0, command === 0 ? 1 : command === -1 ? q.length : command), "\n\n"));
+  };
+  // The skill a first word types, when it is one the user may type, as the `/` menu lists them (release 10 plan, step
+  // 15): by its name as listed or any other spelling the registry knows, `project:name` and `superpowers:name` among
+  // them, so it wins over an MCP server's prompt spelled the same (Q4 (a)).
+  const typable = (first: string) => {
+    const s = first.startsWith("/") ? ui.skills?.lookup(first.slice(1)) : undefined;
+    return s && ui.skills!.menu().some((m) => m.name === s.name) ? s : undefined;
   };
   // The subagent or command whose record `text` opens in the detail view: in full screen, `/tasks t3` with a task of that
   // id (perform, below; background commands plan, Task 9).
@@ -214,9 +221,15 @@ export const queue = (ui: UI, fns: Fns) => {
         }
       }
       const account = command === "/login" ? "login" : command === "/logout" ? "logout" : undefined;
+      // A skill the user may type, `/name args`, a turn of its own (release 10 plan, step 15).
+      const skill = typable(first);
       // A mistyped command must not become a paid turn.
-      // A slash and a bare word on its own is a command; "/tmp is full" is a message, "/exit now" is not.
-      if (!account && !listing && /^\/[a-z]+$/i.test(text)) return fns.say({ text: `Unknown command: ${text}. Commands: ${COMMANDS}`, color: "error" });
+      // A slash and a bare word on its own is a command; "/tmp is full" is a message, "/exit now" is not. The `/` menu
+      // lists the skills, which the line points to when there are any.
+      if (!skill && !account && !listing && /^\/[a-z]+$/i.test(text)) {
+        const skills = ui.skills?.menu().length ? ". Type / to see the skills as well." : "";
+        return fns.say({ text: `Unknown command: ${text}. Commands: ${COMMANDS}${skills}`, color: "error" });
+      }
       if (words.length && ["/exit", "/errors", "/model", "/screen", "/settings", "/keybindings", "/clear", "/resume", "/hooks", "/mcp", "/rewind", "/undo", "/checkpoint"].includes(command))
         return fns.say({ text: `${command} takes nothing after it.`, color: "error" });
       ui.abort.current = new AbortController();
@@ -273,17 +286,27 @@ export const queue = (ui: UI, fns: Fns) => {
           // send, its line said; a stop meanwhile says nothing. Either way the words and their pictures come back into the
           // prompt box (choices 30, 31).
           let refused: Refused | undefined;
-          const got = async (): Promise<Part[] | null> => {
-            const supplied = await supply(read.draft.text, signal);
+          // A typed skill's first word is the skill's, never a server's prompt (Q4 (a)), so none is fetched for it.
+          const got = async (_: AbortSignal | undefined, expanding?: Expanding): Promise<Part[] | null> => {
+            const supplied = await supply(read.draft.text, signal, skill ? undefined : expanding);
             if (Array.isArray(supplied)) return supplied;
             if (!signal.aborted) refused = supplied;
             return null;
           };
+          // A typed skill, its arguments the rest of the line, run by the session once UserPromptSubmit and
+          // UserPromptExpansion have let it through (release 10 plan, step 15).
+          const typed = skill && ui.skills!.typed(skill, text.slice(first.length).trim());
           // The turn's end, whatever came back, starts the idle wait (idle, above).
-          const ended = await ui.session.send(read.parts, signal, ui.mcp ? got : undefined, sent).finally(idle);
+          const ended = await ui.session.send(read.parts, signal, ui.mcp ? got : undefined, sent, typed).finally(idle);
           if (ended && "unsupplied" in ended) {
             if (refused) fns.say({ text: refused.line, color: "error", block: true }); // the words-back line goes under it
             fns.giveBack(read.draft, before, refused?.said ?? false);
+          }
+          // A typed skill that did not run: its one line in red, then the words back, as a prompt's missing argument's;
+          // at a stop while it ran, the words back alone, as at one while a server's prompt is got.
+          else if (ended && "unexpanded" in ended) {
+            if (ended.unexpanded) fns.say({ text: ended.unexpanded, color: "error", block: true });
+            fns.giveBack(read.draft, before, ended.unexpanded !== "");
           }
           // A prompt a UserPromptSubmit hook blocked or stopped was not sent (approved by the user, 2026-11-09).
           else if (ended && ("blocked" in ended || ended.unsent)) fns.giveBack(read.draft, before);
@@ -318,7 +341,10 @@ export const queue = (ui: UI, fns: Fns) => {
   // words are back is said after it, as the missing argument's line does not say so. Whatever else goes wrong meanwhile,
   // as a server a live edit removed, gives the red line of the read or prompt being got, so the words always come back.
   // The servers named are readied first, then the offers built once, as building them reads every server's lists.
-  const supply = async (text: string, signal: AbortSignal): Promise<Part[] | Refused> => {
+  // A prompt command is got only once `expanding`, the session's UserPromptExpansion, has let it through, after its
+  // arguments are checked; a block or a stop there gets nothing more, the session saying why (release 10 plan, step
+  // 15). Without `expanding`, as for a typed skill, the first word is no server's prompt.
+  const supply = async (text: string, signal: AbortSignal, expanding?: Expanding): Promise<Part[] | Refused> => {
     const servers = ui.mcp!.servers;
     const why = (err: unknown) => visible(errorText(err), { tabs: true });
     const back = "Your words are back in the prompt box.";
@@ -363,7 +389,7 @@ export const queue = (ui: UI, fns: Fns) => {
     // The red line for what is being got now, given its reason, set at each step.
     let fail = (reason: string): Refused => ({ line: `Could not get the prompt ${visible(first)}: ${reason}. ${back}`, said: false });
     try {
-      const command = /^\/([^\s/:]+):\S/.exec(first);
+      const command = expanding && /^\/([^\s/:]+):\S/.exec(first);
       const typedKeys = [...new Set([...text.matchAll(/(?:^|\s)@(\S+)/g)].map((m) => m[1]!))];
       const server = command && (await readied(command[1]!));
       const picks: { typed: string; server: string }[] = [];
@@ -385,6 +411,13 @@ export const queue = (ui: UI, fns: Fns) => {
             return { line: `${visible(p.command)} needs ${visible(filled.missing)}: ${usage}`, said: true };
           }
           fail = (reason) => ({ line: `Could not get the prompt ${visible(p.command)}: ${reason}. ${back}`, said: false });
+          const fields = {
+            expansion_type: "mcp_prompt",
+            command_name: p.command.slice(1),
+            command_args: text.slice(first.length).trim(),
+            command_source: "mcp",
+          } as const;
+          if (!(await expanding!(fields))) return { line: "", said: false };
           const got = await ask(p.server, (s) => s.getPrompt(p.prompt.name, filled.args, { signal }));
           for (const m of got.messages) {
             const head = m.role === "assistant" ? "(assistant)" : undefined;

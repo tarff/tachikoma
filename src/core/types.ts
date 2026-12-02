@@ -20,11 +20,12 @@ export type Part =
   // model when the date or the setup changed since it was last told, never drawn, with `note`, what it told (system
   // prompt plan, Task 3; design, "Notes to the model"). `from: "memory"`: the close matches from long-term memory put
   // in front of a conversation's first message, not the user's words, never drawn and left out of /export (8d plan,
-  // step 24; Q10).
+  // step 24; Q10). `from: "skill"`: a typed skill's text, sent after the typed `/name args` and never part of it, as a
+  // prompt command's (release 10 plan, step 15; Q32 (a)).
   | {
       type: "text";
       text: string;
-      from?: "tasks" | "hooks" | "server" | "note" | "memory";
+      from?: "tasks" | "hooks" | "server" | "note" | "memory" | "skill";
       note?: { date: string } | { setup: Setup };
     }
   | { type: "tool_call"; id: string; name: string; input: unknown }
