@@ -15,7 +15,9 @@ const idOf = async (p: string) => {
 };
 
 async function machine() {
-  const dir = tempDir("tachi-registry-");
+  // By its real name: the registry resolves with fs.promises.realpath, which gives a short (8.3) name's long form, as
+  // on GitHub's Windows runner, whose Temp has one; realpathSync, which the expectations use, keeps a short name.
+  const dir = realpathSync.native(tempDir("tachi-registry-"));
   const at = (p: string) => path.join(dir, p);
   for (const f of ["home", "proj", "builtin"]) await mkdir(at(f));
   const put = async (p: string, yaml: string, body = "Body.\n") => {
