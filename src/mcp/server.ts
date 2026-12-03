@@ -327,7 +327,7 @@ export class Server {
     try {
       return await conn.client.callTool({ name, arguments: args as Record<string, unknown> }, { signal: opts.signal, timeout });
     } catch (err) {
-      if (conn.refused) throw this.#refusedOn(conn, conn.refused);
+      if (conn.refused) throw conn.refused; // the server failed with it at the refusal (#transport)
       if (!conn.local && notReached(err)) throw new NotReached(remoteReason(this.#address(), err), { cause: err });
       // A sign-in lost mid-session: a refused refresh, a Sign out in another window (choice 59).
       if (conn.signs && UnauthorizedError.isInstance(err)) {
@@ -369,7 +369,7 @@ export class Server {
     try {
       return await send(conn.client, this.#limit());
     } catch (err) {
-      if (conn.refused) throw this.#refusedOn(conn, conn.refused);
+      if (conn.refused) throw conn.refused;
       if (!conn.local && notReached(err)) throw new NotReached(remoteReason(this.#address(), err), { cause: err });
       if (conn.signs && UnauthorizedError.isInstance(err)) this.#lostSignIn(conn);
       else if (!conn.local && (err instanceof TypeError || err instanceof SdkHttpError || err instanceof SseError)) {
@@ -686,8 +686,12 @@ export class Server {
     const answered = (status: number) => this.#answered(conn, status);
     const redirected = (err: Redirected) => (conn.redirected = err);
     // With the allowed sites, this connection's own checked fetch (8c-2b plan, Step 9; decision 13a), which its sign-in
-    // client's own requests use too (auth.ts, discoveryState).
-    const checked = this.#checked?.((err) => (conn.refused ??= err));
+    // client's own requests use too (auth.ts, discoveryState). Its first refusal fails it here, at once (#refusedOn),
+    // whatever the library reports after, if anything; the calls, lists and onerror that see it later only read it.
+    const checked = this.#checked?.((err) => {
+      conn.refused ??= err;
+      this.#refusedOn(conn, conn.refused);
+    });
     // Its own view of the server's sign-in client, so a later connection's fetch never takes its place (the outside
     // review of PR #25, finding 2).
     const auth = checked && this.#auth ? this.#auth.withFetch(checked) : this.#auth;
@@ -762,11 +766,11 @@ export class Server {
         .catch(() => undefined)
         .then((gone) => this.#dropped(conn, () => (gone === undefined ? exitReason(local) : BOX_STOPPED)));
     };
-    // A refusal of the checked fetch on a request of the library's own, such as its event stream's, fails the server
-    // as a call's does (the outside review of PR #25, finding 1).
+    // A refusal of the checked fetch on a request of the library's own, such as its event stream's, has failed the
+    // server already, as a call's has (the outside review of PR #25, finding 1; #transport): its error is no drop.
     client.onerror = (err) => {
-      if (conn.refused) this.#refusedOn(conn, conn.refused);
-      else if (conn.signs && UnauthorizedError.isInstance(err)) this.#lostSignIn(conn);
+      if (conn.refused) return;
+      if (conn.signs && UnauthorizedError.isInstance(err)) this.#lostSignIn(conn);
       else if (!conn.local && isDrop(err)) this.#dropped(conn, () => remoteReason(this.#address(), err));
     };
     return client;
@@ -775,13 +779,13 @@ export class Server {
   // A connection's list of resources or prompts, answered or failed, at its start or when the server says it changed
   // (the cleanup design, "Failed resource and prompt lists" and "A refusal that comes after ready"). It is kept on that
   // connection whether or not it is the server's yet, so a refresh's new connection brings its own; nothing is kept
-  // for one closed, dropped or retired. A refusal of its checked fetch fails a ready one as at any other time, and one
-  // not yet ready at the check before it would be (#connect, #reopen). Any other failure leaves the list as it was,
-  // until a later list of the same kind works. The window is told only of the server's ready connection.
+  // for one closed, dropped or retired. A refusal of its checked fetch has failed a ready one already (#transport),
+  // and one not yet ready fails at the check before it would be (#connect, #reopen). Any other failure leaves the list
+  // as it was, until a later list of the same kind works. The window is told only of the server's ready connection.
   #listed<K extends "resources" | "prompts">(conn: Conn, kind: K, got: { items: Conn[K] } | { err: unknown }): void {
     if (conn.closed || conn.retiring) return;
     if ("err" in got) {
-      if (conn.refused) return void this.#refusedOn(conn, conn.refused);
+      if (conn.refused) return;
       conn.unlisted[kind] = errorText(got.err);
     } else {
       conn[kind] = got.items;
@@ -792,13 +796,14 @@ export class Server {
 
   // A ready connection whose checked fetch refused (8c-2b plan, Step 9; decision 13a; the step's code review): every
   // later request of it would be refused too, a sign-in's refresh among them, so the server fails with the refusal,
-  // its connection closed, as a drop's is, and the call or read is told the same. Gives the refusal back to throw.
-  #refusedOn(conn: Conn, refused: SiteRefused): SiteRefused {
-    if (conn !== this.#conn || !conn.ready || conn.closed) return refused;
+  // its connection closed, as a drop's is, and the call or read is told the same. Called once, at the refusal itself
+  // (#transport). A connection refused while not yet ready is never made ready (#connect, #reopen), and one that is not
+  // the server's never is again, so nothing later needs to call it.
+  #refusedOn(conn: Conn, refused: SiteRefused): void {
+    if (conn !== this.#conn || !conn.ready || conn.closed) return;
     this.#state = { is: "failed", reason: refused.message };
     setImmediate(() => void this.#close(conn));
     this.#onChange();
-    return refused;
   }
 
   // A ready server's sign-in that no longer holds: `needs sign-in`, its connection closed, as a drop's is (#dropped).

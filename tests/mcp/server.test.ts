@@ -714,11 +714,12 @@ describe("a remote server with the allowed sites", () => {
   const LISTED = [[{ uri: "note://a", name: "a" }], [{ name: "greet" }]];
   const NO_LIST = "no list";
   const w5 = (port: number) => `mcp.example:${port} points at a local address`;
-  type Held = { let(): Promise<void>; fail(): Promise<void>; refuse(): Promise<void> };
+  type Held = { let(): Promise<void>; fail(): Promise<void>; refuse(): Promise<void>; strand(): Promise<void> };
   // Each connection's checked fetch, steered by `line(n)` for connection n (1 the start's, 2 the next): `hold(method)`
   // holds that method's next request not held already, given once it comes, to `let` through, `fail` with the server's
-  // error NO_LIST, or `refuse` as a name pointing somewhere local is, each settled once that is done; `push(kind)` says
-  // on the connection's event stream, open once `streaming` settles, that the list changed.
+  // error NO_LIST, or `refuse` as a name pointing somewhere local is, each settled once that is done; `strand` refuses
+  // it so, but the request is never answered, as when the library has stopped waiting for it; `push(kind)` says on the
+  // connection's event stream, open once `streaming` settles, that the list changed.
   const steered = (port: number) => {
     const sites = listed(port);
     const connect = (_address: string, p: number) => net.connect(p, "127.0.0.1");
@@ -757,6 +758,7 @@ describe("a remote server with the allowed sites", () => {
               let: () => give(plain(input, init)),
               fail: () => give(Promise.resolve(Response.json({ jsonrpc: "2.0", id: m.id, error }))),
               refuse: () => give(local(input, init)),
+              strand: () => local(input, init).then(() => {}, () => {}),
             });
           });
         };
@@ -843,6 +845,46 @@ describe("a remote server with the allowed sites", () => {
     expect(server.unlisted).toEqual({ [kind]: NO_LIST });
     expect([server.resources, server.prompts]).toEqual(LISTED);
     expect(textOf(await server.callTool("echo", { text: "x" }, {}))).toBe("x");
+  });
+
+  // The library may stop waiting for a request (its own time limit) before its refusal comes, and then reports nothing
+  // more: the refusal alone fails the server, at once.
+  it("fails a ready server at a refusal that nothing follows, its tools taken away", async () => {
+    const { server, line, port } = await offering();
+    const resources = line(1).hold("resources/list");
+    await server.start();
+    expect(names(server)).toEqual(TOOLS);
+    await (await resources).strand();
+    expect(server.state).toEqual({ is: "failed", reason: w5(port) });
+    await expect(server.callTool("echo", { text: "x" }, {})).rejects.toThrow("Not connected");
+  });
+
+  // A refusal is heard by the checked fetch, the library's onerror and the list or call it came in: the server fails
+  // once, and the window is told once.
+  it("fails a ready server once at a refused list, telling the window once", async () => {
+    const { server, line, onChange, port } = await offering();
+    const resources = line(1).hold("resources/list");
+    void line(1).hold("prompts/list"); // never answered: the close settles it
+    await server.start();
+    const done = server.listed;
+    onChange.mockClear();
+    await (await resources).refuse();
+    await done;
+    expect(server.state).toEqual({ is: "failed", reason: w5(port) });
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails a ready server once at a refused call, the call told the refusal", async () => {
+    const { server, line, onChange, port } = await offering();
+    await server.start();
+    await server.listed;
+    const held = line(1).hold("tools/call");
+    const sent = server.callTool("echo", { text: "x" }, {});
+    onChange.mockClear();
+    await (await held).refuse();
+    await expect(sent).rejects.toThrow(w5(port));
+    expect(server.state).toEqual({ is: "failed", reason: w5(port) });
+    expect(onChange).toHaveBeenCalledTimes(1);
   });
 
   it("fails a ready server whose changed list of resources is refused", async () => {
