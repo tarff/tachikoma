@@ -68,8 +68,10 @@ describe("walk", () => {
     const root = await tree();
     try {
       await symlink(path.join(root, "elsewhere"), path.join(root, "a", "l"), "dir");
-    } catch {
-      return ctx.skip(); // Windows allows symbolic links only with Developer Mode or as an administrator
+    } catch (e) {
+      // Windows refuses a symbolic link (EPERM) without Developer Mode or an administrator's rights
+      if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM") throw e;
+      return ctx.skip();
     }
     const w = await walk(root, "a/l/SKILL.md");
     expect(w).toMatchObject({ at: path.join(root, "a", "l"), entry: "link", rest: ["SKILL.md"] });

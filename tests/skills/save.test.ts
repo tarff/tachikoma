@@ -147,8 +147,10 @@ describe("look and write", () => {
     try {
       await symlink(away, path.join(skills, "alpha"), "dir");
       await symlink(path.join(away, "SKILL.md"), path.join(skills, "beta", "SKILL.md"), "file");
-    } catch {
-      return ctx.skip(); // Windows allows symbolic links only with Developer Mode or as an administrator
+    } catch (e) {
+      // Windows refuses a symbolic link (EPERM) without Developer Mode or an administrator's rights
+      if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM") throw e;
+      return ctx.skip();
     }
     expect(await look(p.registry.kept.user, DRAFT)).toEqual({ refused: "link" });
     expect(await look(p.registry.kept.user, DRAFT.replace("alpha", "beta"))).toEqual({ refused: "link" });

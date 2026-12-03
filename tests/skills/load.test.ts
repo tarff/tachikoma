@@ -257,8 +257,10 @@ describe("readPlace", () => {
     await mkdir(p.at("linked"));
     try {
       await symlink(path.join(away, "SKILL.md"), p.at("linked/SKILL.md"), "file");
-    } catch {
-      return ctx.skip(); // Windows allows file symlinks only with Developer Mode or as an administrator
+    } catch (e) {
+      // Windows refuses a file symlink (EPERM) without Developer Mode or an administrator's rights
+      if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM") throw e;
+      return ctx.skip();
     }
     const r = await readPlace(p.dir, "projectSettings");
     expect(r.skills).toEqual([]);

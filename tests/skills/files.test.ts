@@ -83,8 +83,10 @@ describe("skillFile", () => {
     const p = await place();
     try {
       await symlink(path.join(p.away, "private.txt"), path.join(p.alpha, "linked.md"), "file");
-    } catch {
-      return ctx.skip(); // Windows allows file symlinks only with Developer Mode or as an administrator
+    } catch (e) {
+      // Windows refuses a file symlink (EPERM) without Developer Mode or an administrator's rights
+      if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM") throw e;
+      return ctx.skip();
     }
     expect(await skillFile(p.skill, "linked.md")).toEqual({ refused: `alpha/linked.md ${NO_LINKS}` });
   });
@@ -219,8 +221,10 @@ describe("skillFile", () => {
     const third = path.join(p.alpha, "third.md");
     try {
       await symlink(path.join(p.away, "private.txt"), path.join(p.root, "probe.md"), "file");
-    } catch {
-      return ctx.skip(); // Windows allows file symlinks only with Developer Mode or as an administrator
+    } catch (e) {
+      // Windows refuses a file symlink (EPERM) without Developer Mode or an administrator's rights
+      if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM") throw e;
+      return ctx.skip();
     }
     swaps.set(third, async () => {
       await rename(third, path.join(p.root, "was-link.md"));
