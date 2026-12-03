@@ -54,6 +54,7 @@ function setup(skill: Skill, answers: boolean[] = []) {
     timeout: DEFAULT_TIMEOUT,
     platform: "linux",
     gitBash: () => null,
+    onPath: () => "/usr/bin/bash",
   };
   return { log, fields, i };
 }
@@ -257,6 +258,17 @@ describe("invoke, a fork skill", () => {
         notes: [`${subagent}the switch to other:x was stopped by a hook: Too costly.`],
       });
       expect(hf.started[0]!.opts).not.toHaveProperty("model");
+      // A hook's question about a model of the worker's own provider, with no way to ask (-p; step 35).
+      const asks = setup(skillOf(front("model: fake:y\n")));
+      const question = { ...combine("PreModelSwitch", []), decision: "ask" as const, reason: "Costly" };
+      const af = forking(asks, { wait: true });
+      const asked = await invoke({
+        ...asks.i, ...models(asks), hooks: { fire: async () => question } as unknown as Hooks, fork: af.fork,
+      });
+      expect(asked).toMatchObject({
+        notes: [`${subagent}with -p there is no one to answer a hook's question about the switch to fake:y: Costly.`],
+      });
+      expect(af.started[0]!.opts).not.toHaveProperty("model");
     });
 
   it("starts no subagent when its command is refused, and none when the user's stop comes at its question",

@@ -135,7 +135,8 @@ export class Registry {
     for (const s of this.commandNamed) {
       const name = visible(s.name);
       lines.push(
-        `The skill "${name}" in ${visible(s.folder)} has the name of the built-in command /${name}: typing /${name} runs the command, and the model can still use the skill.`,
+        `The skill "${name}" in ${visible(s.folder)} has the name of the built-in command /${name}: ` +
+          `typing /${name} in the window runs the command, and the model can still use the skill.`,
       );
     }
     // Every listed name first, then each folder's name that no listed name has taken.

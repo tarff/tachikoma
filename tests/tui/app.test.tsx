@@ -19058,7 +19058,7 @@ describe("App's review of a draft", { timeout: 30_000 }, () => {
       const file = real(home, "clear");
       await said(app, `Saved ${file}.`);
       const line = `The skill "clear" in ${path.dirname(file)} has the name of the built-in command /clear: typing ` +
-        "/clear runs the command, and the model can still use the skill.";
+        "/clear in the window runs the command, and the model can still use the skill.";
       await said(app, line);
       expect(bare(app.lastFrame()!)).not.toContain(bare("type /clear to run it"));
       expect(bare(app.lastFrame()!).indexOf(bare(line))).toBeGreaterThan(bare(app.lastFrame()!).indexOf(bare("Saved")));

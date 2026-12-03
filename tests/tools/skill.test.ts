@@ -87,6 +87,7 @@ function setup(skills: Skill[], answers: boolean[] = [], o: Stand = {}) {
       timeout: DEFAULT_TIMEOUT,
       platform: "linux",
       gitBash: () => null,
+      onPath: () => "/usr/bin/bash",
       ...o.more?.(),
     }),
     takeAway: (names) => taken.push([...names]),

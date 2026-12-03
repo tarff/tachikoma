@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Declined, type PermissionGate, visible } from "../core/permissions.js";
-import { gitBash } from "../exec/env.js";
+import { gitBash, onPath } from "../exec/env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "../exec/executor.js";
 import type { Hooks } from "../hooks/hooks.js";
 import type { Shell } from "../safety/split.js";
@@ -16,7 +16,8 @@ import type { Skill } from "./load.js";
 // What a caller hands in. `gate`: the session's own, or the one handed to the skill's call; each command is asked about
 // through a fresh copy of it, with no hook's allow or call's decider (PermissionGate.fresh). `executor` and `cwd`: where
 // the shell tool runs, `where` saying whether that is the box. `timeout`: the shell tool's DEFAULT_TIMEOUT
-// (tools/commands.ts). `platform` and `gitBash` are the host's unless a test gives others.
+// (tools/commands.ts). `platform`, `gitBash` and `onPath` (the executor's own look for bash on another system's host)
+// are the host's unless a test gives others.
 export interface Expanding {
   skill: Pick<Skill, "name" | "arguments" | "shell" | "body" | "source" | "folder">;
   args: string;
@@ -33,6 +34,7 @@ export interface Expanding {
   signal?: AbortSignal;
   platform?: NodeJS.Platform;
   gitBash?: () => string | null;
+  onPath?: (name: string) => string | undefined;
 }
 
 // The skill's text with each command's output in its place, and a `Not run in /<name>` line for each command a hook
@@ -117,8 +119,18 @@ function shellOf(e: Expanding): Shell | { refused: string } {
     const why = e.where === "box" ? "the sandbox has bash only" : platform !== "win32" ? "it runs only on Windows" : undefined;
     return why ? { refused: `Skill ${name} requires PowerShell (\`shell: powershell\` in frontmatter), but ${why}` } : "powershell";
   }
-  if (e.where === "host" && platform === "win32" && !(e.gitBash ?? gitBash)()) {
-    return { refused: `Skill ${name} requires bash (\`shell: bash\` in frontmatter) but Git Bash was not found` };
+  // Bash on the host, looked for before anything is asked or run: Git Bash on Windows, bash on PATH elsewhere, as the
+  // executor finds them (exec/local.ts); the line says whether the skill wrote `shell: bash` (step 35, the user's
+  // wording).
+  if (e.where === "host") {
+    const windows = platform === "win32";
+    if (!(windows ? (e.gitBash ?? gitBash)() : (e.onPath ?? onPath)("bash"))) {
+      const needs = e.skill.shell === undefined
+        ? "runs its commands in bash"
+        : "requires bash (`shell: bash` in frontmatter)";
+      const missing = windows ? "Git Bash was not found" : "bash was not found on PATH";
+      return { refused: `Skill ${name} ${needs}, but ${missing}` };
+    }
   }
   return "bash";
 }

@@ -99,6 +99,7 @@ function setup(
     timeout: DEFAULT_TIMEOUT,
     platform: "linux",
     gitBash: () => null,
+    onPath: () => "/usr/bin/bash",
     ...opts.more,
   };
   return { log, given, warnings, shells, inputs, e };
@@ -295,8 +296,24 @@ describe("expand", () => {
       [{ where: "box" }, { shell: "powershell" }, "Skill demo requires PowerShell (`shell: powershell` in frontmatter), but the sandbox has bash only"],
       [{ where: "box", platform: "win32" }, { shell: "powershell" }, "Skill demo requires PowerShell (`shell: powershell` in frontmatter), but the sandbox has bash only"],
       [{}, { shell: "powershell" }, "Skill demo requires PowerShell (`shell: powershell` in frontmatter), but it runs only on Windows"],
-      [{ platform: "win32", gitBash: () => null }, {}, "Skill demo requires bash (`shell: bash` in frontmatter) but Git Bash was not found"],
-      [{ platform: "win32", gitBash: () => null }, { shell: "bash" }, "Skill demo requires bash (`shell: bash` in frontmatter) but Git Bash was not found"],
+      // Bash by default, or written: the line says which (step 35, the user's wording).
+      [
+        { platform: "win32", gitBash: () => null },
+        {},
+        "Skill demo runs its commands in bash, but Git Bash was not found",
+      ],
+      [
+        { platform: "win32", gitBash: () => null },
+        { shell: "bash" },
+        "Skill demo requires bash (`shell: bash` in frontmatter), but Git Bash was not found",
+      ],
+      // A host of another system with no bash on PATH, before anything is asked or run (step 35).
+      [{ onPath: () => undefined }, {}, "Skill demo runs its commands in bash, but bash was not found on PATH"],
+      [
+        { platform: "darwin", onPath: () => undefined },
+        { shell: "bash" },
+        "Skill demo requires bash (`shell: bash` in frontmatter), but bash was not found on PATH",
+      ],
       [{}, { shell: "zsh" }, "Skill demo has `shell: zsh` in frontmatter, but a skill's commands run only in bash or powershell"],
     ];
     for (const [more, shell, line] of cases) {
@@ -307,6 +324,28 @@ describe("expand", () => {
     expect(local).not.toHaveBeenCalled();
     // A skill with no command lines needs no shell.
     expect(await expand(setup("Plain", { skill: { shell: "zsh" } }).e)).toEqual({ text: "Plain", notes: [] });
+  });
+
+  it("looks for bash on PATH only for a bash line on a host of another system than Windows", async () => {
+    const looked: string[] = [];
+    const onPath = (name: string) => {
+      looked.push(name);
+      return undefined;
+    };
+    // Windows with Git Bash, the box, a PowerShell skill on Windows, and a skill with no command line: never looked.
+    await expand(setup("!`first`", { more: { platform: "win32", gitBash: () => "C:/Git/bin/bash.exe", onPath } }).e);
+    await expand(setup("!`first`", { more: { where: "box", onPath } }).e);
+    await expand(setup("!`first`", { more: { platform: "win32", onPath }, skill: { shell: "powershell" } }).e);
+    await expand(setup("Plain", { more: { onPath } }).e);
+    expect(looked).toEqual([]);
+    // Linux with bash found: looked for once, and the skill runs.
+    const bash = (name: string) => {
+      looked.push(name);
+      return "/usr/bin/bash";
+    };
+    const found = setup("!`first`", { more: { onPath: bash } });
+    expect(await expand(found.e)).toEqual({ text: "out of first", notes: [] });
+    expect(looked).toEqual(["bash"]);
   });
 
   it("runs bash in the box and on Windows with Git Bash, and PowerShell on Windows when the skill asks for it", async () => {

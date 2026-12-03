@@ -132,8 +132,11 @@ export async function turnModel(i: TurnModelInput): Promise<Chosen | undefined> 
     if (stopped()) return undefined;
     // As /lead's line gives the reason: a full stop after it unless it ends in one, or in ! or ? (queue.ts).
     const reason = c.reason ? `: ${visible(c.reason)}${/[.!?]$/.test(c.reason) ? "" : "."}` : ".";
-    if (c.decision === "deny" || (c.decision === "ask" && !i.ask)) {
-      return stays(`the switch to ${shown} was stopped by a hook${reason}`);
+    if (c.decision === "deny") return stays(`the switch to ${shown} was stopped by a hook${reason}`);
+    // A hook's question with no one to answer it (-p): the hook asked, it did not stop it (step 35, the user's
+    // wording).
+    if (c.decision === "ask" && !i.ask) {
+      return stays(`with -p there is no one to answer a hook's question about the switch to ${shown}${reason}`);
     }
     if (c.decision === "ask") {
       const yes = await i.ask!(`A hook asks${reason} Switch to ${shown}`);

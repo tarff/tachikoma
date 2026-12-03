@@ -144,7 +144,8 @@ describe("Registry", () => {
     const r = await m.open();
     const folder = path.join(realpathSync(m.at("home/.tachikoma/skills")), "clear");
     expect(r.lines).toEqual([
-      `The skill "clear" in ${folder} has the name of the built-in command /clear: typing /clear runs the command, and the model can still use the skill.`,
+      `The skill "clear" in ${folder} has the name of the built-in command /clear: typing /clear in the window runs ` +
+        "the command, and the model can still use the skill.",
     ]);
     expect(r.model().map((s) => s.name)).toEqual(["clear"]);
     expect(r.menu()).toEqual([]);

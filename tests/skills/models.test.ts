@@ -195,7 +195,7 @@ describe("turnModel", () => {
     ]);
   });
 
-  it("puts a hook's ask to the user, a no keeping the lead, and takes it as a stop when there is no way to ask",
+  it("puts a hook's ask to the user, a no keeping the lead, and says no one can answer it when there is no way to ask",
     async () => {
       const s = setup({ model: "haiku", hook: { decision: "ask", reason: "Costly" }, answers: [false] });
       expect(await turnModel(s.i)).toEqual({
@@ -204,10 +204,19 @@ describe("turnModel", () => {
       expect(s.asked).toEqual(["A hook asks: Costly. Switch to anthropic:claude-haiku-5-5"]);
       const yes = setup({ model: "haiku", hook: { decision: "ask", reason: "Costly" }, answers: [true] });
       expect((await turnModel(yes.i))?.model?.id).toBe("anthropic:claude-haiku-5-5");
+      // With -p (step 35, the user's wording): the hook asked, and no one can answer; a deny keeps its own line.
       const none = setup({ model: "haiku", hook: { decision: "ask", reason: "Costly" } });
       expect(await turnModel(none.i)).toEqual({
-        notes: ["/deploy stays on the lead: the switch to anthropic:claude-haiku-5-5 was stopped by a hook: Costly."],
+        notes: [
+          "/deploy stays on the lead: with -p there is no one to answer a hook's question about the switch to " +
+            "anthropic:claude-haiku-5-5: Costly.",
+        ],
       });
+      const bare = setup({ model: "haiku", hook: { decision: "ask" } });
+      expect((await turnModel(bare.i))?.notes).toEqual([
+        "/deploy stays on the lead: with -p there is no one to answer a hook's question about the switch to " +
+          "anthropic:claude-haiku-5-5.",
+      ]);
     });
 
   it("gives the skill's effort to an Anthropic model made for the turn", async () => {
