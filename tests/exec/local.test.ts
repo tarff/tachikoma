@@ -148,8 +148,15 @@ describe("LocalExecutor", () => {
     expect(() => new LocalExecutor().start("echo hi", root, "bash")).toThrow("Git Bash was not found");
   }, 15_000);
 
-  it.runIf(process.platform !== "win32")("refuses powershell outside Windows", async () => {
+  // On a faked platform, so it runs on Windows too, where CI runs (the way executor.test.ts fakes Linux); the shell is
+  // chosen from process.platform at each start, and this one throws before anything is spawned.
+  it("refuses powershell outside Windows", async () => {
     const { root } = await tempContext();
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    onTestFinished(() => {
+      Object.defineProperty(process, "platform", platform);
+    });
     expect(() => new LocalExecutor().start("echo hi", root, "powershell")).toThrow("PowerShell is used only on Windows");
   });
 

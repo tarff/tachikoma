@@ -292,6 +292,14 @@ describe("the clean-up's ends", () => {
     await cleanUp("test-1234", { real: plain.run }).end();
     for (const call of plain.calls) expect(call.opts).toBeUndefined();
   });
+
+  // Step 37's run: sitesReal's limit is 70,219.2 ms, and Node's timer takes only a whole number of milliseconds.
+  it("takes a limit with a fraction of a millisecond, rounded up", async () => {
+    const real = standIn();
+    const c = cleanUp("test-1234", { real: real.run, limitMs: SETUP_LIMIT_MS + 0.2 });
+    await expect(c.end()).resolves.toBeUndefined();
+    expect(real.log).toEqual([...LOOKUPS("test-1234"), ...LOOKUPS("test-1234")]);
+  });
 });
 
 // The clean-up runs when its test ends, however it ends: the first test starts a launch and ends with it still going;

@@ -11,9 +11,11 @@ import { docker, type DockerRun } from "../../src/sandbox/docker.js";
 // `error`, before the close, a limit of this helper); each launch that returned is stopped by its `stop`; then the
 // containers carrying the label are removed, then the networks, and both are looked for once more. `limitMs` is the
 // test file's own limit for its clean-ups, given to each of the look-ups and removals here; without it they have none.
+// It is rounded up to a whole millisecond, the only kind Node's timers take (step 37's run: sitesReal's is 70,219.2).
 // `real` is a stand-in only in cleanUp.test.ts.
 export function cleanUp(session: string, o: { limitMs?: number; real?: DockerRun } = {}) {
-  const { limitMs, real = docker } = o;
+  const { real = docker } = o;
+  const limitMs = o.limitMs === undefined ? undefined : Math.ceil(o.limitMs);
   const stop = new AbortController();
   const calls = new Set<Promise<unknown>>();
   const launches: Promise<unknown>[] = [];
