@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
+import { describe, expect, it, type TestContext } from "vitest";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { dockerState } from "../../src/sandbox/docker.js";
 import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbox/executor.js";
 import { imageFor } from "../../src/sandbox/image.js";
 import { tempDir, TREE } from "../helpers.js";
+import { cleanUp } from "./cleanUp.js";
 
 const TEST_LABEL = { "tachikoma.test": "1" }; // the plan's rule for every container a test starts
 
@@ -20,11 +21,6 @@ async function realBox(ctx: TestContext, tree: Record<string, string>): Promise<
   if (state === "stopped") ctx.skip("Docker is not running");
   if (state !== "ready") ctx.skip(state === "denied" ? "this user is not allowed to use Docker" : "Docker is set to Windows containers");
   const folder = tempDir("tachi-boxws-");
-  let box: DockerExecutor | undefined;
-  onTestFinished(async () => {
-    await box?.exec("find /work -type l -delete", "/").catch(() => {});
-    await box?.stop();
-  });
   const info = await imageFor(folder);
   if (!info.built) ctx.skip(`the sandbox's image (${info.tag}) is not built`);
   const space = await dockerRoom();
@@ -35,7 +31,14 @@ async function realBox(ctx: TestContext, tree: Record<string, string>): Promise<
     await writeFile(path.join(folder, p), text);
   }
   const opts = { image: info.tag, folder, limits: got.limits, user: boxUser(space), network: "off" } as const;
-  box = await DockerExecutor.start({ ...opts, mounts: [], session: `test-${randomUUID()}`, labels: TEST_LABEL });
+  const session = `test-${randomUUID()}`;
+  const box = await cleanUp(session).launch(
+    (run) => DockerExecutor.start({ ...opts, mounts: [], session, labels: TEST_LABEL }, run),
+    async (box) => {
+      await box.exec("find /work -type l -delete", "/").catch(() => {});
+      await box.stop();
+    },
+  );
   return { box, folder };
 }
 

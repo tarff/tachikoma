@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
+import { describe, expect, it, type TestContext } from "vitest";
 import { onPath } from "../../src/exec/env.js";
 import { gitSettings, hasSubmodules } from "../../src/safety/gitconfig.js";
 import { dockerState } from "../../src/sandbox/docker.js";
@@ -10,6 +10,7 @@ import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbo
 import { imageFor } from "../../src/sandbox/image.js";
 import { liveMounts } from "../../src/sandbox/mounts.js";
 import { tempDir } from "../helpers.js";
+import { cleanUp } from "./cleanUp.js";
 
 const TEST_LABEL = { "tachikoma.test": "1" }; // the plan's rule for every container a test starts
 
@@ -21,10 +22,6 @@ const OWN = /^(path|home|homedrive|homepath|userprofile|xdg_config_home|git_.*)$
 // folders and settings files are all the test's. At the end the boxes started on it are removed, then the folder.
 function world() {
   const dir = realpathSync.native(tempDir("tachi-livelink-"));
-  const boxes: DockerExecutor[] = [];
-  onTestFinished(async () => {
-    for (const box of boxes) await box.stop();
-  });
   const home = path.join(dir, "home");
   const root = path.join(dir, "project");
   mkdirSync(home);
@@ -50,7 +47,7 @@ function world() {
     GIT_CONFIG_GLOBAL: global,
   };
   const git = (args: string[], cwd = root) => execFileSync(onPath("git", env)!, args, { cwd, env, encoding: "utf8", windowsHide: true });
-  return { dir, root, at, write, system, env, git, boxes };
+  return { dir, root, at, write, system, env, git };
 }
 type World = ReturnType<typeof world>;
 
@@ -75,12 +72,18 @@ async function liveBox(ctx: TestContext, w: World, opts: { env?: Record<string, 
   if (!("limits" in got)) ctx.skip(got.problem);
   const live = liveMounts(w.root, await settings(ctx, w), MINDS_CASE);
   if ("refused" in live) throw new Error(live.refused);
-  const box = await DockerExecutor.start({
-    image: info.tag, folder: w.root, network: "off", limits: got.limits, user: boxUser(space),
-    mounts: live.mounts, env: opts.env ?? live.env, session: `test-${randomUUID()}`, labels: TEST_LABEL,
-  });
-  w.boxes.push(box);
-  return box;
+  const session = `test-${randomUUID()}`;
+  return cleanUp(session).launch(
+    (run) =>
+      DockerExecutor.start(
+        {
+          image: info.tag, folder: w.root, network: "off", limits: got.limits, user: boxUser(space),
+          mounts: live.mounts, env: opts.env ?? live.env, session, labels: TEST_LABEL,
+        },
+        run,
+      ),
+    (box) => box.stop(),
+  );
 }
 
 // Every path in a folder, its folders' contents too, relative and sorted.

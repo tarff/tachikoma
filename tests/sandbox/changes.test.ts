@@ -9,6 +9,7 @@ import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbo
 import { imageFor } from "../../src/sandbox/image.js";
 import { snapshot } from "../../src/sandbox/snapshot.js";
 import { tempDir, ZERO } from "../helpers.js";
+import { cleanUp } from "./cleanUp.js";
 
 const windows = process.platform === "win32";
 
@@ -355,28 +356,34 @@ describe("a pipe a box made, in real Docker", { timeout: 0 }, () => {
     const work = path.join(dir, "work");
     mkdirSync(work);
     writeFileSync(path.join(work, "a.txt"), "a\n");
-    let box: DockerExecutor | undefined;
-    onTestFinished(async () => {
-      // The host may not remove what it cannot read, so the box removes its pipe first.
-      await box?.exec("rm -f /work/pipe", "/").catch(() => {});
-      await box?.stop();
-    });
     const info = await imageFor(work);
     if (!info.built) return ctx.skip(`the sandbox's image (${info.tag}) is not built`);
     const space = await dockerRoom();
     const got = boxLimits(undefined, space);
     if (!("limits" in got)) return ctx.skip(got.problem);
     const { manifest } = await snapshot(work, "s1", path.join(dir, "d"));
-    box = await DockerExecutor.start({
-      image: info.tag,
-      folder: work,
-      limits: got.limits,
-      user: boxUser(space),
-      network: "off",
-      mounts: [],
-      session: `test-${randomUUID()}`,
-      labels: { "tachikoma.test": "1" },
-    });
+    const session = `test-${randomUUID()}`;
+    const box = await cleanUp(session).launch(
+      (run) =>
+        DockerExecutor.start(
+          {
+            image: info.tag,
+            folder: work,
+            limits: got.limits,
+            user: boxUser(space),
+            network: "off",
+            mounts: [],
+            session,
+            labels: { "tachikoma.test": "1" },
+          },
+          run,
+        ),
+      async (box) => {
+        // The host may not remove what it cannot read, so the box removes its pipe first.
+        await box.exec("rm -f /work/pipe", "/").catch(() => {});
+        await box.stop();
+      },
+    );
     expect((await box.exec("mkfifo /work/pipe", "/")).code).toBe(0);
     const leftOut = [{ path: "pipe", why: "not a file, folder or link" }];
     expect(await changes(manifest, work)).toEqual({ changes: [], leftOut });

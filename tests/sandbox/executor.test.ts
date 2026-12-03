@@ -23,6 +23,7 @@ import {
 } from "../../src/sandbox/executor.js";
 import { imageFor } from "../../src/sandbox/image.js";
 import { tempDir } from "../helpers.js";
+import { cleanUp } from "./cleanUp.js";
 
 type Answer = Awaited<ReturnType<DockerRun>>;
 const ok = (out = ""): Answer => ({ code: 0, out, err: "" });
@@ -802,8 +803,11 @@ async function realBox(ctx: TestContext, needs?: Needs): Promise<DockerExecutor>
 
 async function realBoxAs(ctx: TestContext, needs?: Needs): Promise<{ box: DockerExecutor; user: string }> {
   const opts = await ready(ctx, needs);
-  const box = await DockerExecutor.start({ ...opts, network: "off", mounts: [], session: `test-${randomUUID()}`, labels: TEST_LABEL });
-  onTestFinished(() => box.stop());
+  const session = `test-${randomUUID()}`;
+  const box = await cleanUp(session).launch(
+    (run) => DockerExecutor.start({ ...opts, network: "off", mounts: [], session, labels: TEST_LABEL }, run),
+    (box) => box.stop(),
+  );
   return { box, user: opts.user };
 }
 

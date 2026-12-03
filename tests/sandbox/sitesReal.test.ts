@@ -18,6 +18,7 @@ import { imageFor } from "../../src/sandbox/image.js";
 import type { Site } from "../../src/sandbox/sites.js";
 import { checkSites, routesVerdict, removeSitesNet, startSitesNet } from "../../src/sandbox/sitesNet.js";
 import { tempDir } from "../helpers.js";
+import { cleanUp } from "./cleanUp.js";
 
 // 8c-2b plan, Step 7: the allowed sites in real Docker, with the sandbox's own image, never pulled. Every container and
 // network a test makes is labelled tachikoma.test=1 and removed when the test ends; the box joins only the network the
@@ -50,31 +51,30 @@ async function ready(ctx: TestContext): Promise<{ image: string; limits: Limits;
 }
 
 // A sites launch's network, proxy and box, as the launch makes them (Steps 5 and 6), removed when the test ends. The
-// removal is set before the launch starts, so a test cut off by its limit mid-launch still waits for the launch and
-// removes, by name, what it made.
+// removal (cleanUp.ts) is set before the launch starts, so a test cut off by its limit mid-launch stops the launch,
+// waits for it, removes what it made, then whatever carries the test's session label.
 async function launch(ctx: TestContext, sites: Site[], addHosts: string[] = []) {
   const o = await ready(ctx);
   const session = `test-${randomUUID()}`;
   const folder = tempDir("tachi-sites-work-");
-  const going = (async () => {
-    const made = await startSitesNet({ ...o, session, sites, labels: TEST_LABEL, addHosts });
-    if (!("net" in made)) throw new Error(made.line);
-    try {
-      const box = await DockerExecutor.start(
-        { ...o, folder, network: made.net, mounts: [], session, labels: TEST_LABEL },
-        docker,
-      );
-      return { net: made.net, box };
-    } catch (e) {
-      await removeSitesNet(made.net);
-      throw e;
-    }
-  })();
-  onTestFinished(async () => {
-    const got = await going.catch(() => undefined);
-    await got?.box.stop();
-  }, LIMIT_MS);
-  return { ...o, ...(await going), session };
+  const got = await cleanUp(session, { limitMs: LIMIT_MS }).launch(
+    async (run) => {
+      const made = await startSitesNet({ ...o, session, sites, labels: TEST_LABEL, addHosts }, run);
+      if (!("net" in made)) throw new Error(made.line);
+      try {
+        const box = await DockerExecutor.start(
+          { ...o, folder, network: made.net, mounts: [], session, labels: TEST_LABEL },
+          run,
+        );
+        return { net: made.net, box };
+      } catch (e) {
+        await removeSitesNet(made.net);
+        throw e;
+      }
+    },
+    (got) => got.box.stop(),
+  );
+  return { ...o, ...got, session };
 }
 
 // A container of the box's image, labelled, removed by its name when the test ends, passed, failed or timed out. The
