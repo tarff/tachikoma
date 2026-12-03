@@ -78,7 +78,7 @@ import { Clipboard, type Reader, readImage } from "../../src/tui/clipboard.js";
 import { asBlock } from "../../src/tui/describe.js";
 import type { Runner } from "../../src/tui/external.js";
 import { conversationLines, mcpNames } from "../../src/tui/fold.js";
-import { mcpRow } from "../../src/tui/McpList.js";
+import { McpList, mcpRow } from "../../src/tui/McpList.js";
 import { Pictures, type Read } from "../../src/tui/pictures.js";
 import type { Mouse } from "../../src/tui/input.js";
 import { SEGMENTS } from "../../src/tui/segments.js";
@@ -14473,6 +14473,51 @@ describe("App's MCP", () => {
     );
     expect(mcpRow(row("not on the allowed sites"))).toBe("s · off: not on the allowed sites");
     expect(mcpRow(row("a local address"))).toBe("s · off: a local address");
+  });
+
+  // Release 10 plan, step 29 (the cleanup design): a list the server could not give is said on its row, after the rest,
+  // its error escaped as the row's other text is.
+  const ready = {
+    name: "s", where: "user" as const, state: { is: "ready" as const, tools: [] }, trusted: null, trustedTools: [],
+    tools: 1,
+  };
+  it("says on a server's row which of its lists could not be listed, the error escaped", () => {
+    expect(mcpRow(ready, {})).toBe("s \u00b7 1 tool");
+    expect(mcpRow(ready, { resources: "no list" })).toBe(
+      "s \u00b7 1 tool \u00b7 resources could not be listed: no list",
+    );
+    expect(mcpRow(ready, { prompts: "two\nlines\u0007" })).toBe(
+      "s \u00b7 1 tool \u00b7 prompts could not be listed: two\u23celines\\u0007",
+    );
+    expect(mcpRow({ ...ready, trusted: "read-only" as const }, { resources: "a", prompts: "b" })).toBe(
+      "s \u00b7 1 tool \u00b7 trusted \u00b7 resources could not be listed: a \u00b7 prompts could not be listed: b",
+    );
+  });
+
+  it("draws a server's failed lists again as they change, on its row and over its actions", async () => {
+    const unlisted: { resources?: string; prompts?: string } = { resources: "no list" };
+    let changed = () => {};
+    const servers = {
+      list: () => [ready], answered: () => false, signedIn: () => false, server: () => ({ unlisted }),
+      watch: (c: () => void) => ((changed = c), () => {}),
+    };
+    const k: Parameters<typeof McpList>[0]["keys"] = { current: null };
+    const bindings = new Bindings(tableOf(DEFAULTS));
+    const app = render(
+      <McpList servers={servers} bindings={bindings} onAction={() => {}} onClose={() => {}} keys={k} maxRows={5} />,
+    );
+    onTestFinished(() => app.unmount());
+    await until(app, "s \u00b7 1 tool \u00b7 resources could not be listed: no list\n");
+    k.current!({ action: "select:accept" }); // the server's actions, its row over them
+    await until(app, "s \u00b7 1 tool \u00b7 resources could not be listed: no list\nReconnect");
+    unlisted.prompts = "gone";
+    changed();
+    await until(app, "resources could not be listed: no list \u00b7 prompts could not be listed: gone\nReconnect");
+    delete unlisted.resources;
+    delete unlisted.prompts;
+    changed();
+    await until(app, "s \u00b7 1 tool\nReconnect");
+    expect(app.lastFrame()).not.toContain("could not be listed");
   });
 
   it("says where servers go on /mcp when there are none, and that /mcp takes nothing after it", async () => {

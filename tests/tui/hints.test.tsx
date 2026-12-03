@@ -32,7 +32,9 @@ describe("the model list's hint", () => {
 
 describe("/mcp's hint", () => {
   const server: Listed = { name: "s", where: "user", state: { is: "ready", tools: [] }, trusted: null, trustedTools: [], tools: 1 };
-  const servers = { list: () => [server], answered: () => false, signedIn: () => false, watch: () => () => {} };
+  const servers = {
+    list: () => [server], answered: () => false, signedIn: () => false, watch: () => () => {}, server: () => undefined,
+  };
   const list = (bindings: Bindings, k: { current: ((key: PickerKey) => void) | null } = keys()) => (
     <McpList servers={servers} bindings={bindings} onAction={() => {}} onClose={() => {}} keys={k} maxRows={5} />
   );
