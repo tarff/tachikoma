@@ -4018,6 +4018,13 @@ sessions](#saved-sessions)), leaves these open:
   change, as after a tool search ([MCP servers' limits](#mcp-servers-limits)).
 - **A lead whose context window is not known** gets the whole list, each entry cut at 1,536
   characters but never the whole list cut to 1%.
+- **With Claude Opus 5.5's token count, a context window of about 128,000 tokens or less** may
+  leave some skill descriptions out, and which ones can change from one request to the next, as
+  Tachikoma updates its estimate of the lead's tokens per character after each request. That edge
+  is worked out from the ratio measured on Opus 5.5 with the skills Tachikoma comes with; in the
+  run that measured it, the window was 1,000,000, so nothing was left out. Other models' token
+  counts were not measured, so their edge may differ (GPT-4o, for one, has a 128,000-token window).
+  Skills of your own make the list longer, so a larger window can leave descriptions out too.
 - **On Windows, `paths` patterns are matched with letter case,** so a file the model names as
   `SRC/a.ts` does not switch on a skill for `src/**`.
 - **A skill kept as a link to another folder,** as in a set of dotfiles, does not load: no link
