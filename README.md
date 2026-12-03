@@ -1,7 +1,7 @@
 # Tachikoma
 
-> **Work in progress.** Release 9 of 15 is done (rewinding), after 8e, the last of release 8's
-> five parts; the rest is being built.
+> **Work in progress.** Release 10 of 15 is done (skills), after 9 (rewinding); the rest is being
+> built.
 > Expect missing features and changes that break things, and don't rely on it for real work yet.
 
 Tachikoma is a coding-agent harness written from scratch in TypeScript. Any of several model
@@ -9,15 +9,16 @@ providers can lead a session. Later releases add handing work to other models an
 `codex` and `kimi` command-line tools, long-term memory, search of the codebase by meaning, and
 lessons learned from its own error log.
 
-This is release 9 of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
+This is release 10 of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
 subagents that read, with a to-do list and your instruction files; a full screen with its own
 scrolling and mouse selection; a settings file, keys you can move, and Claude Code's external
 editor, stash, pictures and vim mode; a Docker sandbox, auto mode (a second model judging
 actions) and a check on dangerous commands; saved sessions you can reopen, with a conversation
 too long for the model shortened into a summary; hooks, your own commands run at set moments
 of a session, in Claude Code's format; MCP servers, whose tools the model can use, set up as in
-Claude Code; long-term memory, with lessons learned from failures; and rewinding, going back to an
-earlier prompt with the files put back as they were. After 8c came background commands, shell
+Claude Code; long-term memory, with lessons learned from failures; rewinding, going back to an
+earlier prompt with the files put back as they were; and skills, instructions for one kind of task
+that you or the model can call up, superpowers' among them. After 8c came background commands, shell
 commands that keep running while the model works, a new look for the screen, and replies drawn as
 markdown. The command is `tachi`.
 So far it has been tested on Windows 11 only; release 14 adds testing on Linux and macOS.
@@ -72,7 +73,7 @@ So far it has been tested on Windows 11 only; release 14 adds testing on Linux a
 - **Long conversations are shortened** (release 8a): one that will not fit the model's window is
   summarised, instead of ending with an error; `/compact` does it now, and `/autocompact` at a size
   you choose. See [Shortening long conversations](#shortening-long-conversations).
-- **Hooks** (releases 8b and 8e): your own commands, in Claude Code's format, run at 22 moments
+- **Hooks** (releases 8b, 8e and 10): your own commands, in Claude Code's format, run at 24 moments
   of a session, such as before and after each tool call, as you send a prompt and as a turn ends.
   A hook can refuse or rewrite a tool call, hand the model text, or keep a turn going. They are
   read from your settings file only, never from a project's files. See [Hooks](#hooks).
@@ -80,6 +81,11 @@ So far it has been tested on Windows 11 only; release 14 adds testing on Linux a
   in Claude Code's format, in your settings file or, once you say yes, a project's `.mcp.json`.
   Each call asks, unless you trust the tool as read-only, and the model looks tools up as it needs
   them. See [MCP servers](#mcp-servers).
+- **Skills** (release 10): instructions for one kind of task, in Claude Code's `SKILL.md` format,
+  that the model loads when it needs them, or you run with `/name`: superpowers' 15 skills built
+  in, four of Tachikoma's own, yours and the project's. After a turn whose failures taught
+  something, Tachikoma can offer to draft one, and `/new-skill` drafts one at once; nothing is
+  saved without your yes. See [Skills](#skills).
 - **Search tools:** `find_files` lists files by a pattern such as `src/**/*.ts`, and `search_files`
   searches their contents with a regular expression. Both skip `.git` and what the project's
   `.gitignore` files list, follow no links, and run no program.
@@ -232,7 +238,8 @@ writes the conversation out, `/compact` and `/autocompact`
 [goes back to an earlier prompt](#rewinding), `/tasks` lists the subagents and background
 commands, `/hooks` lists the [hooks](#hooks) in force, `/mcp` lists the
 [MCP servers](#mcp-servers), `/memory` shows [long-term memory](#long-term-memory)'s state
-(`/memory setup` sets it up), `/lesson <text>` records a lesson, `/errors` summarises the
+(`/memory setup` sets it up), `/lesson <text>` records a lesson, `/new-skill [words]` drafts a
+[skill](#skills), `/errors` summarises the
 error log, `/screen` switches between full screen and classic, `/settings` and `/keybindings`
 open the settings and keys files in your editor, `/vim` switches vim mode, and `/exit` quits;
 commands ignore case. `/lead`, `/model`, `/screen`, `/vim` and `/autocompact` change only the
@@ -1126,6 +1133,258 @@ in a folder only you can read. Several Tachikoma windows share it through one Me
 this computer, which stops when the last window exits. That server answers only requests that bring
 a key Tachikoma keeps in that private folder, so other accounts on this computer cannot use it.
 
+## Skills
+
+A skill is a set of instructions for one kind of task, in Claude Code's `SKILL.md` format. The
+model loads one when that kind of task comes up, and you can run one with `/name`. Tachikoma ships
+19: the 15 skills of [superpowers](https://github.com/obra/superpowers) 7.0.2 and four of its own.
+It can also draft new ones from what a session taught it, and saves one only on your yes.
+
+### Where skills come from
+
+- **Three places,** each holding a folder for each skill, with its `SKILL.md` and any files beside
+  it: the built-in skills, in Tachikoma's own folder; yours, in `~/.tachikoma/skills`; and the
+  project's, in `.tachikoma/skills`. Claude Code's folders (`~/.claude/skills`, `.claude/skills`
+  and `.claude/commands`) are not read.
+- **Two skills with one name:** yours replaces a built-in one, as in Claude Code. A project's skill
+  replaces nothing: when its name is taken, it is listed as `project:<name>`, so a repository you
+  clone can add skills but never swap one you rely on. Two skills with one name in the same place
+  keep the first, in folder order, and the other is skipped with a line.
+- **A project's skills reach a clone only through git:** a project that ignores `.tachikoma/` in
+  git must un-ignore `.tachikoma/skills/` for a clone to get them. Nothing checks git for you.
+- **The file:** settings at the top, between two `---` lines (the frontmatter, in YAML), then the
+  instructions. With no `name`, the folder's name is the skill's; with a `name`, the folder's name
+  finds it too. With no `description`, the first line of the instructions with words is. A name that
+  cannot be typed as a command (it has a space, `/` or `:`), or that has a control character, `<`
+  or `>`, skips the skill. So does a folder with no `SKILL.md`, or one that cannot be read. Each
+  skip is one line, naming the folder and why.
+- **Frontmatter that is not valid YAML** loads the skill with no settings, as in Claude Code, and a
+  line warns of it. If its text names `disable-model-invocation` or `disallowed-tools`, the skill is
+  skipped instead, so it never runs without what those fields hold back. A skill is skipped too
+  when either of those two fields has the wrong kind of value; the words `"true"` and `"false"`
+  count as true and false. Any other field of the wrong kind is left out, with a line.
+- **Links are not followed:** a skills folder, a skill's folder or a `SKILL.md` that is a link or a
+  junction (a Windows link to another folder) is skipped, with a line.
+- **A skill named like a built-in command,** such as `clear`, gets a line at the launch: typing
+  `/clear` in the window runs the command, and the model can still use the skill.
+- These lines are grey, under the start-up box. A draft saved later can add more (below).
+
+### Using a skill
+
+- **The model** sees each skill's name and description, with its `when_to_use` after it, in the
+  description of its `skill` tool, sent with every request. It calls `skill` with the name and, in
+  `args`, what the skill should be given, and gets the skill's text with its arguments filled in
+  (below). Outside the sandbox the text starts with `Base directory for this skill: <folder>`, so
+  the model can run the skill's scripts by their full paths; in the sandbox that folder cannot be
+  reached, and the line is left out. Calling a skill asks nothing; its commands are asked about
+  (below). Subagents have no `skill` tool.
+- **A skill's own files:** `skill` with a `file`, such as `references/notes.md`, returns that file
+  from the skill's folder without running the skill. Tachikoma reads it itself, so it needs no
+  question about a file outside the project, and works in the sandbox too. Nothing outside the
+  skill's folder can be read this way, nor anything reached through a link. A file over 30,000
+  bytes is cut, with `[Cut here: the file has <n> more bytes.]` at the end.
+- **You** type `/name` and any arguments. Skills are in the `/` menu beside the built-in commands,
+  each with its `argument-hint` and the first line of its description. Letter case is ignored. The
+  model is given the line you typed, then the skill's text, as with an MCP server's prompt, so
+  `/rewind` and long-term memory keep your line as you typed it. A typed skill that does not run
+  says why in one line, grey when it was refused (your no, the judge, a hook) and red when it
+  failed, and your words come back to the prompt box.
+- **Other spellings:** superpowers' skills are listed by their own names, such as `brainstorming`,
+  and `superpowers:brainstorming` finds the same skill, for the model and for you, as superpowers'
+  skills name each other that way. A typed `/project:name` or `/superpowers:name` runs the skill,
+  never an MCP server's prompt spelled the same way.
+- **`disable-model-invocation: true`** keeps a skill off the model's list; you can still type it.
+  **`user-invocable: false`** keeps it off the `/` menu, and it cannot be typed; the model can
+  still use it.
+- **How much of the list is sent:** Claude Code's limits. Each skill's description and
+  `when_to_use` together are cut at 1,536 characters, and the whole list gets 1% of the lead
+  model's context window, measured with Tachikoma's own estimate of the lead's tokens per character.
+  When it does not fit, descriptions are left out, starting with the skills used least since the
+  launch; every name stays. When the names alone are over, they are still all sent, with one line,
+  once per launch: `The skills list is over its budget of 1% of the model's context window even
+  with every description left out, so every name is still sent.` The first request after a launch,
+  `/clear`, `/resume` or `/branch`, before there is an estimate, sends every description, each
+  still cut.
+- **`paths`:** a skill with `paths`, patterns from the project folder such as `src/**/*.ts`, is
+  left off the model's list until the lead's `read_file`, `write_file` or `edit_file` works on a
+  matching file. From then on it is listed until Tachikoma exits, through `/clear`, `/resume` and
+  `/branch`. A shell command that reads the file does not count, nor does a subagent's read. You
+  can type the skill at any time.
+
+### What a skill can do
+
+- **Arguments,** as in Claude Code: `$ARGUMENTS` is all of them, `$ARGUMENTS[0]` or `$0` the first,
+  and `$name` the one at that name's place in the skill's `arguments` field. Quotes group words as
+  in a shell (`"hello world"` is one argument); a quote with no partner after it is an ordinary
+  character, and so is an apostrophe inside a word (`don't`). A missing `$2` stays as written, a
+  missing named one is empty, and `\$1` gives `$1`. When nothing in the skill uses the arguments,
+  they are added at the end as `ARGUMENTS: <arguments>`. `${CLAUDE_SKILL_DIR}`,
+  `${CLAUDE_SESSION_ID}`, `${CLAUDE_PROJECT_DIR}` and `${CLAUDE_EFFORT}` are filled in too.
+- **Commands:** a `` !`command` `` in the text, and a block that opens with a ` ```! ` line, are
+  run before the skill reaches the model, and their output takes their place; a block is one
+  command. Every command first goes through the normal shell ask, as a command the model runs
+  would, in every mode: `ask` and `project` ask you `Allow run for /<name>: <command>?`, `auto`'s
+  judge decides, and `never` refuses only a dangerous one. Then each command allowed goes to the
+  PreSkillShellCommand hooks ([hooks](#what-a-hooks-answer-does)), and only then do they run, in
+  order. A command found in an argument, or in another command's output, is never run.
+- **What stops a skill:** a no at the ask, a command that fails, or one that reaches the shell
+  tool's 2-minute limit. The skill then does not run, and one line names the command:
+  `Shell command permission check failed for pattern "<command>"`, `Shell command failed for
+  pattern "<command>":` with its output under it, or `Shell command reached its 120s time limit
+  and was stopped, for pattern "<command>"`, to which Windows, outside the sandbox, adds `. A
+  program it started may still be running.` Exit code 1 from a lone search or comparison, such
+  as `grep`, `find`, `test` or `git diff`, with no `|`, `;`, `&&` or the like in the line, is a
+  result, not a failure, as in Claude Code.
+- **The shell:** bash, or PowerShell for a skill that says `shell: powershell`, which works on
+  Windows only. On Windows, bash is Git Bash, found as for hooks
+  ([where hooks run](#where-hooks-run)); without it, a bash skill does not run, and nothing is
+  asked. Elsewhere it is the `bash` on your PATH. A bash command's error output goes into its
+  output as it is written. In the sandbox, commands run in the box, which has bash only, so a
+  `shell: powershell` skill does not run there, and never falls back to your machine.
+- **Two differences from Claude Code:** in its auto mode a skill's commands are not run as the
+  skill loads, and a command still running at the limit is moved to the background. Tachikoma asks
+  about them or has them judged as any command, and stops one at the limit, so a skill never runs
+  on the output of a command still running.
+- **`disallowed-tools`** takes tools away until the turn ends. They are left out of the tools sent
+  with each request, MCP tools found later included, and a call to one is refused with `Tool <name>
+  is not available for the rest of this turn.` Calls the model made in the same reply as the skill
+  call are not touched. A name can be Tachikoma's (`shell`), Claude Code's (`Bash`, by the
+  [hooks' table](#tools-under-claude-codes-names)) or an MCP tool's full name, and one ending in
+  `*` takes every tool whose name starts with the rest. A pattern such as `Bash(rm *)` takes the
+  whole tool, which is stricter than the skill meant and never looser, and a grey line says so:
+  `/<name> takes the whole shell tool away for "Bash(rm *)": Tachikoma cannot take away part of a
+  tool.` A name Tachikoma does not know takes nothing, and a grey line says that too.
+- **`model` and `effort`** apply when you type the skill, for that turn only; then the lead carries
+  on as it was. When the model calls a skill, its turn keeps its model, as in Claude Code. `model`
+  is `<provider:model>`, a full Claude model name, `inherit`, or one of Claude Code's short names as
+  its model page gave them for Anthropic's API on 2026-12-02: `opus` Opus 5.5, `sonnet` Sonnet 5.5,
+  `haiku` Haiku 5.5 and `fable` Fable 5.2, in lower case. A model of another provider than the
+  lead's is sent the conversation, so you are asked first: ``This skill runs on `<provider:model>`,
+  which will be sent this conversation. Go ahead? [y/n]``. Esc is a no; Ctrl-C stops the turn and
+  gives your words back. Another model of the lead's own provider is not asked about. A provider
+  that is not set up, an unknown name, your no or a hook's stop keeps the turn on the lead, with a
+  grey line such as `/<name> stays on the lead: you said no to <provider:model>.` `effort` counts
+  only on an Anthropic model. A skill with no `effort` of its own takes the effort in force, and a
+  change made during its turn reaches it. A refused request can still be rescued by your
+  `--fallback` model, as any turn's, with no further question.
+- **PreModelSwitch hooks** run before a skill's model takes the turn, with `source` `skill`, a value
+  of Tachikoma's own that Claude Code's hooks page does not name, and `requested_model` the skill's
+  `model` as written. They can stop the switch, or ask, as for `/lead`. PostModelSwitch does not
+  run, as the lead itself does not change.
+- **`context: fork`** gives the skill's filled-in text to a subagent that only reads, as its whole
+  task, shown as `skill <name>` in `/tasks`. The subagent does not see the conversation, and its
+  answer comes back when it is done: in the background, unless the skill says `background: false`,
+  and always waited for with `-p`. A fork you type in the background says
+  `/<name> started t1 in the background.`, and the lead is told it started, as after `delegate`. A
+  fork skill that needs changes made reports what to change, for the lead to do. Its commands run
+  before the subagent starts, through the ask and the hooks as above, and its `disallowed-tools`
+  are taken from the subagent for its whole run, not from the lead.
+- **A fork skill's `model` and `effort`** are its subagent's, however the skill was started, in
+  place of the subagents' model (`--worker`). The question before another provider says what is
+  sent: ``This skill runs on `<provider:model>`, which will be sent the skill's filled-in text and
+  its commands' output, not the conversation. Go ahead? [y/n]``. On a no, a hook's stop, or with
+  `-p`, where nobody is asked, the subagents' model runs it. PreModelSwitch is sent
+  `context_tokens` null and `prompt_cache_warm` false for it, as no conversation goes to the
+  subagent.
+- **Read but not acted on:** `allowed-tools` and `hooks`, which would grant trust: a skill's
+  `allowed-tools` never skips Tachikoma's ask, where Claude Code's can approve a command ahead of
+  time. `agent`, as Tachikoma has one kind of subagent. And `license`, `compatibility` and
+  `metadata`, which Claude Code does not act on either. Any other field is passed over.
+
+### Built-in skills
+
+- **superpowers 7.0.2,** Jesse Vincent's skills for brainstorming, planning, test-driven
+  development, debugging and review, copied in unchanged under the MIT licence (copyright Jesse
+  Vincent; the licence is in [skills/superpowers/LICENSE](skills/superpowers/LICENSE)). Its guide
+  for other harnesses asks that the skills not be changed, so Tachikoma adds only one file beside
+  the other harnesses' own, `using-superpowers/references/tachikoma-tools.md`, which says which of
+  Tachikoma's tools does each thing the skills ask for, and that it has none to fetch a page or
+  search the web.
+- **At session start** the model is given superpowers' `using-superpowers` skill, in superpowers'
+  own wrapper, with that tool map after it: at the launch, after `/clear` and after a shortening,
+  the moments superpowers' own hook covers, ahead of any SessionStart hook's text. On Windows with
+  the sandbox off, one more line gives Git Bash's path and how to run a skill's script with it from
+  PowerShell, the shell tool's shell there. A `using-superpowers` of your own is given in place of
+  the built-in one, with the same map. Subagents never get it. If with it a shortened conversation
+  would not fit the model's window, it is left out: `The using-superpowers skill's text was left
+  out: with it, the shortened conversation would not fit the model's window.`
+- **`"superpowers": false`** in the [settings file](#settings) turns this off from the next launch;
+  the skills stay listed.
+- **Tachikoma's own four:** `memory-and-lessons`, when to search memory, when to record a lesson,
+  and how to use the lessons that come with an error; `reviewing-sandbox-work`, checking the work
+  in the sandbox's copy before it is kept; `engineering-rules`, no assumptions without data, the
+  simplest change that does the job, and only the changes the task needs; and `delegating`, handing
+  reading to subagents and switching the lead with `/lead`.
+
+### Skills from experience
+
+- **The offer:** at the end of a turn in which a tool call failed and a later call doing the same
+  job worked, or a stored lesson came with an error, Tachikoma sends the lead one more request,
+  apart from the conversation, asking whether that is worth a skill. If the lead answers `none`, you
+  see nothing; otherwise, once the turn is over, `This could be a skill: <the lead's reason>. Draft
+  it? [y/n]`. There is no count and no cap: the lead judges each such turn, and makes at most one
+  offer for it. The first kind of turn needs no long-term memory; the second needs it, as lessons
+  do. The request is counted in the session's tokens and cost, as the lesson question is, but not
+  in the context gauge.
+- **An offer that comes late** waits for the turn under way and shows when it ends. `/clear`,
+  `/resume`, `/branch`, a rewind of the conversation and the rewind list's Summarize choices drop
+  it, as its conversation is gone; `/compact`, an automatic shortening and `Restore code` keep it.
+- **`/new-skill [what it should cover]`** asks for a draft at once, from the conversation so far
+  and your words. With neither, it says `Nothing to draft a skill from yet: type /new-skill <what it
+  should cover>, or use it after some work in this conversation.` It is sent as a summary request
+  is, with the conversation, so it is counted in the tokens and cost but not in the context gauge,
+  and a conversation too long for the window gets `This conversation is too long to draft a skill
+  from. Shorten it first (/compact), or type /new-skill <what it should cover>.` It is a command, so
+  UserPromptSubmit and UserPromptExpansion hooks do not run for it.
+- **The draft** is a `SKILL.md` with a `name`, a `description` of when it applies, and the steps.
+  After an offer, its request holds the failed call, its error, the call that worked and the
+  lessons that came with the error; after `/new-skill`, the conversation and your words. With
+  memory on, the closest stored lesson that matches the lead's reason, or your words, goes with it
+  too. The draft is shown whole, then `What to do with this draft:` with four
+  choices: `Save to your skills folder, ~/.tachikoma/skills`, `Save to this project's skills
+  folder, .tachikoma/skills`, `Edit it in the editor first` (in [the external
+  editor](#the-external-editor), then back to the choices) and `Drop it`. A draft that cannot be
+  saved says why in red, such as a name that breaks the rules, and only Edit and Drop are offered.
+- **Names a draft can be saved under:** 1 to 64 lowercase letters a to z, digits and hyphens, with
+  no hyphen at the start or end and no two in a row.
+- **A name already taken** in the folder you chose asks `There is already a skill at <file>:`,
+  with `Replace it` and `Give this one another name`. Replacing writes the `SKILL.md` only, and the
+  files beside it stay. Saving to the project under a name that a built-in skill or yours has
+  says, in grey, that it would be listed as `project:<name>`.
+- **Where a save can write:** only inside the skills folder you chose. A save that would pass
+  through a link or a junction is refused, with a line. The place is checked again as the file is
+  written: if anything there changed while you were asked, nothing is written, `Nothing was saved:
+  <file> changed while you were asked.` says so, and the choices come back. The save is
+  Tachikoma's own, not the model's `write_file`, so it asks nothing more.
+- **Once saved,** `Saved <file>; type /<name> to run it.`, and the skill is listed at once, for the
+  model and for the `/` menu; any line the skills folders now give, such as for a name a built-in
+  command has, follows it.
+- **Nothing is saved without your pick,** in every mode, `never` included, and auto mode's judge
+  has no say. Esc at the choices drops the draft; at a later question it goes back to the choices.
+  A saved skill grants nothing, as no skill does.
+
+### Skills in `-p` runs
+
+- **`-p "/name args"`** runs a skill you could type in the window, as the window does: the model
+  gets the line, then the skill's text. Only the first word is read; any other text is sent as
+  before. Nobody can be asked, so a command the mode would ask about is declined, with the usual
+  `declined, nobody to ask in -p mode` line; a skill naming a model of another provider stays on
+  the lead, with a line; and a fork skill is waited for. A typed skill that does not run prints
+  its one line on stderr, and the run exits with code 1.
+- **`/new-skill`** is refused, with exit code 1: `/new-skill does not run with -p: there is no one
+  to ask before a skill is saved.` No offers are made.
+- **The lines:** the skills skipped or warned of at load go to stderr, grey, with the launch's
+  other lines. A skill's grey lines, and the list's over-budget line, go to stderr as `note:
+  <line>`; with `--json`, each is a `note` line.
+
+### Not yet, for skills
+
+- **Planned for release 12,** with subagents that write: fork skills that make changes themselves.
+  The `delegating` skill grows then too.
+- **Planned for release 14,** with `tachi setup`: copying skills from Claude Code's folders, after
+  checking each one's licence.
+- **Not planned:** a count or a cap on offers; the lead's judgement alone decides.
+
 ## How the screen looks
 
 The look is the same in full screen and classic.
@@ -1336,6 +1595,7 @@ Every entry is optional; one left out keeps its default.
 | `disableAllHooks` | `true` turns every hook off; they are still read, so `/hooks` can say so | `false` | as `hooks` |
 | `mcpServers` | your MCP servers: see [MCP servers](#mcp-servers) | none | at once, only the servers whose entries changed restarting, with `MCP servers changed: <name> restarted.` |
 | `memory` | long-term memory: `false` turns it off; `{"use": "<full path to mempalace-mcp>"}` uses your own MemPalace: see [Long-term memory](#long-term-memory) | on, with Tachikoma's own palace | at the next launch only, with the same kind of line as `"mode"` (below) |
+| `superpowers` | `false` stops giving the model superpowers' `using-superpowers` skill at session start; the skills stay listed: see [Built-in skills](#built-in-skills) | `true` | at the next launch only, with `"superpowers" changes in settings.json take effect at the next launch` |
 
 - **Which wins:** a flag, then its variable where it has one (`TACHI_LEAD`, `TACHI_WORKER`,
   `TACHI_CLASSIC`, `TACHI_SCROLL_SPEED`; an empty one counts as unset), then the file, then the
@@ -1375,7 +1635,7 @@ Every entry is optional; one left out keeps its default.
 
 ## Hooks
 
-Hooks are your own commands, run at 22 moments of a session, such as before and after each tool
+Hooks are your own commands, run at 24 moments of a session, such as before and after each tool
 call, as you send a prompt, and as a turn ends. They are written in Claude Code's format, with its
 event names and fields, so a hook script made for Claude Code works unchanged. They are read from
 the `"hooks"` entry of the [settings file](#settings) only: a project's own files never add one, so
@@ -1462,11 +1722,13 @@ a hook it runs names the folder as `$HOME`.
 | PostCompact | once the summary is made, before it is saved | `manual` or `auto` |
 | Elicitation | when an [MCP server](#forms) asks for a form, before it is shown | the server's name |
 | ElicitationResult | once the form is answered, before the answer goes back | the server's name |
-| PreModelSwitch | before a switch of the lead you asked for: `/lead <model>` and a `lead` edit in the settings file (`command`), a pick from the model list (`picker`); not `/resume`, nor the `--fallback` rescue, which leaves the lead as it is | the new model's name without its provider and any date on the end (`claude-haiku-4-5-20251001` as `claude-haiku-4-5`); for a model that is not the `anthropic` provider's, nothing: every hook runs |
-| PostModelSwitch | after the lead changes: the three switches above, and `/resume` into a session with another lead (`resume`) | the same |
+| PreModelSwitch | before a switch of the lead you asked for: `/lead <model>` and a `lead` edit in the settings file (`command`), a pick from the model list (`picker`); not `/resume`, nor the `--fallback` rescue, which leaves the lead as it is; and before a skill's turn, or a fork skill's subagent, runs on the skill's `model` (`skill`, a value of Tachikoma's own, not Claude Code's; see [skills](#what-a-skill-can-do)) | the new model's name without its provider and any date on the end (`claude-haiku-4-5-20251001` as `claude-haiku-4-5`); for a model that is not the `anthropic` provider's, nothing: every hook runs |
+| PostModelSwitch | after the lead changes: the three switches above, not a skill's, and `/resume` into a session with another lead (`resume`) | the same |
 | Notification | when something waits on you: a tool-approval question, an MCP server's form, or its request to open a page, about 6 s on screen with no key pressed; and about 60 s after the lead's turn ends, with no key pressed since | the kind: `permission_prompt`, `elicitation_dialog`, `elicitation_url_dialog` or `idle_prompt` |
 | InstructionsLoaded | for each instruction file put in the model's context: at the launch and at `/clear` (`session_start`), after a shortening (`compact`); a file an `@` import brings in is `include` | the word in brackets |
 | ConfigChange | when `~/.tachikoma/settings.json` changes while the window is open, before the change applies | `user_settings`, the only one |
+| UserPromptExpansion | when you type a [skill](#skills) as `/name`, or an MCP server's prompt as `/<server>:<prompt>`, after UserPromptSubmit and before anything the command sets going: no command of the skill has run, no prompt has been fetched and no fork skill's subagent has started; not for Tachikoma's own commands, `/new-skill` among them, nor when the model calls `skill` | `command_name` (below) |
+| PreSkillShellCommand | for each of a skill's commands the shell ask allowed, before any of them runs ([skills](#what-a-skill-can-do)) | `Bash` or `PowerShell`, the shell that will run it |
 
 PostToolUse and PostToolUseFailure do not run for a call that was refused, declined or cancelled,
 for an unknown tool, or for an input the tool refused, as in Claude Code.
@@ -1500,11 +1762,13 @@ event gets `session_id`; `transcript_path`, Tachikoma's own session file; `cwd`,
 | PostCompact | `trigger`, `compact_summary` |
 | Elicitation | `mcp_server_name`, `message`, `mode` (`form` or `url`), then `requested_schema`, or `url` and `elicitation_id` |
 | ElicitationResult | the same, then `action` and `content` |
-| PreModelSwitch | `from_model` and `to_model`, the names without their provider (`claude-opus-5-5`), a date on the end kept; `requested_model`, the words after `/lead` or the file's value, or null for a pick; `source`, the word in brackets above; `context_tokens`, the status line's context number, 0 before the first reply; `prompt_cache_warm`, true when the lead being left is an `anthropic` model whose own last reply came under 5 minutes ago, since the last `/clear` or `/resume`; `cache_ttl`, always `"5m"`, the only cache Tachikoma asks for; `estimated_cache_write_usd`, `context_tokens` times the new model's cache-write price, with `pricing: "catalog"`, or null, with no `pricing`, when Tachikoma's price list has no price for it |
+| PreModelSwitch | `from_model` and `to_model`, the names without their provider (`claude-opus-5-5`), a date on the end kept; `requested_model`, the words after `/lead`, the file's value or a skill's `model` as written, or null for a pick; `source`, the word in brackets above; `context_tokens`, the status line's context number, 0 before the first reply; `prompt_cache_warm`, true when the lead being left is an `anthropic` model whose own last reply came under 5 minutes ago, since the last `/clear` or `/resume`; `cache_ttl`, always `"5m"`, the only cache Tachikoma asks for; `estimated_cache_write_usd`, `context_tokens` times the new model's cache-write price, with `pricing: "catalog"`, or null, with no `pricing`, when Tachikoma's price list has no price for it |
 | PostModelSwitch | the same, worked out as the lead changes. After a `/lead` that shortened the conversation to fit, `context_tokens` is Tachikoma's estimate of what the shortening kept, from the old lead's tokens per character, or null, the cost null with it, when it has none yet for that model. After `/resume`, `requested_model` is null and `context_tokens` 0 ([limits](#hooks-limits)) |
 | Notification | `message`, `title`, always `Tachikoma`, and `notification_type`, the kind |
 | InstructionsLoaded | `file_path`; `memory_type`, `User` for `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` (or `CODEX_HOME`'s), `Local` for `CLAUDE.local.md`, `Project` for the rest, an import taking its parent file's; `load_reason`, the word in brackets above; for an import, `parent_file_path` |
 | ConfigChange | `source`, always `user_settings`, and `file_path`, the settings file's full path |
+| UserPromptExpansion | `expansion_type`, `slash_command` for a skill or `mcp_prompt` for an MCP prompt; `command_name`, the skill's name as listed (`deploy`, `project:deploy`) or `<server>:<prompt>`; `command_args`, the words after it; `command_source`, where it came from: `builtin` for a built-in skill, `userSettings` for one in `~/.tachikoma/skills`, `projectSettings` for one in `.tachikoma/skills`, and `mcp` for an MCP prompt, a value of Tachikoma's own, not Claude Code's; `prompt`, the line as typed |
+| PreSkillShellCommand | `tool_name`, `Bash` or `PowerShell`; `tool_input`, `{command}`, the command as it will run, its arguments filled in; `tool_use_id`, `skill-` and a random id, which names no call; `command_name` and `command_source`, as above; `invoked_by`, `user` for a skill you typed, `claude` for one the model called (Claude Code's `other` is never sent) |
 
 ### Tools under Claude Code's names
 
@@ -1525,6 +1789,7 @@ every line still names the tool as Tachikoma does (`shell`, not `Bash`).
 | `delegate` | `Agent` | `description`, `prompt`, `run_in_background`, and `subagent_type`, always `"Explore"` | `{status: "completed", agentId, content: [{type: "text", text}]}`; for one started in the background, the text the model reads |
 | `todo` | `TodoWrite` | `todos: [{content, status}]`, `done` sent as `completed` | the text the model reads |
 | `tool_search` | `ToolSearch` | `query`, `max_results` | the text the model reads |
+| `skill` | `Skill` | `skill`, `args` | the text the model reads |
 | an [MCP tool](#mcp-calls-in-hooks) | its own name, `mcp__<server>__<tool>` | its arguments | the text the model reads |
 
 A failed command's `error`, at PostToolUseFailure, starts `Exit code <n>`, then its error output,
@@ -1550,12 +1815,13 @@ Claude Code's table:
   a failure too. There are two exceptions, at the events that can block (below), and a third: a
   PreModelSwitch hook that is not `async` and runs out of time always stops the switch. A hook with
   `"onFailure": "block"` blocks whenever it fails, and for it any exit code but 0 and 2 is a
-  failure, even with JSON that can be read. So does a PreToolUse hook run by a shell on Windows
-  without Git Bash, unless it sets `onFailure` (Claude Code's rule; `"onFailure": "continue"` turns
-  it off).
-- **Blocks happen at eight events:** UserPromptSubmit, PreToolUse, Stop, SubagentStop, PreCompact,
-  PreModelSwitch, PostToolBatch and ConfigChange. At PostToolUse and PostToolUseFailure the call
-  has already run, so a block's reason goes to the model beside the result instead. At
+  failure, even with JSON that can be read. So does a PreToolUse or PreSkillShellCommand hook run
+  by a shell on Windows without Git Bash, unless it sets `onFailure` (Claude Code's rule;
+  `"onFailure": "continue"` turns it off).
+- **Blocks happen at ten events:** UserPromptSubmit, PreToolUse, Stop, SubagentStop, PreCompact,
+  PreModelSwitch, PostToolBatch, ConfigChange, UserPromptExpansion and PreSkillShellCommand. At
+  PostToolUse and PostToolUseFailure the call has already run, so a block's reason goes to the
+  model beside the result instead. At
   SessionStart, SessionEnd, SubagentStart, PostCompact and PostModelSwitch, exit code 2 is a
   failure. At PermissionRequest it decides nothing and shows nothing, as in Claude Code. At
   PermissionDenied the exit code is ignored, and at StopFailure, Notification and
@@ -1566,16 +1832,17 @@ Claude Code's table:
   (below); `decision: "block"` and `reason`; `additionalContext` in `hookSpecificOutput`, text for
   the model, on every event but SessionEnd, PreCompact, PostCompact, Elicitation,
   ElicitationResult, PermissionRequest, PermissionDenied, StopFailure, Notification,
-  PreModelSwitch, InstructionsLoaded and ConfigChange; PreToolUse's `permissionDecision`,
-  `permissionDecisionReason` and `updatedInput`,
+  PreModelSwitch, InstructionsLoaded, ConfigChange and PreSkillShellCommand; PreToolUse's
+  `permissionDecision`, `permissionDecisionReason` and `updatedInput`,
   and its old `decision` values `approve` and `block`, read as allow and deny; PreModelSwitch's
   `permissionDecision` (`allow`, `deny` or `ask`) and `permissionDecisionReason`;
   PermissionRequest's `decision`, in `hookSpecificOutput`, with its `behavior` (`allow` or `deny`),
   `updatedInput`, `message` and `interrupt`; PermissionDenied's `retry`, in `hookSpecificOutput`;
   and PostToolUse's `updatedToolOutput`. Plain text on exit code 0 is text for the model at
-  SessionStart, UserPromptSubmit and PostModelSwitch, and joins the summary's instructions at
-  PreCompact; elsewhere it is ignored.
-- **Text for the model** goes where Claude Code puts it: with the prompt (UserPromptSubmit), after
+  SessionStart, UserPromptSubmit, PostModelSwitch and UserPromptExpansion, and joins the summary's
+  instructions at PreCompact; elsewhere it is ignored.
+- **Text for the model** goes where Claude Code puts it: with the prompt (UserPromptSubmit and
+  UserPromptExpansion), after
   the call's result (the tool events), with the results of a reply's calls (PostToolBatch), at the
   start of the next request (SessionStart and PostModelSwitch), in the subagent's first message
   (SubagentStart), and at the turn's end, which keeps the turn going (Stop and SubagentStop). Each
@@ -1625,6 +1892,20 @@ Event by event:
 - **UserPromptSubmit:** a block sends nothing and saves nothing: `A UserPromptSubmit hook blocked
   the prompt: <reason>`. In the window, `Your words are back in the prompt box.` follows, with your
   words, their pictures and any prompts queued behind them back in the box.
+- **UserPromptExpansion:** a block sends nothing, and none of the command's work starts: `A
+  UserPromptExpansion hook blocked /<command_name>: <reason>`, and your words come back, as at
+  UserPromptSubmit. In `-p` the run then ends with exit code 1.
+- **PreSkillShellCommand** never approves or changes a command, only keeps it from running: exit
+  code 2, `"decision": "block"`, a `permissionDecision` of `deny`, `ask` or `defer`, and any
+  `updatedInput` each leave that command out, and an `allow` does nothing. The model then reads
+  `[not run: blocked by hook: <reason>]` in the command's place, the skill still runs, and you see
+  `Not run in /<name>: <command> (blocked by hook: <reason>)`. `"continue": false` stops the whole
+  skill, with `Operation stopped by hook: <stopReason>`. A hook that fails or runs out of time lets
+  the command run, with `Ran anyway in /<name>: <command> (hook failed)` after its red line, unless
+  it is made to block (above). Its answer may name `"hookEventName": "PreToolUse"` in
+  `hookSpecificOutput`, as a PreToolUse hook's does, so one script can serve both events. A
+  PreToolUse hook's allow for the `Skill` call does not reach the skill's commands, and no
+  PermissionRequest hook runs for them.
 - **Stop and SubagentStop:** a block, or `additionalContext`, keeps the turn going. The model reads
   `Stop hook feedback:` and the reason on the next line (with no reason, `The hook gave no reason;
   carry on with the task.`), and you see `A Stop hook kept the turn going: <reason>` (a subagent's,
@@ -1637,7 +1918,8 @@ Event by event:
     the reply still gets one result, so the conversation stays one the providers take and a resume
     can load: a call not started gets `Not run: a hook stopped the turn.`, and one still running,
     such as a `delegate`, is stopped;
-  - at UserPromptSubmit, the prompt is not sent, as with a block, and the words come back;
+  - at UserPromptSubmit, the prompt is not sent, as with a block, and the words come back, and so
+    at UserPromptExpansion; at PreSkillShellCommand, the skill does not run (below);
   - at Stop, the turn ends, with no block keeping it going;
   - at PostToolBatch, the turn ends before the next request, as with a block there, and in a
     subagent's session that subagent ends (below);
@@ -1750,7 +2032,9 @@ there decides nothing, and one that tries is reported as asking to block or stop
   the reason only when it does not end in `.`, `!` or `?`. A settings-file switch the hook allows
   is made only if the file still names that model when the hook finishes. Naming the model already
   leading runs neither switch event; a dated and an undated name are two models. Neither runs in
-  `-p`, which has no `/lead` or model list and does not watch the settings file.
+  `-p` for the lead, as `-p` has no `/lead` or model list and does not watch the settings file;
+  PreModelSwitch runs there only for a skill's model, where a hook's ask, which nobody can
+  answer, stops the switch.
 - **PostModelSwitch** cannot block, and is not waited for. Its plain text on exit code 0, or its
   `additionalContext`, goes to the model with your next prompt, headed `PostModelSwitch hook:`.
   That request waits for the hook up to 5 s, counted from when the prompt starts to be sent (for a
@@ -1894,13 +2178,13 @@ there decides nothing, and one that tries is reported as asking to block or stop
   <line>`; with `--json`, each grey line is a `hook-note` line, and each failure an `error` line. A
   prompt a hook blocked, or a `"continue": false` or a PostToolBatch block in the lead's session,
   ends the run with exit code 1. A call a PreToolUse or PermissionRequest hook refused does not end
-  it: the run goes on, and exits with code 1 at the end. PreModelSwitch, PostModelSwitch,
-  Notification and ConfigChange never run there.
+  it: the run goes on, and exits with code 1 at the end. PostModelSwitch, Notification and
+  ConfigChange never run there, and PreModelSwitch only for a skill's model.
 
 ### Not yet
 
-- **Planned for release 10,** with skills: UserPromptExpansion. **For release 14,** with `tachi
-  setup`: Setup, and importing Claude Code's hooks, yours and its plugins', into Tachikoma's file.
+- **Planned for release 14,** with `tachi setup`: Setup, and importing Claude Code's hooks, yours
+  and its plugins', into Tachikoma's file.
 - **Not planned:** the `http`, `prompt` and `agent` hook kinds, `if`, `asyncRewake`,
   `CLAUDE_ENV_FILE` and `terminalSequence` (a hook makes its own sound or alert);
   PermissionRequest's `updatedPermissions` and `permission_suggestions`, as Tachikoma has no
@@ -2246,7 +2530,8 @@ number; type one, or Esc to decline the form.` Esc declines the whole form.
 
 - **A request to open an address** asks first: `notes asks you to open <url> in your browser:
   <message>. Open it? [y/n]`. Only `http://` and `https://` addresses are opened; any other is
-  declined, with a red line.
+  declined, with a red line. A server that withdraws its request while it is asked closes the
+  question, and nothing is opened: `notes withdrew its request to open a page.`
 - **Elicitation and ElicitationResult hooks** run around the form ([below](#mcp-calls-in-hooks)).
 - **In `-p`** every form is declined, with a note.
 - **Everything a server writes is escaped,** so it cannot pass for one of Tachikoma's lines.
@@ -2376,7 +2661,9 @@ weather · failed: it did not answer within 30 s
 is its tool count, `starting`, `needs sign-in`, `waiting for your yes`, `you said no`, `failed:
 <reason>`, `stopped: <reason>` or `off: <reason>`: `the sandbox's network is off`, or with `sites`
 `the sandbox's network is limited to its allowed sites`, `not on the allowed sites` or `a local
-address`. Enter on a server lists what
+address`. A server whose resources or prompts could not be listed says so at the row's end, as
+`resources could not be listed: <error>`, and lists them again at a Reconnect; its tools stay
+offered. Enter on a server lists what
 applies to it: Reconnect, Sign in, Sign out, Show tools (each tool's own name, as the server gives
 it, then any left out and why; hooks match the full `mcp__<server>__<tool>` name) and, for a
 project's server you answered, Reset my answer. Esc goes back, then closes.
@@ -2656,7 +2943,8 @@ subagent still runs in the foreground; after the answer, `-p` waits only for bac
   wrote it, with a warning.
 - **`--json`** prints one line per event: `message`, `usage`, `error`, `lead`, `hook-note`, each
   hook's grey line (see [Hooks](#hooks)), and `mcp-note`, each MCP server's grey line (see
-  [MCP servers](#mcp-in--p-runs)). A request that Anthropic's fallback rescued gives one
+  [MCP servers](#mcp-in--p-runs)), and `note`, each other grey line, such as a skill's (see
+  [Skills](#skills-in--p-runs)). A request that Anthropic's fallback rescued gives one
   `usage` line for each model that declined (marked `priceKnown`), then one for the reply.
 - **Modes and the sandbox:** in `auto` the judge still decides, and its no is final; a dangerous
   command is refused. With the sandbox, the launch lines go to stderr, the image must already be
@@ -3529,8 +3817,7 @@ sessions](#saved-sessions)), leaves these open:
   checked by Tachikoma. A remote call's limit, 60 s by default, keeps counting while you fill in a
   form, so a slow answer can outlast its call. A visit counts as done once the browser opens,
   without waiting for the server to say so. Ctrl-C in a field declines the form but does not stop
-  the turn. A visit question stays on screen after the server cancels it, and opens nothing when
-  answered. A form that comes while the model list, `/resume` or `/mcp` is open starts that list
+  the turn. A form that comes while the model list, `/resume` or `/mcp` is open starts that list
   again from its top. Keys typed past a form's last field go to what is underneath, such as a
   waiting question. A visit asked with no turn running, after a turn Esc stopped, is declined at
   once, with no line. Elicitation hooks always run as the lead's, so a subagent's form sends no
@@ -3587,6 +3874,8 @@ sessions](#saved-sessions)), leaves these open:
 - **`ws` servers and client secrets are not supported:** Claude Code's `ws` kind is left out with
   its line, as MCP itself has no WebSocket transport, nor has its library. Claude in Chrome cannot
   be used: it is part of Claude Code, not a server Tachikoma can start.
+- **On a narrow window, a long error in a `/mcp` row** about the resources can push the prompts'
+  part off the row's end, as long rows are cut.
 
 ### Long-term memory's limits
 
@@ -3694,6 +3983,90 @@ sessions](#saved-sessions)), leaves these open:
   there were no real lessons to measure.
 - **With the sandbox on, the subagents' line naming `memory_search` was not tested.**
 
+### Skills' limits
+
+- **How often the lead finds a turn worth a skill, and how often you say yes,** has never been
+  measured: there was no real use to measure it on.
+- **The lesson search a draft makes borrows its numbers** (how many lessons are searched, how close
+  one must be, and how many are kept) from the search for a failed call's lessons; none was measured
+  for drafts. A draft from `/new-skill` can be given a lesson the conversation already holds.
+- **Superpowers' skills that fetch a page or search the web** have no tool for it.
+- **Fork skills only read** until release 12, and `allowed-tools`, `hooks` and `agent` are read but
+  not acted on ([what a skill can do](#what-a-skill-can-do)).
+- **In the sandbox, a skill's commands run in bash only, and cannot reach any skill's own folder,**
+  the project's included, as the box sees only the project and hides its `.tachikoma`. A command
+  there that uses `${CLAUDE_SKILL_DIR}` fails as any failed command does, and superpowers' scripts
+  cannot be run there at all.
+- **With `-p` in `ask` or `project` mode, shell commands are refused,** so a skill's commands, and
+  the scripts superpowers' skills ask the model to run, do not run.
+- **Superpowers' brainstorming visual companion** loads a logo from primeradiant.com in its page,
+  and on Windows its start script runs in the foreground until the server exits. The model runs
+  that script with its shell tool, which is expected to move it to the background; this was not
+  tried.
+- **A copy of Tachikoma packed on Windows** (`npm pack`) gives superpowers' ten scripts no
+  executable mark, so on macOS and Linux the ones the executing-plans skill calls by their paths,
+  and the two that start another script directly, do not run from it. A copy made with git keeps
+  the mark. Release 14 tests a fresh install.
+- **A resumed conversation does not get `using-superpowers`** until its next `/clear` or
+  shortening, and a rewind to before the first prompt takes it away until then.
+- **If your own `using-superpowers` changes during a conversation,** as when a draft saved under
+  that name replaces it, the next shortening can keep the old text and add the new.
+- **A conversation started on Windows with the sandbox off, then resumed with it on,** keeps the
+  line giving Git Bash's path, which the box cannot use.
+- **When the list of skills changes during a conversation,** as when a `paths` skill switches on or
+  a draft is saved, the tools sent change, and the model goes without its thinking from before the
+  change, as after a tool search ([MCP servers' limits](#mcp-servers-limits)).
+- **A lead whose context window is not known** gets the whole list, each entry cut at 1,536
+  characters but never the whole list cut to 1%.
+- **On Windows, `paths` patterns are matched with letter case,** so a file the model names as
+  `SRC/a.ts` does not switch on a skill for `src/**`.
+- **A skill kept as a link to another folder,** as in a set of dotfiles, does not load: no link
+  below a skills folder is followed.
+- **A field that restricts a skill can go unseen in broken frontmatter:** written inside a
+  one-line `{...}` or after a list's dash, it is not found, and the skill loads with no settings.
+- **An argument that starts with a single quote and has an apostrophe inside** ends its quoted
+  part at the apostrophe, which is lost: `'don't stop` gives `dont` and `stop`.
+- **In `disallowed-tools`, `Bash*` or `Edit*`,** a `*` after a Claude Code name, is not a tool
+  Tachikoma knows and takes nothing. A name ending in `*` can take more than meant, with no line:
+  `mcp__docs*` takes the tools of a server called `docs-extra` too, and `s*` takes five of
+  Tachikoma's tools.
+- **A typed `/project:<name>` or `/superpowers:<name>` that names a skill hides an MCP server's
+  prompt of the same spelling,** from a server called `project` or `superpowers`.
+- **A skill folder whose name has a control character, or a mark that reorders text,** is named
+  to the model with that character written out as its code, which makes a path that does not
+  exist.
+- **Reading a skill's file checks a path, then reads it,** as the file tools do: a file or a folder
+  on the way swapped for another, or for a junction, at that moment is not caught, and a hard link
+  (a second name for the same file) in a skill's folder to a file elsewhere is read. A file that
+  grows or shrinks while it is read can lose its `[Cut here: ...]` line, or give the wrong count.
+  The built-in skills' folder is not checked against the one found at the launch, as changing it
+  needs write access to Tachikoma's own folder.
+- **Saving a draft:**
+  - if Tachikoma is killed during a save, a file named `SKILL.md.tachikoma-restore.<number>.<letters
+    and digits>.tmp` can be left in the skill's folder, and so can the empty folders the save made,
+    and a `tachi-skill-save-` folder in the system's temporary folder;
+  - a `SKILL.md` with a hard link to it cannot be replaced: each try says it changed while you were
+    asked; saving under another name works;
+  - on Windows, a folder whose name differs only in letter case, `Alpha` for `alpha`, counts as the
+    same folder, and the save goes into it;
+  - on Windows, a name such as `con`, `nul`, `aux`, `prn`, `com1` or `lpt1` passes the naming rules,
+    though Windows keeps those names for devices;
+  - in the few milliseconds between making a new folder and checking it, another program could put
+    its own empty folder there, and the save would take it as its own.
+- **A background subagent's MCP form shares the place where questions are asked with a draft's
+  review:** if one asks during the review, the review's question is gone once the form is answered,
+  and Ctrl-C ends the review, dropping the draft; a review that asks while a form is up hides the
+  form until it ends.
+- **A typed skill naming a `chatgpt:` model** while you are not signed in is not caught as not set
+  up; the turn's request fails instead, as after `/lead`.
+- **A skill's turn on Haiku 5.5 or Fable 5.2 has no known price,** as Tachikoma's price list has
+  neither, so the cost gets its `+` ([providers](#providers)), and PreModelSwitch's
+  `estimated_cache_write_usd` is null for them.
+- **Under a lead or subagent model that is not Anthropic's, a fork skill naming an Anthropic model
+  and no effort** starts at the launch's effort, not one changed in the window since.
+- **On Windows, a program a skill's command started that outlives the command** is not stopped at
+  the 2-minute limit, as for any command (above).
+
 ## What comes next
 
 1. Core (done): the agent loop, local file and shell tools, Anthropic and OpenAI-format providers
@@ -3726,9 +4099,10 @@ sessions](#saved-sessions)), leaves these open:
    - 8e: more of Claude Code's hook events, the ones that have a place in Tachikoma already, such as
      PermissionRequest, Notification and StopFailure (see [Hooks](#hooks)) (done).
 9. Rewinding: going back to an earlier message, with the files put back as they were then (see
-   [Rewinding](#rewinding)) (this release).
+   [Rewinding](#rewinding)) (done).
 10. Skills: the loader, the bundled superpowers skills, and Tachikoma's own; Tachikoma offers to
-    turn what it has learned into new skills, saved only on your yes.
+    turn what it has learned into new skills, saved only on your yes (see [Skills](#skills)) (this
+    release).
 11. Search of the codebase by meaning, with EmbeddingGemma 2.
 12. A budget controller, then handing work to the `claude`, `codex` and `kimi` command-line tools.
 13. Loops: on a timer, and until a task is done; then workflows, saved routes of steps joined by

@@ -393,3 +393,86 @@ and its cause is still unknown (cleanup design, "As built").
 - Reading `~/.claude/skills`, `.claude/skills` and `.claude/commands` (release 14, `tachi setup`).
 - Writing subagents for fork skills (release 12).
 - A count or cap on offers; only the lead's judgement decides.
+
+## As built (2026-12-03)
+
+The build followed the plan's revision 4. The user's answers to its questions, and the choices
+made during the build, changed or filled in this design as below; the README says what was built.
+
+The plan's questions (all "Recommended", 2026-12-02, but Q15 and Q32, which the user chose):
+- Q1: the frontmatter is read with the `yaml` package (2.9.1), installed through sfw.
+- Q2: outside the sandbox a skill's commands run in Git Bash on Windows, and a bash skill does not
+  run without it; elsewhere in `bash`; `shell: powershell` works on Windows only.
+- Q3: `-p` reads its first word: a skill the user may type runs, and `/new-skill` is refused; a
+  skill that does not run, and `/new-skill`, end the run with exit code 1.
+- Q4: a typed `/project:name` or `/superpowers:name` finds a skill before an MCP prompt.
+  Superpowers' skills are listed by their bare names, and `superpowers:<name>` finds them, for
+  names the superpowers copy has only (step 21b).
+- Q5: the `skill` tool's `file` input returns one of a skill's own files; the sandbox limit covers
+  every skill's folder; a save is Tachikoma's own write, not the model's.
+- Q6: the list is in the `skill` tool's description.
+- Q7: the list is measured with the lead's own size estimate against 1% of its window. An unknown
+  window, and the first request of a conversation, send the whole list. "Least used" counts uses
+  since the launch.
+- Q8: only the short-name table was added; no price rows.
+- Q9: a skill's turn is handed its own model; PreModelSwitch runs, PostModelSwitch does not.
+- Q10: a subagent can be started with its own model and with tools taken away.
+- Q11: offers work with memory off, for a turn where a failed call was followed by one that worked.
+- Q12: the draft's lesson search borrows the failed call's lesson values.
+- Q13: `"superpowers": false` takes effect at the next launch.
+- Q14, Q15, Q23, Q27, Q31: the real-Docker tests remove their containers by label; the saver
+  tests' limit was measured in 3 CI runs on a measuring branch (3 to 10 ms) and set at 10 s, the
+  file's existing limit; real Docker for the closing run is asked about then.
+- Q16: superpowers v7.0.2 was cloned from GitHub, and nothing in it was run.
+- Q17: Claude Code's pages were read again (before-build checks, section D): saved names follow
+  the skills standard with a to z only (1 to 64 of a-z, 0-9 and hyphens, no hyphen at either end
+  or twice in a row); the `Skill` tool takes `skill` and `args`; a ```! block is one command; a no
+  reuses `Shell command permission check failed for pattern "<command>"`; a PreSkillShellCommand
+  hook that fails lets the command run unless `onFailure` is `"block"`, or, on Windows without Git
+  Bash, the hook is run by a shell with `onFailure` unset (PreToolUse's rule); neither new event
+  has a time limit of its own.
+- Q18: for a skill named like a built-in command, the command wins when typed, and the model keeps
+  the skill.
+- Q19: every command is asked about, then every allowed one goes to the hooks, before any runs.
+- Q20: names are read leniently and saved strictly; a name with a control character, `<` or `>`
+  is refused when read too.
+- Q21: every name stays, over the budget, with one line.
+- Q22: no link or junction below a skills folder is followed.
+- Q24: the configured fallback can rescue a skill's turn with no further question.
+- Q25: a resumed conversation gets `using-superpowers` at its next `/clear` or shortening.
+- Q26: the tool map's text is part of what is given at session start.
+- Q28: on Windows the session-start text gives Git Bash's path; the map says scripts cannot run
+  in the sandbox; a package made on Windows loses the scripts' executable mark (a known limit).
+- Q29: `/clear`, `/resume`, `/branch`, a rewind and the rewind list's summarize drop a waiting
+  offer; `/compact`, the automatic shortening and a code-only restore keep it.
+- Q30: on Windows a program that outlives its command may still run, and the limit's line says so.
+- Q32: a typed skill gives the model the typed line, then the skill's text.
+
+Choices made during the build:
+- The offer and the question before another provider are asked in the window's form, ending
+  `? [y/n]`, not `? (y/n)`.
+- A restriction field (`disable-model-invocation`, `disallowed-tools`) of the wrong kind, or named
+  in frontmatter that is not valid YAML, skips the whole skill; the text "true" or "false" counts.
+- Arguments follow Claude Code's backslash and quoting rules; an apostrophe is a letter.
+- Typed skills ignore letter case; the `/` menu shows `/name <hint>` and the description's first
+  line; a refused typed skill's line is grey, a failed one's red.
+- A skill's commands: exit code 1 from a lone search or comparison is a result; a failed
+  command's line carries its output; a bash command's error output goes into its output; `Ran
+  anyway in /<name>` follows a hook's failure.
+- `disallowed-tools`: a name ending in `*` takes every tool whose name it starts; a refused call
+  reads `Tool <name> is not available for the rest of this turn.`; a fork skill's are taken from
+  its subagent only.
+- Outside the sandbox a skill's text starts with `Base directory for this skill: <folder>` (step
+  19b).
+- The session-start text is in superpowers' own wrapper, ahead of SessionStart hooks' text.
+- Tachikoma's four skills are built in too, so 19 skills are listed.
+- `/new-skill` drafts from the conversation so far and the user's words, sent as a summary
+  request is.
+- A draft whose restriction field has the wrong kind is refused before saving; the saved line
+  comes from the list read again, and that read's new lines are shown.
+- The page request's line is said only for the server's own cancel; a `/mcp` row's list error has
+  no colon when it has no words; a drop or a lost sign-in during a refresh keeps the server
+  stopped.
+- At the wording review (step 35): the built-in-command line says "in the window"; the no-bash
+  lines have two forms, and macOS and Linux look for bash before asking; `-p` says when a hook's
+  question about a model switch has nobody to answer it.
