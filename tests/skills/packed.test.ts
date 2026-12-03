@@ -75,7 +75,10 @@ beforeAll(() => {
   for (const dir of [stage, packed, cache]) mkdirSync(dir);
   writeFileSync(npmrc, "");
   const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as { files: string[] };
-  const copied = ["package.json", "LICENSE", "README.md", ".gitignore", ...pkg.files.filter((f) => f !== "dist")];
+  // The dist entry however the list writes it ("dist", "dist/", "./dist"): the repo's own dist/ is never copied.
+  const entry = (f: string) => path.posix.normalize(f).replace(/\/$/, "");
+  const listed = pkg.files.filter((f) => entry(f) !== "dist");
+  const copied = ["package.json", "LICENSE", "README.md", ".gitignore", ...listed];
   for (const name of copied) cpSync(path.join(ROOT, name), path.join(stage, name), { recursive: true });
   const tsc = path.resolve("node_modules/typescript/bin/tsc");
   run([tsc, "-p", "tsconfig.build.json", "--outDir", path.join(stage, "dist")], ROOT);
@@ -202,6 +205,7 @@ describe("the packed program", () => {
       const end = "\n</EXTREMELY_IMPORTANT>\n";
       const start = content.slice(0, content.indexOf(end));
       expect(start.startsWith("<EXTREMELY_IMPORTANT>\nYou have superpowers.\n")).toBe(true);
+      expect(blankEnds(map)).not.toBe("");
       expect(start).toContain(blankEnds(map));
       const typed = content.slice(content.indexOf(end) + end.length);
       const folder = path.join(realpathSync.native(UNPACKED), "package", "skills", "tachikoma", "engineering-rules");
