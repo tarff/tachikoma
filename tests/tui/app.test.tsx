@@ -14494,6 +14494,17 @@ describe("App's MCP", () => {
     );
   });
 
+  // An error with no message says only which list, with no colon after it (the user's choice at step 29's review).
+  it("says which list could not be listed, with no colon, when its error has no words", () => {
+    expect(mcpRow(ready, { resources: "" })).toBe("s \u00b7 1 tool \u00b7 resources could not be listed");
+    expect(mcpRow(ready, { resources: "", prompts: "" })).toBe(
+      "s \u00b7 1 tool \u00b7 resources could not be listed \u00b7 prompts could not be listed",
+    );
+    expect(mcpRow(ready, { resources: "no list", prompts: "" })).toBe(
+      "s \u00b7 1 tool \u00b7 resources could not be listed: no list \u00b7 prompts could not be listed",
+    );
+  });
+
   it("draws a server's failed lists again as they change, on its row and over its actions", async () => {
     const unlisted: { resources?: string; prompts?: string } = { resources: "no list" };
     let changed = () => {};

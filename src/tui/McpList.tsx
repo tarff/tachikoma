@@ -38,8 +38,10 @@ export function mcpRow(s: Listed, unlisted: Unlisted = {}): string {
   const st = s.state;
   const state = st.is === "ready" ? count(s.tools, "tool") : stateText(st);
   const trust = s.trusted === "read-only" ? " · trusted" : s.trustedTools.length ? ` · ${count(s.trustedTools.length, "trusted tool")}` : "";
+  // An error with no words gets no colon (the user's choice at step 29's review).
   const failed = (["resources", "prompts"] as const)
-    .map((list) => (unlisted[list] === undefined ? "" : ` \u00b7 ${list} could not be listed: ${unlisted[list]}`))
+    .filter((list) => unlisted[list] !== undefined)
+    .map((list) => ` \u00b7 ${list} could not be listed${unlisted[list] ? `: ${unlisted[list]}` : ""}`)
     .join("");
   return visible(`${s.name}${s.where === "project" ? " (project)" : ""} · ${state}${trust}${failed}`);
 }
