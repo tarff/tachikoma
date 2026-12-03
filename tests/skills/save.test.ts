@@ -138,6 +138,24 @@ describe("look and write", () => {
     expect(await readdir(away)).toEqual([]);
   });
 
+  // Step 33 (the design's tests: "a save through a link or junction refused"): a symbolic link, file or folder.
+  it("refuses a link at the skill's folder and at SKILL.md, writing nothing through it", async (ctx) => {
+    const p = await places({ home: [".tachikoma/skills/beta", "away"] });
+    const skills = path.join(p.home, ".tachikoma", "skills");
+    const away = path.join(p.home, "away");
+    await writeFile(path.join(away, "SKILL.md"), OLD);
+    try {
+      await symlink(away, path.join(skills, "alpha"), "dir");
+      await symlink(path.join(away, "SKILL.md"), path.join(skills, "beta", "SKILL.md"), "file");
+    } catch {
+      return ctx.skip(); // Windows allows symbolic links only with Developer Mode or as an administrator
+    }
+    expect(await look(p.registry.kept.user, DRAFT)).toEqual({ refused: "link" });
+    expect(await look(p.registry.kept.user, DRAFT.replace("alpha", "beta"))).toEqual({ refused: "link" });
+    expect(await readdir(away)).toEqual(["SKILL.md"]);
+    expect(await readFile(path.join(away, "SKILL.md"), "utf8")).toBe(OLD);
+  });
+
   it("refuses a skills folder that appears as a junction after launch", async () => {
     const p = await places({ home: [".tachikoma", "away"] });
     expect(p.registry.kept.user).toMatchObject({ missing: ["skills"] });

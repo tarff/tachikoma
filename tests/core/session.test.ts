@@ -8320,6 +8320,28 @@ describe("Session, tools a skill takes away", () => {
     expect(outputs(session.messages[2]!)).toEqual([forSession("echo")]);
     expect(outputs(session.messages[6]!)).toEqual([forSession("mcp__docs__lookup"), "found"]);
   });
+
+  // Step 33 (the design's tests: "an MCP tool found later included, in the lead and in a fork's subagent"): a fork
+  // skill's subagent is a subagent's session given its set for the whole run (tasks.ts); a tool found after its first
+  // request is taken too.
+  it("takes an MCP tool found after the first request away under a fork's subagent's set for its whole run",
+    async () => {
+      const found = { now: false };
+      const finder = defineTool("finder", "Finds a tool", z.object({}), async () => ((found.now = true), "found one"));
+      const lead = new Offers("w", [
+        callTool("c1", "finder", {}),
+        calls(["c2", "mcp__docs__lookup", {}], ["c3", "mcp__other__x", {}]),
+        reply("done"),
+      ]);
+      const session = new Session({
+        lead, tools: [finder], system: "sub", ctx: await tempContext(), bus: new Bus(), subagent: true,
+        mcp: mcpOf(found, [other]), takenAway: ["mcp__docs__lookup"],
+      });
+      await session.send("look");
+      expect(found.now).toBe(true);
+      expect(lead.offered).toEqual(Array(3).fill(["finder", "tool_search", "mcp__other__x"]));
+      expect(outputs(session.messages[4]!)).toEqual([forSession("mcp__docs__lookup"), "found"]);
+    });
 });
 
 // Release 10 plan, step 12: the `skill` tool, its list of skills in its description, taken once for each request (Q6
