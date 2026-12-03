@@ -800,18 +800,12 @@ export class Server {
   // (#transport). A connection refused while not yet ready is never made ready (#connect, #reopen), and one that is not
   // the server's never is again, so nothing later needs to call it.
   #refusedOn(conn: Conn, refused: SiteRefused): void {
-    if (conn !== this.#conn || !conn.ready || conn.closed) return;
-    this.#state = { is: "failed", reason: refused.message };
-    setImmediate(() => void this.#close(conn));
-    this.#onChange();
+    this.#end(conn, () => ({ is: "failed", reason: refused.message }));
   }
 
   // A ready server's sign-in that no longer holds: `needs sign-in`, its connection closed, as a drop's is (#dropped).
   #lostSignIn(conn: Conn): void {
-    if (conn !== this.#conn || !conn.ready || conn.closed) return;
-    this.#state = { is: "needs sign-in" };
-    setImmediate(() => void this.#close(conn));
-    this.#onChange();
+    this.#end(conn, () => ({ is: "needs sign-in" }));
   }
 
   // A ready server that exits or drops is stopped, with its reason (choices 5, 6), its connection closed; a remote one
@@ -820,8 +814,23 @@ export class Server {
   // would fail it with "Connection closed" first, and NotReached reads that error; any other call still waiting then
   // fails as closed, as it may have reached the server.
   #dropped(conn: Conn, reason: () => string): void {
+    this.#end(conn, () => ({ is: "stopped", reason: reason(), retry: !conn.local }));
+  }
+
+  // The server's ready connection ended by a refusal, a lost sign-in or a drop: the state `ended` gives, said once, and
+  // its close a turn later. It is no longer ready from then, so whichever of the three comes first is the one said, and
+  // any other before the close does nothing (plan step 28's review). A refresh from it is dropped, its new connection
+  // closed, as at a stop, so it never makes the server ready again over the end just said.
+  #end(conn: Conn, ended: () => State): void {
     if (conn !== this.#conn || !conn.ready || conn.closed) return;
-    this.#state = { is: "stopped", reason: reason(), retry: !conn.local };
+    conn.ready = false;
+    this.#state = ended();
+    const r = this.#refresh;
+    if (r?.from === conn && !r.dropped) {
+      r.dropped = true;
+      r.stop.abort();
+      if (r.next) void this.#close(r.next);
+    }
     setImmediate(() => void this.#close(conn));
     this.#onChange();
   }
