@@ -952,6 +952,21 @@ describe("a remote server with the allowed sites", () => {
     expect(t.server.state).toEqual({ is: "failed", reason: w5(t.port) });
   });
 
+  it("fails the server when a new connection's list is refused after it became the server's", async () => {
+    const t = await offering(true);
+    const resources = t.line(2).hold("resources/list");
+    await t.server.start();
+    await t.turn();
+    await expect(t.server.callTool("echo", { text: "x" }, {})).rejects.toThrow();
+    expect(await t.server.refreshing).toEqual({ is: "ready" });
+    expect(names(t.server)).toEqual(TOOLS);
+    const failed = heard(t.onChange, () => t.server.state.is === "failed");
+    await (await resources).refuse();
+    await failed;
+    expect(t.server.state).toEqual({ is: "failed", reason: w5(t.port) });
+    await expect(t.server.callTool("echo", { text: "y" }, {})).rejects.toThrow("Not connected");
+  });
+
   it("shows nothing of a dropped new connection's list that fails, the old connection as it was", async () => {
     const t = await offering(true);
     const tools = t.line(2).hold("tools/list");
