@@ -258,7 +258,8 @@ describe("the gate's dangerous commands and protected writes", () => {
     expect(asked.map((a) => a.warnings!.length)).toEqual([0, 1]);
   });
 
-  // Release 10 plan, step 10: a skill's command line is asked about as a command the model runs is, whatever the gate of
+  // Release 10 plan, step 10: a skill's command line is asked about as a command the model runs is,
+  // whatever the gate of
   // the skill's call carries; a subagent's still names the subagent.
   it("gives a fresh gate without a hook's allow or a call's decider, keeping the owner", async () => {
     const { gate, asked } = gateIn("project");
@@ -272,8 +273,10 @@ describe("the gate's dangerous commands and protected writes", () => {
     expect(owners).toEqual(["t1"]);
   });
 
-  // Step 10's review: the skill's call's own gate marks the call asked and names its tool; its commands' questions do neither.
-  it("gives a fresh gate the session's own ask, not a call's, so the call is not marked asked and no tool is named", async () => {
+  // Step 10's review: the skill's call's own gate marks the call asked and names its tool;
+  // its commands' questions do neither.
+  it("gives a fresh gate the session's own ask, not a call's, so the call is not marked asked and no tool is " +
+    "named", async () => {
     const tools: (string | undefined)[] = [];
     let marked = 0;
     const lead = new PermissionGate("project", async (_s, _d, _o, _p, _w, _n, _r, tool) => (tools.push(tool), true));

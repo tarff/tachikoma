@@ -43,9 +43,11 @@ export interface MenuEntry {
   hint?: string;
 }
 
-const unreadable = (shown: string, err: unknown) => `Could not read the skills folder ${visible(shown)} (${visible(errorText(err))}).`;
+const unreadable = (shown: string, err: unknown) =>
+  `Could not read the skills folder ${visible(shown)} (${visible(errorText(err))}).`;
 const refused = (shown: string, at: string, entry: string) =>
-  `Skipped the skills folder ${visible(shown)}: ${visible(at)} ${entry === "link" ? `is a link, and ${NO_LINKS}` : "is not a folder"}.`;
+  `Skipped the skills folder ${visible(shown)}: ${visible(at)} ` +
+  `${entry === "link" ? `is a link, and ${NO_LINKS}` : "is not a folder"}.`;
 
 // The state of `<base>/.tachikoma/skills` at launch. The base, and a `.tachikoma` there, are resolved; from the first
 // missing folder down, and at the skills folder itself, a link is refused.
@@ -53,7 +55,8 @@ async function keep(base: string): Promise<Kept> {
   const shown = path.join(base, SETTINGS_DIR, SKILLS);
   try {
     const top = await walk(await realpath(base), SETTINGS_DIR);
-    if (top.entry === "missing") return { real: top.passed[0]!.path, id: top.passed[0]!.id, missing: [SETTINGS_DIR, SKILLS] };
+    if (top.entry === "missing")
+      return { real: top.passed[0]!.path, id: top.passed[0]!.id, missing: [SETTINGS_DIR, SKILLS] };
     if (top.entry !== "folder" && top.entry !== "link") return { refused: refused(shown, top.at, top.entry) };
     const dot = await walk(await realpath(top.at), SKILLS);
     if (dot.entry === "missing") return { real: dot.passed[0]!.path, id: dot.passed[0]!.id, missing: [SKILLS] };
@@ -66,11 +69,18 @@ async function keep(base: string): Promise<Kept> {
 }
 
 // The skills in a kept folder, reached only by walking down from what was kept, never by resolving it afresh.
-async function readKept(kept: Kept, shown: string, source: Skill["source"]): Promise<{ skills: Skill[]; lines: string[] }> {
+async function readKept(
+  kept: Kept,
+  shown: string,
+  source: Skill["source"],
+): Promise<{ skills: Skill[]; lines: string[] }> {
   if ("refused" in kept) return { skills: [], lines: [kept.refused] };
   try {
     const w = await walk(kept.real, kept.missing.join("/"));
-    if (w.passed[0]!.id !== kept.id) return { skills: [], lines: [`Skipped the skills folder ${visible(shown)}: it is not the folder found at launch.`] };
+    if (w.passed[0]!.id !== kept.id)
+      return {
+        skills: [], lines: [`Skipped the skills folder ${visible(shown)}: it is not the folder found at launch.`],
+      };
     if (w.entry === "missing") return { skills: [], lines: [] };
     if (w.entry !== "folder") return { skills: [], lines: [refused(shown, w.at, w.entry)] };
     return await readPlace(w.at, source);
@@ -111,14 +121,16 @@ export class Registry {
       if (i === 0) for (const s of r.skills) for (const n of [s.name, s.alias]) if (n !== undefined) ours.add(n);
     }
     const user = await readKept(this.kept.user, path.join(this.places.home, SETTINGS_DIR, SKILLS), "userSettings");
-    const project = await readKept(this.kept.project, path.join(this.places.root, SETTINGS_DIR, SKILLS), "projectSettings");
+    const project = await readKept(
+      this.kept.project, path.join(this.places.root, SETTINGS_DIR, SKILLS), "projectSettings");
     lines.push(...user.lines, ...project.lines);
     // One skill per name from each place: the first in folder order, the rest skipped with one line each.
     const once = (skills: Skill[]) => {
       const seen = new Map<string, Skill>();
       for (const s of skills) {
         const first = seen.get(s.name);
-        if (first) lines.push(skipped(s.folder, `the name "${visible(s.name)}" is already used by the skill in ${visible(first.folder)}`));
+        if (first) lines.push(skipped(s.folder, `the name "${visible(s.name)}" is already used by the skill in ` +
+          `${visible(first.folder)}`));
         else seen.set(s.name, s);
       }
       return [...seen.values()];

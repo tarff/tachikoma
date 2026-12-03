@@ -83,7 +83,8 @@ describe("skillFrom", () => {
   });
 
   it("takes the body's first non-empty line when there is no description", () => {
-    expect(skillFrom(text("name: x", "\n  \n  # Deploy it  \nmore\n"), folder, "builtin").skill?.description).toBe("# Deploy it");
+    expect(skillFrom(text("name: x", "\n  \n  # Deploy it  \nmore\n"), folder, "builtin").skill?.description)
+      .toBe("# Deploy it");
     expect(skillFrom(text("name: x", "\n"), folder, "builtin").skill?.description).toBe("");
   });
 
@@ -95,10 +96,13 @@ describe("skillFrom", () => {
 
   it("loads a skill with broken YAML with no settings, and one line says so", () => {
     const { skill, lines } = skillFrom(text("name: deploy\ndescription: [a] [b]", "Run it.\n"), folder, "builtin");
-    expect(skill).toMatchObject({ name: "deploy-staging", description: "Run it.", userInvocable: true, body: "Run it.\n" });
+    expect(skill).toMatchObject({
+      name: "deploy-staging", description: "Run it.", userInvocable: true, body: "Run it.\n",
+    });
     expect(lines).toHaveLength(1);
     expect(lines[0]).toBe(
-      `The skill in ${folder} has frontmatter that is not valid YAML, so it loads with no settings. The YAML reader said: Unexpected flow-seq-start at node end at line 2, column 18.`,
+      `The skill in ${folder} has frontmatter that is not valid YAML, so it loads with no settings. ` +
+        `The YAML reader said: Unexpected flow-seq-start at node end at line 2, column 18.`,
     );
   });
 
@@ -111,7 +115,10 @@ describe("skillFrom", () => {
     ];
     for (const [yaml, field] of cases)
       expect(skillFrom(text(yaml), folder, "builtin"), yaml).toEqual({
-        lines: [`Skipped the skill in ${folder}: its frontmatter cannot be read and names the restriction "${field}", and a skill is not loaded without its restrictions.`],
+        lines: [
+          `Skipped the skill in ${folder}: its frontmatter cannot be read and names the restriction "${field}", ` +
+            `and a skill is not loaded without its restrictions.`,
+        ],
       });
   });
 
@@ -119,19 +126,24 @@ describe("skillFrom", () => {
     const { skill, lines } = skillFrom(text("description: no disallowed-tools: here [a] [b]"), folder, "builtin");
     expect(skill?.name).toBe("deploy-staging");
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatch(/has frontmatter that is not valid YAML, so it loads with no settings\. The YAML reader said: /);
+    expect(lines[0]).toMatch(
+      /has frontmatter that is not valid YAML, so it loads with no settings\. The YAML reader said: /);
   });
 
   it("loads a skill whose frontmatter is not a set of fields with no settings, and one line says so", () => {
     const { skill, lines } = skillFrom(text("- one\n- two", "Run it.\n"), folder, "builtin");
     expect(skill).toMatchObject({ name: "deploy-staging", description: "Run it." });
-    expect(lines).toEqual([`The skill in ${folder} has frontmatter that is not a set of fields, so it loads with no settings.`]);
+    expect(lines).toEqual([
+      `The skill in ${folder} has frontmatter that is not a set of fields, so it loads with no settings.`,
+    ]);
   });
 
   it("says which field of the wrong kind it leaves out", () => {
     const { skill, lines } = skillFrom(text("user-invocable: \"no\""), folder, "builtin");
     expect(skill?.userInvocable).toBe(true);
-    expect(lines).toEqual([`The skill in ${folder}: its "user-invocable" field is not true or false, so it is not used.`]);
+    expect(lines).toEqual([
+      `The skill in ${folder}: its "user-invocable" field is not true or false, so it is not used.`,
+    ]);
   });
 
   it("skips the whole skill, with one line, when a restriction field is of the wrong kind", () => {
@@ -143,16 +155,19 @@ describe("skillFrom", () => {
     ];
     for (const [yaml, field, want] of cases)
       expect(skillFrom(text(`description: d\n${yaml}`), folder, "builtin"), yaml).toEqual({
-        lines: [`Skipped the skill in ${folder}: its "${field}" field is not ${want}, and a skill is not loaded without its restrictions.`],
+        lines: [`Skipped the skill in ${folder}: its "${field}" field is not ${want}, ` +
+          `and a skill is not loaded without its restrictions.`],
       });
-    expect(skillFrom(text('disable-model-invocation: "true"'), folder, "builtin").skill?.disableModelInvocation).toBe(true);
+    expect(skillFrom(text('disable-model-invocation: "true"'), folder, "builtin").skill?.disableModelInvocation)
+      .toBe(true);
   });
 
   it("loads any name that can be typed, and skips one that cannot, with one line", () => {
     expect(skillFrom(text("name: Deploy_Now.v2"), folder, "builtin").skill?.name).toBe("Deploy_Now.v2");
     for (const name of ["deploy now", "deploy/now", "deploy:now"]) {
       expect(skillFrom(text(`name: ${name}`), folder, "builtin")).toEqual({
-        lines: [`Skipped the skill in ${folder}: its name "${name}" cannot be typed as a command (it has a space, "/" or ":").`],
+        lines: [`Skipped the skill in ${folder}: its name "${name}" cannot be typed as a command ` +
+          `(it has a space, "/" or ":").`],
       });
     }
   });
@@ -163,10 +178,12 @@ describe("skillFrom", () => {
     });
   });
 
-  it("skips a folder whose name cannot be typed when there is no name, and drops such a folder name as another name", () => {
+  it("skips a folder whose name cannot be typed when there is no name, and drops such a folder name as another " +
+    "name", () => {
     const spaced = path.join("skills", "my skill");
     expect(skillFrom("Body.\n", spaced, "builtin")).toEqual({
-      lines: [`Skipped the skill in ${spaced}: its name "my skill" cannot be typed as a command (it has a space, "/" or ":").`],
+      lines: [`Skipped the skill in ${spaced}: its name "my skill" cannot be typed as a command ` +
+        `(it has a space, "/" or ":").`],
     });
     const { skill, lines } = skillFrom(text("name: my-skill"), spaced, "builtin");
     expect(lines).toEqual([]);
@@ -184,14 +201,17 @@ describe("skillFrom", () => {
     ];
     for (const [yaml, shown] of cases)
       expect(skillFrom(text(yaml), folder, "builtin"), yaml).toEqual({
-        lines: [`Skipped the skill in ${folder}: its name "${shown}" has a control character, "<" or ">", which a skill name may not have.`],
+        lines: [`Skipped the skill in ${folder}: its name "${shown}" has a control character, "<" or ">", ` +
+          `which a skill name may not have.`],
       });
   });
 
-  it("skips a folder whose name has a control character, < or > when there is no name, and drops it as another name", () => {
+  it("skips a folder whose name has a control character, < or > when there is no name, and drops it as another " +
+    "name", () => {
     const angled = path.join("skills", "a<b");
     expect(skillFrom("Body.\n", angled, "builtin")).toEqual({
-      lines: [`Skipped the skill in ${angled}: its name "a<b" has a control character, "<" or ">", which a skill name may not have.`],
+      lines: [`Skipped the skill in ${angled}: its name "a<b" has a control character, "<" or ">", ` +
+        `which a skill name may not have.`],
     });
     for (const dir of ["a<b", "a>b", "a\u001bb"]) {
       const { skill, lines } = skillFrom(text("name: ok"), path.join("skills", dir), "builtin");
@@ -236,7 +256,10 @@ describe("readPlace", () => {
     await mkdir(p.at("odd/SKILL.md"), { recursive: true });
     const r = await readPlace(p.dir, "userSettings");
     expect(r.skills).toEqual([]);
-    expect(r.lines).toEqual([`Skipped the skill in ${p.at("empty")}: it has no SKILL.md.`, `Skipped the skill in ${p.at("odd")}: its SKILL.md is not a file.`]);
+    expect(r.lines).toEqual([
+      `Skipped the skill in ${p.at("empty")}: it has no SKILL.md.`,
+      `Skipped the skill in ${p.at("odd")}: its SKILL.md is not a file.`,
+    ]);
   });
 
   it("skips a skill folder that is a junction, with one line", async () => {
@@ -247,7 +270,9 @@ describe("readPlace", () => {
     await symlink(path.join(away, "far"), p.at("linked"), "junction");
     const r = await readPlace(p.dir, "projectSettings");
     expect(r.skills).toEqual([]);
-    expect(r.lines).toEqual([`Skipped the skill in ${p.at("linked")}: it is a link, and Tachikoma does not follow links in skills folders.`]);
+    expect(r.lines).toEqual([
+      `Skipped the skill in ${p.at("linked")}: it is a link, and Tachikoma does not follow links in skills folders.`,
+    ]);
   });
 
   it("skips a skill whose SKILL.md is a link, with one line", async (ctx) => {
@@ -264,7 +289,10 @@ describe("readPlace", () => {
     }
     const r = await readPlace(p.dir, "projectSettings");
     expect(r.skills).toEqual([]);
-    expect(r.lines).toEqual([`Skipped the skill in ${p.at("linked")}: its SKILL.md is a link, and Tachikoma does not follow links in skills folders.`]);
+    expect(r.lines).toEqual([
+      `Skipped the skill in ${p.at("linked")}: its SKILL.md is a link, ` +
+        `and Tachikoma does not follow links in skills folders.`,
+    ]);
   });
 
   it("says when the skills folder itself cannot be read", async () => {
@@ -272,7 +300,8 @@ describe("readPlace", () => {
     const r = await readPlace(p.at("nowhere"), "userSettings");
     expect(r.skills).toEqual([]);
     expect(r.lines).toHaveLength(1);
-    expect(r.lines[0]).toMatch(new RegExp(`^Could not read the skills folder ${p.at("nowhere").replaceAll("\\", "\\\\")} \\(ENOENT.*\\)\\.$`));
+    expect(r.lines[0]).toMatch(
+      new RegExp(`^Could not read the skills folder ${p.at("nowhere").replaceAll("\\", "\\\\")} \\(ENOENT.*\\)\\.$`));
   });
 
   // Tachikoma's own four skills (release 10 plan, step 21b). Git may check them out with Windows line endings, so the

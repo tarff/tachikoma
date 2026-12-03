@@ -56,7 +56,8 @@ describe("fill", () => {
   });
 
   it("opens a single-quoted part only at the start of a word, so an apostrophe is a letter", () => {
-    expect(run("[$0] [$1] [$2]", { args: "don't touch 'config'" })).toEqual({ text: "[don't] [touch] [config]", used: true });
+    expect(run("[$0] [$1] [$2]", { args: "don't touch 'config'" }))
+      .toEqual({ text: "[don't] [touch] [config]", used: true });
     expect(run("[$0] [$1] [$2]", { args: "it's 'a b' c" })).toEqual({ text: "[it's] [a b] [c]", used: true });
     expect(run("[$0] [$1]", { args: "'a b'c d" })).toEqual({ text: "[a bc] [d]", used: true });
   });
@@ -71,7 +72,8 @@ describe("fill", () => {
   });
 
   it("makes a missing named argument empty", () => {
-    expect(run("[$file] [$mode]", { args: "a.ts", names: ["file", "mode"] })).toEqual({ text: "[a.ts] []", used: true });
+    expect(run("[$file] [$mode]", { args: "a.ts", names: ["file", "mode"] }))
+      .toEqual({ text: "[a.ts] []", used: true });
   });
 
   it("keeps \\$ before an argument placeholder as a dollar sign, and fills nothing there", () => {
@@ -110,7 +112,8 @@ describe("fill", () => {
   });
 
   it("fills a ${CLAUDE_*} variable that came in through an argument, after the arguments", () => {
-    expect(run("Log to $0", { args: "logs/${CLAUDE_SESSION_ID}.log" })).toEqual({ text: "Log to logs/session-1.log", used: true });
+    expect(run("Log to $0", { args: "logs/${CLAUDE_SESSION_ID}.log" }))
+      .toEqual({ text: "Log to logs/session-1.log", used: true });
   });
 
   it("gives an argument that looks like a command line as plain text", () => {

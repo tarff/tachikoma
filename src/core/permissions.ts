@@ -282,10 +282,13 @@ export class PermissionGate {
     return gate;
   }
 
-  // A gate for one of a skill's command lines (release 10 plan, step 10): this gate's mode, rules, protection, owner and
+  // A gate for one of a skill's command lines (release 10 plan, step 10):
+  // this gate's mode, rules, protection, owner and
   // auto mode's counts, and the session's or subagent's own questions, without a PreToolUse hook's allow, a call's
-  // PermissionRequest decider or a call's wrapper of its questions (noting), so the line is asked about as a command the
-  // model runs is, whatever the skill's own call was allowed by, and its question neither marks that call asked nor names
+  // PermissionRequest decider or a call's wrapper of its questions (noting),
+  // so the line is asked about as a command the
+  // model runs is, whatever the skill's own call was allowed by,
+  // and its question neither marks that call asked nor names
   // its tool (step 10's review).
   fresh(): PermissionGate {
     const gate = new PermissionGate(this.#mode, this.#base, this.refusal, this.options);

@@ -18,12 +18,16 @@ export function toolsTaken(skill: string, given: readonly string[]): { names: st
     const written = pattern ? entry.slice(0, open) : entry;
     const star = written.indexOf("*");
     const name = star < 0 ? tachikomaName(written) : written;
-    if (!(star < 0 ? TACHIKOMA_TOOLS.includes(name) || isMcp(name) : star === name.length - 1 && starts(name.slice(0, -1)))) {
-      lines.push(`/${visible(skill)} names "${visible(entry)}" in disallowed-tools, which is not a tool Tachikoma knows; nothing is taken away for it.`);
+    if (!(star < 0
+      ? TACHIKOMA_TOOLS.includes(name) || isMcp(name)
+      : star === name.length - 1 && starts(name.slice(0, -1)))) {
+      lines.push(`/${visible(skill)} names "${visible(entry)}" in disallowed-tools, ` +
+        `which is not a tool Tachikoma knows; nothing is taken away for it.`);
       continue;
     }
     const taken = star < 0 ? `the whole ${visible(name)} tool` : `every ${visible(name)} tool`;
-    if (pattern) lines.push(`/${visible(skill)} takes ${taken} away for "${visible(entry)}": Tachikoma cannot take away part of a tool.`);
+    if (pattern) lines.push(`/${visible(skill)} takes ${taken} away for "${visible(entry)}": ` +
+      `Tachikoma cannot take away part of a tool.`);
     names.add(name);
   }
   return { names: [...names], lines };

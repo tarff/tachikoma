@@ -28,7 +28,7 @@ const SKILLS = "skills";
 const FILE = "SKILL.md";
 
 // The words, approved at step 25's review with their colours.
-export const REVIEW_WORDS = {
+const REVIEW_WORDS = {
   question: "What to do with this draft: ",
   user: `Save to your skills folder, ${path.join("~", SETTINGS_DIR, SKILLS)}`,
   project: `Save to this project's skills folder, ${path.join(SETTINGS_DIR, SKILLS)}`,

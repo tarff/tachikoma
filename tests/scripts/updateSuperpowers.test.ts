@@ -56,7 +56,9 @@ function oldCopy(added: string[]): string {
   writeFileSync(path.join(dest, "old", "SKILL.md"), "old\n");
   mkdirSync(path.join(dest, "one", "references"), { recursive: true });
   writeFileSync(path.join(dest, "one", "references", "ours.md"), "ours\n");
-  const manifest = { tag: "v0", commit: "0", files: [{ path: "old/SKILL.md", sha256: "x", executable: false }], addedByTachikoma: added };
+  const manifest = {
+    tag: "v0", commit: "0", files: [{ path: "old/SKILL.md", sha256: "x", executable: false }], addedByTachikoma: added,
+  };
   writeFileSync(path.join(dest, "MANIFEST.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   return dest;
 }
@@ -72,7 +74,8 @@ describe("update-superpowers", () => {
 
   it("refuses a tag that git could read as an option, before running git", () => {
     expect(() => checkTag("-x")).toThrow(/Not a tag name/);
-    expect(() => writeCopy(tempDir("tachi-superpowers-none-"), "--output=x", path.join(tempDir("tachi-superpowers-d-"), "s")))
+    expect(() => writeCopy(
+      tempDir("tachi-superpowers-none-"), "--output=x", path.join(tempDir("tachi-superpowers-d-"), "s")))
       .toThrow(/Not a tag name/);
     expect(() => checkTag("v7.0.2")).not.toThrow();
   });
@@ -80,7 +83,8 @@ describe("update-superpowers", () => {
   it("replaces the old copy, keeping the files added by Tachikoma", () => {
     const dest = oldCopy(["one/references/ours.md"]);
     const manifest = writeCopy(upstream(), "v1", dest);
-    expect(manifest.files.map((f) => [f.path, f.executable])).toEqual([["LICENSE", false], ["one/SKILL.md", false], ["one/run", true]]);
+    expect(manifest.files.map((f) => [f.path, f.executable]))
+      .toEqual([["LICENSE", false], ["one/SKILL.md", false], ["one/run", true]]);
     expect(manifest.addedByTachikoma).toEqual(["one/references/ours.md"]);
     expect(existsSync(path.join(dest, "old"))).toBe(false);
     expect(readFileSync(path.join(dest, "one", "references", "ours.md"), "utf8")).toBe("ours\n");
@@ -101,7 +105,8 @@ describe("update-superpowers", () => {
   it("leaves the old copy and no folder beside it when the old copy cannot be moved aside", () => {
     const dest = oldCopy([]);
     const before = readFileSync(path.join(dest, "MANIFEST.json"), "utf8");
-    expect(() => writeCopy(upstream(), "v1", dest, { rename: renameFailing((from) => from === dest) })).toThrow(/locked/);
+    expect(() => writeCopy(upstream(), "v1", dest, { rename: renameFailing((from) => from === dest) }))
+      .toThrow(/locked/);
     expect(readFileSync(path.join(dest, "MANIFEST.json"), "utf8")).toBe(before);
     expect(readFileSync(path.join(dest, "old", "SKILL.md"), "utf8")).toBe("old\n");
     expect(readdirSync(path.dirname(dest))).toEqual(["superpowers"]);
@@ -110,7 +115,8 @@ describe("update-superpowers", () => {
   it("puts the old copy back, with no folder beside it, when the new copy cannot be moved in", () => {
     const dest = oldCopy([]);
     const before = readFileSync(path.join(dest, "MANIFEST.json"), "utf8");
-    expect(() => writeCopy(upstream(), "v1", dest, { rename: renameFailing(startsAs("superpowers-new-")) })).toThrow(/locked/);
+    expect(() => writeCopy(upstream(), "v1", dest, { rename: renameFailing(startsAs("superpowers-new-")) }))
+      .toThrow(/locked/);
     expect(readFileSync(path.join(dest, "MANIFEST.json"), "utf8")).toBe(before);
     expect(readFileSync(path.join(dest, "old", "SKILL.md"), "utf8")).toBe("old\n");
     expect(readdirSync(path.dirname(dest))).toEqual(["superpowers"]);

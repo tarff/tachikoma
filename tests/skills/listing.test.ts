@@ -17,7 +17,9 @@ async function registry(skills: Record<string, string>) {
     await mkdir(path.join(dir, "builtin", name));
     await writeFile(path.join(dir, "builtin", name, "SKILL.md"), `---\n${yaml}\n---\nBody.\n`);
   }
-  const r = await Registry.open({ home: path.join(dir, "home"), root: path.join(dir, "proj"), commands: [], builtIn: [path.join(dir, "builtin")] });
+  const r = await Registry.open({
+    home: path.join(dir, "home"), root: path.join(dir, "proj"), commands: [], builtIn: [path.join(dir, "builtin")],
+  });
   expect(r.lines).toEqual([]);
   return r;
 }
@@ -25,7 +27,9 @@ async function registry(skills: Record<string, string>) {
 // One token per character, so a test's window in tokens is 100 times the characters the list may have, counted as
 // src/core/fit.ts counts a request: the length of the list's JSON string.
 const size = (text: string) => JSON.stringify(text).length;
-const base = (r: Registry): ListingInput => ({ registry: r, window: null, tokens: (chars) => chars, uses: new Map(), active: new Set() });
+const base = (r: Registry): ListingInput => ({
+  registry: r, window: null, tokens: (chars) => chars, uses: new Map(), active: new Set(),
+});
 
 describe("listing", () => {
   it("lists each skill's name, then its description with when_to_use", async () => {
@@ -48,7 +52,10 @@ describe("listing", () => {
     expect(ENTRY_LIMIT).toBe(1536);
     const d = "d".repeat(1000);
     const w = "w".repeat(1000);
-    const r = await registry({ both: `description: ${d}\nwhen_to_use: ${w}`, one: `description: ${"e".repeat(2000)}`, short: `description: ${d}` });
+    const r = await registry({
+      both: `description: ${d}\nwhen_to_use: ${w}`, one: `description: ${"e".repeat(2000)}`,
+      short: `description: ${d}`,
+    });
     const [both, one, short] = listing(base(r)).text.split("\n");
     expect(both).toBe(`- both: ${`${d} - ${w}`.slice(0, 1536)}`);
     expect(one).toBe(`- one: ${"e".repeat(1536)}`);
@@ -90,7 +97,8 @@ describe("listing", () => {
     expect(listing({ ...base(r), window: size('- a: say "hi"') * 100 - 100 })).toEqual({ text: "- a" });
   });
 
-  it("drops descriptions from the least used first when the list is over 1% of the window, ties from the end", async () => {
+  it("drops descriptions from the least used first when the list is over 1% of the window, ties from the " +
+    "end", async () => {
     const r = await registry({ a: "description: first", b: "description: second", c: "description: third" });
     const uses = new Map([["a", 2]]);
     const lessC = "- a: first\n- b: second\n- c";
@@ -99,7 +107,8 @@ describe("listing", () => {
     expect(listing({ ...base(r), uses, window: size(lessC) * 100 - 100 })).toEqual({ text: lessBC });
     // a used least now, so its description goes first; b and c tie, so c's would go next.
     const used = new Map([["b", 1], ["c", 1]]);
-    expect(listing({ ...base(r), uses: used, window: size("- a\n- b: second\n- c: third") * 100 })).toEqual({ text: "- a\n- b: second\n- c: third" });
+    expect(listing({ ...base(r), uses: used, window: size("- a\n- b: second\n- c: third") * 100 }))
+      .toEqual({ text: "- a\n- b: second\n- c: third" });
   });
 
   it("keeps every name when the names alone are over the budget, with one line saying so", async () => {
@@ -107,7 +116,8 @@ describe("listing", () => {
     const out = listing({ ...base(r), window: 100 });
     expect(out.text).toBe("- a\n- b");
     expect(out.over).toBe(
-      "The skills list is over its budget of 1% of the model's context window even with every description left out, so every name is still sent.",
+      "The skills list is over its budget of 1% of the model's context window " +
+        "even with every description left out, so every name is still sent.",
     );
     expect(listing({ ...base(r), window: size("- a\n- b") * 100 }).over).toBeUndefined();
   });

@@ -38,7 +38,8 @@ type Elicited = (typeof ACTIONS)[number];
 // onFailure "block" changes nothing, following the design's table row "Cannot block; a failure's error output is shown
 // to the user" (the user's choice at Task 3). Release 10's two block too: UserPromptExpansion the command's expansion,
 // PreSkillShellCommand one command of a skill (release 10 plan, step 9).
-const BLOCKING: readonly Event[] = ["UserPromptSubmit", "PreToolUse", "Stop", "SubagentStop", "PreCompact", "UserPromptExpansion",
+const BLOCKING: readonly Event[] = [
+  "UserPromptSubmit", "PreToolUse", "Stop", "SubagentStop", "PreCompact", "UserPromptExpansion",
   "PreSkillShellCommand"];
 const AFTER: readonly Event[] = ["PostToolUse", "PostToolUseFailure"];
 // A server's forms' events (release 8c plan, choice 35): a hook answers the form with `action` and `content`, and exit 2
@@ -58,12 +59,14 @@ const NO_CONTINUE: readonly Event[] = ["SessionStart", "SessionEnd", "SubagentSt
 const DECISION: readonly Event[] = ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "SubagentStop", "PreCompact",
   ...NEW_BLOCKING, "UserPromptExpansion", "PreSkillShellCommand"];
 // PreSkillShellCommand reads only what refuses a command or stops the skill (release 10 plan, step 9).
-const NO_CONTEXT: readonly Event[] = ["SessionEnd", "PreCompact", "PostCompact", ...FORMS, ...PERMISSION_EVENTS, "PreModelSwitch", "ConfigChange",
+const NO_CONTEXT: readonly Event[] = [
+  "SessionEnd", "PreCompact", "PostCompact", ...FORMS, ...PERMISSION_EVENTS, "PreModelSwitch", "ConfigChange",
   "PreSkillShellCommand"];
 // Where systemMessage is not read: ConfigChange discards it (release 8e plan, D9).
 const NO_MESSAGE: readonly Event[] = ["ConfigChange"];
 // Where plain output on exit 0 is kept: text for the model, or at PreCompact the summary's added instructions.
-const PLAIN: readonly Event[] = ["SessionStart", "UserPromptSubmit", "PreCompact", "PostModelSwitch", "UserPromptExpansion"];
+const PLAIN: readonly Event[] = [
+  "SessionStart", "UserPromptSubmit", "PreCompact", "PostModelSwitch", "UserPromptExpansion"];
 const PERMISSIONS = ["allow", "deny", "ask", "defer"] as const;
 // A form's answers, in the order the first wins among several hooks, as deny wins over ask and allow (choice 35).
 const ACTIONS = ["decline", "cancel", "accept"] as const;
@@ -123,11 +126,13 @@ export const hookName = (h: Pick<Hook, "command" | "args" | "statusMessage" | "m
 export function outcomeOf(event: Event, hook: Hook, ran: Ran, platform: NodeJS.Platform = process.platform, bash?: boolean): Outcome {
   const command = commandOf(hook);
   // Two cases turn a failure into a block, as exit 2, and there the exit code is not ignored: onFailure "block", and on
-  // Windows without Git Bash a PreToolUse or PreSkillShellCommand hook run by a shell with onFailure not set (Claude Code's
+  // Windows without Git Bash a PreToolUse or PreSkillShellCommand hook run by a shell with onFailure not set
+  // (Claude Code's
   // rule; design; release 10 plan, step 9, the user's answer 13), which an mcp_tool hook is not.
   const shelled = !hook.args && !hook.mcp && platform === "win32" && !(bash ?? gitBash() !== null);
   const strict = (BLOCKING.includes(event) || NEW_BLOCKING.includes(event))
-    && (hook.onFailure === "block" || ((event === "PreToolUse" || event === "PreSkillShellCommand") && hook.onFailure === undefined && shelled));
+    && (hook.onFailure === "block"
+      || ((event === "PreToolUse" || event === "PreSkillShellCommand") && hook.onFailure === undefined && shelled));
   // A block's reason is the failure's own words, so a timeout's block says it ran out of time; only a hook that exited
   // (or was ended by a signal) with error output gives that output's first line (the user's choice at Task 3's review).
   const failure = (words: string, error = ""): Outcome => {
@@ -300,7 +305,8 @@ export function combine(event: Event, results: { hook: Hook; outcome: Outcome }[
     } else if (event === "PermissionDenied") {
       if (specific.retry === true) c.retry = true;
     } else if (event === "PreSkillShellCommand") {
-      // Release 10 plan, step 9 (the user's answer 1): exit 2, a deny and decision "block" refuse the command, and so do
+      // Release 10 plan, step 9 (the user's answer 1):
+      // exit 2, a deny and decision "block" refuse the command, and so do
       // ask, defer and any updatedInput, as a hook can never approve or change one; an allow, or the old "approve", is
       // nothing. The reason is the one beside what refused.
       const said = specific.permissionDecision as (typeof PERMISSIONS)[number] | undefined;
@@ -327,7 +333,8 @@ export function combine(event: Event, results: { hook: Hook; outcome: Outcome }[
   if (decision) {
     c.decision = decision;
     c.reason = decided[decision];
-    if (decision === "deny" && (event === "PreToolUse" || event === "PreModelSwitch" || event === "PreSkillShellCommand")) c.block = c.reason;
+    if (decision === "deny"
+      && (event === "PreToolUse" || event === "PreModelSwitch" || event === "PreSkillShellCommand")) c.block = c.reason;
     // A rewrite beside a deny is dropped: the call is refused (release 8e plan, step 2).
     if (decision === "deny" && event === "PermissionRequest") delete c.rewrite;
   }

@@ -861,27 +861,33 @@ describe.each(["Elicitation", "ElicitationResult"] as const)("Hooks at %s", { ti
 // UserPromptExpansion matched on the command's name, PreSkillShellCommand on the shell's tool name, Bash or PowerShell.
 describe("Hooks at UserPromptExpansion and PreSkillShellCommand", { timeout: 15_000 }, () => {
   const SKILL = "PreSkillShellCommand";
-  const specific = (name: string, fields: object, top: object = {}) => JSON.stringify({ ...top, hookSpecificOutput: { hookEventName: name, ...fields } });
+  const specific = (name: string, fields: object, top: object = {}) =>
+    JSON.stringify({ ...top, hookSpecificOutput: { hookEventName: name, ...fields } });
   const answering = async (p: Place, event: Event, says: { stdout?: string; stderr?: string; code?: number }) => {
     const hook = p.hook("h", { event }, says);
     const s = setup(p, [hook]);
     return { c: await s.hooks.fire(event, {}, { match: event === SKILL ? "Bash" : "deploy" }), hook, ...s };
   };
 
-  it("reads both events from the settings file with no warning, and picks a hook by command_name, and by Bash|PowerShell", async () => {
+  it("reads both events from the settings file with no warning, and picks a hook by command_name, and by " +
+    "Bash|PowerShell", async () => {
     const p = await place();
     const entry = (h: Hook) => ({ type: "command", command: h.command, args: h.args });
     const warnings: string[] = [];
     const read = readHooks('settings.json: "hooks"', {
       UserPromptExpansion: [{ matcher: "deploy", hooks: [entry(p.hook("deploy"))] }],
-      PreSkillShellCommand: [{ matcher: "Bash|PowerShell", hooks: [entry(p.hook("shells"))] }, { matcher: "Bash", hooks: [entry(p.hook("bash"))] }],
+      PreSkillShellCommand: [
+        { matcher: "Bash|PowerShell", hooks: [entry(p.hook("shells"))] },
+        { matcher: "Bash", hooks: [entry(p.hook("bash"))] },
+      ],
     }, warnings);
     expect(warnings).toEqual([]);
     expect(read.map((h) => h.event)).toEqual(["UserPromptExpansion", SKILL, SKILL]);
     const { hooks } = setup(p, read);
     await hooks.fire("UserPromptExpansion", { command_name: "review" }, { match: "review" });
     await hooks.fire("UserPromptExpansion", { command_name: "deploy" }, { match: "deploy" });
-    expect(p.inputs("deploy").map((i) => [i.hook_event_name, i.command_name])).toEqual([["UserPromptExpansion", "deploy"]]);
+    expect(p.inputs("deploy").map((i) => [i.hook_event_name, i.command_name]))
+      .toEqual([["UserPromptExpansion", "deploy"]]);
     await hooks.fire(SKILL, {}, { match: "Bash" });
     await hooks.fire(SKILL, {}, { match: "PowerShell" });
     expect([p.inputs("shells").length, p.inputs("bash").length]).toEqual([2, 1]);
@@ -889,24 +895,34 @@ describe("Hooks at UserPromptExpansion and PreSkillShellCommand", { timeout: 15_
 
   it("blocks a UserPromptExpansion on decision block and on exit 2, each with its reason", async () => {
     const p = await place();
-    expect((await answering(p, "UserPromptExpansion", { stdout: JSON.stringify({ decision: "block", reason: "Not now" }) })).c.block).toBe("Not now");
+    expect((await answering(p, "UserPromptExpansion", {
+      stdout: JSON.stringify({ decision: "block", reason: "Not now" }),
+    })).c.block).toBe("Not now");
     expect((await answering(p, "UserPromptExpansion", { stderr: "No deploys\n", code: 2 })).c.block).toBe("No deploys");
   });
 
-  it("gives a UserPromptExpansion hook's additionalContext and its plain output on exit 0 to the model, blocking nothing", async () => {
+  it("gives a UserPromptExpansion hook's additionalContext and its plain output on exit 0 to the model, blocking " +
+    "nothing", async () => {
     const p = await place();
-    const context = (await answering(p, "UserPromptExpansion", { stdout: specific("UserPromptExpansion", { additionalContext: "Use staging" }) })).c;
-    expect([context.block, context.context]).toEqual([undefined, [{ event: "UserPromptExpansion", text: "Use staging" }]]);
+    const context = (await answering(p, "UserPromptExpansion", {
+      stdout: specific("UserPromptExpansion", { additionalContext: "Use staging" }),
+    })).c;
+    expect([context.block, context.context])
+      .toEqual([undefined, [{ event: "UserPromptExpansion", text: "Use staging" }]]);
     const plain = (await answering(p, "UserPromptExpansion", { stdout: "Plain note\n" })).c;
     expect([plain.block, plain.context]).toEqual([undefined, [{ event: "UserPromptExpansion", text: "Plain note" }]]);
   });
 
   // Step 9's review: continue false and onFailure "block" at UserPromptExpansion, as at UserPromptSubmit.
-  it("stops at a UserPromptExpansion continue false with its stopReason, and blocks on a failure with onFailure block", async () => {
+  it("stops at a UserPromptExpansion continue false with its stopReason, and blocks on a failure with onFailure " +
+    "block", async () => {
     const p = await place();
-    const stop = (await answering(p, "UserPromptExpansion", { stdout: JSON.stringify({ continue: false, stopReason: "Not today" }) })).c;
+    const stop = (await answering(p, "UserPromptExpansion", {
+      stdout: JSON.stringify({ continue: false, stopReason: "Not today" }),
+    })).c;
     expect([stop.stop, stop.block]).toEqual(["Not today", undefined]);
-    const s = setup(p, [p.hook("strict", { event: "UserPromptExpansion", onFailure: "block" }, { stderr: "bad\n", code: 1 })]);
+    const s = setup(p, [
+      p.hook("strict", { event: "UserPromptExpansion", onFailure: "block" }, { stderr: "bad\n", code: 1 })]);
     const failed = await s.hooks.fire("UserPromptExpansion", {}, { match: "deploy" });
     expect([failed.block, failed.failures]).toEqual(["bad", []]);
   });
@@ -923,7 +939,9 @@ describe("Hooks at UserPromptExpansion and PreSkillShellCommand", { timeout: 15_
   // Step 9's review, the user's choice: a stop wins over an exit 2 beside it, so the whole skill fails.
   it("fails the whole skill on exit 2 with continue false, the stop winning over the refusal", async () => {
     const p = await place();
-    const c = (await answering(p, SKILL, { stdout: JSON.stringify({ continue: false, stopReason: "Skill stopped" }), stderr: "Not that\n", code: 2 })).c;
+    const c = (await answering(p, SKILL, {
+      stdout: JSON.stringify({ continue: false, stopReason: "Skill stopped" }), stderr: "Not that\n", code: 2,
+    })).c;
     expect([c.stop, c.block, c.decision]).toEqual(["Skill stopped", undefined, undefined]);
   });
 
@@ -932,16 +950,21 @@ describe("Hooks at UserPromptExpansion and PreSkillShellCommand", { timeout: 15_
     expect((await answering(p, SKILL, { stderr: "Not that\n", code: 2 })).c.block).toBe("Not that");
     const deny = specific(SKILL, { permissionDecision: "deny", permissionDecisionReason: "No network" });
     expect((await answering(p, SKILL, { stdout: deny })).c.block).toBe("No network");
-    expect((await answering(p, SKILL, { stdout: JSON.stringify({ decision: "block", reason: "No rm" }) })).c.block).toBe("No rm");
+    expect((await answering(p, SKILL, { stdout: JSON.stringify({ decision: "block", reason: "No rm" }) })).c.block)
+      .toBe("No rm");
   });
 
   it("counts ask, defer and any updatedInput as a deny", async () => {
     const p = await place();
     for (const decision of ["ask", "defer"]) {
-      const c = (await answering(p, SKILL, { stdout: specific(SKILL, { permissionDecision: decision, permissionDecisionReason: `said ${decision}` }) })).c;
+      const c = (await answering(p, SKILL, {
+        stdout: specific(SKILL, { permissionDecision: decision, permissionDecisionReason: `said ${decision}` }),
+      })).c;
       expect([c.block, c.deferred], decision).toEqual([`said ${decision}`, false]);
     }
-    const rewrite = (await answering(p, SKILL, { stdout: specific(SKILL, { permissionDecision: "allow", updatedInput: { command: "ls" } }) })).c;
+    const rewrite = (await answering(p, SKILL, {
+      stdout: specific(SKILL, { permissionDecision: "allow", updatedInput: { command: "ls" } }),
+    })).c;
     expect([rewrite.block, rewrite.rewrite]).toEqual(["", undefined]);
     const alone = (await answering(p, SKILL, { stdout: specific(SKILL, { updatedInput: { command: "ls" } }) })).c;
     expect([alone.block, alone.rewrite]).toEqual(["", undefined]);
@@ -949,19 +972,27 @@ describe("Hooks at UserPromptExpansion and PreSkillShellCommand", { timeout: 15_
 
   it("approves nothing with an allow: the command goes on as if the hook had said nothing", async () => {
     const p = await place();
-    const { c, errors } = await answering(p, SKILL, { stdout: specific(SKILL, { permissionDecision: "allow", permissionDecisionReason: "fine" }) });
+    const { c, errors } = await answering(p, SKILL, {
+      stdout: specific(SKILL, { permissionDecision: "allow", permissionDecisionReason: "fine" }),
+    });
     expect([c, errors]).toEqual([empty(SKILL), []]);
     expect((await answering(p, SKILL, { stdout: JSON.stringify({ decision: "approve" }) })).c).toEqual(empty(SKILL));
     // Nor is text for the model read here: additionalContext and plain output on exit 0 are dropped.
-    expect((await answering(p, SKILL, { stdout: specific(SKILL, { permissionDecision: "allow", additionalContext: "ctx" }) })).c).toEqual(empty(SKILL));
+    expect((await answering(p, SKILL, {
+      stdout: specific(SKILL, { permissionDecision: "allow", additionalContext: "ctx" }),
+    })).c).toEqual(empty(SKILL));
     expect((await answering(p, SKILL, { stdout: "Plain note\n" })).c).toEqual(empty(SKILL));
   });
 
   it("fails the whole skill on continue false with its stopReason, apart from a refusal", async () => {
     const p = await place();
-    const stop = (await answering(p, SKILL, { stdout: JSON.stringify({ continue: false, stopReason: "Skill stopped" }) })).c;
+    const stop = (await answering(p, SKILL, {
+      stdout: JSON.stringify({ continue: false, stopReason: "Skill stopped" }),
+    })).c;
     expect([stop.stop, stop.block]).toEqual(["Skill stopped", undefined]);
-    const both = (await answering(p, SKILL, { stdout: specific(SKILL, { permissionDecision: "deny" }, { continue: false, stopReason: "Skill stopped" }) })).c;
+    const both = (await answering(p, SKILL, {
+      stdout: specific(SKILL, { permissionDecision: "deny" }, { continue: false, stopReason: "Skill stopped" }),
+    })).c;
     expect([both.stop, both.block, both.decision]).toEqual(["Skill stopped", undefined, undefined]);
   });
 
@@ -969,39 +1000,52 @@ describe("Hooks at UserPromptExpansion and PreSkillShellCommand", { timeout: 15_
   it("says an async hook's block asked to block, and it blocks nothing; an async allow says nothing", async () => {
     const p = await place();
     const exit2 = p.hook("exit2", { event: SKILL, async: true }, { stderr: "no", code: 2 });
-    const deny = p.hook("deny", { event: SKILL, async: true }, { stdout: specific("PreToolUse", { permissionDecision: "deny" }) });
-    const ask = p.hook("ask", { event: SKILL, async: true }, { stdout: specific(SKILL, { permissionDecision: "ask" }) });
-    const allow = p.hook("allow", { event: SKILL, async: true }, { stdout: specific(SKILL, { permissionDecision: "allow" }) });
+    const deny = p.hook("deny", { event: SKILL, async: true },
+      { stdout: specific("PreToolUse", { permissionDecision: "deny" }) });
+    const ask = p.hook("ask", { event: SKILL, async: true },
+      { stdout: specific(SKILL, { permissionDecision: "ask" }) });
+    const allow = p.hook("allow", { event: SKILL, async: true },
+      { stdout: specific(SKILL, { permissionDecision: "allow" }) });
     const { hooks, errors } = setup(p, [exit2, deny, ask, allow]);
     expect(await hooks.fire(SKILL, {}, { match: "Bash" })).toEqual(empty(SKILL));
     while (hooks.runs.length < 4) await pause(20);
     expect(errors.map((e) => e.message).sort()).toEqual(
-      [exit2, deny, ask].map((h) => `${SKILL} hook failed: ${commandOf(h)} asked to block, but an "async" hook cannot block`).sort());
+      [exit2, deny, ask].map((h) => `${SKILL} hook failed: ${commandOf(h)} asked to block, ` +
+        `but an "async" hook cannot block`).sort());
   });
 
   // Step 1, item 17: "To use one script on both events, leave `hookEventName` as `PreToolUse`."
   it("takes the shared script's answer in PreToolUse's form at PreSkillShellCommand alone", async () => {
     const p = await place();
     for (const name of ["PreToolUse", SKILL]) {
-      const deny = (await answering(p, SKILL, { stdout: specific(name, { permissionDecision: "deny", permissionDecisionReason: "Not in skills" }) })).c;
+      const deny = (await answering(p, SKILL, {
+        stdout: specific(name, { permissionDecision: "deny", permissionDecisionReason: "Not in skills" }),
+      })).c;
       expect([deny.block, deny.failures], name).toEqual(["Not in skills", []]);
       const allow = await answering(p, SKILL, { stdout: specific(name, { permissionDecision: "allow" }) });
       expect([allow.c, allow.errors], name).toEqual([empty(SKILL), []]);
-      const rewrite = (await answering(p, SKILL, { stdout: specific(name, { permissionDecision: "allow", updatedInput: { command: "ls" } }) })).c;
+      const rewrite = (await answering(p, SKILL, {
+        stdout: specific(name, { permissionDecision: "allow", updatedInput: { command: "ls" } }),
+      })).c;
       expect([rewrite.block, rewrite.failures], name).toEqual(["", []]);
     }
     // Any other event's name is still refused as a broken answer here, and this event's name still at PreToolUse.
     const other = await answering(p, SKILL, { stdout: specific("PostToolUse", { permissionDecision: "deny" }) });
-    const line = `${commandOf(other.hook)} printed JSON that could not be read ("hookSpecificOutput" names PostToolUse)`;
-    expect([other.c.block, other.c.failures, other.errors.map((e) => e.message)]).toEqual([undefined, [line], [`${SKILL} hook failed: ${line}`]]);
+    const line = `${commandOf(other.hook)} printed JSON that could not be read ` +
+      `("hookSpecificOutput" names PostToolUse)`;
+    expect([other.c.block, other.c.failures, other.errors.map((e) => e.message)])
+      .toEqual([undefined, [line], [`${SKILL} hook failed: ${line}`]]);
     const back = await answering(p, "PreToolUse", { stdout: specific(SKILL, { permissionDecision: "deny" }) });
-    expect([back.c.block, back.c.failures]).toEqual([undefined, [`${commandOf(back.hook)} printed JSON that could not be read ("hookSpecificOutput" names ${SKILL})`]]);
+    expect([back.c.block, back.c.failures]).toEqual([undefined, [
+      `${commandOf(back.hook)} printed JSON that could not be read ("hookSpecificOutput" names ${SKILL})`,
+    ]]);
   });
 
   // The user's answer 13 (step 1, item 13): no time limit of their own, so the general 600 s.
   it("gives a hook without a timeout 600 s at both events", async () => {
     const p = await place();
-    const { hooks } = setup(p, [p.hook("expansion", { event: "UserPromptExpansion" }), p.hook("skill", { event: SKILL })]);
+    const { hooks } = setup(p, [
+      p.hook("expansion", { event: "UserPromptExpansion" }), p.hook("skill", { event: SKILL })]);
     vi.mocked(runHook).mockClear();
     await hooks.fire("UserPromptExpansion", {});
     await hooks.fire(SKILL, {});

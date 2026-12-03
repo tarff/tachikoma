@@ -35,8 +35,10 @@ export function shellFor(platform: NodeJS.Platform = process.platform): { name: 
   return { name: "sh", argv: (c) => ["/bin/sh", "-c", c] };
 }
 
-// A skill's command line in the shell it asks for (release 10 plan, step 10; Q2): bash, which on Windows is Git Bash, found
-// as hooks find it, never a bare `bash` that can be WSL's; PowerShell on Windows as the shell tool starts it. A shell this
+// A skill's command line in the shell it asks for (release 10 plan, step 10; Q2):
+// bash, which on Windows is Git Bash, found
+// as hooks find it, never a bare `bash` that can be WSL's; PowerShell on Windows as the shell tool starts it.
+// A shell this
 // system cannot give throws, as a command that cannot be spawned does.
 function argvIn(shell: Shell, command: string): string[] {
   if (process.platform === "win32") {

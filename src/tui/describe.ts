@@ -308,9 +308,11 @@ export function lastTurn(messages: Message[], runs: readonly Run[] = [], names?:
   return [{ text: `Last turn: ${calls.length} tool call${calls.length === 1 ? "" : "s"}`, color: "muted" }, ...calls, ...runs.map(runLine)];
 }
 
-// The events a run of which names its tool on Ctrl+O, as each fires for one call; PreSkillShellCommand names the shell of
+// The events a run of which names its tool on Ctrl+O, as each fires for one call;
+// PreSkillShellCommand names the shell of
 // the skill's command line it fired for (release 10 plan, step 10).
-const TOOL_EVENTS: readonly Event[] = ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "PermissionDenied",
+const TOOL_EVENTS: readonly Event[] = [
+  "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "PermissionDenied",
   "PreSkillShellCommand"];
 // Release 8e's events (config.ts), at which an async run shows nothing under it: it decided nothing, its red line saying
 // so, and handed the model no text (release 8e plan, step 4); release 10's two the same (step 10).

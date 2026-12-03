@@ -6,7 +6,8 @@ import { commandOf, hookName } from "./answer.js";
 // wrong JSON type is a problem, as for every other entry (settings.ts), and the file is not applied.
 
 // Claude Code's names for the events Tachikoma runs hooks at (release 8b design, "What 8b covers"), and a server's forms'
-// two, matched on the server's name (release 8c plan, Task 8; Task 12 fires them), release 8e's nine (release 8e design),
+// two, matched on the server's name (release 8c plan, Task 8; Task 12 fires them),
+// release 8e's nine (release 8e design),
 // and the two skills bring (release 10 plan, step 9).
 export const EVENTS = ["SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
   "Stop", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "Elicitation", "ElicitationResult",

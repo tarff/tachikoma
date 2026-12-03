@@ -393,8 +393,10 @@ describe("lastTurn", () => {
     expect(lastTurn([{ role: "user", parts: [{ type: "text", text: "go" }] }], [sync])[1]!.text).toBe("◆ PostModelSwitch hook check.sh · exit 0 · 12 ms\n  ⎿ now on haiku");
   });
 
-  // Release 10 plan, step 10: a PreSkillShellCommand run names the shell it fired for, as a tool event's run names its tool;
-  // a UserPromptExpansion run names no tool. An async run at either shows nothing under it, as it hands the model no text.
+  // Release 10 plan, step 10: a PreSkillShellCommand run names the shell it fired for,
+  // as a tool event's run names its tool;
+  // a UserPromptExpansion run names no tool.
+  // An async run at either shows nothing under it, as it hands the model no text.
   it("names a PreSkillShellCommand run's shell, and shows nothing under an async run at release 10's events", () => {
     const expansion = own("UserPromptExpansion", { additionalContext: "use staging" });
     const runs = [
@@ -404,7 +406,9 @@ describe("lastTurn", () => {
       run8e("UserPromptExpansion", expansion, { match: "deploy" }),
       run8e("UserPromptExpansion", expansion, { match: "deploy", async: true }),
     ];
-    expect(lastTurn([{ role: "user", parts: [{ type: "text", text: "go" }] }], runs).slice(1).map((l) => l.text)).toEqual([
+    expect(
+      lastTurn([{ role: "user", parts: [{ type: "text", text: "go" }] }], runs).slice(1).map((l) => l.text),
+    ).toEqual([
       "\u25c6 PreSkillShellCommand hook check.sh for shell \u00b7 exit 0 \u00b7 12 ms",
       "\u25c6 PreSkillShellCommand hook check.sh for PowerShell \u00b7 exit 0 \u00b7 12 ms",
       "\u25c6 PreSkillShellCommand hook check.sh for shell \u00b7 exit 0 \u00b7 12 ms",

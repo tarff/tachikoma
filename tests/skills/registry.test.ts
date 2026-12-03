@@ -6,7 +6,8 @@ import { Registry, SUPERPOWERS, TACHIKOMA } from "../../src/skills/registry.js";
 import { tempDir } from "../helpers.js";
 
 // The one registry of skills (release 10 plan, step 5): the three places, which skill wins a name (the design, "Two
-// skills with one name"), the other spellings (Q4: `project:name`, `superpowers:name`, the folder's name), a skill named
+// skills with one name"), the other spellings (Q4: `project:name`, `superpowers:name`, the folder's name),
+// a skill named
 // like a built-in command (Q18 (a)) and the skills folders' own state (Q22 (a), made exact in revision 3).
 const COMMANDS = ["/clear", "/exit"];
 const idOf = async (p: string) => {
@@ -24,7 +25,8 @@ async function machine() {
     await mkdir(path.dirname(at(p)), { recursive: true });
     await writeFile(at(p), `---\n${yaml}\n---\n${body}`);
   };
-  const open = () => Registry.open({ home: at("home"), root: at("proj"), commands: COMMANDS, builtIn: [at("builtin")] });
+  const open = () =>
+    Registry.open({ home: at("home"), root: at("proj"), commands: COMMANDS, builtIn: [at("builtin")] });
   return { dir, at, put, open };
 }
 
@@ -135,7 +137,10 @@ describe("Registry", () => {
     const r = await m.open();
     const skills = realpathSync(m.at("home/.tachikoma/skills"));
     expect(r.skills.map((s) => s.description)).toEqual(["first"]);
-    expect(r.lines).toEqual([`Skipped the skill in ${path.join(skills, "b")}: the name "same" is already used by the skill in ${path.join(skills, "a")}.`]);
+    expect(r.lines).toEqual([
+      `Skipped the skill in ${path.join(skills, "b")}: the name "same" is already used by the skill in ` +
+        `${path.join(skills, "a")}.`,
+    ]);
   });
 
   it("lists a skill named like a built-in command for the model only, with one line", async () => {
@@ -172,7 +177,8 @@ describe("Registry", () => {
     expect(r.kept.user).toEqual({ real, id: await idOf(real), missing: [] });
   });
 
-  it("keeps a skills folder missing at launch as its nearest parent and the folders missing, and warns of nothing", async () => {
+  it("keeps a skills folder missing at launch as its nearest parent and the folders missing, and warns of " +
+    "nothing", async () => {
     const m = await machine();
     await mkdir(m.at("proj/.tachikoma"));
     const r = await m.open();
@@ -190,7 +196,8 @@ describe("Registry", () => {
     const r = await m.open();
     if (!existsSync(m.at("home/.tachikoma"))) return expect(r.skills).toEqual([]); // letter case counts here
     expect(r.lines).toEqual([]);
-    expect(r.skills.map((s) => [s.name, s.folder])).toEqual([["one", path.join(realpathSync(m.at("home/.Tachikoma/Skills")), "one")]]);
+    expect(r.skills.map((s) => [s.name, s.folder]))
+      .toEqual([["one", path.join(realpathSync(m.at("home/.Tachikoma/Skills")), "one")]]);
   });
 
   it("refuses a skills folder that is a junction at launch, with one line, and reads nothing from it", async () => {
@@ -199,7 +206,9 @@ describe("Registry", () => {
     await mkdir(m.at("proj/.tachikoma"));
     await symlink(m.at("elsewhere"), m.at("proj/.tachikoma/skills"), "junction");
     const r = await m.open();
-    const line = `Skipped the skills folder ${m.at("proj/.tachikoma/skills")}: ${path.join(realpathSync(m.at("proj/.tachikoma")), "skills")} is a link, and Tachikoma does not follow links in skills folders.`;
+    const line = `Skipped the skills folder ${m.at("proj/.tachikoma/skills")}: ` +
+      `${path.join(realpathSync(m.at("proj/.tachikoma")), "skills")} is a link, ` +
+      `and Tachikoma does not follow links in skills folders.`;
     expect(r.skills).toEqual([]);
     expect(r.lines).toEqual([line]);
     await r.read();
@@ -225,7 +234,9 @@ describe("Registry", () => {
     await r.read();
     expect(r.skills).toEqual([]);
     expect(r.lines).toEqual([
-      `Skipped the skills folder ${m.at("home/.tachikoma/skills")}: ${path.join(realpathSync(m.at("home")), ".tachikoma", "skills")} is a link, and Tachikoma does not follow links in skills folders.`,
+      `Skipped the skills folder ${m.at("home/.tachikoma/skills")}: ` +
+        `${path.join(realpathSync(m.at("home")), ".tachikoma", "skills")} is a link, ` +
+        `and Tachikoma does not follow links in skills folders.`,
     ]);
   });
 

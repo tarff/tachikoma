@@ -77,17 +77,22 @@ describe("readFrontmatter", () => {
 
   it("takes paths as a comma-separated string or a list", () => {
     expect(readFrontmatter(skill('paths: "src/**/*.ts, tests/**"')).fields.paths).toEqual(["src/**/*.ts", "tests/**"]);
-    expect(readFrontmatter(skill("paths: [src/**/*.ts, docs/*.md]")).fields.paths).toEqual(["src/**/*.ts", "docs/*.md"]);
+    expect(readFrontmatter(skill("paths: [src/**/*.ts, docs/*.md]")).fields.paths)
+      .toEqual(["src/**/*.ts", "docs/*.md"]);
   });
 
   it("takes disallowed-tools as a space- or comma-separated string or a list, keeping a pattern whole", () => {
     expect(readFrontmatter(skill("disallowed-tools: Bash Write")).fields.disallowedTools).toEqual(["Bash", "Write"]);
-    expect(readFrontmatter(skill("disallowed-tools: Bash(rm *), Write,AskUserQuestion")).fields.disallowedTools).toEqual([
+    expect(
+      readFrontmatter(skill("disallowed-tools: Bash(rm *), Write,AskUserQuestion")).fields.disallowedTools,
+    ).toEqual([
       "Bash(rm *)",
       "Write",
       "AskUserQuestion",
     ]);
-    expect(readFrontmatter(skill("disallowed-tools:\n  - Bash(git push *)\n  - mcp__github__create_issue")).fields.disallowedTools).toEqual([
+    expect(readFrontmatter(
+      skill("disallowed-tools:\n  - Bash(git push *)\n  - mcp__github__create_issue"),
+    ).fields.disallowedTools).toEqual([
       "Bash(git push *)",
       "mcp__github__create_issue",
     ]);
@@ -95,7 +100,8 @@ describe("readFrontmatter", () => {
 
   it("notes the fields read but not acted on", () => {
     const f = readFrontmatter(
-      skill(["name: x", "allowed-tools: Bash(git add *)", "hooks: {}", "agent: Explore", "license: MIT", "compatibility: any", "metadata:", "  a: b"].join("\n")),
+      skill(["name: x", "allowed-tools: Bash(git add *)", "hooks: {}", "agent: Explore", "license: MIT",
+        "compatibility: any", "metadata:", "  a: b"].join("\n")),
     );
     expect(f.fields).toEqual({ name: "x" });
     expect(f.notActedOn).toEqual(["allowed-tools", "hooks", "agent", "license", "compatibility", "metadata"]);
@@ -134,6 +140,8 @@ describe("readFrontmatter", () => {
     const f = readFrontmatter(skill('disable-model-invocation: "true"\nuser-invocable: "false"\nbackground: "false"'));
     expect(f.fields).toEqual({ disableModelInvocation: true, userInvocable: false, background: false });
     expect(f.ignored).toEqual([]);
-    expect(readFrontmatter(skill('disable-model-invocation: "yes"')).ignored).toEqual([{ field: "disable-model-invocation", want: "true or false" }]);
+    expect(readFrontmatter(skill('disable-model-invocation: "yes"')).ignored).toEqual([
+      { field: "disable-model-invocation", want: "true or false" },
+    ]);
   });
 });

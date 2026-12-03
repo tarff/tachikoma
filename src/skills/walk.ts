@@ -31,7 +31,8 @@ const idOf = async (p: string) => {
   return `${st.dev}:${st.ino}`;
 };
 
-const kindOf = (e: Dirent): Entry => (e.isSymbolicLink() ? "link" : e.isDirectory() ? "folder" : e.isFile() ? "file" : "other");
+const kindOf = (e: Dirent): Entry =>
+  (e.isSymbolicLink() ? "link" : e.isDirectory() ? "folder" : e.isFile() ? "file" : "other");
 const lstatId = async (p: string) => {
   const st = await lstat(p, { bigint: true });
   return `${st.dev}:${st.ino}`;

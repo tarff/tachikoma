@@ -14,7 +14,8 @@ export interface FillValues {
   effort: string;
 }
 
-// The arguments one by one, with shell-style quoting: apart at spaces outside quotes; text in single or double quotes is
+// The arguments one by one, with shell-style quoting: apart at spaces outside quotes;
+// text in single or double quotes is
 // kept whole without the quotes and joins the word it touches (`ab"c d"` is `abc d`). A quote with no closing partner
 // later in the text is an ordinary character, and a single quote opens a quoted part only at the start of a word, so
 // an apostrophe is a letter (the user's choices after step 6's review): `don't touch 'config'` is three arguments.
@@ -62,7 +63,8 @@ export function fill(piece: string, values: FillValues): { text: string; used: b
   const named = names.length ? `|\\$(${names.join("|")})(?![A-Za-z0-9_])` : "";
   const pattern = new RegExp(`(\\\\*)(${PLACEHOLDERS}${named})`, "g");
   let used = false;
-  const filled = piece.replace(pattern, (_match, slashes: string, token: string, index?: string, n?: string, name?: string) => {
+  const filled = piece.replace(pattern, (_match, slashes: string, token: string, index?: string, n?: string,
+    name?: string) => {
     if (slashes.length === 1) return token;
     let value: string;
     const at = index ?? n;

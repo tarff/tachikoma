@@ -538,7 +538,8 @@ describe("DockerExecutor with a stand-in Docker", () => {
     await started(fake);
     docker.release();
     await running.done;
-    expect(fake.calls.find((c) => c[1] === "-w")).toEqual(["exec", "-w", "/work", "b0x", "bash", "-c", expect.stringContaining("setsid"), "_", "ls"]);
+    expect(fake.calls.find((c) => c[1] === "-w"))
+      .toEqual(["exec", "-w", "/work", "b0x", "bash", "-c", expect.stringContaining("setsid"), "_", "ls"]);
     const before = fake.calls.length;
     expect(() => box.start("Get-Date", "/work", "powershell")).toThrow("The sandbox has bash only");
     expect(fake.calls.length).toBe(before);

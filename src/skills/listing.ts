@@ -52,8 +52,10 @@ function entry(text: string): string {
 // `over`: the one line to show when the names alone are over the budget; they are all still sent (Q21 (a)).
 export function listing(input: ListingInput): { text: string; over?: string } {
   const skills = input.registry.model().filter((s) => s.paths.length === 0 || input.active.has(s.name));
-  const descriptions = skills.map((s) => entry([s.description, s.whenToUse].map((t) => clean(t ?? "")).filter(Boolean).join(" - ")));
-  const render = () => skills.map((s, i) => (descriptions[i] ? `- ${s.name}: ${descriptions[i]}` : `- ${s.name}`)).join("\n");
+  const descriptions = skills.map((s) =>
+    entry([s.description, s.whenToUse].map((t) => clean(t ?? "")).filter(Boolean).join(" - ")));
+  const render = () =>
+    skills.map((s, i) => (descriptions[i] ? `- ${s.name}: ${descriptions[i]}` : `- ${s.name}`)).join("\n");
   // An unknown window, or no estimate yet, makes no whole-list cut; each entry is still cut (Q7 (a)). The list is
   // measured as src/core/fit.ts `characters()` measures a request, by its JSON string, as the estimate's ratio was
   // learned from that.
@@ -72,6 +74,7 @@ export function listing(input: ListingInput): { text: string; over?: string } {
   if (fits()) return { text: render() };
   return {
     text: render(),
-    over: `The skills list is over its budget of ${LIST_PERCENT}% of the model's context window even with every description left out, so every name is still sent.`,
+    over: `The skills list is over its budget of ${LIST_PERCENT}% of the model's context window ` +
+      `even with every description left out, so every name is still sent.`,
   };
 }

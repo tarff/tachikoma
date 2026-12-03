@@ -140,7 +140,8 @@ describe("LocalExecutor", () => {
     expect([r.code, r.stdout.trim()]).toEqual([0, expect.stringMatching(/^\d/)]);
   }, 15_000);
 
-  it.runIf(process.platform === "win32")("runs a command in PowerShell when given powershell, and refuses bash with no Git Bash", async () => {
+  it.runIf(process.platform === "win32")("runs a command in PowerShell when given powershell, and refuses bash " +
+    "with no Git Bash", async () => {
     const { root } = await tempContext();
     const r = await new LocalExecutor().start("$PSVersionTable.PSVersion.Major", root, "powershell").done;
     expect([r.code, r.stdout.trim()]).toEqual([0, expect.stringMatching(/^\d/)]);
@@ -157,7 +158,8 @@ describe("LocalExecutor", () => {
     onTestFinished(() => {
       Object.defineProperty(process, "platform", platform);
     });
-    expect(() => new LocalExecutor().start("echo hi", root, "powershell")).toThrow("PowerShell is used only on Windows");
+    expect(() => new LocalExecutor().start("echo hi", root, "powershell"))
+      .toThrow("PowerShell is used only on Windows");
   });
 
   // Review fixes plan, fix 1: Windows looks in the working folder before PATH, so a plain "powershell.exe" there ran first.

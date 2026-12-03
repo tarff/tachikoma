@@ -19,7 +19,8 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync,
+  writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -57,7 +58,8 @@ export function copyFromClone(clone, tag) {
   const manifest = writeCopy(clone, tag, DEST);
   const { files } = manifest;
   inRepo(["add", "--", "skills/superpowers"]);
-  const named = (executable) => files.filter((f) => f.executable === executable).map((f) => `skills/superpowers/${f.path}`);
+  const named = (executable) =>
+    files.filter((f) => f.executable === executable).map((f) => `skills/superpowers/${f.path}`);
   if (named(true).length > 0) inRepo(["update-index", "--chmod=+x", "--", ...named(true)]);
   if (named(false).length > 0) inRepo(["update-index", "--chmod=-x", "--", ...named(false)]);
   return manifest;
@@ -79,8 +81,11 @@ export function writeCopy(clone, tag, dest, ops = {}) {
     .map((line) => {
       const [meta, from] = line.split("\t");
       const [mode, type, blob] = meta.split(" ");
-      if (type !== "blob" || (mode !== "100644" && mode !== "100755")) throw new Error(`Not a plain file: ${from} (${mode})`);
-      return { from, blob, executable: mode === "100755", path: from === "LICENSE" ? "LICENSE" : from.slice("skills/".length) };
+      if (type !== "blob" || (mode !== "100644" && mode !== "100755"))
+        throw new Error(`Not a plain file: ${from} (${mode})`);
+      return {
+        from, blob, executable: mode === "100755", path: from === "LICENSE" ? "LICENSE" : from.slice("skills/".length),
+      };
     });
 
   const oldManifest = path.join(dest, "MANIFEST.json");
@@ -129,7 +134,8 @@ export function writeCopy(clone, tag, dest, ops = {}) {
     try {
       remove(aside);
     } catch (err) {
-      warn(`The new copy is in place, but the old one could not be removed (${err.message}). Remove it yourself: ${aside}`);
+      warn(`The new copy is in place, but the old one could not be removed (${err.message}). ` +
+        `Remove it yourself: ${aside}`);
     }
     return manifest;
   } finally {
@@ -146,7 +152,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   checkTag(tag);
   const clone = mkdtempSync(path.join(tmpdir(), "superpowers-update-"));
   try {
-    execFileSync("git", ["-c", "core.fsmonitor=", "-c", `core.hooksPath=${devNull}`, "clone", "--no-checkout", "--depth", "1",
+    execFileSync("git", [
+      "-c", "core.fsmonitor=", "-c", `core.hooksPath=${devNull}`, "clone", "--no-checkout", "--depth", "1",
       "--branch", tag, SOURCE, clone], { stdio: "inherit" });
     const { commit, files } = copyFromClone(clone, tag);
     console.log(`Copied ${files.length} files from ${tag} (${commit}) into skills/superpowers and staged them.`);

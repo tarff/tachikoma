@@ -7,7 +7,8 @@ import { walk } from "./walk.js";
 
 // One skill file made into a skill, and one skills folder read (release 10 plan, step 5). With no `name` the folder's
 // name is used, with no `description` the body's first non-empty line, and the folder's name also finds a skill whose
-// `name` differs (Claude Code's skills page; the before-build checks, section D, items 1 to 3). Names are read leniently
+// `name` differs (Claude Code's skills page; the before-build checks, section D, items 1 to 3).
+// Names are read leniently
 // (plan Q20 (a)): any name that can be typed loads. Links are never followed (Q22 (a)).
 
 // Where a skill came from, as Claude Code's hooks name it in `command_source` (the before-build checks, the user's
@@ -45,7 +46,8 @@ const NO_LINKS = "Tachikoma does not follow links in skills folders";
 
 // A name that can be typed as `/name`: no space, no `/` and no `:` (plan Q20 (a)), and not empty.
 const typeable = (name: string) => name !== "" && !/[\s/:]/.test(name);
-// A name with a control character, "<" or ">" is refused (the user's choice after step 8's review): the name reaches the
+// A name with a control character, "<" or ">" is refused (the user's choice after step 8's review):
+// the name reaches the
 // model's list as written, and the list's text is cleaned of these as Claude Code's skills page says.
 const plain = (name: string) => !/[\p{Cc}<>]/u.test(name);
 
@@ -65,21 +67,30 @@ export function skillFrom(text: string, folder: string, source: Source): Loaded 
   const dir = path.basename(folder);
   const name = f.fields.name ?? dir;
   if (name === "") return { lines: [skipped(folder, "its name is empty, so it cannot be typed as a command")] };
-  if (!typeable(name)) return { lines: [skipped(folder, `its name "${visible(name)}" cannot be typed as a command (it has a space, "/" or ":")`)] };
-  if (!plain(name)) return { lines: [skipped(folder, `its name "${visible(name)}" has a control character, "<" or ">", which a skill name may not have`)] };
+  if (!typeable(name))
+    return { lines: [skipped(folder, `its name "${visible(name)}" cannot be typed as a command ` +
+      `(it has a space, "/" or ":")`)] };
+  if (!plain(name))
+    return { lines: [skipped(folder, `its name "${visible(name)}" has a control character, "<" or ">", ` +
+      `which a skill name may not have`)] };
   const restriction = f.ignored.find((i) => RESTRICTIONS.includes(i.field));
   if (restriction)
-    return { lines: [skipped(folder, `its "${restriction.field}" field is not ${restriction.want}, and a skill is not loaded without its restrictions`)] };
+    return { lines: [skipped(folder, `its "${restriction.field}" field is not ${restriction.want}, ` +
+      `and a skill is not loaded without its restrictions`)] };
   const named = f.broken !== undefined || f.notFields ? NAMED_RESTRICTION.exec(f.yaml ?? "") : null;
   if (named)
-    return { lines: [skipped(folder, `its frontmatter cannot be read and names the restriction "${named[2]}", and a skill is not loaded without its restrictions`)] };
+    return { lines: [skipped(folder, `its frontmatter cannot be read and names the restriction "${named[2]}", ` +
+      `and a skill is not loaded without its restrictions`)] };
   const lines: string[] = [];
   if (f.broken !== undefined)
     lines.push(
-      `The skill in ${visible(folder)} has frontmatter that is not valid YAML, so it loads with no settings. The YAML reader said: ${visible(f.broken)}.`,
+      `The skill in ${visible(folder)} has frontmatter that is not valid YAML, so it loads with no settings. ` +
+        `The YAML reader said: ${visible(f.broken)}.`,
     );
-  if (f.notFields) lines.push(`The skill in ${visible(folder)} has frontmatter that is not a set of fields, so it loads with no settings.`);
-  for (const i of f.ignored) lines.push(`The skill in ${visible(folder)}: its "${i.field}" field is not ${i.want}, so it is not used.`);
+  if (f.notFields) lines.push(`The skill in ${visible(folder)} has frontmatter that is not a set of fields, ` +
+    `so it loads with no settings.`);
+  for (const i of f.ignored)
+    lines.push(`The skill in ${visible(folder)}: its "${i.field}" field is not ${i.want}, so it is not used.`);
   const { name: _, ...fields } = f.fields;
   const skill: Skill = {
     name,
@@ -100,7 +111,8 @@ export function skillFrom(text: string, folder: string, source: Source): Loaded 
   return { skill, lines };
 }
 
-// Every skill in the skills folder `dir`, in its folders' name order. A plain file there is passed over; a folder with no
+// Every skill in the skills folder `dir`, in its folders' name order.
+// A plain file there is passed over; a folder with no
 // SKILL.md, or one that cannot be read, and a link, are skipped with one line each.
 export async function readPlace(dir: string, source: Source): Promise<{ skills: Skill[]; lines: string[] }> {
   const out = { skills: [] as Skill[], lines: [] as string[] };

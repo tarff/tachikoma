@@ -348,7 +348,8 @@ export interface SessionOptions {
   // time limit of the add that stores it, the caller's, as record_lesson's is (step 23). The lead's alone.
   lessonAsk?: { memory: Pick<Memory, "on" | "lesson">; room: string; timeout: number };
   // Tools taken away for the session's whole run, by their Tachikoma names (release 10 plan, step 11): a fork skill's
-  // subagent's, its skill's `disallowed-tools` (step 17). None are offered, its MCP tools included, and a call to one is
+  // subagent's, its skill's `disallowed-tools` (step 17).
+  // None are offered, its MCP tools included, and a call to one is
   // refused, as with a skill's tools taken away for a turn (takeAway).
   takenAway?: readonly string[];
   // The `skill` tool's list of skills (release 10 plan, step 12; Q6 (a)): the tool's spec for one request, its list cut
@@ -472,9 +473,11 @@ export class Session {
   // (release 8c plan, choices 9 and 37).
   #offered: Offered[] = [];
   #search: Tool | undefined;
-  // The tools a skill's `disallowed-tools` take away until the turn ends, by their Tachikoma names (release 10 plan, step
+  // The tools a skill's `disallowed-tools` take away until the turn ends,
+  // by their Tachikoma names (release 10 plan, step
   // 11): those handed in, waiting for the next request to be put together, and those in force since, which that request
-  // and every later one in the turn neither offer nor run. So every call of the reply that ran the skill runs untouched.
+  // and every later one in the turn neither offer nor run.
+  // So every call of the reply that ran the skill runs untouched.
   readonly #awayNext = new Set<string>();
   readonly #away = new Set<string>();
   // The `skill` tool's spec the request being made, or last made, offers, its list taken once for it, so its fit check,
@@ -1885,14 +1888,16 @@ export class Session {
     if (this.#turnFollows) this.#turnModel?.setEffort?.(effort);
   }
 
-  // A skill's `disallowed-tools`, by their Tachikoma names, taken away from the next request of this turn on (release 10
+  // A skill's `disallowed-tools`, by their Tachikoma names,
+  // taken away from the next request of this turn on (release 10
   // plan, step 11; skills/disallowed.ts turns the skill's names into these).
   takeAway(names: readonly string[]): void {
     for (const name of names) this.#awayNext.add(name);
   }
 
   // Whether a tool is taken away, and for how long: for the session's whole run, or for the turn by a skill (release 10
-  // plan, step 11). A name ending in `*` takes every tool whose name starts with the part before it (the user's choice at
+  // plan, step 11).
+  // A name ending in `*` takes every tool whose name starts with the part before it (the user's choice at
   // step 11's review).
   #gone(name: string): "session" | "turn" | undefined {
     const takes = (taken: Iterable<string>) => {
@@ -1903,7 +1908,8 @@ export class Session {
     return takes(this.#away) ? "turn" : undefined;
   }
 
-  // A turn's tools taken away end with it, as Claude Code's restriction clears at the next message (release 10 plan, step
+  // A turn's tools taken away end with it,
+  // as Claude Code's restriction clears at the next message (release 10 plan, step
   // 11; the before-build checks, section B).
   #dropTakenAway(): void {
     this.#awayNext.clear();
@@ -1911,7 +1917,8 @@ export class Session {
   }
 
   // A call's tool: Tachikoma's own first, then the request's tool_search, then the MCP tool the request offered under that
-  // name, so the call runs on the tool the model was shown (release 8c plan, choice 9; design, finding 4). One taken away
+  // name, so the call runs on the tool the model was shown (release 8c plan, choice 9; design, finding 4).
+  // One taken away
   // is none (release 10 plan, step 11).
   #tool(name: string): Tool | undefined {
     if (this.#gone(name)) return undefined;
@@ -2159,11 +2166,14 @@ export class Session {
       called.error = message; // the plain error, for the lesson ask (8d plan, step 26)
       return [result(call, message, true), "failed"];
     };
-    // A tool taken away is refused in words of its own, as a refusal, not an error (release 10 plan, step 11's review: the
+    // A tool taken away is refused in words of its own, as a refusal, not an error
+    // (release 10 plan, step 11's review: the
     // user's wording for the turn's).
     const gone = this.#gone(call.name);
     if (gone) {
-      const text = gone === "turn" ? `Tool ${call.name} is not available for the rest of this turn.` : `Tool ${call.name} is not available in this session.`;
+      const text = gone === "turn"
+        ? `Tool ${call.name} is not available for the rest of this turn.`
+        : `Tool ${call.name} is not available in this session.`;
       return [result(call, text, true), "declined"];
     }
     const tool = this.#tool(call.name);

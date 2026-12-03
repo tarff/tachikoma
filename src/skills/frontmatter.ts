@@ -45,7 +45,9 @@ const WORDS = "text or a list of text";
 
 // A list given as text: split by `split`, or a list of text kept as it is; anything else is the wrong kind.
 const words = (value: unknown, split: (text: string) => string[]): string[] | undefined =>
-  typeof value === "string" ? split(value) : Array.isArray(value) && value.every((v) => typeof v === "string") ? value : undefined;
+  typeof value === "string"
+    ? split(value)
+    : Array.isArray(value) && value.every((v) => typeof v === "string") ? value : undefined;
 const bySpaces = (text: string) => text.split(/\s+/).filter(Boolean);
 const byCommas = (text: string) =>
   text
@@ -64,7 +66,8 @@ const FIELDS: [string, keyof Fields, string, (v: unknown) => unknown][] = [
   ["description", "description", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["when_to_use", "whenToUse", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["arguments", "arguments", WORDS, (v) => words(v, bySpaces)],
-  ["argument-hint", "argumentHint", TEXT, (v) => (typeof v === "string" ? v : words(v, () => [])?.map((w) => `[${w}]`).join(" "))],
+  ["argument-hint", "argumentHint", TEXT,
+    (v) => (typeof v === "string" ? v : words(v, () => [])?.map((w) => `[${w}]`).join(" "))],
   ["disable-model-invocation", "disableModelInvocation", FLAG, flag],
   ["user-invocable", "userInvocable", FLAG, flag],
   ["disallowed-tools", "disallowedTools", WORDS, (v) => words(v, byTools)],

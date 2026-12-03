@@ -2501,7 +2501,11 @@ describe("networkNoted's start", () => {
   // Release 10 plan, step 10: a skill's command line keeps the shell it asks for.
   it("passes the shell a command is started in on to the box", async () => {
     const shells: unknown[] = [];
-    const box: Executor = { ...inner({ code: 0, signal: null, stdout: "", stderr: "" }, ""), start: (_c, _w, shell) => (shells.push(shell), inner({ code: 0, signal: null, stdout: "", stderr: "" }, "").start("", "")) };
+    const box: Executor = {
+      ...inner({ code: 0, signal: null, stdout: "", stderr: "" }, ""),
+      start: (_c, _w, shell) =>
+        (shells.push(shell), inner({ code: 0, signal: null, stdout: "", stderr: "" }, "").start("", "")),
+    };
     await networkNoted(box).start("ls", "/work", "bash").done;
     expect(shells).toEqual(["bash"]);
   });

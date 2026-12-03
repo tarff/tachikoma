@@ -14,7 +14,8 @@ const idOf = async (p: string) => {
 
 // Every entry under a folder, as paths from it, links listed and not entered.
 const everything = async (dir: string) =>
-  (await readdir(dir, { recursive: true, withFileTypes: true })).map((e) => path.relative(dir, path.join(e.parentPath, e.name))).sort();
+  (await readdir(dir, { recursive: true, withFileTypes: true }))
+    .map((e) => path.relative(dir, path.join(e.parentPath, e.name))).sort();
 
 async function tree() {
   const root = tempDir("tachi-walk-");
@@ -45,7 +46,9 @@ describe("walk", () => {
 
   it("gives the start alone for an empty path", async () => {
     const root = await tree();
-    expect(await walk(root, "")).toEqual({ passed: [{ path: root, id: await idOf(root) }], at: root, entry: "folder", rest: [] });
+    expect(await walk(root, "")).toEqual({
+      passed: [{ path: root, id: await idOf(root) }], at: root, entry: "folder", rest: [],
+    });
   });
 
   it("names the first part that is not there, and the parts after it", async () => {
@@ -85,12 +88,16 @@ describe("walk", () => {
 
   it("stops at a file on the way", async () => {
     const root = await tree();
-    expect(await walk(root, "a/b/SKILL.md/more")).toMatchObject({ at: path.join(root, "a", "b", "SKILL.md"), entry: "file", rest: ["more"] });
+    expect(await walk(root, "a/b/SKILL.md/more")).toMatchObject({
+      at: path.join(root, "a", "b", "SKILL.md"), entry: "file", rest: ["more"],
+    });
   });
 
   it("never goes up", async () => {
     const root = await tree();
-    expect(await walk(path.join(root, "a"), "../elsewhere")).toMatchObject({ at: path.join(root, "a", ".."), entry: "other", rest: ["elsewhere"] });
+    expect(await walk(path.join(root, "a"), "../elsewhere")).toMatchObject({
+      at: path.join(root, "a", ".."), entry: "other", rest: ["elsewhere"],
+    });
   });
 
   // On a file system that ignores letter case (Windows, macOS by default), a part in another case is the listed entry,
@@ -109,7 +116,8 @@ describe("walk", () => {
     expect(w.passed.map((p) => p.path)).toEqual([root, path.join(root, "Skills"), path.join(root, "Skills", "One")]);
   });
 
-  it("reports a junction whose listed name differs only in letter case, named as listed, and does not go into it", async () => {
+  it("reports a junction whose listed name differs only in letter case, named as listed, and does not go into " +
+    "it", async () => {
     const root = await tree();
     await writeFile(path.join(root, "elsewhere", "SKILL.md"), "far");
     await symlink(path.join(root, "elsewhere"), path.join(root, "a", "J"), "junction");
@@ -123,7 +131,9 @@ describe("walk", () => {
     const root = await tree();
     await symlink(path.join(root, "elsewhere"), path.join(root, "a", "j"), "junction");
     const before = await everything(root);
-    for (const p of ["a/b/SKILL.md", "a/x/y/SKILL.md", "a/j/SKILL.md", "A/J/skill.md", "new/skills", "a/b/SKILL.md/more", ""]) await walk(root, p);
+    for (const p of [
+      "a/b/SKILL.md", "a/x/y/SKILL.md", "a/j/SKILL.md", "A/J/skill.md", "new/skills", "a/b/SKILL.md/more", "",
+    ]) await walk(root, p);
     expect(await everything(root)).toEqual(before);
   });
 });
