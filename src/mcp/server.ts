@@ -70,6 +70,10 @@ export type CheckedFetch = (refused: (err: SiteRefused) => void) => FetchLike;
 // dropped by a stop, or overtaken.
 export type Refresh = { is: "ready" } | { is: "failed"; reason: string; helper: boolean } | { is: "dropped" };
 
+// Why a connection's resources or prompts could not be listed, each kept until a later list of the same kind works
+// (the cleanup design, "Failed resource and prompt lists"): the error's own words, not yet escaped.
+export type Unlisted = { resources?: string; prompts?: string };
+
 // Claude Code's MCP_TIMEOUT: a server has 30 s to connect and send its first list (choice 1; "Numbers in this plan").
 const START_MS = 30_000;
 // A remote server's single request, unless the entry's timeout is longer (Claude Code's MCP page; "Numbers in this plan").
@@ -161,6 +165,7 @@ interface Conn {
   // Its resources and prompts (Task 13), empty until they answer, and `listed` once both have answered or failed.
   resources: Resource[];
   prompts: Prompt[];
+  unlisted: Unlisted; // each list's failure, if its latest failed (#listed)
   listed: Promise<void>;
   // A remote one's (8c-2a plan, Task 10): whether it signs in (decision 16), whether a helper gave its headers, and the
   // redirect its fetch refused, if one did (connectionFetch).
@@ -271,6 +276,10 @@ export class Server {
   }
   get listed(): Promise<void> {
     return this.#conn?.listed ?? Promise.resolve();
+  }
+  // Why its resources or prompts could not be listed, only while it is ready, for /mcp (the cleanup design).
+  get unlisted(): Unlisted {
+    return this.#state.is === "ready" ? (this.#conn?.unlisted ?? {}) : {};
   }
 
   // The refresh running, for a call to wait for (tools.ts; decision 20); a dropped one until it ends (decision 21).
@@ -478,7 +487,8 @@ export class Server {
   #newConn(prepared: Prepared): Conn | string {
     const conn: Conn = {
       transport: undefined as unknown as Transport, client: undefined as unknown as Client, ready: false,
-      resources: [], prompts: [], listed: Promise.resolve(), signs: prepared.signs, helped: prepared.helped, sent: 0,
+      resources: [], prompts: [], unlisted: {}, listed: Promise.resolve(), signs: prepared.signs,
+      helped: prepared.helped, sent: 0,
     };
     const made = this.#transport(prepared, conn);
     if (typeof made === "string") return made;
@@ -491,22 +501,18 @@ export class Server {
   // A new connection connected and its tools listed within the start's limit, for a start and a refresh alike.
   // The library's own limit on each request is passed too, so neither falls back to its 60 s. Its resources and
   // prompts (Task 13) are asked for beside its tools, only of a server that offers them, as the library would otherwise
-  // print that it does not onto the window; the start never waits for them, and one that fails stays empty, as the
-  // tools still work. Each fills in when it answers, under the library's own limit, and is taken by a refresh's new
-  // connection before it is the server's (Task 11).
+  // print that it does not onto the window; the start never waits for them, and one that fails stays empty, its failure
+  // kept, as the tools still work (#listed). Each fills in when it answers, under the library's own limit, and is taken
+  // by a refresh's new connection before it is the server's (Task 11).
   async #open(conn: Conn): Promise<Opened> {
     const work = (async () => {
       await conn.client.connect(conn.transport, { timeout: this.#startMs });
       const offers = conn.client.getServerCapabilities();
-      const list = <T>(asked: Promise<T[]>, take: (items: T[]) => void) =>
-        asked.then((items) => {
-          if (conn.closed) return;
-          take(items);
-          if (conn === this.#conn && conn.ready) this.#onChange();
-        }, () => {});
+      const list = <K extends "resources" | "prompts">(kind: K, asked: Promise<Conn[K]>) =>
+        asked.then((items) => this.#listed(conn, kind, { items }), (err) => this.#listed(conn, kind, { err }));
       conn.listed = Promise.all([
-        offers?.resources && list(conn.client.listResources().then((r) => r.resources), (r) => (conn.resources = r)),
-        offers?.prompts && list(conn.client.listPrompts().then((r) => r.prompts), (p) => (conn.prompts = p)),
+        offers?.resources && list("resources", conn.client.listResources().then((r) => r.resources)),
+        offers?.prompts && list("prompts", conn.client.listPrompts().then((r) => r.prompts)),
       ]).then(() => {});
       return (await conn.client.listTools(undefined, { timeout: this.#startMs })).tools;
     })();
@@ -716,16 +722,14 @@ export class Server {
           // Read again when the server says they changed, so `@` and the `/` menu show them (Task 13).
           resources: {
             onChanged: (err, resources) => {
-              if (err || !resources || conn !== this.#conn || !conn.ready || conn.closed) return;
-              conn.resources = resources;
-              this.#onChange();
+              if (err) this.#listed(conn, "resources", { err });
+              else if (resources) this.#listed(conn, "resources", { items: resources });
             },
           },
           prompts: {
             onChanged: (err, prompts) => {
-              if (err || !prompts || conn !== this.#conn || !conn.ready || conn.closed) return;
-              conn.prompts = prompts;
-              this.#onChange();
+              if (err) this.#listed(conn, "prompts", { err });
+              else if (prompts) this.#listed(conn, "prompts", { items: prompts });
             },
           },
         },
@@ -766,6 +770,24 @@ export class Server {
       else if (!conn.local && isDrop(err)) this.#dropped(conn, () => remoteReason(this.#address(), err));
     };
     return client;
+  }
+
+  // A connection's list of resources or prompts, answered or failed, at its start or when the server says it changed
+  // (the cleanup design, "Failed resource and prompt lists" and "A refusal that comes after ready"). It is kept on that
+  // connection whether or not it is the server's yet, so a refresh's new connection brings its own; nothing is kept
+  // for one closed, dropped or retired. A refusal of its checked fetch fails a ready one as at any other time, and one
+  // not yet ready at the check before it would be (#connect, #reopen). Any other failure leaves the list as it was,
+  // until a later list of the same kind works. The window is told only of the server's ready connection.
+  #listed<K extends "resources" | "prompts">(conn: Conn, kind: K, got: { items: Conn[K] } | { err: unknown }): void {
+    if (conn.closed || conn.retiring) return;
+    if ("err" in got) {
+      if (conn.refused) return void this.#refusedOn(conn, conn.refused);
+      conn.unlisted[kind] = errorText(got.err);
+    } else {
+      conn[kind] = got.items;
+      delete conn.unlisted[kind];
+    }
+    if (conn === this.#conn && conn.ready) this.#onChange();
   }
 
   // A ready connection whose checked fetch refused (8c-2b plan, Step 9; decision 13a; the step's code review): every
