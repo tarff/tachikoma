@@ -48,28 +48,94 @@ export type Expanded = { text: string; notes: string[] } | { refused: string; no
 type Piece = { text: string } | { command: string };
 
 // `!` at the start of a line or after whitespace, then a command in single backticks on that line (item 16).
-const INLINE = /(?<=^|\s)!`([^`\r\n]+)`/gm;
-// A line that is ```!, the command's lines, and a line that is ```: one command (the user's answer 16).
-const BLOCK = /^```![^\S\r\n]*\r?\n([^]*?)\r?\n```[^\S\r\n]*$/gm;
+const INLINE = /(?<=^|\s)!`([^`\r\n]+)`/my;
+// A line that is ```!, the command's lines, and a line that is ```: one command (the user's answer 16). A ```! line
+// with no such line after it opens an ordinary fence.
+const BANG_OPEN = /^```![^\S\r\n]*$/;
+const BANG_CLOSE = /^```[^\S\r\n]*$/;
+// An ordinary fenced code block's opening line, as CommonMark has it: up to three spaces, then three or more backticks
+// with no backtick after them on the line, or three or more tildes. It ends at a line of at least as many of the same
+// character, up to three spaces before them and only blanks after, or, never closed, at the end of the text.
+const FENCE_OPEN = /^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$/;
+// A blank line, which ends a paragraph and so any code span in it.
+const BLANK = /\n[^\S\n]*\n/g;
 
-// The skill's text cut into plain text and commands, in order.
+// Where the code span opened by a run of `n` backticks ending at `from` closes, as CommonMark has it: just after the
+// next run of exactly `n` backticks in the same paragraph; undefined when there is none, the run then plain text.
+function spanEnd(text: string, from: number, n: number): number | undefined {
+  BLANK.lastIndex = from;
+  const limit = BLANK.exec(text)?.index ?? text.length;
+  const runs = /`+/g;
+  runs.lastIndex = from;
+  for (let m = runs.exec(text); m && m.index < limit; m = runs.exec(text)) if (m[0].length === n) return m.index + n;
+  return undefined;
+}
+
+// The skill's text cut into plain text and commands, in order. Ordinary fenced code blocks and code spans are text,
+// so an example in them is never run (Codex's second final review, the user's choice); a bare `` !`command` `` is
+// `!` and a code span of one backtick, which runs.
 function pieces(source: string): Piece[] {
   const out: Piece[] = [];
-  const inline = (text: string) => {
-    let at = 0;
-    for (const m of text.matchAll(INLINE)) {
-      out.push({ text: text.slice(at, m.index) }, { command: m[1]! });
-      at = m.index + m[0].length;
-    }
-    out.push({ text: text.slice(at) });
+  const text = (t: string) => {
+    const last = out.at(-1);
+    if (last && "text" in last) last.text += t;
+    else if (t) out.push({ text: t });
   };
-  let at = 0;
-  for (const m of source.matchAll(BLOCK)) {
-    inline(source.slice(at, m.index));
-    out.push({ command: m[1]!.replace(/\r\n/g, "\n") });
-    at = m.index + m[0].length;
+  // A stretch of text outside fences: each backtick run, left to right, is a marker's, a code span's start, or text.
+  // A backtick after an odd number of backslashes is an escaped one, which opens nothing.
+  const prose = (t: string) => {
+    let at = 0;
+    let i = 0;
+    for (let tick = t.indexOf("`", i); tick !== -1; tick = t.indexOf("`", i)) {
+      let end = tick;
+      while (t[end] === "`") end++;
+      let slashes = 0;
+      while (t[tick - 1 - slashes] === "\\") slashes++;
+      const start = slashes % 2 === 1 ? tick + 1 : tick;
+      if (start === tick && end - tick === 1 && t[tick - 1] === "!") {
+        INLINE.lastIndex = tick - 1;
+        const m = INLINE.exec(t);
+        if (m) {
+          text(t.slice(at, tick - 1));
+          out.push({ command: m[1]! });
+          at = i = tick - 1 + m[0].length;
+          continue;
+        }
+      }
+      i = end > start ? (spanEnd(t, end, end - start) ?? end) : end;
+    }
+    text(t.slice(at));
+  };
+  const lines = source.split(/(?<=\n)/);
+  const bare = (line: string) => line.replace(/\r?\n$/, "");
+  let stretch = "";
+  for (let i = 0; i < lines.length; ) {
+    const line = bare(lines[i]!);
+    const close = BANG_OPEN.test(line) ? lines.findIndex((l, j) => j > i + 1 && BANG_CLOSE.test(bare(l))) : -1;
+    if (close !== -1) {
+      prose(stretch);
+      out.push({ command: lines.slice(i + 1, close).join("").replace(/\r?\n$/, "").replace(/\r\n/g, "\n") });
+      // The closing line's line break stays text, after the command's output.
+      stretch = lines[close]!.slice(bare(lines[close]!).length);
+      i = close + 1;
+      continue;
+    }
+    const fence = FENCE_OPEN.exec(line);
+    if (fence) {
+      const mark = fence[1] ?? fence[2]!;
+      const closing = new RegExp(`^ {0,3}${mark[0]}{${mark.length},}[ \\t]*$`);
+      const end = lines.findIndex((l, j) => j > i && closing.test(bare(l)));
+      const last = end === -1 ? lines.length - 1 : end;
+      prose(stretch);
+      stretch = "";
+      text(lines.slice(i, last + 1).join(""));
+      i = last + 1;
+      continue;
+    }
+    stretch += lines[i];
+    i++;
   }
-  inline(source.slice(at));
+  prose(stretch);
   return out;
 }
 

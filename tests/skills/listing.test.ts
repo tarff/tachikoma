@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { ENTRY_LIMIT, type ListingInput, listing } from "../../src/skills/listing.js";
+import { clean, ENTRY_LIMIT, type ListingInput, listing } from "../../src/skills/listing.js";
 import { Registry } from "../../src/skills/registry.js";
 import { tempDir } from "../helpers.js";
 
@@ -136,5 +136,29 @@ describe("listing", () => {
     const two = listing({ ...base(r), window, uses: new Map([["a", 0], ["b", 1]]) });
     expect(one).toEqual(two);
     expect(one.text).toBe("- a\n- b: second\n- c");
+  });
+});
+
+// Codex's second final review: the cleaning is one pass over each run of blanks and control characters, its result
+// the same as the one regular expression it replaced, which retried from every blank of a long run with no control
+// character in it.
+describe("clean", () => {
+  const before = (text: string) =>
+    text.replace(/[\s\p{Cc}]*\p{Cc}[\s\p{Cc}]*/gu, (run) => (/[\s\u0085]/u.test(run) ? " " : "")).trim();
+
+  it("cleans every text as the regular expression it replaced did", () => {
+    const texts = [
+      "", "plain words", "  padded  ", "a\u0007b", "a \u0007 b", "a\u0007\u0008b", "a\n\u0007b", "a\u0085b",
+      "a\u0007\u0085\u0007b", "tab\there", "line\r\nbreak", "\u0000start", "end\u001f", "\u2028a\u0007\u2029b",
+      "a\u00a0\u0007b", "\t\t\u0001\t", "many   blanks   and\u0007 one", "\u0085", "x\u007fy", "a \u0080 b\u009f",
+    ];
+    for (const text of texts) expect(clean(text), JSON.stringify(text)).toBe(before(text));
+  });
+
+  it("cleans a 40,000-blank run at once", () => {
+    const text = `a${" ".repeat(40_000)}b`;
+    const start = performance.now();
+    expect(clean(text)).toBe(text);
+    expect(performance.now() - start).toBeLessThan(100);
   });
 });

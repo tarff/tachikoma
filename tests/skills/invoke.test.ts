@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { PermissionGate } from "../../src/core/permissions.js";
 import type { Result, SubagentTask, Tasks } from "../../src/core/tasks.js";
 import type { Provider } from "../../src/core/types.js";
+import type { Effort } from "../../src/providers/anthropic.js";
 import type { ExecResult, Executor } from "../../src/exec/executor.js";
 import { combine } from "../../src/hooks/answer.js";
 import type { Hooks } from "../../src/hooks/hooks.js";
@@ -294,5 +295,51 @@ describe("invoke, a fork skill", () => {
     const start = f.fork.tasks.start;
     f.fork.tasks.start = (task, opts) => (stop.abort(), start(task, opts));
     await expect(invoke({ ...s.i, fork: f.fork, signal: stop.signal })).rejects.toThrow("Cancelled");
+  });
+});
+
+// Codex's second final review, the user's choice: ${CLAUDE_EFFORT} is the effort the skill's request really runs at:
+// the skill's own when it names one, else the lead's, and for a fork skill left on its worker, the worker's.
+describe("invoke, ${CLAUDE_EFFORT}", () => {
+  // A stand-in model with the id given, holding an effort as Anthropic's does (as models.test.ts's).
+  class Model extends FakeProvider {
+    effort: Effort | undefined;
+    constructor(id: string, effort?: Effort) {
+      super("", []);
+      (this as { id: string }).id = id;
+      this.effort = effort;
+    }
+    setEffort(effort: Effort | undefined): void {
+      this.effort = effort;
+    }
+  }
+  const OPUS = "anthropic:claude-opus-5-5";
+  const text = (front: string) => `---\nname: deploy\ndescription: Deploys\n${front}---\nAt \${CLAUDE_EFFORT}.\n`;
+  const models = { lead: new Model(OPUS, "low"), make: (spec: string) => new Model(spec) };
+
+  it("fills in the skill's own effort for the turn it runs, else the lead's", async () => {
+    const own = setup(skillOf(text("effort: high\n")));
+    const r = await invoke({ ...own.i, args: "", effort: "low", invokedBy: "user", models });
+    expect("text" in r && r.text).toBe(`${FOLDER}At high.\n`);
+    const none = setup(skillOf(text("")));
+    expect(await invoke({ ...none.i, args: "", effort: "low", invokedBy: "user", models })).toMatchObject({
+      text: `${FOLDER}At low.\n`,
+    });
+  });
+
+  it("fills in a fork skill's subagent's effort: the skill's own, else its worker's", async () => {
+    for (const [front, want] of [["effort: high\n", "high"], ["", "medium"]] as const) {
+      const s = setup(skillOf(text(`context: fork\nbackground: false\n${front}`)));
+      const tasks: Invoking["fork"] = {
+        wait: true,
+        tasks: {
+          worker: new Model(OPUS, "medium"),
+          start: (task) => ({ id: "t1", background: false, done: Promise.resolve({ state: "done", text: task }) }) as
+            SubagentTask,
+        },
+      };
+      const r = await invoke({ ...s.i, args: "", effort: "low", invokedBy: "user", models, fork: tasks });
+      expect("text" in r && r.text, front).toBe(`${FOLDER}At ${want}.\n`);
+    }
   });
 });

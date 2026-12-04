@@ -104,17 +104,25 @@ const firstLine = (text: string) => clean(text.split(/\r?\n/)[0]!);
 // menu, as building the offers reads every server's lists. The skills the user may type come between the two, each as
 // the built-ins are: `/name` and the first line of its argument-hint, if any, as its label; the first line of its
 // description as its note, cleaned as the model's list cleans it, then escaped (release 10 plan, step 15 and its
+// review). `find`: the registry's lookup of a typed spelling (Registry.find); a server's prompt whose command it gives
+// a skill listed here for is left out, as typing it runs the skill (queue.ts, typable; Q4 (a); Codex's second final
 // review).
 export function commandMenu(
   text: string,
   cursor: number,
   prompts: () => Offers["prompts"] = () => [],
   skills: () => { name: string; description: string; hint?: string }[] = () => [],
+  find: (spelling: string) => { name: string } | undefined = () => undefined,
 ): Menu | null {
   if (cursor !== text.length || !/^\/\S*$/.test(text)) return null;
   const typed = text.toLowerCase();
   const entries: Entry[] = COMMANDS.filter((c) => c.run.startsWith(typed)).map((c) => ({ label: c.label, note: c.note, fill: `${c.run.split(" ")[0]} `, run: c.run }));
-  for (const s of skills()) {
+  const listed = skills();
+  const taken = (command: string) => {
+    const s = find(command.slice(1));
+    return s !== undefined && listed.some((l) => l.name === s.name);
+  };
+  for (const s of listed) {
     const command = `/${s.name}`;
     if (!command.toLowerCase().startsWith(typed)) continue;
     const hint = s.hint === undefined ? "" : firstLine(s.hint);
@@ -123,7 +131,7 @@ export function commandMenu(
     entries.push({ label, ...(note && { note }), fill: `${command} `, run: command });
   }
   for (const p of prompts()) {
-    if (!p.command.toLowerCase().startsWith(typed)) continue;
+    if (!p.command.toLowerCase().startsWith(typed) || taken(p.command)) continue;
     const note = p.prompt.description?.split(/\r?\n/)[0];
     entries.push({ label: p.command, ...(note && { note: visible(note) }), fill: `${p.command} `, run: p.command });
   }

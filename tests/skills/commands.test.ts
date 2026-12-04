@@ -139,6 +139,40 @@ describe("expand", () => {
     expect(s.log).toEqual([]);
   });
 
+  // Codex's second final review, the user's choice: an example in an ordinary fenced code block (``` or ~~~, not the
+  // ```! kind) or in a code span is text, never asked about or run; a fence never closed runs to the end of the text,
+  // as in CommonMark. A bare !`command` in the text and a ```! block still run.
+  it("leaves a marker in an ordinary fenced code block, a ```! line in one included, as text, asking " +
+    "nothing", async () => {
+    const fenced = "```md\n!`echo x`\n```!\necho y\n```\n~~~~\n!`echo z`\n~~~\n~~~~~\n  ```\n!`echo w`\n" +
+      "   ```  \n";
+    const s = setup(
+      `Before !\`first\`\n${fenced}After !\`last\`\n\`\`\`!\nnode --version\n\`\`\`\nOpen:\n~~~\n!\`echo v\`\n`);
+    expect(await expand(s.e)).toEqual({
+      text: `Before out of first\n${fenced}After out of last\nout of node --version\nOpen:\n~~~\n!\`echo v\`\n`,
+      notes: [],
+    });
+    expect(s.log.filter((l) => l.startsWith("ask "))).toEqual([
+      "ask run for /demo: first", "ask run for /demo: last", "ask run for /demo: node --version",
+    ]);
+  });
+
+  it("leaves a marker in a code span as text, the span closed by a run of as many backticks", async () => {
+    const spans = "Write ``!`echo x` `` or ```!`echo y` `` ``` or `a !`echo z` b`; ";
+    const s = setup(`${spans}then !\`first\`, and \\\` is no span: !\`second\``);
+    expect(await expand(s.e)).toEqual({
+      text: `${spans}then out of first, and \\\` is no span: out of second`,
+      notes: [],
+    });
+    expect(s.log.filter((l) => l.startsWith("ask ")))
+      .toEqual(["ask run for /demo: first", "ask run for /demo: second"]);
+  });
+
+  it("ends a code span with no closing run at a blank line, so a marker after it still runs", async () => {
+    const s = setup("An open `` span\n\n!`first`");
+    expect(await expand(s.e)).toEqual({ text: "An open `` span\n\nout of first", notes: [] });
+  });
+
   it("fills the arguments into the text and each command apart, and asks about the command as it will " +
     "run", async () => {
     const s = setup("Fix $0:\n!`grep -n $0 src`", { more: { args: "bug" } });

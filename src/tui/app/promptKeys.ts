@@ -184,7 +184,9 @@ export const promptKeys = (ui: UI, fns: Fns) => {
     const got = () => (served ??= offers(ui.mcp?.servers));
     // The skills the user may type, between the commands and the servers' prompts (release 10 plan, step 15).
     const skills = () => ui.skills?.menu() ?? [];
-    return commandMenu(e.text, e.cursor, () => got().prompts, skills)
+    // A server's prompt a skill takes is left out, by the lookup typing it uses (queue.ts, typable).
+    const find = (spelling: string) => ui.skills?.find(spelling);
+    return commandMenu(e.text, e.cursor, () => got().prompts, skills, find)
       ?? pathMenu(e.text, e.cursor, fns.list, () => got().resources);
   };
   const list = (folder: string) => {

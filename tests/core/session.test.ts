@@ -9319,6 +9319,17 @@ describe("Session, using-superpowers at session start", { timeout: 15_000 }, () 
     expect(start?.()).toBe(wrapped("My rules for $ARGUMENTS in ${CLAUDE_SKILL_DIR}.\n!`echo hi`"));
   });
 
+  // Codex's second final review, the user's choice: a user's own using-superpowers marked
+  // `disable-model-invocation: true` is the user's to type, so nothing is given at start, nor after /clear or
+  // shortening, which ask for the text again; it is still there to type.
+  it("gives nothing when the user's own using-superpowers is for the user only, and it stays typable", async () => {
+    const own = "---\nname: using-superpowers\ndescription: Mine.\ndisable-model-invocation: true\n---\n\nMy rules.\n";
+    const registry = await registryWith(own);
+    const start = sessionStart({ superpowers: true, registry, ...linux });
+    expect([start?.(), start?.()]).toEqual([undefined, undefined]);
+    expect(registry.find("using-superpowers")?.body).toBe("\nMy rules.\n");
+  });
+
   it("is not given when the superpowers setting is false", async () => {
     expect(sessionStart({ superpowers: false, registry: await registryWith(), ...linux })).toBeUndefined();
   });

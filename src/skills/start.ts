@@ -32,12 +32,14 @@ export interface Starting {
 const blankEnds = (text: string) => text.replace(/^(\r?\n)+|(\r?\n)+$/g, "");
 
 // The text as it is each time it is given, the registry's using-superpowers then (a user's own replaces the built-in);
-// none when the setting is false, or when no using-superpowers is listed.
+// none when the setting is false, or when no using-superpowers is listed, or when the one listed is for the user only
+// (`disable-model-invocation: true`), read from the registry's skill, not its text (Codex's second final review, the
+// user's choice): still the user's to type.
 export function sessionStart(s: Starting): (() => string | undefined) | undefined {
   if (s.superpowers === false) return undefined;
   return () => {
     const skill = s.registry.lookup(USING);
-    if (!skill) return undefined;
+    if (!skill || skill.disableModelInvocation) return undefined;
     const map = blankEnds(readFileSync(MAP, "utf8"));
     const parts = ["<EXTREMELY_IMPORTANT>\nYou have superpowers.", BOLD, blankEnds(skill.body), map];
     const bash = s.platform === "win32" && s.where === "host" ? s.gitBash() : null;

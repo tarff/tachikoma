@@ -5,7 +5,7 @@ import type { Provider } from "../core/types.js";
 import { type Expanded, type Expanding, expand } from "./commands.js";
 import { toolsTaken } from "./disallowed.js";
 import type { Skill } from "./load.js";
-import { type Choosing, turnModel } from "./models.js";
+import { type Chosen, type Choosing, turnModel } from "./models.js";
 
 // The one path every way of running a skill takes (release 10 plan, step 12): the `skill` tool, a typed `/name` (step
 // 15) and -p (step 18). It fills the skill's text and runs its commands (commands.ts), and holds no window state: what
@@ -46,7 +46,7 @@ export async function invoke(i: Invoking): Promise<Invoked> {
     ? await turnModel({ ...i.models, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal })
     : { notes: [] };
   if (!chosen) throw new Error("Cancelled"); // as a stop while a command runs (commands.ts)
-  const r = await expanded(i);
+  const r = await expanded({ ...i, effort: effortOf(chosen, i.effort) });
   if ("refused" in r) {
     const notes = [...chosen.notes, ...(r.notes ?? [])];
     return { ...r, ...(notes.length && { notes }) };
@@ -56,6 +56,11 @@ export async function invoke(i: Invoking): Promise<Invoked> {
   const model = chosen.model && { model: chosen.model, ...follows };
   return { text: r.text, taken: taken.names, notes: [...chosen.notes, ...r.notes, ...taken.lines], ...model };
 }
+
+// The effort `${CLAUDE_EFFORT}` is filled in with: the one the skill's request really runs at, its model's when one is
+// chosen for it (the skill's own effort, or the effort in force that models.ts gave it), else `otherwise`, the lead's
+// for an inline skill and the worker's for a fork skill's subagent (Codex's second final review, the user's choice).
+const effortOf = (chosen: Chosen, otherwise: string) => (chosen.model ? (chosen.model.effort ?? "") : otherwise);
 
 // The skill's filled text (commands.ts), after one line naming the skill's folder on the host and a blank line, as
 // Claude Code begins a skill's text, so the model can run the skill's scripts by their full paths (step 19b, the
@@ -80,7 +85,7 @@ async function forked(i: Invoking): Promise<Invoked> {
     ? await turnModel({ ...choosing, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal, fork: true })
     : { notes: [] };
   if (!chosen) throw new Error("Cancelled");
-  const r = await expanded(i);
+  const r = await expanded({ ...i, effort: effortOf(chosen, tasks.worker.effort ?? "") });
   if ("refused" in r) {
     const notes = [...chosen.notes, ...(r.notes ?? [])];
     return { ...r, ...(notes.length && { notes }) };

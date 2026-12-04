@@ -145,6 +145,23 @@ describe("commandMenu", () => {
     expect(labels(commandMenu("/o", 2, prompts, skills))).toEqual(["/Odd xy"]);
     expect(commandMenu("/b x", 4, prompts, skills)).toBeNull();
   });
+
+  // Codex's second final review: a server's prompt whose `/server:prompt` a skill the user may type takes, by the
+  // spelling and letter-case rule the prompt's dispatch uses (Registry.find, Q4 (a)), is left out, so no row runs
+  // another than it says. A hidden skill takes nothing.
+  it("leaves out a server's prompt a skill the user may type takes, in any letter case", () => {
+    const skills = () => [{ name: "project:greet", description: "The project's greeting" }];
+    const prompts = () => ["greet", "GREET", "other", "hidden"].map((name) => (
+      { server: "project", prompt: { name }, command: `/project:${name}` }));
+    const found: Record<string, { name: string }> = { "project:greet": { name: "project:greet" } };
+    const find = (spelling: string) =>
+      spelling.toLowerCase() === "project:hidden" ? { name: "project:hidden" } : found[spelling.toLowerCase()];
+    expect(commandMenu("/project", 8, prompts, skills, find)!.entries).toEqual([
+      { label: "/project:greet", note: "The project's greeting", fill: "/project:greet ", run: "/project:greet" },
+      { label: "/project:other", fill: "/project:other ", run: "/project:other" },
+      { label: "/project:hidden", fill: "/project:hidden ", run: "/project:hidden" },
+    ]);
+  });
 });
 
 describe("pathMenu", () => {

@@ -1227,6 +1227,9 @@ It can also draft new ones from what a session taught it, and saves one only on 
   judge decides, and `never` refuses only a dangerous one. Then each command allowed goes to the
   PreSkillShellCommand hooks ([hooks](#what-a-hooks-answer-does)), and only then do they run, in
   order. A command found in an argument, or in another command's output, is never run.
+  An example inside a code block (a ` ``` ` or `~~~` fence other than ` ```! `) or inside inline
+  code is left as text and never run; a code block with no closing fence lasts to the end of the
+  skill.
 - **What stops a skill:** a no at the ask, a command that fails, or one that reaches the shell
   tool's 2-minute limit. The skill then does not run, and one line names the command:
   `Shell command permission check failed for pattern "<command>"`, `Shell command failed for
@@ -1308,6 +1311,8 @@ It can also draft new ones from what a session taught it, and saves one only on 
   the built-in one, with the same map. Subagents never get it. If with it a shortened conversation
   would not fit the model's window, it is left out: `The using-superpowers skill's text was left
   out: with it, the shortened conversation would not fit the model's window.`
+- **A `using-superpowers` of your own marked `disable-model-invocation: true`** is not given at
+  session start, after `/clear` or after a shortening; you can still type `/using-superpowers`.
 - **`"superpowers": false`** in the [settings file](#settings) turns this off from the next launch;
   the skills stay listed.
 - **Tachikoma's own four:** `memory-and-lessons`, when to search memory, when to record a lesson,
