@@ -8923,6 +8923,19 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect(noted.notes).toEqual(["Not run in /alpha: echo zero (blocked by hook)"]);
   });
 
+  // Codex's final review: a skill whose run fails with an error of its own, as an executor's at a broken box, did not
+  // run, its error the one line, so the window gives the words back and -p ends its session as at any skill that did
+  // not run.
+  it("gives a skill's run that throws as a skill that did not run, its error the line", async () => {
+    const s = await setup({ turns: [reply("ok")] });
+    const broken = { ...s.tool.typed(skillOf("alpha"), ""), run: async () => {
+      throw new Error("The sandbox stopped working: gone.");
+    } };
+    expect(await s.session.send("/alpha", undefined, undefined, undefined, broken))
+      .toEqual({ unexpanded: "The sandbox stopped working: gone." });
+    expect([s.lead.seen, s.session.messages, s.session.prompts]).toEqual([[], [], []]);
+  });
+
   // Step 15's review (the user's choices): a stop during UserPromptExpansion's hook, the note's search or the switch's
   // wait runs none of the skill's commands, sends nothing, and gives the words back (`cancelled`).
   it("runs no command and gives the words back at a stop during the UserPromptExpansion hook", async () => {

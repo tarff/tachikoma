@@ -207,8 +207,9 @@ export const review = (ui: UI, fns: Fns) => {
         const c = checked(draft);
         const name = "name" in c && ui.skills ? c.name : undefined;
         const choices = [...(name !== undefined ? [W.user, W.project] : []), W.edit, W.drop];
-        const there = name !== undefined && ui.skills!.lookup(name);
-        const note = there && there.name === name && there.source !== "projectSettings" ? W.listedAs(name) : undefined;
+        // Said by the registry's own rule: a built-in or personal skill's name or folder's name, in any letter case
+        // (the user's choice after Codex's final review).
+        const note = name !== undefined && ui.skills!.projectTaken(name) ? W.listedAs(name) : undefined;
         if (note !== undefined && note !== noted) fns.say(gray(note));
         noted = note;
         const got = await pick(signal, W.question, choices);

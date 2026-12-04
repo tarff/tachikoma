@@ -1237,6 +1237,7 @@ if (parsed.print !== undefined) {
       skills: {
         find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed,
         lookup: (n) => registry.lookup(n), kept: registry.kept, read: () => registry.read(),
+        projectTaken: (n) => registry.projectTaken(n),
         get lines() {
           return registry.lines; // the last read's, which each read replaces
         },

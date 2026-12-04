@@ -4061,9 +4061,10 @@ sessions](#saved-sessions)), leaves these open:
   - in the few milliseconds between making a new folder and checking it, another program could put
     its own empty folder there, and the save would take it as its own.
 - **A background subagent's MCP form shares the place where questions are asked with a draft's
-  review:** if one asks during the review, the review's question is gone once the form is answered,
-  and Ctrl-C ends the review, dropping the draft; a review that asks while a form is up hides the
-  form until it ends.
+  review:** if one asks during the review, the form takes the review's place; once the form is
+  answered, the draft's choices are no longer shown and do not come back, and Esc or Ctrl-C ends
+  the review, dropping the draft; a review that asks while a form is up hides the form until it
+  ends.
 - **A typed skill naming a `chatgpt:` model** while you are not signed in is not caught as not set
   up; the turn's request fails instead, as after `/lead`.
 - **A skill's turn on Haiku 5.5 or Fable 5.2 has no known price,** as Tachikoma's price list has

@@ -153,14 +153,27 @@ function shellOf(e: Expanding): Shell | { refused: string } {
   return "bash";
 }
 
-// The command's stdout, then its error output, without the line breaks at the end, cut as tool output is. A bash line's
-// error output is already in its stdout, where the command wrote it (run below).
+// A stream as the executor gave it: the most it keeps, MAX_TOOL_OUTPUT characters, can end with its note of how many it
+// dropped (exec/local.ts, collect, which the box's commands use too); that note is taken off and its number kept.
+function uncut(stream: string): { text: string; dropped: number } {
+  const note = /\n\[cut: (\d+) more characters\]$/.exec(stream);
+  return note && note.index === MAX_TOOL_OUTPUT
+    ? { text: stream.slice(0, note.index), dropped: Number(note[1]) }
+    : { text: stream, dropped: 0 };
+}
+
+// The command's stdout, then its error output, without the line breaks at the end, cut as tool output is, its one note
+// counting what the executor dropped too (Codex's final review). A bash line's error output is already in its stdout,
+// where the command wrote it (run below).
 function outputOf(r: ExecResult): string {
-  const joined = r.stderr ? `${r.stdout}${r.stdout && !r.stdout.endsWith("\n") ? "\n" : ""}${r.stderr}` : r.stdout;
+  const out = uncut(r.stdout);
+  const err = uncut(r.stderr);
+  const joined = err.text
+    ? `${out.text}${out.text && !out.text.endsWith("\n") ? "\n" : ""}${err.text}`
+    : out.text;
   const text = joined.replace(/(\r?\n)+$/, "");
-  return text.length > MAX_TOOL_OUTPUT
-    ? `${text.slice(0, MAX_TOOL_OUTPUT)}\n[cut: ${text.length - MAX_TOOL_OUTPUT} more characters]`
-    : text;
+  const dropped = Math.max(0, text.length - MAX_TOOL_OUTPUT) + out.dropped + err.dropped;
+  return dropped ? `${text.slice(0, MAX_TOOL_OUTPUT)}\n[cut: ${dropped} more characters]` : text;
 }
 
 // The first of the command's end, the limit and a stop. The timer and the listener go on every way out.
@@ -250,6 +263,9 @@ export async function expand(e: Expanding): Promise<Expanded> {
       // (the user's answer 4). With bash, its error output goes into its output as it is written, as Claude Code merges
       // them (the skills page, "stderr"): one line put before the command, the same on the host and in the box's bash.
       // PowerShell's are kept apart, its error output after its output (outputOf).
+      // A stop during the asks or hooks, or the command before, starts nothing, as the shell tool checks just before it
+      // starts its command (tools/commands.ts; Codex's final review).
+      if (e.signal?.aborted) throw new Error("Cancelled");
       const run = e.executor.start(shell === "bash" ? `exec 2>&1\n${c.command}` : c.command, e.cwd, shell);
       const way = await firstOf(run, e.timeout, e.signal);
       if (way === "cancelled" || way === "timeout") {

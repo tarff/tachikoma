@@ -121,6 +121,29 @@ describe("readFrontmatter", () => {
     expect(readFrontmatter(skill("name:\ndescription: d")).fields).toEqual({ description: "d" });
   });
 
+  // Codex's final review: an empty or null restriction is a restriction of the wrong kind (the user's choice after
+  // step 5's review), not one left out, so the loader skips the skill rather than lose it.
+  it("takes an empty or null restriction field as of the wrong kind, not as not given", () => {
+    for (const [yaml, field, want] of [
+      ["disable-model-invocation:", "disable-model-invocation", "true or false"],
+      ["disable-model-invocation: null", "disable-model-invocation", "true or false"],
+      ["disallowed-tools:", "disallowed-tools", "text or a list of text"],
+      ["disallowed-tools: ~", "disallowed-tools", "text or a list of text"],
+    ]) {
+      const f = readFrontmatter(skill(`description: d\n${yaml}`));
+      expect([f.fields, f.ignored], yaml).toEqual([{ description: "d" }, [{ field, want }]]);
+    }
+  });
+
+  // Codex's final review: a first line `---` with no closing one is frontmatter that cannot be read; the text after
+  // that line is kept for the loader's look for a restriction, and the file is still all body.
+  it("keeps the text after an opening --- that is never closed, and takes the file as all body", () => {
+    const f = readFrontmatter("---\ndisallowed-tools: Bash\nSteps.\n");
+    expect([f.fields, f.body, f.yaml, f.unclosed])
+      .toEqual([{}, "---\ndisallowed-tools: Bash\nSteps.\n", undefined, "disallowed-tools: Bash\nSteps.\n"]);
+    expect(readFrontmatter("Just steps.\n").unclosed).toBeUndefined();
+  });
+
   it("gives broken YAML as no settings, with the reader's first line", () => {
     const f = readFrontmatter(skill("name: deploy\nargument-hint: [a] [b]", "Steps.\n"));
     expect(f.fields).toEqual({});

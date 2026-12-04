@@ -188,7 +188,8 @@ export interface AppProps {
   // typed. A draft's save (step 25) takes the skills folders kept at launch, the exact look-up of a name, the read of
   // the three places again after it, and the lines the last read gave; without them a draft can only be edited or
   // dropped.
-  skills?: Pick<Registry, "find" | "menu" | "lookup" | "kept" | "read" | "lines"> & Pick<SkillTool, "typed">;
+  skills?: Pick<Registry, "find" | "menu" | "lookup" | "kept" | "read" | "lines" | "projectTaken"> &
+    Pick<SkillTool, "typed">;
   // The editor's start for a draft's edit (external.ts, Runner; release 10 plan, step 25): a test's stand-in, so none
   // starts a real editor; the system's when not given.
   editorRun?: Runner;

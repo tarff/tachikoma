@@ -1417,15 +1417,19 @@ export class Session {
     const expanded: Part[] = [];
     if (skill) {
       let r: Invoked | undefined;
+      // A failure of the run's own, as an executor's at a broken box, is a skill that did not run, its error the line,
+      // so the window gives the words back and -p ends its session as at any other (Codex's final review).
+      let failure: string | undefined;
       try {
         r = await skill.run(signal);
       } catch (err) {
-        if (!signal?.aborted) throw err;
+        if (!signal?.aborted) failure = visible(errorText(err));
       }
       for (const line of r?.notes ?? []) bus.emit("note", line);
       if (!r || "refused" in r) {
         if (before) hooks!.restoreRuns(before);
         this.#recallDue = due;
+        if (failure !== undefined) return { unexpanded: failure };
         return r ? { unexpanded: r.refused, ...(r.declined && { declined: true as const }) } : { cancelled: true };
       }
       this.takeAway(r.taken);

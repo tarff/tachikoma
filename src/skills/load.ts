@@ -2,7 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { visible } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
-import { readFrontmatter } from "./frontmatter.js";
+import { readFrontmatter, RESTRICTIONS } from "./frontmatter.js";
 import { walk } from "./walk.js";
 
 // One skill file made into a skill, and one skills folder read (release 10 plan, step 5). With no `name` the folder's
@@ -53,10 +53,12 @@ const plain = (name: string) => !/[\p{Cc}<>]/u.test(name);
 
 // The fields that take something away from a skill: one of the wrong kind skips the whole skill, so a restriction is
 // never lost without a word (the user's choice after step 5's review). Any other field of the wrong kind is not used.
-export const RESTRICTIONS = ["disable-model-invocation", "disallowed-tools"];
+// The list itself is frontmatter.ts's, which takes an empty or null one as of the wrong kind.
+export { RESTRICTIONS };
 // Frontmatter that cannot be read but names a restriction as a key skips the skill too (the user's choice in step 5's
 // second review): a line that starts, after any spaces or tabs, with one of those names, bare or in quotes, then any
-// spaces or tabs and a colon.
+// spaces or tabs and a colon. Frontmatter never closed counts as not read, its text after the opening line looked
+// through (Codex's final review).
 const NAMED_RESTRICTION = /^[ \t]*(["']?)(disable-model-invocation|disallowed-tools)\1[ \t]*:/m;
 
 export const skipped = (folder: string, why: string) => `Skipped the skill in ${visible(folder)}: ${why}.`;
@@ -77,7 +79,9 @@ export function skillFrom(text: string, folder: string, source: Source): Loaded 
   if (restriction)
     return { lines: [skipped(folder, `its "${restriction.field}" field is not ${restriction.want}, ` +
       `and a skill is not loaded without its restrictions`)] };
-  const named = f.broken !== undefined || f.notFields ? NAMED_RESTRICTION.exec(f.yaml ?? "") : null;
+  const named = f.broken !== undefined || f.notFields
+    ? NAMED_RESTRICTION.exec(f.yaml ?? "")
+    : f.unclosed !== undefined ? NAMED_RESTRICTION.exec(f.unclosed) : null;
   if (named)
     return { lines: [skipped(folder, `its frontmatter cannot be read and names the restriction "${named[2]}", ` +
       `and a skill is not loaded without its restrictions`)] };
@@ -89,6 +93,10 @@ export function skillFrom(text: string, folder: string, source: Source): Loaded 
     );
   if (f.notFields) lines.push(`The skill in ${visible(folder)} has frontmatter that is not a set of fields, ` +
     `so it loads with no settings.`);
+  // Approved by the user, 2026-12-04 (Codex's final review): a file never closed loads as all body.
+  if (f.unclosed !== undefined)
+    lines.push(`The skill in ${visible(folder)} starts with a --- line but has no closing ---, ` +
+      "so it loads with no settings, the whole file as its steps.");
   for (const i of f.ignored)
     lines.push(`The skill in ${visible(folder)}: its "${i.field}" field is not ${i.want}, so it is not used.`);
   const { name: _, ...fields } = f.fields;

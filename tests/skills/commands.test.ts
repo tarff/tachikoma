@@ -469,6 +469,37 @@ describe("expand", () => {
     abort.abort();
     await expect(done).rejects.toThrow("Cancelled");
   });
+
+  // Codex's final review: a stop that comes while the hooks run starts no command, as the shell tool checks for a
+  // stop just before it starts its command (tools/commands.ts).
+  it("starts no command after a stop during the hooks", async () => {
+    const abort = new AbortController();
+    const s = setup("!`first`\n!`second`");
+    const hooks = { fire: async () => (abort.abort(), combine(SKILL, [])) } as unknown as Hooks;
+    await expect(expand({ ...s.e, hooks, signal: abort.signal })).rejects.toThrow("Cancelled");
+    expect(s.log.filter((l) => l.startsWith("run "))).toEqual([]);
+  });
+
+  // Codex's final review: the executor keeps the first MAX_TOOL_OUTPUT characters of a stream with its own note of
+  // how many it dropped (exec/local.ts, collect; the box's the same); the skill's one note carries that number on.
+  it("says how many characters the executor dropped, and those it cuts itself, in one note", async () => {
+    const head = "x".repeat(MAX_TOOL_OUTPUT);
+    const result = (stdout: string, stderr = ""): ExecResult => ({ code: 0, signal: null, stdout, stderr });
+    const bash = setup("!`flood`", { results: { flood: result(`${head}\n[cut: 12345 more characters]`) } });
+    expect(await expand(bash.e)).toEqual({ text: `${head}\n[cut: 12345 more characters]`, notes: [] });
+    const ps = setup("!`flood`", {
+      results: { flood: result(`${head}\n[cut: 100 more characters]`, `${head}\n[cut: 5 more characters]`) },
+      skill: { shell: "powershell" },
+      more: { platform: "win32" },
+    });
+    // Cut after its own output: the line break before the error output and all of that output, and both notes' counts.
+    expect(await expand(ps.e)).toEqual({
+      text: `${head}\n[cut: ${1 + MAX_TOOL_OUTPUT + 100 + 5} more characters]`, notes: [],
+    });
+    // Output that only ends like a note, not after the most kept, is output.
+    const plain = setup("!`says`", { results: { says: result("done\n[cut: 7 more characters]") } });
+    expect(await expand(plain.e)).toEqual({ text: "done\n[cut: 7 more characters]", notes: [] });
+  });
 });
 
 // Real dispatch (plan, revision 2, G2): the hooks are Tachikoma's own, running a Node script in exec form, no shell.

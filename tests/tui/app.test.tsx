@@ -360,7 +360,7 @@ async function mount(
   const typing: AppProps["skills"] = registry && skill
     ? {
       find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed, lookup: (n) => registry.lookup(n),
-      kept: registry.kept, read: () => registry.read(),
+      kept: registry.kept, read: () => registry.read(), projectTaken: (n) => registry.projectTaken(n),
       get lines() {
         return registry.lines;
       },
@@ -18851,6 +18851,23 @@ describe("App's review of a draft", { timeout: 30_000 }, () => {
     expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(OLD);
     await press(app, "/proj");
     await until(app, "/project:deploy-check");
+  });
+
+  // Codex's final review, the user's choice: the note follows the registry's rule, so it is said whenever a project
+  // save is listed as project:name: a personal skill's name in another letter case, or its folder's name, takes it too.
+  it("says project:name for a name a personal skill has in another letter case or as its folder's name", async () => {
+    const other = "---\nname: Deploy-Check\ndescription: Use when deploying\n---\nOld steps.\n";
+    for (const made of [
+      (h: string) => put(skillFile(h, "elsewhere"), other),
+      (h: string) => put(skillFile(h, "deploy-check"), OLD.replace("name: deploy-check", "name: shipping")),
+    ]) {
+      const { app, ctx } = await reviewing([GOOD], { made });
+      await said(app,
+        "deploy-check is taken, so in this project's skills folder it would be listed as project:deploy-check.");
+      await press(app, DOWN, "\r");
+      await said(app, `Saved ${real(ctx.root, "deploy-check")}; type /project:deploy-check to run it.`);
+      app.unmount();
+    }
   });
 
   it("hands the draft to the editor and comes back to the choices with the edited text, shown and checked again",

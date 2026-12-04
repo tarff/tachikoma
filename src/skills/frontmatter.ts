@@ -26,7 +26,8 @@ export interface Fields {
 // `notActedOn`: the fields given that are read but not acted on (the design, "Read but not acted on"). `ignored`: a
 // field of the wrong kind, left out, and what it should have been. `broken`: the YAML reader's first line, when the
 // YAML is not valid; `notFields`: set when it is valid but not a set of fields. Either gives no settings. `yaml`: the
-// text between the two `---` lines, none when there are none.
+// text between the two `---` lines, none when there are none. `unclosed`: the text after a first line `---` that is
+// never closed; the file is then all body, with no settings.
 export interface Frontmatter {
   fields: Fields;
   notActedOn: string[];
@@ -35,6 +36,7 @@ export interface Frontmatter {
   broken?: string;
   notFields?: true;
   yaml?: string;
+  unclosed?: string;
 }
 
 const NOT_ACTED_ON = ["allowed-tools", "hooks", "agent", "license", "compatibility", "metadata"];
@@ -79,12 +81,20 @@ const FIELDS: [string, keyof Fields, string, (v: unknown) => unknown][] = [
   ["background", "background", FLAG, flag],
 ];
 
+// The fields that take something away from a skill (load.ts says what one of the wrong kind does). Empty or null is
+// of the wrong kind there, not left out, as a restriction is never lost without a word (Codex's final review).
+export const RESTRICTIONS = ["disable-model-invocation", "disallowed-tools"];
+
 // `---` on the first line, then the YAML, then `---` on a line of its own; a file without them is all body.
 const FENCE = /^\uFEFF?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
+// A first line `---` with no closing one: the text after that line is kept as `unclosed` (Codex's final review).
+const OPENING = /^\uFEFF?---[ \t]*\r?\n/;
 
 export function readFrontmatter(text: string): Frontmatter {
   const out: Frontmatter = { fields: {}, notActedOn: [], ignored: [], body: text.replace(/^\uFEFF/, "") };
   const m = FENCE.exec(text);
+  const opening = m ? null : OPENING.exec(text);
+  if (opening) out.unclosed = text.slice(opening[0].length);
   if (!m) return out;
   out.body = text.slice(m[0].length);
   out.yaml = m[1] ?? "";
@@ -102,7 +112,7 @@ export function readFrontmatter(text: string): Frontmatter {
   }
   const given = data as Record<string, unknown>;
   for (const [key, field, want, read] of FIELDS) {
-    if (given[key] === undefined || given[key] === null) continue;
+    if (given[key] === undefined || (given[key] === null && !RESTRICTIONS.includes(key))) continue;
     const value = read(given[key]);
     if (value === undefined) out.ignored.push({ field: key, want });
     else (out.fields as Record<string, unknown>)[field] = value;

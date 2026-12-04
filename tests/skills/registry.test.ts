@@ -67,6 +67,36 @@ describe("Registry", () => {
     expect(r.lookup("project:deploy")?.description).toBe("the project's");
   });
 
+  // Codex's final review: a project skill takes no name a built-in or personal skill has, in any letter case, nor a
+  // folder's name of theirs, so a checkout never changes what a typed /name ran before it.
+  it("lists a project skill as project:name when its name is taken in any letter case or by a folder's " +
+    "name", async () => {
+    const m = await machine();
+    await m.put("builtin/brainstorming/SKILL.md", "description: built in");
+    await m.put("home/.tachikoma/skills/a/SKILL.md", "name: Deploy\ndescription: the user's");
+    await m.put("home/.tachikoma/skills/ship/SKILL.md", "name: release\ndescription: aliased");
+    await m.put("proj/.tachikoma/skills/deploy/SKILL.md", "description: project deploy");
+    await m.put("proj/.tachikoma/skills/ship/SKILL.md", "description: project ship");
+    await m.put("proj/.tachikoma/skills/b/SKILL.md", "name: Brainstorming\ndescription: project brainstorming");
+    const r = await m.open();
+    expect(r.skills.map((s) => s.name).sort()).toEqual(
+      ["Deploy", "brainstorming", "project:Brainstorming", "project:deploy", "project:ship", "release"].sort());
+    expect(["deploy", "ship", "brainstorming"].map((w) => r.find(w)?.description))
+      .toEqual(["the user's", "aliased", "built in"]);
+    expect(r.lookup("project:deploy")?.description).toBe("project deploy");
+  });
+
+  it("gives a project skill's folder name to no one when a built-in or personal skill has it in any letter " +
+    "case", async () => {
+    const m = await machine();
+    await m.put("home/.tachikoma/skills/a/SKILL.md", "name: release\ndescription: the user's");
+    await m.put("proj/.tachikoma/skills/Release/SKILL.md", "name: rel\ndescription: the project's");
+    const r = await m.open();
+    expect(r.find("Release")?.description).toBe("the user's");
+    expect(r.lookup("Release")).toBeUndefined();
+    expect(r.lookup("rel")?.description).toBe("the project's");
+  });
+
   it("takes superpowers:<name> as another spelling of whatever is listed under the bare name", async () => {
     const m = await machine();
     await m.put("builtin/brainstorming/SKILL.md", "description: built in");

@@ -122,6 +122,24 @@ describe("skillFrom", () => {
       });
   });
 
+  // Codex's final review: frontmatter whose closing --- is missing cannot be read either. A file naming a restriction
+  // after its opening line is skipped with the same line; one that names none still loads as all body, saying so in
+  // its own line (the user's wording, 2026-12-04).
+  it("skips the whole skill when frontmatter that is never closed names a restriction, and loads it otherwise", () => {
+    for (const field of ["disable-model-invocation", "disallowed-tools"])
+      expect(skillFrom(`---\nname: x\n${field}: true\nSteps.\n`, folder, "builtin"), field).toEqual({
+        lines: [
+          `Skipped the skill in ${folder}: its frontmatter cannot be read and names the restriction "${field}", ` +
+            `and a skill is not loaded without its restrictions.`,
+        ],
+      });
+    const { skill, lines } = skillFrom("---\nname: x\nSteps.\n", folder, "builtin");
+    expect([skill?.name, skill?.body, lines]).toEqual(["deploy-staging", "---\nname: x\nSteps.\n", [
+      `The skill in ${folder} starts with a --- line but has no closing ---, so it loads with no settings, ` +
+        "the whole file as its steps.",
+    ]]);
+  });
+
   it("still loads bare a skill whose unreadable frontmatter names a restriction only inside a line", () => {
     const { skill, lines } = skillFrom(text("description: no disallowed-tools: here [a] [b]"), folder, "builtin");
     expect(skill?.name).toBe("deploy-staging");
@@ -152,6 +170,11 @@ describe("skillFrom", () => {
       ["disable-model-invocation: 1", "disable-model-invocation", "true or false"],
       ["disallowed-tools: 3", "disallowed-tools", "text or a list of text"],
       ["disallowed-tools: [Bash, 2]", "disallowed-tools", "text or a list of text"],
+      // Empty or null is of the wrong kind too (Codex's final review; the user's choice after step 5's review).
+      ["disable-model-invocation:", "disable-model-invocation", "true or false"],
+      ["disable-model-invocation: null", "disable-model-invocation", "true or false"],
+      ["disallowed-tools:", "disallowed-tools", "text or a list of text"],
+      ["disallowed-tools: null", "disallowed-tools", "text or a list of text"],
     ];
     for (const [yaml, field, want] of cases)
       expect(skillFrom(text(`description: d\n${yaml}`), folder, "builtin"), yaml).toEqual({

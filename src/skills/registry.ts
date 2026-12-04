@@ -97,6 +97,9 @@ export class Registry {
   private commandNamed = new Set<Skill>();
   // The names and folder names the superpowers copy has: the only ones `superpowers:` takes.
   private superpowers = new Set<string>();
+  // The built-in and personal skills' names and folder names, lowercased: a project skill named one is listed as
+  // `project:name` (read).
+  private reserved = new Set<string>();
 
   private constructor(
     private readonly places: Places,
@@ -136,11 +139,13 @@ export class Registry {
       return [...seen.values()];
     };
     // The user's skill replaces a built-in one; a project skill replaces nothing, and is listed as `project:name` when
-    // its name is taken (the design, "Two skills with one name").
+    // its name is taken (the design, "Two skills with one name"): by a built-in or personal skill's name or folder's
+    // name, in any letter case, as a typed name ignores case (Codex's final review).
     const users = once(user.skills);
     const listed = [...once(builtIn).filter((b) => !users.some((u) => u.name === b.name)), ...users];
-    const taken = new Set(listed.map((s) => s.name));
-    for (const s of once(project.skills)) listed.push(taken.has(s.name) ? { ...s, name: `project:${s.name}` } : s);
+    const taken = new Set(listed.flatMap((s) => [s.name, s.alias ?? s.name]).map((n) => n.toLowerCase()));
+    for (const s of once(project.skills))
+      listed.push(taken.has(s.name.toLowerCase()) ? { ...s, name: `project:${s.name}` } : s);
     // A skill named like a built-in command: the command wins when typed, the model still has the skill (Q18 (a)).
     const commands = new Set(this.places.commands.map((c) => c.toLowerCase()));
     this.commandNamed = new Set(listed.filter((s) => commands.has(`/${s.name.toLowerCase()}`)));
@@ -151,12 +156,23 @@ export class Registry {
           `typing /${name} in the window runs the command, and the model can still use the skill.`,
       );
     }
-    // Every listed name first, then each folder's name that no listed name has taken.
+    // Every listed name first, then each folder's name that no listed name has taken; a project skill's folder name
+    // also not when a built-in or personal skill has it in any letter case.
     this.by = new Map(listed.map((s) => [s.name, s]));
-    for (const s of listed) if (s.alias !== undefined && !this.by.has(s.alias)) this.by.set(s.alias, s);
+    for (const s of listed) {
+      if (s.alias === undefined || this.by.has(s.alias)) continue;
+      if (!(s.source === "projectSettings" && taken.has(s.alias.toLowerCase()))) this.by.set(s.alias, s);
+    }
     this.skills = listed;
     this.lines = lines;
     this.superpowers = ours;
+    this.reserved = taken;
+  }
+
+  // Whether a project skill named `name` is listed as `project:name`, by the rule read uses (the draft review's note,
+  // the user's choice after Codex's final review).
+  projectTaken(name: string): boolean {
+    return this.reserved.has(name.toLowerCase());
   }
 
   // The skill a spelling names: its listed name, its folder's name, or `superpowers:` and either when the superpowers
