@@ -1,0 +1,345 @@
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { readPlace, skillFrom } from "../../src/skills/load.js";
+import { tempDir } from "../helpers.js";
+
+// One skill file made into a skill, and one skills folder read (release 10 plan, step 5). The stand-ins for a missing
+// name and description and the folder-name alias are Claude Code's (the before-build checks, section D, items 1 to 3);
+// names are read leniently (plan Q20 (a)); links are never followed (Q22 (a)).
+const folder = path.join("skills", "deploy-staging");
+const text = (yaml: string, body = "Body.\n") => `---\n${yaml}\n---\n${body}`;
+
+describe("skillFrom", () => {
+  it("makes a skill of every field, with its source and folder", () => {
+    const { skill, lines } = skillFrom(
+      text(
+        [
+          "name: deploy-staging",
+          "description: Deploys",
+          "when_to_use: On ship it",
+          "arguments: env tag",
+          "argument-hint: \"[env] [tag]\"",
+          "disable-model-invocation: true",
+          "user-invocable: false",
+          "disallowed-tools: Bash(rm *), Write",
+          "shell: powershell",
+          "context: fork",
+          "model: opus",
+          "effort: high",
+          "paths: src/**",
+          "background: false",
+          "license: MIT",
+        ].join("\n"),
+        "Run it.\n",
+      ),
+      folder,
+      "userSettings",
+    );
+    expect(lines).toEqual([]);
+    expect(skill).toEqual({
+      name: "deploy-staging",
+      description: "Deploys",
+      whenToUse: "On ship it",
+      arguments: ["env", "tag"],
+      argumentHint: "[env] [tag]",
+      disableModelInvocation: true,
+      userInvocable: false,
+      disallowedTools: ["Bash(rm *)", "Write"],
+      shell: "powershell",
+      context: "fork",
+      model: "opus",
+      effort: "high",
+      paths: ["src/**"],
+      background: false,
+      notActedOn: ["license"],
+      body: "Run it.\n",
+      source: "userSettings",
+      folder,
+    });
+  });
+
+  it("gives a skill with no settings Claude Code's defaults", () => {
+    const { skill } = skillFrom("Run it.\n", folder, "builtin");
+    expect(skill).toEqual({
+      name: "deploy-staging",
+      description: "Run it.",
+      arguments: [],
+      disableModelInvocation: false,
+      userInvocable: true,
+      disallowedTools: [],
+      paths: [],
+      background: true,
+      notActedOn: [],
+      body: "Run it.\n",
+      source: "builtin",
+      folder,
+    });
+  });
+
+  it("takes the folder's name when there is no name", () => {
+    expect(skillFrom(text("description: d"), folder, "builtin").skill?.name).toBe("deploy-staging");
+  });
+
+  it("takes the body's first non-empty line when there is no description", () => {
+    expect(skillFrom(text("name: x", "\n  \n  # Deploy it  \nmore\n"), folder, "builtin").skill?.description)
+      .toBe("# Deploy it");
+    expect(skillFrom(text("name: x", "\n"), folder, "builtin").skill?.description).toBe("");
+  });
+
+  it("keeps the folder's name as another name when the frontmatter sets a different one", () => {
+    const { skill } = skillFrom(text("name: deploy"), folder, "builtin");
+    expect(skill).toMatchObject({ name: "deploy", alias: "deploy-staging" });
+    expect(skillFrom(text("name: deploy-staging"), folder, "builtin").skill?.alias).toBeUndefined();
+  });
+
+  it("loads a skill with broken YAML with no settings, and one line says so", () => {
+    const { skill, lines } = skillFrom(text("name: deploy\ndescription: [a] [b]", "Run it.\n"), folder, "builtin");
+    expect(skill).toMatchObject({
+      name: "deploy-staging", description: "Run it.", userInvocable: true, body: "Run it.\n",
+    });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toBe(
+      `The skill in ${folder} has frontmatter that is not valid YAML, so it loads with no settings. ` +
+        `The YAML reader said: Unexpected flow-seq-start at node end at line 2, column 18.`,
+    );
+  });
+
+  it("skips the whole skill, with one line, when frontmatter that cannot be read names a restriction as a key", () => {
+    const cases: [string, string][] = [
+      ["disable-model-invocation: true\ndescription: [a] [b]", "disable-model-invocation"],
+      ["description: [a] [b]\n  disallowed-tools: Bash", "disallowed-tools"],
+      ['"disallowed-tools" : Bash\nx: [a] [b]', "disallowed-tools"],
+      ["|\n  disallowed-tools: Bash", "disallowed-tools"], // valid YAML, but text, not a set of fields
+    ];
+    for (const [yaml, field] of cases)
+      expect(skillFrom(text(yaml), folder, "builtin"), yaml).toEqual({
+        lines: [
+          `Skipped the skill in ${folder}: its frontmatter cannot be read and names the restriction "${field}", ` +
+            `and a skill is not loaded without its restrictions.`,
+        ],
+      });
+  });
+
+  // Codex's final review: frontmatter whose closing --- is missing cannot be read either. A file naming a restriction
+  // after its opening line is skipped with the same line; one that names none still loads as all body, saying so in
+  // its own line (the user's wording, 2026-12-04).
+  it("skips the whole skill when frontmatter that is never closed names a restriction, and loads it otherwise", () => {
+    for (const field of ["disable-model-invocation", "disallowed-tools"])
+      expect(skillFrom(`---\nname: x\n${field}: true\nSteps.\n`, folder, "builtin"), field).toEqual({
+        lines: [
+          `Skipped the skill in ${folder}: its frontmatter cannot be read and names the restriction "${field}", ` +
+            `and a skill is not loaded without its restrictions.`,
+        ],
+      });
+    const { skill, lines } = skillFrom("---\nname: x\nSteps.\n", folder, "builtin");
+    expect([skill?.name, skill?.body, lines]).toEqual(["deploy-staging", "---\nname: x\nSteps.\n", [
+      `The skill in ${folder} starts with a --- line but has no closing ---, so it loads with no settings, ` +
+        "the whole file as its steps.",
+    ]]);
+  });
+
+  it("still loads bare a skill whose unreadable frontmatter names a restriction only inside a line", () => {
+    const { skill, lines } = skillFrom(text("description: no disallowed-tools: here [a] [b]"), folder, "builtin");
+    expect(skill?.name).toBe("deploy-staging");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(
+      /has frontmatter that is not valid YAML, so it loads with no settings\. The YAML reader said: /);
+  });
+
+  it("loads a skill whose frontmatter is not a set of fields with no settings, and one line says so", () => {
+    const { skill, lines } = skillFrom(text("- one\n- two", "Run it.\n"), folder, "builtin");
+    expect(skill).toMatchObject({ name: "deploy-staging", description: "Run it." });
+    expect(lines).toEqual([
+      `The skill in ${folder} has frontmatter that is not a set of fields, so it loads with no settings.`,
+    ]);
+  });
+
+  it("says which field of the wrong kind it leaves out", () => {
+    const { skill, lines } = skillFrom(text("user-invocable: \"no\""), folder, "builtin");
+    expect(skill?.userInvocable).toBe(true);
+    expect(lines).toEqual([
+      `The skill in ${folder}: its "user-invocable" field is not true or false, so it is not used.`,
+    ]);
+  });
+
+  it("skips the whole skill, with one line, when a restriction field is of the wrong kind", () => {
+    const cases: [string, string, string][] = [
+      ['disable-model-invocation: "yes"', "disable-model-invocation", "true or false"],
+      ["disable-model-invocation: 1", "disable-model-invocation", "true or false"],
+      ["disallowed-tools: 3", "disallowed-tools", "text or a list of text"],
+      ["disallowed-tools: [Bash, 2]", "disallowed-tools", "text or a list of text"],
+      // Empty or null is of the wrong kind too (Codex's final review; the user's choice after step 5's review).
+      ["disable-model-invocation:", "disable-model-invocation", "true or false"],
+      ["disable-model-invocation: null", "disable-model-invocation", "true or false"],
+      ["disallowed-tools:", "disallowed-tools", "text or a list of text"],
+      ["disallowed-tools: null", "disallowed-tools", "text or a list of text"],
+    ];
+    for (const [yaml, field, want] of cases)
+      expect(skillFrom(text(`description: d\n${yaml}`), folder, "builtin"), yaml).toEqual({
+        lines: [`Skipped the skill in ${folder}: its "${field}" field is not ${want}, ` +
+          `and a skill is not loaded without its restrictions.`],
+      });
+    expect(skillFrom(text('disable-model-invocation: "true"'), folder, "builtin").skill?.disableModelInvocation)
+      .toBe(true);
+  });
+
+  it("loads any name that can be typed, and skips one that cannot, with one line", () => {
+    expect(skillFrom(text("name: Deploy_Now.v2"), folder, "builtin").skill?.name).toBe("Deploy_Now.v2");
+    for (const name of ["deploy now", "deploy/now", "deploy:now"]) {
+      expect(skillFrom(text(`name: ${name}`), folder, "builtin")).toEqual({
+        lines: [`Skipped the skill in ${folder}: its name "${name}" cannot be typed as a command ` +
+          `(it has a space, "/" or ":").`],
+      });
+    }
+  });
+
+  it("skips a skill whose name is empty, with its own reason", () => {
+    expect(skillFrom(text('name: ""'), folder, "builtin")).toEqual({
+      lines: [`Skipped the skill in ${folder}: its name is empty, so it cannot be typed as a command.`],
+    });
+  });
+
+  it("skips a folder whose name cannot be typed when there is no name, and drops such a folder name as another " +
+    "name", () => {
+    const spaced = path.join("skills", "my skill");
+    expect(skillFrom("Body.\n", spaced, "builtin")).toEqual({
+      lines: [`Skipped the skill in ${spaced}: its name "my skill" cannot be typed as a command ` +
+        `(it has a space, "/" or ":").`],
+    });
+    const { skill, lines } = skillFrom(text("name: my-skill"), spaced, "builtin");
+    expect(lines).toEqual([]);
+    expect(skill?.name).toBe("my-skill");
+    expect(skill?.alias).toBeUndefined();
+  });
+
+  it("skips a skill whose name has a control character, < or >, with one line", () => {
+    const cases: [string, string][] = [
+      ['name: "a\\eb"', "a\\u001bb"],
+      ['name: "a\\ab"', "a\\u0007b"],
+      ['name: "a\\Nb"', "a\\u0085b"],
+      ["name: a<b", "a<b"],
+      ["name: a>b", "a>b"],
+    ];
+    for (const [yaml, shown] of cases)
+      expect(skillFrom(text(yaml), folder, "builtin"), yaml).toEqual({
+        lines: [`Skipped the skill in ${folder}: its name "${shown}" has a control character, "<" or ">", ` +
+          `which a skill name may not have.`],
+      });
+  });
+
+  it("skips a folder whose name has a control character, < or > when there is no name, and drops it as another " +
+    "name", () => {
+    const angled = path.join("skills", "a<b");
+    expect(skillFrom("Body.\n", angled, "builtin")).toEqual({
+      lines: [`Skipped the skill in ${angled}: its name "a<b" has a control character, "<" or ">", ` +
+        `which a skill name may not have.`],
+    });
+    for (const dir of ["a<b", "a>b", "a\u001bb"]) {
+      const { skill, lines } = skillFrom(text("name: ok"), path.join("skills", dir), "builtin");
+      expect(lines).toEqual([]);
+      expect(skill?.name).toBe("ok");
+      expect(skill?.alias, dir).toBeUndefined();
+    }
+  });
+
+  it("shows a name's control characters as escapes in its line", () => {
+    expect(skillFrom(text('name: "a\\e[31m b"'), folder, "builtin").lines[0]).toContain('its name "a\\u001b[31m b"');
+  });
+});
+
+describe("readPlace", () => {
+  async function place() {
+    const dir = tempDir("tachi-skills-");
+    const at = (p: string) => path.join(dir, p);
+    const put = async (p: string, body: string) => {
+      await mkdir(path.dirname(at(p)), { recursive: true });
+      await writeFile(at(p), body);
+    };
+    return { dir, at, put };
+  }
+
+  it("reads each skill folder, in name order, with the source given, and passes over plain files", async () => {
+    const p = await place();
+    await p.put("b-skill/SKILL.md", text("description: B"));
+    await p.put("a-skill/SKILL.md", text("description: A"));
+    await p.put("README.md", "not a skill");
+    const r = await readPlace(p.dir, "projectSettings");
+    expect(r.lines).toEqual([]);
+    expect(r.skills.map((s) => [s.name, s.description, s.source, s.folder])).toEqual([
+      ["a-skill", "A", "projectSettings", p.at("a-skill")],
+      ["b-skill", "B", "projectSettings", p.at("b-skill")],
+    ]);
+  });
+
+  it("skips a folder with no SKILL.md, or whose SKILL.md is not a file, with one line each", async () => {
+    const p = await place();
+    await mkdir(p.at("empty"));
+    await mkdir(p.at("odd/SKILL.md"), { recursive: true });
+    const r = await readPlace(p.dir, "userSettings");
+    expect(r.skills).toEqual([]);
+    expect(r.lines).toEqual([
+      `Skipped the skill in ${p.at("empty")}: it has no SKILL.md.`,
+      `Skipped the skill in ${p.at("odd")}: its SKILL.md is not a file.`,
+    ]);
+  });
+
+  it("skips a skill folder that is a junction, with one line", async () => {
+    const p = await place();
+    const away = tempDir("tachi-away-");
+    await mkdir(path.join(away, "far"));
+    await writeFile(path.join(away, "far", "SKILL.md"), "far");
+    await symlink(path.join(away, "far"), p.at("linked"), "junction");
+    const r = await readPlace(p.dir, "projectSettings");
+    expect(r.skills).toEqual([]);
+    expect(r.lines).toEqual([
+      `Skipped the skill in ${p.at("linked")}: it is a link, and Tachikoma does not follow links in skills folders.`,
+    ]);
+  });
+
+  it("skips a skill whose SKILL.md is a link, with one line", async (ctx) => {
+    const p = await place();
+    const away = tempDir("tachi-away-");
+    await writeFile(path.join(away, "SKILL.md"), "far");
+    await mkdir(p.at("linked"));
+    try {
+      await symlink(path.join(away, "SKILL.md"), p.at("linked/SKILL.md"), "file");
+    } catch (e) {
+      // Windows refuses a file symlink (EPERM) without Developer Mode or an administrator's rights
+      if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM") throw e;
+      return ctx.skip();
+    }
+    const r = await readPlace(p.dir, "projectSettings");
+    expect(r.skills).toEqual([]);
+    expect(r.lines).toEqual([
+      `Skipped the skill in ${p.at("linked")}: its SKILL.md is a link, ` +
+        `and Tachikoma does not follow links in skills folders.`,
+    ]);
+  });
+
+  it("says when the skills folder itself cannot be read", async () => {
+    const p = await place();
+    const r = await readPlace(p.at("nowhere"), "userSettings");
+    expect(r.skills).toEqual([]);
+    expect(r.lines).toHaveLength(1);
+    expect(r.lines[0]).toMatch(
+      new RegExp(`^Could not read the skills folder ${p.at("nowhere").replaceAll("\\", "\\\\")} \\(ENOENT.*\\)\\.$`));
+  });
+
+  // Tachikoma's own four skills (release 10 plan, step 21b). Git may check them out with Windows line endings, so the
+  // same text with CRLF must load the same.
+  it("loads Tachikoma's four own skills as built-in skills with no line, with LF or CRLF line endings", async () => {
+    const r = await readPlace(fileURLToPath(new URL("../../skills/tachikoma", import.meta.url)), "builtin");
+    expect(r.lines).toEqual([]);
+    const names = ["delegating", "engineering-rules", "memory-and-lessons", "reviewing-sandbox-work"];
+    expect(r.skills.map((s) => s.name)).toEqual(names);
+    expect(r.skills.every((s) => s.source === "builtin" && s.description !== "")).toBe(true);
+    for (const s of r.skills) {
+      const lf = (await readFile(path.join(s.folder, "SKILL.md"), "utf8")).replaceAll("\r\n", "\n");
+      const crlf = skillFrom(lf.replaceAll("\n", "\r\n"), s.folder, "builtin");
+      expect(crlf.lines).toEqual([]);
+      expect([crlf.skill?.name, crlf.skill?.description]).toEqual([s.name, s.description]);
+    }
+  });
+});

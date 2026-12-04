@@ -61,8 +61,9 @@ export function pairOf(calls: Ran[], root: string): { failed: Ran; worked: Ran }
 }
 
 // The lesson in the reply: its first line, or nothing for a reply cut off, a blank one, the answer "none" (in any
-// letter case, a final full stop aside), or a line over MemPalace's 100,000 characters, counted by code point.
-function lessonIn(turn: Turn): string | undefined {
+// letter case, a final full stop aside), or a line over MemPalace's 100,000 characters, counted by code point. The
+// offer of a skill reads its reply so too (release 10 plan, step 22b).
+export function lessonIn(turn: Turn): string | undefined {
   if (turn.cutOff) return undefined;
   const text = turn.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n").trim();
   const line = text.split("\n")[0]!.trim();

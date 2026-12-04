@@ -182,7 +182,12 @@ export const promptKeys = (ui: UI, fns: Fns) => {
     // Built only when the text opens a menu, and once for both (Task 13's re-check).
     let served: Offers | undefined;
     const got = () => (served ??= offers(ui.mcp?.servers));
-    return commandMenu(e.text, e.cursor, () => got().prompts) ?? pathMenu(e.text, e.cursor, fns.list, () => got().resources);
+    // The skills the user may type, between the commands and the servers' prompts (release 10 plan, step 15).
+    const skills = () => ui.skills?.menu() ?? [];
+    // A server's prompt a skill takes is left out, by the lookup typing it uses (queue.ts, typable).
+    const find = (spelling: string) => ui.skills?.find(spelling);
+    return commandMenu(e.text, e.cursor, () => got().prompts, skills, find)
+      ?? pathMenu(e.text, e.cursor, fns.list, () => got().resources);
   };
   const list = (folder: string) => {
     if (ui.listed.current?.folder !== folder) ui.listed.current = { folder, listing: listFolder(ui.root, folder) };

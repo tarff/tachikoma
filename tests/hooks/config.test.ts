@@ -53,12 +53,12 @@ describe("readHooks", () => {
   });
 
   // Release 8c plan, Task 8: Elicitation and ElicitationResult, matched on the server's name. Release 8e plan, step 1: the
-  // nine more events.
-  it("knows Claude Code's names for the 22 events", () => {
+  // nine more events. Release 10 plan, step 9: the two skills bring.
+  it("knows Claude Code's names for the 24 events", () => {
     expect(EVENTS).toEqual([
       "SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
       "Stop", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "Elicitation", "ElicitationResult",
-      ...NEW,
+      ...NEW, "UserPromptExpansion", "PreSkillShellCommand",
     ]);
     expect(hooksOf({ Elicitation: [{ matcher: "memory", hooks: [command()] }] })[0]!.matcher).toEqual({ names: ["memory"] });
   });

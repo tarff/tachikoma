@@ -156,11 +156,22 @@ const TOOLS: Record<string, Spec> = {
     claude: "record_lesson",
     fields: [{ ours: "lesson", theirs: "lesson", kind: "text", required: true }],
   },
+  // Claude Code's Skill tool, its input `skill` and `args`
+  // (release 10 plan, step 9; the user's answer to step 1, item 15).
+  skill: {
+    claude: "Skill",
+    fields: [
+      { ours: "skill", theirs: "skill", kind: "text", required: true },
+      { ours: "args", theirs: "args", kind: "text" },
+    ],
+  },
 };
 
 // The Tachikoma tool Claude Code's name stands for, or the name itself for a tool it does not know, for the lines, which
 // name tools as the window does (choice 10).
 export const tachikomaName = (claude: string) => Object.keys(TOOLS).find((name) => TOOLS[name]!.claude === claude) ?? claude;
+// The names of Tachikoma's own tools, each of which the table has (release 10 plan, step 11).
+export const TACHIKOMA_TOOLS: readonly string[] = Object.keys(TOOLS);
 
 // The to-do list's statuses: Tachikoma's `done` is Claude Code's `completed` (Task 5).
 const TO_CLAUDE: Record<string, string> = { pending: "pending", in_progress: "in_progress", done: "completed" };

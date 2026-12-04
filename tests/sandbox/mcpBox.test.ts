@@ -20,6 +20,7 @@ import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbo
 import { imageFor } from "../../src/sandbox/image.js";
 import { tempDir } from "../helpers.js";
 import { type FakeOptions, fakeServer } from "../mcp/fake.js";
+import { cleanUp } from "./cleanUp.js";
 
 // 8c-2a plan, Task 5: a server in the session's box, in real Docker: the block of its variables over its input, its
 // start and its stop. These are the measurement the design asks for ("checked by the tests below, not assumed") of what
@@ -39,19 +40,21 @@ async function realBox(ctx: TestContext) {
     ctx.skip(state === "denied" ? "this user is not allowed to use Docker" : "Docker is set to Windows containers");
   }
   const folder = tempDir("tachi-mcpbox-");
-  let box: DockerExecutor | undefined;
   const servers: Server[] = [];
-  onTestFinished(async () => {
-    await Promise.all(servers.map((s) => s.stop()));
-    await box?.stop();
-  });
   const info = await imageFor(folder);
   if (!info.built) ctx.skip(`the sandbox's image (${info.tag}) is not built`);
   const space = await dockerRoom();
   const got = boxLimits(undefined, space);
   if (!("limits" in got)) ctx.skip(got.problem);
   const opts = { image: info.tag, folder, limits: got.limits, user: boxUser(space), network: "off" } as const;
-  box = await DockerExecutor.start({ ...opts, mounts: [], session: `test-${randomUUID()}`, labels: TEST_LABEL });
+  const session = `test-${randomUUID()}`;
+  const box = await cleanUp(session).launch(
+    (run) => DockerExecutor.start({ ...opts, mounts: [], session, labels: TEST_LABEL }, run),
+    async (box) => {
+      await Promise.all(servers.map((s) => s.stop()));
+      await box.stop();
+    },
+  );
   const mcp: McpBox = { id: box.id, kind: "live", state: box.state, run: docker };
   const make = (config: ServerConfig) => {
     const server = new Server(config, { root: folder, env: process.env, onChange: () => {}, box: mcp });

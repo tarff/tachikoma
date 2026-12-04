@@ -4,10 +4,11 @@ import { type BigIntStats, type Dirent, realpathSync } from "node:fs";
 import { type FileHandle, lstat, mkdir, open, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import type { Shell } from "../safety/split.js";
 import { leaves, resolveIn } from "../tools/files.js";
 import { filesIn, findIn, searchIn } from "../tools/search.js";
 import { gitBranch } from "../tui/git.js";
-import { commandEnv, system32 } from "./env.js";
+import { commandEnv, gitBash, onPath, system32 } from "./env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "./executor.js";
 import { CommandLog } from "./log.js";
 import type { Flight, Left, Made, Match, Workspace } from "./workspace.js";
@@ -32,6 +33,24 @@ export function shellFor(platform: NodeJS.Platform = process.platform): { name: 
     };
   }
   return { name: "sh", argv: (c) => ["/bin/sh", "-c", c] };
+}
+
+// A skill's command line in the shell it asks for (release 10 plan, step 10; Q2):
+// bash, which on Windows is Git Bash, found
+// as hooks find it, never a bare `bash` that can be WSL's; PowerShell on Windows as the shell tool starts it.
+// A shell this
+// system cannot give throws, as a command that cannot be spawned does.
+function argvIn(shell: Shell, command: string): string[] {
+  if (process.platform === "win32") {
+    if (shell === "powershell") return shellFor("win32").argv(command);
+    const bash = gitBash();
+    if (!bash) throw new Error("Git Bash was not found");
+    return [bash, "-c", command];
+  }
+  if (shell === "powershell") throw new Error("PowerShell is used only on Windows");
+  const bash = onPath("bash");
+  if (!bash) throw new Error("bash was not found on PATH");
+  return [bash, "-c", command];
 }
 
 // Stops the shell and everything it started. Killing only the shell would leave its children running.
@@ -102,8 +121,8 @@ export class LocalExecutor implements Executor {
 
   // A command that cannot be spawned at all (a NUL character in it: Node's spawn throws ERR_INVALID_ARG_VALUE at once)
   // makes start throw, and the caller catches that; a spawn error reported later rejects `done` (choice 23).
-  start(command: string, cwd: string): Running {
-    const [file, ...args] = shellFor().argv(command);
+  start(command: string, cwd: string, shell?: Shell): Running {
+    const [file, ...args] = shell === undefined ? shellFor().argv(command) : argvIn(shell, command);
     // No stdin: a command waiting for input would otherwise wait forever.
     const child = spawn(file!, args, { cwd, env: commandEnv(), windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
     running.add(child);

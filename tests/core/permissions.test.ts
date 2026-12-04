@@ -250,6 +250,61 @@ describe("the gate's dangerous commands and protected writes", () => {
     expect(host.asked[0]!.warnings).toEqual([]);
   });
 
+  // Release 10 plan, step 10: a skill's bash line on Windows is read as bash, though the gate reads PowerShell there.
+  it("reads a shell action's command in the shell the action names", async () => {
+    const { gate, asked } = gateIn("project", true, undefined, { shell: "powershell" });
+    await gate.require(run("eval 'git push --force'"));
+    await gate.require({ ...run("eval 'git push --force'"), shell: "bash" });
+    expect(asked.map((a) => a.warnings!.length)).toEqual([0, 1]);
+  });
+
+  // Release 10 plan, step 10: a skill's command line is asked about as a command the model runs is,
+  // whatever the gate of
+  // the skill's call carries; a subagent's still names the subagent.
+  it("gives a fresh gate without a hook's allow or a call's decider, keeping the owner", async () => {
+    const { gate, asked } = gateIn("project");
+    await gate.withHook({ allow: true }).fresh().require(run("echo hi"));
+    await gate.deciding(async () => ({ allow: true })).fresh().require(run("echo hi"));
+    expect(asked.map((a) => a.summary)).toEqual(["run: echo hi", "run: echo hi"]);
+    const owners: (string | undefined)[] = [];
+    const lead = new PermissionGate("project", async (_s, _d, owner) => (owners.push(owner?.name), true));
+    const owner = { name: "t1", signal: new AbortController().signal, stop: () => {} };
+    await lead.for(owner).withHook({ allow: true }).fresh().require(run("echo hi"));
+    expect(owners).toEqual(["t1"]);
+  });
+
+  // Step 10's review: the skill's call's own gate marks the call asked and names its tool;
+  // its commands' questions do neither.
+  it("gives a fresh gate the session's own ask, not a call's, so the call is not marked asked and no tool is " +
+    "named", async () => {
+    const tools: (string | undefined)[] = [];
+    let marked = 0;
+    const lead = new PermissionGate("project", async (_s, _d, _o, _p, _w, _n, _r, tool) => (tools.push(tool), true));
+    const call = lead.noting(() => marked++, "Skill");
+    await call.withHook({ allow: true }).deciding(async () => undefined).fresh().require(run("echo hi"));
+    await call.fresh().require(run("echo hi"));
+    expect([marked, tools]).toEqual([0, [undefined, undefined]]);
+    await call.require(run("echo hi")); // the call's own question still is
+    expect([marked, tools[2]]).toEqual([1, "Skill"]);
+  });
+
+  // Codex's fourth final review, the user's choice: a fresh gate's question says it belongs to no call, so the window
+  // ties it to no call's row; a subagent's fresh gate still names the subagent, and danger warnings stay.
+  it("marks a fresh gate's question as no call's, through a subagent's gate too, its warnings kept", async () => {
+    const seen: [boolean | undefined, string | undefined, number][] = [];
+    const lead = new PermissionGate("project", async (_s, _d, owner, _p, warnings, _n, _r, _t, uncalled) => (
+      seen.push([uncalled, owner?.name, warnings?.length ?? 0]), true), undefined, { shell: "bash" });
+    const owner = { name: "t1", signal: new AbortController().signal, stop: () => {} };
+    await lead.noting(() => {}, "Skill").fresh().require(run("eval 'git push --force'"));
+    await lead.for(owner).fresh().require(run("echo hi"));
+    await lead.noting(() => {}, "Skill").require(run("echo hi"));
+    expect(seen).toEqual([[true, undefined, 1], [true, "t1", 0], [undefined, undefined, 0]]);
+    // A call's wrapper (noting) passes it on too (the final reviewer's re-check of round 5): here under a subagent's
+    // gate made from a call's.
+    await lead.noting(() => {}, "Skill").for(owner).fresh().require(run("echo hi"));
+    expect(seen[3]).toEqual([true, "t1", 0]);
+  });
+
   it("asks with no red lines for a command the check passes", async () => {
     const { gate, asked } = gateIn("project");
     await gate.require(run("echo hi"));

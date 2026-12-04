@@ -62,7 +62,7 @@ export const isFile = (file: string) => {
 export const COMMANDS =
   "/lead <provider:model>, /model, /login chatgpt, /logout chatgpt, /clear, /resume, /branch [name], /rename <name>, " +
   "/export [file], /compact [words], /autocompact <tokens>, /rewind, /tasks, /hooks, /mcp, /memory, /lesson <text>, " +
-  "/errors, /screen, /settings, /keybindings, /vim, /exit";
+  "/new-skill [words], /errors, /screen, /settings, /keybindings, /vim, /exit";
 // Release 8a plan, Task 7's words, approved by the user on 2026-11-06: the `/` menu's notes; /resume with no other
 // session saved; /branch before any prompt, or once saving has stopped (session.ts, "Saving fails"), and /rename then, as
 // nothing they wrote would be saved; and the in-window list's hint, whose Esc closes the list where `tachi -r`'s quits.
@@ -152,15 +152,18 @@ export const characters = (text: string) => {
 
 // What submit takes as a command: a command's name first, or a slash and a bare word ("/tmp is full"
 // is a message), or the shape of an MCP server's prompt, `/<name>:<prompt>`, first, which goes in a turn of its own, not
-// joined to the prompts queued beside it, as its words fill the prompt's arguments (release 8c plan, Task 13).
+// joined to the prompts queued beside it, as its words fill the prompt's arguments (release 8c plan, Task 13); so is a
+// skill the user may type, `skill` saying whether a first word names one (release 10 plan, step 15).
 export const NAMES = [
   "/exit", "/errors", "/lead", "/model", "/login", "/logout", "/tasks", "/hooks", "/mcp", "/screen", "/settings", "/keybindings", "/vim",
   "/clear", "/resume", "/branch", "/rename", "/export", "/compact", "/autocompact",
   "/memory", "/lesson", // 8d plan, step 28: so `/lesson some words` is a command, not a paid prompt
   "/rewind", "/undo", "/checkpoint", // release 9 plan, step 17: so `/rewind now` is a command, never a paid prompt
+  "/new-skill", // release 10 plan, step 23: so `/new-skill some words` is a command, and wins over a skill of that name
 ];
-export const isCommand = (text: string) =>
-  NAMES.includes(text.split(/\s+/)[0]!.toLowerCase()) || /^\/[a-z]+$/i.test(text) || /^\/[^\s/:]+:\S/.test(text);
+export const isCommand = (text: string, skill: (first: string) => boolean = () => false) =>
+  NAMES.includes(text.split(/\s+/)[0]!.toLowerCase()) || /^\/[a-z]+$/i.test(text) || /^\/[^\s/:]+:\S/.test(text) ||
+  skill(text.split(/\s+/)[0]!);
 
 // The settings file's entries a live edit applies here, in the design's table's order ("When a live change applies").
 // vimInsertModeRemaps is read at each key (vimTakes), and the editor at each Ctrl+G, /settings and /keybindings; both
@@ -171,11 +174,12 @@ export const isCommand = (text: string) =>
 // plan's Task 10 applies it). allowedSites is 8c-2b's, here for its line, as it waits for the next launch (8c-2b plan,
 // Step 3 and question 9). memory is 8d's, here for its line, as it waits for the next launch (8d plan, step 15 and
 // question Q20). fileCheckpointingEnabled is release 9's, here for its line, as it waits for the next launch too
-// (release 9 plan, step 2 and question Q3).
+// (release 9 plan, step 2 and question Q3). superpowers is release 10's, here for its line, as it waits for the next
+// launch too (release 10 plan, step 7 and question Q13).
 export const LIVE = [
   "lead", "mode", "sandbox", "network", "allowedSites", "judge", "effort", "fallback", "worker", "maxTasks",
   "status", "screen", "scrollSpeed", "editorMode", "vimInsertModeRemaps", "editor", "dangerousCommands", "autoCompactWindow",
-  "hooks", "disableAllHooks", "mcpServers", "theme", "memory", "fileCheckpointingEnabled",
+  "hooks", "disableAllHooks", "mcpServers", "theme", "memory", "fileCheckpointingEnabled", "superpowers",
 ] as const;
 export const FROM = ` (from ${SETTINGS})`;
 

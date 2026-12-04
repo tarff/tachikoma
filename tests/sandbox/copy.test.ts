@@ -22,6 +22,7 @@ import { shellTools } from "../../src/tools/commands.js";
 import { TOOLS } from "../../src/tools/index.js";
 import { Bus, callTool, FakeProvider, reply, tempDir } from "../helpers.js";
 import { fakeServer } from "../mcp/fake.js";
+import { cleanUp } from "./cleanUp.js";
 
 const TEST_LABEL = { "tachikoma.test": "1" }; // the plan's rule for every container a test starts
 
@@ -79,9 +80,12 @@ async function launch(ctx: TestContext, w: ReturnType<typeof world>, session: st
   };
   const ready = await sandboxReady(w.root, io, { session });
   if ("exit" in ready) throw new Error(said.join("\n"));
-  const started = await sandboxStart(w.root, ready, { network: "off", limits: undefined, session, labels: TEST_LABEL }, io);
+  const opts = { network: "off", limits: undefined, session, labels: TEST_LABEL } as const;
+  const started = await cleanUp(session).launch(
+    (run) => sandboxStart(w.root, ready, opts, { ...io, run }),
+    async (started) => void ("box" in started && (await started.box.stop())),
+  );
   if ("exit" in started) throw new Error(said.join("\n"));
-  onTestFinished(() => started.box.stop());
   return started;
 }
 
@@ -187,10 +191,11 @@ describe("tachi review and the copy's box, in real Docker", { timeout: 0 }, () =
     const manifest = { session, pid: child.pid, root: w.root, at: new Date().toISOString(), entries: {}, leftOut: [] };
     writeFileSync(path.join(folder, "manifest.json"), JSON.stringify(manifest));
     const labels = [...Object.entries(TEST_LABEL), ["tachikoma.session", session]].flatMap(([k, v]) => ["--label", `${k}=${v}`]);
-    const got = await docker(["run", "-d", "--pull", "never", "--network", "none", ...labels, info.tag, "sleep", "infinity"]);
+    // Removed when the test ends by its session label (cleanUp.ts), as the box is.
+    const got = await cleanUp(session).launch((run) =>
+      run(["run", "-d", "--pull", "never", "--network", "none", ...labels, info.tag, "sleep", "infinity"]),
+    );
     if (got === "missing" || got.code !== 0) throw new Error(got === "missing" ? "no docker" : got.err);
-    const id = got.out.trim();
-    onTestFinished(async () => void (await docker(["rm", "-f", id])));
     const listed = async () => {
       const ps = await docker(["ps", "-a", "-q", "--filter", `label=tachikoma.session=${session}`]);
       return ps === "missing" ? "" : ps.out.trim();

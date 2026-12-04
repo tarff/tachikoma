@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { symlink } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -27,9 +28,10 @@ import {
   type Provider,
   sentAll,
   type Setup,
+  type ToolSpec,
   type Turn,
 } from "../../src/core/types.js";
-import { type Executor, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
+import { type ExecResult, type Executor, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Unknown } from "../../src/exec/workspace.js";
 import { type Event, type Hook, readHooks } from "../../src/hooks/config.js";
@@ -37,12 +39,20 @@ import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { type Ran, runHook } from "../../src/hooks/run.js";
 import type { Offered } from "../../src/mcp/servers.js";
 import type { McpTools } from "../../src/mcp/tools.js";
+import type { Effort } from "../../src/providers/anthropic.js";
 import { fitted, LIMITS } from "../../src/providers/pictures.js";
 import { judgeOf } from "../../src/safety/judge.js";
-import { shellTools } from "../../src/tools/commands.js";
+import { type Skill, skillFrom } from "../../src/skills/load.js";
+import { type Offer, OFFER_REQUEST } from "../../src/skills/offer.js";
+import { Registry, SUPERPOWERS, TACHIKOMA } from "../../src/skills/registry.js";
+import { sessionStart } from "../../src/skills/start.js";
+import { DEFAULT_TIMEOUT, shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool, readFileTool, writeFileTool } from "../../src/tools/files.js";
+import { SUBAGENT_TOOLS } from "../../src/tools/index.js";
+import { matchText } from "../../src/tools/memory.js";
 import { shellText } from "../../src/tools/shell.js";
+import { skillTool } from "../../src/tools/skill.js";
 import { defineTool, type Tool, type ToolContext } from "../../src/tools/tool.js";
 import { screen, withoutTrailingRows } from "../../src/tui/describe.js";
 import { Pictures } from "../../src/tui/pictures.js";
@@ -2041,6 +2051,59 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect([summaries, errors]).toEqual([["Compacted."], []]);
   });
 
+  // Release 10 plan, step 22b: /compact and the automatic shortening are no change of conversation that drops an offer
+  // of a skill (the user's answer at the step: only Q29's five drop one). A lead each offer request of which is held
+  // until the test answers it; two turns of flaky's, the first offer said, the second on its way.
+  class OffersHeld extends Lead {
+    readonly offers: { stopped: () => boolean; answer: (text: string) => void }[] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      if (req.system !== OFFER_REQUEST) return super.complete(req);
+      return new Promise((resolve) =>
+        this.offers.push({ stopped: () => req.signal?.aborted === true, answer: (text) => resolve(reply(text)) }));
+    }
+  }
+  // A call of flaky's whose usage reports one token a character, as measured() does for a reply.
+  const measuredCall = (id: string) => (req: CompletionRequest): Turn => ({
+    ...callTool(id, "flaky", {}),
+    usage: { input: characters(req.system, req.messages, req.tools), output: 0, cacheRead: 0, cacheWrite: 0 },
+  });
+  const twoOffered = async (lead: OffersHeld) => {
+    const { session, bus, summaries } = await setup(lead, { tools: [flaky()], offers: true });
+    const said = offersOn(bus);
+    await session.send(big);
+    lead.offers[0]!.answer("first");
+    await sleep(0);
+    await session.send("again");
+    return { session, said, summaries };
+  };
+  const fixedMeasured = (done: string) => [measuredCall("f1"), measuredCall("f2"), measured(done)];
+  const keptBoth = async (lead: OffersHeld, said: Offer[]) => {
+    expect(said[0]!.live()).toBe(true);
+    expect(lead.offers[1]!.stopped()).toBe(false);
+    lead.offers[1]!.answer("second");
+    await sleep(0);
+    expect(said.map((o) => o.reason)).toEqual(["first", "second"]);
+  };
+
+  it("keeps an offer of a skill waiting, and one on its way, through /compact", async () => {
+    const lead = new OffersHeld("fake:a", [...fixedMeasured("One."), ...fixedMeasured("Two."), summaryOf("C.")],
+      1_000_000);
+    const { session, said, summaries } = await twoOffered(lead);
+    expect(await session.compact("")).toBeUndefined();
+    expect(summaries).toEqual(["C."]);
+    await keptBoth(lead, said);
+  });
+
+  it("keeps an offer of a skill waiting, and one on its way, through the automatic shortening", async () => {
+    const lead = new OffersHeld("fake:a", [...fixedMeasured("One."), ...fixedMeasured("Two."), summaryOf("S."),
+      reply("after")]);
+    const { session, said, summaries } = await twoOffered(lead);
+    session.autoCompact = 700;
+    await session.send("now this");
+    expect(summaries).toEqual(["S."]);
+    await keptBoth(lead, said);
+  });
+
   it("says a failed /compact in the line, the conversation unchanged; a stop is the caller's to say", async () => {
     const refusal = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
     const stop = new AbortController();
@@ -2265,7 +2328,9 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
   it("fires PreCompact and PostCompact for a subagent's shortening, with its agent fields, and no SessionStart", async () => {
     const lead = new Lead("fake:w", [measured("noted"), new TooLong("prompt is too long"), summaryOf("Sub summary."), reply("done")], 1_000_000);
     const said: Said[] = [{ event: "PreCompact" }, { event: "PostCompact" }, { event: "SessionStart", stdout: "not for a subagent" }];
-    const { session, errors, notes, inputs } = await setup(lead, { subagent: true, id: "t1" }, said, { id: "t1" });
+    // No using-superpowers text either (release 10 plan, step 20; A8).
+    const more = { subagent: true, id: "t1", superpowers: () => "SP" };
+    const { session, errors, notes, inputs } = await setup(lead, more, said, { id: "t1" });
     await session.send(big);
     await session.send("brief");
     const agent = { agent_id: "t1", agent_type: "Explore" };
@@ -2347,6 +2412,64 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect(notes).toEqual([LEFT_OUT]);
     expect(savedLines(transcript).find((l) => l.t === "shortened")).toEqual({ t: "shortened", at: expect.any(String), system: "t, read again", message });
     expect([errors, texts(session.messages.at(-1)!)]).toEqual([[], ["done"]]);
+  });
+
+  // Release 10 plan, step 20: after a shortening the using-superpowers text joins the new history's one message,
+  // first, with hooks or none; SessionStart hooks' text is checked for room first, as before, then this text, left out
+  // with its own line when it does not fit (the user's answers at step 20), never cut, never twice.
+  const SP_LEFT_OUT =
+    "The using-superpowers skill's text was left out: with it, the shortened conversation would not fit the " +
+    "model's window.";
+  const spPart = (text: string): Part => ({ type: "text", text, from: "skill" });
+  const skillParts = (messages: Message[]) =>
+    messages.flatMap((m) => m.parts).filter((p) => p.type === "text" && p.from === "skill");
+  const summed: Part = { type: "text", text: shortened("The user sent many x.", "now this") };
+  // The session's text, and the grey notes (not hook notes) it says.
+  async function withSuperpowers(lead: Provider, text: string, said?: Said[]) {
+    const made = await setup(lead, { superpowers: () => text }, said);
+    const spNotes: string[] = [];
+    made.bus.on("note", (line) => spNotes.push(line));
+    return { ...made, spNotes };
+  }
+
+  it.each([false, true])("puts the superpowers text first in a shortened message, once (hooks: %s)", async (hooked) => {
+    const turns = [measured("noted"), summaryOf("The user sent many x."), reply("done"), reply("ok")];
+    const lead = new Lead("fake:a", turns, 700);
+    const hook: Said = { event: "SessionStart", names: ["compact"], stdout: "plain words" };
+    const said = hooked ? [hook] : undefined;
+    const { session, errors, notes, transcript, spNotes } = await withSuperpowers(lead, "SP", said);
+    await session.send(big);
+    await session.send("now this");
+    await session.send("and then");
+    expect(lead.seen.map(isSummary)).toEqual([false, true, false, false]);
+    const hookParts = hooked ? [sessionText("plain words")] : [];
+    const message: Message = { role: "user", parts: [spPart("SP"), ...hookParts, summed] };
+    expect(lead.seen[2]!.messages).toEqual([message]);
+    expect(skillParts(lead.seen[3]!.messages)).toEqual([spPart("SP")]);
+    expect([errors, notes, spNotes]).toEqual([[], [], []]);
+    expect(savedLines(transcript).find((l) => l.t === "shortened")).toEqual(expect.objectContaining({ message }));
+  });
+
+  it("keeps SessionStart's text and leaves out the superpowers text, with its line, when both do not fit", async () => {
+    const lead = new Lead("fake:a", [measured("noted"), summaryOf("The user sent many x."), reply("done")], 700);
+    const said: Said[] = [{ event: "SessionStart", names: ["compact"], stdout: "plain words" }];
+    const { session, errors, notes, transcript, spNotes } = await withSuperpowers(lead, "z".repeat(1000), said);
+    await session.send(big);
+    await session.send("now this");
+    const message: Message = { role: "user", parts: [sessionText("plain words"), summed] };
+    expect(lead.seen[2]!.messages).toEqual([message]);
+    expect([errors, notes, spNotes]).toEqual([[], [], [SP_LEFT_OUT]]);
+    expect(savedLines(transcript).find((l) => l.t === "shortened")).toEqual(expect.objectContaining({ message }));
+  });
+
+  it("does not add the superpowers text twice when a shortened message keeps the turn's first message", async () => {
+    const turns: Script[] = [measured("", callTool("c1", "echo", { text: big })), summaryOf("Echoed."), reply("done")];
+    const lead = new Lead("fake:a", turns, 700);
+    const { session, errors } = await withSuperpowers(lead, "SP");
+    session.start("startup");
+    await session.send("go");
+    expect([lead.seen.map(isSummary), errors]).toEqual([[false, true, false], []]);
+    expect(skillParts(lead.seen[2]!.messages)).toEqual([spPart("SP")]);
   });
 
   // System prompt plan, Task 9 (decisions 8, 9 and 13; design, "What the model was told"): a shortening's fresh prompt,
@@ -3113,6 +3236,24 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
         expect.objectContaining({ hook_event_name: "PostCompact", trigger: "manual", compact_summary: "S" }),
       ]);
       expect(errors).toEqual([]);
+    });
+
+    // Release 10 plan, step 22b (Q29 (a)): the rewind menu's summarize changes the conversation.
+    it("drops an offer of a skill waiting and throws away one answered after it", async () => {
+      const lead = new OfferLead("a", [...fixedTurn("One."), ...fixedTurn("Two."), reply("Three."), summaryOf("S")]);
+      const { session, bus } = await started(lead, { tools: [flaky()], offers: true });
+      const said = offersOn(bus);
+      await session.send("one");
+      lead.offers[0]!.answer("first");
+      await sleep(0);
+      await talk(session, "two", "three");
+      expect(said[0]!.live()).toBe(true);
+      expect(await session.summarize(2, "up to")).toEqual({ summary: "S" });
+      expect(said[0]!.live()).toBe(false);
+      expect(lead.offers[1]!.stopped()).toBe(true);
+      lead.offers[1]!.answer("second");
+      await sleep(0);
+      expect(said.map((o) => o.reason)).toEqual(["first"]);
     });
 
     // The step's review (the user's choice): a PreCompact hook's plain text joins the summary's instructions, as at /compact.
@@ -4158,6 +4299,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect(s.lead.seen[0]!.at(-1)!.parts).toEqual(next);
   });
 
+  // Step 15's review (the user's choice): the stop gives the words back, so `cancelled`, nothing sent or saved.
   it("sends nothing and saves nothing when the user stops the turn while a UserPromptSubmit hook runs", async () => {
     const root = await folder();
     const abort = new AbortController();
@@ -4169,7 +4311,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       await pause(20);
     }
     abort.abort();
-    expect(await sent).toBeUndefined();
+    expect(await sent).toEqual({ cancelled: true });
     expect([s.session.messages, s.session.prompts, s.lead.seen, s.notes, s.errors]).toEqual([[], [], [], [], []]);
   });
 
@@ -4686,7 +4828,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     const sent = s.session.send("again", abort.signal);
     await started(s, 2);
     abort.abort();
-    expect(await sent).toBeUndefined();
+    expect(await sent).toEqual({ cancelled: true }); // the words back (step 15's review)
     expect(s.given.runs).toBe(last);
   });
 
@@ -6915,6 +7057,161 @@ describe("Session, the lesson ask", { timeout: 15_000 }, () => {
   });
 });
 
+// The offer of a skill (release 10 plan, step 22b): a lead whose conversation turns are scripted, each offer request
+// held until the test answers it, its stop kept; an answer the test gives after a stop is still given, as a provider
+// may give one.
+class OfferLead extends FakeProvider {
+  readonly offers: { request: Omit<CompletionRequest, "signal" | "shrunk" | "leftOut">; stopped: () => boolean;
+    answer: (text: string) => void }[] = [];
+  override complete(req: CompletionRequest): Promise<Turn> {
+    if (req.system !== OFFER_REQUEST) return super.complete(req);
+    const { signal, shrunk: _shrunk, leftOut: _leftOut, ...kept } = req;
+    return new Promise((resolve) => {
+      this.offers.push({ request: structuredClone(kept), stopped: () => signal?.aborted === true,
+        answer: (text) => resolve(reply(text)) });
+    });
+  }
+}
+// A tool of that name whose first call fails, its second works, and so on.
+const flaky = (name = "flaky") => {
+  let n = 0;
+  return defineTool(name, "Fails every other call", z.object({}), async () => {
+    if (n++ % 2 === 0) throw new Error(`${name} broke`);
+    return "worked";
+  });
+};
+// One turn of flaky's: its call fails, the same call works, then the model says `done`.
+const fixedTurn = (done = "done") => [callTool("f1", "flaky", {}), callTool("f2", "flaky", {}), reply(done)];
+// The offers said on the bus.
+const offersOn = (bus: Bus) => {
+  const said: Offer[] = [];
+  bus.on("offer", (o) => said.push(o));
+  return said;
+};
+const FIXED = "Failed call: flaky {}\nIts error: flaky broke\nThe call that worked: flaky {}";
+
+describe("Session, the offer of a skill (release 10 plan, step 22b)", { timeout: 15_000 }, () => {
+  const gate = () =>
+    ({ root: path.resolve("made-up-project"), gate: new PermissionGate("never", async () => false) }) as unknown as
+      Omit<ToolContext, "signal">;
+  const empty: Conversation = { id: "x", messages: [], system: "t", prompts: [], calls: [], nextPicture: 1,
+    nextTask: 1 };
+
+  function offering(tools: Tool[], turns: Turn[], more: Partial<ConstructorParameters<typeof Session>[0]> = {}) {
+    const bus = new Bus();
+    const lead = new OfferLead("a", turns);
+    const session = new Session({ lead, tools, system: "t", ctx: gate(), bus, offers: true, ...more });
+    return { session, lead, bus, said: offersOn(bus) };
+  }
+
+  it("asks the lead about a failed call a later call of the same job fixed, with memory off (Q11 (a)), apart from " +
+    "the conversation, and says its reason with the turn it kept", async () => {
+    const s = offering([flaky()], [...fixedTurn(), reply("Next.")]);
+    await s.session.send("go");
+    const messages = structuredClone(s.session.messages);
+    expect(s.lead.offers.map((o) => o.request)).toEqual([{ system: OFFER_REQUEST, tools: [], cache: false,
+      messages: [{ role: "user", parts: [{ type: "text", text: FIXED }] }] }]);
+    s.lead.offers[0]!.answer("retrying a flaky tool once");
+    await sleep(0);
+    expect(s.said).toEqual([{ reason: "retrying a flaky tool once", live: expect.any(Function), kept: {
+      failed: { name: "flaky", input: {} }, error: "flaky broke", worked: { name: "flaky", input: {} }, lessons: [],
+      turn: 1 } }]);
+    expect(s.said[0]!.live()).toBe(true);
+    // Neither the request nor its answer joins the conversation, nor the next request.
+    expect(s.session.messages).toEqual(messages);
+    await s.session.send("more");
+    expect(JSON.stringify(s.lead.seen.at(-1))).not.toMatch(/Failed call|retrying a flaky/);
+  });
+
+  it("asks about a failed call a stored lesson was attached to, with no later call working, from the lesson's own " +
+    "text as it was attached", async () => {
+    const lesson: Hit = { text: "Run git pull before pushing.", wing: WING, room: LESSONS, distance: 0.1,
+      label: "tachikoma lesson, agent-harness-3f9a1c2b, 2026-11-19", date: "2026-11-19T10:00:00" };
+    const palace = { search: async () => ({ is: "found" as const, hits: [lesson] }) } as unknown as Palace;
+    const s = offering([flaky()], [callTool("f1", "flaky", {}), reply("done")],
+      { lessons: { memory: { on: () => true, palace }, timeout: 10_000 } });
+    await s.session.send("go");
+    const result = s.session.messages.flatMap((m) => m.parts.flatMap((p) => (p.type === "tool_result" ? [p] : [])))[0]!;
+    expect(result.output).toContain(lesson.text); // attached to the error the model saw
+    const text = `Failed call: flaky {}\nIts error: flaky broke\nLesson attached to the error: ${matchText(lesson)}`;
+    expect(s.lead.offers.map((o) => o.request.messages)).toEqual([[{ role: "user", parts: [{ type: "text", text }] }]]);
+    s.lead.offers[0]!.answer("pushing after the remote moved");
+    await sleep(0);
+    expect(s.said.map((o) => o.kept)).toEqual([{ failed: { name: "flaky", input: {} }, error: "flaky broke",
+      lessons: [matchText(lesson)], turn: 1 }]);
+  });
+
+  it("asks nothing after a turn with neither a fixed failure nor a lesson attached", async () => {
+    const s = offering([flaky(), echo], [callTool("f1", "flaky", {}), callTool("e1", "echo", { text: "hi" }),
+      reply("done"), callTool("e2", "echo", { text: "hi" }), reply("done")]);
+    await s.session.send("one");
+    await s.session.send("two");
+    expect(s.lead.offers).toEqual([]);
+  });
+
+  it.each([["none"], ["None."], [""]])("says nothing when the lead answers %j", async (answer) => {
+    const s = offering([flaky()], fixedTurn());
+    await s.session.send("go");
+    s.lead.offers[0]!.answer(answer);
+    await sleep(0);
+    expect(s.said).toEqual([]);
+  });
+
+  it("sends nothing without offers, as with -p, nor from a subagent's session", async () => {
+    for (const more of [{ offers: false }, { subagent: true }]) {
+      const s = offering([flaky()], fixedTurn(), more);
+      await s.session.send("go");
+      expect(s.lead.offers).toEqual([]);
+    }
+  });
+
+  // The step's review: -p's session as cli.tsx makes it, with no `offers` given and the lesson ask on, so the turn's
+  // calls are recorded. The offer's request would start inside the turn's end, before send() returns (askOffer calls
+  // the lead at once, as the cases above read lead.offers straight after send), so none is missed by waiting too
+  // little.
+  it("sends nothing from a session made as -p's, no offers given, though its calls are recorded for the lesson ask",
+    async () => {
+      const bus = new Bus();
+      const asked: unknown[] = [];
+      const memory = { on: () => true, lesson: (ask: unknown) => void asked.push(ask) };
+      const lead = new OfferLead("a", fixedTurn());
+      const session = new Session({ lead, tools: [flaky()], system: "t", ctx: gate(), bus,
+        lessonAsk: { memory, room: "r", timeout: 1_000 } });
+      const said = offersOn(bus);
+      await session.send("go");
+      expect(asked).toHaveLength(1); // the lesson ask saw the fixed failure
+      expect([lead.offers, said]).toEqual([[], []]);
+    });
+
+  it("stops the request at the session's end, an answer after it saying nothing", async () => {
+    const s = offering([flaky()], fixedTurn());
+    await s.session.send("go");
+    await s.session.end("prompt_input_exit");
+    expect(s.lead.offers[0]!.stopped()).toBe(true);
+    s.lead.offers[0]!.answer("too late");
+    await sleep(0);
+    expect(s.said).toEqual([]);
+  });
+
+  // Q29 (a): /clear, /resume and /branch each load the conversation they open.
+  it.each([["/clear's new conversation", {}], ["/resume's conversation", {}], ["/branch's copy", { keepRuns: true }]])(
+    "drops an offer waiting and throws away one answered after loading %s", async (_, opts) => {
+      const s = offering([flaky()], [...fixedTurn("One."), ...fixedTurn("Two.")]);
+      await s.session.send("one");
+      s.lead.offers[0]!.answer("first");
+      await sleep(0);
+      await s.session.send("two");
+      expect(s.said[0]!.live()).toBe(true);
+      s.session.load(empty, opts);
+      expect(s.said[0]!.live()).toBe(false);
+      expect(s.lead.offers[1]!.stopped()).toBe(true);
+      s.lead.offers[1]!.answer("second");
+      await sleep(0);
+      expect(s.said.map((o) => o.reason)).toEqual(["first"]);
+    },
+  );
+});
+
 // Release 8e plan, step 14: PostModelSwitch, fired when a caller hands setLead the switch's fields, its text going with the
 // next request, a prompt's first one waiting for it up to 5 s from when the window started sending the prompt. The runs of
 // the events named to standIn are stood in, each answering when the test says, so a fake clock can time them.
@@ -7180,7 +7477,7 @@ describe("Session, PostModelSwitch (release 8e plan, step 14)", { timeout: 15_00
     const sent = s.session.send("go", stop.signal, undefined, Date.now());
     await wait(1_000);
     stop.abort();
-    expect(await sent).toBeUndefined();
+    expect(await sent).toEqual({ cancelled: true }); // the words back (step 15's review round 2)
     expect([b.seen, s.session.prompts, s.session.messages, waiting]).toEqual([[], [], [], ["t1 finished"]]);
     expect(s.hooks.runs).toBe(listed);
     runs[0]!.finish(ran("b leads now"));
@@ -7550,6 +7847,44 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
     expect(existsSync(path.join(dir, id, RESTORES))).toBe(true);
   });
 
+  // Release 10 plan, step 22b (Q29 (a)): a rewind of the conversation changes it, a code-only restore does not.
+  async function offered(more: Partial<ConstructorParameters<typeof Session>[0]> = {}) {
+    const { t, id } = saving();
+    const lead = new OfferLead("a", [...fixedTurn("One."), ...fixedTurn("Two.")]);
+    const bus = new Bus();
+    const said = offersOn(bus);
+    const session = new Session({ lead, tools: [flaky()], system: "t", ctx: more.ctx ?? (await tempContext()), bus, id,
+      transcript: t, rewinding: rereads(), offers: true, ...more });
+    await session.send("one");
+    lead.offers[0]!.answer("first");
+    await sleep(0);
+    await session.send("two");
+    return { session, lead, said };
+  }
+
+  it("drops an offer of a skill waiting and throws away one answered after a rewind", async () => {
+    const { session, lead, said } = await offered();
+    expect(said[0]!.live()).toBe(true);
+    expect(session.rewind(2)).toBe("done");
+    expect(said[0]!.live()).toBe(false);
+    expect(lead.offers[1]!.stopped()).toBe(true);
+    lead.offers[1]!.answer("second");
+    await sleep(0);
+    expect(said.map((o) => o.reason)).toEqual(["first"]);
+  });
+
+  it("keeps an offer of a skill waiting, and one on its way, through a code-only restore", async () => {
+    const ctx = await tempContext();
+    const { session, lead, said } = await offered({ ctx, copies: "off",
+      checkpoints: new Checkpoints(ctx.workspace, "off") });
+    expect(await session.restoreCode(1, async () => true)).toMatchObject({ kind: "done" });
+    expect(said[0]!.live()).toBe(true);
+    expect(lead.offers[1]!.stopped()).toBe(false);
+    lead.offers[1]!.answer("second");
+    await sleep(0);
+    expect(said.map((o) => o.reason)).toEqual(["first", "second"]);
+  });
+
   // Release 9 plan, step 15 (review point 8): Restore code and conversation together.
   describe("restoring code and conversation together", () => {
     // A transcript whose write of one kind of line fails, as `write` records a failure: without throwing. `whole`: the
@@ -7846,5 +8181,1330 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
       expect(c.contents()).toEqual(["a3", "b3"]);
       expect(existsSync(c.restores)).toBe(false);
     });
+  });
+});
+
+// Release 10 plan, step 11 (the design, "disallowed-tools"):
+// a skill's call hands its tools to a waiting set, which joins
+// the set in force when the next request is put together,
+// so every call of the reply holding the skill's runs untouched;
+// from then on the turn's requests offer none of them, an MCP tool found later included, and a call to one is refused;
+// the next turn has them back. A set given for the whole session (a fork skill's subagent's, step 17) lasts every turn.
+describe("Session, tools a skill takes away", () => {
+  const calls = (...c: [string, string, unknown][]) =>
+    ({ parts: c.map(([id, name, input]) => ({ type: "tool_call" as const, id, name, input })), usage });
+  // Each request's tools by name, beside the scripted replies.
+  class Offers extends FakeProvider {
+    readonly offered: string[][] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.offered.push(req.tools.map((t) => t.name));
+      return super.complete(req);
+    }
+  }
+  const lookup: Offered = {
+    spec: { name: "mcp__docs__lookup", description: "Looks a word up", inputSchema: { type: "object" } },
+    server: "docs", tool: "lookup", connection: 1, definition: "{}", forJudge: "Looks a word up",
+    forNote: "Looks a word up",
+  };
+  const other: Offered = { ...lookup, spec: { ...lookup.spec, name: "mcp__other__x" }, server: "other", tool: "x" };
+  const search = defineTool("tool_search", "Finds MCP tools", z.object({ query: z.string() }), async () => "none");
+  // `lookup` is offered once `found.now` is set, after the MCP tools offered from the start.
+  const mcpOf = (found: { now: boolean }, early: Offered[] = []): McpTools => ({
+    loaded: new Set(),
+    offer: () => ({ defined: [...early, ...(found.now ? [lookup] : [])], search }),
+    tool: (o) => ({ spec: o.spec, run: async () => "found" }),
+  });
+  const outputs = (m: Message) => m.parts.map((p) => (p.type === "tool_result" ? p.output : ""));
+  // The user's wording at step 11's review, and the session-long one's.
+  const forTurn = (name: string) => `Tool ${name} is not available for the rest of this turn.`;
+  const forSession = (name: string) => `Tool ${name} is not available in this session.`;
+
+  it("runs every call of the skill's reply, then offers and runs none of its tools until the turn ends", async () => {
+    const found = { now: false };
+    let session!: Session;
+    let skillRan!: () => void;
+    const ran = new Promise<void>((resolve) => (skillRan = resolve));
+    const skill = defineTool("skill", "Runs a skill", z.object({ skill: z.string() }), async () => {
+      try {
+        session.takeAway(["echo", "together", "tool_search", "mcp__docs__lookup"]);
+      } finally {
+        found.now = true; // found during the turn, after the skill's call
+        skillRan();
+      }
+      return "the skill's text";
+    });
+    // Started together with the skill's call, it finishes only once the skill has taken its tool away.
+    const together = {
+      ...defineTool("together", "Runs beside its kind", z.object({}), async () => (await ran, "alongside")),
+      parallel: true,
+    };
+    const lead = new Offers("a", [
+      calls(["c1", "skill", { skill: "deploy" }], ["c2", "together", {}], ["c3", "echo", { text: "after" }]),
+      calls(["c4", "echo", { text: "x" }], ["c5", "mcp__docs__lookup", {}], ["c7", "nope", {}]),
+      reply("done"),
+      callTool("c6", "echo", { text: "back" }),
+      reply("ok"),
+    ]);
+    session = new Session({
+      lead, tools: [skill, together, echo], system: "t", ctx: await tempContext(), bus: new Bus(), mcp: mcpOf(found),
+    });
+    await session.send("go");
+    expect(outputs(session.messages[2]!)).toEqual(["the skill's text", "alongside", "after"]);
+    expect(outputs(session.messages[4]!))
+      .toEqual([forTurn("echo"), forTurn("mcp__docs__lookup"), "Unknown tool: nope"]);
+    expect(lead.offered).toEqual([["skill", "together", "echo", "tool_search"], ["skill"], ["skill"]]);
+    await session.send("again");
+    expect(lead.offered.slice(3))
+      .toEqual(Array(2).fill(["skill", "together", "echo", "tool_search", "mcp__docs__lookup"]));
+    expect(outputs(session.messages.at(-2)!)).toEqual(["back"]);
+  });
+
+  // The user's choice at step 11's review:
+  // a name ending in `*` takes every tool whose name starts with the part before it.
+  it("takes every tool a name ending in * starts, an MCP tool found later included, and leaves the " +
+    "others", async () => {
+    const found = { now: false };
+    let session!: Session;
+    const skill = defineTool("skill", "Runs a skill", z.object({ skill: z.string() }), async () => {
+      session.takeAway(["mcp__docs__*"]);
+      found.now = true;
+      return "the skill's text";
+    });
+    const lead = new Offers("a", [
+      callTool("c1", "skill", { skill: "deploy" }),
+      calls(["c2", "mcp__docs__lookup", {}], ["c3", "mcp__other__x", {}]),
+      reply("done"),
+    ]);
+    session = new Session({
+      lead, tools: [skill], system: "t", ctx: await tempContext(), bus: new Bus(), mcp: mcpOf(found, [other]),
+    });
+    await session.send("go");
+    expect(lead.offered).toEqual(Array(3).fill(["skill", "tool_search", "mcp__other__x"]));
+    expect(outputs(session.messages[4]!)).toEqual([forTurn("mcp__docs__lookup"), "found"]);
+  });
+
+  // Step 11's second review, the user's choices: a tool in both sets gets the session's words;
+  // a refusal is no error and
+  // looks up no lessons, as a tool that does not exist does.
+  it("refuses a tool taken away both for the turn and for the session in the session's words", async () => {
+    let session!: Session;
+    const skill = defineTool("skill", "Runs a skill", z.object({ skill: z.string() }),
+      async () => (session.takeAway(["echo"]), "the skill's text"));
+    const lead = new Offers("a", [
+      callTool("c1", "skill", { skill: "deploy" }), callTool("c2", "echo", { text: "x" }), reply("done")]);
+    session = new Session({
+      lead, tools: [skill, echo], system: "t", ctx: await tempContext(), bus: new Bus(), takenAway: ["echo"],
+    });
+    await session.send("go");
+    expect(outputs(session.messages[4]!)).toEqual([forSession("echo")]);
+  });
+
+  it("reports no error and looks up no lessons for a call to a tool taken away", async () => {
+    const searched: string[] = [];
+    const palace = {
+      search: async (query: string) => (searched.push(query), { is: "found" as const, hits: [] }),
+    } as unknown as Palace;
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    let session!: Session;
+    const skill = defineTool("skill", "Runs a skill", z.object({ skill: z.string() }),
+      async () => (session.takeAway(["boom"]), "the skill's text"));
+    const lead = new Offers("a", [
+      callTool("c1", "skill", { skill: "deploy" }),
+      calls(["c2", "boom", {}], ["c3", "echo", { text: "x" }], ["c4", "nope", {}]),
+      reply("done"),
+    ]);
+    session = new Session({
+      lead, tools: [skill, echo, boom], system: "t", ctx: await tempContext(), bus, takenAway: ["echo"],
+      lessons: { memory: { on: () => true, palace }, timeout: 10_000 },
+    });
+    await session.send("go");
+    expect(outputs(session.messages[4]!)).toEqual([forTurn("boom"), forSession("echo"), "Unknown tool: nope"]);
+    // Only the tool that does not exist is an error with a lessons lookup.
+    expect(errors.map((e) => e.message)).toEqual(["Unknown tool: nope"]);
+    expect(searched).toHaveLength(1);
+    expect(searched[0]).toContain("nope");
+  });
+
+  it("takes a set given for the whole session away from every request of every turn, an MCP server's tools " +
+    "included", async () => {
+    const lead = new Offers("a", [
+      callTool("c1", "echo", { text: "x" }),
+      reply("done"),
+      calls(["c2", "mcp__docs__lookup", {}], ["c3", "mcp__other__x", {}]),
+      reply("ok"),
+    ]);
+    const session = new Session({
+      lead, tools: [echo, boom], system: "t", ctx: await tempContext(), bus: new Bus(),
+      mcp: mcpOf({ now: true }, [other]),
+      takenAway: ["echo", "mcp__docs__*"],
+    });
+    await session.send("go");
+    await session.send("again");
+    expect(lead.offered).toEqual(Array(4).fill(["boom", "tool_search", "mcp__other__x"]));
+    expect(outputs(session.messages[2]!)).toEqual([forSession("echo")]);
+    expect(outputs(session.messages[6]!)).toEqual([forSession("mcp__docs__lookup"), "found"]);
+  });
+
+  // Step 33 (the design's tests: "an MCP tool found later included, in the lead and in a fork's subagent"): a fork
+  // skill's subagent is a subagent's session given its set for the whole run (tasks.ts); a tool found after its first
+  // request is taken too.
+  it("takes an MCP tool found after the first request away under a fork's subagent's set for its whole run",
+    async () => {
+      const found = { now: false };
+      const finder = defineTool("finder", "Finds a tool", z.object({}), async () => ((found.now = true), "found one"));
+      const lead = new Offers("w", [
+        callTool("c1", "finder", {}),
+        calls(["c2", "mcp__docs__lookup", {}], ["c3", "mcp__other__x", {}]),
+        reply("done"),
+      ]);
+      const session = new Session({
+        lead, tools: [finder], system: "sub", ctx: await tempContext(), bus: new Bus(), subagent: true,
+        mcp: mcpOf(found, [other]), takenAway: ["mcp__docs__lookup"],
+      });
+      await session.send("look");
+      expect(found.now).toBe(true);
+      expect(lead.offered).toEqual(Array(3).fill(["finder", "tool_search", "mcp__other__x"]));
+      expect(outputs(session.messages[4]!)).toEqual([forSession("mcp__docs__lookup"), "found"]);
+    });
+});
+
+// Release 10 plan, step 12: the `skill` tool, its list of skills in its description, taken once for each request (Q6
+// (a)), whole until the lead's tokens per character are known (the user's answer at step 12).
+describe("Session, the skill tool", () => {
+  const skillOf = (name: string, front = ""): Skill => {
+    const text = `---\nname: ${name}\ndescription: does ${name}\n${front}---\n${name} $ARGUMENTS: !\`echo ${name}\`\n`;
+    return skillFrom(text, `/skills/${name}`, "userSettings").skill!;
+  };
+  // Each request's tools, beside the scripted replies.
+  class Offers extends FakeProvider {
+    readonly tools: ToolSpec[][] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.tools.push(structuredClone(req.tools));
+      return super.complete(req);
+    }
+  }
+  const described = (tools: ToolSpec[]) => tools.find((t) => t.name === "skill")?.description;
+  const outputs = (m: Message) => m.parts.map((p) => (p.type === "tool_result" ? p.output : ""));
+  // The tool as the launch makes it, over `list`, each command ending at once with `out of <command>`, exit code 1 when
+  // `o.fails`, every command allowed unless `o.no`; its tools taken away by the session `of` gives.
+  function toolOf(list: Skill[], of: () => Session, o: { no?: boolean; fails?: boolean } = {}) {
+    const active = new Set<string>();
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("not used")),
+      start: (handed) => {
+        const stdout = `out of ${handed.replace(/^exec 2>&1\n/, "")}\n`;
+        return standInRun(Promise.resolve<ExecResult>({ code: o.fails ? 1 : 0, signal: null, stdout, stderr: "" }));
+      },
+    };
+    const tool = skillTool({
+      registry: {
+        model: () => list.filter((s) => !s.disableModelInvocation),
+        lookup: (n) => list.find((s) => s.name === n),
+        kept: { user: { refused: "not used" }, project: { refused: "not used" } },
+      },
+      uses: new Map(),
+      active,
+      context: () => ({
+        sessionId: of().id,
+        projectDir: "/work",
+        effort: "",
+        gate: new PermissionGate("project", async () => !o.no),
+        executor,
+        cwd: "/work",
+        where: "host",
+        timeout: DEFAULT_TIMEOUT,
+        platform: "linux",
+        gitBash: () => null,
+        onPath: () => "/usr/bin/bash",
+      }),
+      takeAway: (names) => of().takeAway(names),
+      note: () => {},
+    });
+    return { tool, active };
+  }
+  const startLine = (id: string, tools: ToolSpec[]): Omit<Extract<Line, { t: "start" }>, "at"> => ({
+    t: "start", v: 1, id, project: "C:\\a project", lead: "fake:a", version: "0.8.0", print: false, system: "t", tools,
+  });
+  // The list each start and tools line saved, in order.
+  const savedLists = (file: string) =>
+    readFileSync(file, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Line)
+      .flatMap((l) => (l.t === "start" || l.t === "tools" ? [described(l.tools)] : []));
+
+  it("sends the list in its description, runs the skill called and takes its tools from the next request", async () => {
+    let session!: Session;
+    const { tool } = toolOf([skillOf("alpha", 'disallowed-tools: ["Write"]\n')], () => session);
+    const lead = new Offers("a", [
+      callTool("c1", "skill", { skill: "alpha", args: "now" }),
+      callTool("c2", "write_file", { path: "a.txt", content: "x" }),
+      reply("done"),
+    ]);
+    const ctx = await tempContext();
+    session = new Session({ lead, tools: [tool, writeFileTool, echo], system: "t", ctx, bus: new Bus(), skills: tool });
+    await session.send("go");
+    expect(described(lead.tools[0]!)).toContain("\n\nSkills:\n- alpha: does alpha");
+    expect(outputs(session.messages[2]!)).toEqual([
+      "Base directory for this skill: /skills/alpha\n\nalpha now: out of echo alpha\n",
+    ]);
+    const names = lead.tools.map((t) => t.map((s) => s.name));
+    expect(names).toEqual([["skill", "write_file", "echo"], ["skill", "echo"], ["skill", "echo"]]);
+    expect(outputs(session.messages[4]!)).toEqual(["Tool write_file is not available for the rest of this turn."]);
+  });
+
+  it("takes the list once a request: fit check, request and tools line agree as a skill switches on", async () => {
+    let session!: Session;
+    const { tool, active } = toolOf([skillOf("alpha"), skillOf("lazy", "paths: src/**\n")], () => session);
+    const counted: (string | undefined)[] = [];
+    const lead = Object.assign(new Offers("a", [callTool("c1", "echo", { text: "x" }), reply("done")]), {
+      contextWindow: async () => 1_000_000,
+      // The fit check's exact count, while there is no ratio yet: the `paths` skill switches on during it.
+      countTokens: async (req: CompletionRequest) => {
+        counted.push(described(req.tools));
+        active.add("lazy");
+        return 1;
+      },
+    });
+    const dir = tempDir("tachi-skill-");
+    const file = path.join(dir, "s1.jsonl");
+    const transcript = new Transcript(file, path.join(dir, "s1", "pictures"));
+    // The launch's start line holds the tools as made, the list whole (cli.tsx), which the first request's matches.
+    transcript.write(startLine("s1", [tool.spec, echo.spec]));
+    const ctx = await tempContext();
+    session = new Session({ lead, tools: [tool, echo], system: "t", ctx, bus: new Bus(), skills: tool, transcript });
+    await session.send("go");
+    const [first, second] = lead.tools.map(described);
+    expect(first).not.toContain("lazy");
+    expect(counted).toEqual([first]);
+    expect(second).toContain("- alpha: does alpha\n- lazy: does lazy");
+    expect(savedLists(file)).toEqual([first, second]);
+  });
+
+  it("takes the list for the lead's window and tokens per character, none before a reply; says over once", async () => {
+    const seen: [number | null, number | null][] = [];
+    const notes: string[] = [];
+    const stand = defineTool("skill", "Runs a skill", z.object({ skill: z.string() }), async () => "text");
+    const skills = {
+      listed: (window: number | null, tokens: (chars: number) => number | null) => {
+        seen.push([window, tokens(1000)]);
+        return { spec: { ...stand.spec, description: `list ${seen.length}` }, over: "the list is over" };
+      },
+    };
+    const turns = [callTool("c1", "echo", { text: "x" }), reply("done"), reply("again")];
+    const lead = Object.assign(new Offers("a", turns), { contextWindow: async () => 5_000 });
+    const bus = new Bus();
+    bus.on("note", (line) => notes.push(line));
+    const session = new Session({ lead, tools: [stand, echo], system: "t", ctx: await tempContext(), bus, skills });
+    await session.send("go");
+    session.load({ id: "c", messages: [], system: "t", prompts: [], calls: [], nextPicture: 1, nextTask: 1 });
+    await session.send("more");
+    expect(lead.tools.map(described)).toEqual(["list 1", "list 2", "list 3"]);
+    expect(seen.map(([window, tokens]) => [window, tokens === null ? null : "known"])).toEqual([
+      [5_000, null],
+      [5_000, "known"],
+      [5_000, null], // a loaded conversation starts afresh (fit.ts, Sizes)
+    ]);
+    expect(notes).toEqual(["the list is over"]);
+  });
+
+  // Step 12's review (the user's choice): a skill refused at its command's question ends as the shell tool's refusal
+  // does, declined, with no error, no lessons search and no PostToolUseFailure; a command that fails is a failed call.
+  it("ends a skill refused at its command's question as declined, and one whose command fails as failed", async () => {
+    const run = async (o: { no?: boolean; fails?: boolean }) => {
+      let session!: Session;
+      const { tool } = toolOf([skillOf("alpha")], () => session, o);
+      const searched: string[] = [];
+      const search = async (q: string) => (searched.push(q), { is: "found" as const, hits: [] });
+      const palace = { search } as unknown as Palace;
+      const bus = new Bus();
+      const errors = collectErrors(bus);
+      const outcomes: string[] = [];
+      bus.on("tool-end", (e) => outcomes.push(e.outcome));
+      const ctx = await tempContext();
+      const where: Where = {
+        sessionId: () => "s1", transcript: () => undefined, root: ctx.root, mode: () => "project",
+        effort: () => undefined, lead: () => "fake:a",
+      };
+      const post: Hook = {
+        event: "PostToolUseFailure", matcher: { all: true }, command: process.execPath, args: ["-e", ""], async: false,
+        where: '"PostToolUseFailure"',
+      };
+      const hooks = new Hooks({ hooks: [post], off: false, leftOut: [] }, where, bus);
+      const lead = new FakeProvider("a", [callTool("c1", "skill", { skill: "alpha" }), reply("done")]);
+      const lessons = { memory: { on: () => true, palace }, timeout: 10_000 };
+      session = new Session({ lead, tools: [tool], system: "t", ctx, bus, skills: tool, hooks, lessons });
+      await session.send("go");
+      const fired = hooks.runs.map((r) => r.event);
+      const result = outputs(session.messages[2]!);
+      return { outcomes, errors: errors.map((e) => e.message), searched: searched.length, fired, result };
+    };
+    const declined = 'Shell command permission check failed for pattern "echo alpha"';
+    expect(await run({ no: true })).toEqual({
+      outcomes: ["declined"], errors: [], searched: 0, fired: [], result: [declined],
+    });
+    const failed = 'Shell command failed for pattern "echo alpha":\nout of echo alpha';
+    expect(await run({ fails: true })).toEqual({
+      outcomes: ["failed"], errors: [failed], searched: 1, fired: ["PostToolUseFailure"], result: [failed],
+    });
+  });
+
+  it("gives a subagent no skill tool", async () => {
+    let session!: Session;
+    const { tool } = toolOf([skillOf("alpha")], () => session);
+    const worker = new Offers("w", [reply("found")]);
+    const ctx = await tempContext();
+    // As the launch makes them: SUBAGENT_TOOLS, and no `skills` (cli.tsx).
+    const tasks = new Tasks({
+      bus: new Bus(), max: 8, worker: () => worker, system: "sub", tools: SUBAGENT_TOOLS, ctx,
+    });
+    const lead = new Offers("a", [callTool("c1", "delegate", { description: "look", task: "find x" }), reply("done")]);
+    const tools = [tool, delegateTool(tasks, { headless: false })];
+    session = new Session({ lead, tools, system: "t", ctx, bus: new Bus(), skills: tool });
+    await session.send("go");
+    expect(lead.tools[0]!.map((t) => t.name)).toEqual(["skill", "delegate"]);
+    expect(worker.tools[0]!.map((t) => t.name)).toEqual(["read_file", "find_files", "search_files"]);
+  });
+
+  it("loads a session saved with one list, resumed with another, writing one tools line for it", async () => {
+    const dir = tempDir("tachi-skill-");
+    const file = path.join(dir, "s1.jsonl");
+    const pictures = path.join(dir, "s1", "pictures");
+    let session!: Session;
+    const before = toolOf([skillOf("alpha")], () => session).tool;
+    // The launch's start line holds the tools as made, the list whole (cli.tsx).
+    const saved = new Transcript(file, pictures);
+    saved.write(startLine("s1", [before.spec, echo.spec]));
+    const first = new FakeProvider("a", [reply("hi")]);
+    const ctx = await tempContext();
+    const opts = { tools: [before, echo], system: "t", ctx, bus: new Bus(), skills: before, transcript: saved };
+    session = new Session({ lead: first, ...opts });
+    await session.send("go");
+    const was = before.spec.description;
+    expect(savedLists(file)).toEqual([was]);
+
+    // A new launch, a skill added since.
+    const after = toolOf([skillOf("alpha"), skillOf("beta")], () => session).tool;
+    const lead = new Offers("a", [reply("again")]);
+    const again = await tempContext();
+    session = new Session({ lead, tools: [after, echo], system: "t", ctx: again, bus: new Bus(), skills: after });
+    const r = readTranscript(file, pictures);
+    if ("problem" in r) throw new Error(r.problem);
+    const transcript = new Transcript(file, pictures);
+    const { messages, system, prompts, calls, nextPicture, nextTask, tools } = r;
+    session.load({ id: r.start.id, messages, system, transcript, prompts, calls, nextPicture, nextTask, tools });
+    await session.send("more");
+    const sent = described(lead.tools[0]!);
+    expect(sent).toContain("- alpha: does alpha\n- beta: does beta");
+    expect(savedLists(file)).toEqual([was, sent]);
+    expect(session.messages.map((m) => texts(m))).toEqual([["go"], ["hi"], ["more"], ["again"]]);
+  });
+
+  // Release 10 plan, step 14 (A7): a `paths` skill joins the list at the next request once the lead's own read_file,
+  // write_file or edit_file has worked on a file inside the project that its patterns match, hooks or none. In a
+  // project holding src/a.ts, x.ts and notes.txt, and src/out, a junction to a folder outside it holding a.ts: each
+  // request's list after the lead's `calls`, how each call ended, and the skills switched on. `o.mode` is the gate's,
+  // with its `answers`; `o.rewrite`, a PreToolUse hook's new file_path for every call, from the project's root.
+  async function lazily(calls: Turn[], o: { mode?: "ask" | "never"; answers?: boolean[]; rewrite?: string } = {}) {
+    let session!: Session;
+    const { tool, active } = toolOf([skillOf("alpha"), skillOf("lazy", "paths: src/**/*.ts\n")], () => session);
+    const made = await tempContext(o.mode ?? "never", o.answers ?? []);
+    const { root } = made;
+    mkdirSync(path.join(root, "src"));
+    for (const f of ["src/a.ts", "x.ts", "notes.txt"]) writeFileSync(path.join(root, f), "one\n");
+    const away = tempDir("tachi-away-");
+    writeFileSync(path.join(away, "a.ts"), "one\n");
+    await symlink(away, path.join(root, "src", "out"), "junction");
+    // The shell's commands end at once, running nothing.
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("not used")),
+      start: () => standInRun(Promise.resolve<ExecResult>({ code: 0, signal: null, stdout: "one\n", stderr: "" })),
+    };
+    const ctx = { ...made, executor };
+    const tasks = new Tasks({
+      bus: new Bus(), max: 8, worker: () => new FakeProvider("w", []), system: "sub", tools: [], ctx,
+    });
+    onTestFinished(() => void tasks.stop());
+    const bus = new Bus();
+    const outcomes: string[] = [];
+    bus.on("tool-end", (e) => outcomes.push(e.outcome));
+    let hooks: Hooks | undefined;
+    if (o.rewrite !== undefined) {
+      const updatedInput = { file_path: path.join(root, o.rewrite) };
+      const answer = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput } });
+      const pre: Hook = {
+        event: "PreToolUse", matcher: { all: true }, command: process.execPath,
+        args: ["-e", `process.stdin.resume().on("end", () => process.stdout.write(${JSON.stringify(answer)}))`],
+        async: false, where: '"PreToolUse"',
+      };
+      const where: Where = {
+        sessionId: () => "s1", transcript: () => undefined, root, mode: () => o.mode ?? "never",
+        effort: () => undefined, lead: () => "fake:a",
+      };
+      hooks = new Hooks({ hooks: [pre], off: false, leftOut: [] }, where, bus);
+    }
+    const lead = new Offers("a", [...calls, reply("done")]);
+    const shells = shellTools(tasks, { shell: "sh", headless: false });
+    const tools = [tool, readFileTool, writeFileTool, editFileTool, ...shells];
+    session = new Session({ lead, tools, system: "t", ctx, bus, skills: tool, ...(hooks && { hooks }) });
+    await session.send("go");
+    return { lists: lead.tools.map(described), outcomes, active: [...active] };
+  }
+
+  it.each<[string, Turn]>([
+    ["a read", callTool("c1", "read_file", { path: "src/a.ts" })],
+    ["a write", callTool("c1", "write_file", { path: "src/b.ts", content: "x" })],
+    ["an edit", callTool("c1", "edit_file", { path: "src/a.ts", old_text: "one", new_text: "two" })],
+  ])("switches a paths skill on for the next request after %s of a file it matches, with no hooks", async (_, call) => {
+    const { lists, outcomes, active } = await lazily([call]);
+    expect(outcomes).toEqual(["ok"]);
+    expect(lists[0]).toContain("- alpha: does alpha");
+    expect(lists[0]).not.toContain("lazy");
+    expect(lists[1]).toContain("- alpha: does alpha\n- lazy: does lazy");
+    expect(active).toEqual(["lazy"]);
+  });
+
+  it("switches nothing on for a refused or failed read, a file outside the project, one not matched, or a command",
+    async () => {
+      const cases: [Turn, Parameters<typeof lazily>[1], string][] = [
+        [callTool("c1", "read_file", { path: "src/out/a.ts" }), { mode: "ask", answers: [false] }, "declined"],
+        [callTool("c1", "read_file", { path: "src/missing.ts" }), {}, "failed"],
+        [callTool("c1", "read_file", { path: "src/out/a.ts" }), {}, "ok"],
+        [callTool("c1", "read_file", { path: "notes.txt" }), {}, "ok"],
+        [callTool("c1", "shell", { command: "cat src/a.ts" }), {}, "ok"],
+      ];
+      for (const [call, o, ended] of cases) {
+        const { lists, outcomes, active } = await lazily([call], o);
+        expect([outcomes, lists.filter((l) => l?.includes("lazy")), active]).toEqual([[ended], [], []]);
+      }
+    });
+
+  it("judges `..` in the model's path by where it really leads", async () => {
+    expect((await lazily([callTool("c1", "read_file", { path: "./lib/../src/a.ts" })])).active).toEqual(["lazy"]);
+    expect((await lazily([callTool("c1", "read_file", { path: "src/../x.ts" })])).active).toEqual([]);
+  });
+
+  it("goes by the path a PreToolUse hook's rewrite gave the call", async () => {
+    const to = await lazily([callTool("c1", "read_file", { path: "notes.txt" })], { rewrite: "src/a.ts" });
+    expect([to.outcomes, to.active]).toEqual([["ok"], ["lazy"]]);
+    expect(to.lists[1]).toContain("- lazy: does lazy");
+    const from = await lazily([callTool("c1", "read_file", { path: "src/a.ts" })], { rewrite: "notes.txt" });
+    expect([from.outcomes, from.active]).toEqual([["ok"], []]);
+  });
+
+  it("switches nothing on for a subagent's read of a matching file", async () => {
+    let session!: Session;
+    const { tool, active } = toolOf([skillOf("lazy", "paths: src/**/*.ts\n")], () => session);
+    const ctx = await tempContext();
+    mkdirSync(path.join(ctx.root, "src"));
+    writeFileSync(path.join(ctx.root, "src", "a.ts"), "one\n");
+    const read = () => [callTool("w1", "read_file", { path: "src/a.ts" }), reply("found")];
+    // Through delegate, as the launch makes a subagent (cli.tsx): SUBAGENT_TOOLS and no `skills`.
+    const worker = new FakeProvider("w", read());
+    const tasks = new Tasks({
+      bus: new Bus(), max: 8, worker: () => worker, system: "sub", tools: SUBAGENT_TOOLS, ctx,
+    });
+    const delegating = callTool("c1", "delegate", { description: "look", task: "read src/a.ts" });
+    const lead = new Offers("a", [delegating, reply("done")]);
+    const tools = [tool, delegateTool(tasks, { headless: false })];
+    session = new Session({ lead, tools, system: "t", ctx, bus: new Bus(), skills: tool });
+    await session.send("go");
+    expect(lead.tools.map(described).filter((l) => l?.includes("lazy"))).toEqual([]);
+    // And a session marked as a subagent's, even one handed the skills.
+    const sub = new Session({
+      lead: new FakeProvider("w", read()), tools: [tool, readFileTool], system: "sub", ctx, bus: new Bus(),
+      skills: tool, subagent: true,
+    });
+    await sub.send("read it");
+    expect(outputs(sub.messages[2]!)).toEqual(["     1\tone"]);
+    expect([...active]).toEqual([]);
+  });
+});
+
+// Release 10 plan, step 15: a skill typed as `/name args`. UserPromptSubmit sees the typed line, then
+// UserPromptExpansion gets the command's fields, and only then do the skill's commands run; the model is given the
+// typed line, then the skill's text, marked a skill's (Q32 (a)).
+describe("Session, a typed skill", { timeout: 15_000 }, () => {
+  // The hook appends its input to the file named by its first argument, then, its fourth in ms later, prints its second
+  // and exits with its third.
+  const SCRIPT = `const fs = require("fs");
+const [out, stdout, code, wait] = process.argv.slice(2);
+let text = "";
+process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () => {
+  fs.appendFileSync(out, text + "\\n");
+  setTimeout(() => (process.stdout.write(stdout), process.exit(Number(code))), Number(wait));
+});`;
+  const skillOf = (name: string, source: Skill["source"] = "userSettings", front = "") => {
+    const text = `---\nname: ${name}\ndescription: does ${name}\n${front}---\n${name} $ARGUMENTS: !\`echo ${name}\`\n`;
+    return skillFrom(text, `/skills/${name}`, source).skill!;
+  };
+  // Each request's tools' names, beside the scripted replies.
+  class Offers extends FakeProvider {
+    readonly tools: string[][] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.tools.push(req.tools.map((t) => t.name));
+      return super.complete(req);
+    }
+  }
+  type Says = { event: Event; stdout: string; code?: number; wait?: number };
+  // The skill tool as the launch makes it, each command ending at once with `out of <command>`, exit code 1 when
+  // `o.fails`, every command allowed unless `o.no`; hooks at `o.says`, each matching every command, handed to the
+  // shared path too; `o.recall`, the note from memory. With `o.make`, how a skill's model is made, the shared path
+  // chooses a typed skill's model for its turn (step 16); `o.lead` leads in place of the stand-in, `o.fallback` rescues
+  // a refusal.
+  // With `o.worker`, a fork skill's subagent runs on it and is waited for, as with -p (step 18).
+  async function setup(o: {
+    says?: Says[]; turns: Turn[]; no?: boolean; fails?: boolean; recall?: SessionRecall;
+    make?: (spec: string) => Provider; lead?: Provider; fallback?: Provider; worker?: Provider;
+  }) {
+    const own = await tempDir("tachi-typed-");
+    const script = path.join(own, "hook.cjs");
+    writeFileSync(script, SCRIPT);
+    const out = path.join(own, "inputs.jsonl");
+    const hooks: Hook[] = (o.says ?? []).map((s) => ({
+      event: s.event,
+      matcher: { all: true },
+      command: process.execPath,
+      args: [script, out, s.stdout, String(s.code ?? 0), String(s.wait ?? 0)],
+      async: false,
+      where: "",
+    }));
+    const ran: string[] = [];
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("not used")),
+      start: (handed) => {
+        const command = handed.replace(/^exec 2>&1\n/, "");
+        ran.push(command);
+        const done: ExecResult = { code: o.fails ? 1 : 0, signal: null, stdout: `out of ${command}\n`, stderr: "" };
+        return standInRun(Promise.resolve(done));
+      },
+    };
+    const bus = new Bus();
+    const notes: string[] = [];
+    bus.on("note", (line) => notes.push(line));
+    bus.on("hook-note", (line) => notes.push(line));
+    const ctx = await tempContext();
+    const where: Where = {
+      sessionId: () => "s1", transcript: () => undefined, root: ctx.root, mode: () => "never", effort: () => undefined,
+      lead: () => "fake:a",
+    };
+    let session!: Session;
+    const kept = { user: { refused: "not used" }, project: { refused: "not used" } };
+    const hooked = hooks.length ? new Hooks({ hooks, off: false, leftOut: [] }, where, bus) : undefined;
+    const worker = o.worker;
+    const tasks = worker && new Tasks({ bus, max: 1, worker: () => worker, system: "sub", tools: [], ctx });
+    const tool = skillTool({
+      registry: { model: () => [], lookup: () => undefined, kept },
+      uses: new Map(),
+      active: new Set(),
+      context: () => ({
+        sessionId: session.id,
+        projectDir: "/work",
+        effort: "",
+        gate: new PermissionGate("project", async () => !o.no),
+        executor,
+        cwd: "/work",
+        where: "host",
+        timeout: DEFAULT_TIMEOUT,
+        platform: "linux",
+        gitBash: () => null,
+        onPath: () => "/usr/bin/bash",
+        ...(o.make && { models: { lead: session.lead, lastReply: session.lastReply, make: o.make } }),
+        ...(hooked && { hooks: hooked }),
+        ...(tasks && { fork: { tasks, wait: true } }),
+      }),
+      takeAway: (names) => session.takeAway(names),
+      note: (line) => bus.emit("note", line),
+    });
+    const lead = new Offers("a", o.turns);
+    session = new Session({
+      lead: o.lead ?? lead, tools: [tool, writeFileTool, echo], system: "t", ctx, bus, skills: tool,
+      ...(hooked && { hooks: hooked }),
+      ...(o.recall && { recall: o.recall }),
+      ...(o.fallback && { fallback: o.fallback }),
+    });
+    const lines = () => (existsSync(out) ? readFileSync(out, "utf8").split("\n").filter(Boolean) : []);
+    const inputs = () => lines().map((l) => JSON.parse(l) as Record<string, unknown>);
+    // The prompt `line`, typing `skill` with `args`, the user asked through `ask` when given.
+    const typed = (line: string, skill: Skill, args: string, ask?: (question: string) => Promise<boolean>) =>
+      session.send(line, undefined, undefined, undefined, tool.typed(skill, args, ask));
+    return { session, lead, tool, ran, notes, inputs, typed, bus };
+  }
+  const answer = (fields: object) =>
+    JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptExpansion", ...fields } });
+  const hookText = (event: Event, text: string) => ({ type: "text", text: `${event} hook:\n${text}`, from: "hooks" });
+  type SessionRecall = ConstructorParameters<typeof Session>[0]["recall"];
+
+  it("fires UserPromptExpansion after UserPromptSubmit, with the typed line and the skill's fields, from each source",
+    async () => {
+      const says: Says[] = [{ event: "UserPromptSubmit", stdout: "" }, { event: "UserPromptExpansion", stdout: "" }];
+      const cases: [Skill, string][] = [
+        [skillOf("alpha", "builtin"), "builtin"],
+        [skillOf("alpha", "userSettings"), "userSettings"],
+        [{ ...skillOf("alpha", "projectSettings"), name: "project:alpha" }, "projectSettings"],
+      ];
+      for (const [skill, source] of cases) {
+        const s = await setup({ says, turns: [reply("ok")] });
+        const prompt = `/${skill.name}   two words`;
+        await s.typed(prompt, skill, "two words");
+        expect(s.inputs()).toEqual([
+          expect.objectContaining({ hook_event_name: "UserPromptSubmit", prompt }),
+          expect.objectContaining({
+            hook_event_name: "UserPromptExpansion", expansion_type: "slash_command", command_name: skill.name,
+            command_args: "two words", command_source: source, prompt,
+          }),
+        ]);
+      }
+    });
+
+  it("sends the typed line, then the skill's text marked a skill's, once each, and a UserPromptExpansion hook's text",
+    async () => {
+      const says: Says[] = [{ event: "UserPromptExpansion", stdout: answer({ additionalContext: "mind the tests" }) }];
+      const s = await setup({ says, turns: [reply("ok")] });
+      expect(await s.typed("/alpha now", skillOf("alpha"), "now")).toBeUndefined();
+      expect(s.lead.seen).toHaveLength(1);
+      expect(s.lead.seen[0]!.at(-1)!.parts).toEqual([
+        { type: "text", text: "/alpha now" },
+        {
+          type: "text",
+          text: "Base directory for this skill: /skills/alpha\n\nalpha now: out of echo alpha\n",
+          from: "skill",
+        },
+        hookText("UserPromptExpansion", "mind the tests"),
+      ]);
+      expect(s.ran).toEqual(["echo alpha"]);
+      // What was typed is the prompt, by the rules rewind and memory already have.
+      expect(s.session.prompts).toEqual(["/alpha now"]);
+    });
+
+  it.each([
+    ["a block", JSON.stringify({ decision: "block", reason: "not today" }), 0, { blocked: "not today" },
+      "A UserPromptExpansion hook blocked /alpha: not today"],
+    ["exit 2 with no error output", "", 2, { blocked: "" }, "A UserPromptExpansion hook blocked /alpha."],
+    ["a continue: false", JSON.stringify({ continue: false, stopReason: "halt" }), 0, { stopped: "halt", unsent: true },
+      "A UserPromptExpansion hook stopped the turn: halt"],
+  ] as const)("runs no command and sends nothing at a UserPromptExpansion hook's %s",
+    async (_name, stdout, code, ended, line) => {
+      const s = await setup({ says: [{ event: "UserPromptExpansion", stdout, code }], turns: [reply("ok")] });
+      expect(await s.typed("/alpha now", skillOf("alpha"), "now")).toEqual(ended);
+      expect([s.ran, s.lead.seen, s.session.messages, s.session.prompts, s.notes]).toEqual([[], [], [], [], [line]]);
+    });
+
+  it("takes the skill's disallowed-tools away from the turn's first request, and gives them back at the next turn",
+    async () => {
+      const s = await setup({ turns: [reply("ok"), reply("again")] });
+      await s.typed("/alpha now", skillOf("alpha", "userSettings", 'disallowed-tools: ["Write"]\n'), "now");
+      await s.session.send("more");
+      expect(s.lead.tools).toEqual([["skill", "echo"], ["skill", "write_file", "echo"]]);
+    });
+
+  it("starts no request for a skill that does not run, giving its one line, its notes said", async () => {
+    const says: Says[] = [{ event: "UserPromptSubmit", stdout: "" }];
+    const failing = await setup({ turns: [reply("ok")], fails: true, says });
+    const two = { ...skillOf("alpha"), body: "!`echo one`\n!`echo two`\n" };
+    expect(await failing.typed("/alpha", two, "")).toEqual({
+      unexpanded: 'Shell command failed for pattern "echo one":\nout of echo one',
+    });
+    const after = [failing.ran, failing.lead.seen, failing.session.messages, failing.session.prompts];
+    expect(after).toEqual([["echo one"], [], [], []]);
+    const declined = await setup({ turns: [reply("ok")], no: true });
+    expect(await declined.typed("/alpha", skillOf("alpha"), "")).toEqual({
+      unexpanded: 'Shell command permission check failed for pattern "echo alpha"',
+      declined: true,
+    });
+    expect([declined.ran, declined.lead.seen]).toEqual([[], []]);
+    // The lines gathered before it stopped are said.
+    const noted = await setup({ turns: [reply("ok")] });
+    const stopped = { ...noted.tool.typed(skillOf("alpha"), ""), run: async () => ({
+      refused: "it stopped", notes: ["Not run in /alpha: echo zero (blocked by hook)"],
+    }) };
+    await noted.session.send("/alpha", undefined, undefined, undefined, stopped);
+    expect(noted.notes).toEqual(["Not run in /alpha: echo zero (blocked by hook)"]);
+  });
+
+  // Codex's final review: a skill whose run fails with an error of its own, as an executor's at a broken box, did not
+  // run, its error the one line, so the window gives the words back and -p ends its session as at any skill that did
+  // not run.
+  it("gives a skill's run that throws as a skill that did not run, its error the line", async () => {
+    const s = await setup({ turns: [reply("ok")] });
+    const broken = { ...s.tool.typed(skillOf("alpha"), ""), run: async () => {
+      throw new Error("The sandbox stopped working: gone.");
+    } };
+    expect(await s.session.send("/alpha", undefined, undefined, undefined, broken))
+      .toEqual({ unexpanded: "The sandbox stopped working: gone." });
+    expect([s.lead.seen, s.session.messages, s.session.prompts]).toEqual([[], [], []]);
+  });
+
+  // Step 15's review (the user's choices): a stop during UserPromptExpansion's hook, the note's search or the switch's
+  // wait runs none of the skill's commands, sends nothing, and gives the words back (`cancelled`).
+  it("runs no command and gives the words back at a stop during the UserPromptExpansion hook", async () => {
+    const abort = new AbortController();
+    const s = await setup({ says: [{ event: "UserPromptExpansion", stdout: "", wait: 3_000 }], turns: [reply("ok")] });
+    const typed = s.tool.typed(skillOf("alpha"), "now");
+    const sent = s.session.send("/alpha now", abort.signal, undefined, undefined, typed);
+    for (let i = 0; !s.inputs().length; i++) {
+      if (i === 500) throw new Error("the hook never started");
+      await sleep(20);
+    }
+    abort.abort();
+    expect(await sent).toEqual({ cancelled: true });
+    expect([s.ran, s.lead.seen, s.session.messages, s.session.prompts]).toEqual([[], [], [], []]);
+  });
+
+  it("runs no command and gives the words back at a stop during the search for the note from memory", async () => {
+    const abort = new AbortController();
+    const searched: string[] = [];
+    const palace = { searchTwo: (words: string) => (searched.push(words), new Promise(() => {})) } as unknown as Palace;
+    const recall = { memory: { on: () => true, palace }, room: "r", timeout: 1_000 };
+    const s = await setup({ turns: [reply("ok")], recall });
+    s.session.start("startup");
+    const typed = s.tool.typed(skillOf("alpha"), "now");
+    const sent = s.session.send("/alpha now", abort.signal, undefined, undefined, typed);
+    for (let i = 0; !searched.length; i++) {
+      if (i === 500) throw new Error("the search never started");
+      await sleep(20);
+    }
+    abort.abort();
+    expect(await sent).toEqual({ cancelled: true });
+    expect([searched, s.ran, s.lead.seen, s.session.messages]).toEqual([["/alpha now"], [], [], []]);
+  });
+
+  it("runs no command and gives the words back at a stop while the switch's PostModelSwitch hook is waited for",
+    async () => {
+      const abort = new AbortController();
+      const s = await setup({ says: [{ event: "PostModelSwitch", stdout: "", wait: 3_000 }], turns: [reply("ok")] });
+      const fields = { from_model: "a", to_model: "a", requested_model: "fake:a", source: "command" };
+      s.session.setLead(s.lead, fields);
+      const typed = s.tool.typed(skillOf("alpha"), "now");
+      const sent = s.session.send("/alpha now", abort.signal, undefined, Date.now(), typed);
+      await sleep(500); // well inside the 5 s wait (SWITCH_WAIT)
+      abort.abort();
+      expect(await sent).toEqual({ cancelled: true });
+      expect([s.ran, s.lead.seen, s.session.messages]).toEqual([[], [], []]);
+    });
+
+  // Step 15's review round 2 (the user's choice): an ordinary prompt stopped at either wait gives its words back too.
+  it("gives an ordinary prompt's words back at a stop during the search for the note from memory", async () => {
+    const abort = new AbortController();
+    const searched: string[] = [];
+    const palace = { searchTwo: (words: string) => (searched.push(words), new Promise(() => {})) } as unknown as Palace;
+    const recall = { memory: { on: () => true, palace }, room: "r", timeout: 1_000 };
+    const s = await setup({ turns: [reply("ok")], recall });
+    s.session.start("startup");
+    const sent = s.session.send("hello there", abort.signal);
+    for (let i = 0; !searched.length; i++) {
+      if (i === 500) throw new Error("the search never started");
+      await sleep(20);
+    }
+    abort.abort();
+    expect(await sent).toEqual({ cancelled: true });
+    expect([s.lead.seen, s.session.messages, s.session.prompts]).toEqual([[], [], []]);
+  });
+
+  it("gives an ordinary prompt's words back at a stop while the switch's PostModelSwitch hook is waited for",
+    async () => {
+      const abort = new AbortController();
+      const s = await setup({ says: [{ event: "PostModelSwitch", stdout: "", wait: 3_000 }], turns: [reply("ok")] });
+      s.session.setLead(s.lead, { from_model: "a", to_model: "a", requested_model: "fake:a", source: "command" });
+      const sent = s.session.send("hello there", abort.signal, undefined, Date.now());
+      await sleep(500); // well inside the 5 s wait (SWITCH_WAIT)
+      abort.abort();
+      expect(await sent).toEqual({ cancelled: true });
+      expect([s.lead.seen, s.session.messages, s.session.prompts]).toEqual([[], [], []]);
+    });
+
+  // Step 16: a skill's `model` and `effort` for the one turn it is typed in (Q8, Q9 (a), Q24 (a)).
+  describe("its model", () => {
+    const QUESTION = "This skill runs on `other:x`, which will be sent this conversation. Go ahead";
+    // A stand-in model with the id given, holding an effort as Anthropic's does, and asked its window, each ask kept.
+    class Model extends FakeProvider {
+      effort: Effort | undefined;
+      readonly windows: number[] = [];
+      constructor(id: string, turns: (Turn | Error)[], effort?: Effort) {
+        super("", turns);
+        (this as { id: string }).id = id;
+        this.effort = effort;
+      }
+      setEffort(effort: Effort | undefined): void {
+        this.effort = effort;
+      }
+      async contextWindow(): Promise<number | null> {
+        this.windows.push(1);
+        return null;
+      }
+    }
+    // Makes each spec from `models`, recording which.
+    const maker = (models: Record<string, Provider>) => {
+      const made: string[] = [];
+      return { made, make: (spec: string) => (made.push(spec), models[spec]!) };
+    };
+    const front = (lines: string) => skillOf("alpha", "userSettings", lines);
+
+    it("runs the turn on the skill's model and the next turn on the lead, the lead never switched", async () => {
+      const b = new Model("fake:b", [reply("from b")]);
+      const m = maker({ "fake:b": b });
+      const s = await setup({ turns: [reply("from a")], make: m.make });
+      const switched: string[] = [];
+      s.bus.on("lead", (id) => switched.push(id));
+      const used: string[] = [];
+      s.bus.on("usage", (u) => used.push(u.provider));
+      expect(await s.typed("/alpha now", front("model: fake:b\n"), "now")).toBeUndefined();
+      // The skill's model got the request, after its window was asked, and its usage is its own.
+      expect([b.seen.length, b.windows.length, s.lead.seen.length]).toEqual([1, 1, 0]);
+      expect(b.seen[0]!.at(-1)!.parts[0]).toEqual({ type: "text", text: "/alpha now" });
+      expect(s.session.messages.at(-1)!.lead).toBe("fake:b");
+      await s.session.send("more");
+      expect([b.seen.length, s.lead.seen.length]).toEqual([1, 1]);
+      expect([s.session.lead, switched, used, m.made]).toEqual([s.lead, [], ["fake:b", "fake:a"], ["fake:b"]]);
+    });
+
+    it("asks before another provider's model, and on a no keeps the lead, saying so", async () => {
+      const x = new Model("other:x", [reply("from x")]);
+      const s = await setup({ turns: [reply("from a")], make: maker({ "other:x": x }).make });
+      const asked: string[] = [];
+      const no = async (question: string) => (asked.push(question), false);
+      await s.typed("/alpha now", front("model: other:x\n"), "now", no);
+      expect(asked).toEqual([QUESTION]);
+      expect([x.seen.length, s.lead.seen.length, s.ran]).toEqual([0, 1, ["echo alpha"]]);
+      expect(s.notes).toEqual(["/alpha stays on the lead: you said no to other:x."]);
+    });
+
+    it("runs on another provider's model on a yes, and asks nothing for the lead's own provider", async () => {
+      const x = new Model("other:x", [reply("from x")]);
+      const b = new Model("fake:b", [reply("from b")]);
+      const s = await setup({ turns: [], make: maker({ "other:x": x, "fake:b": b }).make });
+      const asked: string[] = [];
+      const yes = async (question: string) => (asked.push(question), true);
+      await s.typed("/alpha now", front("model: other:x\n"), "now", yes);
+      await s.typed("/alpha now", front("model: fake:b\n"), "now", yes);
+      expect([asked, x.seen.length, b.seen.length, s.lead.seen.length]).toEqual([[QUESTION], 1, 1, 0]);
+    });
+
+    it("keeps the lead with its line when there is no way to ask, as with -p", async () => {
+      const x = new Model("other:x", [reply("from x")]);
+      const s = await setup({ turns: [reply("from a")], make: maker({ "other:x": x }).make });
+      await s.typed("/alpha now", front("model: other:x\n"), "now");
+      expect([x.seen.length, s.lead.seen.length]).toEqual([0, 1]);
+      expect(s.notes).toEqual([
+        "/alpha stays on the lead: with -p there is no one to ask before this conversation is sent to other:x.",
+      ]);
+    });
+
+    it("keeps the lead with its line when the skill's model is not set up", async () => {
+      const make = (spec: string): Provider => {
+        throw new Error(`Set OTHER_KEY to use ${spec}`);
+      };
+      const s = await setup({ turns: [reply("from a")], make });
+      await s.typed("/alpha now", front("model: other:x\n"), "now", async () => true);
+      expect(s.lead.seen.length).toBe(1);
+      expect(s.notes).toEqual(["/alpha stays on the lead: other:x is not set up (Set OTHER_KEY to use other:x)."]);
+    });
+
+    it("gives the words back at a stop during the model's question, running no command and sending nothing",
+      async () => {
+        const abort = new AbortController();
+        const x = new Model("other:x", [reply("from x")]);
+        const s = await setup({ turns: [reply("from a")], make: maker({ "other:x": x }).make });
+        const stop = async () => (abort.abort(), false); // Ctrl-C at the question cancels it, and the turn
+        const typed = s.tool.typed(front("model: other:x\n"), "now", stop);
+        expect(await s.session.send("/alpha now", abort.signal, undefined, undefined, typed)).toEqual({
+          cancelled: true,
+        });
+        expect([s.ran, x.seen, s.lead.seen, s.session.messages, s.session.prompts]).toEqual([[], [], [], [], []]);
+      });
+
+    it("keeps the lead with its line when a PreModelSwitch hook stops the switch, the hook sent source skill",
+      async () => {
+        const deny = JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: "PreModelSwitch", permissionDecision: "deny", permissionDecisionReason: "No",
+          },
+        });
+        const b = new Model("fake:b", [reply("from b")]);
+        const s = await setup({
+          says: [{ event: "PreModelSwitch", stdout: deny }],
+          turns: [reply("from a")],
+          make: maker({ "fake:b": b }).make,
+        });
+        await s.typed("/alpha now", front("model: fake:b\n"), "now");
+        expect([b.seen.length, s.lead.seen.length]).toEqual([0, 1]);
+        expect(s.inputs()).toEqual([expect.objectContaining({
+          hook_event_name: "PreModelSwitch", source: "skill", from_model: "a", to_model: "b", requested_model: "fake:b",
+        })]);
+        expect(s.notes).toEqual(["/alpha stays on the lead: the switch to fake:b was stopped by a hook: No."]);
+      });
+
+    it("runs inherit with an effort on a model made for the turn, the lead's own effort unchanged after it",
+      async () => {
+        const opus = "anthropic:claude-opus-5-5";
+        const own = new Model(opus, [reply("from the lead")], "low");
+        const turn = new Model(opus, [reply("with effort")]);
+        const m = maker({ [opus]: turn });
+        const s = await setup({ turns: [], lead: own, make: m.make });
+        await s.typed("/alpha now", front("model: inherit\neffort: high\n"), "now");
+        expect([turn.seen.length, turn.effort, own.seen.length, own.effort]).toEqual([1, "high", 0, "low"]);
+        expect(m.made).toEqual([opus]);
+        await s.session.send("more");
+        expect([turn.seen.length, own.seen.length, own.effort, s.session.lead]).toEqual([1, 1, "low", own]);
+      });
+
+    it("leaves the effort out with its line on a model that is not Anthropic's", async () => {
+      const b = new Model("fake:b", [reply("from b")]);
+      const s = await setup({ turns: [], make: maker({ "fake:b": b }).make });
+      await s.typed("/alpha now", front("model: fake:b\neffort: high\n"), "now");
+      expect([b.seen.length, b.effort]).toEqual([1, undefined]);
+      expect(s.notes).toEqual(["/alpha's effort is left out: fake:b is not an Anthropic model."]);
+    });
+
+    // Q24 (a): the configured fallback rescues a refusal by the skill's model with no further question.
+    it("has the configured fallback rescue a refusal by the skill's model, asking nothing more", async () => {
+      const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+      const x = new Model("other:x", [refused]);
+      const rescue = new Model("third:c", [reply("rescued")]);
+      const s = await setup({ turns: [], make: maker({ "other:x": x }).make, fallback: rescue });
+      const asked: string[] = [];
+      await s.typed("/alpha now", front("model: other:x\n"), "now", async (question) => (asked.push(question), true));
+      expect([asked, x.seen.length, rescue.seen.length, s.lead.seen.length]).toEqual([[QUESTION], 1, 1, 0]);
+      expect(s.session.messages.at(-1)!.lead).toBe("third:c");
+    });
+
+    // Review round 1 (the user's rule): a live effort change during a skill's turn on an Anthropic model reaches that
+    // model from its next request when the skill named no effort of its own; a skill's own effort holds for its turn.
+    // The lead takes the change either way.
+    class Sending extends Model {
+      readonly sent: (Effort | undefined)[] = [];
+      first?: () => void; // called once, while the first request is out
+      override async complete(req: CompletionRequest): Promise<Turn> {
+        this.sent.push(this.effort);
+        const first = this.first;
+        this.first = undefined;
+        first?.();
+        return super.complete(req);
+      }
+    }
+    it.each([
+      ["names no effort, takes a live change from its next request", "", ["low", "max"]],
+      ["names its own effort, keeps it for its turn", "effort: high\n", ["high", "high"]],
+    ] as const)("has a turn on an Anthropic model whose skill %s, the lead taking the change either way",
+      async (_name, effort, sent) => {
+        const opus = "anthropic:claude-opus-5-5";
+        const sonnet = "anthropic:claude-sonnet-5-5";
+        const own = new Model(opus, [], "low");
+        const turn = new Sending(sonnet, [callTool("c1", "echo", { text: "hi" }), reply("done")]);
+        const s = await setup({ turns: [], lead: own, make: maker({ [sonnet]: turn }).make });
+        // As the window's settings watch makes a live change (liveEdits.ts): the lead's, then the turn's.
+        turn.first = () => {
+          own.setEffort("max");
+          s.session.effortChanged("max");
+        };
+        await s.typed("/alpha now", front(`model: sonnet\n${effort}`), "now");
+        expect([turn.sent, own.effort]).toEqual([sent, "max"]);
+      });
+
+    // Codex's third final review, the user's choice: a skill the model starts during a typed skill's turn fills in
+    // ${CLAUDE_EFFORT} from the model running that turn, which `leading` gives (cli.tsx's skill context reads it).
+    it("gives the turn's model as the one leading during the turn, and the lead's after it", async () => {
+      const efforts: (Effort | undefined)[] = [];
+      let s!: Awaited<ReturnType<typeof setup>>;
+      class Probe extends Model {
+        override async complete(req: CompletionRequest): Promise<Turn> {
+          efforts.push(s.session.leading.effort);
+          return super.complete(req);
+        }
+      }
+      const b = new Probe("fake:b", [reply("from b")], "high");
+      s = await setup({ turns: [reply("from a")], make: maker({ "fake:b": b }).make });
+      await s.typed("/alpha now", front("model: fake:b\n"), "now");
+      expect([efforts, s.session.leading]).toEqual([["high"], s.lead]);
+    });
+
+    // Review round 1: an error row written during a skill's turn names the turn's model as its lead.
+    it("names the turn's model as the lead of an error row written during the turn", async () => {
+      const b = new Model("fake:b", [new Error("down")]);
+      const s = await setup({ turns: [reply("from a")], make: maker({ "fake:b": b }).make });
+      const errors = collectErrors(s.bus);
+      await s.typed("/alpha now", front("model: fake:b\n"), "now");
+      expect(errors.map((e) => [e.attempted, e.lead])).toEqual([["request to fake:b", "fake:b"]]);
+    });
+
+    // Review round 2: a live effort change while the user is asked about the skill's model is not lost, and under a
+    // lead that is not Anthropic's the turn starts at the effort set live, not the launch's that its model was made
+    // with.
+    it("starts the turn at an effort changed live while its model's question is open", async () => {
+      const sonnet = "anthropic:claude-sonnet-5-5";
+      const turn = new Sending(sonnet, [reply("done")], "low"); // "low": the launch's, as makeProvider gives it
+      const s = await setup({ turns: [], make: maker({ [sonnet]: turn }).make });
+      const ask = async () => (s.session.effortChanged("max"), true);
+      await s.typed("/alpha now", front("model: sonnet\n"), "now", ask);
+      expect(turn.sent).toEqual(["max"]);
+    });
+
+    it("starts the turn at the effort set live before it, under a lead that is not Anthropic's", async () => {
+      const sonnet = "anthropic:claude-sonnet-5-5";
+      const turn = new Sending(sonnet, [reply("done")], "low"); // "low": the launch's, as makeProvider gives it
+      const s = await setup({ turns: [], make: maker({ [sonnet]: turn }).make });
+      s.session.effortChanged("max");
+      await s.typed("/alpha now", front("model: sonnet\n"), "now", async () => true);
+      expect(turn.sent).toEqual(["max"]);
+    });
+  });
+
+  // Step 18: -p types a skill through the same path with no way to ask (cli.tsx). Each kind of stop ends the turn with
+  // no request to the model and its line; a skill's model of the lead's own provider, and another provider's, are the
+  // "its model" tests above that pass no way to ask.
+  describe("with no way to ask, as with -p", () => {
+    const stdout = (o: object) => JSON.stringify(o);
+    type Case = [string, { says?: Says[]; no?: boolean; fails?: boolean }, object, string[], string[]];
+    it.each<Case>([
+      ["a UserPromptExpansion hook's block", { says: [{ event: "UserPromptExpansion",
+        stdout: stdout({ decision: "block", reason: "not today" }) }] }, { blocked: "not today" }, [],
+      ["A UserPromptExpansion hook blocked /alpha: not today"]],
+      ["a command the gate declines", { no: true }, {
+        unexpanded: 'Shell command permission check failed for pattern "echo alpha"', declined: true }, [], []],
+      ["a failed command", { fails: true }, {
+        unexpanded: 'Shell command failed for pattern "echo alpha":\nout of echo alpha' }, ["echo alpha"], []],
+      ["a PreSkillShellCommand hook's continue: false", { says: [{ event: "PreSkillShellCommand",
+        stdout: stdout({ continue: false, stopReason: "halt" }) }] }, {
+        unexpanded: "Operation stopped by hook: halt", declined: true }, [], []],
+    ])("ends the turn at %s with no request to the model and its line", async (_name, o, ended, ran, notes) => {
+      const s = await setup({ ...o, turns: [reply("ok")] });
+      expect(await s.typed("/alpha now", skillOf("alpha"), "now")).toEqual(ended);
+      expect([s.ran, s.lead.seen, s.session.messages, s.notes]).toEqual([ran, [], [], notes]);
+    });
+
+    it("waits for a fork skill's subagent and sends the lead its answer after the typed line", async () => {
+      const worker = new FakeProvider("w", [reply("found it")]);
+      const s = await setup({ turns: [reply("ok")], worker });
+      const forky = skillOf("forky", "userSettings", "context: fork\n");
+      expect(await s.typed("/forky now", forky, "now")).toBeUndefined();
+      const text = "Base directory for this skill: /skills/forky\n\nforky now: out of echo forky\n";
+      const task = { role: "user", parts: [{ type: "text", text }] };
+      expect(worker.seen).toEqual([[task]]); // the filled text alone, none of the conversation
+      expect(s.lead.seen).toHaveLength(1);
+      expect(s.lead.seen[0]!.at(-1)!.parts).toEqual([
+        { type: "text", text: "/forky now" },
+        { type: "text", text: "found it", from: "skill" },
+      ]);
+      expect(s.notes).toEqual([]); // waited for: no "started in the background" line
+    });
+  });
+});
+
+// Release 10 plan, step 20 (Q13, Q26, Q28): the text given at session start, in superpowers' own form (the user's
+// choice at step 19): the listed using-superpowers skill's text as written, then the built-in tool map, then on a
+// Windows host with the sandbox off the line giving Git Bash's path.
+describe("Session, using-superpowers at session start", { timeout: 15_000 }, () => {
+  const MAP_FILE = path.join(SUPERPOWERS, "using-superpowers", "references", "tachikoma-tools.md");
+  const BOLD =
+    "**Below is the full content of your 'superpowers:using-superpowers' skill - your introduction to using skills. " +
+    "For all other skills, use the 'skill' tool:**";
+  const blankEnds = (text: string) => text.replace(/^\n+|\n+$/g, "");
+  const wrapped = (body: string, bash?: string) => {
+    const map = blankEnds(readFileSync(MAP_FILE, "utf8"));
+    const parts = ["<EXTREMELY_IMPORTANT>\nYou have superpowers.", BOLD, body, map, ...(bash ? [bash] : [])];
+    return `${parts.join("\n\n")}\n</EXTREMELY_IMPORTANT>`;
+  };
+  // The built-in using-superpowers' text, its frontmatter removed.
+  const builtIn = () => {
+    const file = readFileSync(path.join(SUPERPOWERS, "using-superpowers", "SKILL.md"), "utf8");
+    return blankEnds(file.slice(file.indexOf("\n---\n") + 5));
+  };
+  // A registry over the real built-in skills, with a user's own using-superpowers when `own` gives its SKILL.md.
+  const registryWith = async (own?: string) => {
+    const dir = tempDir("tachi-start-");
+    const home = path.join(dir, "home");
+    if (own !== undefined) {
+      const folder = path.join(home, ".tachikoma", "skills", "using-superpowers");
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, "SKILL.md"), own);
+    }
+    return Registry.open({ home, root: path.join(dir, "proj"), commands: [] });
+  };
+  const linux = { platform: "linux", where: "host", gitBash: () => null } as const;
+
+  it("wraps the built-in using-superpowers, its frontmatter removed, then the built-in tool map", async () => {
+    const start = sessionStart({ superpowers: undefined, registry: await registryWith(), ...linux });
+    expect(start?.()).toBe(wrapped(builtIn()));
+  });
+
+  it("holds a user's own using-superpowers as written, nothing filled in or run, and the built-in map", async () => {
+    const own =
+      "---\nname: using-superpowers\ndescription: Mine.\n---\n\nMy rules for $ARGUMENTS in ${CLAUDE_SKILL_DIR}.\n" +
+      "!`echo hi`\n\n";
+    const start = sessionStart({ superpowers: true, registry: await registryWith(own), ...linux });
+    expect(start?.()).toBe(wrapped("My rules for $ARGUMENTS in ${CLAUDE_SKILL_DIR}.\n!`echo hi`"));
+  });
+
+  // Codex's second final review, the user's choice: a user's own using-superpowers marked
+  // `disable-model-invocation: true` is the user's to type, so nothing is given at start, nor after /clear or
+  // shortening, which ask for the text again; it is still there to type.
+  it("gives nothing when the user's own using-superpowers is for the user only, and it stays typable", async () => {
+    const own = "---\nname: using-superpowers\ndescription: Mine.\ndisable-model-invocation: true\n---\n\nMy rules.\n";
+    const registry = await registryWith(own);
+    const start = sessionStart({ superpowers: true, registry, ...linux });
+    expect([start?.(), start?.()]).toEqual([undefined, undefined]);
+    expect(registry.find("using-superpowers")?.body).toBe("\nMy rules.\n");
+  });
+
+  it("is not given when the superpowers setting is false", async () => {
+    expect(sessionStart({ superpowers: false, registry: await registryWith(), ...linux })).toBeUndefined();
+  });
+
+  // Q28 part 1, narrowed at step 19 (the user's approval): only on a Windows host, with the sandbox off, and Git Bash
+  // found; inside the quotes a ' in the path is written twice, as PowerShell needs.
+  it("ends with the Git Bash line only on a Windows host with the sandbox off and Git Bash found", async () => {
+    const registry = await registryWith();
+    const found = "C:\\Program Files\\Git's\\bin\\bash.exe";
+    const line =
+      "On this Windows host Git Bash is at C:\\Program Files\\Git's\\bin\\bash.exe. To run a skill's script with it " +
+      "from PowerShell: & 'C:\\Program Files\\Git''s\\bin\\bash.exe' '<the script's full path>' <arguments>";
+    const text = (platform: NodeJS.Platform, where: "host" | "box", bash: string | null) =>
+      sessionStart({ superpowers: true, registry, platform, where, gitBash: () => bash })?.();
+    expect(text("win32", "host", found)).toBe(wrapped(builtIn(), line));
+    expect(text("win32", "host", null)).toBe(wrapped(builtIn()));
+    expect(text("win32", "box", found)).toBe(wrapped(builtIn()));
+    expect(text("linux", "host", found)).toBe(wrapped(builtIn()));
+    expect(text("darwin", "host", found)).toBe(wrapped(builtIn()));
+  });
+
+  // Given to the lead with the next message at a launch and after /clear (A8), first, before SessionStart hooks' text
+  // (the user's answer at step 20); never at a resume or /branch (Q25 (a)), never for a subagent; marked a skill's
+  // text.
+  const SP = "the superpowers text";
+  const sp: Part = { type: "text", text: SP, from: "skill" };
+  const typedPart = (text: string): Part => ({ type: "text", text });
+  const given = (seen: Message[]) =>
+    seen.flatMap((m) => m.parts).filter((p) => p.type === "text" && p.from === "skill");
+  const conversation = (id: string, messages: Message[] = []): Conversation => ({
+    id, messages, system: "t", prompts: [], calls: [], nextPicture: 1, nextTask: 1,
+  });
+  // A SessionStart hook in a folder of the test's own that reads its input and prints `stdout`.
+  const startHook = (stdout: string): Hooks => {
+    const root = tempDir("tachi-start-hook-");
+    const script = path.join(root, "hook.cjs");
+    writeFileSync(script, `process.stdin.resume().on("end", () => process.stdout.write(${JSON.stringify(stdout)}));`);
+    const hook: Hook = {
+      event: "SessionStart", matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "",
+    };
+    const where: Where = {
+      sessionId: () => "s1", transcript: () => undefined, root, mode: () => "never", effort: () => undefined,
+      lead: () => "fake:a",
+    };
+    return new Hooks({ hooks: [hook], off: false, leftOut: [] }, where, new Bus());
+  };
+  // The text's builder is `superpowers` when given, even as none, `SP` otherwise.
+  type Launch = {
+    superpowers?: () => string | undefined; hooks?: Hooks; subagent?: boolean; skills?: ReturnType<typeof skillTool>;
+  };
+  async function launched(o: Launch = {}) {
+    const bus = new Bus();
+    const lead = new Offers("a", [reply("ok"), reply("ok"), reply("ok")]);
+    const ctx = await tempContext();
+    const superpowers = "superpowers" in o ? o.superpowers : () => SP;
+    const session = new Session({
+      lead, tools: [echo, ...(o.skills ? [o.skills] : [])], system: "t", ctx, bus,
+      ...(superpowers && { superpowers }),
+      ...(o.hooks && { hooks: o.hooks }),
+      ...(o.subagent && { subagent: true }),
+      ...(o.skills && { skills: o.skills }),
+    });
+    return { session, lead };
+  }
+  // Each request's tools, beside the scripted replies.
+  class Offers extends FakeProvider {
+    readonly tools: ToolSpec[][] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.tools.push(structuredClone(req.tools));
+      return super.complete(req);
+    }
+  }
+
+  it("with no hooks, gives the text first in the first message after a launch, and only once", async () => {
+    const { session, lead } = await launched();
+    session.start("startup");
+    await session.send("go");
+    await session.send("again");
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([sp, typedPart("go")]);
+    expect(lead.seen[1]!.at(-1)!.parts).toEqual([typedPart("again")]);
+    expect(given(lead.seen[1]!)).toEqual([sp]); // the history's one, from the first message
+  });
+
+  it("with no hooks, gives the text again with the first message after /clear", async () => {
+    const { session, lead } = await launched();
+    session.start("startup");
+    await session.send("go");
+    session.load(conversation("c2"));
+    session.start("clear");
+    await session.send("after");
+    expect(lead.seen[1]).toEqual([{ role: "user", parts: [sp, typedPart("after")] }]);
+  });
+
+  it.each(["resume", "fork"] as const)("gives no text at a %s, at launch or before any prompt", async (source) => {
+    const earlier: Message[] = [
+      { role: "user", parts: [typedPart("before")] },
+      { role: "assistant", parts: reply("done").parts },
+    ];
+    // A launch that resumes: the conversation loaded, then SessionStart's source.
+    const { session, lead } = await launched();
+    session.load(conversation("c1", earlier));
+    session.start(source);
+    await session.send("go");
+    // A launch, then a /resume or /branch before any prompt.
+    session.start("startup");
+    session.load(conversation("c2", earlier));
+    session.start(source);
+    await session.send("go");
+    expect([given(lead.seen[0]!), given(lead.seen[1]!)]).toEqual([[], []]);
+  });
+
+  it("with hooks, gives the text first, before SessionStart hooks' own text", async () => {
+    const { session, lead } = await launched({ hooks: startHook("from the hook") });
+    session.start("startup");
+    await session.send("go");
+    const hookText: Part = { type: "text", text: "SessionStart hook:\nfrom the hook", from: "hooks" };
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([sp, hookText, typedPart("go")]);
+  });
+
+  it("gives a subagent's session no text", async () => {
+    const { session, lead } = await launched({ subagent: true });
+    session.start("startup");
+    await session.send("brief");
+    expect(given(lead.seen[0]!)).toEqual([]);
+  });
+
+  // Q13: the setting off sends nothing, and the skill tool lists the 19 built-in skills, the superpowers copy's 15 and
+  // Tachikoma's four, with the setting off or on.
+  it("sends no text with the superpowers setting false, the 19 built-in skills listed with it off or on", async () => {
+    const dir = tempDir("tachi-start-");
+    const registry = await Registry.open({ home: path.join(dir, "home"), root: path.join(dir, "proj"), commands: [] });
+    const where = { platform: "linux", where: "host", gitBash: () => null } as const;
+    const skills = skillTool({
+      registry, uses: new Map(), active: new Set(), takeAway: () => {}, note: () => {},
+      context: () => { throw new Error("not used"); },
+    });
+    const folders = (at: string) =>
+      readdirSync(at, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+    const names = [...folders(SUPERPOWERS), ...folders(TACHIKOMA)];
+    expect(names).toHaveLength(19);
+    for (const setting of [false, true]) {
+      const superpowers = sessionStart({ superpowers: setting, registry, ...where });
+      const { session, lead } = await launched({ superpowers, skills });
+      session.start("startup");
+      await session.send("go");
+      if (!setting) expect(lead.seen[0]!.at(-1)!.parts).toEqual([typedPart("go")]);
+      const listed = lead.tools[0]!.find((t) => t.name === "skill")!.description;
+      for (const name of names) expect(listed, `${setting} ${name}`).toContain(`\n- ${name}`);
+    }
+  });
+
+  it("gives a user's own using-superpowers in place of the built-in, with the built-in tool map", async () => {
+    const own = "---\nname: using-superpowers\ndescription: Mine.\n---\nMy rules.\n";
+    const registry = await registryWith(own);
+    const { session, lead } = await launched({ superpowers: sessionStart({ superpowers: true, registry, ...linux }) });
+    session.start("startup");
+    await session.send("go");
+    const text: Part = { type: "text", text: wrapped("My rules."), from: "skill" };
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([text, typedPart("go")]);
   });
 });

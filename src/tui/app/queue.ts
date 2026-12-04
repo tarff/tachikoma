@@ -7,7 +7,7 @@ import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
 import { type Protection, visible } from "../../core/permissions.js";
-import { cannot, truncate } from "../../core/session.js";
+import { cannot, type Expanding, truncate } from "../../core/session.js";
 import { listSessions } from "../../core/sessions.js";
 import { CANCELLED } from "../../core/shorten.js";
 import type { CommandTask, Task } from "../../core/tasks.js";
@@ -25,6 +25,8 @@ import { canonicalName, switchFields, type SwitchSource } from "../../providers/
 import { dropIfNothing } from "../../sandbox/copies.js";
 import { copyLock } from "../../sandbox/snapshot.js";
 import { SETTINGS, shownFile } from "../../settings.js";
+import { draftAfterCommand, draftAfterOffer, type Drafted, NOTHING_TO_DRAFT } from "../../skills/draft.js";
+import { type Offer, offerQuestion } from "../../skills/offer.js";
 import { firstLine } from "../../tools/commands.js";
 import { failed, HELD, late, LESSON_TOO_LONG, lessonLabel, NOT_READY, OFF, refused } from "../../tools/memory.js";
 import type { Fns, WindowMemory } from "../App.js";
@@ -89,6 +91,7 @@ export const queue = (ui: UI, fns: Fns) => {
   const next = () => {
     const h = ui.happening();
     if (h.phase.kind === "ended" || h.phase.kind === "review" || h.working || h.waiting) return;
+    if (offerNow()) return; // an offer of a skill first, as it waited for the turn that raised it, or the next, to end
     const w = ui.waiting.current;
     const lead = w.lead;
     w.lead = undefined;
@@ -108,7 +111,7 @@ export const queue = (ui: UI, fns: Fns) => {
     }
     if (ui.tasks.wakes()) return void fns.submit({ text: "", spans: [] }, true);
     const q = ui.queue.current;
-    const command = q.findIndex((d) => isCommand(d.text));
+    const command = q.findIndex((d) => isCommand(d.text, (first) => typable(first) !== undefined));
     if (!h.queued) return;
     // /resume's list too, which would open under the printed view (release 8a plan, Task 7), /mcp's (release 8c plan,
     // Task 10), and /rewind's under any of its names (release 9 plan, step 17's review, the user's choice).
@@ -116,6 +119,38 @@ export const queue = (ui: UI, fns: Fns) => {
     if (ui.owner.busy && command === 0 && /^\/(screen|settings|keybindings)$/i.test(q[0]!.text)) return;
     ui.view.current = FOLLOWING; // sending a prompt goes to the bottom (release 5 design, "Scrolling")
     void fns.submit(joined(q.splice(0, command === 0 ? 1 : command === -1 ? q.length : command), "\n\n"));
+  };
+  // The offers of a skill the session said (release 10 plan, step 22b), once the window is free: the first whose
+  // conversation is still the session's is asked, those before it dropped (Q29 (a)). True when one is asked.
+  const offerNow = () => {
+    const offers = ui.offers.current;
+    let o = offers.shift();
+    while (o && !o.live()) o = offers.shift();
+    if (!o) return false;
+    void offerAsked(o);
+    return true;
+  };
+  // An offer, as the window's own yes or no, in every mode the user's to answer, never the judge's; the lead's reason
+  // escaped as a hook's words are. Its own stop, as a turn's, so one the last turn left stopped refuses nothing; the
+  // queue waits for it, as for /memory's question. A yes asks for the draft, from the turn the offer kept (step 23).
+  const offerAsked = async (o: Offer) => {
+    ui.working.current = true;
+    ui.abort.current = new AbortController();
+    try {
+      const question = visible(offerQuestion(o.reason), { tabs: true });
+      if (await (ui.asking.current?.(question, undefined, undefined, true) ?? false))
+        await drafting((signal) => draftAfterOffer(ui.session, o, ui.bus, signal));
+    } finally {
+      ui.working.current = false;
+      fns.next();
+    }
+  };
+  // The skill a first word types, when it is one the user may type, as the `/` menu lists them (release 10 plan, step
+  // 15): by its name as listed or any other spelling the registry knows, `project:name` and `superpowers:name` among
+  // them, in any letter case (step 15's review), so it wins over an MCP server's prompt spelled the same (Q4 (a)).
+  const typable = (first: string) => {
+    const s = first.startsWith("/") ? ui.skills?.find(first.slice(1)) : undefined;
+    return s && ui.skills!.menu().some((m) => m.name === s.name) ? s : undefined;
   };
   // The subagent or command whose record `text` opens in the detail view: in full screen, `/tasks t3` with a task of that
   // id (perform, below; background commands plan, Task 9).
@@ -183,6 +218,8 @@ export const queue = (ui: UI, fns: Fns) => {
       // Release 8a plan, Task 13: /compact's words are all that follows it, line breaks and all.
       if (command === "/compact") return await compact(text.slice(first.length).trim());
       if (command === "/autocompact") return autoCompact(words);
+      // Release 10 plan, step 23: /new-skill's words are all that follows it, line breaks and all, as /compact's.
+      if (command === "/new-skill") return await newSkill(text.slice(first.length).trim());
       // Long-term memory (8d plan, step 28): /memory, /memory setup and /lesson <text>, whose words are all that
       // follows it, line breaks and all. Each may wait on the palace or a question: what is typed meanwhile waits in
       // the queue, as during /export.
@@ -214,9 +251,15 @@ export const queue = (ui: UI, fns: Fns) => {
         }
       }
       const account = command === "/login" ? "login" : command === "/logout" ? "logout" : undefined;
+      // A skill the user may type, `/name args`, a turn of its own (release 10 plan, step 15).
+      const skill = typable(first);
       // A mistyped command must not become a paid turn.
-      // A slash and a bare word on its own is a command; "/tmp is full" is a message, "/exit now" is not.
-      if (!account && !listing && /^\/[a-z]+$/i.test(text)) return fns.say({ text: `Unknown command: ${text}. Commands: ${COMMANDS}`, color: "error" });
+      // A slash and a bare word on its own is a command; "/tmp is full" is a message, "/exit now" is not. The `/` menu
+      // lists the skills, which the line points to when there are any.
+      if (!skill && !account && !listing && /^\/[a-z]+$/i.test(text)) {
+        const skills = ui.skills?.menu().length ? ". Type / to see the skills as well." : "";
+        return fns.say({ text: `Unknown command: ${text}. Commands: ${COMMANDS}${skills}`, color: "error" });
+      }
       if (words.length && ["/exit", "/errors", "/model", "/screen", "/settings", "/keybindings", "/clear", "/resume", "/hooks", "/mcp", "/rewind", "/undo", "/checkpoint"].includes(command))
         return fns.say({ text: `${command} takes nothing after it.`, color: "error" });
       ui.abort.current = new AbortController();
@@ -273,18 +316,34 @@ export const queue = (ui: UI, fns: Fns) => {
           // send, its line said; a stop meanwhile says nothing. Either way the words and their pictures come back into the
           // prompt box (choices 30, 31).
           let refused: Refused | undefined;
-          const got = async (): Promise<Part[] | null> => {
-            const supplied = await supply(read.draft.text, signal);
+          // A typed skill's first word is the skill's, never a server's prompt (Q4 (a)), so none is fetched for it.
+          const got = async (_: AbortSignal | undefined, expanding?: Expanding): Promise<Part[] | null> => {
+            const supplied = await supply(read.draft.text, signal, skill ? undefined : expanding);
             if (Array.isArray(supplied)) return supplied;
             if (!signal.aborted) refused = supplied;
             return null;
           };
+          // A typed skill, its arguments the rest of the line, run by the session once UserPromptSubmit and
+          // UserPromptExpansion have let it through (release 10 plan, step 15), the window's question its way to ask
+          // before its model of another provider is sent the conversation (step 16).
+          const ask = (question: string) =>
+            ui.asking.current?.(question, undefined, undefined, true) ?? Promise.resolve(false);
+          const typed = skill && ui.skills!.typed(skill, text.slice(first.length).trim(), ask);
           // The turn's end, whatever came back, starts the idle wait (idle, above).
-          const ended = await ui.session.send(read.parts, signal, ui.mcp ? got : undefined, sent).finally(idle);
+          const ended = await ui.session.send(read.parts, signal, ui.mcp ? got : undefined, sent, typed).finally(idle);
           if (ended && "unsupplied" in ended) {
             if (refused) fns.say({ text: refused.line, color: "error", block: true }); // the words-back line goes under it
             fns.giveBack(read.draft, before, refused?.said ?? false);
           }
+          // A typed skill that did not run: its one line, then the words back, as a prompt's missing argument's; grey
+          // for a refusal (the user's no, the gate, a hook's continue: false), red for a failure (step 15's review).
+          else if (ended && "unexpanded" in ended) {
+            fns.say({ text: ended.unexpanded, color: ended.declined ? "muted" : "error", block: true });
+            fns.giveBack(read.draft, before);
+          }
+          // The user's stop before anything was sent, the words back alone, as at one while a server's prompt is got
+          // (step 15's review, the user's choices).
+          else if (ended && "cancelled" in ended) fns.giveBack(read.draft, before, false);
           // A prompt a UserPromptSubmit hook blocked or stopped was not sent (approved by the user, 2026-11-09).
           else if (ended && ("blocked" in ended || ended.unsent)) fns.giveBack(read.draft, before);
         }
@@ -318,7 +377,10 @@ export const queue = (ui: UI, fns: Fns) => {
   // words are back is said after it, as the missing argument's line does not say so. Whatever else goes wrong meanwhile,
   // as a server a live edit removed, gives the red line of the read or prompt being got, so the words always come back.
   // The servers named are readied first, then the offers built once, as building them reads every server's lists.
-  const supply = async (text: string, signal: AbortSignal): Promise<Part[] | Refused> => {
+  // A prompt command is got only once `expanding`, the session's UserPromptExpansion, has let it through, after its
+  // arguments are checked; a block or a stop there gets nothing more, the session saying why (release 10 plan, step
+  // 15). Without `expanding`, as for a typed skill, the first word is no server's prompt.
+  const supply = async (text: string, signal: AbortSignal, expanding?: Expanding): Promise<Part[] | Refused> => {
     const servers = ui.mcp!.servers;
     const why = (err: unknown) => visible(errorText(err), { tabs: true });
     const back = "Your words are back in the prompt box.";
@@ -363,7 +425,7 @@ export const queue = (ui: UI, fns: Fns) => {
     // The red line for what is being got now, given its reason, set at each step.
     let fail = (reason: string): Refused => ({ line: `Could not get the prompt ${visible(first)}: ${reason}. ${back}`, said: false });
     try {
-      const command = /^\/([^\s/:]+):\S/.exec(first);
+      const command = expanding && /^\/([^\s/:]+):\S/.exec(first);
       const typedKeys = [...new Set([...text.matchAll(/(?:^|\s)@(\S+)/g)].map((m) => m[1]!))];
       const server = command && (await readied(command[1]!));
       const picks: { typed: string; server: string }[] = [];
@@ -385,6 +447,13 @@ export const queue = (ui: UI, fns: Fns) => {
             return { line: `${visible(p.command)} needs ${visible(filled.missing)}: ${usage}`, said: true };
           }
           fail = (reason) => ({ line: `Could not get the prompt ${visible(p.command)}: ${reason}. ${back}`, said: false });
+          const fields = {
+            expansion_type: "mcp_prompt",
+            command_name: p.command.slice(1),
+            command_args: text.slice(first.length).trim(),
+            command_source: "mcp",
+          } as const;
+          if (!(await expanding!(fields))) return { line: "", said: false };
           const got = await ask(p.server, (s) => s.getPrompt(p.prompt.name, filled.args, { signal }));
           for (const m of got.messages) {
             const head = m.role === "assistant" ? "(assistant)" : undefined;
@@ -718,6 +787,23 @@ export const queue = (ui: UI, fns: Fns) => {
     if (!ui.session.messages.length) return fns.say(gray(SHORTEN_WORDS.nothing));
     const { got: problem } = await between((signal) => ui.session.compact(focus, signal));
     if (problem === CANCELLED) fns.say({ text: `✗ ${cannot(CANCELLED)}`, color: "error" });
+  };
+  // A draft of a skill (release 10 plan, step 23), asked for as /compact asks for its summary (between): what is typed
+  // waits in the queue, and Esc or Ctrl-C stops it, saying nothing, an answer that comes after changing nothing. The
+  // draft goes to the user's review (review.ts, step 25), which shows it whole.
+  const drafting = async (make: (signal: AbortSignal) => Promise<Drafted | undefined>) => {
+    const { got, signal } = await between(make);
+    if (signal.aborted || !got) return;
+    // A failed request's line grey, as approved; too long and a tool call red (step 23's review).
+    if ("line" in got) return fns.say(got.grey ? gray(got.line) : { text: got.line, color: "error" });
+    await fns.reviewDraft(got.draft);
+  };
+  // /new-skill [what it should cover] (release 10 plan, step 23): straight to the draft, never a prompt, so neither
+  // UserPromptSubmit nor UserPromptExpansion fires. With no words and no message in the conversation (a launch, /clear,
+  // a rewind to before the first prompt) there is nothing to draft from.
+  const newSkill = async (words: string) => {
+    if (!words && !ui.session.messages.length) return fns.say(gray(NOTHING_TO_DRAFT));
+    await drafting((signal) => draftAfterCommand(ui.session, words, signal));
   };
   // /autocompact <tokens> or off (choice 26): digits with an optional k or m, k 1,000 and m 1,000,000 as Claude Code's
   // `/autocompact 500k` (plan, "Numbers in this plan"); this window only, saving nothing, as /vim.

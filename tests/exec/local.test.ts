@@ -4,9 +4,15 @@ import { chmod, mkdir, open, readdir, readFile, rename, stat, symlink, unlink, w
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
-import { system32 } from "../../src/exec/env.js";
+import { gitBash, system32 } from "../../src/exec/env.js";
 import { LocalExecutor, LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import { shortName, tempContext, tempDir } from "../helpers.js";
+
+// Git Bash as found, or one answer standing in for it, as tests/hooks/hooks.test.ts does.
+vi.mock("../../src/exec/env.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../src/exec/env.js")>();
+  return { ...real, gitBash: vi.fn(real.gitBash) };
+});
 
 const alive = (pid: number) => {
   try {
@@ -125,6 +131,36 @@ describe("LocalExecutor", () => {
       expect([command, r.code]).toEqual([command, code]);
     }
   }, 30_000);
+
+  // Release 10 plan, step 10 (Q2): a skill's command line runs in the shell the skill asks for; bash on Windows is Git
+  // Bash, found as hooks find it.
+  it.skipIf(process.platform === "win32" && !gitBash())("runs a command in bash when given bash", async () => {
+    const { root } = await tempContext();
+    const r = await new LocalExecutor().start("echo $BASH_VERSION", root, "bash").done;
+    expect([r.code, r.stdout.trim()]).toEqual([0, expect.stringMatching(/^\d/)]);
+  }, 15_000);
+
+  it.runIf(process.platform === "win32")("runs a command in PowerShell when given powershell, and refuses bash " +
+    "with no Git Bash", async () => {
+    const { root } = await tempContext();
+    const r = await new LocalExecutor().start("$PSVersionTable.PSVersion.Major", root, "powershell").done;
+    expect([r.code, r.stdout.trim()]).toEqual([0, expect.stringMatching(/^\d/)]);
+    vi.mocked(gitBash).mockReturnValueOnce(null);
+    expect(() => new LocalExecutor().start("echo hi", root, "bash")).toThrow("Git Bash was not found");
+  }, 15_000);
+
+  // On a faked platform, so it runs on Windows too, where CI runs (the way executor.test.ts fakes Linux); the shell is
+  // chosen from process.platform at each start, and this one throws before anything is spawned.
+  it("refuses powershell outside Windows", async () => {
+    const { root } = await tempContext();
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    onTestFinished(() => {
+      Object.defineProperty(process, "platform", platform);
+    });
+    expect(() => new LocalExecutor().start("echo hi", root, "powershell"))
+      .toThrow("PowerShell is used only on Windows");
+  });
 
   // Review fixes plan, fix 1: Windows looks in the working folder before PATH, so a plain "powershell.exe" there ran first.
   it("starts PowerShell by its System32 path", () => {

@@ -72,6 +72,10 @@ export interface Settings {
   // File copies for rewinding (release 9 design): false is off; true, as no entry, on. Read at the launch only, so a live
   // edit says it waits for the next one (release 9 plan, step 2 and question Q3).
   fileCheckpointingEnabled?: boolean;
+  // using-superpowers at session start (release 10 design, "Built-in skills"): false is off, the skills still listed;
+  // true, as no entry, on. Read at the launch only, so a live edit says it waits for the next one (release 10 plan,
+  // step 7 and question Q13).
+  superpowers?: boolean;
 }
 
 // The box's limits as the user wrote them (release 7 plan, Task 12): memory in Docker's own units, g or m. Each one
@@ -132,7 +136,7 @@ export function readSettings(text: string, env: NodeJS.ProcessEnv = process.env)
         settings.allowedSites = read.sites;
       }
       else if (name === "hooks") settings.hooks = readHooks(entry, value, warnings, (hooksLeftOut = []));
-      else if (name === "disableAllHooks" || name === "fileCheckpointingEnabled") {
+      else if (name === "disableAllHooks" || name === "fileCheckpointingEnabled" || name === "superpowers") {
         if (typeof value !== "boolean") throw wrongType(entry, "true or false, without quotes", value);
         settings[name] = value;
       } else if (name === "mcpServers") settings.mcpServers = readServers(SETTINGS, value, env, warnings);

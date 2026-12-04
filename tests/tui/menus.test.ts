@@ -17,14 +17,14 @@ describe("commandMenu", () => {
       ...["/lead <provider:model>", "/model", "/login chatgpt", "/logout chatgpt"],
       ...["/clear", "/resume", "/branch [name]", "/rename <name>", "/export [file]", "/compact [words]", "/autocompact <tokens>"],
       "/rewind",
-      ...["/tasks", "/hooks", "/mcp", "/memory", "/lesson <text>", "/errors", "/screen", "/settings", "/keybindings"],
-      ...["/vim", "/exit"],
+      ...["/tasks", "/hooks", "/mcp", "/memory", "/lesson <text>", "/new-skill [words]", "/errors"],
+      ...["/screen", "/settings", "/keybindings", "/vim", "/exit"],
     ]);
     expect(m!.entries[0]).toMatchObject({ note: "Switch the lead model; alone, pick it from a list", fill: "/lead ", run: "/lead" });
-    expect(m!.entries[19]).toMatchObject({
+    expect(m!.entries[20]).toMatchObject({
       note: "Open the settings file in your editor", fill: "/settings ", run: "/settings",
     });
-    expect(m!.entries[20]).toMatchObject({
+    expect(m!.entries[21]).toMatchObject({
       note: "Open the keys file in your editor", fill: "/keybindings ", run: "/keybindings",
     });
   });
@@ -35,6 +35,17 @@ describe("commandMenu", () => {
       { label: "/memory", note: "Show long-term memory's state", fill: "/memory ", run: "/memory" },
       { label: "/lesson <text>", note: "Record a lesson for next time", fill: "/lesson ", run: "/lesson" },
     ]);
+  });
+
+  // Release 10 plan, step 23: /new-skill after /lesson.
+  it("lists /new-skill after /lesson, saying what it does", () => {
+    expect(commandMenu("/", 1)!.entries[17]).toEqual({
+      label: "/new-skill [words]",
+      note: "Draft a skill from this conversation, or from what you say it should cover",
+      fill: "/new-skill ",
+      run: "/new-skill",
+    });
+    expect(labels(commandMenu("/new", 4))).toEqual(["/new-skill [words]"]);
   });
 
   // Release 8a plan, Task 13 (choice 25; constants.ts, SHORTEN_WORDS).
@@ -106,6 +117,50 @@ describe("commandMenu", () => {
     expect(commandMenu("x /l", 4)).toBeNull();
     expect(commandMenu("/le", 1)).toBeNull();
     expect(commandMenu("", 0)).toBeNull();
+  });
+
+  // Release 10 plan, step 15 and its review (the user's choice): the skills the user may type follow the built-in
+  // commands, before the MCP servers' prompts, as the built-ins are: the label `/name` and the first line of its
+  // argument-hint, when it has one; the note the first line of its description, cleaned as the model's list cleans it,
+  // then escaped. They narrow by the name as the commands do.
+  it("lists the skills after the commands and before the servers' prompts, each as the built-ins are", () => {
+    const skills = () => [
+      { name: "fix-issue", description: "Fixes one issue\nat length", hint: "[issue-number]\nsecond line" },
+      { name: "brainstorming", description: "Explores ideas before building" },
+      { name: "Odd", description: "a\u0007b <c> d\u202ee", hint: "x\u001by" },
+      { name: "bare", description: "" },
+    ];
+    const prompts = () => [{ server: "fake", prompt: { name: "greet" }, command: "/fake:greet" }];
+    const m = commandMenu("/", 1, prompts, skills)!;
+    expect(m.entries.slice(-5)).toEqual([
+      { label: "/fix-issue [issue-number]", note: "Fixes one issue", fill: "/fix-issue ", run: "/fix-issue" },
+      {
+        label: "/brainstorming", note: "Explores ideas before building", fill: "/brainstorming ", run: "/brainstorming",
+      },
+      { label: "/Odd xy", note: "ab <c> d\\u202ee", fill: "/Odd ", run: "/Odd" },
+      { label: "/bare", fill: "/bare ", run: "/bare" },
+      { label: "/fake:greet", fill: "/fake:greet ", run: "/fake:greet" },
+    ]);
+    expect(labels(commandMenu("/F", 2, prompts, skills))).toEqual(["/fix-issue [issue-number]", "/fake:greet"]);
+    expect(labels(commandMenu("/o", 2, prompts, skills))).toEqual(["/Odd xy"]);
+    expect(commandMenu("/b x", 4, prompts, skills)).toBeNull();
+  });
+
+  // Codex's second final review: a server's prompt whose `/server:prompt` a skill the user may type takes, by the
+  // spelling and letter-case rule the prompt's dispatch uses (Registry.find, Q4 (a)), is left out, so no row runs
+  // another than it says. A hidden skill takes nothing.
+  it("leaves out a server's prompt a skill the user may type takes, in any letter case", () => {
+    const skills = () => [{ name: "project:greet", description: "The project's greeting" }];
+    const prompts = () => ["greet", "GREET", "other", "hidden"].map((name) => (
+      { server: "project", prompt: { name }, command: `/project:${name}` }));
+    const found: Record<string, { name: string }> = { "project:greet": { name: "project:greet" } };
+    const find = (spelling: string) =>
+      spelling.toLowerCase() === "project:hidden" ? { name: "project:hidden" } : found[spelling.toLowerCase()];
+    expect(commandMenu("/project", 8, prompts, skills, find)!.entries).toEqual([
+      { label: "/project:greet", note: "The project's greeting", fill: "/project:greet ", run: "/project:greet" },
+      { label: "/project:other", fill: "/project:other ", run: "/project:other" },
+      { label: "/project:hidden", fill: "/project:hidden ", run: "/project:hidden" },
+    ]);
   });
 });
 

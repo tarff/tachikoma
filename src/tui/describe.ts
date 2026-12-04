@@ -53,9 +53,12 @@ export interface Line {
 const firstLine = (s: string) => s.split(/\r?\n/)[0] ?? "";
 
 // A call's main detail (release 3 design, "On screen"): the path for the file tools, the command's
-// first line for shell, the pattern for the search tools, the description for delegate; null for a
-// tool without its own summary, which is shown with its whole input.
-const DETAIL: Record<string, string> = { read_file: "path", write_file: "path", edit_file: "path", shell: "command", find_files: "pattern", search_files: "pattern", delegate: "description" };
+// first line for shell, the pattern for the search tools, the description for delegate, the skill's name for skill
+// (release 10 plan, step 12); null for a tool without its own summary, which is shown with its whole input.
+const DETAIL: Record<string, string> = {
+  read_file: "path", write_file: "path", edit_file: "path", shell: "command",
+  find_files: "pattern", search_files: "pattern", delegate: "description", skill: "skill",
+};
 export function brief(name: string, input: unknown): string | null {
   const items = name === "todo" && typeof input === "object" && input !== null ? (input as { items?: unknown }).items : undefined;
   if (Array.isArray(items)) return `${items.length} item${items.length === 1 ? "" : "s"}`; // the list itself is on screen
@@ -251,6 +254,9 @@ export function describe(m: Message, palette: Palette, width: number, answered?:
     // A picked resource's text and a prompt command's messages, which follow the typed line: the server's, never the
     // user's prompt (release 8c plan, choice 34), and for the model, as a hook's text is.
     if (p.type === "text" && p.from === "server") continue;
+    // A typed skill's text, which follows its typed `/name args`: for the model, as a prompt command's messages are
+    // (release 10 plan, step 15).
+    if (p.type === "text" && p.from === "skill") continue;
     // Shown, text and pictures end the open run: its row comes first, so nothing it counts is said under them (Task 15).
     if (p.type === "text" || p.type === "image") lines.push(...(run?.end() ?? []));
     // A tool's pictures, which follow the results, are the server's, never the user's prompt (release 8c plan, choice 34):
@@ -302,12 +308,16 @@ export function lastTurn(messages: Message[], runs: readonly Run[] = [], names?:
   return [{ text: `Last turn: ${calls.length} tool call${calls.length === 1 ? "" : "s"}`, color: "muted" }, ...calls, ...runs.map(runLine)];
 }
 
-// The events a run of which names its tool on Ctrl+O, as each fires for one call.
-const TOOL_EVENTS: readonly Event[] = ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "PermissionDenied"];
+// The events a run of which names its tool on Ctrl+O, as each fires for one call;
+// PreSkillShellCommand names the shell of
+// the skill's command line it fired for (release 10 plan, step 10).
+const TOOL_EVENTS: readonly Event[] = [
+  "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "PermissionDenied",
+  "PreSkillShellCommand"];
 // Release 8e's events (config.ts), at which an async run shows nothing under it: it decided nothing, its red line saying
-// so, and handed the model no text (release 8e plan, step 4).
+// so, and handed the model no text (release 8e plan, step 4); release 10's two the same (step 10).
 const NEW_EVENTS: readonly Event[] = ["PermissionRequest", "PermissionDenied", "StopFailure", "Notification", "PreModelSwitch", "PostModelSwitch",
-  "PostToolBatch", "InstructionsLoaded", "ConfigChange"];
+  "PostToolBatch", "InstructionsLoaded", "ConfigChange", "UserPromptExpansion", "PreSkillShellCommand"];
 // A decision row's words with its reason, the reason left off with its colon when there is none, as W1, W6 and W7 leave
 // it off (release 8e plan, W8).
 const withReason = (words: string, reason: string | undefined) => (reason ? `${words}: ${reason}` : words);

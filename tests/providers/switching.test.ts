@@ -48,6 +48,14 @@ describe("switchFields", () => {
     expect(fields({ source: "picker" }).source).toBe("picker");
   });
 
+  // Release 10 plan, step 16: a skill's switch for its turn has a source of Tachikoma's own, and the model the skill
+  // named as its requested_model (step 16's review round 2).
+  it("gives source skill for a skill's switch, with requested_model as handed in", () => {
+    expect(fields({ source: "skill", requested: "haiku" })).toEqual(
+      expect.objectContaining({ source: "skill", requested_model: "haiku" }),
+    );
+  });
+
   it("passes context_tokens through, 0 included", () => {
     expect(fields({ contextTokens: 12_345 }).context_tokens).toBe(12_345);
     expect(fields({ contextTokens: 0 }).context_tokens).toBe(0);

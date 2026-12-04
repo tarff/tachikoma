@@ -298,6 +298,7 @@ export const readFileTool = defineTool(
     const { abs, outside, shown } = await ctx.workspace.resolve(p);
     await ctx.gate.require({ kind: "read", outside, summary: `read ${shown}` }, ctx.signal);
     const text = await ctx.workspace.readText(abs);
+    ctx.touched?.(abs, outside); // for the `paths` skills (release 10 plan, step 14)
     if (!text) return `(${p} is empty)`;
     const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
     if (offset > lines.length) return `(${p} has ${lines.length} lines)`;
@@ -335,6 +336,7 @@ export const writeFileTool = defineTool(
     const created = ctx.report && (await ctx.workspace.readText(abs).then(() => false, (err) => (err as NodeJS.ErrnoException).code === "ENOENT"));
     ctx.signal?.throwIfAborted(); // a stop during the read, such as a hook's continue: false, writes nothing (Task 7's re-check)
     await written(ctx, abs, content);
+    ctx.touched?.(abs, outside);
     ctx.report?.({ path: abs, created });
     return `Wrote ${content.length} characters to ${p}`;
   },
@@ -356,6 +358,7 @@ export const editFileTool = defineTool(
     const text = edited(await ctx.workspace.readText(abs), p, old_text, new_text);
     ctx.signal?.throwIfAborted(); // as write_file's
     await written(ctx, abs, text);
+    ctx.touched?.(abs, outside);
     return `Edited ${p}`;
   },
 );

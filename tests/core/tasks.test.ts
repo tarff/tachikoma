@@ -7,7 +7,7 @@ import { Session } from "../../src/core/session.js";
 import { Stats } from "../../src/core/stats.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
-import type { Provider, Turn } from "../../src/core/types.js";
+import type { CompletionRequest, Provider, Turn } from "../../src/core/types.js";
 import { type ExecResult, MAX_TOOL_OUTPUT, type Running } from "../../src/exec/executor.js";
 import { CommandLog, deliver } from "../../src/exec/log.js";
 import type { Hook } from "../../src/hooks/config.js";
@@ -302,6 +302,76 @@ describe("Tasks", () => {
     expect(ctx.asked).toEqual([]);
     expect(readLog(log).filter((m) => m.method === "tools/call").map((m) => m.params.arguments)).toEqual([{ text: "hi" }]);
   });
+
+  // Release 10 plan, step 17 (Q10, Q24 (a)): a fork skill's subagent runs on the model it is given, in place of the
+  // worker, and the configured fallback rescues it as it rescues any.
+  it("runs a subagent on the model it is given in place of the worker, the fallback rescuing it as any", async () => {
+    const worker = new FakeProvider("w", []);
+    const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+    const own = new FakeProvider("own", [refused]);
+    const fallback = new FakeProvider("f", [reply("rescued")]);
+    const ctx = await tempContext();
+    const tasks = new Tasks({
+      bus: new Bus(), max: 1, worker: () => worker, fallback, system: "sub", tools: [readFileTool], ctx,
+    });
+    const t = tasks.start("look", { background: false, model: own });
+    expect(await t.done).toEqual({ state: "done", text: "rescued" });
+    expect([t.model, worker.seen.length, own.seen.length, fallback.seen.length]).toEqual(["fake:own", 0, 1, 1]);
+  });
+
+  // Step 17 (Q10): tools taken away for a subagent's whole run, as step 11's set for the session, are neither offered
+  // nor run: one of its own, tool_search and one of its MCP tools, made apart from its tool list.
+  it("neither offers nor runs a tool taken away for a subagent's whole run, its own, tool_search or an MCP tool",
+    async () => {
+      const dir = tempDir("tachi-tasks-taken-");
+      const log = path.join(dir, "log.jsonl");
+      const script = await fakeServer(dir, { log });
+      const entry = { kind: "stdio" as const, command: process.execPath, args: [script], env: {} };
+      const config: ServerConfig = {
+        name: "s", safe: "s", where: "user", trusted: null, trustedTools: ["echo", "whoami"], alwaysLoad: true,
+        written: "", entry, asWritten: entry,
+      };
+      const bus = new Bus();
+      const answers = () => {
+        throw new Error("no project server here, so no answers are read");
+      };
+      const servers = new Servers([config], {
+        root: dir, env: process.env, bus, answers, network: "none", lead: () => "fake:a",
+      });
+      onTestFinished(async () => {
+        await servers.stopAll();
+      });
+      servers.startAll();
+      await servers.ready();
+      const ctx = await tempContext("ask");
+      writeFileSync(path.join(ctx.root, "a.txt"), "secret");
+      const tools: string[][] = [];
+      const calls = [
+        callTool("c1", "read_file", { path: "a.txt" }),
+        callTool("c2", "mcp__s__echo", { text: "hi" }),
+        callTool("c3", "tool_search", { query: "echo" }),
+      ];
+      const turns = [{ ...reply(""), parts: calls.flatMap((c) => c.parts) }, reply("found it")];
+      const complete = async (req: CompletionRequest) => (tools.push(req.tools.map((s) => s.name)), turns.shift()!);
+      const worker: Provider = { id: "fake:w", complete };
+      const tasks = new Tasks({
+        bus, max: 1, worker: () => worker, system: "sub", tools: [readFileTool], ctx, mcp: servers,
+      });
+      const task = tasks.start("look", { background: false, takenAway: ["read_file", "tool_search", "mcp__s__echo"] });
+      expect(await task.done).toEqual({ state: "done", text: "found it" });
+      expect(tools).toEqual([["mcp__s__whoami"], ["mcp__s__whoami"]]);
+      const gone = (callId: string, name: string) =>
+        ({ type: "tool_result", callId, output: `Tool ${name} is not available in this session.`, isError: true });
+      expect(task.messages[2]!.parts).toEqual([
+        gone("c1", "read_file"), gone("c2", "mcp__s__echo"), gone("c3", "tool_search"),
+      ]);
+      expect(readLog(log).filter((m) => m.method === "tools/call")).toEqual([]);
+      expect(ctx.asked).toEqual([]);
+      // Without the new inputs, as delegate starts one, every tool is offered again.
+      turns.push(reply("again"));
+      await tasks.start("look again", { background: false }).done;
+      expect(tools[2]).toEqual(["read_file", "tool_search", "mcp__s__echo", "mcp__s__whoami"]);
+    });
 });
 
 // Release 8a plan, Task 5: each subagent saves its own transcript beside the lead's. The sessions folder is inside a fresh

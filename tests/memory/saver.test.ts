@@ -20,10 +20,10 @@ import { tempDir } from "../helpers.js";
 
 const STANDIN = path.resolve("tests/memory/standin.mjs");
 const CHILD = path.resolve("tests/memory/saver-child.ts");
-// The tests' own limit for a request that should answer, long enough never to be reached by one that does; and a
-// short one, for a request the stand-in holds, so that it passes.
+// The tests' own limit for every request, long enough never to be reached by one that answers; a request the stand-in
+// holds waits it out. On CI on 2026-12-03 (three runs) the slowest successful reply took 10 ms, but on 2026-11-22 a
+// 1-second limit there cut off requests that were meant to be answered.
 const LIMIT = 10_000;
-const SHORT = 1_000;
 const ROOM = "agent-harness-3f9a1c2b";
 const never = () => new AbortController().signal;
 
@@ -426,7 +426,7 @@ describe("the saver, a rewind's drop", () => {
     const gate = path.join(await folder(), "gate");
     const hub = await startHub(["--stop-after", "mempalace_add_drawer=1", "--gate", gate]);
     const texts = [text(2 * LONGEST_ENTRY + 100)];
-    const { saver } = saverOf(hub, await hub.open(), { timeout: SHORT });
+    const { saver } = saverOf(hub, await hub.open(), { timeout: LIMIT });
     const { turn, saved } = turnOf(hub.record, 1, "t", texts);
     saver.hand(turn);
     const first = saver.run(never());
@@ -546,7 +546,7 @@ describe("the saver, a long turn in parts", () => {
     const gate = path.join(dir, "gate");
     const hub = await startHub(["--stop-after", `mempalace_add_drawer=${adds}`, "--gate", gate]);
     const texts = [text(2 * LONGEST_ENTRY + 100)];
-    const { saver } = saverOf(hub, await hub.open(), { timeout: SHORT });
+    const { saver } = saverOf(hub, await hub.open(), { timeout: LIMIT });
     const { turn, saved } = turnOf(hub.record, 1, "t", texts);
     saver.hand(turn);
     await saver.run(never());

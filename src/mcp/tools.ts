@@ -5,7 +5,7 @@ import { truncateLeaving } from "../core/session.js";
 import type { Picture } from "../core/types.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
 import { typeOf } from "../tui/clipboard.js";
-import { searchSpec, searchTool } from "./search.js";
+import { searchSpec, searchTool, without } from "./search.js";
 import { NotReached, needsSignIn } from "./server.js";
 import type { Offered, Servers } from "./servers.js";
 
@@ -64,10 +64,11 @@ export function approveOf(servers: Servers): Approve {
 
 // A session's MCP tools (Task 6b; choices 37-43): `loaded`, the conversation's loaded set, which the session saves and a
 // load replaces; `offer()`, the tools one request defines, and tool_search with its description for that request, none
-// with no MCP server in force; `tool`, the tool for one offered.
+// with no MCP server in force; `tool`, the tool for one offered. `gone`: the tools a running skill takes away, which
+// neither are offered nor does tool_search name, find or load them (Codex's third final review, the user's choice).
 export interface McpTools {
   loaded: Set<string>;
-  offer(): { defined: Offered[]; search?: Tool };
+  offer(gone?: (name: string) => boolean): { defined: Offered[]; search?: Tool };
   tool(o: Offered): Tool;
 }
 
@@ -117,10 +118,11 @@ export function mcpTools(servers: Servers, bus: Bus, approve: Approve, opts: { t
     // One offer for both, so tool_search names exactly the tools this request does not define. With no tools at all and
     // no server starting, failed or needing sign-in, as when every one is off, waits for a yes or was said no to, a search
     // could find nothing, so none is offered (the whole-release review).
-    offer() {
-      const o = servers.offer({ loaded, ...opts });
+    offer(gone = () => false) {
+      const o = without(servers.offer({ loaded, ...opts }), gone);
       if (!o.defined.length && !o.named.length && !o.notReady.length) return { defined: o.defined };
-      return { defined: o.defined, search: { spec: searchSpec(o), run: (input, ctx) => search.run(input, ctx), parallel: true } };
+      const run: Tool["run"] = (input, ctx) => search.run(input, ctx, gone);
+      return { defined: o.defined, search: { spec: searchSpec(o), run, parallel: true } };
     },
     tool: (offered) => ({
       spec: offered.spec,

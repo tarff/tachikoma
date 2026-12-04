@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
+import { afterEach, describe, expect, it, type TestContext, vi } from "vitest";
 import { sandboxReady, sandboxStart, setupOf, type Started } from "../../src/clilib.js";
 import { PermissionGate } from "../../src/core/permissions.js";
 import { systemPrompt } from "../../src/core/prompt.js";
@@ -19,6 +19,7 @@ import { imageFor } from "../../src/sandbox/image.js";
 import { shellTools } from "../../src/tools/commands.js";
 import { TOOLS } from "../../src/tools/index.js";
 import { Bus, callTool, FakeProvider, reply, tempDir } from "../helpers.js";
+import { cleanUp } from "./cleanUp.js";
 
 const TEST_LABEL = { "tachikoma.test": "1" }; // the plan's rule for every container a test starts
 
@@ -88,9 +89,13 @@ async function launch(ctx: TestContext, w: ReturnType<typeof world>): Promise<St
   };
   const ready = await sandboxReady(w.root, io);
   if ("exit" in ready) throw new Error(said.join("\n"));
-  const started = await sandboxStart(w.root, ready, { network: "off", limits: undefined, session: `test-${randomUUID()}`, labels: TEST_LABEL }, io);
+  const session = `test-${randomUUID()}`;
+  const opts = { network: "off", limits: undefined, session, labels: TEST_LABEL } as const;
+  const started = await cleanUp(session).launch(
+    (run) => sandboxStart(w.root, ready, opts, { ...io, run }),
+    async (started) => void ("box" in started && (await started.box.stop())),
+  );
   if ("exit" in started) throw new Error(said.join("\n"));
-  onTestFinished(() => started.box.stop());
   return started;
 }
 

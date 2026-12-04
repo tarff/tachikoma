@@ -7,6 +7,7 @@ import type { ModelGroup } from "../../providers/models.js";
 import { NO_RULES } from "../../safety/rules.js";
 import { shellOf } from "../../safety/split.js";
 import type { ToReview } from "../../sandbox/apply.js";
+import type { Offer as SkillOffer } from "../../skills/offer.js";
 import type { TodoItem } from "../../tools/todo.js";
 import type { AppProps, Fns } from "../App.js";
 import { Bindings, type Context, DEFAULTS, tableOf } from "../bindings.js";
@@ -77,6 +78,8 @@ export function useAppState({
   hooks,
   mcp,
   shell,
+  skills,
+  editorRun,
 }: AppProps) {
   const { exit, suspendTerminal } = useApp();
   const [lines, setLines] = useState<(Line & { id: number })[]>([]);
@@ -283,6 +286,9 @@ export function useAppState({
   // latest picked prompt's, for the frame's rows (step 19, Q-H (b)).
   const [rewindList, setRewindList] = useState<{ prompts: Listed[]; offer?: Offer } | null>(null);
   const rewinding = useRef(false);
+  // The offers of a skill the session said, waiting for the window to be free to ask them (release 10 plan, step 22b;
+  // queue.ts, next).
+  const offers = useRef<SkillOffer[]>([]);
   const announced = useRef(new Set<string>()); // background subagents whose ending has been shown
   const [, rerender] = useState(0);
   // A failure of the system's tool comes after the copy, and replaces its line in the hint row (release 5 design,
@@ -378,8 +384,9 @@ export function useAppState({
     leadFromFile, rules, keysWarned, keysRead, launchKeys, launched, asked, notes, newEdit, typed, history, running, phaseRefs,
     happening, late, toolLine, answered, run, copy, leaving, leavingLine, reviewing, setReviewing, saved, sessions, setSessions,
     editingBack, leftLines, closeMemory, memory,
-    hooks, hookStatus, mcp, mcpList, setMcpList, form, setForm, palette, lastSaid, command,
-    formOpen, notifyWait, waitOn, keyed, idleWait, settingsStop, rewindList, setRewindList, rewinding,
+    hooks, hookStatus, mcp, mcpList, setMcpList, form, setForm, palette, lastSaid, command, skills,
+    formOpen, notifyWait, waitOn, keyed, idleWait, settingsStop, rewindList, setRewindList, rewinding, offers,
+    editorRun,
   } as const;
 }
 

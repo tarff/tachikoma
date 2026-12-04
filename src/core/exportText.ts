@@ -30,6 +30,9 @@ export function exportText(messages: Message[], lead: string): string {
       // of a first message (8d plan, step 24; Q10).
       if (p.type === "tool_result" || ((p.type === "image" || p.type === "text") && p.from === "server")) continue;
       if (p.type === "text" && p.from === "memory") continue;
+      // A typed skill's text, which follows its typed `/name args`, is left out as a prompt command's messages are
+      // (release 10 plan, step 15).
+      if (p.type === "text" && p.from === "skill") continue;
       const note = p.type === "text" && p.from === "tasks";
       const told = p.type === "text" && p.from === "note";
       // A hook's text for the model is shown as those notes are, under its own first line, `<Event> hook:` (release 8b

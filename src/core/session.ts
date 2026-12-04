@@ -15,8 +15,12 @@ import { askLesson, lessonRequest, pairOf } from "../memory/lessons.js";
 import type { Memory } from "../memory/memory.js";
 import { LESSONS } from "../memory/paths.js";
 import type { Turn as SavedTurn } from "../memory/saver.js";
+import type { Effort } from "../providers/anthropic.js";
 import type { Cache } from "../providers/pictures.js";
 import { canonicalName, type LastReply } from "../providers/switching.js";
+import type { Invoked } from "../skills/invoke.js";
+import { askOffer, keptOf, offerRequest, type Tried } from "../skills/offer.js";
+import { fromRoot } from "../skills/paths.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
 import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
@@ -120,6 +124,10 @@ const keptTooOften = (id: string | undefined) =>
 // The grey line for SessionStart's text left out of a shortening it would no longer let fit (release 8b plan, "Lines this
 // plan adds"; Task 11).
 const LEFT_OUT = "SessionStart hook text was left out: with it, the shortened conversation would not fit the model's window.";
+// Its like for the using-superpowers text (release 10 plan, step 20; approved by the user).
+const SUPERPOWERS_LEFT_OUT =
+  "The using-superpowers skill's text was left out: with it, the shortened conversation would not fit the " +
+  "model's window.";
 // How long a prompt's first request waits for PostModelSwitch's hooks, from when the window started sending the prompt:
 // Claude Code's "up to 5 seconds" (release 8e design, "Switching the lead model"; plan, step 14).
 const SWITCH_WAIT = 5_000;
@@ -170,13 +178,43 @@ const unlessStopped = <T>(p: Promise<T>, signal?: AbortSignal) =>
   });
 
 // How a turn ended, when a hook ended it (Session.send); `unsupplied`, when what the MCP servers supply for the prompt was
-// not got, or a stop came while it was being got, so nothing was sent or saved (release 8c plan, Task 13).
-export type Ended = { blocked: string } | { stopped: string; unsent?: true } | { unsupplied: true };
+// not got, or a stop came while it was being got, so nothing was sent or saved (release 8c plan, Task 13);
+// `unexpanded`, when a typed skill did not run, with the one line saying why, and `declined` when it was refused rather
+// than failed, nothing sent or saved either (release 10 plan, step 15); `cancelled`, when the user's stop came while a
+// UserPromptSubmit or UserPromptExpansion hook ran, during the note's search or the switch's wait, or while a typed
+// skill's commands ran, nothing sent or saved, so the window gives the words back (step 15's review, the user's
+// choices).
+export type Ended =
+  | { blocked: string }
+  | { stopped: string; unsent?: true }
+  | { unsupplied: true }
+  | { unexpanded: string; declined?: true }
+  | { cancelled: true };
+
+// UserPromptExpansion's fields for a typed command that becomes a prompt, but `prompt`, which the session gives as the
+// line typed (release 10 plan, step 15; A2 and the checks' answer 3).
+export interface Expansion {
+  expansion_type: "slash_command" | "mcp_prompt";
+  command_name: string;
+  command_args: string;
+  command_source: string;
+}
+// Fires UserPromptExpansion for a command just before it is expanded; false when a hook blocked or stopped it, or the
+// user's stop came, the session then ending the turn as the event's answer says.
+export type Expanding = (fields: Expansion) => Promise<boolean>;
 
 // What the MCP servers supply for a prompt, after its typed words (release 8c plan, Task 13; choice 34): a picked
 // resource's text and pictures and a prompt command's messages, got under the turn's signal once the first prompt's wait
-// for the servers and UserPromptSubmit are done; null when they could not be got, the caller saying why.
-export type Supply = (signal?: AbortSignal) => Promise<Part[] | null>;
+// for the servers and UserPromptSubmit are done; null when they could not be got, the caller saying why. A prompt
+// command is fetched only once `expanding` has let it through (release 10 plan, step 15).
+export type Supply = (signal?: AbortSignal, expanding?: Expanding) => Promise<Part[] | null>;
+
+// A skill typed as `/name args` (release 10 plan, step 15): its UserPromptExpansion fields, and its run through the
+// shared path (skills/invoke.ts), started once UserPromptSubmit and UserPromptExpansion have let it through.
+export interface TypedSkill {
+  fields: Expansion;
+  run(signal?: AbortSignal): Promise<Invoked>;
+}
 
 // One reply's calls (release 8b plan, Task 7): they run under `signal`, the reply's own, joined to the turn's; `stop` is a
 // hook's continue: false, which stops them as a user's stop does, and `stopped` the first hook that said it. `pictures`:
@@ -309,17 +347,41 @@ export interface SessionOptions {
   // on, as nothing is sent otherwise (step 21; Q16); the project's room, for the lesson's label (step 16); and the
   // time limit of the add that stores it, the caller's, as record_lesson's is (step 23). The lead's alone.
   lessonAsk?: { memory: Pick<Memory, "on" | "lesson">; room: string; timeout: number };
+  // Tools taken away for the session's whole run, by their Tachikoma names (release 10 plan, step 11): a fork skill's
+  // subagent's, its skill's `disallowed-tools` (step 17).
+  // None are offered, its MCP tools included, and a call to one is
+  // refused, as with a skill's tools taken away for a turn (takeAway).
+  takenAway?: readonly string[];
+  // The `skill` tool's list of skills (release 10 plan, step 12; Q6 (a)): the tool's spec for one request, its list cut
+  // for the lead's window and tokens per character, and the line saying the names alone are over the list's budget.
+  // Taken once as each request is put together (#offer). The lead's alone (tools/skill.ts, listed). `switchOn`: the
+  // `paths` skills a file matches, by its path from the project's root, switched on once the lead's file tool worked on
+  // it (step 14; A7).
+  skills?: {
+    listed(window: number | null, tokens: (chars: number) => number | null): { spec: ToolSpec; over?: string };
+    switchOn?(rel: string): void;
+  };
+  // The using-superpowers text and Tachikoma's tool map, as it is when given (release 10 plan, step 20;
+  // skills/start.ts): with the first message after a launch or /clear, and in the new history after a shortening,
+  // whether or not hooks are set. None while the `superpowers` setting is false (Q13). The lead's alone (A8).
+  superpowers?: () => string | undefined;
+  // The offer of a skill at a turn's end (release 10 plan, step 22b): the window's alone, as -p has no one to ask; each
+  // offer said on the bus. None from a subagent's session.
+  offers?: boolean;
 }
 
 // A call of the turn as the lesson ask sees it (step 26): the call's place in the record of calls, which a hook's
 // rewrite replaces, how it ended, and for a failure the plain error, before any lessons are added to it; `running`,
 // when its command or subagent was still running as it returned, whether it has not passed since, read at the turn's
 // end (PR #26 review, finding 5; the user's choice "Only if it passed", 2026-11-22).
+// `lessons`: each lesson attached to its error, as it was attached, for the offer of a skill (release 10 plan, step
+// 22b).
 interface Called {
   entry: { name: string; input: unknown };
   outcome?: ToolOutcome;
   error?: string;
   running?: () => boolean;
+  lessons?: string[];
 }
 
 // A saved or new conversation for the session to take (release 8a plan, choice 1). `prompts` and `calls` come from the
@@ -365,6 +427,15 @@ export class Session {
   // so the window keeps their rows unfolded, live and once resumed (release 8c plan, Task 15). Refilled in place by a load.
   readonly asked = new Set<string>();
   #lead: Provider;
+  // The model a typed skill runs its turn on, for that turn alone, the lead never changed (release 10 plan, step 16; Q9
+  // (a)): everything in the turn that reads the lead reads it, and none is written to the transcript.
+  #turnModel: Provider | undefined;
+  // Whether a live effort change reaches #turnModel too: an Anthropic model whose skill named no effort of its own
+  // (step 16's review, the user's rule).
+  #turnFollows = false;
+  // The latest live effort change (effortChanged), none before the first: what a following turn's model starts at,
+  // whatever leads (step 16's review round 2).
+  #effortNow: { effort: Effort | undefined } | undefined;
   #fallback: Provider | undefined;
   #running = false;
   // Shrunk copies of the conversation's pictures, kept for the session; each request, to the lead or the fallback,
@@ -402,6 +473,18 @@ export class Session {
   // (release 8c plan, choices 9 and 37).
   #offered: Offered[] = [];
   #search: Tool | undefined;
+  // The tools a skill's `disallowed-tools` take away until the turn ends,
+  // by their Tachikoma names (release 10 plan, step
+  // 11): those handed in, waiting for the next request to be put together, and those in force since, which that request
+  // and every later one in the turn neither offer nor run.
+  // So every call of the reply that ran the skill runs untouched.
+  readonly #awayNext = new Set<string>();
+  readonly #away = new Set<string>();
+  // The `skill` tool's spec the request being made, or last made, offers, its list taken once for it, so its fit check,
+  // the request and the tools line saved all hold one list (release 10 plan, step 12); and whether the line saying the
+  // list is over its budget was said, once for the session's whole run (the user's answer at step 12).
+  #listed: ToolSpec | undefined;
+  #overSaid = false;
   // What each reply was made under, its request's system prompt and tools (types.ts, madeUnder), so each request sends
   // thinking only on the trailing run of replies made under its own (keepThinking); and the tools the transcript was last
   // saved under, so a request under others writes its tools line first, which a resume reads each reply's from (release
@@ -425,8 +508,17 @@ export class Session {
   // Whether the next typed message is the first of a launch's or /clear's new conversation, or the first after a
   // shortening, which the note from long-term memory goes in front of once memory is on (8d plan, step 24; Q9).
   #recallDue = false;
-  // The turn's calls in the order of its replies, for the lesson ask at its end (8d plan, step 26); none without it.
+  // Whether the next message sent is the first of a launch's or /clear's new conversation, which the using-superpowers
+  // text goes with (release 10 plan, step 20; A8); never after a resume or /branch (Q25 (a)).
+  #superpowersDue = false;
+  // The turn's calls in the order of its replies, for the lesson ask at its end (8d plan, step 26) and the offer of a
+  // skill (release 10 plan, step 22b); none without either.
   #called: Called[] | undefined;
+  // The conversation's count, one more at each change of conversation that drops an offer of a skill (Q29 (a)): an
+  // offer is said, and shown, only under the count its request was sent under. And the offers' requests on their way,
+  // each with its stop (release 10 plan, step 22b).
+  #conversation = 0;
+  readonly #offering = new Set<AbortController>();
   // When the lead's own last conversation request got its reply, a refusal included, and which lead it was, for a
   // switch's prompt_cache_warm (release 8e plan, step 12; Q11); never a judge's, a summary's or a fallback rescue's. A
   // subagent's are its own session's. None before the first reply.
@@ -480,6 +572,24 @@ export class Session {
 
   get lead(): Provider {
     return this.#lead;
+  }
+
+  // The model leading now: a typed skill's for its turn (step 16), the lead's otherwise. Error rows written during the
+  // turn name it (step 16's review).
+  get #leading(): Provider {
+    return this.#turnModel ?? this.#lead;
+  }
+
+  // The same, for a skill the model starts during the turn: its ${CLAUDE_EFFORT} is this model's effort (cli.tsx;
+  // Codex's third final review, the user's choice).
+  get leading(): Provider {
+    return this.#leading;
+  }
+
+  // The effort set live since the launch, if it was (effortChanged), which a typed skill's model that follows the
+  // effort takes before its text is filled in (skills/models.ts; Codex's fourth final review, the user's choice).
+  get effortNow(): { effort: Effort | undefined } | undefined {
+    return this.#effortNow;
   }
 
   get transcript(): Transcript | undefined {
@@ -543,6 +653,7 @@ export class Session {
     }
     this.#transcript = c.transcript;
     this.#refill(c);
+    this.#changed(); // /clear's, /resume's and /branch's conversation drops the offers of a skill (Q29 (a))
     this.#hookText.splice(0); // the last conversation's hook text, not yet sent, is not this one's (Task 6's code review)
     this.#nextText.splice(0); // nor is the text waiting for its next request: SessionStart fires after the load (Task 10)
     this.#stopStarting(); // nor the text of SessionStart's hooks still running for it, which are stopped (Task 10's code review)
@@ -636,6 +747,8 @@ export class Session {
     // A launch's or /clear's new conversation gets the note from long-term memory; a resumed or copied one does not
     // (8d plan, step 24).
     this.#recallDue = source === "startup" || source === "clear";
+    // So does the using-superpowers text, hooks or none (release 10 plan, step 20; Q25 (a)).
+    this.#superpowersDue = this.#recallDue;
     const { hooks } = this.opts;
     if (!hooks) return;
     const stop = new AbortController();
@@ -665,6 +778,7 @@ export class Session {
   async end(reason: "prompt_input_exit" | "clear" | "resume" | "other", signal?: AbortSignal): Promise<void> {
     if (this.#running && reason !== "prompt_input_exit") throw new Error("A turn is already running");
     this.#stopStarting();
+    this.#stopOffers(); // the offers' requests on their way (release 10 plan, step 22b)
     try {
       await this.opts.hooks?.fire("SessionEnd", { reason }, { match: reason, signal });
     } catch (err) {
@@ -726,11 +840,11 @@ export class Session {
     this.#keptSize = undefined;
     try {
       if (!this.messages.length) return;
-      this.#offer();
       const lead = this.#lead;
       const now = await this.#window(lead, signal);
       const then = await this.#window(next, signal);
       if (now === undefined || then === undefined) return CANCELLED;
+      this.#offer(now); // the skill tool's list for the lead's window (release 10 plan, step 12)
       if (then === null || (now !== null && then >= now)) return;
       const over = await this.#over(lead, then, signal);
       if (over === undefined) return CANCELLED;
@@ -760,9 +874,9 @@ export class Session {
     if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
     this.#running = true;
     try {
-      this.#offer();
       const lead = this.#lead;
       const window = await this.#window(lead, signal);
+      this.#offer(window ?? null); // the skill tool's list for the lead's window (release 10 plan, step 12)
       const r = window === undefined ? { problem: CANCELLED } : await this.#shorten(lead, "between", window, signal, undefined, focus);
       const problem = r === "done" ? undefined : r === "unsaved" ? UNSAVED : r.problem;
       if (problem !== undefined && problem !== CANCELLED) this.#say(lead, cannot(problem));
@@ -962,11 +1076,11 @@ export class Session {
       const [part, kept] = side === "from" ? [split.from, split.before] : [split.before, plain];
       const made = madeUnder(this.system, read.tools);
       const under = (m: Message) => (m.role === "assistant" ? made : undefined);
-      this.#offer();
       const lead = this.#lead;
-      const tools = this.#specs();
       const window = await this.#window(lead, signal);
       if (window === undefined) return { problem: CANCELLED, through };
+      this.#offer(window); // the skill tool's list for the lead's window (release 10 plan, step 12)
+      const tools = this.#specs();
       for (const f of this.onShorten) f();
       const { bus, hooks } = this.opts;
       // Its plain text joins the summary's instructions, as at /compact (the step's review, the user's choice).
@@ -1019,10 +1133,13 @@ export class Session {
   // steps 5 and 7); "unreadable" when it cannot be read back, Q14's line said, which refuses every later prompt, rewind and
   // summary (Q14 (a)).
   #takeBack(t: Transcript, reads: NonNullable<SessionOptions["rewinding"]>): "done" | "unreadable" {
+    this.#changed(); // the line is saved: the rewind or the summary drops the offers of a skill (Q29 (a))
     const c = reads.reread(t);
     if ("reason" in c) {
       this.#unreadable = REWIND_WORDS.unreadable(c.reason);
-      this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message: this.#unreadable, lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "saving", attempted: t.file, message: this.#unreadable, lead: this.#leading.id,
+      });
       return "unreadable";
     }
     this.#refill(c);
@@ -1046,20 +1163,47 @@ export class Session {
   // `supply`: the MCP servers' parts for the prompt (release 8c plan, Task 13), the window's only. `sent`: when the window
   // started sending the prompt, from which its first request waits up to 5 s for PostModelSwitch's text (release 8e plan,
   // step 14; Q23); without it, as for a turn of background answers alone, the turn takes only the text already there (Q24).
-  async send(text: string | Part[], signal?: AbortSignal, supply?: Supply, sent?: number): Promise<Ended | void> {
+  // `skill`: the skill the prompt types, as `/name args`, run once UserPromptSubmit and UserPromptExpansion have let it
+  // through (release 10 plan, step 15); `unexpanded` when it did not run.
+  async send(
+    text: string | Part[],
+    signal?: AbortSignal,
+    supply?: Supply,
+    sent?: number,
+    skill?: TypedSkill,
+  ): Promise<Ended | void> {
     // Two turns at once would interleave their messages and tool results in the history.
     if (this.#running) throw new Error("A turn is already running");
     // A rewind's saved line that could not be read back (Q14 (a)).
     if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
     this.#running = true;
-    this.#called = this.opts.lessonAsk && !this.opts.subagent ? [] : undefined;
+    this.#called = (this.opts.lessonAsk || this.opts.offers) && !this.opts.subagent ? [] : undefined;
+    const prompts = this.numbers.length; // a prompt typed in this turn is numbered after them (step 22b)
+    this.#dropTakenAway();
     try {
-      return await this.#turn(typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text, signal, supply, sent);
+      const typed: Part[] = typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text;
+      return await this.#turn(typed, signal, supply, sent, skill);
     } finally {
+      this.#dropTakenAway();
+      this.#turnModel = undefined; // the next turn is the lead's again
+      this.#turnFollows = false;
       this.#running = false;
       this.#ended();
-      this.#askLesson();
+      const calls = this.#turnCalls();
+      this.#askLesson(calls);
+      this.#askOffer(calls, this.numbers.length > prompts ? this.numbers.at(-1) : undefined);
     }
+  }
+
+  // The turn's calls as the lesson ask and the offer of a skill see them, the record of calls cleared (8d plan, step
+  // 26; release 10 plan, step 22b): those that ended, but a failure of one of the three memory tools' own.
+  #turnCalls(): Tried[] | undefined {
+    const called = this.#called;
+    this.#called = undefined;
+    return called
+      ?.flatMap((c) => (c.outcome === undefined ? [] : [{ ...c.entry, outcome: c.outcome, error: c.error,
+        running: c.running?.(), lessons: c.lessons }]))
+      .filter((c) => !(c.outcome === "failed" && MEMORY_TOOLS.has(c.name)));
   }
 
   // The lesson ask, at the end of a turn, typed or not, however it ended (8d plan, step 26): only while memory is on
@@ -1067,15 +1211,9 @@ export class Session {
   // job that worked. One request, owned by memory and never waited on, with the calls and the error cut as the error
   // log cuts them; its lesson stored in the lessons as record_lesson stores one, its text alone, the project and the
   // day in its label.
-  #askLesson(): void {
-    const called = this.#called;
-    this.#called = undefined;
+  #askLesson(calls: Tried[] | undefined): void {
     const a = this.opts.lessonAsk;
-    if (!a || !called || !a.memory.on()) return;
-    const calls = called
-      .flatMap((c) => (c.outcome === undefined ? [] : [{ ...c.entry, outcome: c.outcome, error: c.error,
-        running: c.running?.() }]))
-      .filter((c) => !(c.outcome === "failed" && MEMORY_TOOLS.has(c.name)));
+    if (!a || !calls || !a.memory.on()) return;
     const pair = pairOf(calls, this.opts.ctx.root);
     if (!pair) return;
     const shown = (c: { name: string; input: unknown }) => truncate(`${c.name} ${JSON.stringify(c.input)}`);
@@ -1086,6 +1224,84 @@ export class Session {
       (signal) => askLesson(lead, text, signal, bus),
       (palace, lesson: string) => palace.add(LESSONS, lessonLabel(a.room), lesson, a.timeout),
     );
+  }
+
+  // The offer of a skill, at the end of a turn, typed or not, however it ended (release 10 plan, step 22b): the
+  // window's, memory on or off (Q11 (a)), when a failed call was followed by a call doing the same job that worked, or
+  // had a lesson attached. One request, the session's, sent as the lesson ask's is, the calls and the error cut as it
+  // cuts them, never waited on, with a stop of its own and no time limit: stopped at a change of conversation (Q29 (a))
+  // and at the session's end. Its reason is said on the bus only under the count it was sent under.
+  #askOffer(calls: Tried[] | undefined, turn: number | undefined): void {
+    if (!this.opts.offers || !calls) return;
+    const kept = keptOf(calls, this.opts.ctx.root, turn);
+    if (!kept) return;
+    const shown = (c: { name: string; input: unknown }) => truncate(`${c.name} ${JSON.stringify(c.input)}`);
+    const text = offerRequest(shown(kept.failed), kept.error, kept.worked && shown(kept.worked), kept.lessons);
+    const { bus } = this.opts;
+    const stop = new AbortController();
+    this.#offering.add(stop);
+    const under = this.#conversation;
+    const live = () => under === this.#conversation;
+    void askOffer(this.#lead, text, stop.signal, bus).then((reason) => {
+      this.#offering.delete(stop);
+      if (reason !== undefined && !stop.signal.aborted && live()) bus.emit("offer", { reason, kept, live });
+    });
+  }
+
+  // A change of conversation that drops the offers of a skill (Q29 (a)): the count goes up, so an offer said before it
+  // is no longer live, and the requests on their way are stopped.
+  #changed(): void {
+    this.#conversation++;
+    this.#stopOffers();
+  }
+
+  #stopOffers(): void {
+    for (const stop of this.#offering) stop.abort();
+    this.#offering.clear();
+  }
+
+  // Whether the conversation is still the one it is now: false once a change of conversation that drops an offer of a
+  // skill has come (Q29 (a)), for a draft's answer (release 10 plan, step 23).
+  live(): () => boolean {
+    const under = this.#conversation;
+    return () => under === this.#conversation;
+  }
+
+  // The lessons a draft of a skill draws on (release 10 plan, step 23): with memory on, one search of the lessons by
+  // `words`, as a failed call's, its values borrowed (Q12 (a)), each lesson found in memory_search's form. Those in
+  // `attached` (already in the request) are left out first, then the closest LESSONS_KEPT of the rest kept (the user's
+  // answer at step 23).
+  async skillLessons(words: string, signal: AbortSignal, attached: readonly string[] = []): Promise<string[]> {
+    const found = (await this.#lessonsBy(words, signal)).map(matchText);
+    return found.filter((l) => !attached.includes(l)).slice(0, LESSONS_KEPT);
+  }
+
+  // `/new-skill`'s request (release 10 plan, step 23), made as a summary request is (shorten.ts, ask): to the lead,
+  // with the conversation's own system prompt, tools and messages, as the next request would send them (#req), then
+  // `text` as the user's, joined to the last message when that is the user's (sentAll). Its usage counted as a
+  // summary's, apart from the conversation's context. "too long" when it would not fit the lead's window, by the turn's
+  // own check (fits), or the lead says so; it is never split. Undefined when stopped. Not a turn: the conversation is
+  // unchanged.
+  async newSkill(text: string, signal: AbortSignal): Promise<Turn | "too long" | undefined> {
+    const lead = this.#lead;
+    const window = await this.#window(lead, signal);
+    if (window === undefined) return undefined;
+    this.#offer(window); // the skill tool's list for the lead's window, as a summary's (summarize)
+    const ask: Message = { role: "user", parts: [{ type: "text", text }] };
+    const req = this.#req(lead, signal, { messages: [...this.messages, ask], under: (m) => this.#under.get(m) });
+    let turn: Turn;
+    try {
+      if (window !== null && (await fits(lead, req, this.#sizes, window)) === false) return "too long";
+      turn = await lead.complete(req);
+    } catch (err) {
+      if (signal.aborted) return undefined; // fits() lets a stop through
+      if (lead.tooLong?.(err)) return "too long";
+      throw err;
+    }
+    const { bus } = this.opts;
+    for (const d of turn.declined ?? []) bus.emit("usage", { ...d, summary: true });
+    bus.emit("usage", { provider: turn.servedBy ?? lead.id, usage: turn.usage, summary: true });
+    return signal.aborted ? undefined : turn;
   }
 
   // A typed turn's end, however it ended (8d plan, step 22; Q4, Q22): its boundary line, then the turn to the saver
@@ -1113,7 +1329,13 @@ export class Session {
     if (!this.opts.subagent) this.opts.memory?.hand({ session: this.id, ...turn, record });
   }
 
-  async #turn(typed: Part[], signal?: AbortSignal, supply?: Supply, sent?: number): Promise<Ended | void> {
+  async #turn(
+    typed: Part[],
+    signal?: AbortSignal,
+    supply?: Supply,
+    sent?: number,
+    skill?: TypedSkill,
+  ): Promise<Ended | void> {
     const { bus, hooks } = this.opts;
     // SessionStart's hooks answer first, so their text goes with this request; a stop meanwhile sends and saves nothing and
     // says nothing, as a stop during UserPromptSubmit's does, and their text waits for the next one (Task 10).
@@ -1147,11 +1369,34 @@ export class Session {
     const prompted = words && !this.opts.subagent && hooks ? await this.#userPromptSubmit(hooks, words, signal) : [];
     if (!Array.isArray(prompted)) {
       if (before) hooks!.restoreRuns(before);
-      return prompted;
+      return prompted ?? { cancelled: true }; // the user's stop gives the words back (step 15's review)
+    }
+    // UserPromptExpansion, for a typed command that becomes a prompt, after UserPromptSubmit and before anything the
+    // command sets going: a typed skill's commands, or an MCP prompt's fetch, which `supply` makes only once this has
+    // let it through (release 10 plan, step 15). Its text for the model goes beside the expanded prompt; a block or a
+    // stop ends the turn as UserPromptSubmit's do, nothing sent or saved.
+    const expansion: Part[] = [];
+    let unexpanded: Ended | undefined;
+    const expanding: Expanding = async (fields) => {
+      if (!words || this.opts.subagent || !hooks) return true;
+      const e = await this.#userPromptExpansion(hooks, { ...fields, prompt: words }, signal);
+      if (Array.isArray(e)) expansion.push(...e);
+      else unexpanded = e ?? { cancelled: true }; // the user's stop gives the words back (step 15's review)
+      return Array.isArray(e);
+    };
+    // A typed skill's UserPromptExpansion fires here; its commands run only once the waits below are over (step 15's
+    // review), so a stop before then runs none of them.
+    if (skill && !(await expanding(skill.fields))) {
+      if (before) hooks!.restoreRuns(before);
+      return unexpanded;
     }
     // Got only now, once the servers the first prompt waits for have started and a hook has let the prompt through, so a
     // blocked prompt asks no server for anything (Task 13); one not got sends and saves nothing, as a block does.
-    const supplied = supply ? await supply(signal) : [];
+    const supplied = supply ? await supply(signal, expanding) : [];
+    if (unexpanded) {
+      if (before) hooks!.restoreRuns(before);
+      return unexpanded;
+    }
     if (supply && (supplied === null || signal?.aborted)) {
       if (before) hooks!.restoreRuns(before);
       return { unsupplied: true };
@@ -1161,9 +1406,11 @@ export class Session {
     // next prompt.
     const due = this.#recallDue;
     const recalled = words ? await this.#recall(words, signal) : [];
+    // A prompt's words come back at a stop here and at the switch's wait (step 15's review rounds 1 and 2, the user's
+    // choices).
     if (!recalled) {
       if (before) hooks!.restoreRuns(before);
-      return;
+      return { cancelled: true };
     }
     // A prompt of the user's waits for the latest switch's PostModelSwitch hooks until 5 s after the window started sending
     // it, and no longer, before anything is kept or taken, so a stop meanwhile ends the turn as one during UserPromptSubmit
@@ -1174,7 +1421,36 @@ export class Session {
       if (before) hooks!.restoreRuns(before);
       // The note is still due for the message that does go, as at a stop during the search (Codex review 3 of 8e, point 2).
       this.#recallDue = due;
-      return;
+      return { cancelled: true };
+    }
+    // A typed skill's text follows the typed line, marked a skill's (Q32 (a)), and its `disallowed-tools` go from the
+    // turn's first request (step 11). One that does not run, or the user's stop while it runs, sends and saves nothing,
+    // the lines gathered before it stopped said, and the note from memory still due.
+    const expanded: Part[] = [];
+    if (skill) {
+      let r: Invoked | undefined;
+      // A failure of the run's own, as an executor's at a broken box, is a skill that did not run, its error the line,
+      // so the window gives the words back and -p ends its session as at any other (Codex's final review).
+      let failure: string | undefined;
+      try {
+        r = await skill.run(signal);
+      } catch (err) {
+        if (!signal?.aborted) failure = visible(errorText(err));
+      }
+      for (const line of r?.notes ?? []) bus.emit("note", line);
+      if (!r || "refused" in r) {
+        if (before) hooks!.restoreRuns(before);
+        this.#recallDue = due;
+        if (failure !== undefined) return { unexpanded: failure };
+        return r ? { unexpanded: r.refused, ...(r.declined && { declined: true as const }) } : { cancelled: true };
+      }
+      this.takeAway(r.taken);
+      this.#turnModel = r.model;
+      this.#turnFollows = r.followsEffort === true;
+      // A live change made since its model was made, while the user or a hook was asked, or before it under a lead
+      // that is not Anthropic's (whose model was made at the launch's effort), is not lost (step 16's review round 2).
+      if (this.#turnFollows && this.#effortNow) r.model?.setEffort?.(this.#effortNow.effort);
+      expanded.push({ type: "text", text: r.text, from: "skill" });
     }
     // A typed prompt of the lead's, numbered after every number its conversation holds, memory on or off, the number and
     // the place file copies are taken in saved on its line (release 9 plan, step 3).
@@ -1186,11 +1462,19 @@ export class Session {
     }
     // A typed turn, under its prompt's number (Q4), for the saver (8d plan, step 22).
     if (prompt && this.opts.memory) this.#turnNow = { n: prompt.n, typed: words, texts: [] };
-    const own: Part[] = [...typed, ...(supplied ?? []), ...prompted, ...this.#waiting()];
+    const own: Part[] = [...typed, ...expanded, ...(supplied ?? []), ...prompted, ...expansion, ...this.#waiting()];
     if (!own.length) return;
     // The text waiting for the next request goes first (Task 8), taken so it goes into exactly one message, a switch's
     // after it (release 8e plan, step 14); the note from long-term memory goes in front of the prompt (8d plan, step 24).
-    const parts: Part[] = [...this.#hookParts(this.#nextText), ...this.#switchParts(by), ...recalled, ...own, ...this.#notes()];
+    // Before them all, the using-superpowers text when it is due (release 10 plan, step 20; the user's answer).
+    const parts: Part[] = [
+      ...this.#superpowersParts(),
+      ...this.#hookParts(this.#nextText),
+      ...this.#switchParts(by),
+      ...recalled,
+      ...own,
+      ...this.#notes(),
+    ];
     // The turn's request, kept for a shortening during the turn: after a first one it is no longer in the history.
     const asked: Message = { role: "user", parts };
     this.#push(asked, true, prompt);
@@ -1207,14 +1491,16 @@ export class Session {
     let blocks = 0;
     let kept = false;
     for (;;) {
-      const lead = this.#lead;
+      // A typed skill's model for this turn, when it names one (step 16), its window, size check, requests and usage.
+      const lead = this.#leading;
       // Not waited for when the lead has no window to look up. A test-timing constraint: app.test.tsx's "hands the lead a
       // failure during its turn" has a subagent whose request fails at once reach the lead's next request, which an extra
       // wait before that subagent's request would make it miss.
       const window = lead.contextWindow ? await this.#window(lead, signal) : null;
       if (window === undefined) return; // stopped
-      // This request's MCP tools, which its size check, any shortening for it, a fallback's answer and its calls share.
-      this.#offer();
+      // This request's MCP tools, which its size check, any shortening for it, a fallback's answer and its calls share,
+      // and the skill tool's list (release 10 plan, step 12).
+      this.#offer(window);
       // The check before the request, against the window and the /autocompact size; with neither known there is none, and
       // the "too long" answer is the safety net (design, "When to shorten").
       const limit = Math.min(window ?? Infinity, (autoFailed ? null : this.autoCompact) ?? Infinity);
@@ -1249,7 +1535,10 @@ export class Session {
       let answeredBy = lead;
       let turn = await this.#request(lead, signal);
       if (!turn) return;
-      if (!("failed" in turn) && !("tooLong" in turn)) this.#lastReply = { lead: lead.id, at: Date.now() };
+      // The lead's own model's reply only, so a skill's turn on another model leaves the lead's cache as it was (step
+      // 16's review).
+      const onLead = lead.id === this.#lead.id;
+      if (onLead && !("failed" in turn) && !("tooLong" in turn)) this.#lastReply = { lead: lead.id, at: Date.now() };
       // The lead's request failed: StopFailure by its HTTP status (release 8e plan, step 10). A subagent fires none, and at
       // each of StopFailure's places here it does not call #stopFailure at all, so its ending keeps the timing it had
       // before StopFailure (see the test-timing note above; step 13's review, the user).
@@ -1534,7 +1823,7 @@ export class Session {
       kind: "provider" as const,
       attempted: `request to ${provider.id}`,
       message: errorText(err),
-      lead: this.#lead.id,
+      lead: this.#leading.id,
     };
     const shown: ErrorEvent = typeof status === "number" ? { ...error, status } : error;
     this.opts.bus.emit("error", shown);
@@ -1571,9 +1860,13 @@ export class Session {
   }
 
   // Tachikoma's own tools' specs, then tool_search's, then the MCP tools' this request defines (release 8c plan, choices 9
-  // and 37).
+  // and 37), leaving out those taken away (release 10 plan, step 11).
   #specs(): ToolSpec[] {
-    return [...this.opts.tools.map((t) => t.spec), ...(this.#search ? [this.#search.spec] : []), ...this.#offered.map((o) => o.spec)];
+    const own = this.opts.tools.filter((t) => !this.#gone(t.spec.name));
+    // The skill tool's with the list this request took (#offer).
+    const listed = this.#listed;
+    const specs = own.map((t) => (listed && t.spec.name === listed.name ? listed : t.spec));
+    return [...specs, ...(this.#search ? [this.#search.spec] : []), ...this.#offered.map((o) => o.spec)];
   }
 
   // The history as a request under `tools` sends it: Anthropic's thinking only on the trailing run of replies made under
@@ -1583,16 +1876,70 @@ export class Session {
     return keepThinking(history.messages, history.under, now);
   }
 
-  // The MCP tools for the request about to be made, taken once for it (choice 9).
-  #offer(): void {
-    const offer = this.opts.mcp?.offer();
-    this.#offered = offer?.defined ?? [];
-    this.#search = offer?.search;
+  // The MCP tools for the request about to be made, taken once for it (choice 9). The tools a skill took away since the
+  // last request join those in force now, and none taken away is offered (release 10 plan, step 11). The `skill` tool's
+  // list is taken once for it too, for `window`, the lead's, by the lead's tokens per character: none before the lead's
+  // first reply in this conversation, so that request sends the list whole (release 10 plan, step 12; the user's
+  // answer).
+  #offer(window: number | null): void {
+    for (const name of this.#awayNext) this.#away.add(name);
+    this.#awayNext.clear();
+    // tool_search leaves them out too, read again at each search, as a skill's own reply runs untouched (Codex's third
+    // final review, the user's choice).
+    const offer = this.opts.mcp?.offer((name) => this.#gone(name) !== undefined);
+    this.#offered = (offer?.defined ?? []).filter((o) => !this.#gone(o.spec.name));
+    this.#search = offer?.search && !this.#gone(offer.search.spec.name) ? offer.search : undefined;
+    const lead = this.#leading; // a typed skill's model's, during its turn (step 16)
+    const listed = this.opts.skills?.listed(window, (chars) => this.#sizes.estimate(lead.id, chars));
+    this.#listed = listed?.spec;
+    if (listed?.over !== undefined && !this.#overSaid) {
+      this.#overSaid = true;
+      this.opts.bus.emit("note", listed.over);
+    }
+  }
+
+  // A live effort change (the window's settings watch, liveEdits.ts): a skill's turn on an Anthropic model takes it
+  // too, from its next request, when the skill named no effort of its own; a skill's own effort holds for its turn
+  // (step 16's review, the user's rule). The lead's own effort is set by the caller, as before.
+  effortChanged(effort: Effort | undefined): void {
+    this.#effortNow = { effort };
+    if (this.#turnFollows) this.#turnModel?.setEffort?.(effort);
+  }
+
+  // A skill's `disallowed-tools`, by their Tachikoma names,
+  // taken away from the next request of this turn on (release 10
+  // plan, step 11; skills/disallowed.ts turns the skill's names into these).
+  takeAway(names: readonly string[]): void {
+    for (const name of names) this.#awayNext.add(name);
+  }
+
+  // Whether a tool is taken away, and for how long: for the session's whole run, or for the turn by a skill (release 10
+  // plan, step 11).
+  // A name ending in `*` takes every tool whose name starts with the part before it (the user's choice at
+  // step 11's review).
+  #gone(name: string): "session" | "turn" | undefined {
+    const takes = (taken: Iterable<string>) => {
+      for (const t of taken) if (t === name || (t.endsWith("*") && name.startsWith(t.slice(0, -1)))) return true;
+      return false;
+    };
+    if (this.opts.takenAway && takes(this.opts.takenAway)) return "session";
+    return takes(this.#away) ? "turn" : undefined;
+  }
+
+  // A turn's tools taken away end with it,
+  // as Claude Code's restriction clears at the next message (release 10 plan, step
+  // 11; the before-build checks, section B).
+  #dropTakenAway(): void {
+    this.#awayNext.clear();
+    this.#away.clear();
   }
 
   // A call's tool: Tachikoma's own first, then the request's tool_search, then the MCP tool the request offered under that
   // name, so the call runs on the tool the model was shown (release 8c plan, choice 9; design, finding 4).
+  // One taken away
+  // is none (release 10 plan, step 11).
   #tool(name: string): Tool | undefined {
+    if (this.#gone(name)) return undefined;
     const own = this.opts.tools.find((t) => t.spec.name === name);
     if (own) return own;
     if (this.#search?.spec.name === name) return this.#search;
@@ -1734,6 +2081,23 @@ export class Session {
         else leftOut = true;
       }
     }
+    // The using-superpowers text, hooks or none (release 10 plan, step 20): first in the message, checked for room
+    // after SessionStart's text, which keeps its place (the user's answers at step 20); one that no longer fits is left
+    // out with its own line, never cut. None for a subagent, and none added when the request kept whole holds it.
+    let superpowersLeftOut = false;
+    const sp = this.opts.subagent ? undefined : this.opts.superpowers?.();
+    if (sp !== undefined && !message.parts.some((p) => p.type === "text" && p.from === "skill" && p.text === sp)) {
+      const joined: Message = { ...message, parts: [{ type: "text", text: sp, from: "skill" }, ...message.parts] };
+      let room: boolean;
+      try {
+        room = await fit(s, joined);
+      } catch (err) {
+        if (signal?.aborted) return { problem: CANCELLED }; // fits() lets a stop through
+        throw err;
+      }
+      if (room) message = joined;
+      else superpowersLeftOut = true;
+    }
     // The new history goes with the system prompt built afresh above, both in one line with that prompt's date and
     // setup, so the shortening is saved whole or not at all (choices 3 and 4; system prompt plan, Task 9). A line that
     // cannot be written changes nothing, though the hooks above have run (a known limit, Task 13).
@@ -1749,6 +2113,7 @@ export class Session {
     // the model was told"), as a resume reads it from the line (transcript.ts).
     if (this.#told && fresh.setup) this.#told = toldAfter({ date: fresh.date, setup: fresh.setup }, message.parts);
     if (leftOut) bus.emit("hook-note", LEFT_OUT);
+    if (superpowersLeftOut) bus.emit("note", SUPERPOWERS_LEFT_OUT);
     // The files read for the new prompt, now it is in force, saved (release 8e plan, step 15): in the turn that shortened,
     // or outside one for /compact's and /lead's, made between turns.
     this.instructionsLoaded(fresh.files, "compact", when === "between");
@@ -1785,7 +2150,7 @@ export class Session {
   // A shortening's red line, which ends the turn, except past the /autocompact size alone (#turn) and for /compact.
   // `sent`: the request was sent as it is after it, so -p's run does not fail for it (cli.tsx).
   #say(lead: Provider, message: string, sent = false): void {
-    const error = { kind: "shortening" as const, attempted: `request to ${lead.id}`, message, lead: this.#lead.id };
+    const error = { kind: "shortening" as const, attempted: `request to ${lead.id}`, message, lead: this.#leading.id };
     this.opts.bus.emit("error", sent ? { ...error, sent: true } : error);
   }
 
@@ -1812,17 +2177,36 @@ export class Session {
     const fail = (message: string): [ToolResult, ToolOutcome] => {
       // Capped like the message: a failed write_file's input is the whole file. The input that ran, a hook's rewrite among
       // them, as the record of calls holds it (Task 6's code review).
-      this.opts.bus.emit("error", { kind: "tool", attempted: truncate(`${call.name} ${JSON.stringify(entry.input)}`), message, lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "tool", attempted: truncate(`${call.name} ${JSON.stringify(entry.input)}`),
+        message, lead: this.#leading.id,
+      });
       called.error = message; // the plain error, for the lesson ask (8d plan, step 26)
       return [result(call, message, true), "failed"];
     };
+    // A tool taken away is refused in words of its own, as a refusal, not an error
+    // (release 10 plan, step 11's review: the
+    // user's wording for the turn's).
+    const gone = this.#gone(call.name);
+    if (gone) {
+      const text = gone === "turn"
+        ? `Tool ${call.name} is not available for the rest of this turn.`
+        : `Tool ${call.name} is not available in this session.`;
+      return [result(call, text, true), "declined"];
+    }
     const tool = this.#tool(call.name);
     if (!tool) {
       const unknown = `Unknown tool: ${call.name}`;
-      return withLessons(fail(unknown), await this.#lessons(call.name, entry.input, unknown, signal));
+      return withLessons(fail(unknown), await this.#lessons(call.name, entry.input, unknown, signal), called);
     }
     const { hooks } = this.opts;
     let parts: unknown; // the result's parts as the tool reported them, for the shape hooks are sent (choice 12)
+    // The path a file tool acted on, as it resolved it, and whether it is outside the project, told for every call of
+    // the lead's, hooks or none, never a subagent's: once the call has worked, it switches on the `paths` skills it
+    // matches (release 10 plan, step 14; A7).
+    const touched: { abs: string; outside: boolean }[] = [];
+    const touching: Pick<ToolContext, "touched"> = this.opts.subagent || !this.opts.skills?.switchOn ? {}
+      : { touched: (abs, outside) => void touched.push({ abs, outside }) };
     let started: number | undefined; // unset: the tool never started
     let text: string;
     let ms: number;
@@ -1855,7 +2239,9 @@ export class Session {
       started = Date.now();
       const running = (passed?: () => boolean) => void (called.running = () => !passed?.());
       const changing = this.#changing();
-      const ran = await tool.run(pre.input, { ...this.opts.ctx, gate: pre.gate, signal, ...report, running, ...(changing && { changing }) });
+      const ran = await tool.run(pre.input, {
+        ...this.opts.ctx, gate: pre.gate, signal, ...report, running, ...(changing && { changing }), ...touching,
+      });
       const before = round.pictures.length; // #pictured adds this call's at once, so those after `before` are its own
       text = typeof ran === "string" ? truncate(ran) : this.#pictured(ran, round);
       pictures = round.pictures.slice(before);
@@ -1894,8 +2280,10 @@ export class Session {
         const fields = { error: errorOf(call.name, failed[0].output, parts), is_interrupt: false, duration_ms: Date.now() - started };
         await this.#postToolUse(hooks, "PostToolUseFailure", call, entry, fields, round);
       }
-      return withLessons(failed, await lessons);
+      return withLessons(failed, await lessons, called);
     }
+    // The call worked: a file it acted on inside the project counts, by its path from the root it was resolved against.
+    for (const t of touched) if (!t.outside) this.opts.skills?.switchOn?.(fromRoot(this.opts.ctx.root, t.abs));
     // A call a stop came during keeps its own result, such as a stopped delegate's, and no hook after it runs.
     if (!hooks || signal.aborted) return [result(call, text, false), "ok"];
     const fields = { tool_response: responseOf(call.name, text, parts, this.#hookPaths()), duration_ms: ms };
@@ -1937,7 +2325,9 @@ export class Session {
     if (a.failed && !this.#copySaid.has(copy)) {
       this.#copySaid.add(copy);
       const why = "error" in a.failed ? a.failed.error : skipped(a.failed);
-      this.opts.bus.emit("error", { kind: "saving", attempted: abs, message: REWIND_WORDS.copyNotKept(abs, why), lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "saving", attempted: abs, message: REWIND_WORDS.copyNotKept(abs, why), lead: this.#leading.id,
+      });
     }
     return {
       ended: (how) => {
@@ -1971,7 +2361,9 @@ export class Session {
     if (row !== undefined && !this.#listSaid.has(key)) {
       this.#listSaid.add(key);
       const list = path.join(folder, CHECKPOINTS, LIST);
-      this.opts.bus.emit("error", { kind: "saving", attempted: list, message: REWIND_WORDS.listNotWritten(row), lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "saving", attempted: list, message: REWIND_WORDS.listNotWritten(row), lead: this.#leading.id,
+      });
     }
     return undefined;
   }
@@ -1996,7 +2388,7 @@ export class Session {
       if (round.signal.aborted) return undefined;
       // Such as a listener of the hooks' lines that throws: a hook failure's red line, in its words with the error's own.
       const message = `${event} hook failed: ${errorText(err)}`;
-      this.opts.bus.emit("error", { kind: "hook", attempted: `${event} hook`, message, lead: this.#lead.id });
+      this.opts.bus.emit("error", { kind: "hook", attempted: `${event} hook`, message, lead: this.#leading.id });
       return undefined;
     }
     this.#hookText.push(...c.context);
@@ -2026,7 +2418,9 @@ export class Session {
     } catch (err) {
       if (round.signal.aborted) return false;
       const message = `PermissionDenied hook failed: ${errorText(err)}`;
-      this.opts.bus.emit("error", { kind: "hook", attempted: "PermissionDenied hook", message, lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "hook", attempted: "PermissionDenied hook", message, lead: this.#leading.id,
+      });
       return false;
     }
     return c.retry === true && judged.noVerdict === undefined;
@@ -2054,7 +2448,7 @@ export class Session {
     } catch (err) {
       if (signal?.aborted) return undefined;
       const message = `PostToolBatch hook failed: ${errorText(err)}`;
-      this.opts.bus.emit("error", { kind: "hook", attempted: "PostToolBatch hook", message, lead: this.#lead.id });
+      this.opts.bus.emit("error", { kind: "hook", attempted: "PostToolBatch hook", message, lead: this.#leading.id });
       return undefined;
     }
   }
@@ -2062,6 +2456,15 @@ export class Session {
   // The paths hooks are sent: the launch's, or without them ctx.root's on the host (SessionOptions.paths).
   #hookPaths(): Paths {
     return this.opts.paths ?? pathsFor(this.opts.ctx.root, null);
+  }
+
+  // The using-superpowers text, marked a skill's text, when it is due, taken so it goes with exactly one message
+  // (release 10 plan, step 20); none for a subagent (A8) or while the setting is false.
+  #superpowersParts(): Part[] {
+    if (!this.#superpowersDue || this.opts.subagent) return [];
+    this.#superpowersDue = false;
+    const text = this.opts.superpowers?.();
+    return text === undefined ? [] : [{ type: "text", text, from: "skill" }];
   }
 
   // The text the tool hooks handed the model during the reply, or the text in `held`, one part each, headed by its event
@@ -2125,6 +2528,34 @@ export class Session {
     // No reason: its own words (approved by the user, 2026-11-09).
     if (c.block !== undefined) {
       this.opts.bus.emit("hook-note", c.block ? `A UserPromptSubmit hook blocked the prompt: ${c.block}` : "A UserPromptSubmit hook blocked the prompt.");
+      return { blocked: c.block };
+    }
+    return this.#hookParts([...c.context]);
+  }
+
+  // UserPromptExpansion before a typed command is expanded (release 10 plan, step 15; A2), sent its fields and the
+  // typed line as `prompt`, matched on its command_name, under the turn's signal, with UserPromptSubmit's prompt id. As
+  // #userPromptSubmit: its text for the model; how the turn ended, at a block or a continue: false, with its grey line
+  // naming the command; or undefined when the user's stop ended its hooks.
+  async #userPromptExpansion(
+    hooks: Hooks,
+    fields: Expansion & { prompt: string },
+    signal?: AbortSignal,
+  ): Promise<Part[] | Ended | undefined> {
+    let c: Combined;
+    try {
+      c = await hooks.fire("UserPromptExpansion", fields, { match: fields.command_name, signal });
+    } catch (err) {
+      if (signal?.aborted) return undefined;
+      throw err;
+    }
+    if (c.stop !== undefined) {
+      this.opts.bus.emit("hook-note", stoppedTurn("UserPromptExpansion", c.stop));
+      return { stopped: c.stop, unsent: true };
+    }
+    if (c.block !== undefined) {
+      const blocked = `A UserPromptExpansion hook blocked /${fields.command_name}`;
+      this.opts.bus.emit("hook-note", c.block ? `${blocked}: ${c.block}` : `${blocked}.`);
       return { blocked: c.block };
     }
     return this.#hookParts([...c.context]);
@@ -2254,7 +2685,9 @@ export class Session {
     } catch (err) {
       if (round.signal.aborted) throw err;
       const message = `PermissionRequest hook failed: ${errorText(err)}`;
-      this.opts.bus.emit("error", { kind: "hook", attempted: "PermissionRequest hook", message, lead: this.#lead.id });
+      this.opts.bus.emit("error", {
+        kind: "hook", attempted: "PermissionRequest hook", message, lead: this.#leading.id,
+      });
       return undefined;
     }
     if (c.updatedPermissions) say("A PermissionRequest hook's updatedPermissions was ignored: Tachikoma has no permission rules.");
@@ -2315,15 +2748,21 @@ export class Session {
   // the time limit, by the call's query (lessonQuery.ts); its hits closest first, those inside the cut-off, up to the
   // count. None for a subagent or a memory tool, when the search fails or passes the limit, or at a stop.
   async #lessons(tool: string, input: unknown, error: string, signal: AbortSignal): Promise<Hit[]> {
+    if (MEMORY_TOOLS.has(tool)) return [];
+    return (await this.#lessonsBy(lessonQuery(tool, input, error), signal)).slice(0, LESSONS_KEPT);
+  }
+
+  // One search of the lessons by `query`, as #lessons makes it, for LESSON_HITS hits: every hit inside the cut-off,
+  // closest first, the caller keeping LESSONS_KEPT; also the draft of a skill's, by its subject (release 10 plan, step
+  // 23; Q12 (a)).
+  async #lessonsBy(query: string, signal: AbortSignal): Promise<Hit[]> {
     const l = this.opts.lessons;
-    if (!l || this.opts.subagent || MEMORY_TOOLS.has(tool) || !l.memory.on()) return [];
+    if (!l || this.opts.subagent || !l.memory.on()) return [];
     const palace = l.memory.palace;
     if (!palace) return [];
-    const query = lessonQuery(tool, input, error);
     const found = await unlessStopped(palace.search(query, { room: LESSONS }, LESSON_HITS, l.timeout), signal);
     if (found?.is !== "found") return [];
-    const close = found.hits.filter((h) => h.distance <= LESSON_CUT_OFF).sort((a, b) => a.distance - b.distance);
-    return close.slice(0, LESSONS_KEPT);
+    return found.hits.filter((h) => h.distance <= LESSON_CUT_OFF).sort((a, b) => a.distance - b.distance);
   }
 
   #waiting(): Part[] {
@@ -2382,7 +2821,7 @@ export class Session {
         "A resumed session will report its answer as lost, and its conversation will end with an error if it grows too long for the model."
       : `Saving this session stopped: ${t.file} could not be written (${t.failed}). ` +
         "It cannot be resumed, and a conversation too long for the model will end with an error.";
-    this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message, lead: this.#lead.id });
+    this.opts.bus.emit("error", { kind: "saving", attempted: t.file, message, lead: this.#leading.id });
   }
 }
 
@@ -2401,10 +2840,13 @@ function result(call: ToolCall, output: string, isError: boolean): ToolResult {
 
 // A failed call's result with its lessons after the error, under the label, each in memory_search's form (8d plan,
 // step 25; Q23): whole, closest first, each only if the whole, with it, stays within the cap. The error is as it was,
-// a cut one included; with no lesson that fits, the result is as it was, byte for byte.
-function withLessons([res, outcome]: [ToolResult, ToolOutcome], lessons: Hit[]): [ToolResult, ToolOutcome] {
+// a cut one included; with no lesson that fits, the result is as it was, byte for byte. Each lesson attached is kept
+// on the call's place too, as its own text, for the offer of a skill (release 10 plan, step 22b).
+function withLessons([res, outcome]: [ToolResult, ToolOutcome], lessons: Hit[], called: Called):
+  [ToolResult, ToolOutcome] {
   const text = (hits: Hit[]) => `${res.output}\n\n${LESSON_LABEL}\n${hits.map(matchText).join("\n\n")}`;
   const kept: Hit[] = [];
   for (const h of lessons) if (text([...kept, h]).length <= MAX_TOOL_OUTPUT) kept.push(h);
+  if (kept.length) called.lessons = kept.map(matchText);
   return kept.length ? [{ ...res, output: text(kept) }, outcome] : [res, outcome];
 }

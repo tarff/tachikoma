@@ -23,6 +23,9 @@ export interface Action {
   summary: string;
   detail?: string; // what a write puts in the file, shown above the question; not escaped here
   command?: string; // a shell command's text, which the gate gives the dangerous-command check (release 7 plan, Task 8)
+  // The shell the command runs in, when it is not the one the gate reads commands in: a skill's bash line on Windows
+  // (release 10 plan, step 10; Q2).
+  shell?: Shell;
   // A write's protected part (safety/protected.ts), or "a file with another name" for a hard link (choice 61), and its
   // path as the question names it, for the refusal in `never` (Task 8).
   protectedPart?: string;
@@ -132,7 +135,12 @@ export interface Owner {
 // mode's pause (Task 10). `oneRow`: the note is cut to one screen row in every view, as an MCP call's description is
 // (release 8c plan, choice 47); another wraps outside full screen, as before. `tool`: a question about a tool call, its
 // tool's name as hooks see it, Claude Code's (Bash), for the window's Notification (release 8e plan, step 17; Q17).
-export type Ask = (summary: string, detail?: string, owner?: Owner, plain?: boolean, warnings?: string[], note?: string, oneRow?: boolean, tool?: string) => Promise<boolean>;
+// `uncalled`: a question that belongs to no tool call, a skill's command line's (fresh), which the window ties to no
+// call's row (Codex's fourth final review, the user's choice).
+export type Ask = (
+  summary: string, detail?: string, owner?: Owner, plain?: boolean, warnings?: string[], note?: string,
+  oneRow?: boolean, tool?: string, uncalled?: boolean,
+) => Promise<boolean>;
 
 // Auto mode's judge, which cli.tsx gives the gate (release 7 plan, Task 10; safety/judge.ts, judgeOf). `own` is what a
 // subagent's gate adds: its own session's calls, which follow the lead's, and its bus, so the judge's spend and errors
@@ -203,6 +211,11 @@ export class PermissionGate {
   // A subagent's gate's owner (for), which an MCP call passes on, so a form its server asks for meanwhile is headed with
   // the subagent's id (release 8c plan, choice 29).
   #owner: Owner | undefined;
+  // A skill's command line's gate (fresh): its questions belong to no tool call (Ask, `uncalled`).
+  #uncalled = false;
+  // The ask before any one call's wrapper (noting): the session's own, or a subagent's (for), which a skill's command
+  // lines are asked with (fresh; step 10's review).
+  #base: Ask;
   // Where the check reads a command (release 7 plan, Task 8): the project's root (cli.tsx gives its own, the folder it
   // started in), the home folder, and the shell the executor really runs, PowerShell on Windows and /bin/sh elsewhere
   // (exec/local.ts, shellFor; split.ts, shellOf); in live link the box's /work, /tmp and bash (GateOptions, Task 16).
@@ -216,6 +229,7 @@ export class PermissionGate {
     private readonly options: GateOptions = {},
   ) {
     this.#mode = mode;
+    this.#base = ask;
     this.#context = { root: options.root ?? process.cwd(), home: options.home ?? os.homedir(), shell: options.shell ?? shellOf("host") };
   }
 
@@ -248,7 +262,8 @@ export class PermissionGate {
   // A subagent's gate: the lead's mode, rules, protection and auto mode's counts, questions that name the subagent, and
   // what it adds for the judge (Own).
   for(owner: Owner, own?: Own): PermissionGate {
-    const ask: Ask = (summary, detail, _owner, plain, warnings, note, oneRow, tool) => this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool);
+    const ask: Ask = (summary, detail, _owner, plain, warnings, note, oneRow, tool, uncalled) =>
+      this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool, uncalled);
     const gate = new PermissionGate(this.#mode, ask, this.refusal, this.options);
     gate.#parent = this;
     gate.#owner = owner;
@@ -271,6 +286,24 @@ export class PermissionGate {
     gate.#owner = this.#owner;
     gate.#hook = h;
     gate.#request = this.#request;
+    gate.#base = this.#base;
+    return gate;
+  }
+
+  // A gate for one of a skill's command lines (release 10 plan, step 10):
+  // this gate's mode, rules, protection, owner and
+  // auto mode's counts, and the session's or subagent's own questions, without a PreToolUse hook's allow, a call's
+  // PermissionRequest decider or a call's wrapper of its questions (noting),
+  // so the line is asked about as a command the
+  // model runs is, whatever the skill's own call was allowed by,
+  // and its question neither marks that call asked nor names
+  // its tool (step 10's review).
+  fresh(): PermissionGate {
+    const gate = new PermissionGate(this.#mode, this.#base, this.refusal, this.options);
+    gate.#parent = this.#parent ?? this;
+    if (this.#own) gate.#own = this.#own;
+    gate.#owner = this.#owner;
+    gate.#uncalled = true;
     return gate;
   }
 
@@ -278,9 +311,9 @@ export class PermissionGate {
   // otherwise this gate (release 8c plan, Task 15). Not in -p, where the ask only reports a refusal and nobody is asked.
   // Each of its questions carries `tool`, the call's tool's name as hooks see it (Ask; release 8e plan, step 17).
   noting(asked: () => void, tool?: string): PermissionGate {
-    const ask: Ask = (summary, detail, owner, plain, warnings, note, oneRow) => {
+    const ask: Ask = (summary, detail, owner, plain, warnings, note, oneRow, _tool, uncalled) => {
       if (!this.options.headless) asked();
-      return this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool);
+      return this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool, uncalled);
     };
     const gate = new PermissionGate(this.#mode, ask, this.refusal, this.options);
     gate.#parent = this.#parent ?? this;
@@ -288,6 +321,7 @@ export class PermissionGate {
     gate.#owner = this.#owner;
     gate.#hook = this.#hook;
     gate.#request = this.#request;
+    gate.#base = this.#base;
     return gate;
   }
 
@@ -302,6 +336,7 @@ export class PermissionGate {
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
     gate.#hook = this.#hook;
+    gate.#base = this.#base;
     if (decide === null) gate.#request = { answer: Promise.resolve(undefined) };
     else {
       gate.#request = this.#request ?? {};
@@ -388,7 +423,8 @@ export class PermissionGate {
   // `signal`, the turn's; while auto mode is paused, the user does, with the pause's line.
   async require(action: Action, signal?: AbortSignal): Promise<void> {
     const mode = this.mode;
-    const found = action.command === undefined ? [] : dangers(action.command, this.#context, this.rules);
+    const context = action.shell ? { ...this.#context, shell: action.shell } : this.#context;
+    const found = action.command === undefined ? [] : dangers(action.command, context, this.rules);
     const part = action.protectedPart;
     // These refusals and passes are for the box's own actions; an MCP call goes on to needsApproval, which asks about
     // it unless it is boxed (release 8c plan, choice 32; the plan review, finding 1; 8c-2a plan, Task 7).
@@ -422,7 +458,9 @@ export class PermissionGate {
     const allowed = await this.#decided(signal);
     if (top.#version !== version) return this.require(action, signal);
     if (allowed) return;
-    const yes = await this.ask(shown, action.detail, undefined, undefined, warnings, note, pause === null && action.kind === "mcp");
+    const oneRow = pause === null && action.kind === "mcp";
+    const uncalled = this.#uncalled || undefined;
+    const yes = await this.ask(shown, action.detail, undefined, undefined, warnings, note, oneRow, undefined, uncalled);
     // Headless, the ask is the launch's report of a refusal (cli.tsx), so the run fails and says so; a danger is
     // refused whatever it answers.
     if (this.options.headless && found.length) throw new Declined(dangerRefusal(found));

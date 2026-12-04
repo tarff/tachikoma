@@ -645,6 +645,465 @@ describe("a remote server with the allowed sites", () => {
     await vi.waitFor(() => expect(server.state).toEqual({ is: "failed", reason: local }), WAIT);
   });
 
+  // The cleanup design, "A refusal during start": a refusal while the server starts or refreshes leaves it not ready,
+  // as at any other time. Here the connection's event stream is refused, and its tools list is held until then, so the
+  // list itself works and the refusal comes first. `closed`: whether the connection was closed since, which aborts the
+  // signal its transport gave the event stream's request.
+  const refusedFirst = (port: number) => {
+    let stream: AbortSignal | undefined;
+    const checked: CheckedFetch = (refused) => {
+      let listing = () => {};
+      const refusal = new Promise<void>((done) => (listing = done));
+      const sites = listed(port);
+      const connect = (_address: string, p: number) => net.connect(p, "127.0.0.1");
+      const told: typeof refused = (err) => (refused(err), listing());
+      const plain = sitesFetch({ sites, own: [], refused: told, lookup: async () => [PUBLIC], connect });
+      const local = sitesFetch({ sites, own: [], refused: told, lookup: async () => ["10.0.0.5"], connect });
+      return async (input, init) => {
+        if (init?.method === "GET") return (stream = init.signal ?? undefined), local(input, init);
+        if (String(init?.body).includes('"tools/list"')) await refusal;
+        return plain(input, init);
+      };
+    };
+    return { checked, closed: () => stream?.aborted === true };
+  };
+
+  it("fails a server refused while it starts with W5, its tools never offered", async () => {
+    const { dir, make } = await setup();
+    const fake = await httpFake(dir);
+    const first = refusedFirst(fake.port);
+    const server = make(remote(named(fake.port)), { checked: first.checked });
+    await server.start();
+    expect(server.state).toEqual({ is: "failed", reason: `mcp.example:${fake.port} points at a local address` });
+    await expect(server.callTool("echo", { text: "x" }, {})).rejects.toThrow("Not connected");
+    expect(first.closed()).toBe(true);
+  });
+
+  it("fails a server refused while it refreshes with W5, its new connection never ready", async () => {
+    const { dir, make, log } = await setup();
+    const token = path.join(dir, "token.txt");
+    await writeFile(token, "t1");
+    const fake = await httpFake(dir, { log, tokenFile: token });
+    const helper = fakeHelper(dir);
+    helper.give({ "x-token": "t1" });
+    let made = 0;
+    const second = refusedFirst(fake.port);
+    const checked: CheckedFetch = (refused) =>
+      (++made === 1 ? checking(listed(fake.port)).checked : second.checked)(refused);
+    const server = make(remote(named(fake.port), {}, helper.command), {
+      checked, helper: { cwd: tmpdir(), project: false },
+    });
+    await server.start();
+    expect(names(server)).toEqual(TOOLS);
+    await writeFile(token, "t2");
+    helper.give({ "x-token": "t2" });
+    await expect(server.callTool("echo", { text: "x" }, {})).rejects.toThrow();
+    const local = `mcp.example:${fake.port} points at a local address`;
+    expect(await server.refreshing).toEqual({ is: "failed", reason: local, helper: false });
+    expect(server.state).toEqual({ is: "failed", reason: local });
+    expect(second.closed()).toBe(true);
+  });
+
+  // The cleanup design, "Failed resource and prompt lists" and "A refusal that comes after ready": a list that fails
+  // is kept on the connection it came from, shown while that connection is the server's ready one, and cleared by a
+  // later list that works; a list refused by the allowed sites fails its connection as any refusal does.
+  const OFFERS = {
+    resources: [{ uri: "note://a", name: "a", text: "hi" }],
+    prompts: [{ name: "greet", messages: [{ role: "user", content: { type: "text", text: "Hello." } }] }],
+  };
+  const LISTED = [[{ uri: "note://a", name: "a" }], [{ name: "greet" }]];
+  const NO_LIST = "no list";
+  const w5 = (port: number) => `mcp.example:${port} points at a local address`;
+  const DROP = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1"), { code: "ECONNREFUSED" });
+  type Held = {
+    let(): Promise<void>; fail(): Promise<void>; refuse(): Promise<void>; strand(): Promise<void>;
+    drop(): Promise<void>;
+  };
+  // Each connection's checked fetch, steered by `line(n)` for connection n (1 the start's, 2 the next): `hold(method)`
+  // holds that method's next request not held already, given once it comes, to `let` through, `fail` with the server's
+  // error NO_LIST, `refuse` as a name pointing somewhere local is, or `drop` as a server no longer there (DROP), each
+  // settled once that is done; `strand` refuses it so, but the request is never answered, as when the library has
+  // stopped waiting for it; `push(kind)` says on the connection's event stream, open once `streaming` settles, that the
+  // list changed; `closed()`, whether the connection has closed since, which aborts its event stream's signal.
+  const steered = (port: number) => {
+    const sites = listed(port);
+    const connect = (_address: string, p: number) => net.connect(p, "127.0.0.1");
+    const make = () => {
+      const waiting = new Map<string, ((held: Held) => void)[]>();
+      let send = (_event: string) => {};
+      let stream: AbortSignal | undefined;
+      let opened = () => {};
+      const streaming = new Promise<void>((done) => (opened = done));
+      const hold = (method: string) =>
+        new Promise<Held>((done) => waiting.set(method, [...(waiting.get(method) ?? []), done]));
+      const push = (kind: "resources" | "prompts") => {
+        const changed = { jsonrpc: "2.0", method: `notifications/${kind}/list_changed` };
+        send(`event: message\ndata: ${JSON.stringify(changed)}\n\n`);
+      };
+      const fetch = (refused: Parameters<CheckedFetch>[0]): ReturnType<CheckedFetch> => {
+        const plain = sitesFetch({ sites, own: [], refused, lookup: async () => [PUBLIC], connect });
+        const local = sitesFetch({ sites, own: [], refused, lookup: async () => ["10.0.0.5"], connect });
+        return async (input, init) => {
+          if (init?.method === "GET") {
+            const body = new ReadableStream<Uint8Array>({
+              start: (c) => {
+                send = (event) => c.enqueue(new TextEncoder().encode(event));
+                init.signal?.addEventListener("abort", () => c.close());
+              },
+            });
+            stream = init.signal ?? undefined;
+            opened();
+            return new Response(body, { headers: { "content-type": "text/event-stream" } });
+          }
+          const m = init?.method === "POST" ? JSON.parse(String(init.body)) : {};
+          const take = waiting.get(m.method)?.shift();
+          if (!take) return plain(input, init);
+          return new Promise<Response>((answer, failed) => {
+            const give = (got: Promise<Response>) => (got.then(answer, failed), got.then(() => {}, () => {}));
+            const error = { code: -32603, message: NO_LIST };
+            take({
+              let: () => give(plain(input, init)),
+              fail: () => give(Promise.resolve(Response.json({ jsonrpc: "2.0", id: m.id, error }))),
+              refuse: () => give(local(input, init)),
+              strand: () => local(input, init).then(() => {}, () => {}),
+              drop: () => give(Promise.reject(new TypeError("fetch failed", { cause: DROP }))),
+            });
+          });
+        };
+      };
+      return { hold, push, streaming, fetch, closed: () => stream?.aborted === true };
+    };
+    const lines: ReturnType<typeof make>[] = [];
+    const line = (n: number) => (lines[n - 1] ??= make());
+    let made = 0;
+    const checked: CheckedFetch = (refused) => line(++made).fetch(refused);
+    return { checked, line };
+  };
+  // A server of a fake offering a resource and a prompt, not yet started, its connections steered. With `refresh`, its
+  // helper gives the fake's token, which `turn` changes, so the next call's 401 starts a refresh.
+  async function offering(refresh = false) {
+    const t = await setup();
+    const token = path.join(t.dir, "token.txt");
+    await writeFile(token, "t1");
+    const fake = await httpFake(t.dir, { ...OFFERS, ...(refresh && { tokenFile: token }) });
+    const helper = fakeHelper(t.dir);
+    helper.give({ "x-token": "t1" });
+    const { checked, line } = steered(fake.port);
+    const server = t.make(remote(named(fake.port), {}, refresh ? helper.command : undefined), {
+      checked, ...(refresh && { helper: { cwd: tmpdir(), project: false } }),
+    });
+    const turn = async () => {
+      await writeFile(token, "t2");
+      helper.give({ "x-token": "t2" });
+    };
+    return { ...t, port: fake.port, server, line, turn };
+  }
+  // Settles at the first change the window is told of after which `seen` holds.
+  const heard = (onChange: ReturnType<typeof vi.fn>, seen: () => boolean) =>
+    new Promise<void>((done) => onChange.mockImplementation(() => void (seen() && done())));
+
+  it.each(["before", "after"] as const)("keeps a resource list that fails %s the server is ready", async (at) => {
+    const { server, line } = await offering();
+    const tools = at === "before" ? line(1).hold("tools/list") : undefined;
+    const resources = line(1).hold("resources/list");
+    const started = server.start();
+    if (tools) {
+      await (await resources).fail();
+      await (await tools).let();
+    }
+    await started;
+    expect(names(server)).toEqual(TOOLS);
+    if (!tools) await (await resources).fail();
+    await server.listed;
+    expect(server.unlisted).toEqual({ resources: NO_LIST });
+    expect([server.resources, server.prompts]).toEqual([[], LISTED[1]]);
+    expect(textOf(await server.callTool("echo", { text: "x" }, {}))).toBe("x");
+  });
+
+  it.each(["before", "after"] as const)("fails a server whose resource list is refused %s it is ready", async (at) => {
+    const { server, line, onChange, port } = await offering();
+    const tools = at === "before" ? line(1).hold("tools/list") : undefined;
+    const resources = line(1).hold("resources/list");
+    const started = server.start();
+    if (tools) {
+      await (await resources).refuse();
+      await (await tools).let();
+    }
+    await started;
+    if (!tools) {
+      expect(names(server)).toEqual(TOOLS);
+      const failed = heard(onChange, () => server.state.is === "failed");
+      await (await resources).refuse();
+      await failed;
+    }
+    expect(server.state).toEqual({ is: "failed", reason: w5(port) });
+    await expect(server.callTool("echo", { text: "x" }, {})).rejects.toThrow("Not connected");
+  });
+
+  it.each(["resources", "prompts"] as const)("keeps the %s it had when their list changes and fails", async (kind) => {
+    const { server, line, onChange } = await offering();
+    await server.start();
+    await server.listed;
+    const relist = line(1).hold(`${kind}/list`);
+    await line(1).streaming;
+    line(1).push(kind);
+    const kept = heard(onChange, () => server.unlisted[kind] !== undefined);
+    await (await relist).fail();
+    await kept;
+    expect(server.unlisted).toEqual({ [kind]: NO_LIST });
+    expect([server.resources, server.prompts]).toEqual(LISTED);
+    expect(textOf(await server.callTool("echo", { text: "x" }, {}))).toBe("x");
+  });
+
+  // The library may stop waiting for a request (its own time limit) before its refusal comes, and then reports nothing
+  // more: the refusal alone fails the server, at once.
+  it("fails a ready server at a refusal that nothing follows, its tools taken away", async () => {
+    const { server, line, port } = await offering();
+    const resources = line(1).hold("resources/list");
+    await server.start();
+    expect(names(server)).toEqual(TOOLS);
+    await (await resources).strand();
+    expect(server.state).toEqual({ is: "failed", reason: w5(port) });
+    await expect(server.callTool("echo", { text: "x" }, {})).rejects.toThrow("Not connected");
+  });
+
+  // A refusal is heard by the checked fetch, the library's onerror and the list or call it came in: the server fails
+  // once, and the window is told once.
+  it("fails a ready server once at a refused list, telling the window once", async () => {
+    const { server, line, onChange, port } = await offering();
+    const resources = line(1).hold("resources/list");
+    void line(1).hold("prompts/list"); // never answered: the close settles it
+    await server.start();
+    const done = server.listed;
+    onChange.mockClear();
+    await (await resources).refuse();
+    await done;
+    expect(server.state).toEqual({ is: "failed", reason: w5(port) });
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails a ready server once at a refused call, the call told the refusal", async () => {
+    const { server, line, onChange, port } = await offering();
+    await server.start();
+    await server.listed;
+    const held = line(1).hold("tools/call");
+    const sent = server.callTool("echo", { text: "x" }, {});
+    onChange.mockClear();
+    await (await held).refuse();
+    await expect(sent).rejects.toThrow(w5(port));
+    expect(server.state).toEqual({ is: "failed", reason: w5(port) });
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  // Whichever of a refusal and a drop ends the server's connection first is the one said: the other, in the same tick,
+  // before that connection's close has begun, changes nothing (plan step 28's review).
+  it.each(["a drop, then a refusal", "a refusal, then a drop"])("ends a ready server once at %s", async (order) => {
+    const { server, line, onChange, port } = await offering();
+    await server.start();
+    await server.listed;
+    const calls = [line(1).hold("tools/call"), line(1).hold("tools/call")];
+    const sent = [server.callTool("echo", { text: "a" }, {}), server.callTool("echo", { text: "b" }, {})];
+    const [a, b] = await Promise.all(calls);
+    const told: Server["state"][] = [];
+    let first = () => {};
+    const said = new Promise<void>((done) => (first = done));
+    onChange.mockImplementation(() => (told.push(server.state), first()));
+    const dropFirst = order.startsWith("a drop");
+    await (dropFirst ? a!.drop() : a!.refuse());
+    await said; // no turn has passed, so the connection's close, a turn later, has not begun
+    await (dropFirst ? b!.refuse() : b!.drop());
+    await Promise.allSettled(sent);
+    const ended = dropFirst ? { is: "stopped", reason: DROP.message, retry: true } : { is: "failed", reason: w5(port) };
+    expect(told).toEqual([ended]);
+    expect(server.state).toEqual(ended);
+  });
+
+  // The old connection ends while a refresh's new connection is held: the server stays as that end left it, the
+  // refresh dropped and its new connection closed, as at a stop (plan step 28's review).
+  it.each(["refuse", "drop"] as const)("keeps a server ended by its old connection's %s in a refresh", async (end) => {
+    const t = await offering(true);
+    const resources = t.line(1).hold("resources/list");
+    const tools = t.line(2).hold("tools/list");
+    await t.server.start();
+    await t.turn();
+    await expect(t.server.callTool("echo", { text: "x" }, {})).rejects.toThrow();
+    const refresh = t.server.refreshing;
+    const held = await tools;
+    await t.line(2).streaming;
+    const told = heard(t.onChange, () => t.server.state.is !== "ready");
+    await (await resources)[end]();
+    await told;
+    const ended =
+      end === "refuse" ? { is: "failed", reason: w5(t.port) } : { is: "stopped", reason: DROP.message, retry: true };
+    expect(t.server.state).toEqual(ended);
+    await held.let();
+    expect(await refresh).toEqual({ is: "dropped" });
+    expect(t.server.state).toEqual(ended);
+    expect(t.line(2).closed()).toBe(true);
+    await expect(t.server.callTool("echo", { text: "y" }, {})).rejects.toThrow("Not connected");
+  });
+
+  it("fails a ready server whose changed list of resources is refused", async () => {
+    const { server, line, onChange, port } = await offering();
+    await server.start();
+    await server.listed;
+    const relist = line(1).hold("resources/list");
+    await line(1).streaming;
+    line(1).push("resources");
+    const failed = heard(onChange, () => server.state.is === "failed");
+    await (await relist).refuse();
+    await failed;
+    expect(server.state).toEqual({ is: "failed", reason: w5(port) });
+  });
+
+  // Its tools list is held until the list the change asked for is refused; by then the library listens for changes.
+  it("fails a server whose changed list of resources is refused before it is ready", async () => {
+    const { server, line, port } = await offering();
+    const tools = line(1).hold("tools/list");
+    const first = line(1).hold("resources/list");
+    const relist = line(1).hold("resources/list");
+    const started = server.start();
+    const held = await tools;
+    await (await first).let();
+    await line(1).streaming;
+    line(1).push("resources");
+    await (await relist).refuse();
+    await held.let();
+    await started;
+    expect(server.state).toEqual({ is: "failed", reason: w5(port) });
+  });
+
+  it("clears a kept failure when a later list of the same connection works", async () => {
+    const { server, line, onChange } = await offering();
+    const resources = line(1).hold("resources/list");
+    const relist = line(1).hold("resources/list");
+    await server.start();
+    await (await resources).fail();
+    await server.listed;
+    expect(server.unlisted).toEqual({ resources: NO_LIST });
+    await line(1).streaming;
+    line(1).push("resources");
+    const cleared = heard(onChange, () => server.unlisted.resources === undefined);
+    await (await relist).let();
+    await cleared;
+    expect(server.unlisted).toEqual({});
+    expect([server.resources, server.prompts]).toEqual(LISTED);
+  });
+
+  it("lists again at a Reconnect after a list failed at the start", async () => {
+    const { server, line } = await offering();
+    const resources = line(1).hold("resources/list");
+    await server.start();
+    await (await resources).fail();
+    await server.listed;
+    expect(server.unlisted).toEqual({ resources: NO_LIST });
+    await server.stop();
+    await server.start(); // /mcp's Reconnect stops the server and starts it again
+    await server.listed;
+    expect(server.unlisted).toEqual({});
+    expect([server.resources, server.prompts]).toEqual(LISTED);
+  });
+
+  // During a refresh: its new connection is line 2, and the server's only once it is ready.
+  it("shows a new connection's list that failed before it was the server's, its tools offered", async () => {
+    const t = await offering(true);
+    const tools = t.line(2).hold("tools/list");
+    const resources = t.line(2).hold("resources/list");
+    await t.server.start();
+    await t.server.listed;
+    await t.turn();
+    await expect(t.server.callTool("echo", { text: "x" }, {})).rejects.toThrow();
+    const refresh = t.server.refreshing;
+    await (await resources).fail();
+    await (await tools).let();
+    expect(await refresh).toEqual({ is: "ready" });
+    expect(t.server.unlisted).toEqual({ resources: NO_LIST });
+    expect(textOf(await t.server.callTool("echo", { text: "y" }, {}))).toBe("y");
+  });
+
+  it("shows a new connection's list that fails just after it became the server's, its tools offered", async () => {
+    const t = await offering(true);
+    const resources = t.line(2).hold("resources/list");
+    await t.server.start();
+    await t.server.listed;
+    await t.turn();
+    await expect(t.server.callTool("echo", { text: "x" }, {})).rejects.toThrow();
+    expect(await t.server.refreshing).toEqual({ is: "ready" });
+    const kept = heard(t.onChange, () => t.server.unlisted.resources !== undefined);
+    await (await resources).fail();
+    await kept;
+    expect(t.server.unlisted).toEqual({ resources: NO_LIST });
+    expect(textOf(await t.server.callTool("echo", { text: "y" }, {}))).toBe("y");
+  });
+
+  it("fails a refresh whose new connection's list is refused before it is the server's", async () => {
+    const t = await offering(true);
+    const tools = t.line(2).hold("tools/list");
+    const resources = t.line(2).hold("resources/list");
+    await t.server.start();
+    await t.turn();
+    await expect(t.server.callTool("echo", { text: "x" }, {})).rejects.toThrow();
+    const refresh = t.server.refreshing;
+    await (await resources).refuse();
+    await (await tools).let();
+    expect(await refresh).toEqual({ is: "failed", reason: w5(t.port), helper: false });
+    expect(t.server.state).toEqual({ is: "failed", reason: w5(t.port) });
+  });
+
+  it("fails the server when a new connection's list is refused after it became the server's", async () => {
+    const t = await offering(true);
+    const resources = t.line(2).hold("resources/list");
+    await t.server.start();
+    await t.turn();
+    await expect(t.server.callTool("echo", { text: "x" }, {})).rejects.toThrow();
+    expect(await t.server.refreshing).toEqual({ is: "ready" });
+    expect(names(t.server)).toEqual(TOOLS);
+    const failed = heard(t.onChange, () => t.server.state.is === "failed");
+    await (await resources).refuse();
+    await failed;
+    expect(t.server.state).toEqual({ is: "failed", reason: w5(t.port) });
+    await expect(t.server.callTool("echo", { text: "y" }, {})).rejects.toThrow("Not connected");
+  });
+
+  it("shows nothing of a dropped new connection's list that fails, the old connection as it was", async () => {
+    const t = await offering(true);
+    const tools = t.line(2).hold("tools/list");
+    const resources = t.line(2).hold("resources/list");
+    await t.server.start();
+    await t.server.listed;
+    await t.turn();
+    await expect(t.server.callTool("echo", { text: "x" }, {})).rejects.toThrow();
+    const refresh = t.server.refreshing;
+    const [held, list] = [await tools, await resources];
+    const state = t.server.state;
+    await t.server.stop();
+    await list.fail();
+    await held.fail();
+    expect(await refresh).toEqual({ is: "dropped" });
+    expect(t.server.state).toEqual(state);
+    expect(t.server.unlisted).toEqual({});
+  });
+
+  // A call held on the old connection keeps it open once retired, until the call is answered.
+  it("ignores a retired connection's late list failure, the new connection ready with no failure shown", async () => {
+    const t = await offering(true);
+    const resources = t.line(1).hold("resources/list");
+    const call = t.line(1).hold("tools/call");
+    await t.server.start();
+    const old = t.server.listed;
+    const waiting = t.server.callTool("echo", { text: "held" }, {});
+    const held = await call;
+    await t.turn();
+    await expect(t.server.callTool("echo", { text: "x" }, {})).rejects.toThrow();
+    expect(await t.server.refreshing).toEqual({ is: "ready" });
+    await (await resources).fail();
+    await old;
+    expect(names(t.server)).toEqual(TOOLS);
+    expect(t.server.unlisted).toEqual({});
+    await held.fail();
+    await expect(waiting).rejects.toThrow(NO_LIST);
+  });
+
   // The outside review of PR #25, finding 2: a call still on an old connection, whose 401 sends the library to the
   // entry's authServerMetadataUrl once a refresh has opened a new connection, is refused on its own connection; the
   // new one stays ready. A server of its own: `wait` is held, `deny` answered 403, which starts the refresh.

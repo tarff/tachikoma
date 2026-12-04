@@ -83,6 +83,31 @@ describe("outcomeOf: Claude Code's table, at PreToolUse", () => {
       kind: "failed", line: "check.sh exited with code 1: bad" });
   });
 
+  // Release 10 plan, step 9, the user's answer 13: Claude Code's failure default at PreSkillShellCommand,
+  // its Windows rule
+  // that of PreToolUse.
+  it("lets a skill's command run after a PreSkillShellCommand hook fails or runs out of time, unless onFailure is " +
+    "block or, on Windows without Git Bash, a shell runs it with onFailure unset", () => {
+    const SKILL = "PreSkillShellCommand";
+    const failed = ranOf({ code: 1, stderr: "bad\n" });
+    const late = ranOf({ code: null, failed: "time", limit: 600 });
+    const kept = (outcome: Outcome) => combine(SKILL, [{ hook: hookOf({ event: SKILL }), outcome }]).block;
+    expect(answer(SKILL, failed)).toEqual({ kind: "failed", line: "node check.js exited with code 1: bad" });
+    expect(answer(SKILL, late)).toEqual({ kind: "failed", line: "node check.js ran out of time after 600 s" });
+    expect([kept(answer(SKILL, failed)), kept(answer(SKILL, late))]).toEqual([undefined, undefined]);
+    const strict = hookOf({ event: SKILL, onFailure: "block" });
+    expect(answer(SKILL, failed, strict)).toEqual({ kind: "block", reason: "bad" });
+    expect(answer(SKILL, late, strict)).toEqual({ kind: "block", reason: "node check.js ran out of time after 600 s" });
+    expect(kept(answer(SKILL, late, strict))).toBe("node check.js ran out of time after 600 s");
+    const shell = hookOf({ event: SKILL, command: "check.sh", args: undefined });
+    expect(outcomeOf(SKILL, shell, failed, "win32", false)).toEqual({ kind: "block", reason: "bad" });
+    // Not with Git Bash, nor with onFailure "continue", nor at UserPromptExpansion.
+    expect(outcomeOf(SKILL, shell, failed, "win32", true).kind).toBe("failed");
+    expect(outcomeOf(SKILL, { ...shell, onFailure: "continue" }, failed, "win32", false).kind).toBe("failed");
+    expect(outcomeOf("UserPromptExpansion", { ...shell, event: "UserPromptExpansion" }, failed, "win32", false).kind)
+      .toBe("failed");
+  });
+
   it("ignores a top-level permissionDecision, as Claude Code does", () => {
     const c = one("PreToolUse", ranOf({ stdout: JSON.stringify({ permissionDecision: "deny", permissionDecisionReason: "x" }) }));
     expect(c.decision).toBeUndefined();

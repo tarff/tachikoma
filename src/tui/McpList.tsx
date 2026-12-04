@@ -2,7 +2,7 @@ import { Text, usePaste } from "ink";
 import { useContext, useEffect, useRef, useState } from "react";
 import { visible } from "../core/permissions.js";
 import { NETWORK_OFF } from "../mcp/place.js";
-import type { State } from "../mcp/server.js";
+import type { Server, State, Unlisted } from "../mcp/server.js";
 import type { Servers } from "../mcp/servers.js";
 import { shownFile } from "../settings.js";
 import { SESSION_WORDS } from "./app/constants.js";
@@ -31,13 +31,19 @@ export const stateText = (st: State): string =>
       ? `off: ${st.reason ?? NETWORK_OFF}`
       : st.is;
 
-// One server's row: its name, " (project)" for a project's, its state, then its trust; escaped whole, as the name comes
-// from the settings and a reason from the server or the system.
-export function mcpRow(s: Listed): string {
+// One server's row: its name, " (project)" for a project's, its state, then its trust, then each list it could not give
+// and why (release 10 plan, step 29); escaped whole, as the name comes from the settings and a reason or an error from
+// the server or the system.
+export function mcpRow(s: Listed, unlisted: Unlisted = {}): string {
   const st = s.state;
   const state = st.is === "ready" ? count(s.tools, "tool") : stateText(st);
   const trust = s.trusted === "read-only" ? " · trusted" : s.trustedTools.length ? ` · ${count(s.trustedTools.length, "trusted tool")}` : "";
-  return visible(`${s.name}${s.where === "project" ? " (project)" : ""} · ${state}${trust}`);
+  // An error with no words gets no colon (the user's choice at step 29's review).
+  const failed = (["resources", "prompts"] as const)
+    .filter((list) => unlisted[list] !== undefined)
+    .map((list) => ` \u00b7 ${list} could not be listed${unlisted[list] ? `: ${unlisted[list]}` : ""}`)
+    .join("");
+  return visible(`${s.name}${s.where === "project" ? " (project)" : ""} · ${state}${trust}${failed}`);
 }
 
 // What applies to a server: Reconnect to one that was started, whatever came of it; Sign in to one that needs it, and
@@ -63,7 +69,10 @@ export function McpList({
   keys,
   maxRows,
 }: {
-  servers: Pick<Servers, "list" | "answered" | "signedIn" | "watch">;
+  // `server`: for the lists a server could not give, read at each drawing, as the server changes them in place
+  servers: Pick<Servers, "list" | "answered" | "signedIn" | "watch"> & {
+    server(name: string): Pick<Server, "unlisted"> | undefined;
+  };
   bindings: Bindings; // the table of keys, for the names the hint gives Select's keys
   onAction: (name: string, action: Action) => void; // Reconnect keeps the list open, at the servers; the others close it
   onClose: () => void;
@@ -132,14 +141,15 @@ export function McpList({
   s.at = Math.max(0, Math.min(s.at, list.length - 1));
   const o = opened(s.server);
   const room = Math.max(1, maxRows - 1);
-  const rows = o ? o.actions : list.map(mcpRow);
+  const rowOf = (r: Listed) => mcpRow(r, servers.server(r.name)?.unlisted);
+  const rows = o ? o.actions : list.map(rowOf);
   const at = o ? Math.min(s.action, o.actions.length - 1) : s.at;
   if (s.at < s.first) s.first = s.at;
   if (s.at >= s.first + room) s.first = s.at - room + 1;
   const first = o ? Math.max(0, at - room + 1) : s.first;
   return (
     <>
-      <Text wrap="truncate-end">{o ? mcpRow(o.row) : `MCP servers, from ${shownFile()} and .mcp.json:`}</Text>
+      <Text wrap="truncate-end">{o ? rowOf(o.row) : `MCP servers, from ${shownFile()} and .mcp.json:`}</Text>
       {rows.slice(first, first + room).map((row, i) => (
         <Text key={i} inverse={first + i === at} wrap="truncate-end">
           {row}

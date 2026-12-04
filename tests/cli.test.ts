@@ -38,6 +38,7 @@ import { NO_UV } from "../src/memory/memory.js";
 import { memoryPaths, roomName } from "../src/memory/paths.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
 import { NOT_BUILT, NOT_INSTALLED, NOT_RUNNING } from "../src/sandbox/image.js";
+import { OFFER_REQUEST } from "../src/skills/offer.js";
 import { removeTree, tempDir } from "./helpers.js";
 import { type FakeOptions, fakeHelper, fakeServer, httpFake, readLog, signInFake } from "./mcp/fake.js";
 
@@ -143,6 +144,15 @@ function launch(args: (string | Record<string, string>)[]) {
       },
     },
   };
+}
+
+// A new conversation's first message begins with the using-superpowers text, wrapped as superpowers' hook wraps it
+// (release 10 plan, step 20): the rest of the message's text, after it and the line break that parts them.
+function afterStart(content: unknown): string {
+  const text = String(content);
+  const end = "\n</EXTREMELY_IMPORTANT>\n";
+  expect(text.startsWith("<EXTREMELY_IMPORTANT>\nYou have superpowers.\n")).toBe(true);
+  return text.slice(text.indexOf(end) + end.length);
 }
 
 // A pretend home folder holding ~/.tachikoma/settings.json, given to tachi() as its HOME and USERPROFILE.
@@ -942,6 +952,124 @@ process.stdin.resume().on("end", () => {
     const r = tachi("-p", "hi", { ...homeWith('{"lead": "openai:none"}'), OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" });
     expect(r.stderr).toContain("Could not reach http://127.0.0.1:9/v1");
   });
+
+  // Release 10 plan, step 12's review (the user's choice): the lines for skills skipped at load are said once, grey, at
+  // the window's launch.
+  it("says a skill skipped at load once in the window's launch lines", { timeout: 60_000 }, async () => {
+    const home = homeWith("{}");
+    mkdirSync(path.join(home.HOME, ".tachikoma", "skills", "broken"), { recursive: true }); // a skill with no SKILL.md
+    const w = windowLater("--lead", "ollama:none", home);
+    // Run together, as the window wraps a long line.
+    const said = () => stripVTControlCharacters(w.stdout()).replace(/\s+/g, "");
+    await vi.waitFor(() => expect(said()).toContain("broken:ithasnoSKILL.md."), { timeout: 15_000 });
+    expect(await w.exit()).toBe(0);
+    expect(said().split("Skippedtheskillin")).toHaveLength(2);
+  });
+
+  // Release 10 plan, step 18 (Q3 (a), Q32 (a)): a skill typed with -p. The lead is a stand-in for OpenAI's chat
+  // completions on the loopback address, as above, answering "done" and keeping each request's last message; the skills
+  // are the pretend home's, each folder's SKILL.md the text given ("" leaves the folder without one); `hooks` are made
+  // with the test's own folder, where a skill's command would write.
+  async function typedRun(o: { prompt: string; skills?: Record<string, string>; hooks?: (top: string) => object }) {
+    const top = tempDir("tachi-cli-typed-");
+    const proj = path.join(top, "proj");
+    mkdirSync(proj);
+    const home = homeWith(JSON.stringify(o.hooks ? { hooks: o.hooks(top) } : {}));
+    for (const [name, text] of Object.entries(o.skills ?? {})) {
+      const dir = path.join(home.HOME, ".tachikoma", "skills", name);
+      mkdirSync(dir, { recursive: true });
+      if (text) writeFileSync(path.join(dir, "SKILL.md"), text);
+    }
+    const sent: { role: string; content?: unknown }[] = [];
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        sent.push((JSON.parse(body) as { messages: (typeof sent)[number][] }).messages.at(-1)!);
+        const choice = { index: 0, finish_reason: "stop", message: { role: "assistant", content: "done" } };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const answer = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const env = { cwd: proj, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, ...home };
+    return { ...(await tachiLater("--lead", "openai:lead", "-p", o.prompt, env)), sent, proj, home: home.HOME };
+  }
+  const skillText = (name: string, front: string, body: string) =>
+    `---\nname: ${name}\ndescription: does ${name}\n${front}---\n${body}`;
+
+  it("with -p, sends a typed skill's line, then the skill's text", { timeout: 60_000 }, async () => {
+    const skills = { alpha: skillText("alpha", "", "Look at $ARGUMENTS.\n") };
+    const r = await typedRun({ prompt: "/alpha the plan", skills });
+    expect([r.code, r.stdout, r.stderr]).toEqual([0, "done\n", ""]);
+    expect(r.sent).toHaveLength(1);
+    expect(r.sent[0]!.role).toBe("user");
+    // With the sandbox off, the skill's text begins with its folder on the host (step 19b).
+    const folder = path.join(realpathSync.native(r.home), ".tachikoma", "skills", "alpha");
+    const begins = `/alpha the plan\nBase directory for this skill: ${folder}\n\nLook at the plan.\n`;
+    expect(afterStart(r.sent[0]!.content).slice(0, begins.length)).toBe(begins);
+  });
+
+  it("with -p, refuses /new-skill with its line and exit code 1, sending nothing", { timeout: 60_000 }, async () => {
+    const r = await typedRun({ prompt: "/new-skill a skill for deploys" });
+    expect(r).toMatchObject({
+      code: 1,
+      stdout: "",
+      stderr: "/new-skill does not run with -p: there is no one to ask before a skill is saved.\n",
+    });
+    expect(r.sent).toEqual([]);
+  });
+
+  it("with -p, fails a typed skill a UserPromptExpansion hook blocks with its line, sending nothing",
+    { timeout: 60_000 }, async () => {
+      const block = JSON.stringify({ decision: "block", reason: "not today" });
+      const hooks = (top: string) => {
+        const script = path.join(top, "block.cjs");
+        writeFileSync(script, `process.stdout.write(${JSON.stringify(block)});`);
+        return { UserPromptExpansion: [{ hooks: [{ type: "command", command: process.execPath, args: [script] }] }] };
+      };
+      const skills = { alpha: skillText("alpha", "", "alpha $ARGUMENTS\n") };
+      const r = await typedRun({ prompt: "/alpha now", skills, hooks });
+      const line = "note: A UserPromptExpansion hook blocked /alpha: not today\n";
+      expect(r).toMatchObject({ code: 1, stdout: "", stderr: line });
+      expect(r.sent).toEqual([]);
+    });
+
+  // The plan's case 4: the skill's command needs approval in ask mode, so -p's own ask declines it, and the run's exit
+  // status is the one headlessExit gives a declined run.
+  it("with -p, declines a typed skill's command that needs approval: nothing runs or is sent, exit code 1",
+    { timeout: 60_000 }, async () => {
+      const skills = { marking: skillText("marking", "", "!`echo made > marker.txt`\n") };
+      const r = await typedRun({ prompt: "/marking", skills });
+      expect([r.code, r.stdout]).toEqual([1, ""]);
+      expect(r.stderr).toContain("declined, nobody to ask in -p mode");
+      expect(r.stderr).toContain('Shell command permission check failed for pattern "echo made > marker.txt"\n');
+      expect(existsSync(path.join(r.proj, "marker.txt"))).toBe(false);
+      expect(r.sent).toEqual([]);
+    });
+
+  // Step 12's review: with -p the skills skipped at load are said on the error output, grey as the launch's other
+  // lines, and a skill's lines as notes; here a skill naming another provider's model stays on the lead, with its line.
+  it("with -p, says the skills skipped at load and a typed skill's lines on its error output", { timeout: 60_000 },
+    async () => {
+      const skills = { broken: "", alpha: skillText("alpha", "model: ollama:none\n", "alpha $ARGUMENTS\n") };
+      const r = await typedRun({ prompt: "/alpha now", skills });
+      expect([r.code, r.stdout, r.sent.length]).toEqual([0, "done\n", 1]);
+      const lines = r.stderr.split("\n");
+      const broken = (l: string) => l.startsWith("Skipped the skill in ") && l.endsWith("broken: it has no SKILL.md.");
+      expect(lines.filter(broken)).toHaveLength(1);
+      expect(lines).toContain(
+        "note: /alpha stays on the lead: with -p there is no one to ask before this conversation is sent to " +
+          "ollama:none.",
+      );
+    });
 });
 
 // Release 8a plan, Task 6: saved sessions at launch. The model is a stand-in for OpenAI's chat completions served by the
@@ -1097,12 +1225,69 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     expect(days).toContain(lines[0].date);
     const again = await tachiLater("--lead", "openai:lead", "-p", "again", "-c", env);
     expect(again).toMatchObject({ code: 0, stdout: "done\n", stderr: "Resumed: first run.\n" });
-    expect(sent[1]!.messages.slice(1)).toEqual([
-      { role: "user", content: "hi" },
+    // The first run's message holds the using-superpowers text; the resumed run's has none (release 10 plan, step 20).
+    const history = sent[1]!.messages.slice(1);
+    expect(afterStart(history[0]!.content)).toBe("hi");
+    expect(history).toEqual([
+      { role: "user", content: history[0]!.content },
       { role: "assistant", content: "done" },
       { role: "user", content: "again" },
     ]);
     expect(readdirSync(dir).filter((n) => n.endsWith(".jsonl"))).toEqual([file]);
+  });
+
+  // Release 10 plan, step 20's review (the user's addition): -p says the approved line when a shortening leaves the
+  // using-superpowers text out, on its error output and as a --json note. A fresh -p run's first message holds the
+  // text, so a shortening in its turn keeps it already; a -p -r run's does not. Only an Anthropic lead knows its window
+  // at a stand-in's address (providers/openai.ts gives none there), so the stand-in speaks Anthropic's API: the window
+  // (50,000), token counts (100,000 for a request holding the saved history or the text, 10 otherwise, so the resumed
+  // request is shortened and the shortened one fits without the text) and streamed replies. Test-only numbers.
+  it.each([false, true])("with -p -r, says a shortening left the superpowers text out (json: %s)", async (json) => {
+    const LINE =
+      "The using-superpowers skill's text was left out: with it, the shortened conversation would not fit the " +
+      "model's window.";
+    const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+    const model = "claude-stand-in";
+    const streamed = (text: string) => [
+      event("message_start", {
+        message: { id: "m", type: "message", role: "assistant", model, content: [], stop_reason: null, usage },
+      }),
+      event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+      event("content_block_delta", { index: 0, delta: { type: "text_delta", text } }),
+      event("content_block_stop", { index: 0 }),
+      event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
+      event("message_stop", {}),
+    ].join("");
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        const json = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o));
+        const at = req.url ?? "";
+        if (at.startsWith("/v1/models/")) return json({ type: "model", id: model, max_input_tokens: 50_000 });
+        if (at.startsWith("/v1/messages/count_tokens")) {
+          return json({ input_tokens: /HISTORY-MARK|You have superpowers/.test(body) ? 100_000 : 10 });
+        }
+        const text = body.includes("Summarise this conversation") ? "The user sent a long history." : "done";
+        res.writeHead(200, { "content-type": "text/event-stream" }).end(streamed(text));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const { proj, data, dir } = place();
+    const lead = `anthropic:${model}`;
+    write(dir, "long", [start("long", lead), message("user", "HISTORY-MARK"), message("assistant", "one")]);
+    const env = { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url };
+    const r = await tachiLater("--lead", lead, "-p", "next", "-r", "long", ...(json ? ["--json"] : []), env);
+    expect(r.code).toBe(0);
+    if (json) expect(r.stdout.split("\n")).toContain(JSON.stringify({ event: "note", data: LINE }));
+    else expect([r.stderr, r.stdout]).toEqual([`Resumed: HISTORY-MARK.\nnote: ${LINE}\n`, "done\n"]);
   });
 
   // These stop before any session is written, so none makes a folder private.
@@ -1315,7 +1500,9 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     ]);
     expect(inputs.filter((i) => i.hook_event_name === "SessionStart").map((i) => i.model)).toEqual(["openai:lead", "openai:lead", "openai:lead"]);
     // Each run's request holds its own SessionStart's text, before its prompt; a saved one's is sent again on a resume.
-    expect(sent.map((s) => (s.messages.at(-1)!.content as string))).toEqual([
+    // The new conversation's begins with the using-superpowers text; a resume's and a copy's have none (step 20).
+    const lasts = sent.map((s) => s.messages.at(-1)!.content as string);
+    expect([afterStart(lasts[0]), ...lasts.slice(1)]).toEqual([
       "SessionStart hook:\nstarted by startup\nhi",
       "SessionStart hook:\nstarted by resume\nagain",
       "SessionStart hook:\nstarted by fork\nmore",
@@ -2926,9 +3113,11 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
       res.writeHead(200, { "content-length": MODEL_BYTES.length }).end(MODEL_BYTES),
     );
     // The lead: a turn whose prompt holds FUMBLE reads a file that is not there, then one that is, then says "done";
-    // any other turn says "done" at once. A lesson request is counted, and answered at once or once released.
+    // any other turn says "done" at once. A lesson request is counted, and answered at once or once released; an offer
+    // of a skill's is counted and answered "none" (release 10 plan, step 22b).
     const sent: { tools?: { function: { name: string } }[]; messages: { role: string; content: unknown }[] }[] = [];
     let lessonAsks = 0;
+    let offerAsks = 0;
     const heldLessons: (() => void)[] = [];
     let lessonsGo = !o.holdLesson;
     const answer = (res: http.ServerResponse, message: object) => {
@@ -2954,6 +3143,10 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
           if (lessonsGo) go();
           else heldLessons.push(go);
           return;
+        }
+        if (JSON.stringify(asked.messages).includes(OFFER_REQUEST.slice(0, 40))) {
+          offerAsks++;
+          return void answer(res, { content: "none" });
         }
         sent.push(asked);
         if (o.upFirst && !up) return void waiting.push(() => reply(asked, res));
@@ -3102,6 +3295,7 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
     return {
       top, proj, data, paths, env, run, sent, control, added, calls: callsMade, dropped, serving, hubPids, uvPids,
       lessonAsks: () => lessonAsks,
+      offerAsks: () => offerAsks,
       releaseLessons: () => {
         lessonsGo = true;
         for (const go of heldLessons.splice(0)) go();
@@ -3251,6 +3445,22 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
     expect(await p.closed).toBe(0);
     expect(c.sent).toHaveLength(6);
     expect(c.lessonAsks()).toBe(0);
+  });
+
+  // Release 10 plan, step 22b: the offer of a skill is the window's, with memory off too (Q11 (a)); -p sends none. The
+  // -p half is a check of the whole run only: the request is never waited for and the session's end stops it, so a
+  // request sent there could miss the stand-in. That a session made as -p's sends none is shown in session.test.ts.
+  it("asks the lead whether a fixed failure is worth a skill in the window, memory off, and never in -p", async () => {
+    const c = await memoryCase();
+    const w = c.run(true);
+    await answered(w, "n");
+    await w.type("please FUMBLE");
+    await vi.waitFor(() => expect(c.offerAsks()).toBe(1), WAIT);
+    expect(await w.exit()).toBe(0);
+    expect(w.plain()).not.toContain("This could be a skill"); // its answer was "none"
+    const p = c.run(false, "-p", "please FUMBLE");
+    expect(await p.closed).toBe(0);
+    expect(c.offerAsks()).toBe(1);
   });
 
   // The hub's start fails only once the run has answered, while its exit waits for the start (option A).

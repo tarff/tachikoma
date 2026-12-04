@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { MemoryState } from "../memory/memory.js";
+import type { Offer } from "../skills/offer.js";
 import type { TodoItem } from "../tools/todo.js";
 import type { Message, Usage } from "./types.js";
 
@@ -20,7 +21,8 @@ export interface ErrorEvent {
   sent?: true;
 }
 
-// How a tool call ended. "declined": the user said no, or the mode refused it. "cancelled": the turn
+// How a tool call ended. "declined": the user said no, the mode refused it, or a skill's disallowed-tools took the tool
+// away (release 10 plan, step 11). "cancelled": the turn
 // was stopped (Esc or Ctrl-C) while the call ran, waited at its question, or had not started.
 export type ToolOutcome = "ok" | "failed" | "declined" | "cancelled";
 
@@ -48,6 +50,8 @@ export interface Events {
   "mcp-note": [line: string];
   // Long-term memory's state, at each change (8d plan, step 21).
   memory: [MemoryState];
+  // An offer of a skill, for the window to ask once it is free (release 10 plan, step 22b).
+  offer: [Offer];
 }
 
 // The session emits; the interface, status line, headless output and error log listen.

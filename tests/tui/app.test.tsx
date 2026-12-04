@@ -28,7 +28,7 @@ import type { Workspace } from "../../src/exec/workspace.js";
 import { cannot, Session, type SessionOptions } from "../../src/core/session.js";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
-import { DOUBLE_PRESS_MS } from "../../src/tui/app/constants.js";
+import { DOUBLE_PRESS_MS, NAMES } from "../../src/tui/app/constants.js";
 import { projectFile } from "../../src/core/datadir.js";
 import { attachErrorLog } from "../../src/core/errorlog.js";
 import { exportText } from "../../src/core/exportText.js";
@@ -47,10 +47,16 @@ import { LESSONS } from "../../src/memory/paths.js";
 import { Saver } from "../../src/memory/saver.js";
 import { lessonLabel } from "../../src/tools/memory.js";
 import { Tasks } from "../../src/core/tasks.js";
-import { shellTools } from "../../src/tools/commands.js";
+import { DEFAULT_TIMEOUT, shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS } from "../../src/tools/index.js";
+import { skillTool } from "../../src/tools/skill.js";
+import {
+  AFTER_OFFER, DRAFT_OPENING, draftRequest, NOTHING_TO_DRAFT, TOO_LONG_TO_DRAFT, TOOL_CALL_DRAFT,
+} from "../../src/skills/draft.js";
+import { OFFER_REQUEST } from "../../src/skills/offer.js";
+import { Registry } from "../../src/skills/registry.js";
 import type { Event as HookEvent, Hook, HooksConfig } from "../../src/hooks/config.js";
 import { Hooks } from "../../src/hooks/hooks.js";
 import { type Ran, runHook } from "../../src/hooks/run.js";
@@ -70,8 +76,9 @@ import { App, type AppProps } from "../../src/tui/App.js";
 import { Bindings, type Context, DEFAULTS, tableOf } from "../../src/tui/bindings.js";
 import { Clipboard, type Reader, readImage } from "../../src/tui/clipboard.js";
 import { asBlock } from "../../src/tui/describe.js";
+import type { Runner } from "../../src/tui/external.js";
 import { conversationLines, mcpNames } from "../../src/tui/fold.js";
-import { mcpRow } from "../../src/tui/McpList.js";
+import { McpList, mcpRow } from "../../src/tui/McpList.js";
 import { Pictures, type Read } from "../../src/tui/pictures.js";
 import type { Mouse } from "../../src/tui/input.js";
 import { SEGMENTS } from "../../src/tui/segments.js";
@@ -234,6 +241,14 @@ async function mount(
     // The lead's file copies taken in "off" through the project's workspace, as cli.tsx gives them (release 9 plan, step
     // 12), or in the place named; none when not given.
     copies?: boolean | string;
+    // The skills, as cli.tsx makes them (release 10 plan, step 15): the registry over `home`, the mount's project
+    // folder, whose skills `project` writes first, and the built-in folders given, none unless given; none when not
+    // given. `listed`: the skill tool's list goes with each request, as cli.tsx gives it the session (step 25).
+    skills?: { home: string; builtIn?: string[]; project?: (root: string) => void; listed?: boolean };
+    offers?: boolean; // the offer of a skill, as cli.tsx gives the window's session (release 10 plan, step 22b)
+    // The editor's start for a draft's edit (release 10 plan, step 25): one that fails when not given, so no test
+    // starts a real editor.
+    editorRun?: AppProps["editorRun"];
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -292,9 +307,37 @@ async function mount(
   const mcp = opts.mcp && { project: [], ...opts.mcp(bus) };
   if (mcp) onTestFinished(() => mcp.servers.stopAll());
   if (mcp && hooks) mcp.servers.forms.useHooks(hooks); // as cli.tsx gives the servers' forms the hooks (release 8c plan, Task 12)
+  // The skill tool's run of a typed skill, as cli.tsx makes it: asked about through the session's own gate, run in the
+  // project folder. Made before the session, which takes its list with `listed` (step 25).
+  opts.skills?.project?.(ctx.root);
+  const places = opts.skills && {
+    home: opts.skills.home, root: ctx.root, commands: NAMES, builtIn: opts.skills.builtIn ?? [],
+  };
+  const registry = places && (await Registry.open(places));
+  const skill = registry && skillTool({
+    registry,
+    uses: new Map(),
+    active: new Set(),
+    context: () => ({
+      sessionId: session.id, projectDir: ctx.root, effort: "", gate, ...(hooks ? { hooks } : {}),
+      executor: ctx.executor, cwd: ctx.root, where: "host", timeout: DEFAULT_TIMEOUT,
+      // A typed skill's model, made as /lead makes one here (release 10 plan, step 16).
+      models: {
+        lead: session.lead,
+        lastReply: session.lastReply,
+        make: (spec: string) => opts.makeLead?.(spec) ?? opts.newLead ?? new FakeProvider("b", []),
+        contextTokens: stats.context,
+      },
+      // A fork skill's subagent, and the window's question for one the model calls (step 17).
+      fork: { tasks, wait: false },
+      ask: (question: string) => ask(question, undefined, undefined, true),
+    }),
+    takeAway: (names) => session.takeAway(names),
+    note: (line) => bus.emit("note", line),
+  });
   const session = new Session({
     lead,
-    tools,
+    tools: skill && opts.skills?.listed ? [...tools, skill] : tools, // the skill tool among them, as cli.tsx has it
     system: "t",
     // The instruction files read again (release 8a plan, choice 3), and those they put in (release 8e plan, step 15).
     systemNow: async () => ({ system: "t, read again", files: opts.instructions ?? [] }),
@@ -310,7 +353,19 @@ async function mount(
     ...(opts.copies ? { copies: place, checkpoints: new Checkpoints(ctx.workspace, place) } : {}),
     // A rewind's two reads of the session's file, as cli.tsx gives the window's (release 9 plan, step 5).
     rewinding: windowSessions,
+    ...(opts.offers ? { offers: true } : {}),
+    ...(skill && opts.skills?.listed ? { skills: skill } : {}),
   });
+  // As cli.tsx hands them to the window, with what a save needs (step 25).
+  const typing: AppProps["skills"] = registry && skill
+    ? {
+      find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed, lookup: (n) => registry.lookup(n),
+      kept: registry.kept, read: () => registry.read(), projectTaken: (n) => registry.projectTaken(n),
+      get lines() {
+        return registry.lines;
+      },
+    }
+    : undefined;
   const historyFile = opts.historyFile ?? path.join(histories, `${nextHistory++}.jsonl`);
   if (opts.past) writeFileSync(historyFile, opts.past.map((p) => `${JSON.stringify(p)}\n`).join(""));
   const screen = new Screen(
@@ -378,6 +433,8 @@ async function mount(
       hooks={hooks}
       {...(mcp ? { mcp } : {})}
       memory={opts.memory}
+      skills={typing}
+      editorRun={opts.editorRun ?? (async () => Promise.reject(new Error("no editor in this test")))}
     />
   );
   const app = render(themed(tree, opts.theme));
@@ -9422,6 +9479,34 @@ describe("App's live settings", () => {
     expect(await edit({ fileCheckpointingEnabled: false }, { fileCheckpointingEnabled: true })).toContain(line);
   });
 
+  // Release 10 plan, step 7 and question Q13 (a): superpowers is read at the launch only, so a live edit says
+  // so and leaves the running session's conversation and system prompt as they were.
+  it("says an edit to superpowers waits for the next launch, and changes nothing in the session", async () => {
+    const a = await watching([], {});
+    const before = JSON.stringify([a.session.messages, a.session.system]);
+    a.write({ superpowers: false });
+    await sees(a.app, '"superpowers" changes in settings.json take effect at the next launch');
+    expect(flat(a.app)).not.toContain("is not a setting");
+    expect(JSON.stringify([a.session.messages, a.session.system])).toBe(before);
+  });
+
+  // Release 10 plan, step 7: no entry already means on, as with fileCheckpointingEnabled, so going between it and true
+  // says nothing; going to false, or back from it, still says the line. theme's own line shows each edit was read.
+  it("says nothing when superpowers goes between no entry and true, and the line to or from false", async () => {
+    const line = '"superpowers" changes in settings.json take effect at the next launch';
+    const edit = async (from: Settings, to: Settings) => {
+      const a = await watching([], from);
+      a.write({ ...to, theme: "dark" });
+      await sees(a.app, '"theme" changes in settings.json');
+      return flat(a.app);
+    };
+    expect(await edit({}, { superpowers: true })).not.toContain(line);
+    expect(await edit({ superpowers: true }, {})).not.toContain(line);
+    expect(await edit({ superpowers: true }, { superpowers: false })).toContain(line);
+    expect(await edit({ superpowers: false }, {})).toContain(line);
+    expect(await edit({ superpowers: false }, { superpowers: true })).toContain(line);
+  });
+
   // Release 8a plan, choice 26: "autoCompactWindow" is LIVE, set as /autocompact sets it; a bad one keeps the last good.
   it("sets the /autocompact size from a live autoCompactWindow, off when removed, and says a bad one", async () => {
     const { app, session, write } = await watching([], {});
@@ -9576,6 +9661,72 @@ describe("App's live settings", () => {
     await type(app, "two");
     await until(app, "✗ refusal: declined");
     expect(await tasks.start("two", { background: false }).done).toEqual({ state: "failed", text: "declined" });
+  });
+
+  // Release 10 plan, step 16's review (the user's rule): a live effort change during a skill's turn on an Anthropic
+  // model, its skill naming no effort of its own, reaches that model from its next request; the lead takes it too.
+  it("sends a live effort change to a skill's turn on an Anthropic model from its next request", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    // Records the effort each request goes with, as AnthropicProvider sends it; the first waits for `held`.
+    class Sends extends FakeProvider {
+      effort: Provider["effort"];
+      readonly sent: (string | undefined)[] = [];
+      setEffort(effort: Provider["effort"]) {
+        this.effort = effort;
+      }
+      override async complete(req: Parameters<FakeProvider["complete"]>[0]) {
+        this.sent.push(this.effort);
+        if (this.sent.length === 1) await held;
+        return super.complete(req);
+      }
+    }
+    const lead = Object.assign(new Sends("a", []), { id: "anthropic:claude-opus-5-5" });
+    const turns = [callTool("c1", "nope", {}), reply("done")];
+    const turn = Object.assign(new Sends("s", turns), { id: "anthropic:claude-sonnet-5-5" });
+    const h = tempDir("tachi-skills-home-");
+    mkdirSync(path.join(h, ".tachikoma", "skills", "alpha"), { recursive: true });
+    const text = "---\nname: alpha\ndescription: does alpha\nmodel: sonnet\n---\nalpha $ARGUMENTS\n";
+    writeFileSync(path.join(h, ".tachikoma", "skills", "alpha", "SKILL.md"), text);
+    const { app, write } = await watching([], {}, { lead, makeLead: () => turn, skills: { home: h } });
+    write({ effort: "low" });
+    await sees(app, `effort is now low ${FROM}`);
+    await type(app, "/alpha now");
+    await waitFor(() => turn.sent.length === 1);
+    write({ effort: "max" });
+    await sees(app, `effort is now max ${FROM}`);
+    release();
+    await until(app, "done");
+    expect([turn.sent, lead.effort, lead.sent]).toEqual([["low", "max"], "max", []]);
+  });
+
+  // Step 16's review round 2: under a lead that is not Anthropic's, a skill's turn on an Anthropic model starts at the
+  // effort set live, not the launch's its model was made with.
+  it("starts a skill's turn on an Anthropic model at the live effort, under a lead not Anthropic's", async () => {
+    class Sends extends FakeProvider {
+      effort: Provider["effort"] = "low"; // the launch's, as makeProvider gives it
+      readonly sent: (string | undefined)[] = [];
+      setEffort(effort: Provider["effort"]) {
+        this.effort = effort;
+      }
+      override async complete(req: Parameters<FakeProvider["complete"]>[0]) {
+        this.sent.push(this.effort);
+        return super.complete(req);
+      }
+    }
+    const turn = Object.assign(new Sends("s", [reply("done")]), { id: "anthropic:claude-sonnet-5-5" });
+    const h = tempDir("tachi-skills-home-");
+    mkdirSync(path.join(h, ".tachikoma", "skills", "alpha"), { recursive: true });
+    const text = "---\nname: alpha\ndescription: does alpha\nmodel: sonnet\n---\nalpha $ARGUMENTS\n";
+    writeFileSync(path.join(h, ".tachikoma", "skills", "alpha", "SKILL.md"), text);
+    const { app, write } = await watching([], {}, { makeLead: () => turn, skills: { home: h } });
+    write({ effort: "max" });
+    await sees(app, `effort is now max ${FROM}`);
+    await type(app, "/alpha now");
+    await sees(app, "ahead? [y/n]"); // the question's box breaks its line before "ahead"
+    await press(app, "y");
+    await until(app, "done");
+    expect(turn.sent).toEqual(["max"]);
   });
 
   // As at launch (cli.tsx, makeProvider), the fallback and the subagents' worker take the effort too, not only the
@@ -14324,6 +14475,62 @@ describe("App's MCP", () => {
     expect(mcpRow(row("a local address"))).toBe("s · off: a local address");
   });
 
+  // Release 10 plan, step 29 (the cleanup design): a list the server could not give is said on its row, after the rest,
+  // its error escaped as the row's other text is.
+  const ready = {
+    name: "s", where: "user" as const, state: { is: "ready" as const, tools: [] }, trusted: null, trustedTools: [],
+    tools: 1,
+  };
+  it("says on a server's row which of its lists could not be listed, the error escaped", () => {
+    expect(mcpRow(ready, {})).toBe("s \u00b7 1 tool");
+    expect(mcpRow(ready, { resources: "no list" })).toBe(
+      "s \u00b7 1 tool \u00b7 resources could not be listed: no list",
+    );
+    expect(mcpRow(ready, { prompts: "two\nlines\u0007" })).toBe(
+      "s \u00b7 1 tool \u00b7 prompts could not be listed: two\u23celines\\u0007",
+    );
+    expect(mcpRow({ ...ready, trusted: "read-only" as const }, { resources: "a", prompts: "b" })).toBe(
+      "s \u00b7 1 tool \u00b7 trusted \u00b7 resources could not be listed: a \u00b7 prompts could not be listed: b",
+    );
+  });
+
+  // An error with no message says only which list, with no colon after it (the user's choice at step 29's review).
+  it("says which list could not be listed, with no colon, when its error has no words", () => {
+    expect(mcpRow(ready, { resources: "" })).toBe("s \u00b7 1 tool \u00b7 resources could not be listed");
+    expect(mcpRow(ready, { resources: "", prompts: "" })).toBe(
+      "s \u00b7 1 tool \u00b7 resources could not be listed \u00b7 prompts could not be listed",
+    );
+    expect(mcpRow(ready, { resources: "no list", prompts: "" })).toBe(
+      "s \u00b7 1 tool \u00b7 resources could not be listed: no list \u00b7 prompts could not be listed",
+    );
+  });
+
+  it("draws a server's failed lists again as they change, on its row and over its actions", async () => {
+    const unlisted: { resources?: string; prompts?: string } = { resources: "no list" };
+    let changed = () => {};
+    const servers = {
+      list: () => [ready], answered: () => false, signedIn: () => false, server: () => ({ unlisted }),
+      watch: (c: () => void) => ((changed = c), () => {}),
+    };
+    const k: Parameters<typeof McpList>[0]["keys"] = { current: null };
+    const bindings = new Bindings(tableOf(DEFAULTS));
+    const app = render(
+      <McpList servers={servers} bindings={bindings} onAction={() => {}} onClose={() => {}} keys={k} maxRows={5} />,
+    );
+    onTestFinished(() => app.unmount());
+    await until(app, "s \u00b7 1 tool \u00b7 resources could not be listed: no list\n");
+    k.current!({ action: "select:accept" }); // the server's actions, its row over them
+    await until(app, "s \u00b7 1 tool \u00b7 resources could not be listed: no list\nReconnect");
+    unlisted.prompts = "gone";
+    changed();
+    await until(app, "resources could not be listed: no list \u00b7 prompts could not be listed: gone\nReconnect");
+    delete unlisted.resources;
+    delete unlisted.prompts;
+    changed();
+    await until(app, "s \u00b7 1 tool\nReconnect");
+    expect(app.lastFrame()).not.toContain("could not be listed");
+  });
+
   it("says where servers go on /mcp when there are none, and that /mcp takes nothing after it", async () => {
     const { app } = await mount([]);
     await type(app, "/mcp");
@@ -14859,6 +15066,59 @@ describe("App's MCP", () => {
     expect(answerOf(session)).toEqual({ action: "accept" });
   });
 
+  // Release 10 plan, step 26 (cleanup design, "A cancelled page request"): a server's cancel of its page request takes
+  // the question away with no key, the page never opened, and one grey line says the server withdrew it; the request
+  // waiting behind it is asked next. A cancel after the answer changes nothing. Forms is driven as a Server drives it,
+  // its request's stop the server's cancel.
+  it("takes a page request's question away when its server withdraws it, says so once, and asks the next", async () => {
+    const { config, servers } = await mcpSetup();
+    const opened: string[] = [];
+    const openBrowser = (u: string) => void opened.push(u);
+    const { app, mcp } = await mount([], { mcp: servers([await config("s")], { openBrowser }) });
+    await soon(() => expect(states(mcp!.servers)).toEqual(["s ready"]));
+    const page = (url: string) => ({ mode: "url", message: "Sign there", elicitationId: "e1", url }) as const;
+    const question = (url: string) => `s asks you to open ${url} in your browser: Sign there. Open it? [y/n]`;
+    const withdrawn = "s withdrew its request to open a page.";
+    const server = new AbortController();
+    const later = new AbortController();
+    const first = mcp!.servers.forms.answer("s", page("https://example.com/x"), { signal: server.signal });
+    const next = mcp!.servers.forms.answer("s", page("https://example.com/y"), { signal: later.signal });
+    await soon(() => expect(flat(app)).toContain(question("https://example.com/x")));
+    server.abort();
+    expect(await first).toEqual({ action: "cancel" });
+    await soon(() => expect(flat(app)).toContain(question("https://example.com/y")));
+    expect(flat(app)).not.toContain(question("https://example.com/x"));
+    expect(flat(app).split(withdrawn)).toHaveLength(2);
+    expect(flat(app)).not.toContain("Open it: "); // no answer line of the question's own
+    await press(app, "y");
+    expect(await next).toEqual({ action: "accept" });
+    later.abort();
+    await shows(app, "Open it: ");
+    expect(opened).toEqual(["https://example.com/y"]);
+    expect(flat(app).split(withdrawn)).toHaveLength(2);
+  });
+
+  // Step 26, the user's choice (b): a server stopped while its page request's question is up closes the connection,
+  // which stops the request too; the question goes with no key, the page never opened, and no withdrawal is said.
+  it("takes a page request's question away when its server's connection closes, saying no withdrawal", async () => {
+    const { config, servers } = await mcpSetup();
+    const opened: string[] = [];
+    const openBrowser = (u: string) => void opened.push(u);
+    const { app, mcp } = await mount([], { mcp: servers([await config("s")], { openBrowser }) });
+    await soon(() => expect(states(mcp!.servers)).toEqual(["s ready"]));
+    const page = { mode: "url", message: "Sign there", elicitationId: "e1", url: "https://example.com/x" };
+    const question = "s asks you to open https://example.com/x in your browser: Sign there. Open it? [y/n]";
+    const s = mcp!.servers.server("s")!;
+    const asked = s.callTool("ask", { method: "elicitation/create", params: page }, {}).catch(() => "ended");
+    await soon(() => expect(flat(app)).toContain(question));
+    await s.stop();
+    await soon(() => expect(flat(app)).not.toContain(question));
+    await asked;
+    expect(opened).toEqual([]);
+    expect(flat(app)).not.toContain("withdrew");
+    expect(flat(app)).not.toContain("Open it: ");
+  });
+
   // Clickable links plan, Task 5: the visit question's address is a link in the accent, the rest of its line in the
   // warning colour, its id `q-<the address's start in the question's line>`; with links off, the box as before.
   describe("a visit question's link", () => {
@@ -15183,6 +15443,73 @@ describe("App's MCP", () => {
     await soon(() => expect(plain(app).split("A UserPromptSubmit hook blocked the prompt: not yet")).toHaveLength(3));
     expect(app.lastFrame()).toContain("› /fake:greet Ann");
     expect(readLog(log).map((m) => m.method).filter((m) => m === "resources/read" || m === "prompts/get")).toEqual([]);
+    expect(lead.seen).toEqual([]);
+  });
+
+  // Release 10 plan, step 15: UserPromptExpansion for a typed MCP prompt, its fields per A2 and the checks' answer 3,
+  // after UserPromptSubmit and before the prompt is fetched; and for a typed skill beside it, which leaves the MCP
+  // prompts typed as before. A built-in command fires nothing.
+  it("fires UserPromptExpansion for a typed MCP prompt and a typed skill, after UserPromptSubmit, none for /hooks",
+    async () => {
+      const { dir, config, servers } = await mcpSetup();
+      const out = path.join(dir, "inputs.jsonl");
+      const script = path.join(dir, "hook.cjs");
+      const append = `require("fs").appendFileSync(${JSON.stringify(out)}, s + "\\n")`;
+      writeFileSync(script, `let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => ${append});`);
+      const hook = (event: HookEvent): Hook =>
+        ({ event, matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" });
+      const lead = new FakeProvider("a", [reply("greeted"), reply("thought")]);
+      const h = tempDir("tachi-skills-home-");
+      const alpha = path.join(h, ".tachikoma", "skills", "alpha");
+      mkdirSync(alpha, { recursive: true });
+      writeFileSync(path.join(alpha, "SKILL.md"), "---\nname: alpha\ndescription: d\n---\nThink.\n");
+      const hooks = [hook("UserPromptSubmit"), hook("UserPromptExpansion")];
+      const mcp = servers([await config("fake", { prompts: [GREET] })]);
+      const m = await mount([], { lead, hooks, skills: { home: h }, mcp });
+      await soon(() => expect(states(m.mcp!.servers)).toEqual(["fake ready"]));
+      await type(m.app, "/fake:greet Ann");
+      await shows(m.app, "greeted");
+      expect(lastSent(lead)).toEqual([
+        { type: "text", text: "/fake:greet Ann" },
+        { type: "text", text: "Say hello to Ann.", from: "server" },
+      ]);
+      await type(m.app, "/hooks");
+      await type(m.app, "/alpha  now");
+      await shows(m.app, "thought");
+      const inputs = readFileSync(out, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as object);
+      expect(inputs).toEqual([
+        expect.objectContaining({ hook_event_name: "UserPromptSubmit", prompt: "/fake:greet Ann" }),
+        expect.objectContaining({
+          hook_event_name: "UserPromptExpansion", expansion_type: "mcp_prompt", command_name: "fake:greet",
+          command_args: "Ann", command_source: "mcp", prompt: "/fake:greet Ann",
+        }),
+        expect.objectContaining({ hook_event_name: "UserPromptSubmit", prompt: "/alpha  now" }),
+        expect.objectContaining({
+          hook_event_name: "UserPromptExpansion", expansion_type: "slash_command", command_name: "alpha",
+          command_args: "now", command_source: "userSettings", prompt: "/alpha  now",
+        }),
+      ]);
+    });
+
+  it("fetches no prompt a UserPromptExpansion hook blocks, and gives the words back", async () => {
+    const { dir, config, servers } = await mcpSetup();
+    const log = path.join(dir, "log.jsonl");
+    const script = path.join(dir, "block.cjs");
+    const answer = JSON.stringify({ decision: "block", reason: "not yet" });
+    writeFileSync(script, `process.stdin.resume().on("end", () => process.stdout.write(${JSON.stringify(answer)}));`);
+    const hooks: Hook[] = [{
+      event: "UserPromptExpansion", matcher: { all: true }, command: process.execPath, args: [script], async: false,
+      where: "",
+    }];
+    const lead = new FakeProvider("a", [reply("never")]);
+    const fake = servers([await config("fake", { prompts: [GREET], log })]);
+    const { app, mcp } = await mount([], { lead, hooks, mcp: fake });
+    await soon(() => expect(states(mcp!.servers)).toEqual(["fake ready"]));
+    await type(app, "/fake:greet Ann");
+    await soon(() => expect(plain(app)).toContain("A UserPromptExpansion hook blocked /fake:greet: not yet"));
+    await soon(() => expect(plain(app)).toContain(BACK));
+    expect(app.lastFrame()).toContain("\u203a /fake:greet Ann");
+    expect(readLog(log).map((m) => m.method).filter((m) => m === "prompts/get")).toEqual([]);
     expect(lead.seen).toEqual([]);
   });
 
@@ -15684,7 +16011,7 @@ describe("long-term memory in the window", () => {
 
   it("names /memory and /lesson <text> in the unknown command's list", async () => {
     const { app } = await memoryOf(undefined, "/nope");
-    await shows(app, "/mcp, /memory, /lesson <text>, /errors, /screen");
+    await shows(app, "/mcp, /memory, /lesson <text>, /new-skill [words], /errors, /screen");
   });
 
   // As -p prints it (the user's choice at step 27): the line names memory itself.
@@ -17210,24 +17537,22 @@ describe("App's Notification hooks (release 8e plan, step 17)", { timeout: 60_00
     });
   });
 
-  // Codex round 2, point 7; round 3, point 6: the page request's question is not taken away by its server's cancel, so
-  // it stays up until answered, as before this step; from the cancel on it is a question of no notifying kind.
-  it("fires nothing for a page request its server cancels at 3 s, its question left unanswered on screen past 6 s and 12 s", async () => {
+  // Codex round 2, point 7; round 3, point 6: the page request's question is taken away by its server's cancel, with no
+  // key (release 10 plan, step 26), and nothing fires for it past 6 s and 12 s.
+  it("fires nothing for a page request its server cancels at 3 s, its question gone, past 6 s and 12 s", async () => {
     const w = await notifying();
     await clocked(async () => {
       const page = w.request(PAGE);
       await shows(w.app, PAGE_ASKED);
       await wait(3_000);
       page.cancel();
+      expect(await page.answer).toEqual({ action: "cancel" });
       await wait(); // the screen is drawn again for the closing, in the next turn of the event loop
       await wait(3_500);
       expect(fired(w.runs)).toEqual([]);
-      expect(w.app.lastFrame()).toContain(PAGE_ASKED);
+      expect(w.app.lastFrame()).not.toContain(PAGE_ASKED);
       await wait(6_000);
       expect(fired(w.runs)).toEqual([]);
-      expect(w.app.lastFrame()).toContain(PAGE_ASKED);
-      await keys(w.app, "y");
-      expect(await page.answer).toEqual({ action: "cancel" });
     });
   });
 
@@ -17577,6 +17902,1263 @@ describe("App's Notification hooks (release 8e plan, step 17)", { timeout: 60_00
         await wait(120_000);
         expect(fired(w.runs)).toEqual([]);
       });
+    });
+  });
+});
+
+// Release 10 plan, step 15: a skill typed as `/name args` in the window. The `/` menu lists the skills the user may
+// type; a typed skill's line and then its text go to the model, the window and rewind keeping the typed line; one
+// that does not run sends nothing, says why and gives the words back.
+describe("App's typed skills", { timeout: 30_000 }, () => {
+  const BACK = "Your words are back in the prompt box.";
+  const lastSent = (lead: FakeProvider, i = 0) => lead.seen[i]!.at(-1)!.parts;
+  // A red line may wrap: its words looked for without colours, blanks or line breaks.
+  const bare = (s: string) => stripVTControlCharacters(s).replace(/\s/g, "");
+  const shown = (app: ReturnType<typeof render>, line: string) => bare(app.lastFrame()!).includes(bare(line));
+  // The skill `name` in the skills folder `dir`, with `front` in its frontmatter and `body` as its text.
+  const skill = (dir: string, name: string, front: string, body: string) => {
+    mkdirSync(path.join(dir, name), { recursive: true });
+    const text = `---\nname: ${name}\ndescription: does ${name}\n${front}---\n${body}\n`;
+    writeFileSync(path.join(dir, name, "SKILL.md"), text);
+  };
+  // A home whose skills folder holds `made`'s skills.
+  const home = (made: (dir: string) => void) => {
+    const h = tempDir("tachi-skills-home-");
+    made(path.join(h, ".tachikoma", "skills"));
+    return h;
+  };
+  // The line naming a skill's folder that its text begins with on the host (step 19b): the skill `name` in the skills
+  // folder of the home or project `base`, as the registry finds it, or in the folder `dir` as given.
+  const folderLine = (dir: string) => `Base directory for this skill: ${dir}\n\n`;
+  const at = (base: string, name: string) =>
+    folderLine(path.join(realpathSync.native(base), ".tachikoma", "skills", name));
+
+  // Step 15's review (the user's choice): the label and note as the built-ins have them.
+  it("lists the skills the user may type in the / menu as the built-ins, not one with user-invocable: false",
+    async () => {
+      const h = home((d) => {
+        skill(d, "alpha", "argument-hint: \"[topic]\"\n", "a");
+        skill(d, "beta", "", "b");
+        skill(d, "hidden", "user-invocable: false\n", "h");
+      });
+      const { app } = await mount([], { skills: { home: h } });
+      await press(app, "/al");
+      await until(app, "  /alpha [topic]  does alpha\n");
+      await press(app, "\u0015", "/be"); // Ctrl+U empties the prompt
+      await until(app, "  /beta  does beta\n");
+      await press(app, "\u0015", "/h");
+      await until(app, "/hooks");
+      expect(app.lastFrame()).not.toContain("/hidden");
+    });
+
+  it("sends a typed skill's line as typed, then its text, once each, and shows only the typed line", async () => {
+    const lead = new FakeProvider("a", [reply("thought")]);
+    const h = home((d) => skill(d, "alpha", "", "Think about $ARGUMENTS."));
+    const { app, session } = await mount([], { lead, skills: { home: h } });
+    await type(app, "/alpha the  plan");
+    await until(app, "thought");
+    expect(lastSent(lead)).toEqual([
+      { type: "text", text: "/alpha the  plan" },
+      { type: "text", text: `${at(h, "alpha")}Think about the  plan.\n`, from: "skill" },
+    ]);
+    expect(app.lastFrame()).toContain("\n\u203a /alpha the  plan\n");
+    expect(app.lastFrame()).not.toContain("Think about");
+    expect(session.prompts).toEqual(["/alpha the  plan"]);
+  });
+
+  it("reaches a typed skill by project:name, superpowers:name and its folder's name", async () => {
+    const lead = new FakeProvider("a", [reply("one"), reply("two"), reply("three")]);
+    const builtIn = tempDir("tachi-skills-builtin-");
+    skill(builtIn, "beta", "", "built-in beta");
+    const h = home((d) => {
+      skill(d, "alpha", "", "user alpha");
+      skill(d, "folder", "", "x");
+      writeFileSync(path.join(d, "folder", "SKILL.md"), "---\nname: renamed\ndescription: d\n---\nby its folder\n");
+    });
+    let root = "";
+    const project = (r: string) => skill(path.join((root = r), ".tachikoma", "skills"), "alpha", "", "project alpha");
+    const { app } = await mount([], { lead, skills: { home: h, builtIn: [builtIn], project } });
+    await type(app, "/project:alpha now");
+    await until(app, "one");
+    await type(app, "/superpowers:beta");
+    await until(app, "two");
+    await type(app, "/folder");
+    await until(app, "three");
+    expect([1, 2, 3].map((n) => lastSent(lead, n - 1)[1])).toEqual([
+      { type: "text", text: `${at(root, "alpha")}project alpha\n\n\nARGUMENTS: now`, from: "skill" },
+      { type: "text", text: `${folderLine(path.join(builtIn, "beta"))}built-in beta\n`, from: "skill" },
+      { type: "text", text: `${at(h, "folder")}by its folder\n`, from: "skill" },
+    ]);
+  });
+
+  // Step 15's review (the user's choice): a typed name, in each of its spellings, ignores letter case. With words after
+  // it, so the `/` menu, which narrows in any case, is closed and Enter sends the line as typed.
+  it("reaches a typed skill whatever the letter case of its name or its project: spelling", async () => {
+    const lead = new FakeProvider("a", [reply("one"), reply("two")]);
+    const h = home((d) => skill(d, "alpha", "", "user alpha $ARGUMENTS"));
+    let root = "";
+    const project = (r: string) =>
+      skill(path.join((root = r), ".tachikoma", "skills"), "alpha", "", "project alpha $0");
+    const { app } = await mount([], { lead, skills: { home: h, project } });
+    await type(app, "/Alpha x");
+    await until(app, "one");
+    await type(app, "/PROJECT:Alpha y");
+    await until(app, "two");
+    expect([lastSent(lead, 0), lastSent(lead, 1)]).toEqual([
+      [{ type: "text", text: "/Alpha x" }, { type: "text", text: `${at(h, "alpha")}user alpha x\n`, from: "skill" }],
+      [
+        { type: "text", text: "/PROJECT:Alpha y" },
+        { type: "text", text: `${at(root, "alpha")}project alpha y\n`, from: "skill" },
+      ],
+    ]);
+  });
+
+  it("runs a paths skill typed by its name before any file has switched it on", async () => {
+    const lead = new FakeProvider("a", [reply("ran")]);
+    const h = home((d) => skill(d, "lazy", "paths: src/**/*.ts\n", "lazy $ARGUMENTS"));
+    const { app } = await mount([], { lead, skills: { home: h } });
+    await type(app, "/lazy now");
+    await until(app, "ran");
+    expect(lastSent(lead)[1]).toEqual({ type: "text", text: `${at(h, "lazy")}lazy now\n`, from: "skill" });
+  });
+
+  it("still says an unknown /word is no command, sending nothing, and says the / menu has the skills", async () => {
+    const h = home((d) => skill(d, "alpha", "", "a"));
+    const { app, session } = await mount([], { skills: { home: h } });
+    await type(app, "/nope");
+    await until(app, "Unknown command: /nope.");
+    await waitFor(() => shown(app, "/vim, /exit. Type / to see the skills as well."));
+    expect(session.messages).toEqual([]);
+  });
+
+  it("says in red why a typed skill did not run, sends nothing, and gives the words back", async () => {
+    await inColour(1, async () => {
+      const lead = new FakeProvider("a", [reply("never")]);
+      const h = home((d) => skill(d, "shelly", "shell: zsh\n", "!`echo hi`"));
+      const { app } = await mount([], { lead, skills: { home: h } });
+      await type(app, "/shelly now");
+      await waitFor(() => shown(app, BACK));
+      const line =
+        "Skill shelly has `shell: zsh` in frontmatter, but a skill's commands run only in bash or powershell";
+      expect(app.lastFrame()).toContain(`\u001b[31m${line.slice(0, 20)}`);
+      expect(shown(app, `${line}${BACK}`)).toBe(true);
+      expect(app.lastFrame()).toContain("\u203a /shelly now");
+      expect(lead.seen).toEqual([]);
+    });
+  });
+
+  // Codex's fourth final review, the user's choice: a skill's command's question belongs to no tool call, so a no to
+  // it, for a skill the model called, leaves the skill call's own row and result to say what happened.
+  it("keeps the skill call's own row and result when the user says no to its command's question", async () => {
+    const lead = new FakeProvider("a", [callTool("c1", "skill", { skill: "asker" }), reply("done")]);
+    const h = home((d) => skill(d, "asker", "", "!`echo hi`"));
+    const { app } = await mount([], { lead, skills: { home: h, listed: true } });
+    await type(app, "go");
+    await until(app, "Allow run for /asker: echo hi?");
+    await press(app, "n");
+    await until(app, "done");
+    // Before, the no was said under the skill call's row as "You declined this.", and the call's result left out; now
+    // the no is a line of its own, as a question no call asked, and the call's result is under its row.
+    expect(app.lastFrame()).toContain("run for /asker: echo hi: You declined this.");
+    expect(app.lastFrame()).toContain('Shell command permission check failed for pattern "echo hi"');
+  });
+
+  // Step 15's review (the user's choice): a refusal (the user's no, the gate, a hook's continue: false) is grey, a
+  // failure red; the words come back either way.
+  it("says in grey that a typed skill was declined at its command's question, and gives the words back", async () => {
+    await inColour(1, async () => {
+      const lead = new FakeProvider("a", [reply("never")]);
+      const h = home((d) => skill(d, "asker", "", "!`echo hi`"));
+      const { app } = await mount([], { lead, skills: { home: h } });
+      await type(app, "/asker now");
+      await until(app, "Allow run for /asker: echo hi?");
+      await press(app, "n");
+      await waitFor(() => shown(app, BACK));
+      expect(app.lastFrame()).toContain('\u001b[90mShell command permission check failed for pattern "echo hi"');
+      expect(app.lastFrame()).toContain("\u203a /asker now");
+      expect(lead.seen).toEqual([]);
+    });
+  });
+
+  // Step 15's review (the user's choices): Esc while a UserPromptSubmit or UserPromptExpansion hook runs gives the
+  // words back, nothing sent.
+  it.each([
+    ["UserPromptSubmit", "hello there"],
+    ["UserPromptSubmit", "/alpha now"],
+    ["UserPromptExpansion", "/alpha now"],
+  ] as const)(
+    "gives the words back at Esc while a %s hook runs: %s",
+    async (event, line) => {
+      const dir = tempDir("tachi-skills-esc-");
+      const out = path.join(dir, "inputs.jsonl");
+      const script = path.join(dir, "hook.cjs");
+      const append = `require("fs").appendFileSync(${JSON.stringify(out)}, s)`;
+      const held = `(${append}, setTimeout(() => {}, 3000))`; // its run lasts 3 s unless stopped
+      writeFileSync(script, `let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => ${held});`);
+      const hooks: Hook[] = [
+        { event, matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" },
+      ];
+      const lead = new FakeProvider("a", [reply("never")]);
+      const h = home((d) => skill(d, "alpha", "", "!`echo hi`"));
+      const { app } = await mount([], { lead, hooks, mode: "never", skills: { home: h } });
+      const box = new RegExp(`^\u203a ${line}$`, "m");
+      await type(app, line);
+      await waitFor(() => existsSync(out));
+      expect(app.lastFrame()).not.toMatch(box);
+      await press(app, "\u001b");
+      await waitFor(() => box.test(app.lastFrame()!));
+      expect(lead.seen).toEqual([]);
+      expect(app.lastFrame()).not.toContain("Allow run");
+    },
+  );
+
+  it("puts the typed skill's line back in the prompt box at a rewind to its turn, not the skill's text", async () => {
+    const lead = new FakeProvider("a", [reply("One."), reply("Two.")]);
+    const h = home((d) => skill(d, "alpha", "", "Think about $ARGUMENTS."));
+    const { app, session } = await mount([], { lead, save: true, skills: { home: h } });
+    await type(app, "one");
+    await until(app, "One.");
+    await type(app, "/alpha the plan");
+    await until(app, "Two.");
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\r", "\r"); // the newest prompt: Restore conversation
+    await until(app, REWIND_WORDS.rewoundConversation(2));
+    expect(app.lastFrame()).toMatch(/^\u203a \/alpha the plan$/m);
+    expect(session.messages.flatMap(texts)).toEqual(["one", "One."]);
+  });
+
+  // Step 16: a typed skill's model of another provider is asked about first, in the design's words, the window adding
+  // its "? [y/n]"; a stop at the question gives the words back.
+  describe("model", () => {
+    const QUESTION = "This skill runs on `other:x`, which will be sent this conversation. Go ahead? [y/n]";
+    const other = (turns: Turn[]) => Object.assign(new FakeProvider("x", turns), { id: "other:x" });
+
+    it("asks before a typed skill's model of another provider, runs the turn there on y, and the next on the lead",
+      async () => {
+        const lead = new FakeProvider("a", [reply("from a")]);
+        const x = other([reply("from x")]);
+        const h = home((d) => skill(d, "alpha", "model: other:x\n", "alpha $ARGUMENTS"));
+        const { app, session } = await mount([], { lead, makeLead: () => x, skills: { home: h } });
+        await type(app, "/alpha now");
+        await until(app, QUESTION);
+        await press(app, "y");
+        await until(app, "from x");
+        expect([x.seen.length, lead.seen.length, session.lead]).toEqual([1, 0, lead]);
+        await type(app, "more");
+        await until(app, "from a");
+        expect([x.seen.length, lead.seen.length, session.lead]).toEqual([1, 1, lead]);
+      });
+
+    it("keeps the lead on n, saying so", async () => {
+      const lead = new FakeProvider("a", [reply("from a")]);
+      const x = other([reply("from x")]);
+      const h = home((d) => skill(d, "alpha", "model: other:x\n", "alpha $ARGUMENTS"));
+      const { app } = await mount([], { lead, makeLead: () => x, skills: { home: h } });
+      await type(app, "/alpha now");
+      await until(app, QUESTION);
+      await press(app, "n");
+      await until(app, "from a");
+      await waitFor(() => shown(app, "/alpha stays on the lead: you said no to other:x."));
+      expect([x.seen.length, lead.seen.length]).toEqual([0, 1]);
+    });
+
+    it("gives the words back at Ctrl-C on the question, sending nothing", async () => {
+      const lead = new FakeProvider("a", [reply("never")]);
+      const x = other([reply("never")]);
+      const h = home((d) => skill(d, "alpha", "model: other:x\n", "alpha $ARGUMENTS"));
+      const { app, session } = await mount([], { lead, makeLead: () => x, skills: { home: h } });
+      await type(app, "/alpha now");
+      await until(app, QUESTION);
+      await press(app, "\u0003"); // Ctrl-C
+      await waitFor(() => /^\u203a \/alpha now$/m.test(app.lastFrame()!));
+      expect([x.seen, lead.seen, session.messages]).toEqual([[], [], []]);
+    });
+
+    // Step 16's review: a skill's turn on another provider leaves the lead's cache as it was, for a /lead after it.
+    it("reports the lead's cache warm at a /lead's PreModelSwitch after a skill's turn on another provider",
+      async () => {
+        const runs = switchRuns();
+        const opus = { id: "anthropic:claude-opus-5-5" };
+        const lead = Object.assign(new FakeProvider("a", [reply("from the lead")]), opus);
+        const x = other([reply("from x")]);
+        const h = home((d) => skill(d, "alpha", "model: other:x\n", "alpha $ARGUMENTS"));
+        const makeLead = (spec: string) => (spec === "other:x" ? x : new FakeProvider("b", []));
+        const { app } = await mount([], { lead, makeLead, hooks: [switchHook()], skills: { home: h } });
+        await type(app, "hello");
+        await until(app, "from the lead");
+        await type(app, "/alpha now");
+        await until(app, QUESTION);
+        await press(app, "y");
+        await until(app, "from x");
+        await type(app, "/lead fake:b");
+        await waitFor(() => preRuns(runs).length === 2);
+        expect(preRuns(runs).map((r) => [r.input.source, r.input.prompt_cache_warm])).toEqual([
+          ["skill", true],
+          ["command", true],
+        ]);
+      });
+
+    // Step 16's review: a skill's PreModelSwitch gets the status line's context number, as /lead's does, and the
+    // cache write priced by it.
+    it("sends a skill's PreModelSwitch the status line's context number and the cache write it prices", async () => {
+      const runs = switchRuns();
+      const lead = Object.assign(new FakeProvider("a", [reply("from the lead")]), { id: "anthropic:claude-opus-5-5" });
+      const sonnet = Object.assign(new FakeProvider("s", [reply("from sonnet")]), {
+        id: "anthropic:claude-sonnet-5-5",
+      });
+      const h = home((d) => skill(d, "alpha", "model: sonnet\n", "alpha $ARGUMENTS"));
+      const { app } = await mount([], { lead, makeLead: () => sonnet, hooks: [switchHook()], skills: { home: h } });
+      await type(app, "hello");
+      await until(app, "from the lead");
+      await type(app, "/alpha now");
+      await until(app, "from sonnet");
+      const input = preRuns(runs)[0]!.input;
+      // The lead's reply: 10 tokens in and 5 out (helpers.ts, usage); Sonnet 5.5 writes its cache at $2.50 a million.
+      expect([input.source, input.context_tokens, input.estimated_cache_write_usd]).toEqual(["skill", 15, 0.0000375]);
+    });
+  });
+
+  // Step 17 (A6): a typed fork skill's filled text is a subagent's whole task. In the background, the lead is told it
+  // started and its answer wakes the lead later; with `background: false` the turn waits and the answer is its message.
+  describe("fork", () => {
+    const STARTED = "Started t1 in the background; its answer will come in a later message.";
+    const task = (text: string) => [{ role: "user", parts: [{ type: "text", text }] }];
+
+    it("starts a typed fork skill's subagent in the background, the lead told, its answer waking the lead later",
+      async () => {
+        const worker = new Held("fake:w");
+        const lead = new FakeProvider("a", [reply("noted"), reply("read it")]);
+        const h = home((d) => skill(d, "forky", "context: fork\n", "Look at $ARGUMENTS."));
+        const { app, tasks } = await mount([], { lead, worker, skills: { home: h } });
+        await type(app, "/forky the plan");
+        await until(app, "noted");
+        await waitFor(() => shown(app, "/forky started t1 in the background."));
+        expect(lastSent(lead)).toEqual([
+          { type: "text", text: "/forky the plan" },
+          { type: "text", text: STARTED, from: "skill" },
+        ]);
+        await waitFor(() => worker.asked.length === 1);
+        expect(worker.asked[0]!.messages).toEqual(task(`${at(h, "forky")}Look at the plan.\n`));
+        const started = tasks.all.map((t) => (t.kind === "subagent" ? [t.id, t.description, t.background] : t.id));
+        expect(started).toEqual([["t1", "skill forky", true]]);
+        worker.answer("found it");
+        await until(app, "read it");
+        expect(JSON.stringify(lead.seen[1])).toContain("Background task t1 (skill forky) finished:\\nfound it");
+      });
+
+    it("waits for a typed fork skill with background: false, its answer the turn's message", async () => {
+      const worker = new FakeProvider("w", [reply("found it")]);
+      const lead = new FakeProvider("a", [reply("read it")]);
+      const h = home((d) => skill(d, "forky", "context: fork\nbackground: false\n", "Look at $ARGUMENTS."));
+      const { app } = await mount([], { lead, worker, skills: { home: h } });
+      await type(app, "/forky the plan");
+      await until(app, "read it");
+      expect(lastSent(lead)).toEqual([
+        { type: "text", text: "/forky the plan" },
+        { type: "text", text: "found it", from: "skill" },
+      ]);
+      expect(worker.seen).toEqual([task(`${at(h, "forky")}Look at the plan.\n`)]);
+    });
+
+    it("starts no subagent when a UserPromptExpansion hook blocks the typed fork skill", async () => {
+      const dir = tempDir("tachi-skills-fork-");
+      const script = path.join(dir, "hook.cjs");
+      const block = JSON.stringify({ decision: "block", reason: "not today" });
+      writeFileSync(script, `process.stdin.resume().on("end", () => process.stdout.write(${JSON.stringify(block)}));`);
+      const hooks: Hook[] = [
+        { event: "UserPromptExpansion", matcher: { all: true }, command: process.execPath, args: [script], async: false,
+          where: "" },
+      ];
+      const worker = new FakeProvider("w", [reply("never")]);
+      const lead = new FakeProvider("a", [reply("never")]);
+      const h = home((d) => skill(d, "forky", "context: fork\n", "Look at $ARGUMENTS."));
+      const { app, tasks } = await mount([], { lead, worker, hooks, skills: { home: h } });
+      await type(app, "/forky the plan");
+      await waitFor(() => shown(app, "A UserPromptExpansion hook blocked /forky: not today"));
+      await waitFor(() => /^\u203a \/forky the plan$/m.test(app.lastFrame()!));
+      expect([tasks.all, worker.seen, lead.seen]).toEqual([[], [], []]);
+    });
+
+    it("asks before a fork skill's model of another provider, naming what is sent, the subagent's model on y",
+      async () => {
+        const question =
+          "This skill runs on `other:x`, which will be sent the skill's filled-in text and its commands' output, not " +
+          "the conversation. Go ahead? [y/n]";
+        const worker = new FakeProvider("w", [reply("from w")]);
+        const x = Object.assign(new FakeProvider("x", [reply("from x")]), { id: "other:x" });
+        const lead = new FakeProvider("a", [reply("one"), reply("two")]);
+        const front = "context: fork\nbackground: false\nmodel: other:x\n";
+        const h = home((d) => skill(d, "forky", front, "Look at $ARGUMENTS."));
+        const { app } = await mount([], { lead, worker, makeLead: () => x, skills: { home: h } });
+        // The question's box: its words looked for without its side borders.
+        const asked = () => bare(app.lastFrame()!).replace(/\u2502/g, "").includes(bare(question));
+        await type(app, "/forky the plan");
+        await waitFor(asked);
+        await press(app, "y");
+        await until(app, "one");
+        expect([x.seen, worker.seen]).toEqual([[task(`${at(h, "forky")}Look at the plan.\n`)], []]);
+        expect(lastSent(lead)[1]).toEqual({ type: "text", text: "from x", from: "skill" });
+        await type(app, "/forky again");
+        await waitFor(asked);
+        await press(app, "n");
+        await until(app, "two");
+        await waitFor(() => shown(app, "/forky's subagent stays on fake:w: you said no to other:x."));
+        expect([x.seen.length, worker.seen]).toEqual([1, [task(`${at(h, "forky")}Look at again.\n`)]]);
+        expect(lastSent(lead, 1)[1]).toEqual({ type: "text", text: "from w", from: "skill" });
+      });
+  });
+});
+
+// The offer of a skill (release 10 plan, step 22b): asked after the turn that raised it, in the window's yes/no form,
+// in every mode the user's own question; held while another turn runs; never asked once its conversation is gone.
+describe("App's offers of a skill", { timeout: 30_000 }, () => {
+  // The lead: the conversation's turns in order, each a turn or one still to come; each offer request held until the
+  // test answers it.
+  class OfferLead implements Provider {
+    readonly id = "fake:a";
+    readonly offers: { answer: (text: string) => void; stopped: () => boolean }[] = [];
+    // Each draft request after a yes (step 23), held until the test answers it.
+    readonly drafts: { req: CompletionRequest; answer: (text: string) => void }[] = [];
+    constructor(private readonly turns: (Turn | Promise<Turn>)[]) {}
+    complete(req: CompletionRequest): Promise<Turn> {
+      if (req.system === OFFER_REQUEST) {
+        return new Promise((resolve) =>
+          this.offers.push({ answer: (text) => resolve(reply(text)), stopped: () => req.signal?.aborted === true }));
+      }
+      if (req.system === draftRequest(AFTER_OFFER)) {
+        const kept = structuredClone({ ...req, signal: undefined, shrunk: undefined, leftOut: undefined });
+        return new Promise((resolve) => this.drafts.push({ req: kept, answer: (text) => resolve(reply(text)) }));
+      }
+      const next = this.turns.shift();
+      return next ? Promise.resolve(next) : Promise.reject(new Error("ran out of turns"));
+    }
+  }
+  // A turn whose read of a file not there fails and whose read of one there works, then `done`.
+  const fumbled = (done = "done") => [
+    callTool("r1", "read_file", { path: "missing.txt" }),
+    callTool("r2", "read_file", { path: "there.txt" }),
+    reply(done),
+  ];
+  const QUESTION = "This could be a skill: reading the right file. Draft it? [y/n]";
+  async function offering(turns: (Turn | Promise<Turn>)[], more: Parameters<typeof mount>[1] = {}) {
+    const lead = new OfferLead(turns);
+    const m = await mount([], { lead, offers: true, ...more });
+    writeFileSync(path.join(m.ctx.root, "there.txt"), "the text\n");
+    return { ...m, lead };
+  }
+
+  it("asks after the turn, in the window's form, the lead's reason escaped; a no says only the answer", async () => {
+    const { app, lead } = await offering(fumbled());
+    await type(app, "go");
+    await until(app, "done");
+    await waitFor(() => lead.offers.length === 1);
+    lead.offers[0]!.answer("reading the right file\u001b[31m");
+    await until(app, "This could be a skill: reading the right file\\u001b[31m. Draft it? [y/n]");
+    await press(app, "n");
+    await until(app, "This could be a skill: reading the right file\\u001b[31m. Draft it: no");
+    await tick();
+    expect(lead.drafts).toEqual([]);
+  });
+
+  // Step 23: a yes asks for the draft, from the turn the offer kept, apart from the conversation, and shows it whole.
+  it("drafts on a yes from the turn the offer kept, apart from the conversation, and shows the draft", async () => {
+    const { app, lead, session } = await offering(fumbled());
+    await type(app, "go");
+    await waitFor(() => lead.offers.length === 1);
+    lead.offers[0]!.answer("reading the right file");
+    await until(app, QUESTION);
+    const before = structuredClone(session.messages);
+    await press(app, "y");
+    await waitFor(() => lead.drafts.length === 1);
+    expect(lead.drafts[0]!.req).toMatchObject({ tools: [], cache: false, messages: [{ role: "user", parts: [{
+      type: "text",
+      text: expect.stringMatching(new RegExp('^Failed call: read_file \\{"path":"missing\\.txt"\\}\\nIts error: .+\\n' +
+        'The call that worked: read_file \\{"path":"there\\.txt"\\}\\nWhy it is worth a skill: reading the right file$',
+      "s")),
+    }] }] });
+    lead.drafts[0]!.answer('---\nname: "read-right"\ndescription: "Use when a file is missing"\n---\n\n1. List first.');
+    await until(app, 'description: "Use when a file is missing"');
+    await until(app, "1. List first.");
+    expect(session.messages).toEqual(before);
+    expect(app.lastFrame()).not.toContain("? [y/n]");
+  });
+
+  it("holds an offer that comes during the next turn until that turn ends", async () => {
+    let finish!: (t: Turn) => void;
+    const { app, lead } = await offering([...fumbled("first done"), new Promise<Turn>((r) => (finish = r))]);
+    await type(app, "one");
+    await until(app, "first done");
+    await type(app, "two");
+    await waitFor(() => lead.offers.length === 1);
+    lead.offers[0]!.answer("reading the right file");
+    await tick();
+    expect(app.lastFrame()).not.toContain("This could be a skill");
+    finish(reply("second done"));
+    await until(app, "second done");
+    await until(app, QUESTION);
+  });
+
+  it.each(["never", "auto"] as const)("asks the user in %s mode, never the judge", async (mode) => {
+    const judge = new FakeProvider("j", []);
+    const { app, lead } = await offering(fumbled(), { mode, judge });
+    await type(app, "go");
+    await waitFor(() => lead.offers.length === 1);
+    lead.offers[0]!.answer("reading the right file");
+    await until(app, QUESTION);
+    expect(judge.seen).toEqual([]);
+  });
+
+  it("shows nothing for an answer that comes after /clear, which stopped its request", async () => {
+    const { app, lead } = await offering(fumbled());
+    await type(app, "go");
+    await waitFor(() => lead.offers.length === 1);
+    await type(app, "/clear");
+    await until(app, "Started a new session");
+    expect(lead.offers[0]!.stopped()).toBe(true);
+    lead.offers[0]!.answer("reading the right file");
+    await tick();
+    expect(app.lastFrame()).not.toContain("This could be a skill");
+  });
+
+  // The step's review: two offers, Esc, and an offer that comes while a permission question or /rewind's list is up.
+  const KEPT = { failed: { name: "read_file", input: {} }, error: "ENOENT", lessons: [] };
+  const asked = (reason: string) => `This could be a skill: ${reason}. Draft it? [y/n]`;
+
+  it("asks two offers one after the other, then runs what is typed", async () => {
+    const { app, bus } = await offering([reply("after both")]);
+    bus.emit("offer", { reason: "first reason", kept: KEPT, live: () => true });
+    bus.emit("offer", { reason: "second reason", kept: KEPT, live: () => true });
+    await until(app, asked("first reason"));
+    expect(app.lastFrame()).not.toContain(asked("second reason"));
+    await press(app, "n");
+    await until(app, asked("second reason"));
+    await press(app, "n");
+    await until(app, "This could be a skill: second reason. Draft it: no");
+    await type(app, "go");
+    await until(app, "after both");
+  });
+
+  it("takes Esc at the offer as a no, saying nothing more, and the next turn runs", async () => {
+    const { app, bus, lead } = await offering([reply("next turn")]);
+    bus.emit("offer", { reason: "reading the right file", kept: KEPT, live: () => true });
+    await until(app, QUESTION);
+    await press(app, "\u001b");
+    await until(app, "This could be a skill: reading the right file. Draft it: no");
+    await type(app, "go");
+    await until(app, "next turn");
+    expect(app.lastFrame()).not.toContain(QUESTION);
+    expect(lead.drafts).toEqual([]);
+  });
+
+  it("holds an offer that comes while a permission question is up until the turn ends, not only the question",
+    async () => {
+      let finish!: (t: Turn) => void;
+      const write = callTool("w1", "write_file", { path: "new.txt", content: "x" });
+      const { app, lead, ctx } = await offering([...fumbled(), write, new Promise<Turn>((r) => (finish = r))]);
+      await type(app, "one");
+      await until(app, "done");
+      await waitFor(() => lead.offers.length === 1);
+      await type(app, "two");
+      await until(app, `Allow write ${path.join(ctx.root, "new.txt")}? [y/n]`);
+      lead.offers[0]!.answer("reading the right file");
+      await tick();
+      expect(app.lastFrame()).not.toContain("This could be a skill");
+      await press(app, "y");
+      await waitFor(() => !app.lastFrame()!.includes("? [y/n]")); // the permission question answered
+      await tick();
+      expect(app.lastFrame()).not.toContain("This could be a skill"); // the turn still runs
+      finish(reply("written"));
+      await until(app, "written");
+      await until(app, QUESTION);
+    });
+
+  it("holds an offer that comes while /rewind's list is up until the list closes", async () => {
+    const { app, lead } = await offering(fumbled(), { save: true });
+    await type(app, "one");
+    await until(app, "done");
+    await waitFor(() => lead.offers.length === 1);
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    lead.offers[0]!.answer("reading the right file");
+    await tick();
+    expect(app.lastFrame()).not.toContain("This could be a skill");
+    await press(app, "\u001b"); // closes the list
+    await until(app, QUESTION);
+    expect(app.lastFrame()).not.toContain(REWIND_WORDS.heading);
+  });
+
+  it("does not ask an offer whose conversation is gone by the time the window is free", async () => {
+    const { app, bus } = await offering([]);
+    const kept = { failed: { name: "read_file", input: {} }, error: "ENOENT", lessons: [] };
+    bus.emit("offer", { reason: "gone by now", kept, live: () => false });
+    await tick();
+    expect(app.lastFrame()).not.toContain("This could be a skill");
+    bus.emit("offer", { reason: "reading the right file", kept, live: () => true });
+    await until(app, QUESTION);
+  });
+});
+
+// /new-skill [what it should cover] (release 10 plan, step 23): a command, never a prompt, straight to the draft, which
+// is shown whole, with one line for one that cannot be saved; Esc stops it.
+describe("App's /new-skill", { timeout: 30_000 }, () => {
+  // The lead: the conversation's turns in order; each draft request, told by the request's text at its end, held until
+  // the test answers it, or stopped.
+  class DraftLead implements Provider {
+    readonly id = "fake:a";
+    readonly drafts: { req: CompletionRequest; answer: (t: Turn | Error) => void; stopped: () => boolean }[] = [];
+    contextWindow?: () => Promise<number>;
+    countTokens?: () => Promise<number>;
+    constructor(private readonly turns: Turn[] = []) {}
+    complete(req: CompletionRequest): Promise<Turn> {
+      const last = req.messages.at(-1)?.parts.at(-1);
+      if (last?.type === "text" && last.text.startsWith(DRAFT_OPENING)) {
+        const kept = structuredClone({ ...req, signal: undefined, shrunk: undefined, leftOut: undefined });
+        return new Promise((resolve, reject) => this.drafts.push({
+          req: kept,
+          answer: (t) => (t instanceof Error ? reject(t) : resolve(t)),
+          stopped: () => req.signal?.aborted === true,
+        }));
+      }
+      const next = this.turns.shift();
+      return next ? Promise.resolve(next) : Promise.reject(new Error("ran out of turns"));
+    }
+  }
+  const GOOD = '---\nname: "deploy-check"\ndescription: "Use when deploying"\n---\n\n1. Check the branch.';
+  const lastText = (req: CompletionRequest) => (req.messages.at(-1)!.parts.at(-1) as { text: string }).text;
+  // The screen's text with each wrapped line joined again.
+  const flat = (app: ReturnType<typeof render>) => app.lastFrame()!.replaceAll(/ *\n */g, " ");
+  // Wait until the screen shows `line`, which may wrap.
+  const said = (app: ReturnType<typeof render>, line: string) => waitFor(() => flat(app).includes(line));
+
+  it("is a command: its words go to the draft, not to the conversation, and the draft is shown whole", async () => {
+    const lead = new DraftLead();
+    const { app, session } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    expect(lead.drafts[0]!.req.messages).toHaveLength(1);
+    expect(lastText(lead.drafts[0]!.req).endsWith("\n\nWhat the user asked the skill to cover: deploys")).toBe(true);
+    lead.drafts[0]!.answer(reply(GOOD));
+    await until(app, 'name: "deploy-check"');
+    await until(app, "1. Check the branch.");
+    expect(session.messages).toEqual([]);
+    expect(app.lastFrame()).not.toContain("? [y/n]");
+  });
+
+  it("drafts from the conversation for a bare /new-skill after some work", async () => {
+    const lead = new DraftLead([reply("Hi.")]);
+    const { app } = await mount([], { lead });
+    await type(app, "hello");
+    await until(app, "Hi.");
+    await type(app, "/new-skill");
+    await waitFor(() => lead.drafts.length === 1);
+    expect(lead.drafts[0]!.req.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(lastText(lead.drafts[0]!.req).startsWith(DRAFT_OPENING)).toBe(true);
+    expect(lastText(lead.drafts[0]!.req)).not.toContain("What the user asked");
+  });
+
+  it("says the approved line for a bare /new-skill at launch and after /clear, sending nothing", async () => {
+    const lead = new DraftLead([reply("Hi.")]);
+    const { app } = await mount([], { lead });
+    await type(app, "/new-skill");
+    await said(app, NOTHING_TO_DRAFT);
+    await type(app, "hello");
+    await until(app, "Hi.");
+    await type(app, "/clear");
+    await until(app, "Started a new session");
+    await type(app, "/new-skill");
+    await waitFor(() => flat(app).split(NOTHING_TO_DRAFT).length === 3);
+    expect(lead.drafts).toEqual([]);
+  });
+
+  it("says the approved line for a bare /new-skill after a rewind to before the first prompt", async () => {
+    const lead = new DraftLead([reply("Hi.")]);
+    const { app, session } = await mount([], { lead, save: true });
+    await type(app, "hello");
+    await until(app, "Hi.");
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\r", "\r"); // the first prompt, then "Restore conversation", first with no copies taken
+    await until(app, REWIND_WORDS.rewoundConversation(1));
+    expect(session.messages).toEqual([]);
+    await press(app, "\u0015"); // Ctrl+U empties the prompt of the words given back
+    await type(app, "/new-skill");
+    await said(app, NOTHING_TO_DRAFT);
+    expect(lead.drafts).toEqual([]);
+  });
+
+  it("is stopped by Esc, showing no draft, and an answer that comes after changes nothing", async () => {
+    const lead = new DraftLead([reply("next turn")]);
+    const { app, session } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    await press(app, "\u001b");
+    await waitFor(() => lead.drafts[0]!.stopped());
+    lead.drafts[0]!.answer(reply(GOOD));
+    await tick();
+    expect(app.lastFrame()).not.toContain("deploy-check");
+    await type(app, "go");
+    await until(app, "next turn");
+    await tick();
+    expect(app.lastFrame()).not.toContain("deploy-check");
+    expect(session.messages).toHaveLength(2);
+  });
+
+  it.each([
+    ["broken frontmatter", '---\nname: "a"\ndescription: Use when: deploying\n---\nSteps.',
+      "This draft cannot be saved: its frontmatter is not valid YAML. The YAML reader said:"],
+    ["a bad name", '---\nname: "Deploy--Check"\ndescription: "Use when deploying"\n---\nSteps.',
+      'This draft cannot be saved: its name "Deploy--Check" is not 1 to 64 characters'],
+    ["no description", '---\nname: "deploy-check"\n---\nSteps.',
+      'This draft cannot be saved: its frontmatter has no "description" field.'],
+    ["a restriction of the wrong kind",
+      '---\nname: "deploy-check"\ndescription: "d"\ndisable-model-invocation: "maybe"\n---\nSteps.',
+      'This draft cannot be saved: its "disable-model-invocation" field is not true or false, and a skill is not ' +
+      "loaded without its restrictions."],
+  ])("shows a draft with %s, its line, and only the choices edit and drop (step 25)", async (_, draft, line) => {
+    const lead = new DraftLead([reply("next turn")]);
+    const { app } = await mount([], { lead, skills: { home: tempDir("tachi-skills-home-") } });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    lead.drafts[0]!.answer(reply(draft));
+    await until(app, "Steps.");
+    await said(app, line);
+    await until(app, "What to do with this draft:");
+    expect(app.lastFrame()).toContain("Edit it in the editor first");
+    expect(app.lastFrame()).toContain("Drop it");
+    expect(app.lastFrame()).not.toContain("Save to");
+    expect(app.lastFrame()).not.toContain("? [y/n]");
+    await press(app, "\u001b");
+    await said(app, "The draft was dropped; nothing was saved.");
+    await type(app, "go");
+    await until(app, "next turn");
+  });
+
+  it("says the approved line for a reply with only a tool call, which is not run", async () => {
+    const lead = new DraftLead();
+    const { app, ctx } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    lead.drafts[0]!.answer(callTool("w1", "write_file", { path: "new.txt", content: "x" }));
+    await said(app, TOOL_CALL_DRAFT);
+    expect(existsSync(path.join(ctx.root, "new.txt"))).toBe(false);
+    expect(app.lastFrame()).not.toContain("Allow write");
+  });
+
+  it("says the approved line for a conversation too long for the lead's window, sending nothing", async () => {
+    const lead = new DraftLead();
+    lead.contextWindow = async () => 10;
+    lead.countTokens = async () => 5_000;
+    const { app } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await said(app, TOO_LONG_TO_DRAFT);
+    expect(lead.drafts).toEqual([]);
+  });
+
+  it("says one line for a request that failed", async () => {
+    const lead = new DraftLead();
+    const { app } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    lead.drafts[0]!.answer(new Error("connection reset"));
+    await said(app, "The skill could not be drafted (connection reset); nothing was saved.");
+  });
+
+  it("fires neither UserPromptSubmit nor UserPromptExpansion", async () => {
+    const dir = tempDir("tachi-new-skill-");
+    const out = path.join(dir, "inputs.jsonl");
+    const script = path.join(dir, "hook.cjs");
+    const append = `require("fs").appendFileSync(${JSON.stringify(out)}, s + "\\n")`;
+    writeFileSync(script, `let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => ${append});`);
+    const hook = (event: HookEvent): Hook =>
+      ({ event, matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" });
+    const lead = new DraftLead([reply("next turn")]);
+    const { app } = await mount([], { lead, hooks: [hook("UserPromptSubmit"), hook("UserPromptExpansion")] });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    lead.drafts[0]!.answer(reply(GOOD));
+    await until(app, "1. Check the branch.");
+    await until(app, "What to do with this draft:");
+    await press(app, "\u001b"); // the draft dropped (step 25)
+    await type(app, "go");
+    for (let i = 0; i < 200 && !app.lastFrame()?.includes("next turn"); i++) await tick(); // a hook may be slow
+    const inputs = readFileSync(out, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as object);
+    expect(inputs).toEqual([expect.objectContaining({ hook_event_name: "UserPromptSubmit", prompt: "go" })]);
+  });
+
+  // Step 23's review: the colours approved: a failed request's line and an empty conversation's grey, too long, a tool
+  // call and a draft that cannot be saved red.
+  it("shows each line in its approved colour", async () => {
+    await inColour(1, async () => {
+      const lead = new DraftLead();
+      const { app } = await mount([], { lead });
+      const coloured = (code: string, line: string) =>
+        waitFor(() => app.lastFrame()!.includes(`${code}${line.slice(0, 30)}`));
+      const GREY = "\u001b[90m";
+      const RED = "\u001b[31m";
+      await type(app, "/new-skill");
+      await coloured(GREY, NOTHING_TO_DRAFT);
+      await type(app, "/new-skill deploys");
+      await waitFor(() => lead.drafts.length === 1);
+      lead.drafts[0]!.answer(new Error("connection reset"));
+      await coloured(GREY, "The skill could not be drafted (connection reset)");
+      await type(app, "/new-skill deploys");
+      await waitFor(() => lead.drafts.length === 2);
+      lead.drafts[1]!.answer(callTool("w1", "write_file", { path: "new.txt", content: "x" }));
+      await coloured(RED, TOOL_CALL_DRAFT);
+      await type(app, "/new-skill deploys");
+      await waitFor(() => lead.drafts.length === 3);
+      lead.drafts[2]!.answer(reply('---\nname: "deploy-check"\n---\nSteps.'));
+      await coloured(RED, 'This draft cannot be saved: its frontmatter has no "description" field.');
+      await until(app, "What to do with this draft:");
+      await press(app, "\u001b"); // the draft dropped (step 25)
+      lead.contextWindow = async () => 10;
+      lead.countTokens = async () => 5_000;
+      await type(app, "/new-skill deploys");
+      await coloured(RED, TOO_LONG_TO_DRAFT);
+    });
+  });
+
+  it("escapes the draft's control characters and keeps its tabs", async () => {
+    const lead = new DraftLead();
+    const { app } = await mount([], { lead });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    lead.drafts[0]!.answer(reply(`${GOOD}\n2. Then\u001b[31m red\tand on.`));
+    await until(app, "2. Then\\u001b[31m red");
+    expect(app.lastFrame()).not.toContain("\u001b[31m red");
+    expect(app.lastFrame()).not.toContain(String.fromCharCode(0x21e5)); // the arrow a tab escaped would show as
+  });
+
+  // A conversation -c or -r opens, as cli.tsx loads it, holds messages, so a bare /new-skill drafts from it.
+  it("drafts from a resumed conversation for a bare /new-skill", async () => {
+    const lead = new DraftLead();
+    const { app, session } = await mount([], { lead, restored: true });
+    session.load({ id: "r", system: "t", prompts: ["hello"], calls: [], nextPicture: 1, nextTask: 1, messages: [
+      { role: "user", parts: [{ type: "text", text: "hello" }] },
+      { role: "assistant", parts: [{ type: "text", text: "Hi." }] },
+    ] });
+    await type(app, "/new-skill");
+    await waitFor(() => lead.drafts.length === 1);
+    expect(lead.drafts[0]!.req.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(flat(app)).not.toContain(NOTHING_TO_DRAFT);
+  });
+
+  it("runs the command, not a user's skill named new-skill", async () => {
+    const h = tempDir("tachi-skills-home-");
+    const folder = path.join(h, ".tachikoma", "skills", "new-skill");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, "SKILL.md"), "---\nname: new-skill\ndescription: d\n---\nNot this.\n");
+    const lead = new DraftLead();
+    const { app } = await mount([], { lead, skills: { home: h } });
+    await type(app, "/new-skill deploys");
+    await waitFor(() => lead.drafts.length === 1);
+    expect(JSON.stringify(lead.drafts[0]!.req.messages)).not.toContain("Not this.");
+  });
+});
+
+// The review of a draft (release 10 plan, step 25; the design's "The user's review" and "Where a save can write"): the
+// draft shown whole with its choices, asked as a server's form asks a pick (Field.tsx); each save through step 24's
+// look and write, from the skills folders kept at launch. The editor is a stand-in run function handed to editText, so
+// no real editor starts.
+describe("App's review of a draft", { timeout: 30_000 }, () => {
+  // The lead: each draft request, after /new-skill or an offer's yes, answered with the next draft given; every other
+  // request kept and answered with the next turn.
+  class ReviewLead implements Provider {
+    readonly id = "fake:a";
+    readonly seen: CompletionRequest[] = [];
+    constructor(private readonly drafts: string[], private readonly turns: Turn[] = []) {}
+    complete(req: CompletionRequest): Promise<Turn> {
+      const last = req.messages.at(-1)?.parts.at(-1);
+      if (req.system?.startsWith(DRAFT_OPENING) || (last?.type === "text" && last.text.startsWith(DRAFT_OPENING))) {
+        const draft = this.drafts.shift();
+        return draft === undefined ? Promise.reject(new Error("no draft left")) : Promise.resolve(reply(draft));
+      }
+      this.seen.push(structuredClone({ ...req, signal: undefined, shrunk: undefined, leftOut: undefined }));
+      const next = this.turns.shift();
+      return next ? Promise.resolve(next) : Promise.reject(new Error("ran out of turns"));
+    }
+  }
+  const GOOD = '---\nname: "deploy-check"\ndescription: "Use when deploying"\n---\n\n1. Check the branch.';
+  const NEWER = '---\nname: "deploy-check"\ndescription: "Use when deploying"\n---\n\n1. Check the tag.';
+  const OLD = "---\nname: deploy-check\ndescription: Use when deploying\n---\nOld steps.\n";
+  const QUESTION = "What to do with this draft:";
+  const USER = `Save to your skills folder, ${path.join("~", ".tachikoma", "skills")}`;
+  const PROJECT = `Save to this project's skills folder, ${path.join(".tachikoma", "skills")}`;
+  const EDIT = "Edit it in the editor first";
+  const DROP = "Drop it";
+  const DROPPED = "The draft was dropped; nothing was saved.";
+  const THERE = "There is already a skill at";
+  const DOWN = "\u001b[B";
+  // A line that may wrap, looked for without colours, blanks or line breaks, as the typed skills' tests look.
+  const bare = (s: string) => stripVTControlCharacters(s).replace(/\s/g, "");
+  const said = (app: ReturnType<typeof render>, line: string) =>
+    waitFor(() => bare(app.lastFrame()!).includes(bare(line)));
+  const count = (app: ReturnType<typeof render>, line: string) => bare(app.lastFrame()!).split(bare(line)).length - 1;
+  // A skill's SKILL.md in the skills folder of the home or project folder `base`, and that file as the look names it.
+  const skillFile = (base: string, name: string) => path.join(base, ".tachikoma", "skills", name, "SKILL.md");
+  const real = (base: string, name: string) =>
+    path.join(realpathSync.native(base), ".tachikoma", "skills", name, "SKILL.md");
+  const put = (file: string, text: string) => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, text);
+  };
+  // The editor: each run saves the next text given, or fails when none is left; the text each run was given is kept.
+  function editor(edits: string[]) {
+    const given: string[] = [];
+    const run: Runner = async (_exe, args) => {
+      const file = /"([^"]*prompt\.md)"/.exec(args.at(-1)!)?.[1] ?? args.at(-1)!;
+      given.push(readFileSync(file, "utf8"));
+      const next = edits.shift();
+      if (next === undefined) return { code: 1, signal: null };
+      writeFileSync(file, next);
+      return { code: 0, signal: null };
+    };
+    return { run, given };
+  }
+  // A window whose home is the test's own, its skills read and listed as cli.tsx reads and lists them, with the draft
+  // given after `/new-skill deploys` and its choices up; `made` puts files in the home first.
+  async function reviewing(drafts: string[], more: {
+    turns?: Turn[]; edits?: string[]; made?: (home: string) => void; mode?: Mode; offers?: boolean; newSkill?: false;
+  } = {}) {
+    const home = tempDir("tachi-review-home-");
+    more.made?.(home);
+    const lead = new ReviewLead(drafts, more.turns);
+    const ed = editor(more.edits ?? []);
+    const m = await mount([], {
+      lead, skills: { home, listed: true }, editorRun: ed.run, ...(more.mode && { mode: more.mode }),
+      ...(more.offers && { offers: true }),
+    });
+    if (more.newSkill !== false) {
+      await type(m.app, "/new-skill deploys");
+      await until(m.app, QUESTION);
+    }
+    return { ...m, lead, home, editor: ed };
+  }
+
+  it("shows the draft with four choices and saves it to the user's skills folder on Enter; the / menu, a typed /name " +
+    "and the next request's list then have it", async () => {
+    const { app, home, ctx, lead } = await reviewing([GOOD], { turns: [reply("hi"), reply("ran it")] });
+    expect(app.lastFrame()).toContain("1. Check the branch.");
+    for (const choice of [USER, PROJECT, EDIT, DROP]) expect(app.lastFrame()).toContain(choice);
+    expect(existsSync(path.join(home, ".tachikoma"))).toBe(false);
+    await press(app, "\r");
+    await said(app, `Saved ${real(home, "deploy-check")}; type /deploy-check to run it.`);
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(GOOD);
+    expect(existsSync(path.join(ctx.root, ".tachikoma"))).toBe(false);
+    await press(app, "/dep");
+    await until(app, "  /deploy-check  Use when deploying\n");
+    await press(app, "\u0015");
+    await type(app, "hello");
+    await until(app, "hi");
+    expect(JSON.stringify(lead.seen[0]!.tools)).toContain("deploy-check");
+    await type(app, "/deploy-check");
+    await until(app, "ran it");
+    expect(JSON.stringify(lead.seen[1]!.messages.at(-1))).toContain("1. Check the branch.");
+  });
+
+  it("saves to the project's skills folder on the host, saying project:name when the name is taken", async () => {
+    const { app, home, ctx } = await reviewing([GOOD], { made: (h) => put(skillFile(h, "deploy-check"), OLD) });
+    await said(app,
+      "deploy-check is taken, so in this project's skills folder it would be listed as project:deploy-check.");
+    await press(app, DOWN, "\r");
+    await said(app, `Saved ${real(ctx.root, "deploy-check")}; type /project:deploy-check to run it.`);
+    expect(readFileSync(skillFile(ctx.root, "deploy-check"), "utf8")).toBe(GOOD);
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(OLD);
+    await press(app, "/proj");
+    await until(app, "/project:deploy-check");
+  });
+
+  // Codex's final review, the user's choice: the note follows the registry's rule, so it is said whenever a project
+  // save is listed as project:name: a personal skill's name in another letter case, or its folder's name, takes it too.
+  it("says project:name for a name a personal skill has in another letter case or as its folder's name", async () => {
+    const other = "---\nname: Deploy-Check\ndescription: Use when deploying\n---\nOld steps.\n";
+    for (const made of [
+      (h: string) => put(skillFile(h, "elsewhere"), other),
+      (h: string) => put(skillFile(h, "deploy-check"), OLD.replace("name: deploy-check", "name: shipping")),
+    ]) {
+      const { app, ctx } = await reviewing([GOOD], { made });
+      await said(app,
+        "deploy-check is taken, so in this project's skills folder it would be listed as project:deploy-check.");
+      await press(app, DOWN, "\r");
+      await said(app, `Saved ${real(ctx.root, "deploy-check")}; type /project:deploy-check to run it.`);
+      app.unmount();
+    }
+  });
+
+  it("hands the draft to the editor and comes back to the choices with the edited text, shown and checked again",
+    async () => {
+      const { app, home, editor: ed } = await reviewing([GOOD], { edits: [NEWER] });
+      await press(app, DOWN, DOWN, "\r");
+      await until(app, "1. Check the tag.");
+      expect(ed.given).toEqual([GOOD]);
+      await until(app, USER);
+      await press(app, "\r");
+      await said(app, `Saved ${real(home, "deploy-check")}`);
+      expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(NEWER);
+    });
+
+  it("takes the save choices away after a broken edit, and gives them back after a good one", async () => {
+    const broken = '---\nname: "deploy-check"\n---\nNo description.';
+    const { app, home } = await reviewing([GOOD], { edits: [broken, NEWER] });
+    await press(app, DOWN, DOWN, "\r");
+    await said(app, 'This draft cannot be saved: its frontmatter has no "description" field.');
+    await until(app, QUESTION);
+    expect(app.lastFrame()).not.toContain(USER);
+    expect(app.lastFrame()).not.toContain(PROJECT);
+    expect(app.lastFrame()).toContain(EDIT);
+    expect(app.lastFrame()).toContain(DROP);
+    await press(app, "\r"); // the edit, now first
+    await until(app, "1. Check the tag.");
+    await until(app, USER);
+    expect(existsSync(path.join(home, ".tachikoma"))).toBe(false);
+  });
+
+  it("says the editor failed and comes back to the choices with the draft as it was", async () => {
+    const { app, home } = await reviewing([GOOD]);
+    await press(app, DOWN, DOWN, "\r");
+    await said(app, `The editor failed (exit code 1). Set VISUAL or EDITOR, or "editor" in ${shownFile()}.`);
+    await until(app, USER);
+    await press(app, "\r");
+    await said(app, `Saved ${real(home, "deploy-check")}`);
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(GOOD);
+  });
+
+  it("drops the draft on Drop it and on Esc, saving nothing, and the next prompt runs", async () => {
+    const { app, home, ctx } = await reviewing([GOOD, GOOD], { turns: [reply("next turn")] });
+    await press(app, DOWN, DOWN, DOWN, "\r");
+    await said(app, DROPPED);
+    await type(app, "/new-skill deploys");
+    await until(app, QUESTION);
+    await press(app, "\u001b");
+    await waitFor(() => count(app, DROPPED) === 2);
+    await type(app, "go");
+    await until(app, "next turn");
+    expect(existsSync(path.join(home, ".tachikoma"))).toBe(false);
+    expect(existsSync(path.join(ctx.root, ".tachikoma"))).toBe(false);
+  });
+
+  it("asks replace or another name for a taken name, naming the file; a replace writes SKILL.md only, and the next " +
+    "typed /name runs the new text", async () => {
+    const { app, home, lead } = await reviewing([GOOD], {
+      turns: [reply("ran it")],
+      made: (h) => {
+        put(skillFile(h, "deploy-check"), OLD);
+        put(path.join(h, ".tachikoma", "skills", "deploy-check", "beside.md"), "beside\n");
+      },
+    });
+    await press(app, "\r");
+    await said(app, `${THERE} ${real(home, "deploy-check")}:`);
+    expect(app.lastFrame()).toContain("Replace it");
+    expect(app.lastFrame()).toContain("Give this one another name");
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(OLD);
+    await press(app, "\r");
+    await said(app, `Saved ${real(home, "deploy-check")}; type /deploy-check to run it.`);
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(GOOD);
+    expect(readFileSync(path.join(home, ".tachikoma", "skills", "deploy-check", "beside.md"), "utf8")).toBe("beside\n");
+    await type(app, "/deploy-check");
+    await until(app, "ran it");
+    const sentNow = JSON.stringify(lead.seen.at(-1)!.messages.at(-1));
+    expect(sentNow).toContain("1. Check the branch.");
+    expect(sentNow).not.toContain("Old steps.");
+  });
+
+  it("gives another name, asking again for one that breaks the rules, and saves under it with the frontmatter's name " +
+    "changed", async () => {
+    const { app, home } = await reviewing([GOOD], { made: (h) => put(skillFile(h, "deploy-check"), OLD) });
+    await press(app, "\r");
+    await said(app, THERE);
+    await press(app, DOWN, "\r");
+    await until(app, "Another name:");
+    await type(app, "Bad--Name");
+    await said(app, 'This draft cannot be saved: its name "Bad--Name" is not 1 to 64 characters');
+    await until(app, "Another name: Bad--Name");
+    await press(app, ..."Bad--Name".split("").map(() => "\u007f"));
+    await waitFor(() => !app.lastFrame()!.includes("Another name: B"));
+    await type(app, "deploy-tag");
+    await said(app, "The draft's name is now deploy-tag.");
+    await said(app, `Saved ${real(home, "deploy-tag")}; type /deploy-tag to run it.`);
+    expect(readFileSync(skillFile(home, "deploy-tag"), "utf8")).toBe(
+      '---\nname: "deploy-tag"\ndescription: "Use when deploying"\n---\n\n1. Check the branch.');
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(OLD);
+  });
+
+  it("says a place that changed while the replace question was up, saves nothing, and asks again", async () => {
+    const { app, home } = await reviewing([GOOD], { made: (h) => put(skillFile(h, "deploy-check"), OLD) });
+    await press(app, "\r");
+    await said(app, THERE);
+    writeFileSync(skillFile(home, "deploy-check"), "edited meanwhile\n");
+    await press(app, "\r");
+    await said(app, `Nothing was saved: ${real(home, "deploy-check")} changed while you were asked.`);
+    await until(app, QUESTION);
+    await until(app, USER);
+    expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe("edited meanwhile\n");
+  });
+
+  it("says an error at the write and at the look, saves nothing, asks again, and goes on", async () => {
+    const { app, home } = await reviewing([GOOD], {
+      turns: [reply("next turn")], made: (h) => put(skillFile(h, "deploy-check"), OLD),
+    });
+    await press(app, "\r");
+    await said(app, THERE);
+    rmSync(path.join(home, ".tachikoma", "skills"), { recursive: true }); // the skills folder gone before the write
+    await press(app, "\r");
+    await said(app, "The skill could not be saved (ENOENT");
+    await until(app, USER);
+    await press(app, "\r"); // the look, now, finds no skills folder where it was at launch
+    await waitFor(() => count(app, "The skill could not be saved (ENOENT") === 2);
+    await until(app, QUESTION);
+    await press(app, "\u001b");
+    await said(app, DROPPED);
+    await type(app, "go");
+    await until(app, "next turn");
+    expect(existsSync(path.join(home, ".tachikoma", "skills"))).toBe(false);
+  });
+
+  it("says why for a link on the way and for a file in the skill folder's place, and asks again", async () => {
+    const elsewhere = tempDir("tachi-review-elsewhere-");
+    const { app, home } = await reviewing([GOOD], {
+      made: (h) => {
+        mkdirSync(path.join(h, ".tachikoma", "skills"), { recursive: true });
+        symlinkSync(elsewhere, path.join(h, ".tachikoma", "skills", "deploy-check"), "junction");
+      },
+    });
+    await press(app, "\r");
+    await said(app, `Nothing was saved: ${real(home, "deploy-check")}, or a folder on the way to it, is a link or ` +
+      "junction, and Tachikoma does not follow links in skills folders.");
+    await until(app, USER);
+    expect(readdirSync(elsewhere)).toEqual([]);
+    const other = await reviewing([GOOD], {
+      made: (h) => put(path.join(h, ".tachikoma", "skills", "deploy-check"), "a file\n"),
+    });
+    await press(other.app, "\r");
+    await said(other.app, `Nothing was saved: something on the way to ${real(other.home, "deploy-check")} is not a ` +
+      "folder, or the file there is not a plain file.");
+    await until(other.app, USER);
+  });
+
+  it.each(["never", "auto"] as const)("still asks in %s mode before saving anything", async (mode) => {
+    const { app, home } = await reviewing([GOOD], { mode });
+    await until(app, USER); // the choices on screen
+    expect(existsSync(path.join(home, ".tachikoma"))).toBe(false);
+    await press(app, "\r");
+    await said(app, `Saved ${real(home, "deploy-check")}`);
+  });
+
+  // Step 25's review: the saved line comes before the skills are read again, and a read that fails says its own line.
+  it("says the saved line before a read of the skills that fails, then that read's error escaped, and goes on",
+    async () => {
+      const { app, home } = await reviewing([GOOD], { turns: [reply("next turn")] });
+      const spy = vi.spyOn(Registry.prototype, "read").mockRejectedValueOnce(new Error("disk gone\u001b[31m"));
+      onTestFinished(() => spy.mockRestore());
+      await press(app, "\r");
+      await said(app, "disk gone\\u001b[31m");
+      const shown = bare(app.lastFrame()!);
+      expect(shown).not.toContain(bare("type /deploy-check"));
+      const saved = shown.indexOf(bare(`Saved ${real(home, "deploy-check")}.`));
+      expect(saved).toBeGreaterThan(-1);
+      expect(shown.indexOf(bare("disk gone\\u001b[31m"))).toBeGreaterThan(saved);
+      expect(app.lastFrame()).not.toContain("disk gone\u001b[31m");
+      expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(GOOD);
+      await type(app, "go");
+      await until(app, "next turn");
+    });
+
+  it("says any other error escaped, and goes on", async () => {
+    const { app } = await reviewing([GOOD], { turns: [reply("next turn")], newSkill: false });
+    // Only the review's check of the draft's name breaks (projectTaken since the fix round after Codex's final review;
+    // lookup before, which the review no longer calls here); the window's own look-up, of a typed command, works.
+    const original = Registry.prototype.projectTaken;
+    const spy = vi.spyOn(Registry.prototype, "projectTaken").mockImplementation(function (this: Registry, n: string) {
+      if (n === "deploy-check") throw new Error("lookup broke\u001b[31m");
+      return original.call(this, n);
+    });
+    onTestFinished(() => spy.mockRestore());
+    await type(app, "/new-skill deploys");
+    await said(app, "lookup broke\\u001b[31m");
+    expect(app.lastFrame()).not.toContain("lookup broke\u001b[31m");
+    expect(app.lastFrame()).not.toContain(QUESTION);
+    await type(app, "go");
+    await until(app, "next turn");
+  });
+
+  // The user's choice at step 25's review ("Show warnings"): a line the read after a save gives that it did not
+  // before is shown grey, as at launch.
+  it("shows the registry's line for a skill saved under a built-in command's name, and the plain saved line",
+    async () => {
+      const named = GOOD.replace('name: "deploy-check"', 'name: "clear"');
+      const { app, home } = await reviewing([named]);
+      await press(app, "\r");
+      const file = real(home, "clear");
+      await said(app, `Saved ${file}.`);
+      const line = `The skill "clear" in ${path.dirname(file)} has the name of the built-in command /clear: typing ` +
+        "/clear in the window runs the command, and the model can still use the skill.";
+      await said(app, line);
+      expect(bare(app.lastFrame()!)).not.toContain(bare("type /clear to run it"));
+      expect(bare(app.lastFrame()!).indexOf(bare(line))).toBeGreaterThan(bare(app.lastFrame()!).indexOf(bare("Saved")));
+      expect(readFileSync(skillFile(home, "clear"), "utf8")).toBe(named);
+    });
+
+  // Step 25's second review (the user's choice): the saved line names /name only when the read lists this very file
+  // under it, so a skill the read skips gets the plain line, then the registry's line saying why.
+  it("says the plain saved line, then the registry's skip line, for a name a folder sorting first already has",
+    async () => {
+      const { app, home } = await reviewing([GOOD], {
+        made: (h) => put(skillFile(h, "aaa"), "---\nname: deploy-check\ndescription: d\n---\nFirst.\n"),
+      });
+      await press(app, "\r");
+      const file = real(home, "deploy-check");
+      await said(app, `Saved ${file}.`);
+      const line = `Skipped the skill in ${path.dirname(file)}: the name "deploy-check" is already used by the skill ` +
+        `in ${path.dirname(real(home, "aaa"))}.`;
+      await said(app, line);
+      const shown = bare(app.lastFrame()!);
+      expect(shown).not.toContain(bare("type /deploy-check"));
+      expect(shown.indexOf(bare(line))).toBeGreaterThan(shown.indexOf(bare(`Saved ${file}.`)));
+      expect(readFileSync(skillFile(home, "deploy-check"), "utf8")).toBe(GOOD);
+    });
+
+  it("reviews the draft an offer's yes asked for", async () => {
+    const { app, home, bus } = await reviewing([GOOD], { offers: true, newSkill: false });
+    const kept = { failed: { name: "read_file", input: {} }, error: "ENOENT", lessons: [] };
+    bus.emit("offer", { reason: "reading the right file", kept, live: () => true });
+    await until(app, "This could be a skill: reading the right file. Draft it? [y/n]");
+    await press(app, "y");
+    await until(app, QUESTION);
+    await press(app, "\r");
+    await said(app, `Saved ${real(home, "deploy-check")}`);
+  });
+
+  // The colours proposed: a save, a drop and a new name grey; what stopped a save red.
+  it("shows each line in its colour", async () => {
+    await inColour(1, async () => {
+      const { app, home } =
+        await reviewing([GOOD, GOOD, GOOD], { made: (h) => put(skillFile(h, "deploy-check"), OLD) });
+      const coloured = (code: string, line: string) => waitFor(() => app.lastFrame()!.includes(`${code}${line}`));
+      const GREY = "\u001b[90m";
+      const RED = "\u001b[31m";
+      await press(app, "\r");
+      await said(app, THERE);
+      writeFileSync(skillFile(home, "deploy-check"), "edited meanwhile\n");
+      await press(app, "\r");
+      await coloured(RED, "Nothing was saved: ");
+      await until(app, USER);
+      await press(app, "\r");
+      await said(app, THERE);
+      await press(app, DOWN, "\r");
+      await until(app, "Another name:");
+      await type(app, "deploy-tag");
+      await coloured(GREY, "The draft's name is now deploy-tag.");
+      await coloured(GREY, "Saved ");
+      await type(app, "/new-skill deploys");
+      await until(app, QUESTION);
+      await press(app, "\u001b");
+      await coloured(GREY, DROPPED);
+      rmSync(path.join(home, ".tachikoma", "skills"), { recursive: true });
+      await type(app, "/new-skill deploys");
+      await until(app, QUESTION);
+      await press(app, "\r");
+      await coloured(RED, "The skill could not be saved (");
     });
   });
 });

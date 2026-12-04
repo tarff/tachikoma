@@ -4,6 +4,7 @@ import type { Prompt } from "@modelcontextprotocol/client";
 import { visible } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
 import type { Servers } from "../mcp/servers.js";
+import { clean } from "../skills/listing.js";
 import { resolveIn } from "../tools/files.js";
 import { EXPORT_WORDS, MEMORY_WORDS, REWIND_WORDS, SESSION_WORDS, SHORTEN_WORDS } from "./app/constants.js";
 
@@ -47,6 +48,12 @@ const COMMANDS: { label: string; run: string; note: string }[] = [
   { label: "/mcp", run: "/mcp", note: "List the MCP servers" }, // release 8c plan, "Lines this plan adds"
   { label: "/memory", run: "/memory", note: MEMORY_WORDS.memoryNote }, // 8d plan, step 28
   { label: "/lesson <text>", run: "/lesson", note: MEMORY_WORDS.lessonNote },
+  // Release 10 plan, step 23.
+  {
+    label: "/new-skill [words]",
+    run: "/new-skill",
+    note: "Draft a skill from this conversation, or from what you say it should cover",
+  },
   { label: "/errors", run: "/errors", note: "Summarise the error log" },
   { label: "/screen", run: "/screen", note: "Switch between full screen and classic" },
   { label: "/settings", run: "/settings", note: "Open the settings file in your editor" },
@@ -88,16 +95,43 @@ export function offers(servers: Pick<Servers, "list" | "server"> | undefined): O
   return { resources: once(o.resources, (r) => r.key), prompts: once(o.prompts, (p) => p.command) };
 }
 
+// A skill's text's first line, cleaned as the model's list cleans it (skills/listing.ts).
+const firstLine = (text: string) => clean(text.split(/\r?\n/)[0]!);
+
 // A slash at the start of the prompt and the word after it, with the cursor at the end: commands
 // count only there, so "/tmp is full" is a message. The MCP servers' prompts follow Tachikoma's commands, each with the
 // first line of its description, escaped, as the label is (Menu.tsx); `prompts` is called only when the text opens the
-// menu, as building the offers reads every server's lists.
-export function commandMenu(text: string, cursor: number, prompts: () => Offers["prompts"] = () => []): Menu | null {
+// menu, as building the offers reads every server's lists. The skills the user may type come between the two, each as
+// the built-ins are: `/name` and the first line of its argument-hint, if any, as its label; the first line of its
+// description as its note, cleaned as the model's list cleans it, then escaped (release 10 plan, step 15 and its
+// review). `find`: the registry's lookup of a typed spelling (Registry.find); a server's prompt whose command it gives
+// a skill listed here for is left out, as typing it runs the skill (queue.ts, typable; Q4 (a); Codex's second final
+// review).
+export function commandMenu(
+  text: string,
+  cursor: number,
+  prompts: () => Offers["prompts"] = () => [],
+  skills: () => { name: string; description: string; hint?: string }[] = () => [],
+  find: (spelling: string) => { name: string } | undefined = () => undefined,
+): Menu | null {
   if (cursor !== text.length || !/^\/\S*$/.test(text)) return null;
   const typed = text.toLowerCase();
   const entries: Entry[] = COMMANDS.filter((c) => c.run.startsWith(typed)).map((c) => ({ label: c.label, note: c.note, fill: `${c.run.split(" ")[0]} `, run: c.run }));
+  const listed = skills();
+  const taken = (command: string) => {
+    const s = find(command.slice(1));
+    return s !== undefined && listed.some((l) => l.name === s.name);
+  };
+  for (const s of listed) {
+    const command = `/${s.name}`;
+    if (!command.toLowerCase().startsWith(typed)) continue;
+    const hint = s.hint === undefined ? "" : firstLine(s.hint);
+    const note = visible(firstLine(s.description));
+    const label = hint ? `${command} ${hint}` : command;
+    entries.push({ label, ...(note && { note }), fill: `${command} `, run: command });
+  }
   for (const p of prompts()) {
-    if (!p.command.toLowerCase().startsWith(typed)) continue;
+    if (!p.command.toLowerCase().startsWith(typed) || taken(p.command)) continue;
     const note = p.prompt.description?.split(/\r?\n/)[0];
     entries.push({ label: p.command, ...(note && { note: visible(note) }), fill: `${p.command} `, run: p.command });
   }

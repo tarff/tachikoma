@@ -4,7 +4,9 @@ import { describe, expect, it, onTestFinished } from "vitest";
 import { Bus } from "../../src/core/bus.js";
 import { PermissionGate } from "../../src/core/permissions.js";
 import { Tasks } from "../../src/core/tasks.js";
-import { errorOf, fromClaude, outputFrom, pathsFor, responseOf, toClaude } from "../../src/hooks/tools.js";
+import {
+  errorOf, fromClaude, outputFrom, pathsFor, responseOf, tachikomaName, toClaude,
+} from "../../src/hooks/tools.js";
 import { shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { writeFileTool } from "../../src/tools/files.js";
@@ -39,6 +41,8 @@ const CASES: [string, Record<string, unknown>, string, Record<string, unknown>][
   ["memory_search", { query: "lock file", scope: "all" }, "memory_search", { query: "lock file", scope: "all" }],
   ["memory_save", { text: "a note" }, "memory_save", { text: "a note" }],
   ["record_lesson", { lesson: "a lesson" }, "record_lesson", { lesson: "a lesson" }],
+  // Release 10 plan, step 9: Claude Code's Skill tool, its input `skill` and `args`.
+  ["skill", { skill: "deploy", args: "staging v2" }, "Skill", { skill: "deploy", args: "staging v2" }],
 ];
 
 describe("toClaude and fromClaude: every tool both ways", () => {
@@ -46,6 +50,17 @@ describe("toClaude and fromClaude: every tool both ways", () => {
     const call = toClaude({ name, input }, HOST);
     expect(call).toEqual({ tool_name: claude, tool_input: sent });
     expect(fromClaude(name, call.tool_input, HOST)).toEqual({ input });
+  });
+
+  // Release 10 plan, steps 9 and 11: `skill` is required and `args` is not; the skill tool's Claude Code name finds it.
+  it("takes Skill's skill as required and its args as optional, and turns the name Skill into skill", () => {
+    expect(toClaude({ name: "skill", input: { skill: "deploy" } }, HOST))
+      .toEqual({ tool_name: "Skill", tool_input: { skill: "deploy" } });
+    expect(fromClaude("skill", { skill: "deploy" }, HOST)).toEqual({ input: { skill: "deploy" } });
+    expect(fromClaude("skill", { args: "staging" }, HOST)).toEqual({ problem: '"updatedInput" has no "skill"' });
+    expect(fromClaude("skill", { skill: "deploy", args: 2 }, HOST))
+      .toEqual({ problem: '"args" must be text in quotes' });
+    expect(tachikomaName("Skill")).toBe("skill");
   });
 
   it("leaves out the optional fields the model left out", () => {

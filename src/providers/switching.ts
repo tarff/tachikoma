@@ -4,7 +4,8 @@ import { parseLead } from "./registry.js";
 // What a lead switch is described by, written once for PreModelSwitch and PostModelSwitch alike (release 8e plan, step
 // 12; design, "Switching the lead model"; Q20). Plain functions, handed what they need: none reads the window's state.
 
-export type SwitchSource = "command" | "picker" | "resume";
+// "skill": a skill's model for its turn, a value of Tachikoma's own (release 10 plan, step 16; the checks' answer 2).
+export type SwitchSource = "command" | "picker" | "resume" | "skill";
 // When the lead's last conversation request got its reply, and which lead that was (Session.lastReply).
 export interface LastReply {
   lead: string;
@@ -26,7 +27,8 @@ export function canonicalName(id: string): string | undefined {
 }
 
 // The fields both switch events are sent, from the provider ids of the lead before and after. `requested`: the words
-// typed or the settings file's value, null for a pick from the list and for "resume" whatever is handed in.
+// typed or the settings file's value, a skill's `model` as written (release 10 plan, step 16's review), null for a pick
+// from the list and for "resume" whatever is handed in.
 // `contextTokens`: the status line's context number, handed in by the caller (Q10); null when the caller has none, as
 // after a cut for /lead with no tokens-per-character rate yet (release 8e plan, step 14's review). Warm when the lead
 // before is an `anthropic` model whose own last conversation request got its reply under 5 minutes ago (Q11). The cache
@@ -48,7 +50,7 @@ export function switchFields(s: {
   return {
     from_model: modelName(s.from),
     to_model: modelName(s.to),
-    requested_model: s.source === "command" ? s.requested : null,
+    requested_model: s.source === "command" || s.source === "skill" ? s.requested : null,
     source: s.source,
     context_tokens: s.contextTokens,
     prompt_cache_warm: parseLead(s.from).kind === "anthropic" && last?.lead === s.from && ago >= 0 && ago < WARM_MS,

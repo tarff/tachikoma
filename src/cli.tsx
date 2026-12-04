@@ -35,6 +35,7 @@ import {
   MAX_TASKS,
   mcpLines,
   networkLine,
+  NEW_SKILL_IN_PRINT,
   newSaved,
   openSaved,
   placeOf,
@@ -55,6 +56,7 @@ import {
   tidyOpened,
   tilde,
   turnAnswer,
+  typedInPrint,
   waitForBackground,
   WindowSessions,
 } from "./clilib.js";
@@ -69,6 +71,7 @@ import { localDate } from "./core/setup.js";
 import { Stats } from "./core/stats.js";
 import { Tasks } from "./core/tasks.js";
 import { errorText, type Message, type Provider, type Setup } from "./core/types.js";
+import { gitBash } from "./exec/env.js";
 import { LocalExecutor, LocalWorkspace, shellFor } from "./exec/local.js";
 import { Hooks } from "./hooks/hooks.js";
 import { pathsFor } from "./hooks/tools.js";
@@ -96,13 +99,16 @@ import { judgeOf } from "./safety/judge.js";
 import { NO_RULES } from "./safety/rules.js";
 import { shellOf } from "./safety/split.js";
 import { hooksOf, loadSettings, SETTINGS, shownFile } from "./settings.js";
-import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "./tools/commands.js";
+import { Registry } from "./skills/registry.js";
+import { sessionStart } from "./skills/start.js";
+import { DEFAULT_TIMEOUT, HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "./tools/commands.js";
 import { delegateTool } from "./tools/delegate.js";
 import { editFileTool } from "./tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS } from "./tools/index.js";
 import { memoryTools } from "./tools/memory.js";
+import { skillTool } from "./tools/skill.js";
 import { todoTool } from "./tools/todo.js";
-import { MEMORY_WORDS, NOT_GONE } from "./tui/app/constants.js";
+import { MEMORY_WORDS, NAMES, NOT_GONE } from "./tui/app/constants.js";
 import { Clipboard, runTool, systemTool } from "./tui/clipboard.js";
 import { asBlock } from "./tui/describe.js";
 import { historyFile } from "./tui/history.js";
@@ -794,10 +800,55 @@ const tasks = new Tasks({
 // bash, whatever the host. The shell tool keeps its place after edit_file, so the order the model sees is as before,
 // shell_output and stop_task just after it (background commands plan, Tasks 5 and 6).
 const commandTools = shellTools(tasks, { shell: box ? "bash" : shellFor().name, headless: !interactive });
+// The one registry of skills, made once at the launch with the real home and the host's project folder (release 10
+// plan, steps 5 and 12), and the lead's `skill` tool over it: a skill's commands are asked about through the session's
+// own gate and run where the shell tool runs, and the tools its `disallowed-tools` take away go for the rest of the
+// turn.
+const registry = await Registry.open({ home: os.homedir(), root, commands: NAMES });
+const skill = skillTool({
+  registry,
+  uses: new Map(),
+  active: new Set(),
+  context: () => ({
+    sessionId: session.id,
+    projectDir: where.root,
+    // The model running the turn's effort: a typed skill's model's during its turn, so a skill the model starts then
+    // gets it too; a typed skill's own model is chosen after this, and fills in its own (skills/invoke.ts).
+    effort: session.leading.effort ?? "",
+    gate,
+    hooks,
+    executor,
+    cwd: where.root,
+    where: box ? "box" : "host",
+    timeout: DEFAULT_TIMEOUT,
+    // A typed skill's model for its turn (release 10 plan, step 16): the lead now, made as /lead makes one, and the
+    // status line's context number for PreModelSwitch, as /lead sends it (step 16's review).
+    models: {
+      lead: session.lead, lastReply: session.lastReply, make: makeProvider, contextTokens: stats.context,
+      effortNow: () => session.effortNow,
+    },
+    // A fork skill's subagent, always waited for with -p (step 17), and the window's question before its model of
+    // another provider when the model calls it; none with -p, where nobody can answer.
+    fork: { tasks, wait: !interactive },
+    ...(interactive && { ask: (question: string) => ask(question, undefined, undefined, true) }),
+  }),
+  takeAway: (names) => session.takeAway(names),
+  note: (line) => bus.emit("note", line),
+});
+// The using-superpowers text the lead is given at a launch, /clear and after a shortening (release 10 plan, step 20),
+// none with the `superpowers` setting false, read at the launch (Q13 (a)); the Git Bash line only outside the box.
+const superpowers = sessionStart({
+  superpowers: loaded.settings.superpowers,
+  registry,
+  platform: process.platform,
+  where: box ? "box" : "host",
+  gitBash,
+});
 const tools = [
   ...TOOLS.flatMap((t) => (t === editFileTool ? [t, ...commandTools] : [t])),
   todoTool((items) => bus.emit("todo", items)),
   delegateTool(tasks, { headless: !interactive }),
+  skill,
   ...(remembering ? [remembering.search, remembering.save, remembering.lesson] : []), // last, on at the launch (Q1)
 ];
 // The session's transcript (release 8a plan, Task 6): a new one's start line, with -p marked so, or the saved session
@@ -872,6 +923,8 @@ const { session, pictures } = leadSession({
   ),
   ctx: { root: where.root, executor, workspace, gate },
   bus,
+  skills: skill, // the skill tool's list, taken for each request (release 10 plan, step 12)
+  ...(superpowers && { superpowers }), // the using-superpowers text (step 20)
   inbox: () => [...windowSessions.lost(), ...tasks.take()],
   ask: (...a) => ask(...a), // read at each call, as the gate's: the App binds its own once it starts
   tasks,
@@ -886,6 +939,8 @@ const { session, pictures } = leadSession({
   setup: { now: setupNow, today: () => localDate(), root, platform: process.platform },
   // A rewind's two reads of the session's file, the window's alone, as only the window rewinds (release 9 plan, step 5).
   ...(interactive && { rewinding: windowSessions }),
+  // The offer of a skill at a turn's end, the window's alone, as -p has no one to ask (release 10 plan, step 22b).
+  ...(interactive && { offers: true }),
   // The lead's file copies, and the place marked on each typed prompt's line (release 9 plan, step 12).
   ...(checkpoints && { checkpoints, copies: checkpoints.place }),
   ...(leftovers && { leftovers }), // the interrupted restore's clean-up, which Restore code waits for (step 15's review)
@@ -921,7 +976,8 @@ if (parsed.print !== undefined) {
   if (parsed.json) {
     // A hook's grey lines too, each a line of its own (release 8b plan, Task 8; the user's choice, 2026-11-09), and the MCP
     // ones (release 8c plan, choice 26).
-    for (const event of ["message", "usage", "error", "lead", "hook-note", "mcp-note"] as const) {
+    // The window's grey notes too, a skill's lines among them (release 10 plan, step 18).
+    for (const event of ["message", "usage", "error", "lead", "hook-note", "mcp-note", "note"] as const) {
       bus.on(event, (data: unknown) => console.log(jsonLine(event, data)));
     }
   } else {
@@ -939,12 +995,16 @@ if (parsed.print !== undefined) {
     bus.on("hook-note", (line) => console.error(`note: ${visible(line, { tabs: true })}`));
     // An MCP grey line so too (choice 26); a failure is `mcp: <line>`, as every other kind's (above).
     bus.on("mcp-note", (line) => console.error(`note: ${visible(line, { tabs: true })}`));
+    // The window's grey notes so too: a skill's lines, the skills list's over its budget (release 10 plan, step 18).
+    bus.on("note", (line) => console.error(`note: ${visible(line, { tabs: true })}`));
   }
   // Started once the listeners are on, before the prompt is sent, which waits for them (choice 25). Memory too, in the
   // background, which the prompt never waits for (Q9).
   servers.startAll();
   memory.start();
   for (const line of mcpLines(servers, { print: true })) bus.emit("mcp-note", line);
+  // The skills skipped or warned of at load, grey, as the window says them at its launch (release 10 plan, step 18).
+  for (const line of registry.lines) console.error(gray(line));
   // Loaded once the error listeners are on, so a start line or mend that failed is said now, not at the first write.
   for (const line of said) console.error(gray(line.text));
   opened.shown(); // before the load, which says a write that failed (release 9 plan, step 15)
@@ -980,7 +1040,21 @@ if (parsed.print !== undefined) {
     if (note) console.error(note);
   };
   const before = session.messages.at(-1);
-  const first = await session.send(parsed.print, stop.signal);
+  // -p's first word (release 10 plan, step 18; Q3 (a)): `/new-skill` is refused with its line and fails the run. A
+  // skill the user may type runs through the window's path with no way to ask: a model of another provider stays
+  // unasked (skills/models.ts), and a command the gate would ask about reaches the launch's ask, which declines it. A
+  // skill that did not run says its one line, as the window does, and the run fails, as at a blocked prompt. A skill's
+  // typed line is the text trimmed, as the window's is; any other text goes as it is.
+  const typed = typedInPrint(parsed.print, (spelling) => registry.find(spelling));
+  if (typed === "new-skill") {
+    console.error(NEW_SKILL_IN_PRINT);
+    failed = true;
+  }
+  const typedSkill = typed && typed !== "new-skill" ? skill.typed(typed.skill, typed.args) : undefined;
+  const text = typed && typed !== "new-skill" ? typed.line : parsed.print;
+  const first =
+    typed === "new-skill" ? undefined : await session.send(text, stop.signal, undefined, undefined, typedSkill);
+  if (first && "unexpanded" in first) console.error(prose(first.unexpanded));
   printAnswer(before);
   // Then the wait while background commands run, a turn for each ending, unless the first turn ended the run; either way
   // what is left stops as the window's close stops it (background commands design, "With -p"; plan, choices 25 and 29).
@@ -1121,8 +1195,12 @@ if (parsed.print !== undefined) {
       // tool rows folded as they were live (release 8c plan, Task 15), with the live lines' marks (TUI design pass, Task 3).
       intro: [
         ...startLines,
-        // Memory's line without uv after the sandbox's (8d plan, step 27).
-        ...[instructionsLine(instructions, os.homedir()), ...(box?.lines ?? []), ...(noUv ? [noUv] : [])].flatMap(
+        // Memory's line without uv after the sandbox's (8d plan, step 27), then the skills skipped or warned of at load
+        // (release 10 plan, step 12's review).
+        ...[
+          instructionsLine(instructions, os.homedir()), ...(box?.lines ?? []), ...(noUv ? [noUv] : []),
+          ...registry.lines,
+        ].flatMap(
           (text) => (text === null ? [] : [{ text, color: "muted" as const }]),
         ),
         ...conversationLines(opened.conversation.messages, { asked: new Set(opened.conversation.asked), shell, names: mcpNames(servers), palette: colours, root: workspace.root }, width),
@@ -1158,6 +1236,17 @@ if (parsed.print !== undefined) {
       hooks,
       mcp: { servers, project: projectServers },
       shell,
+      // The skills for the `/` menu and a typed `/name args`, run through the skill tool's shared path (release 10
+      // plan, step 15); and for a draft's save, the folders kept at launch and the read of the three places after it
+      // (step 25).
+      skills: {
+        find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed,
+        lookup: (n) => registry.lookup(n), kept: registry.kept, read: () => registry.read(),
+        projectTaken: (n) => registry.projectTaken(n),
+        get lines() {
+          return registry.lines; // the last read's, which each read replaces
+        },
+      },
       // Memory's closing as the window is left (8d plan, step 27; Q16): the lesson requests cancelled, the saver's
       // last chance, then the hub left.
       ...(saveLast ? { closeMemory: () => memory.close({ lessons: "cancel", save: saveLast }) } : {}),

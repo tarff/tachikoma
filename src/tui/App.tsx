@@ -20,7 +20,10 @@ import type { UserRules } from "../safety/rules.js";
 import type { Shell } from "../safety/split.js";
 import { SETTINGS, type Settings, shownFile } from "../settings.js";
 import { watchSettings } from "../settingsWatch.js";
+import type { Offer as SkillOffer } from "../skills/offer.js";
+import type { Registry } from "../skills/registry.js";
 import { noted } from "../tools/files.js";
+import type { SkillTool } from "../tools/skill.js";
 import type { TodoItem } from "../tools/todo.js";
 import { characters, contextsOf, FROM, gray, isFile, type OpenForm, type Question, REWIND_WORDS, SHORTEN_WORDS, STOPPING, visualSelection } from "./app/constants.js";
 import { handover } from "./app/handover.js";
@@ -31,6 +34,7 @@ import { output } from "./app/output.js";
 import { pictureReads } from "./app/pictureReads.js";
 import { promptKeys } from "./app/promptKeys.js";
 import { queue } from "./app/queue.js";
+import { review } from "./app/review.js";
 import { rewind } from "./app/rewind.js";
 import { useAppState } from "./app/state.js";
 import { type Bindings, keyText } from "./bindings.js";
@@ -38,6 +42,7 @@ import { type Clipboard, imagePaths } from "./clipboard.js";
 import { Conversation, Linked, Printed } from "./Conversation.js";
 import { describe, fileShown, gapAfter, type Line, notice as noticeLine, previewStyles, screen as escaped, target } from "./describe.js";
 import { DetailView, keyRow, searchFor } from "./DetailView.js";
+import type { Runner } from "./external.js";
 import { Field } from "./Field.js";
 import { History } from "./history.js";
 import type { Mouse } from "./input.js";
@@ -178,6 +183,16 @@ export interface AppProps {
   // The shell the shell tool runs in (split.ts, shellOf), by which its commands' rows fold (release 8c plan, Task 15); the
   // host's when not given.
   shell?: Shell;
+  // The skills (cli.tsx), for the `/` menu and a typed `/name args` (release 10 plan, step 15): the registry's look-up
+  // of a typed name and menu, and the skill tool's run of a typed skill; without them, as in most tests, none can be
+  // typed. A draft's save (step 25) takes the skills folders kept at launch, the exact look-up of a name, the read of
+  // the three places again after it, and the lines the last read gave; without them a draft can only be edited or
+  // dropped.
+  skills?: Pick<Registry, "find" | "menu" | "lookup" | "kept" | "read" | "lines" | "projectTaken"> &
+    Pick<SkillTool, "typed">;
+  // The editor's start for a draft's edit (external.ts, Runner; release 10 plan, step 25): a test's stand-in, so none
+  // starts a real editor; the system's when not given.
+  editorRun?: Runner;
 }
 
 type OutputArea = ReturnType<typeof output>;
@@ -189,6 +204,7 @@ type KeyRoutingArea = ReturnType<typeof keyRouting>;
 type MouseArea = ReturnType<typeof mouse>;
 type PromptKeysArea = ReturnType<typeof promptKeys>;
 type RewindArea = ReturnType<typeof rewind>;
+type ReviewArea = ReturnType<typeof review>;
 // The type of `fns` (App, below), made from each area's own functions. An interface, not a type alias: every area's
 // `fns` names it, and with an alias the type checker would need the areas' types to work out this one, and this one
 // to work out theirs (TS2456).
@@ -209,6 +225,7 @@ export interface Fns {
   printOut: HandoverArea["printOut"]; reader: HandoverArea["reader"]; comeBack: HandoverArea["comeBack"];
   switchScreen: HandoverArea["switchScreen"]; away: HandoverArea["away"]; editorFailed: HandoverArea["editorFailed"];
   externalEditor: HandoverArea["externalEditor"]; openFile: HandoverArea["openFile"];
+  editDraft: HandoverArea["editDraft"];
   onSettings: LiveEditsArea["onSettings"]; onKeys: LiveEditsArea["onKeys"]; applyEntry: LiveEditsArea["applyEntry"];
   fileLead: LiveEditsArea["fileLead"]; setVim: LiveEditsArea["setVim"];
   route: KeyRoutingArea["route"]; lookUp: KeyRoutingArea["lookUp"]; chordKeys: KeyRoutingArea["chordKeys"];
@@ -228,6 +245,7 @@ export interface Fns {
   shown: PromptKeysArea["shown"]; endSearch: PromptKeysArea["endSearch"]; searchKey: PromptKeysArea["searchKey"];
   rewindOpen: RewindArea["rewindOpen"]; rewindOffer: RewindArea["rewindOffer"]; rewindPick: RewindArea["rewindPick"];
   rewindEnd: RewindArea["rewindEnd"];
+  reviewDraft: ReviewArea["reviewDraft"];
 }
 
 export function App(props: AppProps) {
@@ -246,13 +264,15 @@ export function App(props: AppProps) {
     mouse(ui, fns),
     promptKeys(ui, fns),
     rewind(ui, fns),
+    review(ui, fns),
   );
   // Its warning a notice, as the start-up's are (TUI design pass, Task 3's review).
   ui.history.current ??= new History(ui.historyFile, (line) => fns.say(noticeLine({ text: line, color: "accent" }, ui.palette)));
 
   useEffect(() => {
     // The window's question (permissions.ts, Ask); `page`, the open form a server's page request asks for, which only the
-    // forms' visit below gives (release 8e plan, step 17).
+    // forms' visit below gives (release 8e plan, step 17), and `withdrawn`, that request's own stop (release 10 plan,
+    // step 26).
     const ask = (
       text: string,
       detail?: string,
@@ -262,15 +282,18 @@ export function App(props: AppProps) {
       note?: string,
       oneRow?: boolean,
       tool?: string,
+      uncalled?: boolean,
       page?: OpenForm,
+      withdrawn?: AbortSignal,
     ): Promise<boolean> => {
       // A tool still finishing after Ctrl-C must not ask about a turn the user has stopped, nor a
       // stopped subagent about anything.
       const signal = owner ? owner.signal : ui.abort.current?.signal;
-      if (signal?.aborted) return Promise.resolve(false);
+      if (signal?.aborted || withdrawn?.aborted) return Promise.resolve(false);
       // The lead's own question comes from its call running now, the last to start: delegate's calls, which ask only
-      // through their subagents, start before the rest (session.ts; release 7 plan, choice 66).
-      const asking = owner || plain ? undefined : ui.calls.current.at(-1);
+      // through their subagents, start before the rest (session.ts; release 7 plan, choice 66). A skill's command
+      // line's belongs to no call (`uncalled`; Codex's fourth final review, the user's choice).
+      const asking = owner || plain || uncalled ? undefined : ui.calls.current.at(-1);
       const call = asking && !asking.outcome ? asking.id : undefined;
       // A question ends the open run of quiet calls before anything of its own is said, the asked call taken out of it for
       // a row of its own (release 8c plan, choice 65).
@@ -309,6 +332,8 @@ export function App(props: AppProps) {
         // When its owner stops (Esc or Ctrl-C for the lead's turn, /tasks stop, a failure), the
         // question goes from the line, on screen or not, answered as cancelled.
         const cancel = () => q.answer(false, plain ? "cancelled" : "This was cancelled.");
+        // A server's page request it withdraws goes the same way, saying nothing here: the forms code says so.
+        const withdraw = () => q.answer(false, "");
         // A subagent's plain question, only an MCP server's visit request (release 8c plan, Task 12's re-check), names the
         // subagent itself, its id first, so it is not named again here; its owner still stops and cancels it.
         const named = owner && !plain;
@@ -331,6 +356,7 @@ export function App(props: AppProps) {
             if (!open) return;
             open = false;
             signal?.removeEventListener("abort", cancel);
+            withdrawn?.removeEventListener("abort", withdraw);
             const typedAt = ui.questions.current[0] === q && ui.asked.current;
             ui.questions.current = ui.questions.current.filter((x) => x !== q);
             // As at the opening (below): a chord half typed at the question on screen, which one cancelled can leave,
@@ -348,8 +374,8 @@ export function App(props: AppProps) {
             // result row is left out under its tool line, as this line says it, and is otherwise the answer alone, so the
             // results keep their places in call order (choice 67); the model is still told its full message. A plain
             // question keeps its own record.
-            if (q.plain) latest.current.say({ text: `${q.short ?? q.text}: ${how}`, color: "muted" });
-            else {
+            if (q.plain && how) latest.current.say({ text: `${q.short ?? q.text}: ${how}`, color: "muted" });
+            else if (!q.plain) {
               const said = [how, ...q.warnings].join(" ");
               const under = q.call !== undefined && ui.toolLine.current === q.call;
               if (!ok && q.call !== undefined) ui.answered.current.set(q.call, under ? null : how);
@@ -361,6 +387,7 @@ export function App(props: AppProps) {
           },
         };
         signal?.addEventListener("abort", cancel, { once: true });
+        withdrawn?.addEventListener("abort", withdraw, { once: true });
         // A question closes the detail view: y and n answer it, and n is "next match" there (release 5 design, "The detail
         // view"). Closed here, before it is drawn, so its first drawing places the conversation's view (release 5 plan,
         // Task 11).
@@ -497,6 +524,12 @@ export function App(props: AppProps) {
     // Long-term memory's changes redraw the status line's marker (8d plan, step 28).
     const onMemory = () => ui.rerender((n) => n + 1);
     ui.bus.on("memory", onMemory);
+    // An offer of a skill waits until the window is free, then is asked (release 10 plan, step 22b; queue.ts, next).
+    const onOffer = (o: SkillOffer) => {
+      ui.offers.current.push(o);
+      latest.current.next();
+    };
+    ui.bus.on("offer", onOffer);
     // A server's forms (release 8c plan, Task 12; choice 29): each field asked in the prompt's place, as the detail view
     // closes and a printed-out view comes back for a question; a stop of the form's signal takes it away. A visit request
     // is the window's own yes or no. The form open, its server's and its kind, is kept for Notification's wait, and its
@@ -521,7 +554,11 @@ export function App(props: AppProps) {
           ui.setForm({ id, field, ...(given !== undefined && { given }), done });
           void latest.current.comeBack();
         }),
-      visit: (question, owner) => ask(question, undefined, owner, true, undefined, undefined, undefined, undefined, ui.formOpen.current ?? undefined),
+      visit: (question, owner, signal) => {
+        const page = ui.formOpen.current ?? undefined;
+        return ask(
+          question, undefined, owner, true, undefined, undefined, undefined, undefined, undefined, page, signal);
+      },
       opened: (server, kind) => {
         const open: OpenForm = { server, kind, closed: false };
         ui.formOpen.current = open;
@@ -602,6 +639,7 @@ export function App(props: AppProps) {
       ui.bus.off("hook-status", onHookStatus);
       ui.bus.off("mcp-note", onMcpNote);
       ui.bus.off("memory", onMemory);
+      ui.bus.off("offer", onOffer);
       unbindForms?.();
       // However the screen closes, /exit or Ctrl-C or Ctrl-D twice, no subagent goes on spending; nor does a turn, which
       // Ink ending on a drawing error would leave with nothing on screen. Commands stop unrecorded, so a resume reports
