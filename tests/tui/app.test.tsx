@@ -19066,9 +19066,10 @@ describe("App's review of a draft", { timeout: 30_000 }, () => {
 
   it("says any other error escaped, and goes on", async () => {
     const { app } = await reviewing([GOOD], { turns: [reply("next turn")], newSkill: false });
-    // Only the review's look-up of the draft's name breaks; the window's own, of a typed command, works.
-    const original = Registry.prototype.lookup;
-    const spy = vi.spyOn(Registry.prototype, "lookup").mockImplementation(function (this: Registry, n: string) {
+    // Only the review's check of the draft's name breaks (projectTaken since the fix round after Codex's final review;
+    // lookup before, which the review no longer calls here); the window's own look-up, of a typed command, works.
+    const original = Registry.prototype.projectTaken;
+    const spy = vi.spyOn(Registry.prototype, "projectTaken").mockImplementation(function (this: Registry, n: string) {
       if (n === "deploy-check") throw new Error("lookup broke\u001b[31m");
       return original.call(this, n);
     });

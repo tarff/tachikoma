@@ -211,7 +211,11 @@ describe("the packed program", () => {
       const folder = path.join(realpathSync.native(UNPACKED), "package", "skills", "tachikoma", "engineering-rules");
       expect(typed.startsWith(`/engineering-rules\nBase directory for this skill: ${folder}\n\n`), typed).toBe(true);
       const skill = readFileSync(path.join(SKILLS, "tachikoma", "engineering-rules", "SKILL.md"), "utf8");
-      expect(typed).toContain(blankEnds(skill.slice(skill.indexOf("\n---\n", 3) + "\n---\n".length)));
+      // The frontmatter's closing line, its line breaks CRLF in a Windows checkout (core.autocrlf), LF elsewhere.
+      const close = /\r?\n---\r?\n/g;
+      close.lastIndex = 3;
+      const after = close.exec(skill)!;
+      expect(typed).toContain(blankEnds(skill.slice(after.index + after[0].length)));
 
       // The skill tool's answer: the supporting file, as the repo holds it.
       const answer = sent[1]!.messages.find((m) => m.role === "tool")!.content;
