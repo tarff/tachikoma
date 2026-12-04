@@ -299,6 +299,10 @@ describe("the gate's dangerous commands and protected writes", () => {
     await lead.for(owner).fresh().require(run("echo hi"));
     await lead.noting(() => {}, "Skill").require(run("echo hi"));
     expect(seen).toEqual([[true, undefined, 1], [true, "t1", 0], [undefined, undefined, 0]]);
+    // A call's wrapper (noting) passes it on too (the final reviewer's re-check of round 5): here under a subagent's
+    // gate made from a call's.
+    await lead.noting(() => {}, "Skill").for(owner).fresh().require(run("echo hi"));
+    expect(seen[3]).toEqual([true, "t1", 0]);
   });
 
   it("asks with no red lines for a command the check passes", async () => {

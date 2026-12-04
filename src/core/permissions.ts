@@ -311,9 +311,9 @@ export class PermissionGate {
   // otherwise this gate (release 8c plan, Task 15). Not in -p, where the ask only reports a refusal and nobody is asked.
   // Each of its questions carries `tool`, the call's tool's name as hooks see it (Ask; release 8e plan, step 17).
   noting(asked: () => void, tool?: string): PermissionGate {
-    const ask: Ask = (summary, detail, owner, plain, warnings, note, oneRow) => {
+    const ask: Ask = (summary, detail, owner, plain, warnings, note, oneRow, _tool, uncalled) => {
       if (!this.options.headless) asked();
-      return this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool);
+      return this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool, uncalled);
     };
     const gate = new PermissionGate(this.#mode, ask, this.refusal, this.options);
     gate.#parent = this.#parent ?? this;

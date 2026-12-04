@@ -206,6 +206,20 @@ describe("expand", () => {
     expect([await expand(t.e), t.log]).toEqual([{ text: open, notes: [] }, []]);
   });
 
+  // The final reviewer's re-check of round 5, the user's choice: a quoted fence closes only on a line with as many >
+  // as its opener; an unquoted line, or one at another depth, does not close it, so it lasts to the end of the text.
+  it("closes a quoted fence only at a line with as many > as its opener", async () => {
+    const bodies = ["> ```\n> !`echo quoted`\n```\n!`echo after`\n", "> > ~~~\n> ~~~\n> > > ~~~\n!`echo after`\n"];
+    for (const body of bodies) {
+      const s = setup(body, { mode: "never" });
+      expect([await expand(s.e), s.log], body).toEqual([{ text: body, notes: [] }, []]);
+    }
+    const closed = "> > ~~~\n> > !`echo x`\n>> ~~~\nThen !`first`\n";
+    const t = setup(closed, { mode: "never" });
+    expect(await expand(t.e)).toEqual({ text: closed.replace("!`first`", "out of first"), notes: [] });
+    expect(t.log).toEqual(["hook first", "run first"]);
+  });
+
   it("fills the arguments into the text and each command apart, and asks about the command as it will " +
     "run", async () => {
     const s = setup("Fix $0:\n!`grep -n $0 src`", { more: { args: "bug" } });
