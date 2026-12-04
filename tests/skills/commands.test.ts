@@ -192,6 +192,20 @@ describe("expand", () => {
     expect(s.log.filter((l) => l.startsWith("run "))).toEqual(["run first", "run echo two"]);
   });
 
+  // Codex's fourth final review, the user's choice: a fence after one or more > of a quote, nested too, is code, its
+  // closer read the same way; one never closed lasts to the end of the text, past the end of the quote.
+  it("takes a fence in a quote, nested or not, as code, running nothing in it, even in never " +
+    "mode", async () => {
+    const quoted = "> ~~~\n> !`echo tilde`\n> ~~~\n> > ```\n> > !`echo nested`\n>>```\n" +
+      ">\t~~~~\n> !`echo tab`\n> ~~~~\n";
+    const s = setup(`${quoted}Then !\`first\`\n`, { mode: "never" });
+    expect(await expand(s.e)).toEqual({ text: `${quoted}Then out of first\n`, notes: [] });
+    expect(s.log.filter((l) => l.startsWith("run "))).toEqual(["run first"]);
+    const open = "> ~~~\n> !`echo a`\n\nOutside !`echo b`\n";
+    const t = setup(open, { mode: "never" });
+    expect([await expand(t.e), t.log]).toEqual([{ text: open, notes: [] }, []]);
+  });
+
   it("fills the arguments into the text and each command apart, and asks about the command as it will " +
     "run", async () => {
     const s = setup("Fix $0:\n!`grep -n $0 src`", { more: { args: "bug" } });
@@ -530,6 +544,16 @@ describe("expand", () => {
     const s = setup("!`first`\n!`second`");
     const hooks = { fire: async () => (abort.abort(), combine(SKILL, [])) } as unknown as Hooks;
     await expect(expand({ ...s.e, hooks, signal: abort.signal })).rejects.toThrow("Cancelled");
+    expect(s.log.filter((l) => l.startsWith("run "))).toEqual([]);
+  });
+
+  // Codex's fourth final review, the user's choice: a stop while a command's question is open closes the question
+  // with a no, as the window does; that is the user's stop, Cancelled, not the permission check's refusal.
+  it("takes a stop while a command is asked about as a stop, not a refusal", async () => {
+    const abort = new AbortController();
+    const s = setup("!`first`");
+    const gate = new PermissionGate("ask", async () => (abort.abort(), false));
+    await expect(expand({ ...s.e, gate, signal: abort.signal })).rejects.toThrow("Cancelled");
     expect(s.log.filter((l) => l.startsWith("run "))).toEqual([]);
   });
 

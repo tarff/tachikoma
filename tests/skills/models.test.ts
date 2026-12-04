@@ -230,6 +230,22 @@ describe("turnModel", () => {
     expect((await turnModel(s.i))?.model?.effort).toBe("low");
   });
 
+  // Codex's fourth final review, the user's choice: under a lead that is not Anthropic's, an Anthropic model made for a
+  // skill that names no effort takes the effort set live, as it is once the questions are answered, before the skill's
+  // text is filled in, so ${CLAUDE_EFFORT} and the request's effort agree.
+  it("gives an Anthropic model under another provider's lead the effort set live, as it is after the questions",
+    async () => {
+      let live: { effort: Effort | undefined } = { effort: "max" };
+      const s = setup({ model: "haiku", lead: new Model(GPT), answers: [true] });
+      expect((await turnModel({ ...s.i, effortNow: () => live }))?.model?.effort).toBe("max");
+      const t = setup({ model: "haiku", lead: new Model(GPT), answers: [true] });
+      const ask = async (question: string) => ((live = { effort: "high" }), t.i.ask!(question));
+      expect((await turnModel({ ...t.i, ask, effortNow: () => live }))?.model?.effort).toBe("high");
+      // A skill's own effort holds.
+      const own = setup({ model: "haiku", effort: "low", lead: new Model(GPT), answers: [true] });
+      expect((await turnModel({ ...own.i, effortNow: () => live }))?.model?.effort).toBe("low");
+    });
+
   it("runs inherit with an effort on a model made for the turn, the lead's own effort unchanged, with no switch",
     async () => {
       const s = setup({ model: "inherit", effort: "high" });

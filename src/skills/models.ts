@@ -37,11 +37,13 @@ export function specOf(model: string, lead: string): string | undefined {
 // What choosing needs from the launch: the session's lead now, how a provider is made (cli.tsx's makeProvider, which
 // says when one is not set up), and the lead's last reply and the status line's context number, for PreModelSwitch's
 // prompt_cache_warm, context_tokens and estimated_cache_write_usd, as /lead sends them (step 16's review).
+// `effortNow`: the effort set live in the window since the launch, if it was (Session.effortNow).
 export interface Choosing {
   lead: Provider;
   make: (spec: string) => Provider;
   lastReply?: LastReply;
   contextTokens?: number;
+  effortNow?: () => { effort: Effort | undefined } | undefined;
 }
 
 // `ask`: the caller's way to ask the user, a yes or no; none with -p. `fork`: the model is a fork skill's subagent's
@@ -104,7 +106,15 @@ export async function turnModel(i: TurnModelInput): Promise<Chosen | undefined> 
   if (effort !== undefined) model.setEffort?.(effort);
   else if (anthropic(spec) && anthropic(lead.id)) model.setEffort?.(lead.effort);
   const chosen = { model, notes, ...(effort === undefined && anthropic(spec) && { followsEffort: true as const }) };
-  if (spec === lead.id) return chosen;
+  // A model that follows the effort takes the one set live, as it is once any question is answered, before the
+  // skill's text is filled in, so ${CLAUDE_EFFORT} and the request agree (Codex's fourth final review, the user's
+  // choice).
+  const live = () => {
+    const now = i.effortNow?.();
+    if (chosen.followsEffort && now) model.setEffort?.(now.effort);
+    return chosen;
+  };
+  if (spec === lead.id) return live();
   const stopped = () => i.signal?.aborted;
   if (parseLead(spec).kind !== parseLead(lead.id).kind) {
     const what = i.fork ? "the skill's text" : "this conversation";
@@ -144,5 +154,5 @@ export async function turnModel(i: TurnModelInput): Promise<Chosen | undefined> 
       if (!yes) return stays(`you said no to ${shown}.`);
     }
   }
-  return chosen;
+  return live();
 }

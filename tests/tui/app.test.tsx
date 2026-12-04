@@ -18047,6 +18047,22 @@ describe("App's typed skills", { timeout: 30_000 }, () => {
     });
   });
 
+  // Codex's fourth final review, the user's choice: a skill's command's question belongs to no tool call, so a no to
+  // it, for a skill the model called, leaves the skill call's own row and result to say what happened.
+  it("keeps the skill call's own row and result when the user says no to its command's question", async () => {
+    const lead = new FakeProvider("a", [callTool("c1", "skill", { skill: "asker" }), reply("done")]);
+    const h = home((d) => skill(d, "asker", "", "!`echo hi`"));
+    const { app } = await mount([], { lead, skills: { home: h, listed: true } });
+    await type(app, "go");
+    await until(app, "Allow run for /asker: echo hi?");
+    await press(app, "n");
+    await until(app, "done");
+    // Before, the no was said under the skill call's row as "You declined this.", and the call's result left out; now
+    // the no is a line of its own, as a question no call asked, and the call's result is under its row.
+    expect(app.lastFrame()).toContain("run for /asker: echo hi: You declined this.");
+    expect(app.lastFrame()).toContain('Shell command permission check failed for pattern "echo hi"');
+  });
+
   // Step 15's review (the user's choice): a refusal (the user's no, the gate, a hook's continue: false) is grey, a
   // failure red; the words come back either way.
   it("says in grey that a typed skill was declined at its command's question, and gives the words back", async () => {

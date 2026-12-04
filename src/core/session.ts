@@ -586,6 +586,12 @@ export class Session {
     return this.#leading;
   }
 
+  // The effort set live since the launch, if it was (effortChanged), which a typed skill's model that follows the
+  // effort takes before its text is filled in (skills/models.ts; Codex's fourth final review, the user's choice).
+  get effortNow(): { effort: Effort | undefined } | undefined {
+    return this.#effortNow;
+  }
+
   get transcript(): Transcript | undefined {
     return this.#transcript;
   }

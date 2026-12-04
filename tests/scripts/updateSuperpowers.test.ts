@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { tempDir } from "../helpers.js";
@@ -91,6 +91,16 @@ describe("update-superpowers", () => {
     expect(JSON.parse(readFileSync(path.join(dest, "MANIFEST.json"), "utf8"))).toEqual(manifest);
     expect(readdirSync(path.dirname(dest))).toEqual(["superpowers"]);
   });
+
+  // Codex's fourth final review, the user's choice: on macOS and Linux an executable upstream file is executable on
+  // disk too, not only in git's index; Windows has no such bit.
+  it.skipIf(process.platform === "win32")("gives an executable file its mode on disk, and no other (macOS and Linux)",
+    () => {
+      const dest = path.join(tempDir("tachi-superpowers-mode-"), "superpowers");
+      writeCopy(upstream(), "v1", dest);
+      const mode = (rel: string) => statSync(path.join(dest, rel)).mode & 0o777;
+      expect([mode("one/run"), mode("one/SKILL.md") & 0o111]).toEqual([0o755, 0]);
+    });
 
   it("leaves the old copy and its manifest as they were when it fails part-way", () => {
     const dest = oldCopy(["one/references/ours.md", "one/references/missing.md"]);

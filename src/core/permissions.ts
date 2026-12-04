@@ -135,7 +135,12 @@ export interface Owner {
 // mode's pause (Task 10). `oneRow`: the note is cut to one screen row in every view, as an MCP call's description is
 // (release 8c plan, choice 47); another wraps outside full screen, as before. `tool`: a question about a tool call, its
 // tool's name as hooks see it, Claude Code's (Bash), for the window's Notification (release 8e plan, step 17; Q17).
-export type Ask = (summary: string, detail?: string, owner?: Owner, plain?: boolean, warnings?: string[], note?: string, oneRow?: boolean, tool?: string) => Promise<boolean>;
+// `uncalled`: a question that belongs to no tool call, a skill's command line's (fresh), which the window ties to no
+// call's row (Codex's fourth final review, the user's choice).
+export type Ask = (
+  summary: string, detail?: string, owner?: Owner, plain?: boolean, warnings?: string[], note?: string,
+  oneRow?: boolean, tool?: string, uncalled?: boolean,
+) => Promise<boolean>;
 
 // Auto mode's judge, which cli.tsx gives the gate (release 7 plan, Task 10; safety/judge.ts, judgeOf). `own` is what a
 // subagent's gate adds: its own session's calls, which follow the lead's, and its bus, so the judge's spend and errors
@@ -206,6 +211,8 @@ export class PermissionGate {
   // A subagent's gate's owner (for), which an MCP call passes on, so a form its server asks for meanwhile is headed with
   // the subagent's id (release 8c plan, choice 29).
   #owner: Owner | undefined;
+  // A skill's command line's gate (fresh): its questions belong to no tool call (Ask, `uncalled`).
+  #uncalled = false;
   // The ask before any one call's wrapper (noting): the session's own, or a subagent's (for), which a skill's command
   // lines are asked with (fresh; step 10's review).
   #base: Ask;
@@ -255,7 +262,8 @@ export class PermissionGate {
   // A subagent's gate: the lead's mode, rules, protection and auto mode's counts, questions that name the subagent, and
   // what it adds for the judge (Own).
   for(owner: Owner, own?: Own): PermissionGate {
-    const ask: Ask = (summary, detail, _owner, plain, warnings, note, oneRow, tool) => this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool);
+    const ask: Ask = (summary, detail, _owner, plain, warnings, note, oneRow, tool, uncalled) =>
+      this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool, uncalled);
     const gate = new PermissionGate(this.#mode, ask, this.refusal, this.options);
     gate.#parent = this;
     gate.#owner = owner;
@@ -295,6 +303,7 @@ export class PermissionGate {
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
+    gate.#uncalled = true;
     return gate;
   }
 
@@ -449,7 +458,9 @@ export class PermissionGate {
     const allowed = await this.#decided(signal);
     if (top.#version !== version) return this.require(action, signal);
     if (allowed) return;
-    const yes = await this.ask(shown, action.detail, undefined, undefined, warnings, note, pause === null && action.kind === "mcp");
+    const oneRow = pause === null && action.kind === "mcp";
+    const uncalled = this.#uncalled || undefined;
+    const yes = await this.ask(shown, action.detail, undefined, undefined, warnings, note, oneRow, undefined, uncalled);
     // Headless, the ask is the launch's report of a refusal (cli.tsx), so the run fails and says so; a danger is
     // refused whatever it answers.
     if (this.options.headless && found.length) throw new Declined(dangerRefusal(found));

@@ -288,6 +288,19 @@ describe("the gate's dangerous commands and protected writes", () => {
     expect([marked, tools[2]]).toEqual([1, "Skill"]);
   });
 
+  // Codex's fourth final review, the user's choice: a fresh gate's question says it belongs to no call, so the window
+  // ties it to no call's row; a subagent's fresh gate still names the subagent, and danger warnings stay.
+  it("marks a fresh gate's question as no call's, through a subagent's gate too, its warnings kept", async () => {
+    const seen: [boolean | undefined, string | undefined, number][] = [];
+    const lead = new PermissionGate("project", async (_s, _d, owner, _p, warnings, _n, _r, _t, uncalled) => (
+      seen.push([uncalled, owner?.name, warnings?.length ?? 0]), true), undefined, { shell: "bash" });
+    const owner = { name: "t1", signal: new AbortController().signal, stop: () => {} };
+    await lead.noting(() => {}, "Skill").fresh().require(run("eval 'git push --force'"));
+    await lead.for(owner).fresh().require(run("echo hi"));
+    await lead.noting(() => {}, "Skill").require(run("echo hi"));
+    expect(seen).toEqual([[true, undefined, 1], [true, "t1", 0], [undefined, undefined, 0]]);
+  });
+
   it("asks with no red lines for a command the check passes", async () => {
     const { gate, asked } = gateIn("project");
     await gate.require(run("echo hi"));

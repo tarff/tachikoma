@@ -282,6 +282,7 @@ export function App(props: AppProps) {
       note?: string,
       oneRow?: boolean,
       tool?: string,
+      uncalled?: boolean,
       page?: OpenForm,
       withdrawn?: AbortSignal,
     ): Promise<boolean> => {
@@ -290,8 +291,9 @@ export function App(props: AppProps) {
       const signal = owner ? owner.signal : ui.abort.current?.signal;
       if (signal?.aborted || withdrawn?.aborted) return Promise.resolve(false);
       // The lead's own question comes from its call running now, the last to start: delegate's calls, which ask only
-      // through their subagents, start before the rest (session.ts; release 7 plan, choice 66).
-      const asking = owner || plain ? undefined : ui.calls.current.at(-1);
+      // through their subagents, start before the rest (session.ts; release 7 plan, choice 66). A skill's command
+      // line's belongs to no call (`uncalled`; Codex's fourth final review, the user's choice).
+      const asking = owner || plain || uncalled ? undefined : ui.calls.current.at(-1);
       const call = asking && !asking.outcome ? asking.id : undefined;
       // A question ends the open run of quiet calls before anything of its own is said, the asked call taken out of it for
       // a row of its own (release 8c plan, choice 65).
@@ -554,7 +556,8 @@ export function App(props: AppProps) {
         }),
       visit: (question, owner, signal) => {
         const page = ui.formOpen.current ?? undefined;
-        return ask(question, undefined, owner, true, undefined, undefined, undefined, undefined, page, signal);
+        return ask(
+          question, undefined, owner, true, undefined, undefined, undefined, undefined, undefined, page, signal);
       },
       opened: (server, kind) => {
         const open: OpenForm = { server, kind, closed: false };

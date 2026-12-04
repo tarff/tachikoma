@@ -56,9 +56,11 @@ const BANG_OPEN = /^```![^\S\r\n]*$/;
 const BANG_CLOSE = /^```[^\S\r\n]*$/;
 // An ordinary fenced code block's opening line: three or more backticks with no backtick after them on the line, or
 // three or more tildes, as CommonMark has it, but indented any amount, as in a list item, so an example there never
-// runs (Codex's third final review, the user's choice). It ends at a line of at least as many of the same character,
-// indented any amount, with only blanks after, or, never closed, at the end of the text.
-const FENCE_OPEN = /^[ \t]*(?:(`{3,})[^`]*|(~{3,}).*)$/;
+// runs (Codex's third final review, the user's choice), and after one or more > of a quote, nested too (Codex's fourth
+// final review, the user's choice). It ends at a line of at least as many of the same character, read the same way,
+// with only blanks after, or, never closed, at the end of the text, past the end of any quote.
+const QUOTED = "[ \\t]*(?:>[ \\t]*)*";
+const FENCE_OPEN = new RegExp(`^${QUOTED}(?:(\`{3,})[^\`]*|(~{3,}).*)$`);
 // A blank line, which ends a paragraph and so any code span in it.
 const BLANK = /\n[^\S\n]*\n/g;
 
@@ -132,7 +134,7 @@ function pieces(source: string): Piece[] {
     const fence = FENCE_OPEN.exec(line);
     if (fence) {
       const mark = fence[1] ?? fence[2]!;
-      const closing = new RegExp(`^[ \\t]*${mark[0]}{${mark.length},}[ \\t]*$`);
+      const closing = new RegExp(`^${QUOTED}${mark[0]}{${mark.length},}[ \\t]*$`);
       const end = lines.findIndex((l, j) => j > i && closing.test(bare(l)));
       const last = end === -1 ? lines.length - 1 : end;
       prose(stretch);
@@ -302,6 +304,9 @@ export async function expand(e: Expanding): Promise<Expanded> {
       try {
         await e.gate.fresh().require(action, e.signal);
       } catch (err) {
+        // A stop while it is asked about closes the question with a no: that is the user's stop, not a refusal
+        // (Codex's fourth final review, the user's choice).
+        if (e.signal?.aborted) throw new Error("Cancelled");
         if (err instanceof Declined) return { refused: declined(command), declined: true };
         throw err;
       }

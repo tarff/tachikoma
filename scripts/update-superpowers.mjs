@@ -19,7 +19,7 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync,
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync,
   writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import path from "node:path";
@@ -101,6 +101,8 @@ export function writeCopy(clone, tag, dest, ops = {}) {
       const to = insideCopy(next, e.path);
       mkdirSync(path.dirname(to), { recursive: true });
       writeFileSync(to, bytes);
+      // Executable on disk too, not only in git's index, on macOS and Linux (Codex's fourth final review).
+      if (e.executable && process.platform !== "win32") chmodSync(to, 0o755);
       files.push({ path: e.path, sha256: createHash("sha256").update(bytes).digest("hex"), executable: e.executable });
     }
     for (const added of old.addedByTachikoma) {
