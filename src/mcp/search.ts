@@ -2,7 +2,7 @@ import { z } from "zod";
 import { visible } from "../core/permissions.js";
 import type { ToolSpec } from "../core/types.js";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
-import { InvalidInput, type Tool } from "../tools/tool.js";
+import { InvalidInput, type ToolContext } from "../tools/tool.js";
 import type { Offer, Offered, Servers } from "./servers.js";
 
 // Tool search (release 8c plan, Task 6b; choices 37-45): MCP tools are named in tool_search's description until the model
@@ -27,6 +27,16 @@ function notReady(offer: Offer): string[] {
   const said = ({ state }: Offer["notReady"][number]) =>
     state.is === "failed" ? `failed: ${state.reason}` : state.is === "needs sign-in" ? "needs sign-in, which the user does from /mcp" : "starting";
   return ["Not ready:", ...offer.notReady.map((n) => `${visible(n.server)}: ${said(n)}`)];
+}
+
+// An offer without the tools `gone` names: those a running skill's disallowed-tools take away, which tool_search then
+// neither names, finds nor loads (Codex's third final review, the user's choice); a server left with none is not named.
+export function without(o: Offer, gone: (name: string) => boolean): Offer {
+  const named = o.named.flatMap((n) => {
+    const tools = n.tools.filter((t) => !gone(t.spec.name));
+    return tools.length ? [{ ...n, tools }] : [];
+  });
+  return { defined: o.defined.filter((t) => !gone(t.spec.name)), named, notReady: o.notReady };
 }
 
 // tool_search's spec for a request, its description built from that request's offer (choice 37): per server its name and
@@ -61,11 +71,15 @@ export function find(query: string, max: number, tools: { full: string; descript
 // The session's tool_search over `servers` (choices 37-40, 43 and 44): `loaded` is its conversation's set, which a search
 // adds to, so the next request defines what it found; `trustedOnly`, a subagent's, over its trusted read-only tools. It
 // reads Tachikoma's own list, never a server, so it asks nothing and runs alongside other calls. Its spec is each
-// request's own, searchSpec of that request's offer (mcp/tools.ts).
-export function searchTool(servers: Servers, loaded: Set<string>, opts: { trustedOnly?: boolean } = {}): Pick<Tool, "run"> {
-  const offer = () => servers.offer({ loaded, ...opts });
+// request's own, searchSpec of that request's offer (mcp/tools.ts). `gone`: the tools a skill takes away, left out.
+export function searchTool(
+  servers: Servers,
+  loaded: Set<string>,
+  opts: { trustedOnly?: boolean } = {},
+): { run(given: unknown, ctx: ToolContext, gone?: (name: string) => boolean): Promise<string> } {
   return {
-    async run(given, ctx) {
+    async run(given, ctx, gone = () => false) {
+      const offer = () => without(servers.offer({ loaded, ...opts }), gone);
       const parsed = INPUT.safeParse(given);
       if (!parsed.success) throw new InvalidInput(`Invalid input for ${SEARCH}: ${z.prettifyError(parsed.error)}`);
       const { query, max_results = MAX_RESULTS } = parsed.data;

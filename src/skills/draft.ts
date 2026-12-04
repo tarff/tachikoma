@@ -51,11 +51,11 @@ export const commandDraft = (words: string, lessons: readonly string[]) =>
   [...(words ? [`What the user asked the skill to cover: ${words}`] : []), ...matching(lessons)].join("\n");
 
 // The three lines approved at step 22a: a bare `/new-skill` with no message in the conversation; a request that would
-// not fit the lead's window; a reply with only a tool call, which is never run.
+// not fit the lead's window, reworded by the user after Codex's third final review, as /new-skill with words sends
+// the conversation too; a reply with only a tool call, which is never run.
 export const NOTHING_TO_DRAFT = "Nothing to draft a skill from yet: type /new-skill <what it should cover>, or use " +
   "it after some work in this conversation.";
-export const TOO_LONG_TO_DRAFT = "This conversation is too long to draft a skill from. Shorten it first (/compact), " +
-  "or type /new-skill <what it should cover>.";
+export const TOO_LONG_TO_DRAFT = "This conversation is too long to draft a skill from. Shorten it first (/compact).";
 export const TOOL_CALL_DRAFT = "The model answered with a tool call instead of a skill draft; nothing was run or " +
   "saved. Try /new-skill again.";
 // A request that failed, or a reply cut off or empty: grey, as approved; the reason, which can be a provider's words,

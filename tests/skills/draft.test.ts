@@ -124,8 +124,9 @@ describe("the draft request", () => {
   it("gives the three approved lines word for word", () => {
     expect(NOTHING_TO_DRAFT).toBe("Nothing to draft a skill from yet: type /new-skill <what it should cover>, or " +
       "use it after some work in this conversation.");
-    expect(TOO_LONG_TO_DRAFT).toBe("This conversation is too long to draft a skill from. Shorten it first " +
-      "(/compact), or type /new-skill <what it should cover>.");
+    // Codex's third final review, the user's wording: /new-skill with words sends the conversation too, so it is no
+    // way round a conversation too long.
+    expect(TOO_LONG_TO_DRAFT).toBe("This conversation is too long to draft a skill from. Shorten it first (/compact).");
     expect(TOOL_CALL_DRAFT).toBe("The model answered with a tool call instead of a skill draft; nothing was run or " +
       "saved. Try /new-skill again.");
   });

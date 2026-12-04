@@ -50,13 +50,15 @@ type Piece = { text: string } | { command: string };
 // `!` at the start of a line or after whitespace, then a command in single backticks on that line (item 16).
 const INLINE = /(?<=^|\s)!`([^`\r\n]+)`/my;
 // A line that is ```!, the command's lines, and a line that is ```: one command (the user's answer 16). A ```! line
-// with no such line after it opens an ordinary fence.
+// with no such line after it opens an ordinary fence; one with such a line right after it is an empty block, text, as
+// an empty !`` is (Codex's third final review, the user's choice).
 const BANG_OPEN = /^```![^\S\r\n]*$/;
 const BANG_CLOSE = /^```[^\S\r\n]*$/;
-// An ordinary fenced code block's opening line, as CommonMark has it: up to three spaces, then three or more backticks
-// with no backtick after them on the line, or three or more tildes. It ends at a line of at least as many of the same
-// character, up to three spaces before them and only blanks after, or, never closed, at the end of the text.
-const FENCE_OPEN = /^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$/;
+// An ordinary fenced code block's opening line: three or more backticks with no backtick after them on the line, or
+// three or more tildes, as CommonMark has it, but indented any amount, as in a list item, so an example there never
+// runs (Codex's third final review, the user's choice). It ends at a line of at least as many of the same character,
+// indented any amount, with only blanks after, or, never closed, at the end of the text.
+const FENCE_OPEN = /^[ \t]*(?:(`{3,})[^`]*|(~{3,}).*)$/;
 // A blank line, which ends a paragraph and so any code span in it.
 const BLANK = /\n[^\S\n]*\n/g;
 
@@ -111,7 +113,14 @@ function pieces(source: string): Piece[] {
   let stretch = "";
   for (let i = 0; i < lines.length; ) {
     const line = bare(lines[i]!);
-    const close = BANG_OPEN.test(line) ? lines.findIndex((l, j) => j > i + 1 && BANG_CLOSE.test(bare(l))) : -1;
+    const close = BANG_OPEN.test(line) ? lines.findIndex((l, j) => j > i && BANG_CLOSE.test(bare(l))) : -1;
+    if (close === i + 1) {
+      prose(stretch);
+      stretch = "";
+      text(lines[i]! + lines[close]!);
+      i = close + 1;
+      continue;
+    }
     if (close !== -1) {
       prose(stretch);
       out.push({ command: lines.slice(i + 1, close).join("").replace(/\r?\n$/, "").replace(/\r\n/g, "\n") });
@@ -123,7 +132,7 @@ function pieces(source: string): Piece[] {
     const fence = FENCE_OPEN.exec(line);
     if (fence) {
       const mark = fence[1] ?? fence[2]!;
-      const closing = new RegExp(`^ {0,3}${mark[0]}{${mark.length},}[ \\t]*$`);
+      const closing = new RegExp(`^[ \\t]*${mark[0]}{${mark.length},}[ \\t]*$`);
       const end = lines.findIndex((l, j) => j > i && closing.test(bare(l)));
       const last = end === -1 ? lines.length - 1 : end;
       prose(stretch);

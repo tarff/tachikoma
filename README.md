@@ -1339,8 +1339,8 @@ It can also draft new ones from what a session taught it, and saves one only on 
   should cover>, or use it after some work in this conversation.` It is sent as a summary request
   is, with the conversation, so it is counted in the tokens and cost but not in the context gauge,
   and a conversation too long for the window gets `This conversation is too long to draft a skill
-  from. Shorten it first (/compact), or type /new-skill <what it should cover>.` It is a command, so
-  UserPromptSubmit and UserPromptExpansion hooks do not run for it.
+  from. Shorten it first (/compact).` It is a command, so UserPromptSubmit and UserPromptExpansion
+  hooks do not run for it.
 - **The draft** is a `SKILL.md` with a `name`, a `description` of when it applies, and the steps.
   After an offer, its request holds the failed call, its error, the call that worked and the
   lessons that came with the error; after `/new-skill`, the conversation and your words. With

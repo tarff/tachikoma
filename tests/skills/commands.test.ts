@@ -173,6 +173,25 @@ describe("expand", () => {
     expect(await expand(s.e)).toEqual({ text: "An open `` span\n\nout of first", notes: [] });
   });
 
+  // Codex's third final review, the user's choice: a ``` or ~~~ line is a fence however far it is indented, as in a
+  // list item, and so is its closing line, so an example there never runs, even in never mode, which asks nothing.
+  it("takes a fence indented any amount, by spaces or a tab, as code, and its closer too, running " +
+    "nothing", async () => {
+    const body = "- step\n\n    ```md\n\n    !`echo nested`\n    ```\n\t~~~\n!`echo tab`\n\t\t~~~~\n" +
+      "```\n!`echo far`\n        ```\nThen !`first`\n";
+    const s = setup(body, { mode: "never" });
+    expect(await expand(s.e)).toEqual({ text: body.replace("!`first`", "out of first"), notes: [] });
+    expect(s.log.filter((l) => l.startsWith("run "))).toEqual(["run first"]);
+  });
+
+  // Codex's third final review, the user's choice: a ```! line with a ``` line right after it is an empty block that
+  // ends there, left as text as an empty !`` is, and nothing after it is taken into a command.
+  it("leaves an empty ```! block as text, ending at its own closing line", async () => {
+    const s = setup("```!\n```\nThen !`first`\n```!\necho two\n```\n");
+    expect(await expand(s.e)).toEqual({ text: "```!\n```\nThen out of first\nout of echo two\n", notes: [] });
+    expect(s.log.filter((l) => l.startsWith("run "))).toEqual(["run first", "run echo two"]);
+  });
+
   it("fills the arguments into the text and each command apart, and asks about the command as it will " +
     "run", async () => {
     const s = setup("Fix $0:\n!`grep -n $0 src`", { more: { args: "bug" } });

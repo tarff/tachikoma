@@ -202,6 +202,32 @@ describe("tool_search: what a request carries", () => {
 });
 
 describe("tool_search: searching", () => {
+  // Codex's third final review, the user's choice: a tool a skill's disallowed-tools takes away is left out of
+  // tool_search for as long as that lasts: its description names it not, a search finds it not, and nothing loads it.
+  it("leaves out of its description, its finds and its loads a tool a skill took away, until the turn " +
+    "ends", async () => {
+    const t = await setup();
+    const servers = await t.ready([await t.local("a", { tools: apples, results: fruit(apples) })]);
+    let s!: Session;
+    const skill = defineTool("skill", "Runs a skill", z.object({}),
+      async () => (s.takeAway(["mcp__a__peel"]), "taken"));
+    const turns = [
+      callTool("c1", "skill", {}), callTool("c2", "tool_search", { query: "apple" }),
+      callTool("c3", "tool_search", { query: "select:mcp__a__peel" }), reply("done"), reply("again"),
+    ];
+    const { session, model, mcp } = t.session(servers, turns, { tools: [own, skill] });
+    s = session;
+    await session.send("go");
+    const searchOf = (i: number) => model.requests[i]!.find((r) => r.name === "tool_search")!.description;
+    expect([searchOf(0), searchOf(1)])
+      .toEqual([`${HEAD}\na:\n  mcp__a__pick, mcp__a__peel`, `${HEAD}\na:\n  mcp__a__pick`]);
+    expect(t.results(session)).toEqual([
+      "taken", loadedLine([entry("mcp__a__pick", "Picks an apple")]), "No MCP tool is named mcp__a__peel.",
+    ]);
+    expect([...mcp.loaded]).toEqual(["mcp__a__pick"]);
+    await session.send("more");
+    expect(searchOf(4)).toBe(`${HEAD}\na:\n  mcp__a__peel`);
+  });
   it("loads a tool found by a word of its description, which the next request defines and the model's call reaches", async () => {
     const t = await setup();
     const servers = await t.ready([await t.local("a", { tools: apples, results: fruit(apples) })]);

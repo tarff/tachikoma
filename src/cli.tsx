@@ -812,7 +812,9 @@ const skill = skillTool({
   context: () => ({
     sessionId: session.id,
     projectDir: where.root,
-    effort: session.lead.effort ?? "",
+    // The model running the turn's effort: a typed skill's model's during its turn, so a skill the model starts then
+    // gets it too; a typed skill's own model is chosen after this, and fills in its own (skills/invoke.ts).
+    effort: session.leading.effort ?? "",
     gate,
     hooks,
     executor,

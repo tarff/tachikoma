@@ -9202,6 +9202,23 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
         expect([turn.sent, own.effort]).toEqual([sent, "max"]);
       });
 
+    // Codex's third final review, the user's choice: a skill the model starts during a typed skill's turn fills in
+    // ${CLAUDE_EFFORT} from the model running that turn, which `leading` gives (cli.tsx's skill context reads it).
+    it("gives the turn's model as the one leading during the turn, and the lead's after it", async () => {
+      const efforts: (Effort | undefined)[] = [];
+      let s!: Awaited<ReturnType<typeof setup>>;
+      class Probe extends Model {
+        override async complete(req: CompletionRequest): Promise<Turn> {
+          efforts.push(s.session.leading.effort);
+          return super.complete(req);
+        }
+      }
+      const b = new Probe("fake:b", [reply("from b")], "high");
+      s = await setup({ turns: [reply("from a")], make: maker({ "fake:b": b }).make });
+      await s.typed("/alpha now", front("model: fake:b\n"), "now");
+      expect([efforts, s.session.leading]).toEqual([["high"], s.lead]);
+    });
+
     // Review round 1: an error row written during a skill's turn names the turn's model as its lead.
     it("names the turn's model as the lead of an error row written during the turn", async () => {
       const b = new Model("fake:b", [new Error("down")]);

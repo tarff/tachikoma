@@ -580,6 +580,12 @@ export class Session {
     return this.#turnModel ?? this.#lead;
   }
 
+  // The same, for a skill the model starts during the turn: its ${CLAUDE_EFFORT} is this model's effort (cli.tsx;
+  // Codex's third final review, the user's choice).
+  get leading(): Provider {
+    return this.#leading;
+  }
+
   get transcript(): Transcript | undefined {
     return this.#transcript;
   }
@@ -1872,7 +1878,9 @@ export class Session {
   #offer(window: number | null): void {
     for (const name of this.#awayNext) this.#away.add(name);
     this.#awayNext.clear();
-    const offer = this.opts.mcp?.offer();
+    // tool_search leaves them out too, read again at each search, as a skill's own reply runs untouched (Codex's third
+    // final review, the user's choice).
+    const offer = this.opts.mcp?.offer((name) => this.#gone(name) !== undefined);
     this.#offered = (offer?.defined ?? []).filter((o) => !this.#gone(o.spec.name));
     this.#search = offer?.search && !this.#gone(offer.search.spec.name) ? offer.search : undefined;
     const lead = this.#leading; // a typed skill's model's, during its turn (step 16)
