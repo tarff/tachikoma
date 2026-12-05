@@ -147,8 +147,9 @@ the install and the build again and says so. `/index` retries too. Work is not l
 writes each piece's vector, with its key, to its unfinished `gen-` folder as soon as it is done,
 so the next build takes from that folder, as from a finished version, every vector whose key
 matches, passing the same checks ("Checked before use"), before deleting the folder. On the CPU a
-first build of a project Tachikoma's size takes about 2 hours (measurement 2). A yes given for an older encoder never starts a build with a newer one: that needs a new yes
-(see "An index from an older version").
+first build of a project Tachikoma's size takes about 2 hours (measurement 2). A yes given for an
+older encoder never starts a build with a newer one: that needs a new yes (see "An index from an
+older version").
 
 **After a turn that edited files:** the same refresh, in the background. Searches keep using the
 current index until the new one is switched in, so an answer is at most one refresh behind. Each
@@ -204,9 +205,10 @@ overflow into the PC's memory). If even one piece will not fit on the card, it b
 in float32.
 
 **A fallback is stable, not a mismatch.** Precision is always part of the encoder (see
-"Measured"), so the rule is that the index's precision wins. A window loads the model in the precision the
-current index records: an index built in float32 after a fallback is served in float32, on the
-card if it fits and otherwise on the CPU, and every refresh of it stays in float32. The window's
+"Measured"), so the rule is that the index's precision wins. A window loads the model in the
+precision the current index records: an index built in float32 after a fallback is served in
+float32, on the card if it fits and otherwise on the CPU, and every refresh of it stays in
+float32. The window's
 own choice of precision applies only to a first build. So a fallback never makes the next window
 see a mismatch or ask again. The one case left is an index in bfloat16 on a machine that cannot
 run bfloat16, which only happens if a data folder is copied to another machine. It is treated as
@@ -277,7 +279,8 @@ runs on a small sample, never a full-load run.
 - A check that the copied splitting functions are byte-for-byte Motoko's.
 - The `CURRENT` switch and old-version clean-up; two windows sharing the lock; the move to the
   CPU after running out of graphics memory (with the fake); restarting the process; reuse of
-  unchanged pieces; a half-built `gen-` folder never searched; the wording in `-p` and every permission mode.
+  unchanged pieces; a half-built `gen-` folder never searched; the wording in `-p` and every
+  permission mode.
 - From the review of 2026-12-06: a program-environment file and a hard link to a protected file
   are never indexed, on a build or a refresh; an index from another encoder is neither searched
   nor reused; the reader's retry when `CURRENT` moves, and its error when it does not; an empty
@@ -331,14 +334,14 @@ piece is 826 tokens, the longest 8,193. Run with the existing training environme
   about 2 hours 8 minutes on this machine. Loading took 1.9 s; a question took 0.036 s (median of
   5). A machine with fewer cores will take longer; this was not measured.
 - **How many pieces at once (part of measurement 6), on the 4070:** timed on the longest pieces
-  (the 1, 2 and 4 longest), 1 at a time took 1.19 s per piece, 2 at a time 0.81 s, 4 at a time 0.86 s, so 2 is the
-  fastest and the build used 2, in both precisions. In the first try, on 2026-12-05, PyTorch was
-  allowed the whole card and given 8 at a time: no out-of-memory error came. Instead the process
-  grew to 43.7 GB of the PC's main memory (0.4 GB free). Most likely the Windows NVIDIA driver,
-  rather than fail, moves the overflow into main memory. With PyTorch held to 10 GB, 8 at a time
-  still took 81.8 s against 3.4 s for 4. So on Windows, "halve when out of memory" alone can
-  leave a build crawling, or fill the PC's memory, instead of failing. The CPU's best number was
-  not measured: the CPU sample ran one piece at a time.
+  (the 1, 2 and 4 longest), 1 at a time took 1.19 s per piece, 2 at a time 0.81 s, 4 at a time
+  0.86 s, so 2 is the fastest and the build used 2, in both precisions. In the first try, on
+  2026-12-05, PyTorch was allowed the whole card and given 8 at a time: no out-of-memory error
+  came. Instead the process grew to 43.7 GB of the PC's main memory (0.4 GB free). Most likely
+  the Windows NVIDIA driver, rather than fail, moves the overflow into main memory. With PyTorch
+  held to 10 GB, 8 at a time still took 81.8 s against 3.4 s for 4. So on Windows, "halve when
+  out of memory" alone can leave a build crawling, or fill the PC's memory, instead of failing.
+  The CPU's best number was not measured: the CPU sample ran one piece at a time.
 - **A whole build on the 4070 one piece at a time** (2026-12-06, `measure-speed.py gpu-fixed`,
   same limits): 428.5 s for 2,071 pieces (the repo had gained this design's measurement section
   and the script), 4.8 pieces a second, PyTorch's peak 1.8 GB. That is no slower than the
