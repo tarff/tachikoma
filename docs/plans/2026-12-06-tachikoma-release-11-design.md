@@ -10,8 +10,9 @@ Every choice below was the user's, on 2026-12-06, from options offered; "option 
 Each section was approved as first written. Two reviews the same day then found eleven problems.
 The fixes (file-read checks, the encoder an index records, precision and a stable fallback,
 resuming a build, approval per encoder, the reader's limits, damaged files, an empty index, line
-ranges of cut parts) await the user's approval, except the index's place, which the user chose
-(option chosen: "Tachikoma's own data folder").
+ranges of cut parts) were approved by the user ("Yes. Approved"), and the index's place was the
+user's choice (option chosen: "Tachikoma's own data folder"). Three choices from measurement 2's
+results, the user's on 2026-12-06 ("Yes" to the recommendations), are under "Measured".
 
 What carries over from Motoko is taken from `Motoko/tools/code_search.py` and
 `Motoko/tools/code_search_mcp.py`, and its measured results from
@@ -41,14 +42,16 @@ with 2.5 GB peak GPU memory.
 ## What the user sees
 
 The first time a session opens in a project where search is on but there is no index, Tachikoma
-asks once whether to build one, with the time it should take on this kind of machine (from
-measurement 2). The answer is kept per project. `/index` builds or rebuilds at any time.
+asks once whether to build one, with the times measured (measurement 2): for a project the size
+of Tachikoma, about 8 minutes on an RTX 4070 and about 2 hours on a 12-thread CPU, longer on a
+smaller machine. The answer is kept per project. `/index` builds or rebuilds at any time.
 
 If search was never installed, the same yes installs search's Python environment and downloads the
 model, checked against its hash: the NVIDIA PyTorch on a machine with an NVIDIA card, the CPU one
 otherwise.
 
-While a build runs, the status line shows how far it has got (such as "index 3,120/11,764"), and
+While a build runs, the status line shows how far it has got and the time left at the speed so
+far on this machine (such as "index 3,120/11,764, about 40 min left"), and
 the user can keep working. Until the first build is done, the tool tells the agent "no index yet"
 and never gives a half-built answer.
 
@@ -106,7 +109,7 @@ a rule, set from measurement 5, not guessed.
 **The index:** Motoko's layout. Each build writes a new `gen-<time>/` folder (the vectors and the
 list of pieces) and switches `CURRENT` to it in one step, so a search always reads a whole index.
 Each version records its encoder: the model's name and revision, the version of the splitting
-rules, and the precision if measurement 2 shows precision matters. A piece keeps its old vector only
+rules, and the precision. A piece keeps its old vector only
 when its model input and the encoder are both unchanged, matched by SHA-256 of the two together.
 Motoko's key is the input alone, which would carry vectors from one model revision into the next.
 An index with no pieces (an empty project, or the last indexable file deleted) is a valid version:
@@ -140,9 +143,11 @@ there is no index and no answer yet, it asks (see "What the user sees").
 **A yes is for one encoder.** The saved answer records the encoder it was given for (see "The
 index"). If there is a saved yes for the installed encoder but no finished index built with it (the
 user quit during a first build or a rebuild, or the install failed), an interactive session tries
-the install and the build again and says so. The build starts from the beginning, unless
-measurement 2 shows builds take long enough to need saving work along the way. `/index` retries
-too. A yes given for an older encoder never starts a build with a newer one: that needs a new yes
+the install and the build again and says so. `/index` retries too. Work is not lost: a build
+writes each piece's vector, with its key, to its unfinished `gen-` folder as soon as it is done,
+so the next build takes from that folder, as from a finished version, every vector whose key
+matches, passing the same checks ("Checked before use"), before deleting the folder. On the CPU a
+first build of a project Tachikoma's size takes about 2 hours (measurement 2). A yes given for an older encoder never starts a build with a newer one: that needs a new yes
 (see "An index from an older version").
 
 **After a turn that edited files:** the same refresh, in the background. Searches keep using the
@@ -179,7 +184,8 @@ one before it, which another window may still be loading. A delete refused becau
 is tried again at the next refresh.
 
 **Quitting:** the window stops its process. A half-done build leaves a `gen-` folder that `CURRENT`
-never names, and the next build deletes it.
+never names; the next build takes its finished vectors (see "A yes is for one encoder"), then
+deletes it.
 
 ## When things go wrong, and the settings
 
@@ -192,13 +198,13 @@ asks before installing it.
 **The process dies mid-session:** the next search starts it again. If it fails to start that
 second time, search is off for the rest of the session, with the reason shown.
 
-**Out of graphics memory during a build:** the build halves the number of pieces sent at once and
-tries again, down to one piece; if one piece will not fit, it builds on the CPU, in float32. The
-starting number comes from measurement 6.
+**Out of graphics memory during a build:** the build always sends one piece at a time, on the card
+and on the CPU (see "Measured": no slower on the 4070, and there is no bigger batch that could
+overflow into the PC's memory). If even one piece will not fit on the card, it builds on the CPU,
+in float32.
 
-**A fallback is stable, not a mismatch.** This matters only if measurement 2 makes precision part
-of the encoder; if it does not, precision is never recorded and the question does not arise. If it
-does, the rule is that the index's precision wins. A window loads the model in the precision the
+**A fallback is stable, not a mismatch.** Precision is always part of the encoder (see
+"Measured"), so the rule is that the index's precision wins. A window loads the model in the precision the
 current index records: an index built in float32 after a fallback is served in float32, on the
 card if it fits and otherwise on the CPU, and every refresh of it stays in float32. The window's
 own choice of precision applies only to a first build. So a fallback never makes the next window
@@ -262,16 +268,16 @@ runs on a small sample, never a full-load run.
 5. **Large data files:** file sizes in Tachikoma, Motoko and any repos the user picks, to set the
    skip rule.
 6. **Starting batch size:** the largest number of pieces at once that runs on the 4070 and on the
-   CPU.
+   CPU. Settled by measurement 2: one at a time (see "Measured").
 7. **How long Windows refuses to read `CURRENT` while it is replaced:** the longest refusal over
    many replaces, at normal load; the reader's limit is five times that (see "A search").
 
 **Tests in the build:**
 - A fake model in tests; no model download in CI, CPU only there.
 - A check that the copied splitting functions are byte-for-byte Motoko's.
-- The `CURRENT` switch and old-version clean-up; two windows sharing the lock; the halving after
-  running out of graphics memory (with the fake); restarting the process; reuse of unchanged
-  pieces; a half-built `gen-` folder ignored; the wording in `-p` and every permission mode.
+- The `CURRENT` switch and old-version clean-up; two windows sharing the lock; the move to the
+  CPU after running out of graphics memory (with the fake); restarting the process; reuse of
+  unchanged pieces; a half-built `gen-` folder never searched; the wording in `-p` and every permission mode.
 - From the review of 2026-12-06: a program-environment file and a hard link to a protected file
   are never indexed, on a build or a refresh; an index from another encoder is neither searched
   nor reused; the reader's retry when `CURRENT` moves, and its error when it does not; an empty
@@ -284,6 +290,9 @@ runs on a small sample, never a full-load run.
   served and refreshed in float32 by the next window, with no question; a yes for an older encoder
   never starts a build with a newer one, a no for the new one is not asked again, and `-p` never
   rebuilds.
+- From measurement 2's choices: a build stopped partway reuses the vectors it had finished and
+  redoes only the rest; a damaged unfinished folder gives a full build, reusing nothing from it;
+  the time left in the status line.
 - A real-model check on the user's terminal checklist at the end.
 
 ## Measured
@@ -315,8 +324,8 @@ piece is 826 tokens, the longest 8,193. Run with the existing training environme
 - **The same on the card in float32:** 1,201 s, 2.6 times as long.
 - **bfloat16 against float32 vectors of the same pieces:** cosine similarity lowest 0.9964, 1st
   percentile 0.9981, median 1.0006 (above 1 because bfloat16 vectors are only roughly unit
-  length). Whether that changes which files a question finds was not measured: it needs real
-  questions, so it moves to measurement 3.
+  length). Whether that changes which files a question finds was not measured (see choice 3
+  below).
 - **CPU, float32, 12 of the 24 threads, below-normal priority, a 5-minute sample** (84 pieces
   in a fixed random order, 4% of the tokens): 649 tokens a second, so a whole build would take
   about 2 hours 8 minutes on this machine. Loading took 1.9 s; a question took 0.036 s (median of
@@ -330,6 +339,20 @@ piece is 826 tokens, the longest 8,193. Run with the existing training environme
   still took 81.8 s against 3.4 s for 4. So on Windows, "halve when out of memory" alone can
   leave a build crawling, or fill the PC's memory, instead of failing. The CPU's best number was
   not measured: the CPU sample ran one piece at a time.
+- **A whole build on the 4070 one piece at a time** (2026-12-06, `measure-speed.py gpu-fixed`,
+  same limits): 428.5 s for 2,071 pieces (the repo had gained this design's measurement section
+  and the script), 4.8 pieces a second, PyTorch's peak 1.8 GB. That is no slower than the
+  457.0 s at 2 at a time; one run each, so the 6% between them may be chance.
+
+**Choices from measurement 2** (the user, 2026-12-06, "Yes" to the recommendations):
+1. **One piece at a time, always,** on the card and the CPU, since it is no slower on the 4070.
+   No batch probe, and nothing that can overflow into the PC's memory (see "Out of graphics
+   memory during a build").
+2. **CPU users are offered search,** with the measured times in the question and the time left
+   on their own machine in the status line, and a build saves each vector as it goes, so a quit
+   loses nothing (see "A yes is for one encoder").
+3. **Precision is always part of the encoder,** so the bfloat16-against-float32 ranking test is
+   not run. The cost: a CPU fallback re-encodes everything, which is rare.
 
 ## Later
 

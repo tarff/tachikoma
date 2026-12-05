@@ -2,6 +2,7 @@
 
     python -I measure-speed.py gpu <repo> <motoko tools dir> <model dir> <out dir>
     python -I measure-speed.py cpu <repo> <motoko tools dir> <model dir> <out dir> <threads> <cap seconds>
+    python -I measure-speed.py gpu-fixed <repo> <motoko tools dir> <model dir> <out dir> <batch>
 
 Splits <repo>'s tracked text files with Motoko's own functions (code_search.py: pieces, fit, doc_input), so
 the pieces are the ones release 11 would index. Binary files are skipped by git's rule (a zero byte in the
@@ -207,6 +208,26 @@ def gpu(cs, repo, model_dir, out):
     }
 
 
+def gpu_fixed(cs, repo, model_dir, batch):
+    """A whole bfloat16 build on the card at one fixed batch, under the same card limit: is a fixed batch of 1
+    close enough to the fastest batch to drop the batch probe from the build?"""
+    import torch
+    total = torch.cuda.get_device_properties(0).total_memory
+    torch.cuda.set_per_process_memory_fraction(min(1.0, CARD_LIMIT / total))
+    model, load_s = load(cs, model_dir, "cuda", "bfloat16")
+    files, skipped, docs, lengths = all_pieces(cs, model, repo)
+    log(f"{len(docs)} pieces, {sum(lengths)} tokens")
+    torch.cuda.reset_peak_memory_stats()
+    t0 = time.time()
+    cs.encode(model, cs.CFG, docs, "doc", batch)
+    torch.cuda.synchronize()
+    build_s = time.time() - t0
+    log(f"bf16 build {build_s:.1f} s at batch {batch}")
+    return {"batch": batch, "pieces": len(docs), "tokens": int(sum(lengths)), "build_seconds_bf16": round(build_s, 1),
+            "pieces_per_second_bf16": round(len(docs) / build_s, 1),
+            "peak_torch_mb_bf16": round(torch.cuda.max_memory_allocated() / 2**20)}
+
+
 def below_normal_priority():
     if sys.platform == "win32":
         import ctypes
@@ -253,6 +274,8 @@ if __name__ == "__main__":
     watch_free_memory()
     if mode == "gpu":
         result = gpu(cs, repo, model_dir, out)
+    elif mode == "gpu-fixed":
+        result = gpu_fixed(cs, repo, model_dir, int(sys.argv[6]))
     else:
         result = cpu(cs, repo, model_dir, int(sys.argv[6]), int(sys.argv[7]))
     print(json.dumps(result, indent=1))
