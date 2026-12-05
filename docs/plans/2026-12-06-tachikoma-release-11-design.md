@@ -1,0 +1,310 @@
+# Tachikoma release 11, search of the codebase by meaning, design (2026-12-06)
+
+Release 11 is search of the codebase by meaning: a read-only `SearchCode` tool that answers a
+question with the files that best match it, from an index built with EmbeddingGemma 2. Release 10
+is merged (PR #32, 2ac698e). The overall design and the release order are in
+[2026-10-22-tachikoma-design.md](2026-10-22-tachikoma-design.md), "Codebase search" and "Still to
+measure" items 1 and 2.
+
+Every choice below was the user's, on 2026-12-06, from options offered; "option chosen" quotes it.
+Each section was approved as first written. Two reviews the same day then found eleven problems.
+The fixes (file-read checks, the encoder an index records, precision and a stable fallback,
+resuming a build, approval per encoder, the reader's limits, damaged files, an empty index, line
+ranges of cut parts) await the user's approval, except the index's place, which the user chose
+(option chosen: "Tachikoma's own data folder").
+
+What carries over from Motoko is taken from `Motoko/tools/code_search.py` and
+`Motoko/tools/code_search_mcp.py`, and its measured results from
+`Motoko/docs/checks/2026-10-17-embedding-test.md`: on 40 questions over 1,359 files (11,764
+pieces) EmbeddingGemma 2 put the right file first 25 times, in the top 5 33 times and in the top
+10 35 times; it indexed at 6.7 pieces/s on the Jetson's GPU and took 0.20 s per question (median),
+with 2.5 GB peak GPU memory.
+
+## The choices
+
+- **What is searched:** the project the session is open in, only (option chosen: "This project
+  only"). Searching other repos too is for later, as the user asked.
+- **Which files and how they are split:** every text file, split exactly as Motoko splits, tested
+  first on TypeScript (option chosen: "All text, Motoko split + test").
+- **When the index is built:** the first build only on the user's yes, then refreshed by itself
+  (option chosen: "Ask first, then auto-refresh").
+- **Which version of the files:** as they are on disk, uncommitted edits included (option chosen:
+  "Files as they are on disk").
+- **The process:** one per window (option chosen: "One per window").
+- **The install:** search's own locked environment, with the PyTorch that fits the machine
+  (option chosen: "Own env, fits the machine").
+- **The tool's answer:** as Motoko's (option chosen: "Same as Motoko").
+- **Where the index lives:** Tachikoma's data folder, not the project, after the second review
+  (option chosen: "Tachikoma's own data folder").
+- **AMD cards:** the CPU build in this release (option chosen: "CPU now, AMD later").
+
+## What the user sees
+
+The first time a session opens in a project where search is on but there is no index, Tachikoma
+asks once whether to build one, with the time it should take on this kind of machine (from
+measurement 2). The answer is kept per project. `/index` builds or rebuilds at any time.
+
+If search was never installed, the same yes installs search's Python environment and downloads the
+model, checked against its hash: the NVIDIA PyTorch on a machine with an NVIDIA card, the CPU one
+otherwise.
+
+While a build runs, the status line shows how far it has got (such as "index 3,120/11,764"), and
+the user can keep working. Until the first build is done, the tool tells the agent "no index yet"
+and never gives a half-built answer.
+
+After that the index keeps itself current: at session start the files changed since the last build
+are redone, and after a turn that edited files those files are redone, in the background.
+
+The agent gets one new read-only tool, `SearchCode(question)`. It returns the 10 best-matching
+files, best first, one per line as `path:first-last  score`, where first-last is the file's
+best-matching part. Scores only rank the files against each other. It never asks, like Grep. 10 is
+the user's choice for Motoko (2026-10-17: "Sure go with 10 then"), where the right file was in the
+top 10 for 35 of 40 questions.
+
+The index lives in Tachikoma's data folder, never in the project: `<data folder>/index/<SHA-256
+of the project's real path>/`, named the way `projectFile` (`src/core/datadir.ts`) names a
+project's history and error log. This was first `.tachikoma/index/` in the project, but a review
+showed that a cloned project could bring an index with it, which the search process would then
+read, clean up inside and show to the agent. In the data folder, a project can never bring one,
+nothing needs a `.gitignore`, and nothing in a sandbox can reach it. The cost: moving a project
+folder means a fresh build, and the index of a deleted project stays behind. `/index` lists the
+indexes whose project folder no longer exists and removes them after asking.
+
+## The parts
+
+- **`search/pyproject.toml` and `search/uv.lock`:** search's own locked environment, exact versions
+  and hashes, like `memory/`: PyTorch, sentence-transformers and the MCP package, in an NVIDIA set
+  and a CPU set. The model is `google/embeddinggemma-2` at revision
+  `914f7f89142e33e77833254d9c9b90c3cef7303b`, text part only, checked against its hash. Its
+  precision follows the model card (https://huggingface.co/google/embeddinggemma-2, "Numerical
+  Precision"): bfloat16 where the hardware supports it, float32 everywhere else, most CPUs
+  included, never float16. This applies to building and to questions alike.
+- **`search/code_search.py`:** Motoko's splitting and encoding, copied unchanged and marked as
+  copied, so the 2026-10-17 results hold. New: Tachikoma passes the file list in (Python no longer
+  walks git repos), and it runs as a small MCP server with the search plus build and refresh. It
+  departs from Motoko in two places, neither of which changes how pieces are split, encoded or
+  ranked:
+  - a part cut from a piece over 8,192 tokens gets its own line range. Motoko gives every part the
+    whole piece's range (`code_search.py:268`), so with whole-file TypeScript pieces a match in a
+    later part would point at the whole file;
+  - an index with no pieces is valid. Motoko's build fails on `np.stack` of an empty list
+    (`code_search.py:282`).
+- **`src/search/` (TypeScript):** the install, modelled on `src/memory/install.ts`; starting and
+  stopping each window's process; the per-project build lock, reusing `src/memory/oslock.ts`.
+- **`src/tools/searchCode.ts`:** the `SearchCode` tool, which passes the question to the process.
+- **`/index`**, the first-build question, and the progress in the status line.
+
+**Which files:** the lister the Glob tool already uses (`src/tools/search.ts`): everything the
+`.gitignore` files do not leave out, so a folder without git works too, passed through the checks
+Grep makes before reading a file's contents (`src/tools/search.ts`, `searchIn`): files in a
+program's environment are skipped, and a file with more than one name (a hard link) is checked
+against Tachikoma's protected paths as `read_file` checks a path, and skipped if it fails. The same
+checks run on every refresh, since the Python process reads files on the host. Binary files are skipped by
+git's own rule, a zero byte in the first 8,000 bytes. Large data files (big CSV or JSON dumps) need
+a rule, set from measurement 5, not guessed.
+
+**The index:** Motoko's layout. Each build writes a new `gen-<time>/` folder (the vectors and the
+list of pieces) and switches `CURRENT` to it in one step, so a search always reads a whole index.
+Each version records its encoder: the model's name and revision, the version of the splitting
+rules, and the precision if measurement 2 shows precision matters. A piece keeps its old vector only
+when its model input and the encoder are both unchanged, matched by SHA-256 of the two together.
+Motoko's key is the input alone, which would carry vectors from one model revision into the next.
+An index with no pieces (an empty project, or the last indexable file deleted) is a valid version:
+a search answers that no files match, and it replaces the previous version, so deleted files stop
+appearing.
+
+**Checked before use:** the index is Tachikoma's own, but a file can still be damaged (a crash
+mid-write, a full disk, another program). So:
+- a version name, whether read from `CURRENT` or found by the clean-up, is used only if it has the
+  exact form Tachikoma writes (`gen-` and a UTC time), never as a path otherwise;
+- the clean-up deletes only folders of that form that are real folders, never a link or junction,
+  and removes, without following, any link inside them, as Tachikoma's other bulk deletes do;
+- vectors are loaded with pickles refused, and a version is used only if its files have the right
+  shape: the vectors a 2-D float table with one row per piece and the model's width, and the list
+  of pieces well formed, each naming a file, a first line no later than its last line, and a key.
+
+A damaged version is handled like an unreadable one (see "A search"): an error for that search, and
+a fresh version at the next refresh, with none of the damaged one's vectors reused.
+
+**With the sandbox:** the search process runs outside the Docker box and only reads project files.
+In copy mode, where the agent edits a copy in the box, the index is refreshed when changes are
+applied to the real project, not when the box edits its copy.
+
+## What happens when
+
+**Session start** (search installed and on for this project): Tachikoma starts the window's search
+process; the model loads in the background. If there is an index it refreshes it: list the files,
+take each one's fingerprint, redo only the pieces whose text changed, and drop deleted files. If
+there is no index and no answer yet, it asks (see "What the user sees").
+
+**A yes is for one encoder.** The saved answer records the encoder it was given for (see "The
+index"). If there is a saved yes for the installed encoder but no finished index built with it (the
+user quit during a first build or a rebuild, or the install failed), an interactive session tries
+the install and the build again and says so. The build starts from the beginning, unless
+measurement 2 shows builds take long enough to need saving work along the way. `/index` retries
+too. A yes given for an older encoder never starts a build with a newer one: that needs a new yes
+(see "An index from an older version").
+
+**After a turn that edited files:** the same refresh, in the background. Searches keep using the
+current index until the new one is switched in, so an answer is at most one refresh behind. Each
+refresh reads every file for its fingerprint, which also catches changes made in the user's editor.
+If measurement 4 shows that costs too much on a large project, the fallback is: redo only the files
+the agent wrote, with a full pass at session start.
+
+**A search:** `SearchCode` sends the question to the process, which checks `CURRENT`, loads that
+index if it is newer than the one it holds, encodes the question and returns the 10 best files. If
+the model is still loading, the search waits for it. A version whose recorded encoder differs from
+the loaded model is never searched (see "An index from an older version").
+
+If the version `CURRENT` names is gone by the time it is opened (two refreshes finished
+meanwhile), the process reads `CURRENT` again, as Motoko does (`code_search.py:223`), but only
+while `CURRENT` keeps moving. If `CURRENT` names the same version twice and it still cannot be
+read, or the version fails its checks (see "Checked before use"), the search returns an error
+saying so, the agent carries on without it, and the next refresh writes a new version without
+reusing the bad one.
+
+Reading `CURRENT` itself has a limit too. Windows refuses to open a file for a moment while another
+process replaces it, and Motoko retries that refusal forever (`code_search.py:187`). Here it is
+retried only up to a time limit, five times the longest refusal measured (measurement 7), the rule
+memory's hub figures follow (`src/memory/hub.ts`). Past the limit, it is the same error and the
+same fresh version at the next refresh.
+
+**Two windows on one project:** a lock per project lets one build or refresh run at a time. A
+window that wants to refresh while the other holds the lock waits in the background, then
+refreshes, so its own edits are never skipped. Searching takes no lock: each window reads whichever
+whole version `CURRENT` names.
+
+**Old versions:** after switching, the builder deletes every version but the current one and the
+one before it, which another window may still be loading. A delete refused because a file is in use
+is tried again at the next refresh.
+
+**Quitting:** the window stops its process. A half-done build leaves a `gen-` folder that `CURRENT`
+never names, and the next build deletes it.
+
+## When things go wrong, and the settings
+
+**Search is off rather than half-working.** If anything stops search from working (no uv, a failed
+install, a model that fails its hash, a process that will not start), the session carries on
+without it, Tachikoma says why in plain words, and `SearchCode` is not offered to the agent, so the
+agent never calls a tool that can only fail. A missing uv is handled as memory handles it: Tachikoma
+asks before installing it.
+
+**The process dies mid-session:** the next search starts it again. If it fails to start that
+second time, search is off for the rest of the session, with the reason shown.
+
+**Out of graphics memory during a build:** the build halves the number of pieces sent at once and
+tries again, down to one piece; if one piece will not fit, it builds on the CPU, in float32. The
+starting number comes from measurement 6.
+
+**A fallback is stable, not a mismatch.** This matters only if measurement 2 makes precision part
+of the encoder; if it does not, precision is never recorded and the question does not arise. If it
+does, the rule is that the index's precision wins. A window loads the model in the precision the
+current index records: an index built in float32 after a fallback is served in float32, on the
+card if it fits and otherwise on the CPU, and every refresh of it stays in float32. The window's
+own choice of precision applies only to a first build. So a fallback never makes the next window
+see a mismatch or ask again. The one case left is an index in bfloat16 on a machine that cannot
+run bfloat16, which only happens if a data folder is copied to another machine. It is treated as
+an index from an older version.
+
+**An index from an older version:** if the model or the splitting rules an index records differ
+from what is installed, no vector is carried over, and the process, holding only the installed
+model, cannot search the old index. In an interactive session Tachikoma asks for a yes for the
+new encoder (see "A yes is for one encoder"):
+- **yes:** the rebuild runs in the background, and until it is done the tool answers that the index
+  is being rebuilt for a new model;
+- **no:** the answer is saved for that encoder, so the question is not asked at every start.
+  Search stays off for the project, with the reason shown, until the user runs `/index`;
+- **`-p`:** never asks and never rebuilds. Search is off for that run, with the reason given.
+
+An index that does not match never starts a build on its own.
+
+**Settings** (`~/.tachikoma/settings.json`): `"search": false` turns search off everywhere. On by
+default, but nothing is built without a yes. The yes or no, per project and per encoder, is kept as
+memory keeps its answer (`src/memory/asked.ts`), outside the project.
+
+**In each mode:**
+- `-p`: never asks, never builds a first index and never rebuilds for a new encoder; it uses and
+  refreshes an index that matches what is installed.
+- Every permission mode, never and auto included: `SearchCode` is read-only, so it never asks.
+- Every sandbox kind: search runs outside the box (see "The parts").
+
+**Other machines:** Windows and Linux get the NVIDIA build when an NVIDIA card is found; Macs use
+Apple's GPU through the standard build; everyone else gets the CPU build. A machine with an AMD card
+gets the CPU build, and the session says plainly that AMD cards are not used yet. On 2026-12-06,
+PyTorch for AMD cards (ROCm) was mature on Linux, but on Windows it was AMD's public preview for
+RX 7000 and 9000 cards only, from AMD's own package server, needing Python 3.12
+(https://www.amd.com/en/blogs/2025/the-road-to-rocm-on-radeon-for-windows-and-linux.html,
+https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/windows/install-pytorch.html,
+https://rocm.blogs.amd.com/artificial-intelligence/comfyui-windows/README.html). Neither can be
+run here: there is no AMD card, and CI has no graphics card.
+
+## Measuring before building, and testing
+
+**Measurements first.** Each gets a script and a written record, and no figure goes into the build
+until it is measured. Anything that loads the user's PC heavily waits for the user's go-ahead and
+runs on a small sample, never a full-load run.
+
+1. **Downloads:** whether `google/embeddinggemma-2` needs a Hugging Face login or licence
+   acceptance; the size of the model and of each PyTorch build (NVIDIA, CPU, Mac). A desk check.
+2. **Speed on the RTX 4070 and on the CPU:** pieces per second while building, time per question,
+   model load time, graphics memory per window. On Tachikoma's own repo, each in the precision that
+   ships: bfloat16 on the 4070, float32 on the CPU. The CPU figure sets the time CPU users are told,
+   whether search is offered to them at all, and whether a first build needs to save work along
+   the way. It also compares bfloat16 and float32 vectors of the same pieces, and the ranking they
+   give, to decide whether precision is part of the encoder's identity. If it is, a CPU fallback
+   re-encodes everything, and questions use the index's precision.
+3. **Accuracy on TypeScript:** about 40 questions about Tachikoma's code with known answer files,
+   approved by the user before the model sees any, as on 2026-10-17. Decides whether whole-file
+   pieces are good enough for languages other than Python and Markdown, or whether splitting by
+   language moves up from "Later".
+4. **Refresh cost:** time to list and fingerprint every file in a large repo. Decides between a
+   full read on each refresh and the agent-written-files fallback.
+5. **Large data files:** file sizes in Tachikoma, Motoko and any repos the user picks, to set the
+   skip rule.
+6. **Starting batch size:** the largest number of pieces at once that runs on the 4070 and on the
+   CPU.
+7. **How long Windows refuses to read `CURRENT` while it is replaced:** the longest refusal over
+   many replaces, at normal load; the reader's limit is five times that (see "A search").
+
+**Tests in the build:**
+- A fake model in tests; no model download in CI, CPU only there.
+- A check that the copied splitting functions are byte-for-byte Motoko's.
+- The `CURRENT` switch and old-version clean-up; two windows sharing the lock; the halving after
+  running out of graphics memory (with the fake); restarting the process; reuse of unchanged
+  pieces; a half-built `gen-` folder ignored; the wording in `-p` and every permission mode.
+- From the review of 2026-12-06: a program-environment file and a hard link to a protected file
+  are never indexed, on a build or a refresh; an index from another encoder is neither searched
+  nor reused; the reader's retry when `CURRENT` moves, and its error when it does not; an empty
+  index, and the last file deleted; a match in a later part of a cut piece gives that part's lines;
+  a saved yes with no finished index starts the build again.
+- From the second review of 2026-12-06: the index is written only in the data folder; a `CURRENT`
+  or folder name not of Tachikoma's form is never used as a path, and the clean-up never follows a
+  link or junction; damaged vectors or a damaged list of pieces give the error and a fresh version;
+  a `CURRENT` refused past the limit gives the error; an index built in float32 after a fallback is
+  served and refreshed in float32 by the next window, with no question; a yes for an older encoder
+  never starts a build with a newer one, a no for the new one is not asked again, and `-p` never
+  rebuilds.
+- A real-model check on the user's terminal checklist at the end.
+
+## Measured
+
+**1. Downloads (2026-12-06, a desk check, nothing installed):**
+- The model needs no login and no licence acceptance: Hugging Face's API for
+  `google/embeddinggemma-2` at revision `914f7f8…` gives `gated: false`, licence Apache 2.0. It is
+  15 files, 1,526 MB in all, almost all of it `model.safetensors` (1,489 MB). The whole file is
+  downloaded even though only the text part is loaded. Hugging Face lists a SHA-256 for each large
+  file, which is what the install checks.
+- PyTorch, newest release 2.15.0 (2026-10-28), for Python 3.13: the CPU build is 127 MB on Windows;
+  the Mac build (Apple's GPU included) is 139 MB; the Windows NVIDIA builds, from PyTorch's own
+  server, are 2,108 MB (CUDA 13.2) and 2,162 MB (CUDA 13.4). On Linux the standard build is the
+  NVIDIA one: 539 MB plus NVIDIA packages it pulls in, of which the seven largest come to about
+  2 GB at their newest versions. The exact Linux total waits for the lock, which fixes those
+  versions. sentence-transformers 6.3.0 (2026-11-11) needs `torch>=2.2`.
+- So a first install is about 1.7 GB on a CPU-only machine and about 3.6 GB on Windows with an
+  NVIDIA card, model included.
+
+## Later
+
+- Searching other repos too (the user, 2026-12-06).
+- AMD cards: Linux ROCm first, then Windows once AMD's preview is finished.
+- Splitting by language (TypeScript, Go, Rust and others), if measurement 3 calls for it.
