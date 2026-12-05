@@ -357,6 +357,31 @@ piece is 826 tokens, the longest 8,193. Run with the existing training environme
 3. **Precision is always part of the encoder,** so the bfloat16-against-float32 ranking test is
    not run. The cost: a CPU fallback re-encodes everything, which is rare.
 
+**3. Accuracy on TypeScript (2026-12-06, `scripts/11/measure-search.py`, results in
+`scripts/11/m3-search-results.json`):** the 42 questions in `scripts/11/questions.yaml`, approved by
+the user unchanged and committed (8269e32) before the model saw them, asked of an index of every
+text file at 2ac698e (536 files, 2,032 pieces, built in 405.7 s, one piece at a time in bfloat16).
+The full ranking is by each file's best piece, as Motoko's search does.
+
+The right code file came back in the 10 results for 30 of the 34 code questions, but first for
+only 7. What usually came above it was a doc saying the same thing. Of the 69 files ranked above
+a right code file, 33 were design or plan docs, 16 the README, 4 test files, 3 other files, and
+13 other source files. Counting only source files in each top 10, the right one came first for 24
+of 34. That is close to Motoko's 25 of 40 for the right file first, but it is read from the top 10
+of a search over everything, not from a search of code alone.
+
+| Questions | First | Top 5 | Top 10 |
+|---|---|---|---|
+| Code questions, the right `.ts` file (main score) | 7 / 34 | 24 / 34 | 30 / 34 |
+| The same, any right file, doc or code | 16 / 34 | 29 / 34 | 32 / 34 |
+| "Where" questions, `.ts` file | 5 / 17 | 13 / 17 | 16 / 17 |
+| "Why" questions, `.ts` file | 2 / 17 | 11 / 17 | 14 / 17 |
+| Doc questions, any right file | 7 / 8 | 7 / 8 | 7 / 8 |
+
+The four code questions missed in the top 10 (T3 at 145th, T20 14th, T32 13th, T25 11th) have
+their answer in a few lines of a long file about something else, where a whole-file piece is
+weakest. One run; 34 questions is a small sample.
+
 ## Later
 
 - Searching other repos too (the user, 2026-12-06).
