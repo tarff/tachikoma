@@ -303,6 +303,34 @@ runs on a small sample, never a full-load run.
 - So a first install is about 1.7 GB on a CPU-only machine and about 3.6 GB on Windows with an
   NVIDIA card, model included.
 
+**2. Speed (2026-12-05 and 06, `scripts/11/measure-speed.py`, on Tachikoma's own repo):** 537
+files, none binary, split by Motoko's rules into 2,058 pieces and 4,966,259 tokens; the median
+piece is 826 tokens, the longest 8,193. Run with the existing training environment (torch
+2.14.1, CUDA 13.0) and the model already on disk, so nothing was installed.
+- **RTX 4070 (12 GB), bfloat16:** a whole first build took 457 s, about 7.6 minutes (4.5 pieces
+  or 10,868 tokens a second). Loading the model took 2.0 s. A question took 0.032 s (median of 20;
+  the slowest was 0.050 s). PyTorch's own peak during the build was 2.5 GB of card memory. The
+  driver's per-process figure (`nvidia-smi`) is not available on Windows, so the window's total
+  is not known exactly.
+- **The same on the card in float32:** 1,201 s, 2.6 times as long.
+- **bfloat16 against float32 vectors of the same pieces:** cosine similarity lowest 0.9964, 1st
+  percentile 0.9981, median 1.0006 (above 1 because bfloat16 vectors are only roughly unit
+  length). Whether that changes which files a question finds was not measured: it needs real
+  questions, so it moves to measurement 3.
+- **CPU, float32, 12 of the 24 threads, below-normal priority, a 5-minute sample** (84 pieces
+  in a fixed random order, 4% of the tokens): 649 tokens a second, so a whole build would take
+  about 2 hours 8 minutes on this machine. Loading took 1.9 s; a question took 0.036 s (median of
+  5). A machine with fewer cores will take longer; this was not measured.
+- **How many pieces at once (part of measurement 6), on the 4070:** timed on the longest pieces
+  (the 1, 2 and 4 longest), 1 at a time took 1.19 s per piece, 2 at a time 0.81 s, 4 at a time 0.86 s, so 2 is the
+  fastest and the build used 2, in both precisions. In the first try, on 2026-12-05, PyTorch was
+  allowed the whole card and given 8 at a time: no out-of-memory error came. Instead the process
+  grew to 43.7 GB of the PC's main memory (0.4 GB free). Most likely the Windows NVIDIA driver,
+  rather than fail, moves the overflow into main memory. With PyTorch held to 10 GB, 8 at a time
+  still took 81.8 s against 3.4 s for 4. So on Windows, "halve when out of memory" alone can
+  leave a build crawling, or fill the PC's memory, instead of failing. The CPU's best number was
+  not measured: the CPU sample ran one piece at a time.
+
 ## Later
 
 - Searching other repos too (the user, 2026-12-06).
