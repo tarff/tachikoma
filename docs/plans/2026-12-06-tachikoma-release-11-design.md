@@ -210,8 +210,8 @@ what it already holds plus what the card has free at that moment, less 40 MB, th
 that measurement 8 found PyTorch's own count does not show. The budget is set when a build or
 refresh starts, after the model is loaded, and once before the model is first loaded. Held to it,
 PyTorch stops with its own out-of-memory error (measurement 8), where without it the Windows
-driver moved the overflow into the PC's memory (measurement 2's first try). If even one piece will
-not fit on the card, it builds on the CPU, in float32.
+driver most likely moved the overflow into the PC's memory (measurement 2's first try). If even
+one piece will not fit on the card, it builds on the CPU, in float32.
 
 Not covered: another program taking card memory while a build runs. The budget is read when the
 build starts, so it can then be more than the card has left, and the driver may again move the
