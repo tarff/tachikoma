@@ -44,8 +44,8 @@ PATIENCE = 60.0
 POLL = 0.01  # test-only: how often a wait looks again; any short time does
 
 
-def wait_until(done, what):
-    deadline = time.monotonic() + PATIENCE
+def wait_until(done, what, patience=PATIENCE):
+    deadline = time.monotonic() + patience
     while not done():
         if time.monotonic() > deadline:
             raise AssertionError(f"waited too long for {what}")
@@ -167,7 +167,8 @@ def serve(settings, index, lock, folder):
         load = fake.load
 
         def held(*args):
-            wait_until(lambda: os.path.exists(os.path.join(control, "load-go")), "load-go")
+            # twice the tests' patience, so a test that waits for this server to exit runs out of patience first
+            wait_until(lambda: os.path.exists(os.path.join(control, "load-go")), "load-go", 2 * PATIENCE)
             return load(*args)
 
         cs._load = held

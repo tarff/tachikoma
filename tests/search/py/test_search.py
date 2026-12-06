@@ -358,32 +358,101 @@ class RefreshAndPrecisionTest(Search):
         refreshing = threading.Thread(target=lambda: answers.append(searcher.refresh(self.root, self.files(), seen,
                                                                                      True)))
         refreshing.start()
-        found = []
-        while refreshing.is_alive():  # searches all through the refresh, encoding included
+        found, deadline = [], time.monotonic() + fs.PATIENCE
+        while refreshing.is_alive() and time.monotonic() < deadline:  # searches all through the refresh
             found.append(searcher.search(f"question {len(found)}")["outcome"])
         refreshing.join(fs.PATIENCE)
+        self.assertFalse(refreshing.is_alive(), "the searches kept the refresh from the model")
         self.assertEqual(answers[0]["outcome"], "published")
         self.assertEqual(set(found), {"found"})
         self.assertEqual(most[0], 1)
 
     def test_turns_go_in_the_order_they_were_asked_for(self):
-        turns, order, asking = cs.Turns(), [], threading.Event()
+        turns, order = cs.Turns(), []
 
         def other():
-            asking.set()
             with turns:
                 order.append("other")
 
         turns.acquire()
         waiting = threading.Thread(target=other)
         waiting.start()
-        asking.wait(fs.PATIENCE)
-        time.sleep(0.05)  # test-only: time for the other thread to be waiting on the turn
+        fs.wait_until(lambda: turns._given == 2, "the other caller to be queued")  # the holder's ticket and its own
         turns.release()
         with turns:  # the thread that let go asks again at once: the one that was waiting goes first
             order.append("again")
         waiting.join(fs.PATIENCE)
         self.assertEqual(order, ["other", "again"])
+
+    def test_close_ends_every_wait_for_the_model_and_each_answers_closed(self):
+        self.write("a.ts", "alpha\n")
+        self.published()
+        self.fresh()
+        gate, load = threading.Event(), self.fake.load
+        self.addCleanup(gate.set)
+        self.patch("_load", lambda *args: (gate.wait(2 * fs.PATIENCE), load(*args))[1])  # outlasts the test's waits
+        searcher = self.searcher()  # its first load waits on the gate
+        answers = {}
+        calls = {"status": searcher.status, "search": lambda: searcher.search("x"),
+                 "refresh": lambda: searcher.refresh(self.root, self.files(), cs.read_current(self.index), True)}
+        waiting = [threading.Thread(target=lambda name=name, call=call: answers.__setitem__(name, call()))
+                   for name, call in calls.items()]
+        for thread in waiting:
+            thread.start()
+        fs.wait_until(lambda: searcher.models.turn._given == 3, "the search and the refresh to wait for the model")
+        searcher.close()
+        for thread in waiting:
+            thread.join(fs.PATIENCE)
+        self.assertFalse(gate.is_set())  # all answered while the load still waits
+        self.assertEqual(answers, {"status": {"outcome": "closed"}, "search": {"outcome": "closed"},
+                                   "refresh": {"outcome": "closed"}})
+        self.assert_lock_free()
+
+    def test_a_build_stopped_while_reading_or_cutting_files_stops_there_and_keeps_saved_work(self):
+        self.write_many(3)
+        stop = threading.Event()
+        self.fake.between = lambda: stop.set()  # the first piece is encoded and saved, then the build stops
+        self.assertEqual(self.run_build(stop=stop), {"outcome": "stopped"})
+        self.fake.between = None
+        (saved,) = self.versions()
+        before = self.snapshot(self.index)
+        opened, open_file = [], cs._open_file
+
+        def reading(path, mode):
+            opened.append(path)
+            stop.set()  # asked to stop while the first file is read
+            return open_file(path, mode)
+
+        for phase in ("reading", "cutting"):
+            with self.subTest(phase):
+                stop.clear()
+                self.fake.events.clear()
+                cut = []
+                if phase == "reading":
+                    self.patch("_open_file", reading)
+                else:
+                    self.patch("_open_file", open_file)
+                    tokenize = fm.Tokenizer.__call__
+
+                    def cutting(tokenizer, *args, **kwargs):
+                        cut.append(args[0])
+                        stop.set()  # asked to stop while the first file is cut
+                        return tokenize(tokenizer, *args, **kwargs)
+
+                    self.fake.tokenizer.__class__ = type("Stopping", (fm.Tokenizer,), {"__call__": cutting})
+                self.assertEqual(self.run_build(stop=stop), {"outcome": "stopped"})
+                self.fake.tokenizer.__class__ = fm.Tokenizer
+                if phase == "reading":
+                    self.assertEqual(len(opened), 1)
+                else:
+                    self.assertEqual(len({text for text in cut if "f1.ts" in text or "f2.ts" in text}), 0)
+                self.assertEqual(self.fake.encoded(), [])
+                self.assertIsNone(cs.read_current(self.index))  # nothing published
+                self.assertEqual(self.snapshot(self.index), before)  # the saved piece is kept as it was
+                self.assert_lock_free()
+        result = self.published()
+        self.assertEqual((result["pieces"], result["encoded"]), (3, 2))  # the saved piece is taken, not encoded
+        self.assertNotIn(saved, self.versions())
 
     def test_close_stops_a_running_build_before_its_next_piece_and_waits_for_it(self):
         self.write_many(3)
@@ -566,6 +635,21 @@ class ServerTest(Build):
         self.assertEqual(len(vectors), 1)  # the piece it was paused after, and no other
         self.assertEqual(wire.outcome(self.search(wire)), {"outcome": "no index"})  # the server is still there
         self.assertEqual(wire.outcome(self.refresh(wire))["outcome"], "published")
+
+    def test_closing_the_servers_input_while_the_model_still_loads_ends_it(self):
+        wire, control = self.server(hold_load=True)
+        asking = wire.call("status", {})
+        searching = self.search(wire)
+        wire.proc.stdin.close()
+        wire.answer(asking)  # each call is ended by the closed input
+        wire.answer(searching)
+        try:
+            wire.proc.wait(fs.PATIENCE)  # the load never ends: load-go is made only after this
+        except subprocess.TimeoutExpired:
+            wire.proc.kill()
+            self.fail("the server did not exit while its model was still loading")
+        self.assertTrue(os.path.exists(os.path.join(control, "exited")))
+        self.assertFalse(os.path.exists(os.path.join(control, "load-go")))
 
     def test_closing_the_servers_input_mid_build_ends_it_before_the_next_piece(self):
         self.write_many(3)

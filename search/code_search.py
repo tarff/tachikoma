@@ -805,21 +805,38 @@ def _hold_to_budget():
     return True
 
 
+class Closed(Exception):
+    """The process is closing: a caller waiting for the model, or for its first load, gets no turn (plan step 6)."""
+
+
+class _Stopped(Exception):
+    """A build told to stop while it read or cut the files: it stops there, before the next file."""
+
+
 class Turns:
     """The model, used by one caller at a time, each in the order it asked (release 11 plan, step 6): a build takes a
     turn for each piece and lets go between pieces, so a search that is waiting goes next. Unlike threading.Lock, the
-    thread that lets go cannot take it straight back while another is waiting."""
+    thread that lets go cannot take it straight back while another is waiting. Once closed, every caller still waiting,
+    and every later one, gets Closed instead of a turn."""
 
     def __init__(self):
         self._changed = threading.Condition()
         self._given = self._serving = 0
+        self._closed = False
 
     def acquire(self):
         with self._changed:
             ticket = self._given
             self._given += 1
-            while ticket != self._serving:
+            while ticket != self._serving and not self._closed:
                 self._changed.wait()
+            if self._closed:
+                raise Closed()
+
+    def close(self):
+        with self._changed:
+            self._closed = True
+            self._changed.notify_all()
 
     def release(self):
         with self._changed:
@@ -914,11 +931,13 @@ def _file_bytes(path):
         return "could not be opened"
 
 
-def _texts(files):
+def _texts(files, stop=None):
     """[(path to show, text)] for the files that are read, and how many were skipped and why. Text is UTF-8 with bad
-    bytes replaced and line endings left as they are (plan 2b item 26)."""
+    bytes replaced and line endings left as they are (plan 2b item 26). Raises _Stopped before the next file once
+    `stop` is set."""
     texts, skipped = [], {"vanished": 0, "binary": 0, "no room for the title": 0, "could not be opened": 0}
     for path, shown in files:
+        _check(stop)
         data = _file_bytes(path)
         if isinstance(data, str):
             skipped[data] += 1
@@ -934,14 +953,21 @@ def _key(used, text):
     return hashlib.sha256((json.dumps(used, sort_keys=True) + "\n" + text).encode("utf-8")).hexdigest()
 
 
-def _parts(model, project, texts, used, skipped, turn):
+def _check(stop):
+    if stop is not None and stop.is_set():
+        raise _Stopped()
+
+
+def _parts(model, project, texts, used, skipped, turn, stop):
     """The parts of every file, split and cut with the copied functions, as ({"file", "first", "last", "key"}, and
     {key: (title, text)}). Around the copied fit (plan 2b item 27): a file whose title leaves no room for text is
     skipped and counted, and an empty part is dropped. The copied fit returns only each part's text; the parts are one
     unbroken run ending at the end of the piece, so each part's place is found by counting back from that end by the
-    parts' lengths, and checked. Each file is cut within a turn of the model, since a search uses the same tokenizer."""
+    parts' lengths, and checked. Each file is cut within a turn of the model, since a search uses the same tokenizer.
+    Raises _Stopped before the next file once `stop` is set."""
     parts, inputs = [], {}
     for shown, text in texts:
+        _check(stop)
         with turn:
             title = f"{project}/{shown}"  # the user's answer to Q2 (a): the project folder's name and the path
             if LIMIT - len(model.tokenizer(doc_input(model, CFG, title, ""))["input_ids"]) <= 0:
@@ -1044,6 +1070,8 @@ def build(index, lock, root, files, seen, models, whole=True, stop=None, progres
         if now != seen:
             return {"outcome": "moved", "current": now}
         return _build(index, root, files, models, whole, stop, progress)
+    except _Stopped:
+        return {"outcome": "stopped"}  # as a stop between pieces: nothing published, the work already saved kept
     finally:
         held.close()
 
@@ -1071,7 +1099,7 @@ def _build(index, root, files, models, whole, stop, progress):
         if why is not None:
             return {"outcome": "not allowed", "why": why}
     os.makedirs(index, exist_ok=True)  # only now, so a refusal leaves nothing behind; the lock is outside this folder
-    texts, skipped = _texts(files)
+    texts, skipped = _texts(files, stop)
     why = None
     while True:
         try:
@@ -1144,7 +1172,7 @@ def _attempt(index, root, texts, skipped, models, precision, device, fallback, c
     for got, vectors in saved_work(index, current, width).values():
         if got["encoder"] == used:
             old.update(vectors)
-    parts, inputs = _parts(words, os.path.basename(root), texts, used, skipped, models.turn)
+    parts, inputs = _parts(words, os.path.basename(root), texts, used, skipped, models.turn, stop)
     new = to_encode([part["key"] for part in parts], old)
     journal, made, spent = None, {}, 0.0
     try:
@@ -1223,7 +1251,8 @@ class Searcher:
     def __init__(self, index, lock, models):
         self.index, self.lock, self.models = index, lock, models
         self.held = None  # (name, encoder, vectors, pieces) of the version last searched
-        self.loaded = threading.Event()  # the first load has ended, however it ended
+        self.loaded = threading.Event()  # the first load has ended, however it ended, or the process is closing
+        self.closed = False
         self.builds, self.guard = [], threading.Lock()
 
     def begin(self):
@@ -1279,12 +1308,15 @@ class Searcher:
         """{"outcome": "found", "text": the 10 best files, best first, one per line as `path:first-last  score`}, or a
         named outcome: "no index", "no files match", "another encoder", "damaged", "no room" (for the model or for this
         question; the next search tries again, plan 2b item 32) or "could not be loaded" (plan 2b item 33), each but the
-        first two with why."""
-        with self.models.turn:
-            try:
-                return self._answer(question)
-            except _Outcome as outcome:
-                return outcome.answer
+        first two with why; or "closed" when the process closes while it waits for the model."""
+        try:
+            with self.models.turn:
+                try:
+                    return self._answer(question)
+                except _Outcome as outcome:
+                    return outcome.answer
+        except Closed:
+            return {"outcome": "closed"}
 
     def _answer(self, question):
         (_, used, vectors, parts), model = self._current(machine())
@@ -1343,14 +1375,17 @@ class Searcher:
     def refresh(self, root, files, seen, whole, stop=None, progress=None):
         """Builds or refreshes the index (build()), answering only once the writer has stopped and let the lock go:
         build()'s answers, {"outcome": "could not be loaded", "why"} (plan 2b item 33), or {"outcome": "failed", "why"}
-        for any other error that ended it. files: [[absolute path, path to show]]. stop: set to stop before the next
-        piece; close() sets it too."""
+        for any other error that ended it, or {"outcome": "closed"} when the process closed while it waited for the
+        model. files: [[absolute path, path to show]]. stop: set to stop before the next file or piece; close() sets it
+        too."""
         running = (threading.Event() if stop is None else stop, threading.Event())
         with self.guard:
             self.builds.append(running)
         try:
             return build(self.index, self.lock, root, [tuple(file) for file in files], seen, self.models, whole,
                          running[0], progress)
+        except Closed:
+            return {"outcome": "closed"}
         except LoadFailed as err:
             return {"outcome": "could not be loaded", "why": str(err)}
         except Exception as err:
@@ -1364,8 +1399,11 @@ class Searcher:
         """Where things stand (plan step 6), the three decisions of plan 2b item 29 kept apart: what the published
         record says; whether its vectors could be loaded and checked; nothing about permission, which is Tachikoma's.
         Also whether saved work is waiting, what this machine runs as PyTorch reports it now (plan 2b item 31), and the
-        model's state. It waits for the first load to end, which gives the model's width for the check."""
+        model's state. It waits for the first load to end, which gives the model's width for the check, and answers
+        {"outcome": "closed"} if the process closes first."""
         self.loaded.wait()
+        if self.closed:
+            return {"outcome": "closed"}
         found = machine()
         record, searchable = {"state": "nothing"}, {"state": "not checked"}
         try:
@@ -1401,8 +1439,12 @@ class Searcher:
         return {"state": "yes"}
 
     def close(self):
-        """Stops every running build before its next piece, and waits until each has let go of the lock (design,
-        "Quitting")."""
+        """Ends every wait for the model and for its first load, each answering "closed", however long the load takes;
+        stops every running build before its next file or piece; and waits until each has let go of the lock (design,
+        "Quitting"). A caller using the model now finishes its piece or question first."""
+        self.closed = True
+        self.models.turn.close()
+        self.loaded.set()
         with self.guard:
             running = list(self.builds)
         for stop, _ in running:
