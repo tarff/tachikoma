@@ -382,6 +382,36 @@ The four code questions missed in the top 10 (T3 at 145th, T20 14th, T32 13th, T
 their answer in a few lines of a long file about something else, where a whole-file piece is
 weakest. One run; 34 questions is a small sample.
 
+**Choice from measurement 3** (the user, 2026-12-06, "Yes continue" to the recommendation): build
+with whole-file pieces as designed. Splitting by language stays under "Later", and no "code only"
+switch for `SearchCode` was tested.
+
+**4 and 5. Refresh cost and file sizes (2026-12-06, `scripts/11/measure-refresh.ts`):** on
+Tachikoma, Motoko and the user's four largest other local repos (220 to 650 files each; no local
+repo has more), each listed three times in a row with Glob's lister and Grep's checks, then every
+file read and its SHA-256 taken, as a refresh would.
+- **Refresh:** listing took 26 to 156 ms per repo. Reading and fingerprinting every file took 46
+  to 286 ms when the files were in the disk cache (the second and third runs), and up to 10.9 s
+  on the first run for the largest, 201 MB of files. That is about 0.1 to 0.5 ms a file when
+  cached. A repo of 50,000 files would take seconds, but that is an estimate: none was measured.
+- **Sizes:** in Tachikoma, 92% of the text is code and docs; the largest is a 1 MB test file. In
+  the four other repos, 47% to 97% of the text is data, in `.csv`, `.json`, `.jsonl`,
+  `.log`, `.txt` and lock files, up to 4.3 MB a file; the largest code or doc file there is 251 KB.
+  One repo holds 140 MB of `.json` data, about 50 million tokens at Tachikoma's rate of 2.9 bytes
+  a token: roughly 1.3 hours on the 4070 and 21 hours on the CPU. Sizes overlap, so no file size
+  separates data from code: data files from 800 KB, code and tests up to 1 MB.
+
+**7. `CURRENT` while it is replaced (2026-12-06, `scripts/11/measure-current.py`):** a writer
+replacing `CURRENT` as Motoko's publish does, as fast as it can (about 400 a second, far more
+than any refresh), and a reader reading it as fast as it can, for 60 s, four times.
+- The reader was refused in spells whose longest was 245, 194, 193 and 278 ms, so the reader's
+  limit is 5 × 278 ms, about 1.4 s. The writer was refused too, up to 282 ms; Motoko's writer
+  retries without a limit.
+- In one run of the four, the reader also found `CURRENT` missing altogether, 10,408 times; the
+  other three never did. The cause was not found. Motoko's reader does not retry that, so a search
+  would have failed.
+- No read ever saw a half-written `CURRENT`.
+
 ## Later
 
 - Searching other repos too (the user, 2026-12-06).
