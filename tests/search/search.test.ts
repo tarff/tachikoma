@@ -873,6 +873,23 @@ describe("what the process reports", () => {
     expect(await asked).toEqual({ is: "cancelled" });
   });
 
+  it("closes without an error when the process's stop fails, after that stop has ended", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    let ended = false;
+    const m = service(s, { stop: async () => {
+      await pause(50);
+      ended = true;
+      throw new Error("the stop broke");
+    } });
+    await m.search.start();
+    await m.search.settle();
+    await expect(m.search.close()).resolves.toBeUndefined();
+    expect(ended).toBe(true);
+    expect(m.errors).toEqual([]);
+    expect(last(m)).toEqual({ is: "closed" });
+  });
+
   it("keeps the one row and its reason when stopping the process whose model was lost fails", async () => {
     const s = setup();
     publishVersion(s.index);

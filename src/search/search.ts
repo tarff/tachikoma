@@ -273,7 +273,9 @@ export class Search {
     this.#closed = true;
     this.#stop.abort();
     while (this.#tasks.size) await Promise.all([...this.#tasks]);
-    await this.#proc?.stop();
+    // Waits for the stop to end; a stop that fails is not the close's failure (the step 13 re-check, the user's
+    // choice).
+    await this.#proc?.stop().catch(() => {});
   }
 
   // Records the yes (unless the launch's saved one starts it), installs if needed, and builds. A process that went off
