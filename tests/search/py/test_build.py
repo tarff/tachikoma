@@ -1,0 +1,844 @@
+"""Release 11 step 5: building and refreshing an index (design, "What happens when", "Out of graphics memory during a
+build", "A fallback is stable, not a mismatch" and "An index from an older version"; plan step 5 and 2b items 10 and
+23-35; the user's answers Q2 (a), Q3 (a), Q13 (ii) (a), Q14 (b), and the 40 MB margin chosen after measurement 8).
+
+Every build here uses tests/search/py/fake_model.py in place of the model, its tokenizer and PyTorch's card; PyTorch is
+never loaded and no graphics card is touched. Every file a test makes is inside a temp folder it made and removes. Links
+are made only to folders the test made, and the test removes them itself, without following them.
+"""
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+FAKE = HERE / "fake_model.py"
+
+
+def load(path, name):
+    sys.dont_write_bytecode = True  # no search/__pycache__ (see test_copied.py)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+fm = load(FAKE, "fake_model")
+cs = fm.cs  # the same search/code_search.py the helper process runs
+WIDTH = fm.WIDTH
+MB = 2**20
+MARGIN = 40 * MB  # the user's margin after measurement 8 (design, "Measured" 8), MB being 2^20 bytes
+NAME_A = "gen-20200101T000000000001Z"  # a name of the exact form, with no folder behind it
+
+
+def key_of(text, precision):
+    """A part's key as the design gives it: the SHA-256 of the encoder and the model input together."""
+    return hashlib.sha256((json.dumps(cs.encoder(precision), sort_keys=True) + "\n" + text).encode("utf-8")).hexdigest()
+
+
+def doc(title, text):
+    return f"title: {title}{fm.JOIN}{text}"
+
+
+def cut(text, room):
+    """(first line, last line, text) of each part the copied fit makes of a whole-file piece at `room` words: each part
+    from its first word to the next part's first word, the last to the end; lines found by counting line feeds."""
+    starts = [m.start() for m in re.finditer(r"\S+", text)][::room]
+    ends = starts[1:] + [len(text)]
+    return [(text.count("\n", 0, a) + 1, text.count("\n", 0, b - 1) + 1, text[a:b]) for a, b in zip(starts, ends)]
+
+
+class Clock:
+    """Stands in for time: a sleep only moves the clock on, and waiting far past the limit fails the test."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+        if self.t > 10 * cs.CURRENT_LIMIT:
+            raise AssertionError("still retrying far past the limit")
+
+
+def link_folder(target, at):
+    """A link to a folder: a junction on Windows, which needs no special rights, a symbolic link elsewhere."""
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(at))
+    else:
+        os.symlink(target, at, target_is_directory=True)
+
+
+class Build(unittest.TestCase):
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="tachi-search-build-")
+        self.links = []
+        self.addCleanup(self.remove_base, self.base, self.links)  # this base, even when a test calls setUp again
+        self.root = os.path.join(self.base, "proj")
+        os.mkdir(self.root)
+        self.index = os.path.join(self.base, "data", "index", "h")
+        os.makedirs(os.path.dirname(self.index))  # the data folder's index folder; the build makes the project's
+        self.locks = os.path.join(self.base, "data", "index-locks", "h")
+        os.makedirs(self.locks)  # the lock's folder is the caller's to make, as for Node's tryLock
+        self.lock = os.path.join(self.locks, "build.lock")
+        self.use(fm.Fake())
+
+    def remove_base(self, base, links):
+        for at in links:  # the link itself, never what it points at
+            if os.path.lexists(at):
+                os.rmdir(at) if os.name == "nt" else os.unlink(at)
+        shutil.rmtree(base)
+
+    def use(self, fake):
+        """Builds from now on with `fake`, in a fresh process's state (no model loaded yet)."""
+        self.fake = fake
+        for name, value in fake.hooks().items():
+            self.patch(name, value)
+        self.fresh()
+
+    def fresh(self):
+        self.models = cs.Models(os.path.join(self.base, "model"))
+
+    def patch(self, name, value):
+        patch = mock.patch.object(cs, name, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def write(self, name, data):
+        path = os.path.join(self.root, *name.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data.encode("utf-8") if isinstance(data, str) else data)
+        return path
+
+    def write_many(self, n):
+        for i in range(n):
+            self.write(f"f{i}.ts", f"content {i}\n")
+
+    def files(self):
+        out = []
+        for folder, dirs, names in os.walk(self.root):
+            dirs.sort()
+            for name in sorted(names):
+                path = os.path.join(folder, name)
+                out.append((path, os.path.relpath(path, self.root).replace(os.sep, "/")))
+        return out
+
+    def run_build(self, files=None, seen="now", **options):
+        if seen == "now":
+            seen = cs.read_current(self.index)
+        files = self.files() if files is None else files
+        return cs.build(self.index, self.lock, self.root, files, seen, self.models, **options)
+
+    def published(self, **options):
+        result = self.run_build(**options)
+        self.assertEqual(result["outcome"], "published", result)
+        return result
+
+    def current(self):
+        return cs.load_current(self.index, WIDTH)
+
+    def snapshot(self, folder):
+        """Every entry under `folder`, each file with its size and time, to show nothing was written."""
+        out = {}
+        for at, dirs, names in os.walk(folder):
+            for name in dirs:
+                out[os.path.relpath(os.path.join(at, name), folder)] = "folder"
+            for name in names:
+                st = os.lstat(os.path.join(at, name))
+                out[os.path.relpath(os.path.join(at, name), folder)] = (st.st_size, st.st_mtime_ns)
+        return out
+
+    def assert_lock_free(self):
+        lock = cs.try_lock(self.lock)
+        self.assertIsNotNone(lock)
+        lock.close()
+
+    def versions(self):
+        return sorted(n for n in os.listdir(self.index) if cs.VERSION.fullmatch(n))
+
+    def record(self):
+        return self.current()[1]
+
+    def inputs(self, shown):
+        """What the fake was asked to encode for the file `shown`."""
+        return [t for t in self.fake.encoded() if t.startswith(f"title: proj/{shown}{fm.JOIN}")]
+
+
+class FirstBuildTest(Build):
+    def test_a_first_build_publishes_every_piece_with_the_title_form_chosen_in_q2(self):
+        self.write("src/a.ts", "export const a = 1;\n")
+        self.write("README.md", "# Title\ntext\n# Next\nmore\n")
+        result = self.published()
+        name, record, vectors, parts = self.current()
+        self.assertEqual(result["version"], name)
+        self.assertEqual(record, {"encoder": cs.encoder("bfloat16"), "fallback": False})
+        self.assertEqual([(p["file"], p["first"], p["last"]) for p in parts],
+                         [("README.md", 1, 2), ("README.md", 3, 4), ("src/a.ts", 1, 1)])
+        # Q2 (a): the project folder's name and the path in the model's input; the path alone in the index
+        self.assertEqual(self.fake.encoded(), [doc("proj/README.md", "# Title\ntext\n"),
+                                               doc("proj/README.md", "# Next\nmore\n"),
+                                               doc("proj/src/a.ts", "export const a = 1;\n")])
+        self.assertEqual([p["key"] for p in parts], [key_of(t, "bfloat16") for t in self.fake.encoded()])
+        self.assertEqual((result["pieces"], result["encoded"]), (3, 3))
+
+    def test_stored_vectors_are_float32_whatever_the_model_returned(self):
+        self.write("a.ts", "one two\n")
+        self.published()
+        vectors = self.current()[2]
+        self.assertEqual(vectors.dtype, np.float32)
+        np.testing.assert_array_equal(vectors[0], np.array(fm.vector(doc("proj/a.ts", "one two\n")), dtype=np.float32))
+
+    def test_progress_comes_after_each_piece(self):
+        self.write_many(3)
+        seen = []
+        self.published(progress=lambda done, total, seconds: seen.append((done, total, seconds)))
+        self.assertEqual([(done, total) for done, total, _ in seen], [(1, 3), (2, 3), (3, 3)])
+        self.assertTrue(all(isinstance(seconds, float) and seconds >= 0 for _, _, seconds in seen))
+
+    def test_a_first_build_writes_the_projects_real_path_once(self):
+        self.write("a.ts", "x\n")
+        self.published()
+        with open(os.path.join(self.index, cs.PROJECT), encoding="utf-8") as f:
+            self.assertEqual(f.read(), self.root)
+        with open(os.path.join(self.index, cs.PROJECT), "w", encoding="utf-8") as f:
+            f.write("written by an answer first")
+        self.write("b.ts", "y\n")
+        self.published()
+        with open(os.path.join(self.index, cs.PROJECT), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "written by an answer first")
+
+    def test_the_index_folder_is_the_only_place_written(self):
+        self.write("a.ts", "x\n")
+        self.write("docs/b.md", "# B\ny\n")
+        skip = (os.path.join("data", "index", "h"), os.path.join("data", "index-locks", "h"))
+        before = {k: v for k, v in self.snapshot(self.base).items() if not k.startswith(skip)}
+        self.published()
+        self.write("a.ts", "changed\n")
+        before[os.path.join("proj", "a.ts")] = self.snapshot(self.base)[os.path.join("proj", "a.ts")]
+        self.published()
+        after = {k: v for k, v in self.snapshot(self.base).items() if not k.startswith(skip)}
+        self.assertEqual(after, before)
+        self.assertEqual(os.listdir(os.path.dirname(self.index)), ["h"])
+        self.assertEqual(set(os.listdir(self.index)) - set(self.versions()), {cs.CURRENT, cs.NOTE, cs.PROJECT})
+
+
+class RefreshTest(Build):
+    def test_unchanged_pieces_are_not_re_encoded(self):
+        self.write("a.ts", "alpha\n")
+        self.write("b.ts", "beta\n")
+        self.published()
+        self.fake.events.clear()
+        self.write("b.ts", "beta changed\n")
+        result = self.published()
+        self.assertEqual(self.fake.encoded(), [doc("proj/b.ts", "beta changed\n")])
+        self.assertEqual((result["pieces"], result["encoded"]), (2, 1))
+        self.assertEqual(sorted(p["file"] for p in self.current()[3]), ["a.ts", "b.ts"])
+
+    def test_a_deleted_files_pieces_are_gone(self):
+        self.write("a.ts", "alpha\n")
+        gone = self.write("b.ts", "beta\n")
+        self.published()
+        os.remove(gone)
+        self.published()
+        self.assertEqual([p["file"] for p in self.current()[3]], ["a.ts"])
+
+    def test_an_empty_file_list_publishes_an_empty_version(self):
+        result = self.published(files=[])
+        name, record, vectors, parts = self.current()
+        self.assertEqual((parts, vectors.shape, result["version"]), ([], (0, WIDTH), name))
+
+    def test_the_last_file_deleted_publishes_an_empty_version(self):
+        gone = self.write("a.ts", "alpha\n")
+        first = self.published()["version"]
+        os.remove(gone)
+        second = self.published()["version"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.current()[3], [])
+
+    def test_a_build_told_to_stop_stops_before_the_next_piece(self):
+        self.write_many(5)
+        stop = threading.Event()
+        self.fake.between = lambda: len(self.fake.encoded()) == 2 and stop.set()
+        self.assertEqual(self.run_build(stop=stop), {"outcome": "stopped"})
+        self.assertEqual(len(self.fake.encoded()), 2)
+        self.assertIsNone(cs.read_current(self.index))
+        self.assert_lock_free()
+        self.fake.between = None
+        self.fake.events.clear()
+        self.published()
+        self.assertEqual(len(self.fake.encoded()), 3)
+
+
+class SavedWorkTest(Build):
+    def test_a_build_ended_by_an_error_leaves_work_that_the_next_build_finishes(self):
+        self.write_many(5)
+        self.fake.fail_at = 3
+        with self.assertRaisesRegex(RuntimeError, "ends with an error"):
+            self.run_build()
+        self.assert_lock_free()
+        self.assertIsNone(cs.read_current(self.index))
+        self.assertEqual(len(self.versions()), 1)  # a folder CURRENT never names
+        self.fake.fail_at = None
+        self.fake.events.clear()
+        self.published()
+        self.assertEqual(len(self.fake.encoded()), 3)
+        self.assertEqual(len(self.current()[3]), 5)
+
+    def test_a_damaged_unfinished_folder_gives_a_full_build_reusing_nothing(self):
+        self.write_many(5)
+        self.fake.fail_at = 4
+        with self.assertRaises(RuntimeError):
+            self.run_build()
+        journal = os.path.join(self.index, self.versions()[0], cs.JOURNAL)
+        with open(journal, "rb") as f:
+            data = bytearray(f.read())
+        size = 32 + 4 * WIDTH + 32
+        middle = data.index(b"\n") + 1 + size + 40  # inside the second of three records
+        data[middle] ^= 0xFF
+        with open(journal, "wb") as f:
+            f.write(data)
+        self.fake.fail_at = None
+        self.fake.events.clear()
+        self.published()
+        self.assertEqual(len(self.fake.encoded()), 5)
+
+    def test_a_finished_version_never_published_gives_the_next_build_every_vector_after_a_failed_replace(self):
+        self.write_many(3)
+        clock = Clock()
+        self.patch("_now", clock.now)
+        self.patch("_sleep", clock.sleep)
+        with mock.patch.object(cs, "_replace", side_effect=PermissionError(13, "refused")):
+            with self.assertRaises(cs.PublishFailed):
+                self.run_build()
+        self.assert_lock_free()
+        self.assertIsNone(cs.read_current(self.index))
+        self.fake.events.clear()
+        self.published()
+        self.assertEqual(self.fake.encoded(), [])
+        self.assertEqual(len(self.current()[3]), 3)
+
+
+class KilledWriterTest(Build):
+    """The writer is a second process, killed outright; the reads are this process's."""
+
+    def setUp(self):
+        super().setUp()
+        self.use(fm.Fake(device="cpu", bfloat16=False))  # the machine the helper builds on
+        self.write_many(5)
+
+    def kill_at(self, point, n):
+        args = [sys.executable, "-I", "-B", str(FAKE), point, self.index, self.lock, self.root, str(n)]
+        pipe = subprocess.PIPE
+        helper = subprocess.Popen(args, stdin=pipe, stdout=pipe, stderr=pipe, text=True)
+        line = helper.stdout.readline().split()
+        helper.kill()
+        _, errors = helper.communicate()
+        self.assertEqual(line[:2], ["at", point], errors)
+        return line[2]
+
+    def test_a_writer_killed_mid_record_leaves_every_earlier_record_to_the_next_build(self):
+        name = self.kill_at("mid-record", 2)
+        self.assertEqual(self.versions(), [name])
+        self.published()
+        self.assertEqual(len(self.fake.encoded()), 3)
+        self.assertEqual(len(self.current()[3]), 5)
+
+    def test_a_writer_killed_after_the_marker_gives_the_next_build_every_vector(self):
+        name = self.kill_at("after-marker", 0)
+        self.assertTrue(os.path.exists(os.path.join(self.index, name, cs.MARKER)))
+        self.assertIsNone(cs.read_current(self.index))
+        self.published()
+        self.assertEqual(self.fake.encoded(), [])
+        self.assertEqual(len(self.current()[3]), 5)
+
+
+class DamagedTest(Build):
+    def damage(self):
+        self.write_many(3)
+        name = self.published()["version"]
+        with open(os.path.join(self.index, name, cs.VECTORS), "wb") as f:
+            f.write(b"not a table of numbers")
+        with self.assertRaises(cs.Damaged):  # what a search meets
+            self.current()
+        self.fake.events.clear()
+        return name
+
+    def test_a_damaged_index_is_replaced_by_the_next_refresh_with_every_piece_encoded_again(self):
+        damaged = self.damage()
+        result = self.published()
+        self.assertNotEqual(result["version"], damaged)
+        self.assertEqual(len(self.fake.encoded()), 3)
+        self.assertEqual(len(self.current()[3]), 3)
+
+    def test_with_the_repair_forbidden_a_damaged_index_writes_nothing_and_says_why(self):
+        damaged = self.damage()
+        before = self.snapshot(self.index)
+        result = self.run_build(whole=False)
+        self.assertEqual(result["outcome"], "not allowed")
+        self.assertIn("could not be read or failed its checks", result["why"])
+        self.assertEqual(self.snapshot(self.index), before)
+        self.assertEqual(cs.read_current(self.index), damaged)
+        self.assertEqual(self.fake.encoded(), [])
+
+
+class EncoderTest(Build):
+    def test_an_index_from_another_encoder_is_not_reused(self):
+        changes = {
+            "revision": (lambda: mock.patch.dict(cs.CFG, {"revision": "another revision"}), "bfloat16"),
+            "rules version": (lambda: mock.patch.object(cs, "RULES_VERSION", "another rules version"), "bfloat16"),
+            # a bfloat16 index on a machine that cannot run it (a copied data folder)
+            "precision": (lambda: mock.patch.dict(self.fake.found, {"bfloat16": False}), "float32"),
+        }
+        for what, (change, precision) in changes.items():
+            with self.subTest(what):
+                self.setUp()
+                self.write_many(3)
+                self.published()
+                self.fake.events.clear()
+                with change():
+                    self.published()
+                    self.assertEqual(len(self.fake.encoded(precision)), 3)
+                    self.assertEqual(self.record()["encoder"], cs.encoder(precision))
+
+    def test_with_a_whole_re_encode_forbidden_an_index_from_another_encoder_writes_nothing(self):
+        self.write_many(3)
+        name = self.published()["version"]
+        before = self.snapshot(self.index)
+        with mock.patch.object(cs, "RULES_VERSION", "another rules version"):
+            result = self.run_build(whole=False)
+        self.assertEqual(result["outcome"], "not allowed")
+        self.assertEqual(self.snapshot(self.index), before)
+        self.assertEqual(cs.read_current(self.index), name)
+
+    def test_with_a_whole_re_encode_forbidden_nothing_published_writes_nothing(self):
+        self.write_many(1)
+        result = self.run_build(whole=False)
+        self.assertEqual(result["outcome"], "not allowed")
+        self.assertEqual(self.versions(), [])
+        self.assertEqual(self.fake.encoded(), [])
+
+    def test_the_device_and_precision_follow_the_machine(self):
+        cases = [({"device": "cuda", "bfloat16": True}, "bfloat16", "cuda"),
+                 ({"device": "cuda", "bfloat16": False}, "float32", "cpu"),
+                 ({"device": "mps", "bfloat16": False}, "float32", "mps"),
+                 ({"device": "cpu", "bfloat16": False}, "float32", "cpu")]
+        for found, precision, device in cases:
+            with self.subTest(found):
+                self.assertEqual(cs._own(found), precision)
+                self.assertEqual(cs._where(found, precision), device)
+                self.assertEqual(cs._where(found, "float32"), device)
+
+    def test_a_first_build_on_an_nvidia_card_without_bfloat16_runs_on_the_cpu_in_float32(self):
+        self.use(fm.Fake(device="cuda", bfloat16=False))
+        self.write_many(1)
+        self.assertEqual(self.published()["device"], "cpu")
+        self.assertEqual(self.record()["encoder"], cs.encoder("float32"))
+        self.assertNotIn("budget", [e[0] for e in self.fake.events])
+
+
+class FallbackTest(Build):
+    def bfloat16_index(self, n=3):
+        self.write_many(n)
+        name = self.published()["version"]
+        self.write("f0.ts", "content 0 changed\n")
+        self.fake.events.clear()
+        return name
+
+    def test_out_of_memory_while_encoding_moves_to_float32_on_the_cpu(self):
+        self.bfloat16_index()
+        self.fake.oom_encode.add(("cuda", "bfloat16"))
+        result = self.published()
+        self.assertEqual((result["precision"], result["device"]), ("float32", "cpu"))
+        self.assertIn("ran out of memory", result["fallback"])
+        self.assertEqual(self.record(), {"encoder": cs.encoder("float32"), "fallback": True})
+        self.assertEqual(len(self.fake.encoded("float32")), 3)  # everything again, in float32
+        events = [e for e in self.fake.events if e[0] != "encode"]
+        self.assertEqual(events[-1], ("load", "cpu", "float32"))
+        self.assertEqual(sorted(events[-3:-1]), [("cpu rule",), ("release",)])  # the card's model let go
+
+    def test_out_of_memory_while_loading_bfloat16_takes_the_same_route(self):
+        self.write_many(3)
+        self.fake.oom_load.add(("cuda", "bfloat16"))
+        result = self.published()
+        self.assertEqual((result["precision"], result["device"]), ("float32", "cpu"))
+        self.assertEqual(self.record(), {"encoder": cs.encoder("float32"), "fallback": True})
+        self.assertEqual(len(self.fake.encoded("float32")), 3)
+
+    def test_with_the_fallback_forbidden_neither_out_of_memory_writes_and_the_bfloat16_index_stays(self):
+        for where in ("encoding", "loading"):
+            with self.subTest(where):
+                self.setUp()
+                name = self.bfloat16_index()
+                if where == "loading":
+                    self.fresh()
+                    self.fake.oom_load.add(("cuda", "bfloat16"))
+                else:
+                    self.fake.oom_encode.add(("cuda", "bfloat16"))
+                before = self.snapshot(self.index)
+                result = self.run_build(whole=False)
+                self.assertEqual(result["outcome"], "not allowed")
+                self.assertIn("float32", result["why"])
+                self.assertEqual(self.snapshot(self.index), before)
+                self.assertEqual(cs.read_current(self.index), name)
+                self.assertEqual(self.fake.encoded(), [])
+
+    def test_a_fallback_stopped_before_it_published_is_carried_on_in_float32(self):
+        name = self.bfloat16_index(5)
+        self.fake.oom_encode.add(("cuda", "bfloat16"))
+        stop = threading.Event()
+        self.fake.between = lambda: len(self.fake.encoded("float32")) == 2 and stop.set()
+        self.assertEqual(self.run_build(stop=stop), {"outcome": "stopped"})
+        self.assertEqual(cs.read_current(self.index), name)  # the bfloat16 index is still current
+        self.fake.oom_encode.clear()
+        self.fake.between = None
+        self.fake.events.clear()
+        result = self.published()
+        self.assertEqual((result["precision"], result["device"]), ("float32", "cpu"))
+        self.assertEqual(len(self.fake.encoded("float32")), 3)
+        self.assertEqual(self.fake.encoded("bfloat16"), [])
+        self.assertEqual(self.record(), {"encoder": cs.encoder("float32"), "fallback": True})
+
+    def float32_index(self):
+        self.write_many(3)
+        self.fake.oom_encode.add(("cuda", "bfloat16"))
+        self.published()
+        self.fake.oom_encode.clear()
+        self.write("f0.ts", "content 0 changed\n")
+        self.fresh()  # the next window
+        self.fake.events.clear()
+
+    def test_out_of_memory_while_loading_float32_on_the_card_ends_on_the_cpu(self):
+        self.float32_index()
+        self.fake.oom_load.add(("cuda", "float32"))
+        result = self.published()
+        self.assertEqual((result["precision"], result["device"]), ("float32", "cpu"))
+        self.assertIn(("load", "cpu", "float32"), self.fake.events)
+        self.assertEqual(self.fake.encoded(), [doc("proj/f0.ts", "content 0 changed\n")])
+
+    def test_the_next_refresh_of_a_float32_index_stays_float32_on_the_card(self):
+        self.float32_index()
+        result = self.published()
+        self.assertEqual((result["precision"], result["device"]), ("float32", "cuda"))
+        self.assertIn(("load", "cuda", "float32"), self.fake.events)
+        self.assertEqual(self.fake.encoded("float32"), [doc("proj/f0.ts", "content 0 changed\n")])
+        self.assertEqual(self.record()["encoder"], cs.encoder("float32"))
+
+
+class BudgetTest(Build):
+    def test_a_budget_is_set_before_the_first_load_and_at_each_build_start_by_the_approved_rule(self):
+        self.write_many(1)
+        total, free, held = self.fake.card
+        first = held + free - MARGIN
+        self.published()
+        total, free, held = self.fake.card  # after the load
+        second = held + free - MARGIN
+        self.assertNotEqual(first, second)
+        steps = [e[:2] if e[0] != "encode" else ("encode",) for e in self.fake.events]
+        self.assertEqual(steps, [("budget", first), ("load", "cuda"), ("budget", second), ("encode",)])
+        self.fake.events.clear()
+        self.write("f0.ts", "changed\n")
+        self.published()
+        self.assertEqual([e for e in self.fake.events if e[0] == "budget"], [("budget", second)])
+
+    def test_no_budget_is_set_on_a_machine_with_no_nvidia_card(self):
+        self.use(fm.Fake(device="cpu", bfloat16=False))
+        self.write_many(2)
+        self.published()
+        self.assertNotIn("budget", [e[0] for e in self.fake.events])
+        self.assertEqual(self.fake.events[:2], [("cpu rule",), ("load", "cpu", "float32")])
+
+    def test_the_rule_and_its_margin(self):
+        self.assertEqual(cs.MARGIN, MARGIN)
+        self.assertEqual(cs.card_budget(10 * MB + MARGIN, 7 * MB), 17 * MB)
+        self.assertEqual(cs.card_budget(MARGIN, 7 * MB), 7 * MB)
+        self.assertIsNone(cs.card_budget(MARGIN - 1, 7 * MB))
+
+    def test_under_the_margin_free_before_the_first_load_the_build_goes_to_the_cpu_with_the_reason(self):
+        self.use(fm.Fake(card=(12 * fm.GIB, MARGIN - 1, 0)))
+        self.write_many(2)
+        result = self.published()
+        self.assertEqual((result["precision"], result["device"]), ("float32", "cpu"))
+        self.assertIn("under 40 MB free", result["fallback"])
+        self.assertNotIn("budget", [e[0] for e in self.fake.events])
+        self.assertNotIn(("load", "cuda", "bfloat16"), self.fake.events)
+
+    def test_under_the_margin_free_at_a_build_start_the_build_goes_to_the_cpu_with_the_reason(self):
+        self.write_many(2)
+        self.published()
+        self.fake.card[1] = MARGIN - 1
+        self.write("f0.ts", "changed\n")
+        result = self.published()
+        self.assertEqual((result["precision"], result["device"]), ("float32", "cpu"))
+        self.assertIn("under 40 MB free", result["fallback"])
+
+
+class LockAndMovedTest(Build):
+    def test_a_second_build_while_the_first_holds_the_lock_is_busy_and_writes_nothing(self):
+        self.write_many(2)
+        held = cs.try_lock(self.lock)
+        try:
+            self.assertEqual(self.run_build(), {"outcome": "busy"})
+        finally:
+            held.close()
+        self.assertFalse(os.path.exists(self.index))
+        self.assertEqual(self.fake.events, [])
+
+    def test_a_build_given_another_version_name_answers_moved_and_writes_nothing(self):
+        self.write_many(2)
+        name = self.published()["version"]
+        self.write("f0.ts", "changed\n")
+        before = self.snapshot(self.index)
+        self.fake.events.clear()
+        self.assertEqual(self.run_build(seen=NAME_A), {"outcome": "moved", "current": name})
+        self.assertEqual(self.run_build(seen=None), {"outcome": "moved", "current": name})  # a first build
+        self.assertEqual(self.snapshot(self.index), before)
+        self.assertEqual(self.fake.events, [])
+        self.assert_lock_free()
+
+    def test_a_model_that_cannot_be_loaded_is_reported_and_lets_go_of_the_lock(self):
+        self.write_many(1)
+        self.fake.fail_load = True
+        with self.assertRaisesRegex(cs.LoadFailed, "could not be loaded"):
+            self.run_build()
+        self.assert_lock_free()
+        self.assertEqual(self.versions(), [])
+
+
+class FilesTest(Build):
+    def test_a_binary_file_a_link_and_a_vanished_file_are_each_skipped(self):
+        self.write("a.ts", "kept\n")
+        self.write("bin.dat", b"abc\0def")
+        self.write("late.ts", "x" * 8000 + "\0")  # a zero byte past the first 8,000 bytes is not binary
+        files = self.files()
+        target = os.path.join(self.base, "target")
+        os.mkdir(target)
+        with open(os.path.join(target, "inside.ts"), "w") as f:
+            f.write("never read\n")
+        linked = os.path.join(self.root, "linked")
+        link_folder(target, linked)
+        self.links.append(linked)
+        files += [(linked, "linked"), (os.path.join(self.root, "gone.ts"), "gone.ts")]
+        result = self.published(files=files)
+        self.assertEqual(sorted({p["file"] for p in self.current()[3]}), ["a.ts", "late.ts"])
+        self.assertEqual((result["skipped"]["binary"], result["skipped"]["vanished"]), (1, 2))
+        self.assertEqual(os.listdir(target), ["inside.ts"])
+
+    def test_a_link_to_a_file_is_skipped_where_one_can_be_made(self):
+        target = os.path.join(self.base, "target.ts")
+        with open(target, "w") as f:
+            f.write("never read\n")
+        at = os.path.join(self.root, "link.ts")
+        try:
+            os.symlink(target, at)
+        except OSError:
+            self.skipTest("this account may not make a link to a file")
+        result = self.published(files=[(at, "link.ts")])
+        self.assertEqual((result["skipped"]["vanished"], self.current()[3]), (1, []))
+
+    def test_a_file_that_cannot_be_opened_is_left_out_and_counted(self):
+        self.write("a.ts", "alpha\n")
+        held = self.write("b.ts", "beta\n")
+        real = open
+
+        def refuse(path, mode="r"):
+            if path == held:
+                raise PermissionError(13, "held by another program", path)
+            return real(path, mode)
+
+        with mock.patch.object(cs, "_open_file", refuse):
+            result = self.published()
+        self.assertEqual(result["skipped"]["could not be opened"], 1)
+        self.assertEqual([p["file"] for p in self.current()[3]], ["a.ts"])
+        self.fake.events.clear()
+        self.published()
+        self.assertEqual(self.fake.encoded(), [doc("proj/b.ts", "beta\n")])
+
+    def test_bytes_that_are_not_utf8_are_replaced_and_windows_line_endings_kept(self):
+        self.write("a.ts", b"caf\xe9 x\r\ny z\r\n")
+        self.published()
+        self.assertEqual(self.fake.encoded(), [doc("proj/a.ts", "caf" + chr(0xFFFD) + " x\r\ny z\r\n")])
+        self.assertEqual([(p["first"], p["last"]) for p in self.current()[3]], [(1, 2)])
+
+
+class CutTest(Build):
+    def room(self, words):
+        self.fake.tokenizer.title_cost = cs.LIMIT - words
+
+    def assert_parts(self, shown, text, room):
+        expected = cut(text, room)
+        parts = [p for p in self.current()[3] if p["file"] == shown]
+        self.assertEqual([(p["first"], p["last"]) for p in parts], [(a, b) for a, b, _ in expected])
+        keys = [key_of(doc(f"proj/{shown}", t), "bfloat16") for _, _, t in expected]
+        self.assertEqual([p["key"] for p in parts], keys)
+
+    def test_a_match_in_a_later_part_carries_that_parts_lines(self):
+        texts = {
+            "repeated.ts": "x y z\n" * 20,
+            "blank.ts": "\n\na b\n\n\n\nc d e\n\n\nf g\n\n",
+            "crlf.ts": "a b c\r\nd e f\r\n\r\ng h\r\n\r\n",
+        }
+        for name, text in texts.items():
+            self.write(name, text)
+        self.room(2)
+        self.published()
+        for name, text in texts.items():
+            with self.subTest(name):
+                self.assert_parts(name, text, 2)
+        self.assertEqual(len(self.inputs("repeated.ts")), 3)  # "x y ", "z\nx " and "y z\n", each encoded once
+
+    def test_extra_tokens_at_the_join_leave_the_part_as_it_was(self):
+        text = "a b c d e f g\n"
+        self.write("a.ts", text)
+        self.room(3)
+        self.fake.tokenizer.join_extra = 2
+        self.published()
+        self.assert_parts("a.ts", text, 3)
+        whole = len(self.fake.tokenizer(doc("proj/a.ts", "a b c "))["input_ids"])
+        self.assertEqual(whole, cs.LIMIT + 2)  # a token or more over the limit, passed on as measured
+
+    def test_a_title_that_leaves_no_room_skips_the_file(self):
+        self.write("a.ts", "kept\n")
+        self.write("long.ts", "dropped\n")
+        self.fake.tokenizer.long_titles.add("proj/long.ts")
+        result = self.published()
+        self.assertEqual(result["skipped"]["no room for the title"], 1)
+        self.assertEqual([p["file"] for p in self.current()[3]], ["a.ts"])
+
+    def test_a_repeated_offset_gives_an_empty_part_no_vector_and_later_lines_stay_right(self):
+        self.write("a.ts", "a\nb\nc\nd\n")
+        self.room(1)
+        self.fake.tokenizer.alter = lambda offsets: offsets[:2] + [offsets[1]] + offsets[3:]
+        self.published()
+        self.assertEqual([(p["first"], p["last"]) for p in self.current()[3]], [(1, 1), (2, 3), (4, 4)])
+        self.assertEqual(self.fake.encoded(), [doc("proj/a.ts", "a\n"), doc("proj/a.ts", "b\nc\n"),
+                                               doc("proj/a.ts", "d\n")])
+
+    def test_a_part_not_where_its_length_puts_it_fails_loudly(self):
+        self.write("a.ts", "a\nb\nc\nd\n")
+        self.room(1)
+        self.fake.tokenizer.alter = lambda offsets: offsets[:2] + [offsets[0]] + offsets[3:]
+        with self.assertRaisesRegex(RuntimeError, "not where"):
+            self.run_build()
+        self.assert_lock_free()
+
+
+class CpuRuleTest(Build):
+    def test_half_the_machines_threads(self):
+        for count, threads in ((24, 12), (5, 2), (1, 1), (None, 1)):
+            with self.subTest(count), mock.patch.object(os, "cpu_count", return_value=count):
+                self.assertEqual(cs.cpu_threads(), threads)
+
+    def test_below_normal_priority_in_a_child_process(self):
+        code = ("import importlib.util, os, sys\n"
+                "spec = importlib.util.spec_from_file_location('code_search', sys.argv[1])\n"
+                "cs = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(cs)\n"
+                "cs._below_normal()\n"
+                "if os.name == 'nt':\n"
+                "    import ctypes\n"
+                "    from ctypes import wintypes\n"
+                "    k = ctypes.WinDLL('kernel32')\n"
+                "    k.GetCurrentProcess.restype = wintypes.HANDLE\n"
+                "    k.GetPriorityClass.argtypes = (wintypes.HANDLE,)\n"
+                "    print(k.GetPriorityClass(k.GetCurrentProcess()))\n"
+                "else:\n"
+                "    print(os.getpriority(os.PRIO_PROCESS, 0))\n")
+        child = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(fm._CODE)], capture_output=True, text=True)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        if os.name == "nt":
+            self.assertEqual(int(child.stdout), 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
+        else:
+            self.assertGreaterEqual(int(child.stdout), 10)
+
+
+class TorchCallsTest(unittest.TestCase):
+    """The few lines that call PyTorch and sentence-transformers, against stand-ins for both; nothing real is loaded."""
+
+    def stand_ins(self, cuda=True, mps=False):
+        calls = []
+        torch = types.ModuleType("torch")
+
+        class OutOfMemoryError(RuntimeError):
+            pass
+
+        torch.OutOfMemoryError = OutOfMemoryError
+        torch.bfloat16, torch.float32 = "the bfloat16 type", "the float32 type"
+        torch.cuda = types.SimpleNamespace(
+            is_available=lambda: cuda,
+            is_bf16_supported=lambda including_emulation=True: calls.append(("bf16", including_emulation)) or True,
+            current_device=lambda: 0,
+            get_device_properties=lambda device: types.SimpleNamespace(total_memory=100),
+            mem_get_info=lambda: (60, 100),
+            memory_reserved=lambda: 30,
+            set_per_process_memory_fraction=lambda fraction: calls.append(("fraction", fraction)),
+            empty_cache=lambda: calls.append(("empty cache",)))
+        torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: mps))
+        torch.set_num_threads = lambda n: calls.append(("threads", n))
+        st = types.ModuleType("sentence_transformers")
+
+        class SentenceTransformer:
+            def __init__(self, folder, device, config_kwargs, model_kwargs):
+                calls.append(("load", folder, device, config_kwargs, model_kwargs))
+
+        st.SentenceTransformer = SentenceTransformer
+        patch = mock.patch.dict(sys.modules, {"torch": torch, "sentence_transformers": st})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return torch, calls
+
+    def test_what_this_machine_runs(self):
+        torch, calls = self.stand_ins()
+        self.assertEqual(cs.machine(), {"device": "cuda", "bfloat16": True})
+        self.assertEqual(calls, [("bf16", False)])  # in hardware, never emulated
+        self.stand_ins(cuda=False, mps=True)
+        self.assertEqual(cs.machine(), {"device": "mps", "bfloat16": False})
+        self.stand_ins(cuda=False)
+        self.assertEqual(cs.machine(), {"device": "cpu", "bfloat16": False})
+
+    def test_the_cards_numbers_and_the_budget(self):
+        torch, calls = self.stand_ins()
+        self.assertEqual(cs._card(), (100, 60, 30))
+        cs._set_budget(50, 100)
+        self.assertEqual(calls, [("fraction", 0.5)])
+        self.stand_ins(cuda=False)
+        self.assertIsNone(cs._card())
+
+    def test_the_load_out_of_memory_and_release(self):
+        torch, calls = self.stand_ins()
+        model = cs._load("model folder", "cuda", "bfloat16")
+        self.assertEqual(model.max_seq_length, cs.LIMIT)
+        self.assertEqual(calls, [("load", "model folder", "cuda", cs.CFG["config_kwargs"],
+                                  {"torch_dtype": "the bfloat16 type"})])
+        self.assertTrue(cs._no_room(torch.OutOfMemoryError("no room")))
+        self.assertFalse(cs._no_room(RuntimeError("other")))
+        cs._release()
+        self.assertEqual(calls[-1], ("empty cache",))
+        with mock.patch.dict(sys.modules, {"torch": None}):
+            self.assertFalse(cs._no_room(RuntimeError("other")))
+
+    def test_the_cpu_rule(self):
+        torch, calls = self.stand_ins()
+        with mock.patch.object(cs, "_below_normal", lambda: calls.append(("below normal",))):
+            cs._cpu_rule()
+        self.assertEqual(calls, [("threads", cs.cpu_threads()), ("below normal",)])
+
+
+if __name__ == "__main__":
+    unittest.main()

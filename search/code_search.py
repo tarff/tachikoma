@@ -7,12 +7,15 @@ byte for byte. PyTorch, sentence-transformers and the MCP package are imported o
 them, so this file loads with numpy alone.
 """
 import ast
+import bisect
 import hashlib
+import itertools
 import json
 import os
 import re
 import sqlite3
 import stat
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -614,3 +617,445 @@ def _remove_link(path):
         os.unlink(path)
     except OSError:
         os.rmdir(path)  # a link to a folder on Windows: removes the link, never what it points at
+
+
+# Tachikoma's own from here: building and refreshing an index (release 11 plan, step 5; design, "What happens when",
+# "Out of graphics memory during a build", "A fallback is stable, not a mismatch" and "An index from an older version").
+# One build function serves a first build and every refresh. Tachikoma gives it the files it already checked; Python
+# walks no folder and runs no git.
+
+PROJECT = "project"  # in the index folder: the project's real path, so a leftover index can be found (plan step 19)
+SNIFF = 8000  # git's rule for a binary file: a zero byte in the first 8,000 bytes (design, "Which files")
+# The card budget's margin, the user's choice after measurement 8 (design, "Measured" 8 and "Out of graphics memory
+# during a build"): the 40 MB of card memory the process took that PyTorch's own count did not show, MB being 2^20 bytes
+# as in scripts/11/m8-oom-results.json.
+MARGIN = 40 * 2**20
+UNDER_MARGIN = "the card has under 40 MB free"
+# Below-normal priority for a build on the CPU (the user's answer to Q3). On Windows, BELOW_NORMAL_PRIORITY_CLASS, as
+# scripts/11/measure-speed.py set it for the timed CPU sample (design, "Measured" 2). Elsewhere nice 10: libuv's
+# UV_PRIORITY_BELOW_NORMAL, which Node gives as os.constants.priority.PRIORITY_BELOW_NORMAL.
+BELOW_NORMAL_CLASS = 0x4000
+BELOW_NORMAL_NICE = 10
+
+
+class NoRoom(Exception):
+    """The card had no room: PyTorch's own out-of-memory error while loading the model or encoding, or under MARGIN
+    free when the budget was read (plan 2b items 28 and 32)."""
+
+
+class LoadFailed(Exception):
+    """The model could not be loaded, for a reason other than room on the card (plan 2b item 33)."""
+
+
+# The only lines that call PyTorch or sentence-transformers are the seven functions below; a test stands in for them.
+
+
+def machine():
+    """What this machine runs, as PyTorch reports it (plan 2b items 10 and 31): {"device": "cuda", "mps" or "cpu",
+    "bfloat16": whether bfloat16 is used here}. bfloat16 only on an NVIDIA card that supports it in hardware, never
+    emulated (the model card: "bfloat16 where the hardware supports it"); a Mac uses its GPU in float32."""
+    import torch
+    if torch.cuda.is_available():
+        return {"device": "cuda", "bfloat16": bool(torch.cuda.is_bf16_supported(including_emulation=False))}
+    if torch.backends.mps.is_available():
+        return {"device": "mps", "bfloat16": False}
+    return {"device": "cpu", "bfloat16": False}
+
+
+def _card():
+    """(total, free, held) in bytes for the card PyTorch uses, or None where there is no NVIDIA card. The card's free
+    memory and what PyTorch holds are read one right after the other: their sum does not change when PyTorch releases
+    its cache, so the budget does not depend on when that happened."""
+    import torch
+    if not torch.cuda.is_available():
+        return None
+    total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+    free = torch.cuda.mem_get_info()[0]
+    return total, free, torch.cuda.memory_reserved()
+
+
+def _set_budget(budget, total):
+    import torch
+    torch.cuda.set_per_process_memory_fraction(min(1.0, budget / total))
+
+
+def _load(folder, device, precision):
+    """The model, after Motoko's load (Motoko tools/code_search.py:156-163): the text part only, the sequence limit
+    LIMIT, and the device and precision passed in."""
+    import torch
+    from sentence_transformers import SentenceTransformer
+    model = SentenceTransformer(str(folder), device=device, config_kwargs=CFG["config_kwargs"],
+                                model_kwargs={"torch_dtype": getattr(torch, precision)})
+    model.max_seq_length = LIMIT
+    return model
+
+
+def _no_room(err):
+    """Whether `err` is PyTorch's own out-of-memory error; never, when PyTorch was not loaded."""
+    torch = sys.modules.get("torch")
+    return torch is not None and isinstance(err, torch.OutOfMemoryError)
+
+
+def _release():
+    import torch
+    torch.cuda.empty_cache()
+
+
+def _cpu_rule():
+    """A build on the CPU uses half the machine's threads at below-normal priority (the user's answer to Q3). Both stay
+    for the rest of the process."""
+    import torch
+    torch.set_num_threads(cpu_threads())
+    _below_normal()
+
+
+def cpu_threads():
+    """Half the machine's threads, at least one (the user's answer to Q3, after the one CPU sample: 12 of 24 threads,
+    design "Measured" 2)."""
+    return max(1, (os.cpu_count() or 1) // 2)
+
+
+def _below_normal():
+    """This process at below-normal priority. On Windows the handle is typed: passed as a plain int, as
+    scripts/11/measure-speed.py passed it, 64-bit Windows refuses it as an invalid handle and nothing changes. Elsewhere
+    the nice value is raised to BELOW_NORMAL_NICE and never lowered."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_CLASS):
+            raise ctypes.WinError(ctypes.get_last_error())
+    else:
+        os.setpriority(os.PRIO_PROCESS, 0, max(os.getpriority(os.PRIO_PROCESS, 0), BELOW_NORMAL_NICE))
+
+
+def _own(found):
+    """A first build's precision on this machine (plan 2b item 10)."""
+    return "bfloat16" if found["bfloat16"] else "float32"
+
+
+def _where(found, precision):
+    """The device for `precision` (plan 2b item 10; design, "A fallback is stable"): an NVIDIA card is used only where
+    it runs bfloat16, and float32 there too, so an index in float32 after a fallback is tried on the card first; a Mac
+    uses its GPU; anything else the CPU."""
+    if found["device"] == "cuda" and found["bfloat16"]:
+        return "cuda"
+    return "mps" if found["device"] == "mps" else "cpu"
+
+
+def card_budget(free, held):
+    """What PyTorch may hold on the card, in bytes, by the user's rule after measurement 8: what it already holds plus
+    what the card has free, read at the same moment, less MARGIN. None when the card has under MARGIN free: the model
+    does not fit, and the build goes to the CPU."""
+    if free < MARGIN:
+        return None
+    return held + free - MARGIN
+
+
+def _hold_to_budget():
+    """Holds PyTorch to card_budget() for the card's numbers now. False when the model does not fit; True, having done
+    nothing, where there is no NVIDIA card."""
+    numbers = _card()
+    if numbers is None:
+        return True
+    total, free, held = numbers
+    budget = card_budget(free, held)
+    if budget is None:
+        return False
+    _set_budget(budget, total)
+    return True
+
+
+class Models:
+    """The one model this process holds (design, "The process": one per window), loaded when first asked for, and again
+    only when another device or precision is asked for."""
+
+    def __init__(self, folder):
+        self.folder, self.model, self.place, self.budgeted = folder, None, None, False
+
+    def get(self, device, precision):
+        """The model on `device` in `precision`. Raises NoRoom when the card has no room for it, LoadFailed when it
+        cannot be loaded for another reason."""
+        if self.place == (device, precision):
+            return self.model
+        self.drop()
+        if device == "cuda" and not self.budgeted:
+            # Once before the model is first loaded on the card, from the card's numbers then (plan 2b item 28, the
+            # user's answer after measurement 8). Measurement 8 set its budget after the load; this earlier one is
+            # carried over from it and was not measured itself.
+            if not _hold_to_budget():
+                raise NoRoom(UNDER_MARGIN)
+            self.budgeted = True
+        try:
+            self.model = _load(self.folder, device, precision)
+        except Exception as err:
+            if _no_room(err):
+                raise NoRoom(f"the card ran out of memory loading the model in {precision}") from err
+            raise LoadFailed(f"the model could not be loaded: {err}") from err
+        self.place = (device, precision)
+        return self.model
+
+    def drop(self):
+        was, self.model, self.place = self.place, None, None
+        if was is not None and was[0] == "cuda":
+            _release()
+
+
+_open_file = open  # named here so a test can stand in for a file that cannot be opened
+
+
+def _file_bytes(path):
+    """The bytes of `path` if it is a plain file when it is opened. "vanished" if it is gone or is no longer a plain
+    file (a link, a folder), "could not be opened" for any other refusal (the user's answer to Q13 (ii)). A file
+    swapped for a hard link between the check and the read is not caught, as Grep does not catch it (plan 2b item
+    23)."""
+    try:
+        seen = os.lstat(path)
+        if (not stat.S_ISREG(seen.st_mode)
+                or getattr(seen, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return "vanished"
+        with _open_file(path, "rb") as f:
+            now = os.fstat(f.fileno())
+            if not stat.S_ISREG(now.st_mode) or (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino):
+                return "vanished"
+            return f.read()
+    except (FileNotFoundError, NotADirectoryError):
+        return "vanished"
+    except OSError:
+        return "could not be opened"
+
+
+def _texts(files):
+    """[(path to show, text)] for the files that are read, and how many were skipped and why. Text is UTF-8 with bad
+    bytes replaced and line endings left as they are (plan 2b item 26)."""
+    texts, skipped = [], {"vanished": 0, "binary": 0, "no room for the title": 0, "could not be opened": 0}
+    for path, shown in files:
+        data = _file_bytes(path)
+        if isinstance(data, str):
+            skipped[data] += 1
+        elif b"\0" in data[:SNIFF]:
+            skipped["binary"] += 1
+        else:
+            texts.append((shown, data.decode("utf-8", "replace")))
+    return texts, skipped
+
+
+def _key(used, text):
+    """A part's key: the SHA-256 of the encoder and its model input together (design, "The index")."""
+    return hashlib.sha256((json.dumps(used, sort_keys=True) + "\n" + text).encode("utf-8")).hexdigest()
+
+
+def _parts(model, project, texts, used, skipped):
+    """The parts of every file, split and cut with the copied functions, as ({"file", "first", "last", "key"}, and
+    {key: (title, text)}). Around the copied fit (plan 2b item 27): a file whose title leaves no room for text is
+    skipped and counted, and an empty part is dropped. The copied fit returns only each part's text; the parts are one
+    unbroken run ending at the end of the piece, so each part's place is found by counting back from that end by the
+    parts' lengths, and checked."""
+    parts, inputs = [], {}
+    for shown, text in texts:
+        title = f"{project}/{shown}"  # the user's answer to Q2 (a): the project folder's name and the path
+        if LIMIT - len(model.tokenizer(doc_input(model, CFG, title, ""))["input_ids"]) <= 0:
+            skipped["no room for the title"] += 1
+            continue
+        for _, _, first, _, chunk in pieces([(project, shown, text)])[0]:
+            # where each line of the piece ends, split as the copied pieces splits them
+            ends = list(itertools.accumulate(len(line) for line in chunk.splitlines(keepends=True)))
+            placed, at = [], len(chunk)
+            for _, part in reversed(fit(model, CFG, [(title, chunk)])[0]):
+                at -= len(part)
+                if at < 0 or chunk[at:at + len(part)] != part:
+                    raise RuntimeError(f"a cut part of {shown} at line {first} is not where its length puts it")
+                placed.append((at, part))
+            for at, part in reversed(placed):
+                if part:
+                    key = _key(used, doc_input(model, CFG, title, part))
+                    parts.append({"file": shown, "first": first + bisect.bisect_right(ends, at),
+                                  "last": first + bisect.bisect_right(ends, at + len(part) - 1), "key": key})
+                    inputs[key] = (title, part)
+    return parts, inputs
+
+
+def _version_record(index, name):
+    """The record of version `name`, read alone (a real folder, a plain file), or None when it cannot be read."""
+    try:
+        entry = _listing(index).get(name)
+        file = entry is not None and _real_folder(entry) and _listing(entry.path).get(RECORD)
+        if not (file and _plain_file(file)):
+            return None
+        return _checked_record(json.loads(_read(entry.path, RECORD)))
+    except (OSError, ValueError, Damaged):
+        return None
+
+
+def _journal_record(folder):
+    """The record in the first line of an unfinished version's journal, or None when it cannot be read."""
+    try:
+        entry = _listing(folder).get(JOURNAL)
+        if entry is None or not _plain_file(entry):
+            return None
+        with open(entry.path, "rb") as f:
+            return _checked_record(json.loads(f.readline()))
+    except (OSError, ValueError, Damaged):
+        return None
+
+
+def _fallback_waiting(index, current):
+    """Whether saved work holds a move to float32 for the installed model that was stopped before it published (plan 2b
+    item 25), read from the records alone; the vectors are checked when they are taken."""
+    before = _previous(index, current)
+    for name, entry in _listing(index).items():
+        if VERSION.fullmatch(name) and _real_folder(entry) and name not in (current, before):
+            record = _version_record(index, name) or _journal_record(entry.path)
+            if record == {"encoder": encoder("float32"), "fallback": True}:
+                return True
+    return False
+
+
+def _runs_here(used, found):
+    """Whether an index's encoder is the installed model and splitting rules, in a precision this machine runs (plan 2b
+    items 29 and 31)."""
+    return ({**used, "precision": ""} == encoder("")
+            and (used["precision"] == "float32" or (used["precision"] == "bfloat16" and found["bfloat16"])))
+
+
+def _begin(index, root, used, fallback, width):
+    """The build's first write: the project's real path, if the index folder holds none yet, then a new version."""
+    try:
+        with open(os.path.join(index, PROJECT), "xb") as f:
+            f.write(root.encode("utf-8"))
+    except FileExistsError:
+        pass
+    return start(index, used, fallback, width)
+
+
+def build(index, lock, root, files, seen, models, whole=True, stop=None, progress=None):
+    """Builds or refreshes the index of the project at `root` (its real path) in the folder `index`, holding the build
+    lock at the file `lock` from first to last, whatever way it ends (plan 2b item 5).
+
+    files: [(absolute path, path to show)], as Tachikoma checked them. seen: the name CURRENT held when that list was
+    started, or None. models: the process's Models. whole: False forbids encoding the whole project again (-p, the
+    user's answer to Q14 (b)): a refresh that would then stops without writing and says why. stop: set to stop before
+    the next piece. progress(done, total, seconds): after each piece, the pieces encoded so far in this run, the pieces
+    this run encodes, and the seconds spent encoding them.
+
+    Answers {"outcome": "busy"} when another holds the lock, {"outcome": "moved", "current": name} when another window
+    published since the list was made (plan 2b item 35), {"outcome": "not allowed", "why"}, {"outcome": "stopped"}, or
+    {"outcome": "published", "version", "precision", "device", "fallback": why it moved to the CPU or None, "pieces",
+    "encoded", "skipped": {why: how many files}}. Raises PublishFailed, LoadFailed, or the error that ended it."""
+    held = try_lock(lock)
+    if held is None:
+        return {"outcome": "busy"}
+    try:
+        try:
+            now = read_current(index)
+        except Damaged:
+            now = seen  # a CURRENT that cannot be read is not another window's publish; this build repairs it
+        if now != seen:
+            return {"outcome": "moved", "current": now}
+        os.makedirs(index, exist_ok=True)
+        return _build(index, root, files, models, whole, stop, progress)
+    finally:
+        held.close()
+
+
+def _build(index, root, files, models, whole, stop, progress):
+    found = machine()
+    try:
+        current, damaged = read_current(index), None
+    except Damaged as err:
+        current, damaged = None, err
+    record = None if current is None else _version_record(index, current)
+    # A refresh uses the precision the index records; a first build, a rebuild and a repair, the machine's own (design,
+    # "A fallback is stable"). A move to float32 that was stopped before it published is carried on, on the CPU.
+    precision, fallback = _own(found), False
+    if record is not None and _runs_here(record["encoder"], found):
+        precision, fallback = record["encoder"]["precision"], record["fallback"]
+    device = _where(found, precision)
+    if precision == "bfloat16" and _fallback_waiting(index, current):
+        precision, fallback, device = "float32", True, "cpu"
+    texts, skipped = _texts(files)
+    why = None
+    while True:
+        try:
+            result = _attempt(index, root, texts, dict(skipped), models, precision, device, fallback, current, damaged,
+                              whole, stop, progress)
+            if result["outcome"] == "published":
+                result["fallback"] = why
+            return result
+        except NoRoom as err:
+            # Out of card memory takes one route (design, "Out of graphics memory during a build"): bfloat16 moves to
+            # the CPU in float32 and encodes everything again; float32 on the card moves to the CPU and keeps its work.
+            if device != "cuda":
+                raise
+            why = str(err)
+            if precision == "bfloat16":
+                if not whole:
+                    return {"outcome": "not allowed",
+                            "why": f"{why}, and moving to float32 would encode the whole project again"}
+                precision, fallback = "float32", True
+            device = "cpu"
+
+
+def _attempt(index, root, texts, skipped, models, precision, device, fallback, current, damaged, whole, stop, progress):
+    """One pass at `precision` on `device`: everything that can be reused is taken, the rest encoded one piece at a time
+    (design, "Measured" choice 1), each written to the journal as it is done, and the new version published. Raises
+    NoRoom for the route in _build()."""
+    used = encoder(precision)
+    if device == "cpu":
+        _cpu_rule()
+    model = models.get(device, precision)
+    if device == "cuda" and not _hold_to_budget():  # the budget at each build's start (plan 2b item 28)
+        raise NoRoom(UNDER_MARGIN)
+    width = model.get_embedding_dimension()
+    old, reusable = {}, False
+    if current is not None:
+        try:
+            got, vectors, done = _load_finished(index, current, width)
+            if got["encoder"] == used:
+                old.update((part["key"], vector) for part, vector in zip(done, vectors))
+                reusable = True
+        except (Damaged, _Gone) as err:
+            damaged = err  # the repair: nothing is taken from it (design, "Checked before use")
+    if not whole and not reusable:
+        if damaged is not None:
+            why = f"the index could not be read or failed its checks ({damaged})"
+        elif current is None:
+            why = "no index has been published"
+        else:
+            why = "the index was made with another encoder"
+        return {"outcome": "not allowed", "why": f"{why}, and a refresh here may not encode the whole project"}
+    for got, vectors in saved_work(index, current, width).values():
+        if got["encoder"] == used:
+            old.update(vectors)
+    parts, inputs = _parts(model, os.path.basename(root), texts, used, skipped)
+    new = to_encode([part["key"] for part in parts], old)
+    journal, made, spent = None, {}, 0.0
+    try:
+        for done, key in enumerate(new, 1):
+            if stop is not None and stop.is_set():
+                return {"outcome": "stopped"}
+            began = _now()
+            try:
+                vector = np.asarray(encode(model, CFG, [inputs[key]], "doc", 1)[0], dtype=np.float32)
+            except Exception as err:
+                if _no_room(err):
+                    raise NoRoom(f"the card ran out of memory encoding in {precision}") from err
+                raise
+            spent += _now() - began
+            if journal is None:
+                journal = _begin(index, root, used, fallback, width)
+            journal.add(key, vector)
+            made[key] = vector
+            if progress is not None:
+                progress(done, len(new), spent)
+        if journal is None:
+            journal = _begin(index, root, used, fallback, width)
+        journal.finish([made[part["key"]] if part["key"] in made else old[part["key"]] for part in parts], parts)
+    finally:
+        if journal is not None:
+            journal.close()
+    publish(index, journal.name)
+    return {"outcome": "published", "version": journal.name, "precision": precision, "device": device,
+            "pieces": len(parts), "encoded": len(new), "skipped": skipped}
