@@ -149,7 +149,7 @@ def run(result, repo, tools, model_dir):
                                           "budgeted pass",
                    "allocated_after_load_mb": stages["after_load"]["torch_allocated_mb"]})
     if need <= floor:
-        return "the piece needed no more than PyTorch holds with the model loaded"
+        return "the piece needed no more than PyTorch holds after its cache is released"
 
     # The budget, plan step 4 item 4 (the user approves this rule before the run): halfway between what PyTorch holds
     # just before the budgeted pass and the most it handed out in the measured pass. Below what the piece needs, so
