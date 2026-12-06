@@ -21,7 +21,7 @@ from unittest import mock
 
 import numpy as np
 
-from test_build import WIDTH, Build, cs, fm, load
+from test_build import WIDTH, Build, cs, fm, link_folder, load
 
 HERE = Path(__file__).resolve().parent
 FAKE_SERVER = HERE / "fake_server.py"
@@ -266,6 +266,24 @@ class StatusTest(Search):
         status = self.searcher().status()
         self.assertEqual(status["record"]["state"], "unreadable")
         self.assertEqual(status["searchable"]["state"], "not checked")
+
+    def test_a_version_whose_marker_is_gone_or_a_link_cannot_be_read(self):
+        """The record is read only from a version holding its marker as a plain file, as Tachikoma's own reader reads it
+        (src/search/published.ts; the user's choice at step 12)."""
+        self.write("a.ts", "alpha\n")
+        self.published()
+        marker = os.path.join(self.index, cs.read_current(self.index), cs.MARKER)
+        os.remove(marker)
+        for what in ("gone", "a link"):
+            with self.subTest(what):
+                if what == "a link":
+                    target = os.path.join(self.base, "target")
+                    os.mkdir(target)
+                    link_folder(target, marker)
+                    self.links.append(marker)
+                status = self.searcher().status()
+                self.assertEqual(status["record"]["state"], "unreadable", status)
+                self.assertEqual(status["searchable"]["state"], "not checked")
 
     def test_saved_work_waiting_and_what_the_machine_runs_live(self):
         self.write("a.ts", "alpha\n")

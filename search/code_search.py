@@ -1423,7 +1423,9 @@ class Searcher:
         except Damaged as err:
             name, record = None, {"state": "unreadable", "why": str(err)}
         if name is not None:
-            got = _version_record(self.index, name)
+            # only from a version holding its marker as a plain file, as Tachikoma's own reader reads it
+            # (src/search/published.ts; the user's choice at step 12)
+            got = _version_record(self.index, name) if _finished(self.index, name) else None
             if got is None:
                 record = {"state": "unreadable", "why": f"{name}'s record could not be read"}
             else:
