@@ -13,7 +13,7 @@ import { tempDir } from "../helpers.js";
 const python = process.env.TACHI_TEST_SEARCH_PYTHON;
 const PY_HOLDER = path.resolve("tests/search/py/killed_writer.py");
 const NODE_HOLDER = path.resolve("tests/memory/oslock-child.ts");
-const NAME = "save"; // a lock name that exists now; step 7 adds "build"
+const NAME = "build"; // the build lock's own name (step 7)
 
 type Child = ChildProcessByStdio<Writable, Readable, Readable>;
 
