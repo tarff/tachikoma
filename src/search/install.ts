@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   copyFileSync,
   createReadStream,
@@ -18,12 +18,13 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream } from "node:stream/web";
+import { setTimeout as sleep } from "node:timers/promises";
 import { privateDir } from "../auth/private.js";
 import { commandEnv, onPath, system32 } from "../exec/env.js";
 import { collect, killTree, running } from "../exec/local.js";
 import { own, uvEnv } from "../memory/env.js";
 import { type Program, said, started, uvProgram } from "../memory/install.js";
-import { tryLock } from "../memory/oslock.js";
+import { type OsLock, tryLock } from "../memory/oslock.js";
 import { ENCODER, type InstallSet, newAttempt, type SearchPaths } from "./paths.js";
 import { SHIPPED } from "./shipped.js";
 
@@ -399,7 +400,7 @@ async function installLocked(o: InstallOptions, env: NodeJS.ProcessEnv, uv: Prog
   const folder = newAttempt(paths.modelParent);
   // Model files from earlier installs, taken before the clean-up removes their folders.
   const kept = await reuse(model.files, paths.modelParent, folder, signal);
-  await cleanUp(paths, new Set([attempt, folder, ...(before ? [path.dirname(before.env), before.model] : [])]));
+  await cleanUp(paths, new Set([attempt, folder, ...(before ? [path.dirname(before.env), before.model] : [])]), signal);
 
   // uv runs in a copy of the shipped project inside this attempt's folder, as memory's runs in its copy.
   const project = path.join(attempt, "project");
@@ -569,33 +570,159 @@ async function download(url: string, file: string, f: ModelFile, signal?: AbortS
   if (!matched) throw new WrongModel();
 }
 
-// The clean-up, under the install lock (plan 2b item 33): every real folder directly inside the two sets' environment
-// parents and the model's parent that is neither this attempt's nor named by the ready file, and the environments of
-// other lock files (env/<another hash>/, the user's choice at step 7's review), so an old package list's environment is
-// not left on disk. Links and junctions are never followed.
-async function cleanUp(paths: SearchPaths, keep: Set<string>): Promise<void> {
-  const hashed = path.dirname(paths.envParent.cpu);
-  for (const dir of realFolders(path.dirname(hashed))) if (dir !== hashed) await setAside(dir);
-  for (const parent of [paths.envParent.nvidia, paths.envParent.cpu, paths.modelParent]) {
-    for (const dir of realFolders(parent)) if (!keep.has(dir)) await setAside(dir);
+// The marks (the user's choice at step 10's review): a running search process marks the environment and model folders
+// it uses, so no clean-up removes them, on every system. With the lock code's one kind of lock, exclusive, a folder
+// used by several windows at once needs one lock per holder: each holder takes the `use` lock in a folder of its own,
+// under <search>/in-use/ at the same relative place as the folder it marks, and a folder is in use while any lock under
+// its place there is held. One more `use` lock, <search>/in-use/use.lock, is held by the clean-up while it checks and
+// renames, and by a holder while it checks its folders are there and takes its marks, so neither can slip between the
+// other's check and its act. A refused try is tried again every 500 ms (the lock code's rule, src/memory/oslock.ts).
+const LOCK_RETRY = 500;
+const marksOf = (paths: SearchPaths) => path.join(paths.root, "in-use");
+const markPlace = (paths: SearchPaths, folder: string) =>
+  path.join(marksOf(paths), path.relative(paths.root, folder));
+
+export interface InUse {
+  release(): void;
+}
+
+// The marks for the environment and model folders an install's record names, for as long as the caller's process uses
+// them (step 11 holds them while its search process runs, and lets go once that process has ended). Null when either
+// folder is no longer there (a clean-up took it: read the ready file again), or when `signal` fires while it waits.
+export async function markInUse(paths: SearchPaths, ready: Ready, signal?: AbortSignal): Promise<InUse | null> {
+  const gate = await gateOf(paths, signal);
+  if (!gate) return null;
+  const held: { lock: OsLock; dir: string }[] = [];
+  const release = () => {
+    for (const h of held.splice(0)) {
+      h.lock.release();
+      rmSync(h.dir, { recursive: true, force: true }); // the holder's own folder, holding only its lock file
+    }
+  };
+  try {
+    for (const folder of [path.dirname(ready.env), ready.model]) {
+      if (!realFolders(path.dirname(folder)).includes(folder)) {
+        release();
+        return null;
+      }
+      const place = markPlace(paths, folder);
+      mkdirSync(place, { recursive: true });
+      const dir = newAttempt(place);
+      const lock = tryLock(dir, "use"); // a folder of its own, so no one else holds it
+      if (!lock) throw new Error(`the use lock in ${dir} was refused`);
+      held.push({ lock, dir });
+    }
+  } catch (err) {
+    release();
+    throw err;
+  } finally {
+    gate.release();
+  }
+  return { release };
+}
+
+// The marks' own lock, waited for; null when `signal` fires first.
+async function gateOf(paths: SearchPaths, signal?: AbortSignal): Promise<OsLock | null> {
+  mkdirSync(marksOf(paths), { recursive: true });
+  for (;;) {
+    if (signal?.aborted) return null;
+    const gate = tryLock(marksOf(paths), "use");
+    if (gate) return gate;
+    try {
+      await sleep(LOCK_RETRY, undefined, signal && { signal });
+    } catch {
+      return null;
+    }
   }
 }
 
-// A folder is first renamed, then removed: Windows refuses to rename a folder while a program holds a file in it, so
-// one in use (another window's process, a uv still running) is left whole for next time rather than half removed.
-// What cannot be removed after the rename is left too, under that name, and removed next time.
-const ASIDE = ".removing";
-async function setAside(dir: string): Promise<void> {
-  let gone = dir;
-  if (!dir.endsWith(ASIDE)) {
-    gone = `${dir}${ASIDE}`;
-    try {
-      renameSync(dir, gone);
-    } catch {
-      return;
+// Whether any mark under a place is held: a lock that is refused, or that cannot be tried, counts as held. Links are
+// never followed.
+function marked(place: string): boolean {
+  let entries;
+  try {
+    entries = readdirSync(place, { withFileTypes: true });
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+  for (const e of entries) {
+    if (e.isFile() && e.name === "use.lock") {
+      let lock;
+      try {
+        lock = tryLock(place, "use");
+      } catch {
+        return true;
+      }
+      if (!lock) return true;
+      lock.release();
+    } else if (e.isDirectory() && marked(path.join(place, e.name))) {
+      return true;
     }
   }
-  await removeTree(gone).catch(() => {});
+  return false;
+}
+
+// The clean-up, under the install lock (plan 2b item 33): every real folder directly inside the two sets' environment
+// parents and the model's parent that is neither this attempt's nor named by the ready file; the environments of other
+// lock files (env/<another hash>/, the user's choice at step 7's review) and the models of other revisions
+// (model/<another revision>/, step 10's review), so nothing old is left on disk; and a temporary ready file a killed
+// install left between writing it and its replace (step 10's review). A folder marked in use is kept. Links and
+// junctions are never followed.
+async function cleanUp(paths: SearchPaths, keep: Set<string>, signal?: AbortSignal): Promise<void> {
+  const temp = `${path.basename(paths.ready)}.`;
+  try {
+    for (const e of readdirSync(paths.root, { withFileTypes: true })) {
+      if (e.isFile() && e.name.startsWith(temp) && /^[A-Za-z0-9]{6}\.tmp$/.test(e.name.slice(temp.length))) {
+        rmSync(path.join(paths.root, e.name), { force: true });
+      }
+    }
+  } catch {
+    // search's folder could not be listed: nothing is removed
+  }
+  const hashed = path.dirname(paths.envParent.cpu);
+  const old = [
+    ...realFolders(path.dirname(hashed)).filter((dir) => dir !== hashed),
+    ...realFolders(path.dirname(paths.modelParent)).filter((dir) => dir !== paths.modelParent),
+    ...[paths.envParent.nvidia, paths.envParent.cpu, paths.modelParent].flatMap((parent) =>
+      realFolders(parent).filter((dir) => !keep.has(dir)),
+    ),
+  ];
+  if (!old.length) return;
+  const gate = await gateOf(paths, signal);
+  if (!gate) throw new Stopped();
+  const aside: { dir: string; place: string }[] = [];
+  try {
+    for (const dir of old) {
+      const set = setAside(paths, dir);
+      if (set) aside.push(set);
+    }
+  } finally {
+    gate.release();
+  }
+  // What cannot be removed now is left, under its new name, and checked and removed next time.
+  for (const { dir, place } of aside) {
+    await removeTree(dir).catch(() => {});
+    if (existsSync(place)) await removeTree(place).catch(() => {});
+  }
+}
+
+// A folder no mark holds is first renamed, then removed: Windows also refuses to rename a folder while a program holds
+// a file in it, so one in use (a uv still running, a Tachikoma from before the marks) is left whole for next time
+// rather than half removed. The new name is the folder's own with a random part and ".removing"; one already so named,
+// left by a clean-up that was cut off, is checked by its own name's marks and renamed again the same way. The folder at
+// its new name and its marks' place, or null when it is kept.
+const ASIDE = /\.[0-9a-f]{6}\.removing$/;
+function setAside(paths: SearchPaths, dir: string): { dir: string; place: string } | null {
+  const name = dir.replace(ASIDE, "");
+  const place = markPlace(paths, name);
+  if (marked(place)) return null;
+  const gone = `${name}.${randomBytes(3).toString("hex")}.removing`;
+  try {
+    renameSync(dir, gone);
+  } catch {
+    return null;
+  }
+  return { dir: gone, place };
 }
 
 // Removes a folder and what it holds; a link or junction inside is removed itself, never entered (readdir marks every

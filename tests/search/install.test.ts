@@ -8,6 +8,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -27,6 +28,7 @@ import {
   install,
   type InstallOptions,
   isInstalled,
+  markInUse,
   markNotReady,
   MODEL as HF_MODEL,
   MODEL_FILES as HF_FILES,
@@ -633,14 +635,151 @@ describe("install", () => {
     mkdirSync(path.join(busy, "Lib"), { recursive: true });
     writeFileSync(path.join(busy, "Lib", "a.txt"), "a\n");
     writeFileSync(path.join(busy, "held.txt"), "held\n");
-    const fd = openSync(path.join(busy, "held.txt"), "r");
+    // A half-removed leftover from an earlier clean-up gets the same check (the step 10 review's point 3).
+    const half = path.join(s.paths.envParent.cpu, "busy02.0a1b2c.removing");
+    mkdirSync(path.join(half, "Lib"), { recursive: true });
+    writeFileSync(path.join(half, "Lib", "b.txt"), "b\n");
+    writeFileSync(path.join(half, "held.txt"), "held\n");
+    const fds = [openSync(path.join(busy, "held.txt"), "r"), openSync(path.join(half, "held.txt"), "r")];
     try {
       expect((await installed(s)).is).toBe("ready");
       expect(readFileSync(path.join(busy, "Lib", "a.txt"), "utf8")).toBe("a\n");
       expect(readFileSync(path.join(busy, "held.txt"), "utf8")).toBe("held\n");
+      expect(readFileSync(path.join(half, "Lib", "b.txt"), "utf8")).toBe("b\n");
     } finally {
-      closeSync(fd);
+      for (const fd of fds) closeSync(fd);
     }
+  });
+});
+
+// The step 10 review: a folder a running search process uses is marked, and the clean-up never removes a marked
+// folder, on every system (point 1); old model revisions go as old lock hashes' environments do (point 2); a
+// half-removed leftover gets the same check (point 3); a stray temporary ready file is removed (point 4).
+describe("the clean-up and the in-use marks", () => {
+  // A made-up install's two folders, made on disk, for marks on folders no install made.
+  function folders(env: string, model: string): Ready {
+    mkdirSync(env, { recursive: true });
+    mkdirSync(model, { recursive: true });
+    writeFileSync(path.join(env, "a.txt"), "a\n");
+    writeFileSync(path.join(model, "b.txt"), "b\n");
+    return { set: "cpu", revision: ENCODER.revision, env, model, files: {}, machine: NO_CARD as never };
+  }
+
+  it("keeps the folders a running process has marked, on every system, and removes them once it lets go", async () => {
+    const s = setup();
+    served();
+    expect((await installed(s)).is).toBe("ready");
+    const first = readyOf(s);
+    const mark = await markInUse(s.paths, first);
+    expect(mark).not.toBeNull();
+    expect(markNotReady(s.paths)).toBe(true);
+    expect((await installed(s)).is).toBe("ready");
+    const second = readyOf(s);
+    expect(second.model).not.toBe(first.model);
+    // Nothing is open in them, so only the mark keeps them, on Windows too.
+    expect(readFileSync(path.join(first.model, "config.json"))).toEqual(FILES[0]!.bytes);
+    expect(existsSync(envPython(first.env))).toBe(true);
+
+    mark!.release();
+    expect(markNotReady(s.paths)).toBe(true);
+    expect((await installed(s)).is).toBe("ready");
+    for (const gone of [path.dirname(first.env), first.model, path.dirname(second.env), second.model]) {
+      expect(existsSync(gone), gone).toBe(false);
+    }
+  });
+
+  it("marks only while no clean-up is checking, and gives null when the folders are gone", async () => {
+    const s = setup();
+    served();
+    expect((await installed(s)).is).toBe("ready");
+    const ready = readyOf(s);
+    // The clean-up's moment: it holds the marks' own lock while it checks and renames.
+    mkdirSync(path.join(s.paths.root, "in-use"), { recursive: true });
+    const gate = tryLock(path.join(s.paths.root, "in-use"), "use");
+    expect(gate).not.toBeNull();
+    let marked = false;
+    const asked = markInUse(s.paths, ready).then((m) => {
+      marked = true;
+      return m;
+    });
+    await sleep(700);
+    expect(marked).toBe(false);
+    gate!.release();
+    const mark = await asked;
+    expect(mark).not.toBeNull();
+    mark!.release();
+
+    rmSync(ready.model, { recursive: true });
+    expect(await markInUse(s.paths, ready)).toBeNull();
+    const stop = new AbortController();
+    const held = tryLock(path.join(s.paths.root, "in-use"), "use");
+    locks.push(held!);
+    const cut = markInUse(s.paths, readyOf(s), stop.signal);
+    stop.abort();
+    expect(await cut).toBeNull();
+  });
+
+  it("removes old model revisions' folders and old lock hashes' environments unless one is marked", async () => {
+    const s = setup();
+    served();
+    const model = path.join(s.paths.root, "model");
+    const env = path.join(s.paths.root, "env");
+    const other = "1".repeat(40);
+    const marked = "2".repeat(40);
+    folders(path.join(env, "0123456789ab", "cpu", "old001", "env"), path.join(model, other, "old002"));
+    const kept = folders(path.join(env, "ba9876543210", "nvidia", "old003", "env"), path.join(model, marked, "old004"));
+    const mark = await markInUse(s.paths, kept);
+    expect(mark).not.toBeNull();
+    try {
+      expect((await installed(s)).is).toBe("ready");
+      expect(existsSync(path.join(env, "0123456789ab"))).toBe(false);
+      expect(existsSync(path.join(model, other))).toBe(false);
+      expect(readFileSync(path.join(kept.env, "a.txt"), "utf8")).toBe("a\n");
+      expect(readFileSync(path.join(kept.model, "b.txt"), "utf8")).toBe("b\n");
+      expect(foldersIn(model).sort()).toEqual([ENCODER.revision, marked].sort());
+    } finally {
+      mark!.release();
+    }
+  });
+
+  it("checks a half-removed leftover's marks before removing it", async () => {
+    const s = setup();
+    served();
+    const parent = s.paths.envParent.cpu;
+    const free = folders(path.join(parent, "free01", "env"), path.join(s.paths.modelParent, "free02"));
+    const used = folders(path.join(parent, "used01", "env"), path.join(s.paths.modelParent, "used02"));
+    const mark = await markInUse(s.paths, used);
+    // Both were renamed by an earlier clean-up that was cut off before it removed them.
+    const halves = [
+      [path.dirname(free.env), `${path.dirname(free.env)}.0a1b2c.removing`],
+      [path.dirname(used.env), `${path.dirname(used.env)}.0a1b2c.removing`],
+    ] as const;
+    for (const [from, to] of halves) renameSync(from, to);
+    try {
+      expect((await installed(s)).is).toBe("ready");
+      expect(existsSync(halves[0][1])).toBe(false);
+      expect(readFileSync(path.join(halves[1][1], "env", "a.txt"), "utf8")).toBe("a\n");
+    } finally {
+      mark!.release();
+    }
+  });
+
+  it("removes a stray temporary ready file of the installer's own form, and nothing else", async () => {
+    const s = setup();
+    served();
+    mkdirSync(s.paths.root, { recursive: true });
+    const stray = `${s.paths.ready}.Ab3dE9.tmp`;
+    const others = [
+      `${s.paths.ready}.tmp`,
+      `${s.paths.ready}.Ab3dE.tmp`,
+      path.join(s.paths.root, "other.json.Ab3dE9.tmp"),
+    ];
+    for (const file of [stray, ...others]) writeFileSync(file, "{}\n");
+    const folder = `${s.paths.ready}.Zz9yY8.tmp`;
+    mkdirSync(folder);
+    expect((await installed(s)).is).toBe("ready");
+    expect(existsSync(stray)).toBe(false);
+    for (const file of [...others, folder]) expect(existsSync(file), file).toBe(true);
   });
 });
 
