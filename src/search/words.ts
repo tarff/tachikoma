@@ -16,26 +16,32 @@ const listed = (names: Names) =>
 // choice at step 9); on the CPU an estimate of about 2 hours 8 minutes from one 5-minute sample on 12 of the 24
 // threads. Neither is a promise for the user's project.
 const TIMES =
-  "On Tachikoma's own code (537 files), a build took about 7 minutes on an RTX 4070 graphics card (measured on " +
-  "2026-12-06) and is estimated at about 2 hours on a processor using 12 threads (from a 5-minute sample). Your " +
-  "project's time depends on its size, and a smaller machine takes longer.";
-// What a first install downloads on this machine: the package set the installer picks and the system.
+  "On Tachikoma's own code, a build took about 7 minutes on an RTX 4070 graphics card (measured on 2026-12-06) " +
+  "and is estimated at about 2 hours on a processor using 12 threads (from a 5-minute sample). Your project's time " +
+  "depends on its size, and a smaller machine takes longer.";
+// What a first install downloads on this machine: the package set the installer picks, the system and the processor
+// type, as Node names them (process.platform, process.arch).
 export interface Download {
   set: InstallSet;
   system: NodeJS.Platform;
+  arch: NodeJS.Architecture;
 }
-// Its size, model included (the user's choice at step 9): release 11 step 1's sums of the file sizes search/uv.lock
-// records, with the design's measured PyTorch builds where the lock has none ("Measured" 1: Windows CPU 127 MB, CUDA
-// 13.2 2,108 MB) and the model's 1,526 MB. Windows without a card 1,762 MB and a Mac 1,757 MB, Windows with one
-// 3,743 MB, Linux with one 4,624 MB. Linux's CPU build has no size on record (PyTorch's server gives none): no figure.
-const size = ({ set, system }: Download) =>
+// Its size, model included (the user's choices at step 9 and its review): release 11 step 1's sums of the file sizes
+// search/uv.lock records, with the design's measured PyTorch builds where the lock has none ("Measured" 1: Windows CPU
+// 127 MB, CUDA 13.2 2,108 MB) and the model's 1,526 MB. Windows without a card 1,762 MB and a Mac 1,757 MB, Windows
+// with one 3,743 MB, Linux with one 4,624 MB on x86_64 and 4,814 MB on ARM. No size on record (no figure): Linux's CPU
+// build (PyTorch's server gives none), and Linux with a card on another processor. Python itself, when uv fetches
+// it, is not counted: its 22 MB was seen on Windows only.
+const size = ({ set, system, arch }: Download) =>
   system === "darwin" || (system === "win32" && set === "cpu") ? "about 1.8 GB"
   : system === "win32" ? "about 3.7 GB"
-  : system === "linux" && set === "nvidia" ? "about 4.6 GB"
+  : system === "linux" && set === "nvidia" && arch === "x64" ? "about 4.6 GB"
+  : system === "linux" && set === "nvidia" && arch === "arm64" ? "about 4.8 GB"
   : undefined;
 const download = (d: Download) => {
   const s = size(d);
-  return `Search is not set up yet, so this first downloads its Python packages and the model${s ? `, ${s}` : ""}.`;
+  return "Search is not set up yet, so this first downloads its Python packages and the model" +
+    `${s ? `, ${s}` : ""} (and Python itself if needed).`;
 };
 
 // Why an index is not used: another model, revision or splitting rules; bfloat16 on a machine that cannot run it,
@@ -45,7 +51,7 @@ export type OtherWhy = "version" | "machine";
 export type OffWhy = OtherWhy | "unreadable";
 const built: Record<OffWhy, string> = {
   version: "was built by another version of search (a different model, or files split another way)",
-  machine: "was built for a graphics card this machine does not have",
+  machine: "was built for a graphics card feature this machine does not have",
   unreadable: "could not be read",
 };
 
@@ -88,9 +94,9 @@ export const SEARCH_WORDS = {
   // the box's copy (2b item 16), so the last sentence is said there only (the user's choice at step 9).
   description: (copy: boolean) =>
     "Find this project's files by meaning: ask in plain words, such as where something is done or decided. Returns " +
-    "the 10 best-matching files, best first, one per line as path:first-last  score, where first-last is the file's " +
-    "best-matching part. Scores only rank the files against each other; they are not probabilities. The index can be " +
-    "a little behind the latest edits." +
+    "up to 10 best-matching files, best first, one per line as path:first-last  score, where first-last is the " +
+    "file's best-matching part. Scores only rank the files against each other; they are not probabilities. The index " +
+    "can be a little behind the latest edits." +
     (copy ? " In copy mode it shows the project as it was before this session's changes are applied." : ""),
   noIndex: "No index yet: this project's first index is still being built.",
   rebuilding: "This project's index is being rebuilt and cannot be searched until that is done.",
@@ -141,9 +147,11 @@ export const SEARCH_WORDS = {
     `This project's index was built on the processor: the graphics card ran out of memory (${why}).`,
   note: (text: string) => `Search's index: ${text}.`,
 
-  // The status line's part (the design, "What the user sees"); no time before the first piece (plan 2b item 18).
+  // The status line's part (the design, "What the user sees"); no time before the first piece (plan 2b item 18), nor
+  // when the time left is not a finite number (step 9's review).
   status: (done: number, total: number, secondsLeft?: number) =>
-    `index ${n(done)}/${n(total)}${secondsLeft === undefined ? "" : `, ${left(secondsLeft)}`}`,
+    `index ${n(done)}/${n(total)}` +
+    (secondsLeft !== undefined && Number.isFinite(secondsLeft) ? `, ${left(secondsLeft)}` : ""),
 
   // /index (the design, "What the user sees" and "Where the index lives").
   usage: "Usage: /index",

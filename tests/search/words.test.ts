@@ -15,6 +15,12 @@ describe("the status line's text", () => {
     expect(W.status(3120, 11764, undefined)).toBe("index 3,120/11,764");
   });
 
+  it("has no time when the time left is not a finite number", () => {
+    expect(W.status(3120, 11764, Number.NaN)).toBe("index 3,120/11,764");
+    expect(W.status(3120, 11764, Number.POSITIVE_INFINITY)).toBe("index 3,120/11,764");
+    expect(W.status(3120, 11764, Number.NEGATIVE_INFINITY)).toBe("index 3,120/11,764");
+  });
+
   it("rounds the time left up to whole minutes, and gives hours past an hour", () => {
     expect(W.status(1, 2058, 30)).toBe("index 1/2,058, about 1 min left");
     expect(W.status(1, 2058, 61)).toBe("index 1/2,058, about 2 min left");
@@ -25,33 +31,36 @@ describe("the status line's text", () => {
 });
 
 const TIMES =
-  "On Tachikoma's own code (537 files), a build took about 7 minutes on an RTX 4070 graphics card (measured on " +
-  "2026-12-06) and is estimated at about 2 hours on a processor using 12 threads (from a 5-minute sample). Your " +
-  "project's time depends on its size, and a smaller machine takes longer.";
+  "On Tachikoma's own code, a build took about 7 minutes on an RTX 4070 graphics card (measured on 2026-12-06) " +
+  "and is estimated at about 2 hours on a processor using 12 threads (from a 5-minute sample). Your project's time " +
+  "depends on its size, and a smaller machine takes longer.";
 const DOWNLOAD = "Search is not set up yet, so this first downloads its Python packages and the model";
+const PYTHON = "(and Python itself if needed)";
 
 describe("the questions, and the lines after them", () => {
   it("asks for a first build with the measured times, and names the download when search is not set up", () => {
     const lead = "Search by meaning: Tachikoma can build an index of this project so the model can find files by " +
       "what they do, not only by the words in them.";
     expect(W.firstBuild()).toBe(`${lead} ${TIMES} Build it now?`);
-    expect(W.firstBuild({ set: "cpu", system: "win32" })).toBe(
-      `${lead} ${TIMES} ${DOWNLOAD}, about 1.8 GB. Build it now?`,
+    expect(W.firstBuild({ set: "cpu", system: "win32", arch: "x64" })).toBe(
+      `${lead} ${TIMES} ${DOWNLOAD}, about 1.8 GB ${PYTHON}. Build it now?`,
     );
   });
 
   it("names only this machine's download size, and reads well with none", () => {
     // The sentence between the times and the question.
     const before = W.firstBuild().slice(0, -"Build it now?".length);
-    const said = (set: "cpu" | "nvidia", system: NodeJS.Platform) =>
-      W.firstBuild({ set, system }).slice(before.length, -" Build it now?".length);
-    expect(said("cpu", "win32")).toBe(`${DOWNLOAD}, about 1.8 GB.`);
-    expect(said("cpu", "darwin")).toBe(`${DOWNLOAD}, about 1.8 GB.`);
-    expect(said("nvidia", "darwin")).toBe(`${DOWNLOAD}, about 1.8 GB.`);
-    expect(said("nvidia", "win32")).toBe(`${DOWNLOAD}, about 3.7 GB.`);
-    expect(said("nvidia", "linux")).toBe(`${DOWNLOAD}, about 4.6 GB.`);
-    // Linux's CPU build has no size on record, so no figure is given.
-    expect(said("cpu", "linux")).toBe(`${DOWNLOAD}.`);
+    const said = (set: "cpu" | "nvidia", system: NodeJS.Platform, arch: NodeJS.Architecture = "x64") =>
+      W.firstBuild({ set, system, arch }).slice(before.length, -" Build it now?".length);
+    expect(said("cpu", "win32")).toBe(`${DOWNLOAD}, about 1.8 GB ${PYTHON}.`);
+    expect(said("cpu", "darwin", "arm64")).toBe(`${DOWNLOAD}, about 1.8 GB ${PYTHON}.`);
+    expect(said("nvidia", "darwin", "arm64")).toBe(`${DOWNLOAD}, about 1.8 GB ${PYTHON}.`);
+    expect(said("nvidia", "win32")).toBe(`${DOWNLOAD}, about 3.7 GB ${PYTHON}.`);
+    expect(said("nvidia", "linux", "x64")).toBe(`${DOWNLOAD}, about 4.6 GB ${PYTHON}.`);
+    expect(said("nvidia", "linux", "arm64")).toBe(`${DOWNLOAD}, about 4.8 GB ${PYTHON}.`);
+    // No size on record: Linux's CPU build (PyTorch's server gives none), and Linux with a card on another processor.
+    expect(said("cpu", "linux")).toBe(`${DOWNLOAD} ${PYTHON}.`);
+    expect(said("nvidia", "linux", "ppc64")).toBe(`${DOWNLOAD} ${PYTHON}.`);
   });
 
   it("asks for a rebuild for an index from another version or another machine", () => {
@@ -60,9 +69,10 @@ describe("the questions, and the lines after them", () => {
         "files split another way), so it cannot be searched. A rebuild reads every file again. " +
         `${TIMES} Rebuild it now?`,
     );
-    expect(W.rebuild("machine", { set: "nvidia", system: "win32" })).toBe(
-      "Search by meaning: this project's index was built for a graphics card this machine does not have, so it " +
-        `cannot be searched. A rebuild reads every file again. ${TIMES} ${DOWNLOAD}, about 3.7 GB. Rebuild it now?`,
+    expect(W.rebuild("machine", { set: "nvidia", system: "win32", arch: "x64" })).toBe(
+      "Search by meaning: this project's index was built for a graphics card feature this machine does not have, so " +
+        `it cannot be searched. A rebuild reads every file again. ${TIMES} ${DOWNLOAD}, about 3.7 GB ${PYTHON}. ` +
+        "Rebuild it now?",
     );
   });
 
@@ -107,8 +117,8 @@ describe("the SearchCode tool's words", () => {
   it("describes the tool as Motoko's answer is given", () => {
     expect(W.description(false)).toBe(
       "Find this project's files by meaning: ask in plain words, such as where something is done or decided. " +
-        "Returns the 10 best-matching files, best first, one per line as path:first-last  score, where first-last " +
-        "is the file's best-matching part. Scores only rank the files against each other; they are not " +
+        "Returns up to 10 best-matching files, best first, one per line as path:first-last  score, where " +
+        "first-last is the file's best-matching part. Scores only rank the files against each other; they are not " +
         "probabilities. The index can be a little behind the latest edits.",
     );
   });
@@ -184,9 +194,13 @@ describe("the reasons search is off", () => {
       "Search by meaning is off for this project: its index could not be read, and you said no to rebuilding it. " +
         "/index rebuilds it.",
     );
+    expect(W.offSaidNo("machine")).toBe(
+      "Search by meaning is off for this project: its index was built for a graphics card feature this machine does " +
+        "not have, and you said no to rebuilding it. /index rebuilds it.",
+    );
     expect(W.offIndex("machine")).toBe(
-      "Search by meaning is off for this session: this project's index was built for a graphics card this machine " +
-        "does not have. /index in the window rebuilds it.",
+      "Search by meaning is off for this session: this project's index was built for a graphics card feature this " +
+        "machine does not have. /index in the window rebuilds it.",
     );
     expect(W.offIndex("unreadable")).toBe(
       "Search by meaning is off for this session: this project's index could not be read. /index in the window " +
