@@ -353,10 +353,14 @@ piece is 826 tokens, the longest 8,193. Run with the existing training environme
   percentile 0.9981, median 1.0006 (above 1 because bfloat16 vectors are only roughly unit
   length). Whether that changes which files a question finds was not measured (see choice 3
   below).
-- **CPU, float32, 12 of the 24 threads, below-normal priority, a 5-minute sample** (84 pieces
+- **CPU, float32, 12 of the 24 threads, a 5-minute sample** (84 pieces
   in a fixed random order, 4% of the tokens): 649 tokens a second, so a whole build would take
   about 2 hours 8 minutes on this machine. Loading took 1.9 s; a question took 0.036 s (median of
-  5). A machine with fewer cores will take longer; this was not measured.
+  5). A machine with fewer cores will take longer; this was not measured. The script asked for
+  below-normal priority, but its call (`scripts/11/measure-speed.py:234`, untyped `ctypes`) fails
+  silently on 64-bit Windows, so the sample most likely ran at normal priority. The build lowers
+  its priority with a typed call and checks that it worked; if the system refuses, the build
+  carries on at normal priority and says so.
 - **How many pieces at once (part of measurement 6), on the 4070:** timed on the longest pieces
   (the 1, 2 and 4 longest), 1 at a time took 1.19 s per piece, 2 at a time 0.81 s, 4 at a time
   0.86 s, so 2 is the fastest and the build used 2, in both precisions. In the first try, on

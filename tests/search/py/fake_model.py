@@ -101,6 +101,7 @@ class Fake:
         self.fail_load = False
         self.fail_at = None
         self.between = None
+        self.cpu_note = None  # what the CPU rule answers: None, or why the priority could not be lowered
         self.encodes = 0
 
     def hooks(self):
@@ -136,6 +137,7 @@ class Fake:
 
     def cpu_rule(self):
         self.events.append(("cpu rule",))
+        return self.cpu_note
 
     def encode(self, model, texts):
         self.encodes += 1

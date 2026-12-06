@@ -434,6 +434,41 @@ class EncoderTest(Build):
         self.assertEqual(self.versions(), [])
         self.assertEqual(self.fake.encoded(), [])
 
+    def test_a_refusal_the_files_already_show_is_given_before_any_model_is_loaded(self):
+        def nothing():
+            pass
+
+        def other_encoder():
+            self.patch("RULES_VERSION", "another rules version")
+
+        def record_unreadable():
+            with open(os.path.join(self.index, cs.read_current(self.index), cs.RECORD), "wb") as f:
+                f.write(b"not a record")
+
+        def current_unreadable():
+            with open(os.path.join(self.index, cs.CURRENT), "w") as f:
+                f.write("not a version name")
+
+        cases = {"nothing published": (nothing, "no index has been published"),
+                 "another encoder": (other_encoder, "another encoder"),
+                 "a record that cannot be read": (record_unreadable, "could not be read or failed its checks"),
+                 "a CURRENT that cannot be read": (current_unreadable, "could not be read or failed its checks")}
+        for what, (change, why) in cases.items():
+            with self.subTest(what):
+                self.setUp()
+                self.write_many(2)
+                if what != "nothing published":
+                    self.published()
+                change()
+                self.fresh()  # a new -p run: no model loaded yet
+                self.fake.events.clear()
+                # an unreadable CURRENT cannot be read for "seen" either; the build does not count it as "moved"
+                seen = None if what == "a CURRENT that cannot be read" else "now"
+                result = self.run_build(whole=False, seen=seen)
+                self.assertEqual(result["outcome"], "not allowed", result)
+                self.assertIn(why, result["why"])
+                self.assertEqual(self.fake.events, [])  # no model loaded, nothing encoded, no budget, no CPU rule
+
     def test_the_device_and_precision_follow_the_machine(self):
         cases = [({"device": "cuda", "bfloat16": True}, "bfloat16", "cuda"),
                  ({"device": "cuda", "bfloat16": False}, "float32", "cpu"),
@@ -514,6 +549,23 @@ class FallbackTest(Build):
         self.assertEqual(len(self.fake.encoded("float32")), 3)
         self.assertEqual(self.fake.encoded("bfloat16"), [])
         self.assertEqual(self.record(), {"encoder": cs.encoder("float32"), "fallback": True})
+
+    def test_with_a_whole_re_encode_forbidden_an_interrupted_fallback_gives_its_own_reason(self):
+        name = self.bfloat16_index(5)
+        self.fake.oom_encode.add(("cuda", "bfloat16"))
+        stop = threading.Event()
+        self.fake.between = lambda: len(self.fake.encoded("float32")) == 2 and stop.set()
+        self.assertEqual(self.run_build(stop=stop), {"outcome": "stopped"})
+        self.fake.oom_encode.clear()
+        self.fake.between = None
+        self.fresh()  # a new -p run
+        self.fake.events.clear()
+        result = self.run_build(whole=False)
+        self.assertEqual(result["outcome"], "not allowed")
+        self.assertIn("a move to float32 that was stopped before it published", result["why"])
+        self.assertNotIn("another encoder", result["why"])  # the bfloat16 index matches what is installed
+        self.assertEqual(self.fake.events, [])
+        self.assertEqual(cs.read_current(self.index), name)
 
     def float32_index(self):
         self.write_many(3)
@@ -745,6 +797,52 @@ class CpuRuleTest(Build):
             with self.subTest(count), mock.patch.object(os, "cpu_count", return_value=count):
                 self.assertEqual(cs.cpu_threads(), threads)
 
+    def test_a_priority_that_cannot_be_lowered_is_said_and_the_build_carries_on(self):
+        self.use(fm.Fake(device="cpu", bfloat16=False))
+        self.fake.cpu_note = "the priority could not be lowered, so this runs at normal priority (refused)"
+        self.write_many(1)
+        result = self.published()
+        self.assertEqual(result["notes"], [self.fake.cpu_note])
+
+    def test_a_build_that_lowers_the_priority_has_no_note(self):
+        self.use(fm.Fake(device="cpu", bfloat16=False))
+        self.write_many(1)
+        self.assertEqual(self.published()["notes"], [])
+
+    @unittest.skipUnless(os.name == "nt", "the Windows call")
+    def test_a_refused_priority_change_on_windows_is_a_note_not_an_error(self):
+        import ctypes
+
+        class Kernel32:
+            def __init__(self, *args, **kwargs):
+                self.GetCurrentProcess = mock.Mock(return_value=-1)
+                self.SetPriorityClass = mock.Mock(return_value=0)  # refused
+
+        with mock.patch.object(ctypes, "WinDLL", Kernel32), mock.patch.object(ctypes, "get_last_error",
+                                                                               return_value=5):
+            note = cs._below_normal()
+        self.assertIn("runs at normal priority", note)
+
+    def test_on_linux_every_thread_is_lowered_and_elsewhere_the_process(self):
+        nice = {0: 0, 101: 0, 102: 15, 103: 0}
+        set_to = {}
+
+        def setpriority(which, who, value):
+            if who == 103:
+                raise ProcessLookupError(3, "a thread that ended meanwhile")
+            set_to[who] = value
+
+        tasks = ["101", "102", "103"]
+        with mock.patch.object(os, "PRIO_PROCESS", 0, create=True), \
+                mock.patch.object(os, "getpriority", lambda which, who: nice[who], create=True), \
+                mock.patch.object(os, "setpriority", setpriority, create=True), \
+                mock.patch.object(os, "listdir", lambda path: tasks if path == "/proc/self/task" else []):
+            cs._below_normal_posix("linux")
+            self.assertEqual(set_to, {101: 10, 102: 15})  # never raised above what a thread already has
+            set_to.clear()
+            cs._below_normal_posix("darwin")
+            self.assertEqual(set_to, {0: 10})
+
     def test_below_normal_priority_in_a_child_process(self):
         code = ("import importlib.util, os, sys\n"
                 "spec = importlib.util.spec_from_file_location('code_search', sys.argv[1])\n"
@@ -835,9 +933,10 @@ class TorchCallsTest(unittest.TestCase):
 
     def test_the_cpu_rule(self):
         torch, calls = self.stand_ins()
-        with mock.patch.object(cs, "_below_normal", lambda: calls.append(("below normal",))):
-            cs._cpu_rule()
-        self.assertEqual(calls, [("threads", cs.cpu_threads()), ("below normal",)])
+        with mock.patch.object(cs, "_below_normal", lambda: calls.append(("below normal",)) or "a note"):
+            self.assertEqual(cs._cpu_rule(), "a note")
+        # the priority first, before PyTorch's threads are set or a model loaded on the CPU
+        self.assertEqual(calls, [("below normal",), ("threads", cs.cpu_threads())])
 
 
 if __name__ == "__main__":

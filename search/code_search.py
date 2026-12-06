@@ -703,10 +703,12 @@ def _release():
 
 def _cpu_rule():
     """A build on the CPU uses half the machine's threads at below-normal priority (the user's answer to Q3). Both stay
-    for the rest of the process."""
+    for the rest of the process. The priority is lowered first, before PyTorch's threads are set and before the model
+    is loaded on the CPU. Returns None, or why the priority could not be lowered."""
+    note = _below_normal()
     import torch
     torch.set_num_threads(cpu_threads())
-    _below_normal()
+    return note
 
 
 def cpu_threads():
@@ -716,19 +718,41 @@ def cpu_threads():
 
 
 def _below_normal():
-    """This process at below-normal priority. On Windows the handle is typed: passed as a plain int, as
-    scripts/11/measure-speed.py passed it, 64-bit Windows refuses it as an invalid handle and nothing changes. Elsewhere
-    the nice value is raised to BELOW_NORMAL_NICE and never lowered."""
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-        kernel32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-        if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_CLASS):
-            raise ctypes.WinError(ctypes.get_last_error())
-    else:
-        os.setpriority(os.PRIO_PROCESS, 0, max(os.getpriority(os.PRIO_PROCESS, 0), BELOW_NORMAL_NICE))
+    """This process at below-normal priority. Returns None, or, when the system refuses, why: the build then carries on
+    at normal priority and says so (the user's choice after step 5's review)."""
+    try:
+        if os.name == "nt":
+            _below_normal_windows()
+        else:
+            _below_normal_posix(sys.platform)
+    except OSError as err:
+        return f"the priority could not be lowered, so this runs at normal priority ({err})"
+    return None
+
+
+def _below_normal_windows():
+    """The handle is typed: passed as a plain int, as scripts/11/measure-speed.py passed it, 64-bit Windows refuses it
+    as an invalid handle and nothing changes."""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_CLASS):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _below_normal_posix(platform):
+    """The nice value raised to BELOW_NORMAL_NICE, never lowered. On Linux it belongs to each thread, so every thread
+    the process has now is lowered, and a thread started later takes it from the thread that starts it; on other
+    systems it belongs to the process."""
+    tasks = os.listdir("/proc/self/task") if platform.startswith("linux") else ["0"]
+    for task in tasks:
+        who = int(task)
+        try:
+            os.setpriority(os.PRIO_PROCESS, who, max(os.getpriority(os.PRIO_PROCESS, who), BELOW_NORMAL_NICE))
+        except ProcessLookupError:
+            pass  # a thread that ended meanwhile
 
 
 def _own(found):
@@ -943,7 +967,8 @@ def build(index, lock, root, files, seen, models, whole=True, stop=None, progres
     Answers {"outcome": "busy"} when another holds the lock, {"outcome": "moved", "current": name} when another window
     published since the list was made (plan 2b item 35), {"outcome": "not allowed", "why"}, {"outcome": "stopped"}, or
     {"outcome": "published", "version", "precision", "device", "fallback": why it moved to the CPU or None, "pieces",
-    "encoded", "skipped": {why: how many files}}. Raises PublishFailed, LoadFailed, or the error that ended it."""
+    "encoded", "skipped": {why: how many files}, "notes": [what else to say, such as a CPU build left at normal
+    priority]}. Raises PublishFailed, LoadFailed, or the error that ended it."""
     held = try_lock(lock)
     if held is None:
         return {"outcome": "busy"}
@@ -972,9 +997,15 @@ def _build(index, root, files, models, whole, stop, progress):
     precision, fallback = _own(found), False
     if record is not None and _runs_here(record["encoder"], found):
         precision, fallback = record["encoder"]["precision"], record["fallback"]
-    device = _where(found, precision)
+    device, carried = _where(found, precision), False
     if precision == "bfloat16" and _fallback_waiting(index, current):
-        precision, fallback, device = "float32", True, "cpu"
+        precision, fallback, device, carried = "float32", True, "cpu", True
+    if not whole:
+        # Refused here, before the model is loaded, whenever the files already say so. Damaged vectors under a record
+        # that matches are found only after the load: their check needs the model's width (_attempt).
+        why = _refused(current, damaged, record, precision, carried)
+        if why is not None:
+            return {"outcome": "not allowed", "why": why}
     texts, skipped = _texts(files)
     why = None
     while True:
@@ -998,13 +1029,32 @@ def _build(index, root, files, models, whole, stop, progress):
             device = "cpu"
 
 
+def _refused(current, damaged, record, precision, carried):
+    """Why a refresh that may not encode the whole project (whole=False) stops, as far as the files show it before the
+    model is loaded, or None."""
+    tail = "and a refresh here may not encode the whole project"
+    if damaged is not None or (current is not None and record is None):
+        return f"the index could not be read or failed its checks ({damaged or 'its record'}), {tail}"
+    if current is None:
+        return f"no index has been published, {tail}"
+    if carried:
+        return ("a move to float32 that was stopped before it published is waiting to be carried on, which replaces "
+                f"the bfloat16 index with a float32 one, {tail}")
+    if record["encoder"] != encoder(precision):
+        return f"the index was made with another encoder, {tail}"
+    return None
+
+
 def _attempt(index, root, texts, skipped, models, precision, device, fallback, current, damaged, whole, stop, progress):
     """One pass at `precision` on `device`: everything that can be reused is taken, the rest encoded one piece at a time
     (design, "Measured" choice 1), each written to the journal as it is done, and the new version published. Raises
     NoRoom for the route in _build()."""
     used = encoder(precision)
+    notes = []
     if device == "cpu":
-        _cpu_rule()
+        note = _cpu_rule()
+        if note is not None:
+            notes.append(note)
     model = models.get(device, precision)
     if device == "cuda" and not _hold_to_budget():  # the budget at each build's start (plan 2b item 28)
         raise NoRoom(UNDER_MARGIN)
@@ -1018,14 +1068,9 @@ def _attempt(index, root, texts, skipped, models, precision, device, fallback, c
                 reusable = True
         except (Damaged, _Gone) as err:
             damaged = err  # the repair: nothing is taken from it (design, "Checked before use")
-    if not whole and not reusable:
-        if damaged is not None:
-            why = f"the index could not be read or failed its checks ({damaged})"
-        elif current is None:
-            why = "no index has been published"
-        else:
-            why = "the index was made with another encoder"
-        return {"outcome": "not allowed", "why": f"{why}, and a refresh here may not encode the whole project"}
+    if not whole and not reusable:  # damaged vectors, the one refusal _build cannot see without the model's width
+        return {"outcome": "not allowed", "why": f"the index could not be read or failed its checks ({damaged}), "
+                                                 "and a refresh here may not encode the whole project"}
     for got, vectors in saved_work(index, current, width).values():
         if got["encoder"] == used:
             old.update(vectors)
@@ -1058,4 +1103,4 @@ def _attempt(index, root, texts, skipped, models, precision, device, fallback, c
             journal.close()
     publish(index, journal.name)
     return {"outcome": "published", "version": journal.name, "precision": precision, "device": device,
-            "pieces": len(parts), "encoded": len(new), "skipped": skipped}
+            "pieces": len(parts), "encoded": len(new), "skipped": skipped, "notes": notes}
