@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  cpSync,
   existsSync,
   mkdirSync,
   openSync,
@@ -780,6 +781,63 @@ describe("the clean-up and the in-use marks", () => {
     expect((await installed(s)).is).toBe("ready");
     expect(existsSync(stray)).toBe(false);
     for (const file of [...others, folder]) expect(existsSync(file), file).toBe(true);
+  });
+
+  // The step 10 re-check: no mark is ever made outside <search>/in-use/, so a ready file naming folders outside
+  // search's own folder is not ready.
+  // Every folder and file under a folder, as paths relative to it with forward slashes; links are not followed.
+  function entriesUnder(dir: string): string[] {
+    return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+      e.isDirectory() ? [`${e.name}/`, ...entriesUnder(path.join(dir, e.name)).map((f) => `${e.name}/${f}`)] : [e.name],
+    );
+  }
+
+  it("treats a copied data folder's ready file, naming the first one's folders, as not ready", async () => {
+    const s = setup();
+    served();
+    expect((await installed(s)).is).toBe("ready");
+    const copy = path.join(s.top, "data-copy");
+    cpSync(s.data, copy, { recursive: true });
+    const paths = searchPaths(copy);
+    const ready = JSON.parse(readFileSync(paths.ready, "utf8")) as Ready;
+    expect(ready).toEqual(readyOf(s));
+    const before = entriesUnder(s.top);
+    expect(isInstalled(paths)).toBeNull();
+    expect(await markInUse(paths, ready)).toBeNull();
+    expect(entriesUnder(s.top)).toEqual(before);
+  });
+
+  it("is not fooled by a folder beside search's own whose name starts the same", async () => {
+    const s = setup();
+    served();
+    expect((await installed(s)).is).toBe("ready");
+    const ready = readyOf(s);
+    const sibling = `${s.paths.root}2`;
+    const moved = (folder: string) => path.join(sibling, path.relative(s.paths.root, folder));
+    cpSync(path.dirname(ready.env), moved(path.dirname(ready.env)), { recursive: true });
+    cpSync(ready.model, moved(ready.model), { recursive: true });
+    const beside = { ...ready, env: moved(ready.env), model: moved(ready.model) };
+    writeFileSync(s.paths.ready, JSON.stringify(beside));
+    const before = entriesUnder(s.top);
+    expect(isInstalled(s.paths)).toBeNull();
+    expect(await markInUse(s.paths, beside)).toBeNull();
+    expect(entriesUnder(s.top)).toEqual(before);
+  });
+
+  it.runIf(process.platform === "win32")("on Windows, takes its folders in any case, not in \\\\?\\ form", async () => {
+    const s = setup();
+    served();
+    expect((await installed(s)).is).toBe("ready");
+    const ready = readyOf(s);
+    const upper = { ...ready, env: ready.env.toUpperCase(), model: ready.model.toUpperCase() };
+    writeFileSync(s.paths.ready, JSON.stringify(upper));
+    expect(isInstalled(s.paths)).toEqual(upper);
+    const long = { ...ready, env: `\\\\?\\${ready.env}`, model: `\\\\?\\${ready.model}` };
+    writeFileSync(s.paths.ready, JSON.stringify(long));
+    const before = entriesUnder(s.top);
+    expect(isInstalled(s.paths)).toBeNull();
+    expect(await markInUse(s.paths, long)).toBeNull();
+    expect(entriesUnder(s.top)).toEqual(before);
   });
 });
 

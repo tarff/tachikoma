@@ -320,13 +320,13 @@ const placed = (folder: string, file: string) => path.join(folder, ...file.split
 
 const sizeOf = (file: string) => statSync(file, { throwIfNoEntry: false });
 
-// The launch's quick "is it installed?" (plan 2b item 33): the ready file can be read, the environment's Python it
-// names is there, and each model file is there with the size recorded from Hugging Face's list. Nothing is hashed; a
-// file damaged at the same size is found when the model is loaded, and markNotReady then sends the next install to
-// check every hash. The record, or null.
+// The launch's quick "is it installed?" (plan 2b item 33): the ready file can be read and names search's own folders,
+// the environment's Python it names is there, and each model file is there with the size recorded from Hugging Face's
+// list. Nothing is hashed; a file damaged at the same size is found when the model is loaded, and markNotReady then
+// sends the next install to check every hash. The record, or null.
 export function isInstalled(paths: SearchPaths): Ready | null {
   const ready = readReady(paths.ready);
-  if (!ready || !sizeOf(envPython(ready.env))?.isFile()) return null;
+  if (!ready || !ownFolders(paths, ready) || !sizeOf(envPython(ready.env))?.isFile()) return null;
   for (const [file, size] of Object.entries(ready.files)) {
     const st = sizeOf(placed(ready.model, file));
     if (!st?.isFile() || st.size !== size) return null;
@@ -582,14 +582,27 @@ const marksOf = (paths: SearchPaths) => path.join(paths.root, "in-use");
 const markPlace = (paths: SearchPaths, folder: string) =>
   path.join(marksOf(paths), path.relative(paths.root, folder));
 
+// The folders a ready file names are search's own only when both are inside its folder (step 10's re-check): a record
+// naming others, as a data folder copied whole does, is not ready, and its folders get no marks, which would land
+// outside <search>/in-use/. path.relative compares Windows paths in any letter case; it gives a path of its own for
+// another drive or a \\?\ form, and one starting with ".." for a folder beside search's, whatever its name.
+function ownFolders(paths: SearchPaths, ready: Ready): boolean {
+  return [path.dirname(ready.env), ready.model].every((folder) => {
+    const rel = path.relative(paths.root, folder);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  });
+}
+
 export interface InUse {
   release(): void;
 }
 
 // The marks for the environment and model folders an install's record names, for as long as the caller's process uses
 // them (step 11 holds them while its search process runs, and lets go once that process has ended). Null when either
-// folder is no longer there (a clean-up took it: read the ready file again), or when `signal` fires while it waits.
+// folder is no longer there (a clean-up took it: read the ready file again), when either is not search's own
+// (isInstalled then says not installed), or when `signal` fires while it waits.
 export async function markInUse(paths: SearchPaths, ready: Ready, signal?: AbortSignal): Promise<InUse | null> {
+  if (!ownFolders(paths, ready)) return null;
   const gate = await gateOf(paths, signal);
   if (!gate) return null;
   const held: { lock: OsLock; dir: string }[] = [];
