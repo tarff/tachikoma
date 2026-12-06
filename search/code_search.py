@@ -16,7 +16,9 @@ import re
 import sqlite3
 import stat
 import sys
+import threading
 import time
+import types
 from datetime import datetime, timezone
 
 import numpy as np
@@ -803,12 +805,43 @@ def _hold_to_budget():
     return True
 
 
+class Turns:
+    """The model, used by one caller at a time, each in the order it asked (release 11 plan, step 6): a build takes a
+    turn for each piece and lets go between pieces, so a search that is waiting goes next. Unlike threading.Lock, the
+    thread that lets go cannot take it straight back while another is waiting."""
+
+    def __init__(self):
+        self._changed = threading.Condition()
+        self._given = self._serving = 0
+
+    def acquire(self):
+        with self._changed:
+            ticket = self._given
+            self._given += 1
+            while ticket != self._serving:
+                self._changed.wait()
+
+    def release(self):
+        with self._changed:
+            self._serving += 1
+            self._changed.notify_all()
+
+    def __enter__(self):
+        self.acquire()
+
+    def __exit__(self, *_):
+        self.release()
+
+
 class Models:
     """The one model this process holds (design, "The process": one per window), loaded when first asked for, and again
-    only when another device or precision is asked for."""
+    only when another device or precision is asked for. Whoever uses it holds `turn`, and keeps no reference to it once
+    the turn is over, so a model that is dropped is really let go."""
 
     def __init__(self, folder):
         self.folder, self.model, self.place, self.budgeted = folder, None, None, False
+        self.turn = Turns()
+        self.loading, self.error, self.width = False, None, None
 
     def get(self, device, precision):
         """The model on `device` in `precision`. Raises NoRoom when the card has no room for it, LoadFailed when it
@@ -816,21 +849,40 @@ class Models:
         if self.place == (device, precision):
             return self.model
         self.drop()
-        if device == "cuda" and not self.budgeted:
-            # Once before the model is first loaded on the card, from the card's numbers then (plan 2b item 28, the
-            # user's answer after measurement 8). Measurement 8 set its budget after the load; this earlier one is
-            # carried over from it and was not measured itself.
-            if not _hold_to_budget():
-                raise NoRoom(UNDER_MARGIN)
-            self.budgeted = True
+        self.loading = True
         try:
-            self.model = _load(self.folder, device, precision)
-        except Exception as err:
-            if _no_room(err):
-                raise NoRoom(f"the card ran out of memory loading the model in {precision}") from err
-            raise LoadFailed(f"the model could not be loaded: {err}") from err
-        self.place = (device, precision)
+            if device == "cuda" and not self.budgeted:
+                # Once before the model is first loaded on the card, from the card's numbers then (plan 2b item 28, the
+                # user's answer after measurement 8). Measurement 8 set its budget after the load; this earlier one is
+                # carried over from it and was not measured itself.
+                if not _hold_to_budget():
+                    raise NoRoom(UNDER_MARGIN)
+                self.budgeted = True
+            try:
+                self.model = _load(self.folder, device, precision)
+            except Exception as err:
+                if _no_room(err):
+                    raise NoRoom(f"the card ran out of memory loading the model in {precision}") from err
+                raise LoadFailed(f"the model could not be loaded: {err}") from err
+        except (NoRoom, LoadFailed) as err:
+            self.error = ("no room" if isinstance(err, NoRoom) else "could not be loaded", str(err))
+            raise
+        finally:
+            self.loading = False
+        self.place, self.error = (device, precision), None
+        self.width = self.model.get_embedding_dimension()
         return self.model
+
+    def state(self):
+        """What status reports of the model (plan step 6): loading; loaded, with its device and precision; no room on
+        the card; could not be loaded; or not loaded yet."""
+        if self.loading:
+            return {"state": "loading"}
+        if self.place is not None:
+            return {"state": "loaded", "device": self.place[0], "precision": self.place[1]}
+        if self.error is not None:
+            return {"state": self.error[0], "why": self.error[1]}
+        return {"state": "not loaded"}
 
     def drop(self):
         was, self.model, self.place = self.place, None, None
@@ -882,33 +934,34 @@ def _key(used, text):
     return hashlib.sha256((json.dumps(used, sort_keys=True) + "\n" + text).encode("utf-8")).hexdigest()
 
 
-def _parts(model, project, texts, used, skipped):
+def _parts(model, project, texts, used, skipped, turn):
     """The parts of every file, split and cut with the copied functions, as ({"file", "first", "last", "key"}, and
     {key: (title, text)}). Around the copied fit (plan 2b item 27): a file whose title leaves no room for text is
     skipped and counted, and an empty part is dropped. The copied fit returns only each part's text; the parts are one
     unbroken run ending at the end of the piece, so each part's place is found by counting back from that end by the
-    parts' lengths, and checked."""
+    parts' lengths, and checked. Each file is cut within a turn of the model, since a search uses the same tokenizer."""
     parts, inputs = [], {}
     for shown, text in texts:
-        title = f"{project}/{shown}"  # the user's answer to Q2 (a): the project folder's name and the path
-        if LIMIT - len(model.tokenizer(doc_input(model, CFG, title, ""))["input_ids"]) <= 0:
-            skipped["no room for the title"] += 1
-            continue
-        for _, _, first, _, chunk in pieces([(project, shown, text)])[0]:
-            # where each line of the piece ends, split as the copied pieces splits them
-            ends = list(itertools.accumulate(len(line) for line in chunk.splitlines(keepends=True)))
-            placed, at = [], len(chunk)
-            for _, part in reversed(fit(model, CFG, [(title, chunk)])[0]):
-                at -= len(part)
-                if at < 0 or chunk[at:at + len(part)] != part:
-                    raise RuntimeError(f"a cut part of {shown} at line {first} is not where its length puts it")
-                placed.append((at, part))
-            for at, part in reversed(placed):
-                if part:
-                    key = _key(used, doc_input(model, CFG, title, part))
-                    parts.append({"file": shown, "first": first + bisect.bisect_right(ends, at),
-                                  "last": first + bisect.bisect_right(ends, at + len(part) - 1), "key": key})
-                    inputs[key] = (title, part)
+        with turn:
+            title = f"{project}/{shown}"  # the user's answer to Q2 (a): the project folder's name and the path
+            if LIMIT - len(model.tokenizer(doc_input(model, CFG, title, ""))["input_ids"]) <= 0:
+                skipped["no room for the title"] += 1
+                continue
+            for _, _, first, _, chunk in pieces([(project, shown, text)])[0]:
+                # where each line of the piece ends, split as the copied pieces splits them
+                ends = list(itertools.accumulate(len(line) for line in chunk.splitlines(keepends=True)))
+                placed, at = [], len(chunk)
+                for _, part in reversed(fit(model, CFG, [(title, chunk)])[0]):
+                    at -= len(part)
+                    if at < 0 or chunk[at:at + len(part)] != part:
+                        raise RuntimeError(f"a cut part of {shown} at line {first} is not where its length puts it")
+                    placed.append((at, part))
+                for at, part in reversed(placed):
+                    if part:
+                        key = _key(used, doc_input(model, CFG, title, part))
+                        parts.append({"file": shown, "first": first + bisect.bisect_right(ends, at),
+                                      "last": first + bisect.bisect_right(ends, at + len(part) - 1), "key": key})
+                        inputs[key] = (title, part)
     return parts, inputs
 
 
@@ -1067,10 +1120,14 @@ def _attempt(index, root, texts, skipped, models, precision, device, fallback, c
         note = _cpu_rule()
         if note is not None:
             notes.append(note)
-    model = models.get(device, precision)
-    if device == "cuda" and not _hold_to_budget():  # the budget at each build's start (plan 2b item 28)
-        raise NoRoom(UNDER_MARGIN)
-    width = model.get_embedding_dimension()
+    with models.turn:
+        model = models.get(device, precision)
+        if device == "cuda" and not _hold_to_budget():  # the budget at each build's start (plan 2b item 28)
+            raise NoRoom(UNDER_MARGIN)
+        # The tokenizer is the same in every precision, and holding it holds none of the model, which a search may
+        # drop between two pieces to load the model in another precision (plan step 6).
+        width, words = model.get_embedding_dimension(), types.SimpleNamespace(tokenizer=model.tokenizer)
+        del model
     old, reusable, got = {}, False, None
     if current is not None:
         try:
@@ -1087,21 +1144,25 @@ def _attempt(index, root, texts, skipped, models, precision, device, fallback, c
     for got, vectors in saved_work(index, current, width).values():
         if got["encoder"] == used:
             old.update(vectors)
-    parts, inputs = _parts(model, os.path.basename(root), texts, used, skipped)
+    parts, inputs = _parts(words, os.path.basename(root), texts, used, skipped, models.turn)
     new = to_encode([part["key"] for part in parts], old)
     journal, made, spent = None, {}, 0.0
     try:
         for done, key in enumerate(new, 1):
             if stop is not None and stop.is_set():
                 return {"outcome": "stopped"}
-            began = _now()
-            try:
-                vector = np.asarray(encode(model, CFG, [inputs[key]], "doc", 1)[0], dtype=np.float32)
-            except Exception as err:
-                if _no_room(err):
-                    raise NoRoom(f"the card ran out of memory encoding in {precision}") from err
-                raise
-            spent += _now() - began
+            with models.turn:  # one piece per turn; a search waiting for the model goes next (plan step 6)
+                model = models.get(device, precision)  # again, if a search loaded another precision meanwhile
+                began = _now()
+                try:
+                    vector = np.asarray(encode(model, CFG, [inputs[key]], "doc", 1)[0], dtype=np.float32)
+                except Exception as err:
+                    if _no_room(err):
+                        raise NoRoom(f"the card ran out of memory encoding in {precision}") from err
+                    raise
+                finally:
+                    del model
+                spent += _now() - began
             if journal is None:
                 journal = _begin(index, root, used, fallback, width)
             journal.add(key, vector)
@@ -1117,3 +1178,296 @@ def _attempt(index, root, texts, skipped, models, precision, device, fallback, c
     publish(index, journal.name)
     return {"outcome": "published", "version": journal.name, "precision": precision, "device": device,
             "pieces": len(parts), "encoded": len(new), "skipped": skipped, "notes": notes}
+
+
+# Tachikoma's own from here: searching, and the MCP server around it (release 11 plan, step 6; design, "A search", "A
+# fallback is stable, not a mismatch", "Two windows on one project" and "Quitting").
+
+
+class _Outcome(Exception):
+    """A search's named outcome other than an answer, which Tachikoma puts into words (plan step 9)."""
+
+    def __init__(self, outcome, why=None):
+        super().__init__(why)
+        self.answer = {"outcome": outcome} if why is None else {"outcome": outcome, "why": why}
+
+
+def _not_here(used, found):
+    """Why an index whose record names the encoder `used` is not searched on this machine, or None (plan 2b items 29 and
+    31): another model, revision or splitting rules, or a precision this machine cannot run."""
+    if _runs_here(used, found):
+        return None
+    if {**used, "precision": ""} != encoder(""):
+        return "the index was made with another model or splitting rules"
+    return f"the index is in {used['precision']}, which this machine cannot run"
+
+
+def _waiting(index, current):
+    """Whether saved work is waiting for the next build: a real folder of the exact name form that is neither the
+    current version nor the one before it (design, "A yes is for one encoder"). Its vectors are checked when a build
+    takes them, not here."""
+    try:
+        listing = _listing(index)
+    except OSError:
+        return False
+    before = _previous(index, current)
+    return any(VERSION.fullmatch(name) and name not in (current, before) and _real_folder(entry)
+               for name, entry in listing.items())
+
+
+class Searcher:
+    """The window's search process (plan step 6): answers questions from the version CURRENT names, builds and refreshes
+    the index, and says where things stand. The model starts loading in the background at once, and is used by one
+    caller at a time (Models.turn)."""
+
+    def __init__(self, index, lock, models):
+        self.index, self.lock, self.models = index, lock, models
+        self.held = None  # (name, encoder, vectors, pieces) of the version last searched
+        self.loaded = threading.Event()  # the first load has ended, however it ended
+        self.builds, self.guard = [], threading.Lock()
+
+    def begin(self):
+        """Starts loading the model, in the background (design, "Session start"): in the precision the published index
+        records if this machine runs it, otherwise the machine's own. The load has the first turn, so a search asked
+        meanwhile waits for it (design, "A search")."""
+        self.models.turn.acquire()
+        threading.Thread(target=self._first_load, daemon=True).start()
+
+    def _first_load(self):
+        try:
+            found = machine()
+            try:
+                name = read_current(self.index)
+            except Damaged:
+                name = None
+            record = None if name is None else _version_record(self.index, name)
+            precision = _own(found)
+            if record is not None and _runs_here(record["encoder"], found):
+                precision = record["encoder"]["precision"]
+            self._model(found, precision)
+        except (NoRoom, LoadFailed):
+            pass  # kept in the model's state; the next search tries again
+        except Exception as err:  # PyTorch could not even say what the machine runs
+            self.models.error = ("could not be loaded", f"the model could not be loaded: {err}")
+        finally:
+            self.models.turn.release()
+            self.loaded.set()
+
+    def _model(self, found, precision):
+        """The model in `precision`, since the index's precision wins (design, "A fallback is stable"): on the device
+        that holds it already; otherwise bfloat16 on the card, and float32 on the card if it fits and otherwise on the
+        CPU. Called within a turn."""
+        if self.models.place is not None and self.models.place[1] == precision:
+            return self.models.model
+        device = _where(found, precision)
+        try:
+            return self.models.get(device, precision)
+        except NoRoom:
+            if precision != "float32" or device == "cpu":
+                raise
+            return self.models.get("cpu", "float32")
+
+    def _loaded(self, found, precision):
+        try:
+            return self._model(found, precision)
+        except NoRoom as err:  # nothing is rebuilt and the precision is kept (plan 2b item 32)
+            raise _Outcome("no room", str(err)) from err
+        except LoadFailed as err:
+            raise _Outcome("could not be loaded", str(err)) from err
+
+    def search(self, question):
+        """{"outcome": "found", "text": the 10 best files, best first, one per line as `path:first-last  score`}, or a
+        named outcome: "no index", "no files match", "another encoder", "damaged", "no room" (for the model or for this
+        question; the next search tries again, plan 2b item 32) or "could not be loaded" (plan 2b item 33), each but the
+        first two with why."""
+        with self.models.turn:
+            try:
+                return self._answer(question)
+            except _Outcome as outcome:
+                return outcome.answer
+
+    def _answer(self, question):
+        (_, used, vectors, parts), model = self._current(machine())
+        if not parts:
+            return {"outcome": "no files match"}  # an index with no pieces is valid (design, "The index")
+        try:
+            # the copied encode in its query form, normalised; float32 as measured (scripts/11/measure-search.py:88)
+            asked = np.asarray(encode(model, CFG, [question], "query", 1)[0], dtype=np.float32)
+        except Exception as err:
+            if _no_room(err):
+                raise _Outcome("no room", f"the card ran out of memory encoding the question in "
+                                          f"{used['precision']}") from err
+            raise
+        top = rank(vectors, parts, asked, RESULTS)
+        # Motoko's form (Motoko tools/code_search_mcp.py:28), the shown path alone
+        return {"outcome": "found", "text": "\n".join(f"{r['file']}:{r['first']}-{r['last']}  {r['score']:.4f}"
+                                                       for r in top)}
+
+    def _current(self, found):
+        """((name, encoder, vectors, pieces), model): the published version CURRENT names (plan 2b item 15), loaded and
+        checked unless it is the one held, and the model in its precision. CURRENT is read again only while it keeps
+        moving (design, "A search"). Raises _Outcome. Called within a turn."""
+        tried = None
+        while True:
+            try:
+                name = read_current(self.index)
+            except Damaged as err:
+                raise _Outcome("damaged", str(err)) from err
+            if name is None:
+                raise _Outcome("no index")
+            if self.held is not None and self.held[0] == name:
+                return self.held, self._loaded(found, self.held[1]["precision"])
+            record = _version_record(self.index, name)
+            if record is None:
+                if name == tried:
+                    raise _Outcome("damaged", f"{name}'s record could not be read")
+                tried = name  # gone since CURRENT was read, if CURRENT has moved: read it again
+                continue
+            why = _not_here(record["encoder"], found)
+            if why is not None:
+                raise _Outcome("another encoder", why)
+            model = self._loaded(found, record["encoder"]["precision"])
+            try:
+                got = load_current(self.index, model.get_embedding_dimension())
+            except Damaged as err:
+                raise _Outcome("damaged", str(err)) from err
+            if got is None:
+                raise _Outcome("no index")
+            if got[1]["encoder"] == record["encoder"]:
+                self.held = (got[0], got[1]["encoder"], got[2], got[3])
+                return self.held, model
+            if got[0] == tried:
+                raise _Outcome("damaged", f"{got[0]}'s record changed while it was read")
+            tried = got[0]  # CURRENT moved on to a version in another precision meanwhile: go round again
+
+    def refresh(self, root, files, seen, whole, stop=None, progress=None):
+        """Builds or refreshes the index (build()), answering only once the writer has stopped and let the lock go:
+        build()'s answers, {"outcome": "could not be loaded", "why"} (plan 2b item 33), or {"outcome": "failed", "why"}
+        for any other error that ended it. files: [[absolute path, path to show]]. stop: set to stop before the next
+        piece; close() sets it too."""
+        running = (threading.Event() if stop is None else stop, threading.Event())
+        with self.guard:
+            self.builds.append(running)
+        try:
+            return build(self.index, self.lock, root, [tuple(file) for file in files], seen, self.models, whole,
+                         running[0], progress)
+        except LoadFailed as err:
+            return {"outcome": "could not be loaded", "why": str(err)}
+        except Exception as err:
+            return {"outcome": "failed", "why": str(err) or type(err).__name__}
+        finally:
+            running[1].set()
+            with self.guard:
+                self.builds.remove(running)
+
+    def status(self):
+        """Where things stand (plan step 6), the three decisions of plan 2b item 29 kept apart: what the published
+        record says; whether its vectors could be loaded and checked; nothing about permission, which is Tachikoma's.
+        Also whether saved work is waiting, what this machine runs as PyTorch reports it now (plan 2b item 31), and the
+        model's state. It waits for the first load to end, which gives the model's width for the check."""
+        self.loaded.wait()
+        found = machine()
+        record, searchable = {"state": "nothing"}, {"state": "not checked"}
+        try:
+            name = read_current(self.index)
+        except Damaged as err:
+            name, record = None, {"state": "unreadable", "why": str(err)}
+        if name is not None:
+            got = _version_record(self.index, name)
+            if got is None:
+                record = {"state": "unreadable", "why": f"{name}'s record could not be read"}
+            else:
+                used = got["encoder"]
+                why = _not_here(used, found)
+                if why is None:
+                    record, searchable = {"state": "matches", "precision": used["precision"]}, self._searchable(name)
+                else:
+                    record = {"state": "another encoder", "precision": used["precision"], "why": why}
+        return {"current": name, "record": record, "searchable": searchable, "saved work": _waiting(self.index, name),
+                "machine": found, "model": self.models.state()}
+
+    def _searchable(self, name):
+        width, held = self.models.width, self.held
+        if width is None:
+            return {"state": "not checked", "why": "the model has not been loaded, so its width is not known"}
+        if held is not None and held[0] == name:
+            return {"state": "yes"}
+        try:
+            _load_finished(self.index, name, width)
+        except Damaged as err:
+            return {"state": "no", "why": str(err)}
+        except _Gone as err:
+            return {"state": "no", "why": f"{name} {err}"}
+        return {"state": "yes"}
+
+    def close(self):
+        """Stops every running build before its next piece, and waits until each has let go of the lock (design,
+        "Quitting")."""
+        with self.guard:
+            running = list(self.builds)
+        for stop, _ in running:
+            stop.set()
+        for _, ended in running:
+            ended.wait()
+
+
+def _server(searcher):
+    """The MCP server around the searcher: three tools, each answering JSON as text, which Tachikoma reads (plan steps 6
+    and 11). Each tool's work runs off the server's main loop, so a search is answered while a refresh runs."""
+    import anyio.from_thread
+    import anyio.to_thread
+    from mcp.server.mcpserver import Context, MCPServer
+
+    server = MCPServer("tachikoma-search")
+
+    async def off_the_loop(call, *args):
+        # A call that is cancelled, or whose input closed, does not wait for its work to end.
+        return json.dumps(await anyio.to_thread.run_sync(call, *args, abandon_on_cancel=True))
+
+    @server.tool()
+    async def search_code(question: str) -> str:
+        """The 10 files of the project that best match the question by meaning, or why there is no answer."""
+        return await off_the_loop(searcher.search, question)
+
+    @server.tool()
+    async def status() -> str:
+        """Where the index and the model stand."""
+        return await off_the_loop(searcher.status)
+
+    @server.tool()
+    async def refresh(root: str, files: list[list[str]], seen: str | None, whole: bool, ctx: Context) -> str:
+        """Builds or refreshes the index from the files Tachikoma checked, with progress after each piece."""
+        stop = threading.Event()
+
+        def progress(done, total, seconds):
+            try:
+                anyio.from_thread.run(ctx.report_progress, done, total, json.dumps({"seconds": seconds}))
+            except Exception:
+                pass  # the caller has gone; stop is set, and the build stops before its next piece
+
+        try:
+            return await off_the_loop(searcher.refresh, root, files, seen, whole, stop, progress)
+        finally:
+            stop.set()  # the call was cancelled, or the input closed: the build stops before its next piece
+
+    return server
+
+
+def main(args):
+    """The window's search process (plan step 6), an MCP server over stdio:
+
+        python -I code_search.py <index folder> <build lock file> <model folder>
+
+    When its input closes, however Tachikoma went, a running build stops before its next piece and the process exits,
+    which lets the lock go (design, "Quitting")."""
+    index, lock, folder = args
+    searcher = Searcher(index, lock, Models(folder))
+    searcher.begin()
+    try:
+        _server(searcher).run()
+    finally:
+        searcher.close()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
