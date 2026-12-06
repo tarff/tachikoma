@@ -11,7 +11,7 @@ import type { DatabaseSync } from "node:sqlite";
 // SQLite, as a close() of it elsewhere would cancel the lock on Linux and macOS (step 2's record, note 8). A file left
 // by a holder that was killed holds no lock, and the next process takes it.
 
-export type LockName = "join" | "install" | "save";
+export type LockName = "join" | "install" | "save" | "build" | "answers";
 
 export interface OsLock {
   release(): void;
