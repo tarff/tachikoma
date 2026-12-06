@@ -13,7 +13,8 @@ const DATA_KIND = /\.(csv|tsv|json|jsonl|log|txt|lock)$/i;
 const dataKind = (name: string) => DATA_KIND.test(name) || name.toLowerCase() === "pnpm-lock.yaml";
 
 // A list, which may be empty; a root that may not be read, with the reason (2b item 24); or the folders and .gitignore
-// files that could not be read (Q13 (i) (a)), in which case nothing is listed.
+// files that could not be read (Q13 (i) (a)), a .gitignore the path check refuses among them (step 8's review), in
+// which case nothing is listed.
 export type Listed =
   | { is: "files"; files: { abs: string; shown: string }[] }
   | { is: "refused"; reason: string }

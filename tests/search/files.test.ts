@@ -151,6 +151,19 @@ describe("a folder or .gitignore that cannot be read (Q13 (i) (a))", () => {
     expect(await indexable(root)).toEqual({ is: "unread", paths: [path.join(root, "sub", ".gitignore")] });
   });
 
+  // Step 8 review, the user's choice: one the path check refuses gives no rules, so the files it lists would be read.
+  it("names a .gitignore that is a hard link to a file in the data folder, and lists none of the files", async () => {
+    const data = await project({ "chatgpt.json": "secret.ts\n" });
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    const root = await project({ "secret.ts": "", "a.ts": "" });
+    linkSync(path.join(data, "chatgpt.json"), path.join(root, ".gitignore"));
+    expect(await indexable(root)).toEqual({ is: "unread", paths: [path.join(root, ".gitignore")] });
+    // Glob and Grep, asking for no reports, still take no rules from it and say nothing (tests/tools/search.test.ts).
+    const files: string[] = [];
+    for await (const f of filesIn(root, root, false)) files.push(path.relative(root, f));
+    expect(files).toEqual([".gitignore", "a.ts", "secret.ts"]);
+  });
+
   it("takes a folder with no .gitignore as one with no rules", async () => {
     const root = await project({ "sub/b.ts": "" });
     failing.set(path.join(root, "sub", ".gitignore"), { call: "lstat", code: "ENOENT" });

@@ -19,7 +19,8 @@ const posix = (p: string) => p.split(path.sep).join("/");
 // as git does. No git is run: a repository's own settings can make git run programs. One that is a
 // link is not followed, as git does not (gitignore(5), git 2.41), and one with more than one name is
 // checked as read_file checks a path, since it may be a hard link to a file in the data folder. `unread`, when given,
-// is told of one that is there but cannot be looked up or read (release 11 plan, step 8); Glob and Grep give none.
+// is told of one that is there but cannot be looked up or read, or that the check refuses (release 11 plan, step 8,
+// and its review, the user's choice); Glob and Grep give none.
 export async function rulesIn(folder: string, unread?: (p: string) => void): Promise<Rules> {
   const file = path.join(folder, ".gitignore");
   const kind = await lstat(file, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
@@ -31,6 +32,7 @@ export async function rulesIn(folder: string, unread?: (p: string) => void): Pro
     try {
       resolveIn(folder, file);
     } catch {
+      unread?.(file);
       return [];
     }
   }
