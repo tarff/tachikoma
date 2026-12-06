@@ -103,8 +103,10 @@ Grep makes before reading a file's contents (`src/tools/search.ts`, `searchIn`):
 program's environment are skipped, and a file with more than one name (a hard link) is checked
 against Tachikoma's protected paths as `read_file` checks a path, and skipped if it fails. The same
 checks run on every refresh, since the Python process reads files on the host. Binary files are skipped by
-git's own rule, a zero byte in the first 8,000 bytes. Large data files (big CSV or JSON dumps) need
-a rule, set from measurement 5, not guessed.
+git's own rule, a zero byte in the first 8,000 bytes. Data files are skipped by kind, whatever
+their size: names ending in `.csv`, `.tsv`, `.json`, `.jsonl`, `.log`, `.txt` or `.lock`, and
+`pnpm-lock.yaml` (measurement 5: no size separates data from code; the user's choice). Grep still
+finds text in them.
 
 **The index:** Motoko's layout. Each build writes a new `gen-<time>/` folder (the vectors and the
 list of pieces) and switches `CURRENT` to it in one step, so a search always reads a whole index.
@@ -154,8 +156,8 @@ older version").
 **After a turn that edited files:** the same refresh, in the background. Searches keep using the
 current index until the new one is switched in, so an answer is at most one refresh behind. Each
 refresh reads every file for its fingerprint, which also catches changes made in the user's editor.
-If measurement 4 shows that costs too much on a large project, the fallback is: redo only the files
-the agent wrote, with a full pass at session start.
+Measurement 4 found this cheap (under 0.3 s on every local repo once cached), so there is no
+fallback to redoing only the files the agent wrote (the user's choice).
 
 **A search:** `SearchCode` sends the question to the process, which checks `CURRENT`, loads that
 index if it is newer than the one it holds, encodes the question and returns the 10 best files. If
@@ -172,8 +174,11 @@ reusing the bad one.
 Reading `CURRENT` itself has a limit too. Windows refuses to open a file for a moment while another
 process replaces it, and Motoko retries that refusal forever (`code_search.py:187`). Here it is
 retried only up to a time limit, five times the longest refusal measured (measurement 7), the rule
-memory's hub figures follow (`src/memory/hub.ts`). Past the limit, it is the same error and the
-same fresh version at the next refresh.
+memory's hub figures follow (`src/memory/hub.ts`): 5 × 278 ms, so 1.4 s. Once an index exists, a
+`CURRENT` found missing is retried the same way, since measurement 7 saw that too. Past the limit,
+it is the same error and the same fresh version at the next refresh. Replacing `CURRENT` has the
+same 1.4 s limit (the writer was refused for up to 282 ms); past it, the refresh fails, the new
+version is never named, and the next refresh tries again (the user's choice for both).
 
 **Two windows on one project:** a lock per project lets one build or refresh run at a time. A
 window that wants to refresh while the other holds the lock waits in the background, then
@@ -296,6 +301,10 @@ runs on a small sample, never a full-load run.
 - From measurement 2's choices: a build stopped partway reuses the vectors it had finished and
   redoes only the rest; a damaged unfinished folder gives a full build, reusing nothing from it;
   the time left in the status line.
+- From measurements 5 and 7's choices: each skipped data kind, in any letter case, is never
+  indexed; a `CURRENT` missing for a moment is retried and found, and one missing past the limit
+  gives the error; a replace refused past the limit fails the refresh without naming the new
+  version.
 - A real-model check on the user's terminal checklist at the end.
 
 ## Measured
@@ -411,6 +420,12 @@ than any refresh), and a reader reading it as fast as it can, for 60 s, four tim
   other three never did. The cause was not found. Motoko's reader does not retry that, so a search
   would have failed.
 - No read ever saw a half-written `CURRENT`.
+
+**Choices from measurements 4, 5 and 7** (the user, 2026-12-06, the recommended option each time):
+1. **Every refresh reads every file,** as designed; no agent-written-files fallback.
+2. **Data files are skipped by kind,** with no size cut (see "Which files").
+3. **`CURRENT` is retried for up to 1.4 s,** reading and replacing alike, and a missing `CURRENT`
+   counts as a refusal (see "A search").
 
 ## Later
 
