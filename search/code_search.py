@@ -7,6 +7,7 @@ byte for byte. PyTorch, sentence-transformers and the MCP package are imported o
 them, so this file loads with numpy alone.
 """
 import ast
+import asyncio
 import bisect
 import hashlib
 import itertools
@@ -831,6 +832,7 @@ class Turns:
             while ticket != self._serving and not self._closed:
                 self._changed.wait()
             if self._closed:
+                self._given -= 1  # its ticket is given back: no turn is served once closed, so none is skipped
                 raise Closed()
 
     def close(self):
@@ -1458,36 +1460,61 @@ class Searcher:
             ended.wait()
 
 
-def _reporter(loop, report):
-    """progress(done, total, seconds) for a build, which hands each report to the server's loop and goes on at once.
-    It never waits for the loop: one that has stopped and is not closed yet would never answer, and the build would
-    wait forever. A report the loop never sends, or that comes once the loop is closed, is lost; the build carries
-    on, and stops before its next piece once it is told to."""
-    sending = set()  # each report's task, kept until it is done, as asyncio asks
+class _Reports:
+    """The progress reports of one refresh. The build hands each report over with progress() and goes on at once: it
+    never waits for the server's loop, since one that has stopped and is not closed yet would never answer, and the
+    build would wait forever. In the loop, each report is sent only once the one before it has been, so they arrive in
+    order, and flush() waits for them all, so the refresh's answer goes after its last report (MCP asks for both). A
+    report the loop never sends, or that comes once the loop is closed or the call has ended, is lost."""
 
-    def sent(task):
-        sending.discard(task)
+    def __init__(self, loop, report):
+        self._loop, self._report = loop, report
+        self._last = None  # the last report's task
+        self._sending = set()  # each report's task, kept until it is done, as asyncio asks
+        self._dropped = False
+
+    def progress(self, done, total, seconds):
+        try:
+            self._loop.call_soon_threadsafe(self._send, done, total, json.dumps({"seconds": seconds}))
+        except RuntimeError:  # the loop is closed
+            pass
+
+    def _send(self, done, total, message):  # in the loop, so a report the loop never runs is never even made
+        if self._dropped:
+            return
+        task = self._loop.create_task(self._after(self._last, done, total, message))
+        self._last = task
+        self._sending.add(task)
+        task.add_done_callback(self._sent)
+
+    async def _after(self, before, done, total, message):
+        if before is not None:
+            await asyncio.wait([before])  # sent or failed: this one goes next either way
+        await self._report(done, total, message)
+
+    def _sent(self, task):
+        self._sending.discard(task)
         if not task.cancelled():
             task.exception()  # a report that failed (the caller has gone) is lost, and not logged as unseen
 
-    def send(done, total, seconds):  # in the loop, so a report the loop never runs is never even made
-        task = loop.create_task(report(done, total, json.dumps({"seconds": seconds})))
-        sending.add(task)
-        task.add_done_callback(sent)
+    async def flush(self):
+        """Waits until every report handed over so far has been sent. A build's last report is handed over before the
+        build returns, and the loop runs what it is handed in order, so it is here by the time the build's answer is.
+        No time limit: a write that never ends holds the answer too, which goes down the same pipe after it, and either
+        ends when the call is cancelled or the input closes, as every call does."""
+        if self._last is not None:
+            await asyncio.wait([self._last])
 
-    def progress(done, total, seconds):
-        try:
-            loop.call_soon_threadsafe(send, done, total, seconds)
-        except RuntimeError:  # the loop is closed
-            pass
-    return progress
+    def drop(self):
+        """The call has ended: reports still waiting, or handed over later, are not sent."""
+        self._dropped = True
+        for task in list(self._sending):
+            task.cancel()
 
 
 def _server(searcher):
     """The MCP server around the searcher: three tools, each answering JSON as text, which Tachikoma reads (plan steps 6
     and 11). Each tool's work runs off the server's main loop, so a search is answered while a refresh runs."""
-    import asyncio
-
     import anyio.to_thread
     from mcp.server.mcpserver import Context, MCPServer
 
@@ -1511,11 +1538,14 @@ def _server(searcher):
     async def refresh(root: str, files: list[list[str]], seen: str | None, whole: bool, ctx: Context) -> str:
         """Builds or refreshes the index from the files Tachikoma checked, with progress after each piece."""
         stop = threading.Event()
-        progress = _reporter(asyncio.get_running_loop(), ctx.report_progress)
+        reports = _Reports(asyncio.get_running_loop(), ctx.report_progress)
         try:
-            return await off_the_loop(searcher.refresh, root, files, seen, whole, stop, progress)
+            answer = await off_the_loop(searcher.refresh, root, files, seen, whole, stop, reports.progress)
+            await reports.flush()  # the answer goes after every progress report
+            return answer
         finally:
             stop.set()  # the call was cancelled, or the input closed: the build stops before its next piece
+            reports.drop()
 
     return server
 

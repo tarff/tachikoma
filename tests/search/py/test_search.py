@@ -409,6 +409,7 @@ class RefreshAndPrecisionTest(Search):
         self.assertFalse(gate.is_set())  # all answered while the load still waits
         self.assertEqual(answers, {"status": {"outcome": "closed"}, "search": {"outcome": "closed"},
                                    "refresh": {"outcome": "closed"}})
+        self.assertEqual(searcher.models.turn.waiting(), 0)  # those told closed wait no more
         self.assert_lock_free()
 
     def test_a_build_stopped_while_reading_or_cutting_files_stops_there_and_keeps_saved_work(self):
@@ -454,20 +455,20 @@ class RefreshAndPrecisionTest(Search):
         stopped = asyncio.new_event_loop()  # never run: as a loop that has stopped and is not closed yet
         self.addCleanup(stopped.close)
         # a daemon, so a report that does wait cannot keep this test's process alive
-        reporting = threading.Thread(target=cs._reporter(stopped, report), args=(1, 3, 0.5), daemon=True)
+        reporting = threading.Thread(target=cs._Reports(stopped, report).progress, args=(1, 3, 0.5), daemon=True)
         reporting.start()
         reporting.join(fs.PATIENCE)
         self.assertFalse(reporting.is_alive())  # the build is not held; the report is lost
         stopped.close()
-        cs._reporter(stopped, report)(2, 3, 0.5)  # nor does a closed loop raise
+        cs._Reports(stopped, report).progress(2, 3, 0.5)  # nor does a closed loop raise
         self.assertEqual(sent, [])
         running = asyncio.new_event_loop()
         running.set_exception_handler(lambda loop, context: troubles.append(context["message"]))
         serving = threading.Thread(target=running.run_forever)
         serving.start()
         try:
-            cs._reporter(running, gone)(1, 3, 0.5)  # lost, and not reported as a task error nobody saw
-            cs._reporter(running, report)(2, 3, 0.5)
+            cs._Reports(running, gone).progress(1, 3, 0.5)  # lost, and not reported as a task error nobody saw
+            cs._Reports(running, report).progress(2, 3, 0.5)
             fs.wait_until(lambda: sent, "the report")
         finally:
             running.call_soon_threadsafe(running.stop)
@@ -476,6 +477,48 @@ class RefreshAndPrecisionTest(Search):
             running.close()
         self.assertEqual(sent, [(2, 3, json.dumps({"seconds": 0.5}))])
         self.assertEqual(troubles, [])
+
+    def test_a_wait_for_reports_ends_when_its_call_is_cancelled_and_no_report_goes_after(self):
+        sent = []
+
+        async def scenario():
+            stuck = asyncio.Event()
+
+            async def report(done, total, message):
+                if done == 1:
+                    stuck.set()
+                    await asyncio.Event().wait()  # a write that never ends
+                sent.append(done)
+
+            loop = asyncio.get_running_loop()
+            reports = cs._Reports(loop, report)
+
+            async def hand_over(done):  # from another thread, as the build does; a daemon, so a break cannot hang it
+                handed = loop.create_future()
+                threading.Thread(target=lambda: (reports.progress(done, 3, 0.5),
+                                                 loop.call_soon_threadsafe(handed.set_result, None)),
+                                 daemon=True).start()
+                async with asyncio.timeout(fs.PATIENCE):
+                    await handed  # by then the loop has taken the report: it runs what it is handed in order
+
+            await hand_over(1)
+            await stuck.wait()
+            await hand_over(2)  # waits its turn behind the stuck one
+            held = asyncio.all_tasks() - {asyncio.current_task()}  # the two reports' tasks, both waiting
+            flushing = asyncio.create_task(reports.flush())
+            await asyncio.sleep(0)
+            flushing.cancel()  # as the call is when the input closes
+            with self.assertRaises(asyncio.CancelledError):
+                await flushing
+            reports.drop()
+            await hand_over(3)  # handed over after the call ended
+            async with asyncio.timeout(fs.PATIENCE):
+                await asyncio.wait(held)
+            return [task.cancelled() for task in held], len(asyncio.all_tasks()) - 1
+
+        # the stuck report and the one behind it are cancelled, and no task is left for the third
+        self.assertEqual(asyncio.run(scenario()), ([True, True], 0))
+        self.assertEqual(sent, [])
 
     def test_close_stops_a_running_build_before_its_next_piece_and_waits_for_it(self):
         self.write_many(3)
@@ -584,6 +627,31 @@ class ServerTest(Build):
         progress = wire.progress(refreshing)
         self.assertEqual([(p["progress"], p["total"]) for p in progress], [(1, 3), (2, 3), (3, 3)])
         self.assertTrue(all(json.loads(p["message"])["seconds"] >= 0 for p in progress))
+
+    def test_progress_comes_in_order_before_the_answer_when_each_write_takes_its_time(self):
+        self.write_many(3)
+        wire, _ = self.server(slow_reports=True)
+        refreshing = self.refresh(wire)
+        self.assertEqual(wire.outcome(refreshing)["outcome"], "published")
+        try:
+            wire.wait_for_progress(refreshing, 3)  # any that come after the answer, so the order shows it
+        except AssertionError:
+            pass  # one written after the answer can be lost: the order below shows what came
+        order = [entry for entry in wire.order() if entry[1] == refreshing]
+        self.assertEqual(order, [("progress", refreshing)] * 3 + [("answer", refreshing)])
+        self.assertEqual([p["progress"] for p in wire.progress(refreshing)], [1, 2, 3])
+
+    def test_a_progress_write_that_never_ends_holds_the_answer_until_the_input_closes(self):
+        self.write_many(3)
+        wire, control = self.server(stuck_reports=True)
+        refreshing = self.refresh(wire)
+        fs.wait_until(lambda: cs.read_current(self.index), "the build to publish")
+        self.assertNotIn(("answer", refreshing), wire.order())  # never before its progress
+        wire.proc.stdin.close()
+        self.assertIn("error", wire.answer(refreshing))  # the call is ended by the closed input
+        wire.proc.wait(fs.PATIENCE)
+        self.assertTrue(os.path.exists(os.path.join(control, "exited")))
+        self.assert_lock_free()
 
     def test_a_second_server_on_the_same_folder_is_told_busy_while_the_first_writes(self):
         self.write_many(2)

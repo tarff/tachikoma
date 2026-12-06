@@ -10,7 +10,10 @@ The settings file is JSON:
 - control: a folder for the files below;
 - hold_load: every model load waits until <control>/load-go exists;
 - oom_load, oom_encode: [device, precision] pairs that run out of memory; fail_load: every load fails for another
-  reason.
+  reason;
+- slow_reports: progress writes take their time, as a write to a busy pipe can: every report but a build's last waits
+  until the build has come back to the server's loop, then yields once more before it is written;
+- stuck_reports: a progress write never ends.
 While <control>/hold exists, each piece's record, once written, makes <control>/at and waits until it is removed: the
 pause point between two pieces, where the build holds the lock but not the model. When main() returns, however it
 returns, it makes <control>/exited.
@@ -186,10 +189,42 @@ def serve(settings, index, lock, folder):
                 time.sleep(POLL)
 
     cs.Journal.add = pause
+    if settings.get("slow_reports") or settings.get("stuck_reports"):
+        _slow_reports(settings.get("stuck_reports", False))
     try:
         cs.main([index, lock, folder])
     finally:
         open(os.path.join(control, "exited"), "w").close()
+
+
+def _slow_reports(stuck):
+    """Puts the slow (or stuck) progress writes of the settings above in place of MCP's own."""
+    import anyio
+    import anyio.lowlevel
+    import anyio.to_thread
+    from mcp.server.mcpserver import Context
+
+    report, run_sync, built = Context.report_progress, anyio.to_thread.run_sync, []
+
+    async def watched(call, *args, **kwargs):  # the server's way off its loop: a build has come back when it does
+        if getattr(call, "__name__", None) != "refresh":
+            return await run_sync(call, *args, **kwargs)
+        built.append(anyio.Event())
+        try:
+            return await run_sync(call, *args, **kwargs)
+        finally:
+            built[-1].set()
+
+    async def slow(ctx, progress, total=None, message=None):
+        if stuck:
+            await anyio.sleep_forever()
+        if progress < total:
+            await built[-1].wait()
+            await anyio.lowlevel.checkpoint()
+        await report(ctx, progress, total, message)
+
+    anyio.to_thread.run_sync = watched
+    Context.report_progress = slow
 
 
 def parent(settings, index, lock, folder, call):
