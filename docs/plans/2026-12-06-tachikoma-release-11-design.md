@@ -205,9 +205,19 @@ asks before installing it.
 second time, search is off for the rest of the session, with the reason shown.
 
 **Out of graphics memory during a build:** the build always sends one piece at a time, on the card
-and on the CPU (see "Measured": no slower on the 4070, and there is no bigger batch that could
-overflow into the PC's memory). If even one piece will not fit on the card, it builds on the CPU,
-in float32.
+and on the CPU (see "Measured": no slower on the 4070). On the card, PyTorch is held to a budget:
+what it already holds plus what the card has free at that moment, less 40 MB, the card memory
+that measurement 8 found PyTorch's own count does not show. The budget is set when a build or
+refresh starts, after the model is loaded, and once before the model is first loaded. Held to it,
+PyTorch stops with its own out-of-memory error (measurement 8), where without it the Windows
+driver moved the overflow into the PC's memory (measurement 2's first try). If even one piece will
+not fit on the card, it builds on the CPU, in float32.
+
+Not covered: another program taking card memory while a build runs. The budget is read when the
+build starts, so it can then be more than the card has left, and the driver may again move the
+overflow into the PC's memory. For that case NVIDIA's driver has its own setting for each program,
+"CUDA - Sysmem Fallback Policy", which can be set to "Prefer No Sysmem Fallback". It is the
+user's to change; Tachikoma never changes it.
 
 **A fallback is stable, not a mismatch.** Precision is always part of the encoder (see
 "Measured"), so the rule is that the index's precision wins. A window loads the model in the
@@ -278,6 +288,11 @@ runs on a small sample, never a full-load run.
    CPU. Settled by measurement 2: one at a time (see "Measured").
 7. **How long Windows refuses to read `CURRENT` while it is replaced:** the longest refusal over
    many replaces, at normal load; the reader's limit is five times that (see "A search").
+8. **Out of card memory under a budget:** whether PyTorch, held to a budget smaller than one long
+   piece needs, stops with its own out-of-memory error rather than the driver moving the overflow
+   into the PC's memory, and how much card memory the process uses that PyTorch's count does not
+   show. One piece, never filling the card or the PC's memory. Sets the build's card budget and
+   its margin (see "Out of graphics memory during a build" and "Measured").
 
 **Tests in the build:**
 - A fake model in tests; no model download in CI, CPU only there.
@@ -358,8 +373,10 @@ piece is 826 tokens, the longest 8,193. Run with the existing training environme
 
 **Choices from measurement 2** (the user, 2026-12-06, "Yes" to the recommendations):
 1. **One piece at a time, always,** on the card and the CPU, since it is no slower on the 4070.
-   No batch probe, and nothing that can overflow into the PC's memory (see "Out of graphics
-   memory during a build").
+   No batch probe. One piece at a time does not by itself keep a build out of the PC's memory,
+   since the Windows driver can move the card's overflow there, so PyTorch is also held to a
+   budget read from the card and stops with its own error instead (measurement 8; see "Out of
+   graphics memory during a build").
 2. **CPU users are offered search,** with the measured times in the question and the time left
    on their own machine in the status line, and a build saves each vector as it goes, so a quit
    loses nothing (see "A yes is for one encoder").
@@ -426,6 +443,35 @@ than any refresh), and a reader reading it as fast as it can, for 60 s, four tim
 2. **Data files are skipped by kind,** with no size cut (see "Which files").
 3. **`CURRENT` is retried for up to 1.4 s,** reading and replacing alike, and a missing `CURRENT`
    counts as a refusal (see "A search").
+
+**8. Out of card memory under a budget (2026-12-06, `scripts/11/measure-oom.py`, results in
+`scripts/11/m8-oom-results.json`):** this repo's longest piece (8,193 tokens,
+`scripts/8d/measure-hub.mjs`; 552 files, 2,187 pieces) encoded on the RTX 4070 in bfloat16, once
+to warm up and once measured, under measurement 2's 10 GB limit and free-memory watchdog; then
+once more with PyTorch held to a budget halfway between what it held with its cache released and
+the most it handed out for the piece. MB here are 2^20 bytes, as in the results.
+- **The piece:** after loading the model (2.89 s), PyTorch had handed out 516.9 MB and reserved
+  518.0 MB. For the piece it handed out at most 1,749.5 MB and reserved at most 2,736.0 MB. The
+  warm-up took 1.748 s, the measured pass 0.806 s.
+- **Under the budget:** with its cache released PyTorch held 538.0 MB, and the budget was
+  1,143.7 MB. PyTorch raised its own out-of-memory error ("CUDA out of memory. Tried to allocate
+  384.00 MiB") after 0.094 s, having reserved at most 1,134.0 MB, 9.7 MB under the budget, while
+  the card had 9,932.0 MB free. The PC's free main memory was 21,857.8 MB before and 21,837.1 MB
+  after. So on this card PyTorch keeps to its budget and fails with its own error rather than
+  spilling.
+- **Card memory PyTorch's count does not show:** 0.0 MB after loading the model, 40.0 MB taken
+  during the first (warm-up) pass, and nothing more in the measured pass (0.0 MB). This figure is
+  read for the whole card, so any other program's use of the card during the run moves it too.
+  Before the run the user closed other programs that use the card; some desktop programs were
+  still open.
+- **Limits:** run in measurement 2's environment (torch 2.14.1, CUDA 13.0), not the versions the
+  lock fixes (torch 2.15.0, CUDA 13.2), because nothing could be installed for it. One run, one
+  piece, one card. PyTorch's error text gives no usable figure for each process on Windows: every
+  process, this one included, is listed with 17,179,869,184 GiB in use.
+
+**Choice from measurement 8** (the user, 2026-12-06): **a margin of 40 MB,** the measured figure.
+A build holds PyTorch to what it already holds plus the card's free memory at the start, less
+40 MB (see "Out of graphics memory during a build").
 
 ## Later
 
