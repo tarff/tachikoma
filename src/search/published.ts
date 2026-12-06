@@ -10,8 +10,9 @@ import type { OtherWhy } from "./words.js";
 // another encoder; or one that cannot be read. Also the name CURRENT holds, which a refresh carries as the version it
 // saw (2b item 35). Whether the vectors can be searched is not looked at: that is Python's to find. It follows step 3's
 // rule for "published" exactly as search/code_search.py's read_current does (2b item 15), and reads only CURRENT, the
-// note, and the named version's marker and record, the version and its files only as the listing of the folder holding
-// them shows them: a real folder and plain files, never a link or junction (2b item 36).
+// note, and the named version's marker and record. A CURRENT or a note that is a link is never opened, and the version
+// and its files count only as the listing of the folder holding them shows them: a real folder and plain files, never
+// a link or junction (2b item 36).
 
 // The names step 3 writes (search/code_search.py): CURRENT, the "published" note, a version's record and its marker,
 // and the exact form of a version's name; nothing else is ever used as a path.
@@ -56,16 +57,28 @@ function finished(index: string, name: string): boolean {
   }
 }
 
+// Whether `name` in the index folder is a link of any kind, as the folder's own listing shows it.
+function linked(index: string, name: string): boolean {
+  try {
+    return !!entry(index, name)?.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 const DAMAGED = Symbol("CURRENT cannot be read");
 
 // The name CURRENT holds, null when nothing has been published, or DAMAGED (2b item 15). Published means CURRENT can be
 // read and names a finished version, or the note is there; not published is answered at once. Published, a CURRENT
-// that is missing or refused is retried for CURRENT_LIMIT, and is then DAMAGED, as is a name not of the exact form.
+// that is missing or refused is retried for CURRENT_LIMIT, and is then DAMAGED, as is a name not of the exact form. A
+// CURRENT or a note that is a link is DAMAGED, published or not, and is never opened (the user's choice at step 12's
+// review), as search/code_search.py's read_current reads them.
 async function readCurrent(index: string): Promise<string | null | typeof DAMAGED> {
   const noted = () => existsSync(path.join(index, NOTE));
   let deadline: number | undefined;
   let name: string;
   for (;;) {
+    if ([NOTE, CURRENT].some((file) => linked(index, file))) return DAMAGED;
     try {
       name = readFileSync(path.join(index, CURRENT), "utf8").trim();
       break;

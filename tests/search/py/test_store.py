@@ -7,6 +7,7 @@ the test removes them itself, without following them, before it removes its fold
 limit: the clock and the reading of CURRENT are stand-ins wherever a wait or a refusal is needed.
 """
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -658,6 +659,61 @@ class ChecksTest(Store):
         self.assertEqual(vectors.dtype, np.float32)
         np.testing.assert_array_equal(vectors, np.array([kw.piece(i)[1] for i in range(3)], dtype=np.float32))
         self.assertEqual(parts, [kw.part(i) for i in range(3)])
+
+    def test_current_or_the_note_that_is_a_link_is_never_followed_and_cannot_be_read(self):
+        """As Tachikoma's own reader (src/search/published.ts; the user's choice at step 12's review): a CURRENT or a
+        note that is a link is damage, whether or not an index was published, and is never opened."""
+        name = self.version()
+        target = os.path.join(self.base, "target")
+        os.mkdir(target)
+        cs.publish(self.index, name)
+        os.remove(os.path.join(self.index, cs.NOTE))
+        self.link(target, os.path.join(self.index, cs.NOTE))
+        with self.assertRaises(cs.Damaged) as raised:
+            cs.read_current(self.index)
+        self.assertIn("link", str(raised.exception))
+        self.assertEqual(self.clock.t, 0)
+        os.rmdir(os.path.join(self.index, cs.NOTE))  # the junction itself
+        self.links.remove(os.path.join(self.index, cs.NOTE))
+        os.remove(os.path.join(self.index, cs.CURRENT))
+        self.link(target, os.path.join(self.index, cs.CURRENT))
+        with self.assertRaises(cs.Damaged) as raised:
+            cs.read_current(self.index)  # not published: the link is damage all the same
+        self.assertIn("link", str(raised.exception))
+        self.assertEqual(self.clock.t, 0)
+
+    def test_a_publish_over_a_note_that_is_a_link_fails_saying_so_and_follows_nothing(self):
+        target = os.path.join(self.base, "target")
+        os.mkdir(target)
+        self.write_at(os.path.join(target, "keep.txt"), "kept")
+        first = self.version()
+        cs.publish(self.index, first)
+        os.remove(os.path.join(self.index, cs.NOTE))
+        self.link(target, os.path.join(self.index, cs.NOTE))
+        with self.assertRaises(cs.PublishFailed) as raised:
+            cs.publish(self.index, self.version())
+        self.assertIn("link", str(raised.exception))
+        self.assertEqual(Path(self.index, cs.CURRENT).read_text(), first)
+        self.assertEqual(os.listdir(target), ["keep.txt"])
+
+    def test_a_record_that_is_not_utf8_cannot_be_read(self):
+        """Read as strict UTF-8, as Tachikoma's own reader reads it (the user's choice at step 12's review); a UTF-8
+        mark at the start is allowed, as both allow it."""
+        name = self.version()
+        cs.publish(self.index, name)
+        record = os.path.join(self.index, name, cs.RECORD)
+        text = json.dumps({"encoder": kw.ENCODER, "fallback": False})
+        for encoding in ("utf-16", "utf-32"):
+            with self.subTest(encoding):
+                with open(record, "wb") as f:
+                    f.write(text.encode(encoding))
+                self.assertIsNone(cs._version_record(self.index, name))
+                with self.assertRaises(cs.Damaged):
+                    cs.load_current(self.index, WIDTH)
+        with open(record, "wb") as f:
+            f.write(text.encode("utf-8-sig"))
+        self.assertEqual(cs._version_record(self.index, name), {"encoder": kw.ENCODER, "fallback": False})
+        self.assertEqual(cs.load_current(self.index, WIDTH)[0], name)
 
 
 if __name__ == "__main__":

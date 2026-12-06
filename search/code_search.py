@@ -268,6 +268,12 @@ def _checked_record(record):
     return {"encoder": used, "fallback": record["fallback"]}
 
 
+def _read_record(folder):
+    """A version's record, read as strict UTF-8, a UTF-8 mark at the start allowed, as Tachikoma's own reader reads it
+    (src/search/published.ts; the user's choice at step 12's review): json.loads would also take UTF-16 and UTF-32."""
+    return _checked_record(json.loads(_read(folder, RECORD).decode("utf-8-sig")))
+
+
 def _record(key, vector):
     """One journal record: the key's 32 bytes, the vector in little-endian float32, and a SHA-256 over both."""
     body = bytes.fromhex(key) + np.asarray(vector, dtype="<f4").tobytes()
@@ -389,7 +395,7 @@ def _load_finished(index, name, width):
                 raise _Gone("is not there")
             if not _plain_file(files[file]):
                 raise Damaged(f"{name}/{file} is not a plain file")
-        record = _checked_record(json.loads(_read(entry.path, RECORD)))
+        record = _read_record(entry.path)
         with open(os.path.join(entry.path, VECTORS), "rb") as f:
             vectors = np.load(f, allow_pickle=False)
         parts = json.loads(_read(entry.path, PARTS))
@@ -429,14 +435,27 @@ def _finished(index, name):
         return False
 
 
+def _linked(index, name):
+    """Whether `name` in the index folder is a link of any kind, as the folder's own listing shows it."""
+    try:
+        entry = _listing(index).get(name)
+    except OSError:
+        return False
+    return entry is not None and _link(entry)
+
+
 def read_current(index):
     """The name CURRENT holds, or None when no index has been published (plan 2b item 15). Published means CURRENT can
     be read and names a finished version, or the note is there. Not published is answered at once, whatever folders
     are there. Published, a CURRENT that is missing or refused is retried for CURRENT_LIMIT and is then Damaged, and
-    so is a name not of the exact form."""
+    so is a name not of the exact form. A CURRENT or a note that is a link is Damaged, published or not, and is never
+    opened, as Tachikoma's own reader reads them (src/search/published.ts; the user's choice at step 12's review)."""
     path = os.path.join(index, CURRENT)
     deadline = None
     while True:
+        for file in (NOTE, CURRENT):
+            if _linked(index, file):
+                raise Damaged(f"{file} is a link, which is never followed")
         try:
             name = _open_current(path).strip()
             break
@@ -567,6 +586,8 @@ def publish(index, name):
     there = _listing(index).get(CURRENT)
     if there is not None and _link(there):
         raise PublishFailed("CURRENT is a link, which is never followed; it must be removed by hand")
+    if _linked(index, NOTE):  # refused as CURRENT is (the user's choice at step 12's review)
+        raise PublishFailed(f"the note {NOTE} is a link, which is never followed; it must be removed by hand")
     if there is not None and _real_folder(there):
         _remove(there.path)  # what cannot be removed now makes the switch fail, and the next publish tries again
     if before is not None and not noted:
@@ -1010,7 +1031,7 @@ def _version_record(index, name):
         file = entry is not None and _real_folder(entry) and _listing(entry.path).get(RECORD)
         if not (file and _plain_file(file)):
             return None
-        return _checked_record(json.loads(_read(entry.path, RECORD)))
+        return _read_record(entry.path)
     except (OSError, ValueError, Damaged):
         return None
 

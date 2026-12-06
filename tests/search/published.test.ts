@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { Ready } from "../../src/search/install.js";
 import { ENCODER } from "../../src/search/paths.js";
 import { type Publication, published } from "../../src/search/published.js";
-import { tempDir } from "../helpers.js";
+import { fileTempDir, tempDir } from "../helpers.js";
 
 // Release 11 plan, step 12: what is published, read by Tachikoma quickly and without Python (2b items 14, 15, 29, 31
 // and 36): nothing; a record that matches, with its precision; a record from another encoder; a record that cannot be
@@ -58,6 +58,26 @@ function publish(index: string, name: string, used = encoder("bfloat16")) {
 }
 // A link to a folder: a junction on Windows, which needs no special rights, a symbolic link elsewhere.
 const link = (target: string, at: string) => symlinkSync(target, at, "junction");
+// A link to a file, which only a reader that follows links could take for the file itself. Windows makes one only with
+// the right to (an administrator, or developer mode; refused on this project's own PC), so these cases run where it
+// can be made and are skipped elsewhere.
+const fileLinks = (() => {
+  const dir = fileTempDir("tachi-search-published-links-");
+  writeFileSync(path.join(dir, "file"), "");
+  try {
+    symlinkSync(path.join(dir, "file"), path.join(dir, "link"), "file");
+    return true;
+  } catch {
+    return false;
+  }
+})();
+const fileLink = (target: string, at: string) => symlinkSync(target, at, "file");
+// ASCII text in UTF-32, little-endian.
+const utf32 = (text: string) => {
+  const out = Buffer.alloc(text.length * 4);
+  for (let i = 0; i < text.length; i++) out.writeUInt32LE(text.charCodeAt(i), i * 4);
+  return out;
+};
 
 const nothing: Publication = { current: null, record: { state: "nothing" } };
 const unreadable = (name: string | null): Publication => ({ current: name, record: { state: "unreadable" } });
@@ -167,10 +187,62 @@ describe("what is published", () => {
       JSON.stringify({ encoder: { ...encoder("bfloat16"), extra: "x" }, fallback: false }),
       JSON.stringify({ encoder: { ...encoder("bfloat16"), rules: 1 }, fallback: false }),
       Buffer.from([0xff, 0xfe, 0x7b]),
+      // Not UTF-8: a whole record in UTF-16 and in UTF-32, and one byte inside a string that a lenient reader would
+      // turn into a replacement character and read as another encoder's record.
+      Buffer.from(JSON.stringify({ encoder: encoder("bfloat16"), fallback: false }), "utf16le"),
+      Buffer.concat([Buffer.from([0xff, 0xfe, 0, 0]), utf32(JSON.stringify({ encoder: encoder("bfloat16"),
+        fallback: false }))]),
+      Buffer.from(JSON.stringify({ encoder: encoder("bfloat16"), fallback: false }).replace('"1"', '"1#"'))
+        .map((b) => (b === 0x23 ? 0xff : b)),
     ]) {
       writeFileSync(record, text);
       expect(await published(s.index, ready(true))).toEqual(unreadable(A));
     }
+  });
+
+  it("reads a record that starts with UTF-8's mark, as Python does", async () => {
+    const s = setup();
+    publish(s.index, A);
+    const text = JSON.stringify({ encoder: encoder("bfloat16"), fallback: false });
+    const marked = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text)]);
+    writeFileSync(path.join(s.index, A, "record.json"), marked);
+    expect(await published(s.index, ready(true))).toEqual({
+      current: A,
+      record: { state: "matches", precision: "bfloat16" },
+    });
+  });
+
+  it("does not follow a CURRENT or a note that is a link: it cannot be read, published or not", async () => {
+    const s = setup();
+    publish(s.index, A);
+    const target = path.join(s.top, "target");
+    mkdirSync(target);
+    rmSync(path.join(s.index, "PUBLISHED"));
+    link(target, path.join(s.index, "PUBLISHED"));
+    expect(await published(s.index, ready(true))).toEqual(unreadable(null));
+    rmSync(path.join(s.index, "PUBLISHED")); // the link itself, not what it points at
+    rmSync(path.join(s.index, "CURRENT"));
+    link(target, path.join(s.index, "CURRENT"));
+    expect(await published(s.index, ready(true))).toEqual(unreadable(null));
+    note(s.index);
+    expect(await published(s.index, ready(true))).toEqual(unreadable(null));
+  });
+
+  it.skipIf(!fileLinks)("does not follow a CURRENT or a note linked to a file that reads well", async () => {
+    const s = setup();
+    version(s.index, A);
+    const named = path.join(s.top, "named");
+    writeFileSync(named, A);
+    fileLink(named, path.join(s.index, "CURRENT"));
+    expect(await published(s.index, ready(true))).toEqual(unreadable(null));
+    note(s.index);
+    expect(await published(s.index, ready(true))).toEqual(unreadable(null));
+    rmSync(path.join(s.index, "PUBLISHED"));
+    rmSync(path.join(s.index, "CURRENT"));
+    current(s.index, A);
+    writeFileSync(path.join(s.top, "note"), "");
+    fileLink(path.join(s.top, "note"), path.join(s.index, "PUBLISHED"));
+    expect(await published(s.index, ready(true))).toEqual(unreadable(null));
   });
 
   it("cannot be read when CURRENT is gone from a published index, after the 1.4 s it is retried", async () => {
@@ -204,14 +276,26 @@ describe("what is published", () => {
     expect(await published(s.index, ready(true))).toEqual(unreadable(B));
   });
 
-  it("does not follow a marker or a record that is a link: it cannot be read", async () => {
+  // The link's target is a whole valid version, holding a marker and a record of its own.
+  it("does not follow a marker or a record that is a link to a folder: it cannot be read", async () => {
     for (const file of ["done", "record.json"]) {
       const s = setup();
       publish(s.index, A);
-      const target = path.join(s.top, "target");
-      mkdirSync(target);
+      version(s.top, B);
       rmSync(path.join(s.index, A, file));
-      link(target, path.join(s.index, A, file));
+      link(path.join(s.top, B), path.join(s.index, A, file));
+      expect(await published(s.index, ready(true))).toEqual(unreadable(A));
+    }
+  });
+
+  // The link's target is the valid marker or record itself, so only a reader that follows it would find it well.
+  it.skipIf(!fileLinks)("does not follow a marker or a record linked to a valid one: it cannot be read", async () => {
+    for (const file of ["done", "record.json"]) {
+      const s = setup();
+      publish(s.index, A);
+      version(s.top, B);
+      rmSync(path.join(s.index, A, file));
+      fileLink(path.join(s.top, B, file), path.join(s.index, A, file));
       expect(await published(s.index, ready(true))).toEqual(unreadable(A));
     }
   });
@@ -277,12 +361,60 @@ def under(patch, act):
 def no_marker(index):
     os.remove(os.path.join(index, published(index), cs.MARKER))
 
+def file_link(target, at):
+    os.symlink(target, at)
+
+def can_link_files():
+    try:
+        file_link(sys.argv[1], os.path.join(top, "a file link"))
+    except OSError:
+        return False
+    os.remove(os.path.join(top, "a file link"))
+    return True
+
+def elsewhere(index):
+    """A whole valid version outside the index folder, with a marker and a record of its own, as a link's target."""
+    folder = os.path.join(top, os.path.basename(os.path.dirname(index)) + " elsewhere")
+    os.mkdir(folder)
+    return os.path.join(folder, version(folder))
+
 def linked(index, file):
     name = published(index)
-    target = os.path.join(top, os.path.basename(os.path.dirname(index)) + "-target")
-    os.mkdir(target)
     os.remove(os.path.join(index, name, file))
-    link(target, os.path.join(index, name, file))
+    link(elsewhere(index), os.path.join(index, name, file))
+
+def file_linked(index, file):
+    name = published(index)
+    os.remove(os.path.join(index, name, file))
+    file_link(os.path.join(elsewhere(index), file), os.path.join(index, name, file))
+
+def current_linked(index, note, to_file):
+    name = published(index)
+    os.remove(os.path.join(index, cs.CURRENT))
+    if not note:
+        os.remove(os.path.join(index, cs.NOTE))
+    if to_file:
+        named = os.path.basename(os.path.dirname(index)) + " named"
+        put(top, named, name)
+        file_link(os.path.join(top, named), os.path.join(index, cs.CURRENT))
+    else:
+        link(elsewhere(index), os.path.join(index, cs.CURRENT))
+
+def note_linked(index, to_file):
+    published(index)
+    os.remove(os.path.join(index, cs.NOTE))
+    if to_file:
+        put(top, os.path.basename(os.path.dirname(index)) + " note", "")
+        file_link(os.path.join(top, os.path.basename(os.path.dirname(index)) + " note"), os.path.join(index, cs.NOTE))
+    else:
+        link(elsewhere(index), os.path.join(index, cs.NOTE))
+
+def record_in(index, data):
+    name = published(index)
+    with open(os.path.join(index, name, cs.RECORD), "wb") as f:
+        f.write(data)
+
+RECORD_TEXT = json.dumps({"encoder": cs.encoder("bfloat16"), "fallback": False})
 
 def junction(index):
     published(index)
@@ -322,7 +454,29 @@ FIXTURES = {
     "a junction to a valid version": junction,
     "a marker that is a link": lambda index: linked(index, cs.MARKER),
     "a record that is a link": lambda index: linked(index, cs.RECORD),
+    "the note is a link": lambda index: note_linked(index, False),
+    "CURRENT is a link, published": lambda index: current_linked(index, True, False),
+    "CURRENT is a link, never published": lambda index: current_linked(index, False, False),
+    "a record in UTF-16": lambda index: record_in(index, RECORD_TEXT.encode("utf-16")),
+    "a record in UTF-32": lambda index: record_in(index, RECORD_TEXT.encode("utf-32")),
+    "a record with a byte that is not UTF-8": lambda index: record_in(
+        index, RECORD_TEXT.replace('"1"', '"1#"').encode("utf-8").replace(b"#", b"\xff")),
+    "a record starting with UTF-8's mark": lambda index: record_in(index, RECORD_TEXT.encode("utf-8-sig")),
 }
+# A link to a file, which only a reader that follows links could take for the file itself: made only where the system
+# allows it (on Windows, an administrator or developer mode), and left out, by name, elsewhere.
+FILE_LINKS = {
+    "a marker linked to a valid one": lambda index: file_linked(index, cs.MARKER),
+    "a record linked to a valid one": lambda index: file_linked(index, cs.RECORD),
+    "the note linked to a file": lambda index: note_linked(index, True),
+    "CURRENT linked to a file naming the version, published": lambda index: current_linked(index, True, True),
+    "CURRENT linked to a file naming the version, never published": lambda index: current_linked(index, False, True),
+}
+skipped = []
+if can_link_files():
+    FIXTURES.update(FILE_LINKS)
+else:
+    skipped = list(FILE_LINKS)
 
 out = {"no folder": os.path.join(top, "no folder", "index")}
 for name, make in FIXTURES.items():
@@ -342,7 +496,7 @@ for name, index in out.items():
         status = searcher.status()
         searcher.close()
         said[name][str(bfloat16)] = {"current": status["current"], "record": status["record"]}
-print(json.dumps(said))
+print(json.dumps({"said": said, "skipped": skipped}))
 `;
 
 interface Said {
@@ -387,6 +541,19 @@ const EXPECTED: Record<string, string> = {
   "a junction to a valid version": "unreadable",
   "a marker that is a link": "unreadable",
   "a record that is a link": "unreadable",
+  "the note is a link": "unreadable",
+  "CURRENT is a link, published": "unreadable",
+  "CURRENT is a link, never published": "unreadable",
+  "a record in UTF-16": "unreadable",
+  "a record in UTF-32": "unreadable",
+  "a record with a byte that is not UTF-8": "unreadable",
+  "a record starting with UTF-8's mark": "matches",
+  // Only where links to files can be made (see the script).
+  "a marker linked to a valid one": "unreadable",
+  "a record linked to a valid one": "unreadable",
+  "the note linked to a file": "unreadable",
+  "CURRENT linked to a file naming the version, published": "unreadable",
+  "CURRENT linked to a file naming the version, never published": "unreadable",
 };
 
 describe.skipIf(!python && !process.env.TACHI_TEST_SEARCH_REQUIRED)("what is published, read by both readers", () => {
@@ -394,9 +561,13 @@ describe.skipIf(!python && !process.env.TACHI_TEST_SEARCH_REQUIRED)("what is pub
     if (!python) throw new Error("TACHI_TEST_SEARCH_REQUIRED is set, but TACHI_TEST_SEARCH_PYTHON names no Python");
     const top = tempDir("tachi-search-published-py-");
     // `-B`: no __pycache__ beside search/code_search.py, which the package would otherwise take in.
-    const said = JSON.parse(execFileSync(python, ["-I", "-B", "-c", SCRIPT, FAKE_MODEL, top], { encoding: "utf8" })) as
-      Record<string, { index: string; True: Said; False: Said }>;
-    expect(Object.keys(said).sort()).toEqual(Object.keys(EXPECTED).sort());
+    const { said, skipped } = JSON.parse(
+      execFileSync(python, ["-I", "-B", "-c", SCRIPT, FAKE_MODEL, top], { encoding: "utf8" }),
+    ) as { said: Record<string, { index: string; True: Said; False: Said }>; skipped: string[] };
+    // The folders holding a link to a file are left out only where this machine cannot make one.
+    expect(skipped.length === 0).toBe(fileLinks);
+    const expected = Object.fromEntries(Object.entries(EXPECTED).filter(([name]) => !skipped.includes(name)));
+    expect(Object.keys(said).sort()).toEqual(Object.keys(expected).sort());
     const differ: string[] = [];
     const states: Record<string, string> = {};
     for (const [name, py] of Object.entries(said)) {
@@ -407,7 +578,7 @@ describe.skipIf(!python && !process.env.TACHI_TEST_SEARCH_REQUIRED)("what is pub
         if (here !== there) differ.push(`${name}, bfloat16 ${bfloat16}: here ${here}, Python ${there}`);
       }
     }
-    expect(states).toEqual(EXPECTED);
+    expect(states).toEqual(expected);
     expect(differ).toEqual([]);
   }, 60_000);
 });
