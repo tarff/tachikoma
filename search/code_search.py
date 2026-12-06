@@ -571,13 +571,19 @@ def _switch(index, name):
         raise
 
 
+def _linked_by_hand(index, name):
+    """The refusal of a CURRENT or a note that is a link, naming it, with the index folder filled in (the user's
+    choice at step 12's re-check)."""
+    return PublishFailed(f"{os.path.join(index, name)} is a link, which Tachikoma never follows; remove it by hand.")
+
+
 def publish(index, name):
     """Switches CURRENT to the finished version `name`, with the build lock held (design, "The index"; plan 2b item
     30). First the note, if CURRENT already names a finished version without one, so no switch after the first is ever
     made without it; then, in the version's own folder, the name of the version before it (PREVIOUS); then the switch,
     whose failure (PublishFailed) leaves the version as saved work; then the note, on a first publish; then the
     clean-up, which keeps the two. A real folder named CURRENT (damage) is removed before the switch, link-safe; a link
-    named CURRENT is never followed, and the publish fails saying so."""
+    named CURRENT, or a note that is a link, is never followed, and the publish fails naming it."""
     noted = _noted(index)
     try:
         before = read_current(index)
@@ -585,9 +591,9 @@ def publish(index, name):
         before = None  # an unreadable CURRENT is replaced: that is the repair
     there = _listing(index).get(CURRENT)
     if there is not None and _link(there):
-        raise PublishFailed("CURRENT is a link, which is never followed; it must be removed by hand")
+        raise _linked_by_hand(index, CURRENT)
     if _linked(index, NOTE):  # refused as CURRENT is (the user's choice at step 12's review)
-        raise PublishFailed(f"the note {NOTE} is a link, which is never followed; it must be removed by hand")
+        raise _linked_by_hand(index, NOTE)
     if there is not None and _real_folder(there):
         _remove(there.path)  # what cannot be removed now makes the switch fail, and the next publish tries again
     if before is not None and not noted:

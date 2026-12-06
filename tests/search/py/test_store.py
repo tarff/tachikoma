@@ -611,7 +611,8 @@ class ChecksTest(Store):
         self.link(target, os.path.join(self.index, cs.CURRENT))
         with self.assertRaises(cs.PublishFailed) as raised:
             cs.publish(self.index, self.version())
-        self.assertIn("link", str(raised.exception))
+        self.assertEqual(str(raised.exception), os.path.join(self.index, "CURRENT")
+                         + " is a link, which Tachikoma never follows; remove it by hand.")
         self.assertEqual(Path(target, "keep.txt").read_text(), "kept")
         self.assertEqual(os.listdir(target), ["keep.txt"])
         self.assertTrue(os.path.lexists(os.path.join(self.index, cs.CURRENT)))
@@ -692,7 +693,8 @@ class ChecksTest(Store):
         self.link(target, os.path.join(self.index, cs.NOTE))
         with self.assertRaises(cs.PublishFailed) as raised:
             cs.publish(self.index, self.version())
-        self.assertIn("link", str(raised.exception))
+        self.assertEqual(str(raised.exception), os.path.join(self.index, "PUBLISHED")
+                         + " is a link, which Tachikoma never follows; remove it by hand.")
         self.assertEqual(Path(self.index, cs.CURRENT).read_text(), first)
         self.assertEqual(os.listdir(target), ["keep.txt"])
 
