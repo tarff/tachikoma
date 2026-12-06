@@ -6,6 +6,8 @@ tokenizer and PyTorch's card. The last ones start the real server over stdio thr
 which puts the same stand-in in place first. No test loads PyTorch or a model, or touches a graphics card. Every file a
 test makes is inside a temp folder it made and removes, and every server it starts is ended before it returns.
 """
+import asyncio
+import gc
 import json
 import os
 import re
@@ -369,6 +371,7 @@ class RefreshAndPrecisionTest(Search):
 
     def test_turns_go_in_the_order_they_were_asked_for(self):
         turns, order = cs.Turns(), []
+        self.addCleanup(turns.close)  # a failed test leaves no thread waiting for a turn
 
         def other():
             with turns:
@@ -377,7 +380,7 @@ class RefreshAndPrecisionTest(Search):
         turns.acquire()
         waiting = threading.Thread(target=other)
         waiting.start()
-        fs.wait_until(lambda: turns._given == 2, "the other caller to be queued")  # the holder's ticket and its own
+        fs.wait_until(lambda: turns.waiting() == 1, "the other caller to be queued")
         turns.release()
         with turns:  # the thread that let go asks again at once: the one that was waiting goes first
             order.append("again")
@@ -399,7 +402,7 @@ class RefreshAndPrecisionTest(Search):
                    for name, call in calls.items()]
         for thread in waiting:
             thread.start()
-        fs.wait_until(lambda: searcher.models.turn._given == 3, "the search and the refresh to wait for the model")
+        fs.wait_until(lambda: searcher.models.turn.waiting() == 2, "the search and the refresh to wait for the model")
         searcher.close()
         for thread in waiting:
             thread.join(fs.PATIENCE)
@@ -416,36 +419,21 @@ class RefreshAndPrecisionTest(Search):
         self.fake.between = None
         (saved,) = self.versions()
         before = self.snapshot(self.index)
-        opened, open_file = [], cs._open_file
-
-        def reading(path, mode):
-            opened.append(path)
-            stop.set()  # asked to stop while the first file is read
-            return open_file(path, mode)
-
-        for phase in ("reading", "cutting"):
+        # Each phase's hook counts the files it is given and asks the build to stop at the first one.
+        for phase, name in (("reading", "_open_file"), ("cutting", "pieces")):
             with self.subTest(phase):
                 stop.clear()
                 self.fake.events.clear()
-                cut = []
-                if phase == "reading":
-                    self.patch("_open_file", reading)
-                else:
-                    self.patch("_open_file", open_file)
-                    tokenize = fm.Tokenizer.__call__
+                given, step = [], getattr(cs, name)
 
-                    def cutting(tokenizer, *args, **kwargs):
-                        cut.append(args[0])
-                        stop.set()  # asked to stop while the first file is cut
-                        return tokenize(tokenizer, *args, **kwargs)
+                def stopping(*args, step=step, given=given):
+                    given.append(args[0])
+                    stop.set()
+                    return step(*args)
 
-                    self.fake.tokenizer.__class__ = type("Stopping", (fm.Tokenizer,), {"__call__": cutting})
-                self.assertEqual(self.run_build(stop=stop), {"outcome": "stopped"})
-                self.fake.tokenizer.__class__ = fm.Tokenizer
-                if phase == "reading":
-                    self.assertEqual(len(opened), 1)
-                else:
-                    self.assertEqual(len({text for text in cut if "f1.ts" in text or "f2.ts" in text}), 0)
+                with mock.patch.object(cs, name, stopping):
+                    self.assertEqual(self.run_build(stop=stop), {"outcome": "stopped"})
+                self.assertEqual(len(given), 1)  # the file it was asked during, and no other
                 self.assertEqual(self.fake.encoded(), [])
                 self.assertIsNone(cs.read_current(self.index))  # nothing published
                 self.assertEqual(self.snapshot(self.index), before)  # the saved piece is kept as it was
@@ -453,6 +441,41 @@ class RefreshAndPrecisionTest(Search):
         result = self.published()
         self.assertEqual((result["pieces"], result["encoded"]), (3, 2))  # the saved piece is taken, not encoded
         self.assertNotIn(saved, self.versions())
+
+    def test_a_progress_report_never_waits_for_a_loop_that_has_stopped(self):
+        sent, troubles = [], []
+
+        async def report(*args):
+            sent.append(args)
+
+        async def gone(*args):
+            raise ConnectionError("the caller has gone")
+
+        stopped = asyncio.new_event_loop()  # never run: as a loop that has stopped and is not closed yet
+        self.addCleanup(stopped.close)
+        # a daemon, so a report that does wait cannot keep this test's process alive
+        reporting = threading.Thread(target=cs._reporter(stopped, report), args=(1, 3, 0.5), daemon=True)
+        reporting.start()
+        reporting.join(fs.PATIENCE)
+        self.assertFalse(reporting.is_alive())  # the build is not held; the report is lost
+        stopped.close()
+        cs._reporter(stopped, report)(2, 3, 0.5)  # nor does a closed loop raise
+        self.assertEqual(sent, [])
+        running = asyncio.new_event_loop()
+        running.set_exception_handler(lambda loop, context: troubles.append(context["message"]))
+        serving = threading.Thread(target=running.run_forever)
+        serving.start()
+        try:
+            cs._reporter(running, gone)(1, 3, 0.5)  # lost, and not reported as a task error nobody saw
+            cs._reporter(running, report)(2, 3, 0.5)
+            fs.wait_until(lambda: sent, "the report")
+        finally:
+            running.call_soon_threadsafe(running.stop)
+            serving.join(fs.PATIENCE)
+            gc.collect()  # a task whose error nobody saw says so when it is collected
+            running.close()
+        self.assertEqual(sent, [(2, 3, json.dumps({"seconds": 0.5}))])
+        self.assertEqual(troubles, [])
 
     def test_close_stops_a_running_build_before_its_next_piece_and_waits_for_it(self):
         self.write_many(3)

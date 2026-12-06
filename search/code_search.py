@@ -838,6 +838,11 @@ class Turns:
             self._closed = True
             self._changed.notify_all()
 
+    def waiting(self):
+        """How many callers are waiting for a turn, not counting the one that has it."""
+        with self._changed:
+            return max(0, self._given - self._serving - 1)
+
     def release(self):
         with self._changed:
             self._serving += 1
@@ -1453,10 +1458,36 @@ class Searcher:
             ended.wait()
 
 
+def _reporter(loop, report):
+    """progress(done, total, seconds) for a build, which hands each report to the server's loop and goes on at once.
+    It never waits for the loop: one that has stopped and is not closed yet would never answer, and the build would
+    wait forever. A report the loop never sends, or that comes once the loop is closed, is lost; the build carries
+    on, and stops before its next piece once it is told to."""
+    sending = set()  # each report's task, kept until it is done, as asyncio asks
+
+    def sent(task):
+        sending.discard(task)
+        if not task.cancelled():
+            task.exception()  # a report that failed (the caller has gone) is lost, and not logged as unseen
+
+    def send(done, total, seconds):  # in the loop, so a report the loop never runs is never even made
+        task = loop.create_task(report(done, total, json.dumps({"seconds": seconds})))
+        sending.add(task)
+        task.add_done_callback(sent)
+
+    def progress(done, total, seconds):
+        try:
+            loop.call_soon_threadsafe(send, done, total, seconds)
+        except RuntimeError:  # the loop is closed
+            pass
+    return progress
+
+
 def _server(searcher):
     """The MCP server around the searcher: three tools, each answering JSON as text, which Tachikoma reads (plan steps 6
     and 11). Each tool's work runs off the server's main loop, so a search is answered while a refresh runs."""
-    import anyio.from_thread
+    import asyncio
+
     import anyio.to_thread
     from mcp.server.mcpserver import Context, MCPServer
 
@@ -1480,13 +1511,7 @@ def _server(searcher):
     async def refresh(root: str, files: list[list[str]], seen: str | None, whole: bool, ctx: Context) -> str:
         """Builds or refreshes the index from the files Tachikoma checked, with progress after each piece."""
         stop = threading.Event()
-
-        def progress(done, total, seconds):
-            try:
-                anyio.from_thread.run(ctx.report_progress, done, total, json.dumps({"seconds": seconds}))
-            except Exception:
-                pass  # the caller has gone; stop is set, and the build stops before its next piece
-
+        progress = _reporter(asyncio.get_running_loop(), ctx.report_progress)
         try:
             return await off_the_loop(searcher.refresh, root, files, seen, whole, stop, progress)
         finally:
