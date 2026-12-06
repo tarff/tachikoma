@@ -39,7 +39,10 @@ function boxDriven() {
 
 type Limits = { started: number; moved: number; most: number };
 async function setup(
-  opts: { headless?: boolean; mode?: Mode; answers?: boolean[]; limits?: Limits; start?: () => Running; worker?: Provider; max?: number } = {},
+  opts: {
+    headless?: boolean; mode?: Mode; answers?: boolean[]; limits?: Limits; start?: () => Running; worker?: Provider;
+    max?: number; mayHaveChanged?: () => void;
+  } = {},
 ) {
   const ctx = await tempContext(opts.mode ?? "never", opts.answers ?? []);
   const started: { command: string; cwd: string; run: ReturnType<typeof driven> }[] = [];
@@ -64,7 +67,10 @@ async function setup(
   const tools = shellTools(tasks, { shell: "PowerShell", headless: opts.headless ?? false });
   const reports: unknown[] = [];
   const call = (input: unknown, signal?: AbortSignal) =>
-    tools[0]!.run(input, { ...ctx, executor, report: (p) => reports.push(p), ...(signal ? { signal } : {}) });
+    tools[0]!.run(input, {
+      ...ctx, executor, report: (p) => reports.push(p), ...(signal ? { signal } : {}),
+      ...(opts.mayHaveChanged && { mayHaveChanged: opts.mayHaveChanged }),
+    });
   // shell_output or stop_task, with the turn's signal when given.
   const use = (name: string, input: unknown, signal?: AbortSignal) =>
     tools.find((t) => t.spec.name === name)!.run(input, { ...ctx, executor, ...(signal ? { signal } : {}) });
@@ -393,6 +399,42 @@ describe("the shell tool, in the foreground", () => {
     await expect(call({ command: "npm test" }, stop.signal)).rejects.toThrow("Cancelled");
     await expect(call({ command: "npm test", background: true }, stop.signal)).rejects.toThrow("Cancelled");
     expect(started).toEqual([]);
+  });
+});
+
+// Release 11 plan, step 15 (Q10 (i)(a)): the shell tool says files may have changed once it has started a command, in
+// the foreground or the background, as a command may write anything; nothing when no command was started.
+describe("the shell tool's word that files may have changed", () => {
+  it("is given once a command was started, in the foreground and in the background", async () => {
+    let heard = 0;
+    const { call, started, tasks, reached } = await setup({ mayHaveChanged: () => void heard++ });
+    expect(await call({ command: "npm run dev", background: true })).toBe("Started t1 in the background.");
+    expect(heard).toBe(1);
+    const out = call({ command: "echo hi" });
+    await reached();
+    expect(heard).toBe(2); // once started, before it ends
+    started[1]!.run.end({ stdout: "hi\n" });
+    await out;
+    expect(heard).toBe(2);
+    tasks.stop();
+  });
+
+  it("is not given when no command was started: declined, refused, stopped before, or one that could not start",
+    async () => {
+    let heard = 0;
+    const mayHaveChanged = () => void heard++;
+    const no = await setup({ mode: "project", answers: [false, false], mayHaveChanged });
+    await expect(no.call({ command: "npm test" })).rejects.toThrow("The user declined");
+    await expect(no.call({ command: "npm test", background: true })).rejects.toThrow("The user declined");
+    const never = await setup({ mayHaveChanged });
+    await expect(never.call({ command: "git push --force" })).rejects.toThrow("Not allowed");
+    const stop = new AbortController();
+    stop.abort();
+    await expect(never.call({ command: "npm test" }, stop.signal)).rejects.toThrow("Cancelled");
+    const broken = await setup({ start: () => { throw new Error("spawn failed"); }, mayHaveChanged });
+    await expect(broken.call({ command: "npm test" })).rejects.toThrow("spawn failed");
+    await expect(broken.call({ command: "npm test", background: true })).rejects.toThrow("spawn failed");
+    expect(heard).toBe(0);
   });
 });
 

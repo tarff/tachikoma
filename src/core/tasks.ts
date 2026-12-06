@@ -95,6 +95,10 @@ export interface TasksOptions {
   // `moved` for one moved from the foreground, `most` the most a timeout can ask for (background commands plan, choice 8;
   // the numbers are Task 11's).
   limits?: { started: number; moved: number; most: number };
+  // Told at each background command's ending, however it ends, which can come after its turn is over: files may have
+  // changed (release 11 plan, step 15; Q10 (i)(a)). Never waited for. A subagent's ending tells nothing: subagents
+  // only read.
+  commandEnded?: () => void;
 }
 
 // The task manager (release 4 design, "How it is built"): starts subagents, each its own Session,
@@ -513,6 +517,7 @@ export class Tasks {
       this.#inbox.push({ id: t.id, kind: "command", ...said });
     }
     this.#changed();
+    this.opts.commandEnded?.();
   }
 
   // Resolves true once a place is free, taking it; false if the subagent is stopped first.

@@ -335,7 +335,7 @@ export const writeFileTool = defineTool(
     // sent it, and through the workspace, as the box's files are never opened on the host (release 7 design).
     const created = ctx.report && (await ctx.workspace.readText(abs).then(() => false, (err) => (err as NodeJS.ErrnoException).code === "ENOENT"));
     ctx.signal?.throwIfAborted(); // a stop during the read, such as a hook's continue: false, writes nothing (Task 7's re-check)
-    await written(ctx, abs, content);
+    await written(ctx, abs, content, outside);
     ctx.touched?.(abs, outside);
     ctx.report?.({ path: abs, created });
     return `Wrote ${content.length} characters to ${p}`;
@@ -357,7 +357,7 @@ export const editFileTool = defineTool(
     await ctx.gate.require({ kind: "write", outside, summary: `edit ${shown}`, detail, ...(part ? { protectedPart: part, path: shown } : {}) }, ctx.signal);
     const text = edited(await ctx.workspace.readText(abs), p, old_text, new_text);
     ctx.signal?.throwIfAborted(); // as write_file's
-    await written(ctx, abs, text);
+    await written(ctx, abs, text, outside);
     ctx.touched?.(abs, outside);
     return `Edited ${p}`;
   },
@@ -366,8 +366,9 @@ export const editFileTool = defineTool(
 // The write, between the lead's file copies' two calls when the session takes copies (release 9 plan, step 12): the
 // first may refuse it (Q20 (a)); taking the copy can take long enough for a stop to come, so the stop is checked again
 // after it, and a stop then writes nothing and says the write never began (rev 3); the second is told the fingerprint
-// of the bytes written, as the workspace writes the text as UTF-8, or that the write threw.
-async function written(ctx: ToolContext, abs: string, text: string): Promise<void> {
+// of the bytes written, as the workspace writes the text as UTF-8, or that the write threw. A write made inside the
+// project, `outside` as the workspace's resolve gave it, then says files may have changed (release 11 plan, step 15).
+async function written(ctx: ToolContext, abs: string, text: string, outside: boolean): Promise<void> {
   const c = await ctx.changing?.(abs);
   if (c?.refused !== undefined) throw new Error(c.refused);
   if (ctx.signal?.aborted) {
@@ -381,6 +382,7 @@ async function written(ctx: ToolContext, abs: string, text: string): Promise<voi
     throw err;
   }
   c?.ended({ sha256: createHash("sha256").update(text, "utf8").digest("hex") });
+  if (!outside) ctx.mayHaveChanged?.();
 }
 
 // The file with the edit made, or why it cannot be. read_file hides \r, so when the text as sent is not

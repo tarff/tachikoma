@@ -130,6 +130,8 @@ export const rewind = (ui: UI, fns: Fns) => {
     }
     if (got.kind === "boxStopped") return red(REWIND_WORDS.boxStopped);
     if (got.kind === "unsaved") return red(REWIND_WORDS.restoringUnsaved);
+    // Files put back are files Tachikoma changed: the session is told (release 11 plan, step 15; Q10 (ii)).
+    if (got.put > 0) ui.session.filesMayHaveChanged();
     const files = filesSaid(n, got);
     // Q-E (the user's choices): no count when no file was put back; the combined choice's conversation rewound then
     // says choice 2's line; not saved, its line only when a file was put back; not read back (Q14, said by the

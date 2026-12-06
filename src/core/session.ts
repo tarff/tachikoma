@@ -18,6 +18,7 @@ import type { Turn as SavedTurn } from "../memory/saver.js";
 import type { Effort } from "../providers/anthropic.js";
 import type { Cache } from "../providers/pictures.js";
 import { canonicalName, type LastReply } from "../providers/switching.js";
+import { SEARCH_WORDS } from "../search/words.js";
 import type { Invoked } from "../skills/invoke.js";
 import { askOffer, keptOf, offerRequest, type Tried } from "../skills/offer.js";
 import { fromRoot } from "../skills/paths.js";
@@ -368,6 +369,16 @@ export interface SessionOptions {
   // The offer of a skill at a turn's end (release 10 plan, step 22b): the window's alone, as -p has no one to ask; each
   // offer said on the bus. None from a subagent's session.
   offers?: boolean;
+  // Whether one of Tachikoma's own tools is offered now, by its name (release 11 plan, step 15; 2b item 12): SearchCode
+  // comes and goes within a session. Asked once as each request is put together (#offer), that one answer sizing the
+  // request, sent, saved in its tools line and recorded as what its reply was made under; a call that arrives is asked
+  // again, live, and refused with search's sentence while its tool is withheld. None: every own tool is offered.
+  offeredNow?: (name: string) => boolean;
+  // Files may have changed (release 11 plan, step 15; Q10): called once at the end of a lead turn in which write_file
+  // or edit_file wrote inside the project, the shell tool or a skill started a command, or a hook's command was
+  // started; at once for such a word outside a turn (filesMayHaveChanged). Never waited for. Never from a subagent's
+  // session.
+  filesChanged?: () => void;
 }
 
 // A call of the turn as the lesson ask sees it (step 26): the call's place in the record of calls, which a hook's
@@ -485,6 +496,11 @@ export class Session {
   // list is over its budget was said, once for the session's whole run (the user's answer at step 12).
   #listed: ToolSpec | undefined;
   #overSaid = false;
+  // The own tools the request being made, or last made, withholds, by the one answer offeredNow gave as it was put
+  // together (release 11 plan, step 15).
+  #withheld = new Set<string>();
+  // Whether the lead turn under way may have changed files (Q10): false at its start, undefined outside a turn.
+  #mayHaveChanged: boolean | undefined;
   // What each reply was made under, its request's system prompt and tools (types.ts, madeUnder), so each request sends
   // thinking only on the trailing run of replies made under its own (keepThinking); and the tools the transcript was last
   // saved under, so a request under others writes its tools line first, which a resume reads each reply's from (release
@@ -552,7 +568,7 @@ export class Session {
     this.system = opts.system;
     this.#transcript = opts.transcript;
     this.#serversFirst = opts.servers !== undefined;
-    // A launch's start line holds Tachikoma's own tools.
+    // A launch's start line holds Tachikoma's own tools offered at the launch (release 11 plan, step 15; 2b item 39).
     this.#savedTools = madeUnder("", this.#own());
     // Before a shortening, the turns not yet saved are sent, not waited on; it cannot throw, as the loop that runs
     // onShorten has no catch, and the shortening goes ahead when the save fails (8d plan, step 22).
@@ -566,8 +582,15 @@ export class Session {
     }
   }
 
+  // Those offered now (offeredNow).
   #own(): ToolSpec[] {
-    return this.opts.tools.map((t) => t.spec);
+    return this.opts.tools.filter((t) => !this.#withheldNow(t.spec.name)).map((t) => t.spec);
+  }
+
+  // Whether one of Tachikoma's own tools is withheld at this moment (offeredNow).
+  #withheldNow(name: string): boolean {
+    const { offeredNow } = this.opts;
+    return offeredNow !== undefined && this.opts.tools.some((t) => t.spec.name === name) && !offeredNow(name);
   }
 
   get lead(): Provider {
@@ -1178,6 +1201,7 @@ export class Session {
     if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
     this.#running = true;
     this.#called = (this.opts.lessonAsk || this.opts.offers) && !this.opts.subagent ? [] : undefined;
+    this.#mayHaveChanged = false;
     const prompts = this.numbers.length; // a prompt typed in this turn is numbered after them (step 22b)
     this.#dropTakenAway();
     try {
@@ -1192,7 +1216,20 @@ export class Session {
       const calls = this.#turnCalls();
       this.#askLesson(calls);
       this.#askOffer(calls, this.numbers.length > prompts ? this.numbers.at(-1) : undefined);
+      const changed = this.#mayHaveChanged;
+      this.#mayHaveChanged = undefined;
+      if (changed) this.opts.filesChanged?.(); // never waited for (release 11 plan, step 15)
     }
+  }
+
+  // Files may have changed (release 11 plan, step 15; Q10): a command a skill or a hook started, `event` naming the
+  // hook's, or a rewind that put files back, told by the caller cli.tsx gives it to; the lead's own file and shell
+  // tools tell it through their context. During a turn the turn counts, its end calling filesChanged once; outside one,
+  // and for SessionEnd's hooks, filesChanged is called now, as no turn may follow. A subagent's session calls nothing.
+  filesMayHaveChanged(event?: Event): void {
+    if (this.opts.subagent) return;
+    if (this.#mayHaveChanged !== undefined && event !== "SessionEnd") this.#mayHaveChanged = true;
+    else this.opts.filesChanged?.();
   }
 
   // The turn's calls as the lesson ask and the offer of a skill see them, the record of calls cleared (8d plan, step
@@ -1860,9 +1897,10 @@ export class Session {
   }
 
   // Tachikoma's own tools' specs, then tool_search's, then the MCP tools' this request defines (release 8c plan, choices 9
-  // and 37), leaving out those taken away (release 10 plan, step 11).
+  // and 37), leaving out those taken away (release 10 plan, step 11) and those this request withholds (release 11 plan,
+  // step 15).
   #specs(): ToolSpec[] {
-    const own = this.opts.tools.filter((t) => !this.#gone(t.spec.name));
+    const own = this.opts.tools.filter((t) => !this.#gone(t.spec.name) && !this.#withheld.has(t.spec.name));
     // The skill tool's with the list this request took (#offer).
     const listed = this.#listed;
     const specs = own.map((t) => (listed && t.spec.name === listed.name ? listed : t.spec));
@@ -1882,6 +1920,8 @@ export class Session {
   // first reply in this conversation, so that request sends the list whole (release 10 plan, step 12; the user's
   // answer).
   #offer(window: number | null): void {
+    // Whether each own tool is offered, asked once for this request (release 11 plan, step 15).
+    this.#withheld = new Set(this.opts.tools.map((t) => t.spec.name).filter((name) => this.#withheldNow(name)));
     for (const name of this.#awayNext) this.#away.add(name);
     this.#awayNext.clear();
     // tool_search leaves them out too, read again at each search, as a skill's own reply runs untouched (Codex's third
@@ -2194,6 +2234,8 @@ export class Session {
         : `Tool ${call.name} is not available in this session.`;
       return [result(call, text, true), "declined"];
     }
+    // One withheld at this moment, asked again, live, the same way, in search's words (release 11 plan, step 15).
+    if (this.#withheldNow(call.name)) return [result(call, SEARCH_WORDS.withheld(call.name), true), "declined"];
     const tool = this.#tool(call.name);
     if (!tool) {
       const unknown = `Unknown tool: ${call.name}`;
@@ -2241,6 +2283,9 @@ export class Session {
       const changing = this.#changing();
       const ran = await tool.run(pre.input, {
         ...this.opts.ctx, gate: pre.gate, signal, ...report, running, ...(changing && { changing }), ...touching,
+        // A write inside the project or a command started (release 11 plan, step 15; Q10 (i)); a subagent's tells
+        // nothing.
+        mayHaveChanged: () => this.filesMayHaveChanged(),
       });
       const before = round.pictures.length; // #pictured adds this call's at once, so those after `before` are its own
       text = typeof ran === "string" ? truncate(ran) : this.#pictured(ran, round);

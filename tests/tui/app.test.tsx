@@ -13048,6 +13048,40 @@ describe("App's /rewind code choices", () => {
       expect(readFileSync(file, "utf8")).toBe("by hand");
     });
   });
+
+  // Release 11 plan, step 15 (Q10 (ii)): a Restore code that put at least one file back tells the session files may
+  // have changed, once, as Tachikoma itself changed them; one that put none back, was declined or was refused tells
+  // nothing.
+  it.each([["Restore code", 2], ["Restore code and conversation", 0]] as const)(
+    "says files may have changed once %s put a file back", async (_, at) => {
+      const { app, session } = await edited({}, "a0", [reply("Again.")]);
+      const told = vi.spyOn(session, "filesMayHaveChanged");
+      await open(app, 1);
+      await choose(app, at);
+      await waitFor(() => shows(app, at === 2 ? R.putBack(1, 1) : R.rewoundBoth(1, 1)));
+      expect(told.mock.calls).toEqual([[]]);
+    });
+
+  it("says nothing of files changed when Restore code put none back, was declined or was refused", async () => {
+    const { app, session, file } = await edited({}, "a0");
+    const told = vi.spyOn(session, "filesMayHaveChanged");
+    writeFileSync(file, "by hand");
+    await open(app, 1);
+    await choose(app, 2);
+    await waitFor(() => shows(app, asked(["a.txt"])));
+    await press(app, "n");
+    await waitFor(() => !shows(app, asked(["a.txt"])));
+    rmSync(file);
+    mkdirSync(file); // a folder where the file was: not a plain file
+    await open(app, 1);
+    await choose(app, 2);
+    await waitFor(() => shows(app, R.notPutBack("a.txt", R.reasons.notPlain)));
+    vi.spyOn(session, "restoreCode").mockResolvedValue({ kind: "refused", refusal: { why: "gaps" } });
+    await open(app, 1);
+    await choose(app, 2);
+    await waitFor(() => shows(app, R.gaps));
+    expect(told).not.toHaveBeenCalled();
+  });
 });
 
 // Release 8a plan, Task 8: /export writes the conversation as text to a file, from the project folder, never over one

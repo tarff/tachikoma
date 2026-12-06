@@ -470,7 +470,10 @@ describe("waitForBackground", () => {
   const ok = (stdout: string): ExecResult => ({ code: 0, signal: null, stdout, stderr: "" });
   const limits = { started: HEADLESS_LIMIT, moved: HEADLESS_LIMIT, most: MOST_TIMEOUT };
 
-  async function setup(turns: (Turn | Error)[], more: { limits?: boolean; stopWhen?: (root: string) => string } = {}) {
+  async function setup(
+    turns: (Turn | Error)[],
+    more: { limits?: boolean; stopWhen?: (root: string) => string; commandEnded?: () => void } = {},
+  ) {
     const ctx = await tempContext();
     const runs: { command: string; log: CommandLog; end: (r: ExecResult) => void; stopped: boolean }[] = [];
     const executor: Executor = {
@@ -501,6 +504,7 @@ describe("waitForBackground", () => {
     const lead = new FakeProvider("lead", turns);
     const tasks = new Tasks({
       bus, max: 8, worker: () => new FakeProvider("w", []), system: "sub", tools: [], ctx: { ...ctx, executor }, ...(more.limits ? { limits } : {}),
+      ...(more.commandEnded && { commandEnded: more.commandEnded }),
     });
     onTestFinished(() => tasks.close());
     const tools = shellTools(tasks, { shell: "PowerShell", headless: true });
@@ -537,6 +541,23 @@ describe("waitForBackground", () => {
     expect(s.lead.seen).toHaveLength(3);
     expect(s.sent(2)).toContain("Background command t1 (node build.js) ended with exit code 0:\\ndone");
     expect(s.exit(stop.signal, undefined)).toBe(0);
+  });
+
+  // Release 11 plan, step 15 (Q10 (i)(a)): a command ending in -p's wait, after the turn that started it is over, says
+  // files may have changed as it ends, before the turn its ending gets.
+  it("says files may have changed when a background command ends during the wait, after its turn", async () => {
+    const heard: string[] = [];
+    const s = await setup([started("c1", "node build.js"), reply("Started it."), reply("It printed done.")], {
+      commandEnded: () => void heard.push(`ended, ${s.lead.seen.length} requests`),
+    });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    expect(heard).toEqual([]);
+    const waited = s.wait(first, stop.signal);
+    s.runs[0]!.end(ok("done\n"));
+    expect(await waited).toBeUndefined();
+    expect(heard).toEqual(["ended, 2 requests"]);
+    expect(s.lead.seen).toHaveLength(3);
   });
 
   it("takes a turn for each of two endings", async () => {
