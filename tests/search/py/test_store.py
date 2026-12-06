@@ -256,7 +256,7 @@ class SwitchTest(Store):
             cs.load_current(self.index, WIDTH)
         for _ in range(3):
             cs.publish(self.index, self.version())
-        self.assertEqual(sorted(os.listdir(os.path.join(other, whole))), sorted(cs.FINISHED + (cs.JOURNAL,)))
+        self.assertEqual(sorted(os.listdir(os.path.join(other, whole))), sorted(cs.FINISHED))
         self.assertEqual(self.version_in(other, whole).shape, (3, WIDTH))
 
     @unittest.skipUnless(os.name == "nt", "only Windows refuses to delete a file that is open")
@@ -313,10 +313,29 @@ class JournalTest(Store):
 
     def test_a_vector_that_is_not_a_finite_number_gives_nothing(self):
         journal = self.journal(2)
-        journal.add(kw.piece(2)[0], [float("nan")] * WIDTH)
+        journal.file.write(cs._record(kw.piece(2)[0], [float("nan")] * WIDTH))  # as damage would leave it
         journal.add(*kw.piece(3))
         journal.close()
         self.assertEqual(cs.saved_work(self.index, None, WIDTH), {})
+
+    def test_add_refuses_a_vector_that_is_not_a_finite_number_and_the_journal_stays_whole(self):
+        journal = self.journal(2)
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                journal.add(kw.piece(2)[0], [0.0, bad, 0.0, 0.0])
+        journal.add(*kw.piece(2))
+        journal.close()
+        self.assert_every_vector(cs.saved_work(self.index, None, WIDTH), journal.name)
+
+    def test_finish_refuses_vectors_that_are_not_finite_numbers_and_leaves_the_version_unfinished(self):
+        journal = self.journal(3)
+        vectors = np.array([kw.piece(i)[1] for i in range(3)], dtype=np.float32)
+        vectors[2, 1] = np.inf
+        with self.assertRaises(ValueError):
+            journal.finish(vectors, [kw.part(i) for i in range(3)])
+        journal.close()
+        self.assertEqual(os.listdir(os.path.join(self.index, journal.name)), [cs.JOURNAL])
+        self.assert_every_vector(cs.saved_work(self.index, None, WIDTH), journal.name)
 
     def test_a_journal_of_another_width_gives_nothing(self):
         self.journal(3).close()
@@ -359,6 +378,47 @@ class PublishTest(Store):
         self.assertEqual(sorted(os.listdir(self.index)), [name])  # no CURRENT, no note, no leftover .tmp
         self.assertIsNone(cs.load_current(self.index, WIDTH))
         self.assert_every_vector(cs.saved_work(self.index, None, WIDTH), name)
+
+    def test_a_replace_failing_another_way_fails_the_publish_and_leaves_no_temporary_file(self):
+        name = self.version()
+
+        def fail(source, target):
+            raise OSError(5, "input/output error", target)
+
+        self.patch("_replace", fail)
+        with self.assertRaises(cs.PublishFailed):
+            cs.publish(self.index, name)
+        self.assertEqual(sorted(os.listdir(self.index)), [name])  # no CURRENT, no note, no leftover .tmp
+        self.assert_every_vector(cs.saved_work(self.index, None, WIDTH), name)
+
+    def test_a_finished_version_holds_only_its_four_files(self):
+        name = self.version()
+        self.assertEqual(sorted(os.listdir(os.path.join(self.index, name))), sorted(cs.FINISHED))
+
+    def test_killed_between_the_marker_and_the_journal_delete_it_still_reads_as_finished(self):
+        name = self.version()
+        other = cs.start(self.index, kw.ENCODER, False, WIDTH)
+        other.add(*kw.piece(7))  # a journal holding something else: it must not be read
+        other.close()
+        shutil.copyfile(os.path.join(self.index, other.name, cs.JOURNAL), os.path.join(self.index, name, cs.JOURNAL))
+        shutil.rmtree(os.path.join(self.index, other.name))
+        self.assert_every_vector(cs.saved_work(self.index, None, WIDTH), name)
+        cs.publish(self.index, name)
+        self.assertEqual(cs.load_current(self.index, WIDTH)[2].shape, (3, WIDTH))
+
+    def test_the_version_before_is_the_one_recorded_at_publish_even_with_a_leftover_between(self):
+        first = self.version()
+        cs.publish(self.index, first)
+        second = self.version()
+        cs.publish(self.index, second)
+        # A finished version never published, whose delete was refused, named between the two
+        number = f"{int(first[4:12] + first[13:25]) + 1:020d}"
+        between = f"gen-{number[:8]}T{number[8:]}Z"
+        self.assertTrue(first < between < second)
+        os.rename(os.path.join(self.index, self.version()), os.path.join(self.index, between))
+        work = cs.saved_work(self.index, second, WIDTH)
+        self.assertEqual(list(work), [between])  # the real version before, `first`, is not offered
+        self.assert_every_vector(work, between)
 
     def test_a_replace_refused_for_a_moment_is_retried(self):
         name = self.version()
@@ -496,6 +556,37 @@ class ChecksTest(Store):
             cs.load_current(self.index, WIDTH)
         self.assertGreaterEqual(self.clock.t, cs.CURRENT_LIMIT)
         self.assertLess(self.clock.t, cs.CURRENT_LIMIT + 2 * cs.CURRENT_RETRY)
+
+    def test_a_file_that_cannot_be_opened_is_reported_as_unreadable_not_as_missing(self):
+        cs.publish(self.index, self.version())
+        real = cs._read
+
+        def refuse_record(folder, name):
+            if name == cs.RECORD:
+                raise PermissionError(13, "refused", name)
+            return real(folder, name)
+
+        self.patch("_read", refuse_record)
+        with self.assertRaises(cs.Damaged) as raised:
+            cs.load_current(self.index, WIDTH)
+        self.assertIn("could not be read", str(raised.exception))
+        self.assertNotIn("not there", str(raised.exception))
+
+    def test_a_folder_named_current_reads_as_damaged(self):
+        cs.publish(self.index, self.version())
+        os.remove(os.path.join(self.index, cs.CURRENT))
+        os.mkdir(os.path.join(self.index, cs.CURRENT))
+        with self.assertRaises(cs.Damaged):
+            cs.load_current(self.index, WIDTH)
+        os.remove(os.path.join(self.index, cs.NOTE))
+        self.assertIsNone(cs.load_current(self.index, WIDTH))  # not published: no index yet
+
+    def test_current_that_is_a_folder_as_posix_reports_it_is_damaged_at_once(self):
+        cs.publish(self.index, self.version())
+        self.patch("_open_current", refused(None, IsADirectoryError))
+        with self.assertRaises(cs.Damaged):
+            cs.load_current(self.index, WIDTH)
+        self.assertEqual(self.clock.t, 0)
 
     def test_with_nothing_published_it_is_no_index_yet_at_once(self):
         cs.start(self.index, kw.ENCODER, False, WIDTH).close()

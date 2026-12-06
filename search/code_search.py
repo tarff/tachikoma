@@ -164,8 +164,9 @@ def rank(vectors, parts, q, k):
 #
 # In a project's index folder, CURRENT holds the name of the version that is searched, and the note PUBLISHED says an
 # index has been published (plan 2b items 15 and 30). Each version is a folder named as Motoko names one. While it is
-# built it holds only its journal; a finished version also holds its record, its vectors and its list of pieces, and
-# its completion marker, written last.
+# built it holds only its journal; a finished version holds its record, its vectors, its list of pieces and its
+# completion marker, written last, and the journal is then deleted. A published version also names, in PREVIOUS, the
+# version CURRENT named before it, written by publish() before its switch.
 CURRENT = "CURRENT"
 NOTE = "PUBLISHED"
 JOURNAL = "journal"
@@ -174,6 +175,7 @@ VECTORS = "vectors.npy"
 PARTS = "parts.json"
 MARKER = "done"
 FINISHED = (RECORD, VECTORS, PARTS, MARKER)
+PREVIOUS = "previous"
 # The exact form of a version's name: "gen-" and the UTC time as Motoko writes it, "%Y%m%dT%H%M%S%fZ"
 # (Motoko tools/code_search.py:206), in ASCII digits. Nothing else is ever used as a path.
 VERSION = re.compile(r"gen-[0-9]{8}T[0-9]{12}Z")
@@ -202,7 +204,8 @@ class PublishFailed(Exception):
 
 
 class _Gone(Exception):
-    """The version CURRENT named, or one of its files, is not there: deleted since CURRENT was read."""
+    """The version CURRENT named, or one of its files, is not there or was refused: deleted, or being deleted (Windows
+    refuses a file while it is deleted), since CURRENT was read. Its text says which."""
 
 
 def try_lock(path):
@@ -280,16 +283,20 @@ class Journal:
         self.file.flush()
 
     def add(self, key, vector):
-        if not KEY.fullmatch(key) or np.shape(vector) != (self.width,):
-            raise ValueError(f"a key of 64 hex digits and a vector of {self.width} numbers are needed")
+        """Refuses a vector that is not finite numbers: readers would drop the whole journal for it."""
+        if not KEY.fullmatch(key) or np.shape(vector) != (self.width,) or not np.isfinite(vector).all():
+            raise ValueError(f"a key of 64 hex digits and a vector of {self.width} finite numbers are needed")
         self.file.write(_record(key, vector))
         self.file.flush()
 
     def finish(self, vectors, parts):
-        """Makes this a finished version: the record, the vectors as float32 (one row per piece), the list of pieces,
-        and the completion marker last. Publishing it is publish()'s."""
-        self.close()
+        """Makes this a finished version: the record, the vectors as float32 (one row per piece, finite numbers, or
+        nothing is written), the list of pieces, and the completion marker last; then the journal is deleted, as
+        nothing reads it once the marker is there. Publishing it is publish()'s."""
         vectors = np.asarray(vectors, dtype=np.float32).reshape(len(parts), self.width)
+        if not np.isfinite(vectors).all():
+            raise ValueError("vectors that are not finite numbers are never written")
+        self.close()
         for name, data in ((RECORD, json.dumps(self.record).encode("utf-8")), (VECTORS, None),
                            (PARTS, json.dumps(parts).encode("utf-8")), (MARKER, b"")):
             with open(os.path.join(self.folder, name), "xb") as f:
@@ -297,6 +304,10 @@ class Journal:
                     np.save(f, vectors, allow_pickle=False)
                 else:
                     f.write(data)
+        try:
+            os.remove(os.path.join(self.folder, JOURNAL))
+        except OSError:
+            pass  # one left behind (a kill here too) is never read: the marker comes first
 
     def close(self):
         self.file.close()
@@ -359,21 +370,23 @@ def _load_finished(index, name, width):
     try:
         entry = _listing(index).get(name)
         if entry is None:
-            raise _Gone
+            raise _Gone("is not there")
         if not _real_folder(entry):
             raise Damaged(f"{name} is not a plain folder")
         files = _listing(entry.path)
         for file in FINISHED:
             if file not in files:
-                raise _Gone
+                raise _Gone("is not there")
             if not _plain_file(files[file]):
                 raise Damaged(f"{name}/{file} is not a plain file")
         record = _checked_record(json.loads(_read(entry.path, RECORD)))
         with open(os.path.join(entry.path, VECTORS), "rb") as f:
             vectors = np.load(f, allow_pickle=False)
         parts = json.loads(_read(entry.path, PARTS))
-    except (FileNotFoundError, PermissionError) as err:
-        raise _Gone from err
+    except FileNotFoundError as err:
+        raise _Gone("is not there") from err
+    except PermissionError as err:
+        raise _Gone(f"could not be read: {err}") from err
     except (Damaged, _Gone):
         raise
     except Exception as err:  # anything else in reading or parsing them: the files are damaged
@@ -425,6 +438,10 @@ def read_current(index):
             elif _now() >= deadline:
                 raise Damaged("CURRENT could not be read") from err
             _sleep(CURRENT_RETRY)
+        except OSError as err:  # a folder named CURRENT, for one
+            if not _noted(index):
+                return None
+            raise Damaged(f"CURRENT could not be read: {err}") from err
     if VERSION.fullmatch(name) and (_noted(index) or _finished(index, name)):
         return name
     if _noted(index):
@@ -442,11 +459,11 @@ def load_current(index, width):
         if name is None:
             return None
         if name == tried:
-            raise Damaged(f"CURRENT names {name}, which is not there")
+            raise Damaged(f"CURRENT names {name}, which {why}")
         try:
             return (name, *_load_finished(index, name, width))
-        except _Gone:
-            tried = name
+        except _Gone as gone:
+            tried, why = name, gone
 
 
 def saved_work(index, current, width):
@@ -455,10 +472,7 @@ def saved_work(index, current, width):
     (design, "A yes is for one encoder"). Only real folders of the exact name form are looked at; one that is damaged,
     or whose files are links, gives nothing."""
     names = sorted(n for n, entry in _listing(index).items() if VERSION.fullmatch(n) and _real_folder(entry))
-    # Names are the times builds started, and builds take turns under the build lock, so the version published before
-    # the current one is the newest finished one older than it. A finished version that was never published and whose
-    # delete was refused can sit between the two and be taken for it; that only changes which old vectors are offered.
-    before = max((n for n in names if current is not None and n < current and _finished(index, n)), default=None)
+    before = _previous(index, current)
     work = {}
     for name in names:
         if name not in (current, before):
@@ -466,6 +480,22 @@ def saved_work(index, current, width):
             if found is not None:
                 work[name] = found
     return work
+
+
+def _previous(index, current):
+    """The version published before `current`, as publish() recorded it in current's folder; None when there is none
+    or it cannot be read."""
+    if current is None:
+        return None
+    try:
+        entry = _listing(index).get(current)
+        file = entry is not None and _real_folder(entry) and _listing(entry.path).get(PREVIOUS)
+        if not (file and _plain_file(file)):
+            return None
+        name = _read(entry.path, PREVIOUS).decode("utf-8", "replace")
+    except OSError:
+        return None
+    return name if VERSION.fullmatch(name) else None
 
 
 def _work(index, name, width):
@@ -487,30 +517,37 @@ def _write_note(index):
 
 
 def _switch(index, name):
-    """CURRENT replaced in one step, retried for CURRENT_LIMIT; past it, PublishFailed."""
+    """CURRENT replaced in one step, a refusal retried for CURRENT_LIMIT. Past it, or on any other failure,
+    PublishFailed, and the temporary file is removed."""
     tmp = os.path.join(index, f"{CURRENT}.{name}.tmp")
-    with open(tmp, "wb") as f:
-        f.write(name.encode("utf-8"))
-    deadline = _now() + CURRENT_LIMIT
-    while True:
+    try:
+        with open(tmp, "wb") as f:
+            f.write(name.encode("utf-8"))
+        deadline = _now() + CURRENT_LIMIT
+        while True:
+            try:
+                _replace(tmp, os.path.join(index, CURRENT))
+                return
+            except PermissionError as err:
+                if _now() >= deadline:
+                    raise PublishFailed("CURRENT could not be replaced in time") from err
+                _sleep(CURRENT_RETRY)
+    except BaseException as err:
         try:
-            _replace(tmp, os.path.join(index, CURRENT))
-            return
-        except PermissionError as err:
-            if _now() >= deadline:
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-                raise PublishFailed("CURRENT could not be replaced in time") from err
-            _sleep(CURRENT_RETRY)
+            os.remove(tmp)
+        except OSError:
+            pass
+        if isinstance(err, OSError):
+            raise PublishFailed(f"CURRENT could not be replaced: {err}") from err
+        raise
 
 
 def publish(index, name):
     """Switches CURRENT to the finished version `name`, with the build lock held (design, "The index"; plan 2b item
     30). First the note, if CURRENT already names a finished version without one, so no switch after the first is ever
-    made without it; then the switch, past whose limit PublishFailed leaves the version as saved work; then the note,
-    on a first publish; then the clean-up."""
+    made without it; then, in the version's own folder, the name of the version before it (PREVIOUS); then the switch,
+    whose failure (PublishFailed) leaves the version as saved work; then the note, on a first publish; then the
+    clean-up, which keeps the two."""
     noted = _noted(index)
     try:
         before = read_current(index)
@@ -519,6 +556,9 @@ def publish(index, name):
     if before is not None and not noted:
         _write_note(index)
         noted = True
+    if before is not None:
+        with open(os.path.join(index, name, PREVIOUS), "wb") as f:
+            f.write(before.encode("utf-8"))
     _switch(index, name)
     if not noted:
         _write_note(index)
