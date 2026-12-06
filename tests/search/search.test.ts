@@ -819,14 +819,13 @@ describe("what the process reports", () => {
     expect(SEARCH_WORDS.notLoaded("")).not.toContain("()");
   });
 
-  it("while set up again over an existing index, says the index cannot be searched until that is done", async () => {
-    const s = setup();
-    publishVersion(s.index);
+  // Search set up again after the launch found the model could not be loaded, its install held until `g` opens or
+  // the service closes.
+  async function reinstalling(s: Setup) {
     const g = gate();
     const m = service(s, { status: (f) => (f === m.fakes[0]
       ? status({ model: { state: "could not be loaded", why: "a file was damaged" } })
       : status()) }, { install: async (o) => {
-      // Held until the test lets go, or the service closes.
       await Promise.race([g.opened, new Promise((resolve) => o.signal?.addEventListener("abort", resolve))]);
       return o.signal?.aborted ? { is: "stopped" } : { is: "ready", ready: installReady(s) };
     } });
@@ -835,10 +834,59 @@ describe("what the process reports", () => {
     expect(isInstalled(searchPaths(s.data))).toBe(null);
     expect(m.search.approve()).toBe("started");
     await until(() => last(m).is === "installing", "the install");
+    return { m, g };
+  }
+
+  it("while set up again over an existing index, says the index cannot be searched until that is done", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    const { m, g } = await reinstalling(s);
     expect(await m.search.ask("where?")).toEqual({ is: "setting up again" });
     g.open();
     await m.search.settle();
     expect(await m.search.ask("where?")).toEqual(FOUND);
+  });
+
+  it("says the same over an index that cannot be read or is another encoder's (the user's choice)", async () => {
+    for (const kind of ["unreadable", "another encoder"]) {
+      const s = setup();
+      const v = publishVersion(s.index);
+      const { m } = await reinstalling(s);
+      // Published meanwhile, as another window or a damaged disk would leave it.
+      if (kind === "unreadable") writeFileSync(path.join(s.index, v, "record.json"), "not a record");
+      else publishVersion(s.index, "bfloat16", OLDER);
+      expect(await m.search.ask("where?"), kind).toEqual({ is: "setting up again" });
+      await m.search.close();
+    }
+  });
+
+  it("ends a question's read of the index at once when the turn is cancelled", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    const { m } = await reinstalling(s);
+    const before = new AbortController();
+    before.abort();
+    expect(await m.search.ask("where?", before.signal)).toEqual({ is: "cancelled" });
+    const during = new AbortController();
+    const asked = m.search.ask("where?", during.signal);
+    during.abort();
+    expect(await asked).toEqual({ is: "cancelled" });
+  });
+
+  it("keeps the one row and its reason when stopping the process whose model was lost fails", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    const m = service(s, {
+      status: () => status({ model: { state: "could not be loaded", why: "a file was damaged" } }),
+      stop: (f) => (f.stops === 1 ? Promise.reject(new Error("the stop broke")) : undefined), // the close's stops
+    });
+    await m.search.start();
+    await m.search.settle();
+    await until(() => m.fakes[0]?.stops === 1, "the stop");
+    await pause(20); // the failed stop's own handling
+    const reason = SEARCH_WORDS.notLoaded("a file was damaged");
+    expect(last(m)).toEqual(offWith(reason));
+    expect(m.errors.map((e) => [e.kind, e.message])).toEqual([["search", reason]]);
   });
 
   it("goes off the same way when a search finds the model cannot be loaded", async () => {

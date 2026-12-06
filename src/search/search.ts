@@ -93,6 +93,15 @@ const wait = (ms: number, signal: AbortSignal) =>
     signal.addEventListener("abort", done, { once: true });
   });
 
+// What `work` gives, or null at once when the signal fires or had fired (then `work` is not begun).
+const unlessCut = <T>(work: () => Promise<T>, signal?: AbortSignal) =>
+  new Promise<T | null>((resolve, reject) => {
+    if (signal?.aborted) return resolve(null);
+    const cut = () => resolve(null);
+    signal?.addEventListener("abort", cut, { once: true });
+    work().then(resolve, reject).finally(() => signal?.removeEventListener("abort", cut));
+  });
+
 // The project's real path, which the writer names the index's titles and project file by (release 11 step 6).
 function realPath(root: string): string {
   try {
@@ -201,12 +210,14 @@ export class Search {
   async ask(question: string, signal?: AbortSignal): Promise<Searched> {
     if (!this.offered()) return { is: "withheld" };
     const proc = this.#proc;
-    // Before the process is started, during an install: nothing can be searched yet. An index that is there is being
-    // set up again, after the model could not be loaded (the step 13 review, the user's choice).
+    // Before the process is started, during an install: nothing can be searched yet. Any index that is there, whether
+    // it matches, cannot be read or is another encoder's, is being set up again, after the model could not be loaded;
+    // the turn's cancel ends the read (the step 13 reviews, the user's choices).
     if (!proc) {
       if (this.#rebuilding) return { is: "rebuilding" };
-      const { record } = await published(this.#index, isInstalled(this.#paths));
-      return record.state === "matches" ? { is: "setting up again" } : { is: "no index" };
+      const read = await unlessCut(() => published(this.#index, isInstalled(this.#paths)), signal);
+      if (!read) return { is: "cancelled" };
+      return read.record.state === "nothing" ? { is: "no index" } : { is: "setting up again" };
     }
     const r = await proc.ask(question, signal);
     switch (r.is) {
@@ -441,8 +452,9 @@ export class Search {
     } catch {
       // the ready file could not be removed: the next install checks it as it does any
     }
+    // A stop that fails leaves the one row and its reason as they are (the step 13 review, the user's choice).
     const proc = this.#proc;
-    if (proc) this.#track(proc.stop());
+    if (proc) this.#track(proc.stop().catch(() => {}));
   }
 
   // A process that would not start, or start again (the design, "The process dies mid-session"); the reason.
