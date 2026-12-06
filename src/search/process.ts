@@ -239,7 +239,10 @@ export class SearchProcess {
   // more and sends a kill without waiting for the exit (node_modules/@modelcontextprotocol/client/dist/stdio.mjs,
   // close()); a child whose exit has still not been seen is then killed with everything it started (killTree). It
   // returns once the child's exit has been seen and its marks let go, so through the build lock the writer has stopped.
-  // It does not promise the refresh finished. A later call starts the process again.
+  // On Windows the child whose exit is seen is the environment's python.exe launcher, and the interpreter it started
+  // ends just after it (release 11 step 11's report). Letting the marks go then is safe: Windows refuses the
+  // clean-up's rename while the interpreter has files open, and the build lock is had by another only once the
+  // interpreter has ended. It does not promise the refresh finished. A later call starts the process again.
   stop(): Promise<void> {
     this.stopping ??= this.halt().finally(() => (this.stopping = undefined));
     return this.stopping;

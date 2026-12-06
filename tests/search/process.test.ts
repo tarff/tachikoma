@@ -1,10 +1,12 @@
 import type { ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { Client } from "@modelcontextprotocol/client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { API_KEYS } from "../../src/exec/env.js";
 import type { Program } from "../../src/memory/install.js";
 import { running } from "../../src/exec/local.js";
+import { MAX_TIMER_MS } from "../../src/hooks/config.js";
 import { envPython, type Ready } from "../../src/search/install.js";
 import { ENCODER, searchPaths } from "../../src/search/paths.js";
 import { type Progress, type Refreshed, SearchProcess } from "../../src/search/process.js";
@@ -52,6 +54,7 @@ const alive = (pid: number) => {
 const made: SearchProcess[] = [];
 afterEach(async () => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   await Promise.all(made.splice(0).map((p) => p.stop()));
 });
 
@@ -358,27 +361,38 @@ describe("the window's search process, against the stand-in", () => {
     const child = childOf(pid)!;
     // The library's own signals do not end it here, as SIGTERM ignored and a SIGKILL not yet seen do elsewhere than
     // Windows (where its SIGTERM would end it at once).
+    const kill = child.kill.bind(child);
     child.kill = () => true;
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const stopping = watch(p.stop());
-    await vi.advanceTimersByTimeAsync(LIBRARY_CLOSE + 1);
-    await until(() => killed.length === 1, "stop to end the child itself");
-    expect(killed[0]).toBe(child);
-    await pause(100); // test-only: a moment in which a stop that did not wait for the exit would have returned
-    expect(stopping.settled).toBe(false);
-    expect(alive(pid)).toBe(true);
-    expect(holders(s)).toHaveLength(2); // the marks are held while the child runs
-    vi.useRealTimers();
-    process.kill(pid, "SIGKILL");
-    await until(() => stopping.settled, "stop to return");
-    expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
-    expect(holders(s)).toEqual([]);
+    try {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const stopping = watch(p.stop());
+      await vi.advanceTimersByTimeAsync(LIBRARY_CLOSE + 1);
+      await until(() => killed.length === 1, "stop to end the child itself");
+      expect(killed[0]).toBe(child);
+      await pause(100); // test-only: a moment in which a stop that did not wait for the exit would have returned
+      expect(stopping.settled).toBe(false);
+      expect(alive(pid)).toBe(true);
+      expect(holders(s)).toHaveLength(2); // the marks are held while the child runs
+      vi.useRealTimers();
+      process.kill(pid, "SIGKILL");
+      await until(() => stopping.settled, "stop to return");
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+      expect(holders(s)).toEqual([]);
+    } finally {
+      // However the test ends, the stand-in, which nothing else would end, is ended here, so afterEach's stop returns
+      // and no process outlives the run.
+      vi.useRealTimers();
+      child.kill = kill;
+      if (alive(pid)) process.kill(pid, "SIGKILL");
+    }
   });
 
   it("passes its own limit on the start, a search and a refresh: none ends at the library's 60 seconds", async () => {
     const s = setup();
     const { p } = standin(s);
     settle(s, { holdStart: true, hold: ["search_code", "refresh"] });
+    const connects = vi.spyOn(Client.prototype, "connect");
+    const toolCalls = vi.spyOn(Client.prototype, "callTool");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 
     const asking = watch(p.ask("x"));
@@ -404,6 +418,10 @@ describe("the window's search process, against the stand-in", () => {
     await until(() => refreshing.settled, "the refresh's answer");
     expect(refreshing.value).toMatchObject({ is: "published" });
     expect(records(s).some((e) => e.cancelled !== undefined)).toBe(false);
+    // The limit passed is the longest Node's timer allows (Q7 (a)), on the start and on each call.
+    expect(connects.mock.calls.map((c) => c[1])).toEqual([{ timeout: MAX_TIMER_MS }]);
+    expect(toolCalls.mock.calls.map((c) => c[0].name)).toEqual(["search_code", "refresh"]);
+    for (const c of toolCalls.mock.calls) expect(c[1]).toMatchObject({ timeout: MAX_TIMER_MS });
   });
 });
 
@@ -488,7 +506,7 @@ describe.skipIf(!python && !process.env.TACHI_TEST_SEARCH_REQUIRED)("the window'
     expect(first.value).toMatchObject({ is: "published" });
   });
 
-  it("stops a real server paused mid-build; another's refresh is busy until it has exited, and then goes through",
+  it("stops a real server paused mid-build; another's refresh is busy until its interpreter has let go of the lock",
     async () => {
       const s = setup();
       const files = write(s, 3);
@@ -496,22 +514,25 @@ describe.skipIf(!python && !process.env.TACHI_TEST_SEARCH_REQUIRED)("the window'
       writeFileSync(path.join(a.control, "hold"), "");
       const first = watch(a.p.refresh({ root: s.project, files, seen: null, whole: true }));
       await until(() => existsSync(path.join(a.control, "at")), "the first server's pause between two pieces");
-      const [writer] = runningNow();
+      // The first server's process as Node sees it: on Windows the environment's python.exe launcher, whose child is
+      // the interpreter that holds the lock and ends just after it (release 11 step 11's report). The lock is the
+      // proof the interpreter has stopped: the second server gets it only once the interpreter has let it go.
+      const [launcher] = runningNow();
       const b = real(s);
       const stopping = watch(a.p.stop());
-      const tries: { got: Refreshed; writerAlive: boolean; stopped: boolean }[] = [];
+      const tries: { got: Refreshed; launcherAlive: boolean; stopped: boolean }[] = [];
       for (;;) {
         const got = await b.p.refresh({ root: s.project, files, seen: null, whole: true });
-        tries.push({ got, writerAlive: alive(writer!.pid!), stopped: stopping.settled });
+        tries.push({ got, launcherAlive: alive(launcher!.pid!), stopped: stopping.settled });
         if (got.is !== "busy") break;
         await pause(RETRY);
       }
       expect(tries[0]!.got).toEqual({ is: "busy" });
       const last = tries.at(-1)!;
       expect(last.got).toMatchObject({ is: "published" });
-      expect(last.writerAlive).toBe(false); // the lock was had only once the first writer had stopped
+      expect(last.launcherAlive).toBe(false); // the lock was had only once the first server's process had ended
       await until(() => stopping.settled, "the first server's stop");
-      expect(writer!.exitCode !== null || writer!.signalCode !== null).toBe(true);
+      expect(launcher!.exitCode !== null || launcher!.signalCode !== null).toBe(true);
       await until(() => first.settled, "the first refresh's end");
       expect(first.value).toMatchObject({ is: "not known", ours: true });
     });
