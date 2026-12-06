@@ -520,6 +520,44 @@ class RefreshAndPrecisionTest(Search):
         self.assertEqual(asyncio.run(scenario()), ([True, True], 0))
         self.assertEqual(sent, [])
 
+    def test_close_with_a_caller_at_the_head_of_the_queue_leaves_no_one_waiting(self):
+        for case in ("holding the turn", "woken for the turn, not yet running"):
+            with self.subTest(case):
+                turns, told = cs.Turns(), []
+                self.addCleanup(turns.close)
+
+                def caller():
+                    try:
+                        with turns:
+                            told.append("turn")
+                    except cs.Closed:
+                        told.append("closed")
+
+                turns.acquire()
+                head = threading.Thread(target=caller, daemon=True)  # a daemon, so a failed run hangs nothing
+                head.start()
+                fs.wait_until(lambda: turns.waiting() == 1, "the caller to be queued")
+                if case == "holding the turn":
+                    turns.close()  # this thread is at the head: it holds the turn
+                    head.join(fs.PATIENCE)
+                    self.assertEqual(turns.waiting(), 0)
+                    turns.release()
+                else:
+                    with turns._changed:  # the turn's own lock: the woken caller cannot run until it is let go
+                        turns.release()  # the caller is now at the head, woken for its turn
+                        turns.close()
+                        self.assertEqual(turns.waiting(), 1)  # woken, but still waiting until it runs
+                    head.join(fs.PATIENCE)
+                self.assertFalse(head.is_alive())
+                self.assertEqual(told, ["closed"])
+                self.assertEqual(turns.waiting(), 0)
+                later = threading.Thread(target=caller, daemon=True)
+                later.start()
+                later.join(fs.PATIENCE)
+                self.assertFalse(later.is_alive())  # told at once, no hang
+                self.assertEqual(told, ["closed", "closed"])
+                self.assertEqual(turns.waiting(), 0)
+
     def test_close_stops_a_running_build_before_its_next_piece_and_waits_for_it(self):
         self.write_many(3)
         searcher = self.searcher()
@@ -573,6 +611,16 @@ class ServerTest(Build):
 
     def paused(self, control):
         fs.wait_until(lambda: os.path.exists(os.path.join(control, "at")), "the pause between two pieces")
+
+    def paused_at(self, control, piece):
+        """Waits until the build is held just after writing that piece's record."""
+        def at():
+            try:
+                with open(os.path.join(control, "at"), encoding="utf-8") as f:
+                    return f.read() == str(piece)
+            except FileNotFoundError:
+                return False
+        fs.wait_until(at, f"the pause after piece {piece}")
 
     def refresh(self, wire, seen=None, files=None):
         files = self.files() if files is None else files
@@ -629,14 +677,29 @@ class ServerTest(Build):
         self.assertTrue(all(json.loads(p["message"])["seconds"] >= 0 for p in progress))
 
     def test_progress_comes_in_order_before_the_answer_when_each_write_takes_its_time(self):
+        # Covers writes still going once the build has ended; the next test covers writes while it runs.
         self.write_many(3)
         wire, _ = self.server(slow_reports=True)
         refreshing = self.refresh(wire)
         self.assertEqual(wire.outcome(refreshing)["outcome"], "published")
-        try:
-            wire.wait_for_progress(refreshing, 3)  # any that come after the answer, so the order shows it
-        except AssertionError:
-            pass  # one written after the answer can be lost: the order below shows what came
+        # Everything is read in the order it was written, so by the answer every report before it has been read.
+        order = [entry for entry in wire.order() if entry[1] == refreshing]
+        self.assertEqual(order, [("progress", refreshing)] * 3 + [("answer", refreshing)])
+        self.assertEqual([p["progress"] for p in wire.progress(refreshing)], [1, 2, 3])
+
+    def test_progress_written_while_the_build_runs_comes_in_order_before_the_answer(self):
+        self.write_many(3)
+        wire, control = self.server(yielding_reports=True)
+        self.hold(control)
+        refreshing = self.refresh(wire)
+        for piece in (1, 2):
+            self.paused_at(control, piece)  # piece's record is written; its report is handed over once it goes on
+            os.remove(os.path.join(control, "at"))
+            self.paused_at(control, piece + 1)
+            wire.wait_for_progress(refreshing, piece)  # written while the build still runs, held at the next piece
+            self.assertNotIn(("answer", refreshing), wire.order())
+        self.go(control)
+        self.assertEqual(wire.outcome(refreshing)["outcome"], "published")
         order = [entry for entry in wire.order() if entry[1] == refreshing]
         self.assertEqual(order, [("progress", refreshing)] * 3 + [("answer", refreshing)])
         self.assertEqual([p["progress"] for p in wire.progress(refreshing)], [1, 2, 3])

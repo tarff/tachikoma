@@ -822,17 +822,21 @@ class Turns:
 
     def __init__(self):
         self._changed = threading.Condition()
-        self._given = self._serving = 0
+        self._given = self._serving = 0  # tickets given out, and turns ended; once closed, no turn is served
+        self._waiting = 0
         self._closed = False
 
     def acquire(self):
         with self._changed:
             ticket = self._given
             self._given += 1
-            while ticket != self._serving and not self._closed:
-                self._changed.wait()
+            self._waiting += 1
+            try:
+                while ticket != self._serving and not self._closed:
+                    self._changed.wait()
+            finally:
+                self._waiting -= 1
             if self._closed:
-                self._given -= 1  # its ticket is given back: no turn is served once closed, so none is skipped
                 raise Closed()
 
     def close(self):
@@ -841,9 +845,10 @@ class Turns:
             self._changed.notify_all()
 
     def waiting(self):
-        """How many callers are waiting for a turn, not counting the one that has it."""
+        """How many callers are waiting for a turn, not counting the one that has it: each counts until it has its
+        turn or is told the turns are closed."""
         with self._changed:
-            return max(0, self._given - self._serving - 1)
+            return self._waiting
 
     def release(self):
         with self._changed:

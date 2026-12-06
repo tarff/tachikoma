@@ -13,6 +13,7 @@ The settings file is JSON:
   reason;
 - slow_reports: progress writes take their time, as a write to a busy pipe can: every report but a build's last waits
   until the build has come back to the server's loop, then yields once more before it is written;
+- yielding_reports: every progress write yields once before it is written, and waits for nothing else;
 - stuck_reports: a progress write never ends.
 While <control>/hold exists, each piece's record, once written, makes <control>/at and waits until it is removed: the
 pause point between two pieces, where the build holds the lock but not the model. When main() returns, however it
@@ -189,16 +190,17 @@ def serve(settings, index, lock, folder):
                 time.sleep(POLL)
 
     cs.Journal.add = pause
-    if settings.get("slow_reports") or settings.get("stuck_reports"):
-        _slow_reports(settings.get("stuck_reports", False))
+    for kind in ("slow_reports", "yielding_reports", "stuck_reports"):
+        if settings.get(kind):
+            _slow_reports(kind)
     try:
         cs.main([index, lock, folder])
     finally:
         open(os.path.join(control, "exited"), "w").close()
 
 
-def _slow_reports(stuck):
-    """Puts the slow (or stuck) progress writes of the settings above in place of MCP's own."""
+def _slow_reports(kind):
+    """Puts the slow, yielding or stuck progress writes of the settings above in place of MCP's own."""
     import anyio
     import anyio.lowlevel
     import anyio.to_thread
@@ -216,10 +218,11 @@ def _slow_reports(stuck):
             built[-1].set()
 
     async def slow(ctx, progress, total=None, message=None):
-        if stuck:
+        if kind == "stuck_reports":
             await anyio.sleep_forever()
-        if progress < total:
+        if kind == "slow_reports" and progress < total:
             await built[-1].wait()
+        if kind == "yielding_reports" or progress < total:
             await anyio.lowlevel.checkpoint()
         await report(ctx, progress, total, message)
 
