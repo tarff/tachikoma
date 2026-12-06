@@ -719,12 +719,11 @@ def cpu_threads():
 
 def _below_normal():
     """This process at below-normal priority. Returns None, or, when the system refuses, why: the build then carries on
-    at normal priority and says so (the user's choice after step 5's review)."""
+    at normal priority, or partly lowered, and says so (the user's choice after step 5's review)."""
     try:
         if os.name == "nt":
-            _below_normal_windows()
-        else:
-            _below_normal_posix(sys.platform)
+            return _below_normal_windows()
+        return _below_normal_posix(sys.platform)
     except OSError as err:
         return f"the priority could not be lowered, so this runs at normal priority ({err})"
     return None
@@ -740,19 +739,31 @@ def _below_normal_windows():
     kernel32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_CLASS):
         raise ctypes.WinError(ctypes.get_last_error())
+    return None
 
 
 def _below_normal_posix(platform):
     """The nice value raised to BELOW_NORMAL_NICE, never lowered. On Linux it belongs to each thread, so every thread
     the process has now is lowered, and a thread started later takes it from the thread that starts it; on other
-    systems it belongs to the process."""
+    systems it belongs to the process. A refusal for one thread does not stop the others: returns None when all were
+    lowered, raises the first refusal when none was, and otherwise says how many were."""
     tasks = os.listdir("/proc/self/task") if platform.startswith("linux") else ["0"]
+    lowered, refused = 0, []
     for task in tasks:
         who = int(task)
         try:
             os.setpriority(os.PRIO_PROCESS, who, max(os.getpriority(os.PRIO_PROCESS, who), BELOW_NORMAL_NICE))
+            lowered += 1
         except ProcessLookupError:
             pass  # a thread that ended meanwhile
+        except OSError as err:
+            refused.append(err)
+    if not refused:
+        return None
+    if not lowered:
+        raise refused[0]
+    return (f"the priority was lowered for {lowered} of {lowered + len(refused)} threads; {len(refused)} still run at "
+            f"normal priority ({refused[0]})")
 
 
 def _own(found):
@@ -979,7 +990,6 @@ def build(index, lock, root, files, seen, models, whole=True, stop=None, progres
             now = seen  # a CURRENT that cannot be read is not another window's publish; this build repairs it
         if now != seen:
             return {"outcome": "moved", "current": now}
-        os.makedirs(index, exist_ok=True)
         return _build(index, root, files, models, whole, stop, progress)
     finally:
         held.close()
@@ -998,7 +1008,8 @@ def _build(index, root, files, models, whole, stop, progress):
     if record is not None and _runs_here(record["encoder"], found):
         precision, fallback = record["encoder"]["precision"], record["fallback"]
     device, carried = _where(found, precision), False
-    if precision == "bfloat16" and _fallback_waiting(index, current):
+    # A missing index folder holds no saved work; it is made only once the build is going to write.
+    if precision == "bfloat16" and os.path.isdir(index) and _fallback_waiting(index, current):
         precision, fallback, device, carried = "float32", True, "cpu", True
     if not whole:
         # Refused here, before the model is loaded, whenever the files already say so. Damaged vectors under a record
@@ -1006,6 +1017,7 @@ def _build(index, root, files, models, whole, stop, progress):
         why = _refused(current, damaged, record, precision, carried)
         if why is not None:
             return {"outcome": "not allowed", "why": why}
+    os.makedirs(index, exist_ok=True)  # only now, so a refusal leaves nothing behind; the lock is outside this folder
     texts, skipped = _texts(files)
     why = None
     while True:
@@ -1059,7 +1071,7 @@ def _attempt(index, root, texts, skipped, models, precision, device, fallback, c
     if device == "cuda" and not _hold_to_budget():  # the budget at each build's start (plan 2b item 28)
         raise NoRoom(UNDER_MARGIN)
     width = model.get_embedding_dimension()
-    old, reusable = {}, False
+    old, reusable, got = {}, False, None
     if current is not None:
         try:
             got, vectors, done = _load_finished(index, current, width)
@@ -1068,9 +1080,10 @@ def _attempt(index, root, texts, skipped, models, precision, device, fallback, c
                 reusable = True
         except (Damaged, _Gone) as err:
             damaged = err  # the repair: nothing is taken from it (design, "Checked before use")
-    if not whole and not reusable:  # damaged vectors, the one refusal _build cannot see without the model's width
-        return {"outcome": "not allowed", "why": f"the index could not be read or failed its checks ({damaged}), "
-                                                 "and a refresh here may not encode the whole project"}
+    if not whole and not reusable:
+        # Damaged vectors are the one refusal _build cannot see without the model's width. Every way here has a reason:
+        # no index (current None), damaged (the load raised) or another encoder (got is the record that was read).
+        return {"outcome": "not allowed", "why": _refused(current, damaged, got, precision, False)}
     for got, vectors in saved_work(index, current, width).values():
         if got["encoder"] == used:
             old.update(vectors)

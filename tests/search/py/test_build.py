@@ -429,10 +429,33 @@ class EncoderTest(Build):
 
     def test_with_a_whole_re_encode_forbidden_nothing_published_writes_nothing(self):
         self.write_many(1)
+        os.mkdir(self.index)
         result = self.run_build(whole=False)
         self.assertEqual(result["outcome"], "not allowed")
-        self.assertEqual(self.versions(), [])
+        self.assertEqual(os.listdir(self.index), [])
         self.assertEqual(self.fake.encoded(), [])
+
+    def test_a_refused_run_on_a_missing_index_folder_leaves_no_folder(self):
+        self.write_many(1)
+        self.assertFalse(os.path.exists(self.index))
+        self.assertEqual(self.run_build(whole=False)["outcome"], "not allowed")
+        self.assertFalse(os.path.exists(self.index))
+        self.assertEqual(os.listdir(self.locks), ["build.lock"])  # the lock is outside the index folder
+        self.assert_lock_free()
+
+    def test_a_pass_that_cannot_reuse_the_current_version_always_gives_a_real_reason(self):
+        self.write_many(1)
+        os.mkdir(self.index)
+        texts, skipped = cs._texts(self.files())
+        common = dict(index=self.index, root=self.root, texts=texts, skipped=skipped, models=self.models,
+                      device="cuda", fallback=False, whole=False, stop=None, progress=None)
+        result = cs._attempt(precision="bfloat16", current=None, damaged=None, **common)
+        self.assertEqual(result["outcome"], "not allowed")
+        self.assertIn("no index has been published", result["why"])
+        self.published()
+        result = cs._attempt(precision="float32", current=cs.read_current(self.index), damaged=None, **common)
+        self.assertIn("another encoder", result["why"])
+        self.assertNotIn("None", result["why"])
 
     def test_a_refusal_the_files_already_show_is_given_before_any_model_is_loaded(self):
         def nothing():
@@ -822,6 +845,27 @@ class CpuRuleTest(Build):
                                                                                return_value=5):
             note = cs._below_normal()
         self.assertIn("runs at normal priority", note)
+
+    def test_on_linux_a_change_refused_part_way_says_which_threads_were_lowered(self):
+        set_to = {}
+
+        def setpriority(which, who, value):
+            if who in refused:
+                raise PermissionError(1, "refused")
+            set_to[who] = value
+
+        with mock.patch.object(os, "PRIO_PROCESS", 0, create=True), \
+                mock.patch.object(os, "getpriority", lambda which, who: 0, create=True), \
+                mock.patch.object(os, "setpriority", setpriority, create=True), \
+                mock.patch.object(os, "listdir", lambda path: ["101", "102", "103"]):
+            refused = {102}
+            note = cs._below_normal_posix("linux")
+            self.assertEqual(set_to, {101: 10, 103: 10})  # the rest are still tried
+            self.assertIn("lowered for 2 of 3 threads", note)
+            self.assertIn("1 still run at normal priority", note)
+            refused = {101, 102, 103}
+            with self.assertRaises(PermissionError):  # none lowered: _below_normal's "runs at normal priority"
+                cs._below_normal_posix("linux")
 
     def test_on_linux_every_thread_is_lowered_and_elsewhere_the_process(self):
         nice = {0: 0, 101: 0, 102: 15, 103: 0}
