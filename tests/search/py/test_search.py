@@ -524,7 +524,8 @@ class RefreshAndPrecisionTest(Search):
         for case in ("holding the turn", "woken for the turn, not yet running"):
             with self.subTest(case):
                 turns, told = cs.Turns(), []
-                self.addCleanup(turns.close)
+                # closed from a daemon, so a test stuck holding the turn's lock cannot hang the cleanup either
+                self.addCleanup(lambda turns=turns: threading.Thread(target=turns.close, daemon=True).start())
 
                 def caller():
                     try:
@@ -538,15 +539,24 @@ class RefreshAndPrecisionTest(Search):
                 head.start()
                 fs.wait_until(lambda: turns.waiting() == 1, "the caller to be queued")
                 if case == "holding the turn":
-                    turns.close()  # this thread is at the head: it holds the turn
+                    turns.close()  # this thread holds the turn; the queued caller waits behind it
                     head.join(fs.PATIENCE)
                     self.assertEqual(turns.waiting(), 0)
                     turns.release()
                 else:
-                    with turns._changed:  # the turn's own lock: the woken caller cannot run until it is let go
-                        turns.release()  # the caller is now at the head, woken for its turn
-                        turns.close()
-                        self.assertEqual(turns.waiting(), 1)  # woken, but still waiting until it runs
+                    seen = []
+
+                    def held():  # in a daemon, so a Turns whose lock is not re-entrant fails this test, not hangs it
+                        with turns._changed:  # the turn's own lock: the woken caller cannot run until it is let go
+                            turns.release()  # the caller is now at the head, woken for its turn
+                            turns.close()
+                            seen.append(turns.waiting())
+
+                    holding = threading.Thread(target=held, daemon=True)
+                    holding.start()
+                    holding.join(fs.PATIENCE)
+                    self.assertFalse(holding.is_alive(), "the turn's lock is not re-entrant")
+                    self.assertEqual(seen, [1])  # woken, but still waiting until it runs
                     head.join(fs.PATIENCE)
                 self.assertFalse(head.is_alive())
                 self.assertEqual(told, ["closed"])

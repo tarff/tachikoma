@@ -845,8 +845,8 @@ class Turns:
             self._changed.notify_all()
 
     def waiting(self):
-        """How many callers are waiting for a turn, not counting the one that has it: each counts until it has its
-        turn or is told the turns are closed."""
+        """How many callers are inside acquire(), not counting the one that has the turn. A caller woken for its turn,
+        or to be told the turns are closed, still counts until its own thread runs again. A probe for the tests."""
         with self._changed:
             return self._waiting
 
