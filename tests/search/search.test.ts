@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Bus, type ErrorEvent } from "../../src/core/bus.js";
 import { answerFor, saveAnswer } from "../../src/search/asked.js";
 import { envPython, type Installed, type InstallOptions, isInstalled, type Ready } from "../../src/search/install.js";
+import { indexable } from "../../src/search/files.js";
 import { ENCODER, indexFolder, lockFolder, searchPaths } from "../../src/search/paths.js";
 import {
   type Asked,
@@ -445,9 +446,11 @@ describe("refreshing", () => {
     await m.search.start();
     await m.search.settle();
     expect(refreshes(m)).toEqual([]);
-    expect(last(m)).toMatchObject({ is: "off" });
-    const reason = (last(m) as { reason: string }).reason;
-    expect(reason.startsWith(SEARCH_WORDS.projectRefused("").slice(0, -2))).toBe(true);
+    // The whole line, with the lister's own reason for this folder (release 11 step 8).
+    const listed = await indexable(s.project);
+    expect(listed.is).toBe("refused");
+    const reason = SEARCH_WORDS.projectRefused((listed as { reason: string }).reason);
+    expect(last(m)).toEqual(offWith(reason));
     expect(m.errors.map((e) => [e.kind, e.message])).toEqual([["search", reason]]);
     expect(m.search.offered()).toBe(false);
   });
@@ -525,6 +528,32 @@ describe("refreshing", () => {
     expect(refreshes(m)).toHaveLength(1);
     expect(m.fakes).toHaveLength(1);
     expect(last(m)).toEqual(offWith(SEARCH_WORDS.notLoaded("a file was damaged")));
+  });
+
+  it("in -p says what could not be read in -p's own words, sending nothing", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    const paths = [path.join(s.project, "src"), path.join(s.project, ".gitignore")] as [string, string];
+    const m = service(s, {}, { building: false, list: async () => ({ is: "unread", paths }) });
+    await m.search.start();
+    await m.search.settle();
+    expect(refreshes(m)).toEqual([]);
+    expect(m.errors.map((e) => [e.kind, e.message])).toEqual([["search", SEARCH_WORDS.printUnread(paths)]]);
+    expect(last(m)).toEqual({ is: "ready" });
+  });
+
+  it("turns search off for the session, with one error row, when its own work throws", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    const m = service(s, {}, { list: async () => {
+      throw new Error("the lister broke");
+    } });
+    await m.search.start();
+    await m.search.settle();
+    const reason = SEARCH_WORDS.wentWrong("the lister broke");
+    expect(last(m)).toEqual(offWith(reason));
+    expect(m.errors.map((e) => [e.kind, e.message])).toEqual([["search", reason]]);
+    expect(m.search.offered()).toBe(false);
   });
 
   it("says each failed refresh in the window in one error row, and goes on serving the index", async () => {
@@ -778,6 +807,38 @@ describe("what the process reports", () => {
     expect(m.installs).toHaveLength(1);
     expect(m.fakes).toHaveLength(2);
     expect(last(m)).toEqual({ is: "ready" });
+  });
+
+  it("leaves out empty brackets when the process gives no reason the model could not be loaded", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    const m = service(s, { status: () => status({ model: { state: "could not be loaded" } }) });
+    await m.search.start();
+    await m.search.settle();
+    expect(last(m)).toEqual(offWith(SEARCH_WORDS.notLoaded("")));
+    expect(SEARCH_WORDS.notLoaded("")).not.toContain("()");
+  });
+
+  it("while set up again over an existing index, says the index cannot be searched until that is done", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    const g = gate();
+    const m = service(s, { status: (f) => (f === m.fakes[0]
+      ? status({ model: { state: "could not be loaded", why: "a file was damaged" } })
+      : status()) }, { install: async (o) => {
+      // Held until the test lets go, or the service closes.
+      await Promise.race([g.opened, new Promise((resolve) => o.signal?.addEventListener("abort", resolve))]);
+      return o.signal?.aborted ? { is: "stopped" } : { is: "ready", ready: installReady(s) };
+    } });
+    await m.search.start();
+    await m.search.settle();
+    expect(isInstalled(searchPaths(s.data))).toBe(null);
+    expect(m.search.approve()).toBe("started");
+    await until(() => last(m).is === "installing", "the install");
+    expect(await m.search.ask("where?")).toEqual({ is: "setting up again" });
+    g.open();
+    await m.search.settle();
+    expect(await m.search.ask("where?")).toEqual(FOUND);
   });
 
   it("goes off the same way when a search finds the model cannot be loaded", async () => {

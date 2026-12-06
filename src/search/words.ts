@@ -64,6 +64,9 @@ const left = (seconds: number) => {
   return m ? `about ${h} h ${m} min left` : `about ${h} h left`;
 };
 const OFF = "Search by meaning is off";
+// What a refresh in -p did not do, and why (plan Q14 (b)).
+const printNotRefreshed = (why: string) =>
+  `The index was not refreshed in this run (${why}). The next session in the window refreshes it.`;
 
 export const SEARCH_WORDS = {
   // The questions (the design, "What the user sees" and "An index from an older version"); the window adds its keys.
@@ -100,6 +103,10 @@ export const SEARCH_WORDS = {
     (copy ? " In copy mode it shows the project as it was before this session's changes are applied." : ""),
   noIndex: "No index yet: this project's first index is still being built.",
   rebuilding: "This project's index is being rebuilt and cannot be searched until that is done.",
+  // While search is set up again over an index that is there, after the model could not be loaded (plan 2b item 33;
+  // the step 13 review, the user's choice).
+  settingUpAgain:
+    "Search by meaning is being set up again; this project's index cannot be searched until that is done.",
   noMatch: "No files match: this project has no files in the index.",
   unreadable: (why: string) =>
     `This project's index could not be read (${why}); carry on without SearchCode for now.`,
@@ -121,8 +128,12 @@ export const SEARCH_WORDS = {
     `${OFF}: setting it up failed (${said}). /index, or the next launch in the window, tries again.`,
   modelHash: `${OFF}: the downloaded model did not match its expected hash. /index, or the next launch in the ` +
     "window, tries again.",
+  // With no reason given, no empty brackets (the step 13 review).
   notLoaded: (why: string) =>
-    `${OFF} for this session: the model could not be loaded (${why}). /index in the window sets it up again.`,
+    `${OFF} for this session: the model could not be loaded${why ? ` (${why})` : ""}. /index in the window sets it ` +
+    "up again.",
+  // Search's own work failed in a way nothing else here names (the step 13 review, the user's choice).
+  wentWrong: (error: string) => `${OFF} for this session: something went wrong (${error}).`,
   notStarted: (detail: string) => `${OFF} for this session: it could not be started (${detail}).`,
   notRestarted: (detail: string) =>
     `${OFF} for this session: it stopped and could not be started again (${detail}).`,
@@ -135,8 +146,9 @@ export const SEARCH_WORDS = {
   // -p never encodes the whole project again (plan Q14 (b)).
   printDamaged: `${OFF} for this run: this project's index is damaged, and a run with -p does not rebuild it. The ` +
     "next session in the window rebuilds it.",
-  printNotRefreshed: (why: string) =>
-    `The index was not refreshed in this run (${why}). The next session in the window refreshes it.`,
+  printNotRefreshed,
+  // What could not be read, in -p, named as unread names it (the step 13 review, the user's choice).
+  printUnread: (paths: Names) => printNotRefreshed(`${listed(paths)} could not be read`),
 
   // A refresh's own lines (plan Q13 (i) (a) and (ii) (a)); a refresh's result notes (release 11 step 5).
   unread: (paths: Names) =>

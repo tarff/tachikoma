@@ -154,6 +154,12 @@ describe("the SearchCode tool's words", () => {
     );
   });
 
+  it("says an index cannot be searched while search is being set up again", () => {
+    expect(W.settingUpAgain).toBe(
+      "Search by meaning is being set up again; this project's index cannot be searched until that is done.",
+    );
+  });
+
   it("tells the model a withheld tool may come back", () => {
     expect(W.withheld("SearchCode")).toBe("Tool SearchCode is not available right now.");
   });
@@ -176,6 +182,14 @@ describe("the reasons search is off", () => {
     expect(W.notLoaded("a reason")).toBe(
       "Search by meaning is off for this session: the model could not be loaded (a reason). /index in the window " +
         "sets it up again.",
+    );
+    // With no reason given, no empty brackets (the step 13 review, the user's choice).
+    expect(W.notLoaded("")).toBe(
+      "Search by meaning is off for this session: the model could not be loaded. /index in the window sets it up " +
+        "again.",
+    );
+    expect(W.wentWrong("an error")).toBe(
+      "Search by meaning is off for this session: something went wrong (an error).",
     );
     expect(W.notStarted("a reason")).toBe(
       "Search by meaning is off for this session: it could not be started (a reason).",
@@ -221,6 +235,11 @@ describe("the reasons search is off", () => {
     );
     expect(W.printNotRefreshed("a reason")).toBe(
       "The index was not refreshed in this run (a reason). The next session in the window refreshes it.",
+    );
+    // What could not be read, named as the window's line names it (the step 13 review, the user's choice).
+    expect(W.printUnread(["/p/a", "/p/b/.gitignore", "/p/c"])).toBe(
+      "The index was not refreshed in this run (/p/a, /p/b/.gitignore and /p/c could not be read). The next " +
+        "session in the window refreshes it.",
     );
   });
 });
@@ -295,9 +314,11 @@ describe("/index, the exit's wait and the settings", () => {
 const PRINTED = [
   W.description(false), W.description(true), W.noIndex, W.rebuilding, W.noMatch, W.unreadable("r"), W.noRoom("r"),
   W.otherEncoderNow("r"),
-  W.withheld("SearchCode"), W.noAnswer("r"), W.notLoaded("r"), W.notStarted("r"), W.notRestarted("r"), W.noAnswerTwice,
+  W.withheld("SearchCode"), W.noAnswer("r"), W.notLoaded("r"), W.notLoaded(""), W.wentWrong("r"), W.notStarted("r"),
+  W.notRestarted("r"), W.noAnswerTwice,
   W.projectRefused("r"), W.offIndex("version"), W.offIndex("machine"), W.offIndex("unreadable"), W.printDamaged,
-  W.printNotRefreshed("r"), W.unread(["/p/a"]), W.leftOut(2), W.fallback("r"), W.note("n"), W.exitWait,
+  W.printNotRefreshed("r"), W.printUnread(["/p/a"]), W.unread(["/p/a"]), W.leftOut(2), W.fallback("r"), W.note("n"),
+  W.exitWait,
 ];
 
 describe("the lines in every mode", () => {

@@ -2,6 +2,7 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import type { Bus } from "../core/bus.js";
 import { dataDir } from "../core/datadir.js";
+import { errorText } from "../core/types.js";
 import { answerFor, saveAnswer } from "./asked.js";
 import { indexable, type Listed } from "./files.js";
 import { type Card, type Installed, type InstallOptions, install, isInstalled, markNotReady } from "./install.js";
@@ -40,12 +41,13 @@ export type SearchState =
   | { is: "closed" };
 
 // What a question gets, for the tool to word (step 14): the process's answer, or "rebuilding" while this window's
-// approved build replaces an index that does not match (the design, "An index from an older version"), "unreadable"
-// for an index that cannot be read or failed its checks, "withheld" when the tool is not offered now, or "off" with the
-// reason when this question turned search off.
+// approved build replaces an index that does not match (the design, "An index from an older version"), "setting up
+// again" while search is set up again over an index that is there, "unreadable" for an index that cannot be read or
+// failed its checks, "withheld" when the tool is not offered now, or "off" with the reason when this question turned
+// search off.
 export type Searched =
   | { is: "found"; text: string }
-  | { is: "no index" | "rebuilding" | "no files match" | "cancelled" | "withheld" }
+  | { is: "no index" | "rebuilding" | "setting up again" | "no files match" | "cancelled" | "withheld" }
   | { is: "another encoder" | "unreadable" | "no room"; why: string }
   | { is: "no answer"; reason: string }
   | { is: "off"; reason: string };
@@ -199,8 +201,13 @@ export class Search {
   async ask(question: string, signal?: AbortSignal): Promise<Searched> {
     if (!this.offered()) return { is: "withheld" };
     const proc = this.#proc;
-    // Before the process is started, during an install: nothing can be searched yet.
-    if (!proc) return this.#rebuilding ? { is: "rebuilding" } : { is: "no index" };
+    // Before the process is started, during an install: nothing can be searched yet. An index that is there is being
+    // set up again, after the model could not be loaded (the step 13 review, the user's choice).
+    if (!proc) {
+      if (this.#rebuilding) return { is: "rebuilding" };
+      const { record } = await published(this.#index, isInstalled(this.#paths));
+      return record.state === "matches" ? { is: "setting up again" } : { is: "no index" };
+    }
     const r = await proc.ask(question, signal);
     switch (r.is) {
       case "found":
@@ -355,7 +362,8 @@ export class Search {
       if (this.#closed) return;
       if (listed.is === "refused") return this.#fail(W.projectRefused(listed.reason));
       if (listed.is === "unread") {
-        this.#row(W.unread(listed.paths as [string, ...string[]]));
+        const paths = listed.paths as [string, ...string[]];
+        this.#row(this.#o.building ? W.unread(paths) : W.printUnread(paths));
         return this.#after();
       }
       const r = await proc.refresh({ root: this.#root, files: listed.files.map((f) => [f.abs, f.shown]), seen,
@@ -458,6 +466,8 @@ export class Search {
         try {
           await work();
           while (this.#again && this.#serving && !this.#closed) await this.#refreshing();
+        } catch (err) {
+          this.#broke(err); // before the work counts as done, so a settle sees it
         } finally {
           this.#working = false;
           this.#notify();
@@ -467,8 +477,14 @@ export class Search {
   }
 
   #track(p: Promise<void>): void {
-    const t = p.catch(() => {}).finally(() => this.#tasks.delete(t));
+    const t = p.catch((err) => this.#broke(err)).finally(() => this.#tasks.delete(t));
     this.#tasks.add(t);
+  }
+
+  // Background work that throws turns search off for the session with what was thrown (the step 13 review, the
+  // user's choice); nothing of it reaches a turn.
+  #broke(err: unknown): void {
+    this.#fail(W.wentWrong(errorText(err)));
   }
 
   #notify(): void {
