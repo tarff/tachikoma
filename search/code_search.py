@@ -283,9 +283,12 @@ class Journal:
         self.file.flush()
 
     def add(self, key, vector):
-        """Refuses a vector that is not finite numbers: readers would drop the whole journal for it."""
-        if not KEY.fullmatch(key) or np.shape(vector) != (self.width,) or not np.isfinite(vector).all():
-            raise ValueError(f"a key of 64 hex digits and a vector of {self.width} finite numbers are needed")
+        """Refuses a vector that is not finite numbers once in float32, as it is stored: readers would drop the whole
+        journal for it."""
+        with np.errstate(over="ignore"):  # a number too big for float32 becomes an infinity, refused just below
+            vector = np.asarray(vector, dtype="<f4")
+        if not KEY.fullmatch(key) or vector.shape != (self.width,) or not np.isfinite(vector).all():
+            raise ValueError(f"a key of 64 hex digits and a vector of {self.width} finite float32 numbers are needed")
         self.file.write(_record(key, vector))
         self.file.flush()
 
@@ -293,7 +296,8 @@ class Journal:
         """Makes this a finished version: the record, the vectors as float32 (one row per piece, finite numbers, or
         nothing is written), the list of pieces, and the completion marker last; then the journal is deleted, as
         nothing reads it once the marker is there. Publishing it is publish()'s."""
-        vectors = np.asarray(vectors, dtype=np.float32).reshape(len(parts), self.width)
+        with np.errstate(over="ignore"):  # as in add()
+            vectors = np.asarray(vectors, dtype=np.float32).reshape(len(parts), self.width)
         if not np.isfinite(vectors).all():
             raise ValueError("vectors that are not finite numbers are never written")
         self.close()
@@ -547,18 +551,27 @@ def publish(index, name):
     30). First the note, if CURRENT already names a finished version without one, so no switch after the first is ever
     made without it; then, in the version's own folder, the name of the version before it (PREVIOUS); then the switch,
     whose failure (PublishFailed) leaves the version as saved work; then the note, on a first publish; then the
-    clean-up, which keeps the two."""
+    clean-up, which keeps the two. A real folder named CURRENT (damage) is removed before the switch, link-safe; a link
+    named CURRENT is never followed, and the publish fails saying so."""
     noted = _noted(index)
     try:
         before = read_current(index)
     except Damaged:
         before = None  # an unreadable CURRENT is replaced: that is the repair
+    there = _listing(index).get(CURRENT)
+    if there is not None and _link(there):
+        raise PublishFailed("CURRENT is a link, which is never followed; it must be removed by hand")
+    if there is not None and _real_folder(there):
+        _remove(there.path)  # what cannot be removed now makes the switch fail, and the next publish tries again
     if before is not None and not noted:
         _write_note(index)
         noted = True
     if before is not None:
-        with open(os.path.join(index, name, PREVIOUS), "wb") as f:
-            f.write(before.encode("utf-8"))
+        try:
+            with open(os.path.join(index, name, PREVIOUS), "wb") as f:
+                f.write(before.encode("utf-8"))
+        except OSError as err:
+            raise PublishFailed(f"the name of the version before could not be written: {err}") from err
     _switch(index, name)
     if not noted:
         _write_note(index)

@@ -320,7 +320,8 @@ class JournalTest(Store):
 
     def test_add_refuses_a_vector_that_is_not_a_finite_number_and_the_journal_stays_whole(self):
         journal = self.journal(2)
-        for bad in (float("nan"), float("inf"), float("-inf")):
+        too_big = float(np.finfo(np.float32).max) * 2  # finite, but no float32 holds it
+        for bad in (float("nan"), float("inf"), float("-inf"), too_big, -too_big):
             with self.subTest(bad), self.assertRaises(ValueError):
                 journal.add(kw.piece(2)[0], [0.0, bad, 0.0, 0.0])
         journal.add(*kw.piece(2))
@@ -390,6 +391,16 @@ class PublishTest(Store):
             cs.publish(self.index, name)
         self.assertEqual(sorted(os.listdir(self.index)), [name])  # no CURRENT, no note, no leftover .tmp
         self.assert_every_vector(cs.saved_work(self.index, None, WIDTH), name)
+
+    def test_a_failure_writing_the_name_of_the_version_before_fails_the_publish_cleanly(self):
+        first = self.version()
+        cs.publish(self.index, first)
+        second = self.version()
+        os.mkdir(os.path.join(self.index, second, cs.PREVIOUS))  # so the file cannot be written
+        with self.assertRaises(cs.PublishFailed):
+            cs.publish(self.index, second)
+        self.assertEqual(cs.read_current(self.index), first)
+        self.assertEqual(sorted(n for n in os.listdir(self.index) if n.startswith(cs.CURRENT)), [cs.CURRENT])
 
     def test_a_finished_version_holds_only_its_four_files(self):
         name = self.version()
@@ -580,6 +591,33 @@ class ChecksTest(Store):
             cs.load_current(self.index, WIDTH)
         os.remove(os.path.join(self.index, cs.NOTE))
         self.assertIsNone(cs.load_current(self.index, WIDTH))  # not published: no index yet
+
+    def test_a_real_folder_named_current_is_replaced_by_the_next_publish(self):
+        cs.publish(self.index, self.version())
+        os.remove(os.path.join(self.index, cs.CURRENT))
+        os.mkdir(os.path.join(self.index, cs.CURRENT))
+        self.write_at(os.path.join(self.index, cs.CURRENT, "inside.txt"), "x")
+        name = self.version()
+        cs.publish(self.index, name)
+        self.assertEqual(cs.load_current(self.index, WIDTH)[0], name)
+
+    def test_a_link_named_current_is_not_followed_and_the_publish_fails_saying_so(self):
+        target = os.path.join(self.base, "target")
+        os.mkdir(target)
+        self.write_at(os.path.join(target, "keep.txt"), "kept")
+        cs.publish(self.index, self.version())
+        os.remove(os.path.join(self.index, cs.CURRENT))
+        self.link(target, os.path.join(self.index, cs.CURRENT))
+        with self.assertRaises(cs.PublishFailed) as raised:
+            cs.publish(self.index, self.version())
+        self.assertIn("link", str(raised.exception))
+        self.assertEqual(Path(target, "keep.txt").read_text(), "kept")
+        self.assertEqual(os.listdir(target), ["keep.txt"])
+        self.assertTrue(os.path.lexists(os.path.join(self.index, cs.CURRENT)))
+
+    def write_at(self, path, text):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
 
     def test_current_that_is_a_folder_as_posix_reports_it_is_damaged_at_once(self):
         cs.publish(self.index, self.version())
