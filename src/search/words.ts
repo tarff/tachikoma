@@ -107,6 +107,10 @@ export const SEARCH_WORDS = {
     `The graphics card has no room for this search (${why}). Nothing was changed, and the next search tries again.`,
   otherEncoderNow: (why: string) =>
     `This project's index was rebuilt by another version of Tachikoma and cannot be searched by this one (${why}).`,
+  // A search that got no answer, the process having ended mid-search or its answer not being readable; the next
+  // search starts it again (the design, "The process dies mid-session"; the user's answer at step 13).
+  noAnswer: (reason: string) =>
+    `Search by meaning got no answer this time (${reason}). The next search starts it again.`,
   // For a tool that can come back, unlike the session's "not available in this session".
   withheld: (name: string) => `Tool ${name} is not available right now.`,
 
@@ -138,6 +142,11 @@ export const SEARCH_WORDS = {
   unread: (paths: Names) =>
     `The index was not refreshed: ${listed(paths)} could not be read. It is kept as it was, and the next refresh ` +
     "tries again.",
+  // A refresh the writer failed, in the window (-p says printNotRefreshed): the writer's reason less one final full
+  // stop, so it does not print as ".)." (the user's answer at step 13).
+  notRefreshed: (why: string) =>
+    `The index was not refreshed (${why.endsWith(".") ? why.slice(0, -1) : why}). It is kept as it was, and the ` +
+    "next refresh tries again.",
   leftOut: (count: number) =>
     count === 1
       ? "1 file could not be opened and was left out of the index; a later refresh adds it once it can be."

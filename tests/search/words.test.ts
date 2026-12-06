@@ -148,6 +148,12 @@ describe("the SearchCode tool's words", () => {
     );
   });
 
+  it("says a search got no answer, and that the next one starts search again", () => {
+    expect(W.noAnswer("a reason")).toBe(
+      "Search by meaning got no answer this time (a reason). The next search starts it again.",
+    );
+  });
+
   it("tells the model a withheld tool may come back", () => {
     expect(W.withheld("SearchCode")).toBe("Tool SearchCode is not available right now.");
   });
@@ -234,6 +240,15 @@ describe("a refresh's own lines", () => {
     for (const line of [one, three]) expect(line).not.toMatch(/permission|locked|in use|denied/i);
   });
 
+  it("says a refresh failed in the window, with the writer's reason less its final full stop", () => {
+    const line = "The index was not refreshed (a reason). It is kept as it was, and the next refresh tries again.";
+    expect(W.notRefreshed("a reason")).toBe(line);
+    expect(W.notRefreshed("a reason.")).toBe(line);
+    expect(W.notRefreshed("a reason..")).toBe(
+      "The index was not refreshed (a reason.). It is kept as it was, and the next refresh tries again.",
+    );
+  });
+
   it("counts the files left out", () => {
     expect(W.leftOut(1)).toBe(
       "1 file could not be opened and was left out of the index; a later refresh adds it once it can be.",
@@ -280,7 +295,7 @@ describe("/index, the exit's wait and the settings", () => {
 const PRINTED = [
   W.description(false), W.description(true), W.noIndex, W.rebuilding, W.noMatch, W.unreadable("r"), W.noRoom("r"),
   W.otherEncoderNow("r"),
-  W.withheld("SearchCode"), W.notLoaded("r"), W.notStarted("r"), W.notRestarted("r"), W.noAnswerTwice,
+  W.withheld("SearchCode"), W.noAnswer("r"), W.notLoaded("r"), W.notStarted("r"), W.notRestarted("r"), W.noAnswerTwice,
   W.projectRefused("r"), W.offIndex("version"), W.offIndex("machine"), W.offIndex("unreadable"), W.printDamaged,
   W.printNotRefreshed("r"), W.unread(["/p/a"]), W.leftOut(2), W.fallback("r"), W.note("n"), W.exitWait,
 ];
