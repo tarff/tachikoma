@@ -81,6 +81,19 @@ const NO_CARD = { nvidia: false, amd: false };
 const locks: OsLock[] = [];
 const pids: number[] = [];
 
+// Codex review, point 1: a stand-in for statSync. A path in `refused` fails with its code, as a file this account may
+// not look at does; every other call is the real one. Permissions are never changed.
+const refused = vi.hoisted(() => new Map<string, string>());
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const statSync = ((p: unknown, ...rest: unknown[]) => {
+    const code = refused.get(String(p));
+    if (code === undefined) return (fs.statSync as (...a: unknown[]) => unknown)(p, ...rest);
+    throw Object.assign(new Error(`${code}: the stand-in refused stat '${p}'`), { code });
+  }) as typeof fs.statSync;
+  return { ...fs, statSync, default: { ...fs, statSync } };
+});
+
 // No test reaches the network: fetch is replaced before any test runs, and a test that wants the model files
 // served replaces it again with `served`.
 beforeEach(() => {
@@ -88,6 +101,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  refused.clear();
   vi.unstubAllGlobals();
   for (const lock of locks.splice(0)) lock.release();
   const killed = pids.splice(0);
@@ -878,6 +892,22 @@ describe("isInstalled and markNotReady", () => {
     writeFileSync(python, script);
     writeFileSync(s.paths.ready, "not JSON");
     expect(isInstalled(s.paths)).toBeNull();
+  });
+
+  // Codex review, point 1: isInstalled runs at every launch, -p included, so a file it may not look at counts as not
+  // installed, as a missing one does, and the launch goes on.
+  it("say not installed, without throwing, when the Python or a model file cannot be looked at", async () => {
+    const s = setup();
+    served();
+    expect((await installed(s)).is).toBe("ready");
+    const ready = readyOf(s);
+    refused.set(envPython(ready.env), "EACCES");
+    expect(isInstalled(s.paths)).toBeNull();
+    refused.clear();
+    refused.set(path.join(ready.model, "model.safetensors"), "EPERM");
+    expect(isInstalled(s.paths)).toBeNull();
+    refused.clear();
+    expect(isInstalled(s.paths)).toEqual(ready);
   });
 
   it("after mark not ready, the next install keeps files whose hashes match, downloads the damaged one", async () => {

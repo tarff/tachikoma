@@ -951,7 +951,8 @@ _open_file = open  # named here so a test can stand in for a file that cannot be
 
 def _file_bytes(path):
     """The bytes of `path` if it is a plain file when it is opened. "vanished" if it is gone or is no longer a plain
-    file (a link, a folder), "could not be opened" for any other refusal (the user's answer to Q13 (ii)). A file
+    file (a link, a folder), "binary" if its first SNIFF bytes hold a zero byte, read without the rest of the file
+    (Codex review, point 3), "could not be opened" for any other refusal (the user's answer to Q13 (ii)). A file
     swapped for a hard link between the check and the read is not caught, as Grep does not catch it (plan 2b item
     23)."""
     try:
@@ -963,7 +964,8 @@ def _file_bytes(path):
             now = os.fstat(f.fileno())
             if not stat.S_ISREG(now.st_mode) or (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino):
                 return "vanished"
-            return f.read()
+            head = f.read(SNIFF)
+            return "binary" if b"\0" in head else head + f.read()
     except (FileNotFoundError, NotADirectoryError):
         return "vanished"
     except OSError:
@@ -980,8 +982,6 @@ def _texts(files, stop=None):
         data = _file_bytes(path)
         if isinstance(data, str):
             skipped[data] += 1
-        elif b"\0" in data[:SNIFF]:
-            skipped["binary"] += 1
         else:
             texts.append((shown, data.decode("utf-8", "replace")))
     return texts, skipped

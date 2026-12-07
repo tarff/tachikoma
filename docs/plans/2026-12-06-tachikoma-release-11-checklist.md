@@ -259,7 +259,7 @@ From the plan:
 - When `SearchCode` appears or goes during a session, the earlier replies of an Anthropic model are sent again
   without their thinking, as already happens when a skill takes tools away.
 
-Chosen by you during steps 16 to 22 and the final review:
+Chosen by you during steps 16 to 22, the final review and the Codex review:
 
 - Looking for a graphics card at the launch has no time limit: if `nvidia-smi`, or the PowerShell command that lists
   the display adapters, hangs, the launch waits until Ctrl-C.
@@ -293,3 +293,5 @@ Chosen by you during steps 16 to 22 and the final review:
   as the model's folder. These are the model failing to load (the lead model sees that line too), a refresh that
   fails or cannot load the model, an index that cannot be read, and, when search's process cannot be started, the
   last line Python wrote. Tachikoma passes that text on unchanged.
+- Search is told when one of your hooks starts, not when it ends, so a file that a SessionStart hook or an `async`
+  hook writes can miss the refresh that hook set off; the next refresh finds it.

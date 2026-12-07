@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Bus, type ErrorEvent } from "../../src/core/bus.js";
 import { answerFor, saveAnswer } from "../../src/search/asked.js";
 import { envPython, type Installed, type InstallOptions, isInstalled, type Ready } from "../../src/search/install.js";
-import { indexable } from "../../src/search/files.js";
+import { indexable, type Listed } from "../../src/search/files.js";
 import { ENCODER, indexFolder, lockFolder, searchPaths } from "../../src/search/paths.js";
 import {
   type Asked,
@@ -1173,6 +1173,33 @@ describe("settling and closing", () => {
     expect(last(m)).toEqual({ is: "closed" });
     await pause(RETRY + 100);
     expect(refreshes(m)).toHaveLength(1);
+  });
+
+  // Codex review, point 4: a close during the refresh's listing does not wait for the whole walk, and the listing it
+  // cut is never sent. The stand-in walk ends when its signal fires, giving the real lister's answer then, or after
+  // RETRY * 4 as a slow walk that was never told.
+  it("ends the refresh's listing on a close, sending and publishing nothing", async () => {
+    const s = setup();
+    const v = publishVersion(s.index);
+    let listing = false;
+    const list = (root: string, signal?: AbortSignal) =>
+      new Promise<Listed>((resolve) => {
+        listing = true;
+        const end = () => {
+          clearTimeout(slow);
+          void indexable(root, undefined, undefined, signal).then(resolve);
+        };
+        const slow = setTimeout(end, RETRY * 4);
+        if (signal?.aborted) end();
+        else signal?.addEventListener("abort", end, { once: true });
+      });
+    const m = service(s, {}, { list });
+    await m.search.start();
+    await until(() => listing, "the listing");
+    const closed = m.search.close().then(() => "closed");
+    expect(await Promise.race([closed, pause(RETRY * 2).then(() => "still listing")])).toBe("closed");
+    expect(refreshes(m)).toEqual([]);
+    expect(currentOf(s.index)).toBe(v);
   });
 });
 

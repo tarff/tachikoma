@@ -4090,6 +4090,8 @@ sessions](#saved-sessions)), leaves these open:
   sees that line too), a refresh that fails or cannot load the model, an index that cannot be read,
   and, when search's process cannot be started, the last line Python wrote. Tachikoma passes that
   text on unchanged.
+- **Search is told when one of your hooks starts, not when it ends,** so a file that a SessionStart
+  hook or an `async` hook writes can miss the refresh that hook set off; the next refresh finds it.
 
 ### Skills' limits
 

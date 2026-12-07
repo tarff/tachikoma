@@ -132,6 +132,30 @@ describe("the files a build or refresh may read", () => {
   });
 });
 
+// Codex review, point 4: the refresh's listing stops on its signal (Ctrl-C or a close), and a listing the signal cut is
+// never given as a list.
+describe("a listing whose signal fires", () => {
+  it("ends the walk soon after the signal fires part way, as stopped, not as a list", async () => {
+    const root = await project({ "a/1.ts": "", "b/2.ts": "", "c/3.ts": "" });
+    const stop = new AbortController();
+    const seen: string[] = [];
+    const walk: typeof filesIn = async function* (...args) {
+      for await (const f of filesIn(...args)) {
+        seen.push(f);
+        stop.abort();
+        yield f;
+      }
+    };
+    expect(await indexable(root, walk, undefined, stop.signal)).toEqual({ is: "stopped" });
+    expect(seen).toEqual([path.join(root, "a", "1.ts")]);
+  });
+
+  it("is stopped, not refused, when the signal had fired before it began", async () => {
+    const root = await project({ "a.ts": "" });
+    expect(await indexable(root, undefined, undefined, AbortSignal.abort())).toEqual({ is: "stopped" });
+  });
+});
+
 describe("a folder or .gitignore that cannot be read (Q13 (i) (a))", () => {
   it("names a folder whose listing fails, rather than leaving its files out", async () => {
     const root = await project({ "a.ts": "", "sub/b.ts": "" });

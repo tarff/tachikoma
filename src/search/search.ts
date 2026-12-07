@@ -77,7 +77,7 @@ export interface SearchOptions {
   // stand-ins.
   process?: (o: ProcessOptions) => Proc;
   install?: (o: InstallOptions) => Promise<Installed>;
-  list?: (root: string) => Promise<Listed>;
+  list?: (root: string, signal?: AbortSignal) => Promise<Listed>;
 }
 
 // Waits `ms`, or less when the signal fires.
@@ -402,8 +402,11 @@ export class Search {
     for (;;) {
       if (this.#closed) return;
       const seen = (await published(this.#index, isInstalled(this.#paths))).current;
-      const listed = await (this.#o.list ?? indexable)(this.#o.root);
-      if (this.#closed) return;
+      // The close's signal ends the walk (Codex review, point 4); a listing it cut is never sent.
+      const listed = await (this.#o.list
+        ? this.#o.list(this.#o.root, signal)
+        : indexable(this.#o.root, undefined, undefined, signal));
+      if (this.#closed || listed.is === "stopped") return;
       if (listed.is === "refused") return this.#fail(W.projectRefused(listed.reason));
       if (listed.is === "unread") {
         const paths = listed.paths as [string, ...string[]];

@@ -321,7 +321,15 @@ const isMachine = (m: unknown): m is Machine =>
 
 const placed = (folder: string, file: string) => path.join(folder, ...file.split("/"));
 
-const sizeOf = (file: string) => statSync(file, { throwIfNoEntry: false });
+// Undefined for a file that is missing or cannot be looked at (EACCES, EPERM: Codex review, point 1), so the launch's
+// check says not installed instead of throwing.
+const sizeOf = (file: string) => {
+  try {
+    return statSync(file, { throwIfNoEntry: false });
+  } catch {
+    return undefined;
+  }
+};
 
 // The launch's quick "is it installed?" (plan 2b item 33): the ready file can be read and names search's own folders,
 // the environment's Python it names is there, and each model file is there with the size recorded from Hugging Face's

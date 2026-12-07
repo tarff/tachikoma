@@ -715,6 +715,42 @@ class FilesTest(Build):
         self.assertEqual((result["skipped"]["binary"], result["skipped"]["vanished"]), (1, 2))
         self.assertEqual(os.listdir(target), ["inside.ts"])
 
+    def test_a_binary_file_is_skipped_after_its_first_bytes_without_reading_the_rest(self):
+        # Codex review, point 3: a large binary file is never read whole.
+        big = self.write("big.bin", b"\0" + b"x" * (cs.SNIFF * 4))
+        late = self.write("late.ts", "x" * cs.SNIFF + "\0tail\n")
+        real = open
+        read = {}
+
+        class Counted:
+            def __init__(self, path, f):
+                self.path, self.f = path, f
+                read[path] = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+
+            def fileno(self):
+                return self.f.fileno()
+
+            def read(self, n=-1):
+                data = self.f.read(n)
+                read[self.path] += len(data)
+                return data
+
+        def counted(path, mode="r"):
+            return Counted(path, real(path, mode))
+
+        with mock.patch.object(cs, "_open_file", counted):
+            texts, skipped = cs._texts([(big, "big.bin"), (late, "late.ts")])
+        self.assertEqual(skipped["binary"], 1)
+        self.assertLessEqual(read[big], cs.SNIFF)
+        self.assertEqual(texts, [("late.ts", "x" * cs.SNIFF + "\0tail\n")])
+        self.assertEqual(read[late], cs.SNIFF + 6)
+
     def test_a_link_to_a_file_is_skipped_where_one_can_be_made(self):
         target = os.path.join(self.base, "target.ts")
         with open(target, "w") as f:
