@@ -410,6 +410,19 @@ class MemoryTest(Build):
         self.assertEqual([p["file"] for p in made], ["a.ts", "b.ts"])
         self.assertEqual(list(inputs.values()), [("proj/b.ts", "beta changed\n")])
 
+    def test_a_refresh_stopped_before_it_starts_stops_without_loading_the_model(self):
+        # As before the files were read inside each pass (Codex third review, point 2; round-4 check).
+        self.write("a.ts", "alpha\n")
+        self.published()
+        self.write("a.ts", "alpha changed\n")
+        self.fresh()  # no model loaded yet
+        self.fake.events.clear()
+        stop = threading.Event()
+        stop.set()
+        self.assertEqual(self.run_build(stop=stop), {"outcome": "stopped"})
+        self.assertEqual([e for e in self.fake.events if e[0] == "load"], [])
+        self.assert_lock_free()
+
 
 class SavedWorkTest(Build):
     def test_a_build_ended_by_an_error_leaves_work_that_the_next_build_finishes(self):

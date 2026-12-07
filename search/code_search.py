@@ -1154,6 +1154,8 @@ def _build(index, root, files, models, whole, stop, progress):
         if why is not None:
             return {"outcome": "not allowed", "why": why}
     os.makedirs(index, exist_ok=True)  # only now, so a refusal leaves nothing behind; the lock is outside this folder
+    if files:
+        _check(stop)  # before the model is loaded, where the first file was read before each pass read its own
     why = None
     while True:
         try:
