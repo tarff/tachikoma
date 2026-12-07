@@ -129,6 +129,8 @@ export class Search {
   #serving = false;
   // This window's approved build replaces an index that does not match.
   #rebuilding = false;
+  // The user said yes in this session (the launch's question, /index) or the saved yes started the build (#begin).
+  #yes = false;
   // This window's own build runs: a first build or a rebuild, with the install before it (buildRunning, below).
   #building = false;
   // A build or refresh is running or queued; another was asked for meanwhile; the running one waits after "busy".
@@ -304,6 +306,7 @@ export class Search {
     const old = this.#state.is === "off" ? this.#proc : undefined;
     if (old) this.#proc = undefined;
     this.#serving = true;
+    this.#yes = true;
     this.#building = true;
     this.#change({ is: isInstalled(this.#paths) ? "starting" : "installing" });
     this.#run(async () => {
@@ -401,7 +404,14 @@ export class Search {
     let unknown = false;
     for (;;) {
       if (this.#closed) return;
-      const seen = (await published(this.#index, isInstalled(this.#paths))).current;
+      const { current: seen, record } = await published(this.#index, isInstalled(this.#paths));
+      // An index made with another encoder is rebuilt only with the user's yes, from this session or saved for the
+      // installed encoder (Codex second review, point 1; the design, "An index that does not match never starts a
+      // build on its own"). The writer publishes only over the version read here (2b item 35). -p never rebuilds.
+      if (this.#o.building && record.state === "another encoder" && !this.#yes &&
+        answerFor(this.#o.root, ENCODER, this.#data) !== "yes") {
+        return this.#fail(W.offIndex(record.why));
+      }
       // The close's signal ends the walk (Codex review, point 4); a listing it cut is never sent.
       const listed = await (this.#o.list
         ? this.#o.list(this.#o.root, signal)

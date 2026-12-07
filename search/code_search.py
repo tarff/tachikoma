@@ -444,12 +444,21 @@ def _linked(index, name):
     return entry is not None and _link(entry)
 
 
+def _index_linked(index):
+    """Whether the project's index folder is itself a link of any kind, a junction included, as its parent's listing
+    shows it."""
+    return _linked(os.path.dirname(index), os.path.basename(index))
+
+
 def read_current(index):
     """The name CURRENT holds, or None when no index has been published (plan 2b item 15). Published means CURRENT can
     be read and names a finished version, or the note is there. Not published is answered at once, whatever folders
     are there. Published, a CURRENT that is missing or refused is retried for CURRENT_LIMIT and is then Damaged, and
     so is a name not of the exact form. A CURRENT or a note that is a link is Damaged, published or not, and is never
-    opened, as Tachikoma's own reader reads them (src/search/published.ts; the user's choice at step 12's review)."""
+    opened, as Tachikoma's own reader reads them (src/search/published.ts; the user's choice at step 12's review). An
+    index folder that is itself a link is Damaged too, and nothing in it is read (Codex second review, point 2)."""
+    if _index_linked(index):
+        raise Damaged(f"{index} is a link, which is never followed")
     path = os.path.join(index, CURRENT)
     deadline = None
     while True:
@@ -1102,6 +1111,8 @@ def build(index, lock, root, files, seen, models, whole=True, stop=None, progres
     if held is None:
         return {"outcome": "busy"}
     try:
+        if _index_linked(index):  # never read, written or cleaned through (Codex second review, point 2)
+            raise PublishFailed(f"{index} is a link, which Tachikoma never follows; remove it by hand.")
         try:
             now = read_current(index)
         except Damaged:
@@ -1213,6 +1224,10 @@ def _attempt(index, root, texts, skipped, models, precision, device, fallback, c
             old.update(vectors)
     parts, inputs = _parts(words, os.path.basename(root), texts, used, skipped, models.turn, stop)
     new = to_encode([part["key"] for part in parts], old)
+    if not whole and parts and len(new) == len(parts):
+        # Every piece encoded again, as after a branch switch, is the whole project (Codex second review, point 4).
+        return {"outcome": "not allowed",
+                "why": "no part of the index can be reused, and a refresh here may not encode the whole project"}
     journal, made, spent = None, {}, 0.0
     try:
         for done, key in enumerate(new, 1):
@@ -1272,7 +1287,9 @@ def _not_here(used, found):
 def _waiting(index, current):
     """Whether saved work is waiting for the next build: a real folder of the exact name form that is neither the
     current version nor the one before it (design, "A yes is for one encoder"). Its vectors are checked when a build
-    takes them, not here."""
+    takes them, not here. Nothing is waiting in an index folder that is a link, which is never read."""
+    if _index_linked(index):
+        return False
     try:
         listing = _listing(index)
     except OSError:
@@ -1343,13 +1360,17 @@ class Searcher:
         except LoadFailed as err:
             raise _Outcome("could not be loaded", str(err)) from err
 
-    def search(self, question):
+    def search(self, question, stop=None):
         """{"outcome": "found", "text": the 10 best files, best first, one per line as `path:first-last  score`}, or a
         named outcome: "no index", "no files match", "another encoder", "damaged", "no room" (for the model or for this
         question; the next search tries again, plan 2b item 32) or "could not be loaded" (plan 2b item 33), each but the
-        first two with why; or "closed" when the process closes while it waits for the model."""
+        first two with why; or "closed" when the process closes while it waits for the model. `stop`, once set (its call
+        was cancelled while it waited for the model), makes it answer "cancelled", which no one reads, without loading
+        the model or encoding (Codex second review, point 5)."""
         try:
             with self.models.turn:
+                if stop is not None and stop.is_set():
+                    return {"outcome": "cancelled"}
                 try:
                     return self._answer(question)
                 except _Outcome as outcome:
@@ -1561,7 +1582,11 @@ def _server(searcher):
     @server.tool()
     async def search_code(question: str) -> str:
         """Up to 10 best-matching files of the project for the question, by meaning, or why there is no answer."""
-        return await off_the_loop(searcher.search, question)
+        stop = threading.Event()
+        try:
+            return await off_the_loop(searcher.search, question, stop)
+        finally:
+            stop.set()  # the call was cancelled, or the input closed: once it has the model's turn it does nothing
 
     @server.tool()
     async def status() -> str:

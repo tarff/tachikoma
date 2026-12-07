@@ -12,4 +12,12 @@ describe("dataDir", () => {
   it("can be moved with TACHI_DATA_DIR", () => {
     expect(dataDir({ TACHI_DATA_DIR: "/tmp/t" }, "linux", "/home/u")).toBe("/tmp/t");
   });
+
+  // Codex second review, point 3: search hands the folder to programs that run in other folders, so it is always a
+  // full path.
+  it("gives a relative TACHI_DATA_DIR as a full path, from the folder Tachikoma was started in", () => {
+    const got = dataDir({ TACHI_DATA_DIR: path.join("rel", "data") }, "linux", "/home/u");
+    expect(path.isAbsolute(got)).toBe(true);
+    expect(got).toBe(path.resolve("rel", "data"));
+  });
 });

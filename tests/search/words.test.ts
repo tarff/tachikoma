@@ -236,6 +236,13 @@ describe("the reasons search is off", () => {
     expect(W.printNotRefreshed("a reason")).toBe(
       "The index was not refreshed in this run (a reason). The next session in the window refreshes it.",
     );
+    // Less the reason's one final full stop, as the window's line (the second Codex review, the user's choice).
+    expect(W.printNotRefreshed("a reason.")).toBe(
+      "The index was not refreshed in this run (a reason). The next session in the window refreshes it.",
+    );
+    expect(W.printNotRefreshed("a reason..")).toBe(
+      "The index was not refreshed in this run (a reason.). The next session in the window refreshes it.",
+    );
     // What could not be read, named as the window's line names it (the step 13 review, the user's choice).
     expect(W.printUnread(["/p/a", "/p/b/.gitignore", "/p/c"])).toBe(
       "The index was not refreshed in this run (/p/a, /p/b/.gitignore and /p/c could not be read). The next " +

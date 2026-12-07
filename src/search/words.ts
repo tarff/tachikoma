@@ -64,9 +64,11 @@ const left = (seconds: number) => {
   return m ? `about ${h} h ${m} min left` : `about ${h} h left`;
 };
 const OFF = "Search by meaning is off";
-// What a refresh in -p did not do, and why (plan Q14 (b)).
+// What a refresh in -p did not do, and why (plan Q14 (b)), less one final full stop of the reason, as the window's
+// notRefreshed, so it never prints as ".)." (the second Codex review, the user's choice).
 const printNotRefreshed = (why: string) =>
-  `The index was not refreshed in this run (${why}). The next session in the window refreshes it.`;
+  `The index was not refreshed in this run (${why.endsWith(".") ? why.slice(0, -1) : why}). The next session in ` +
+  "the window refreshes it.";
 
 export const SEARCH_WORDS = {
   // The questions (the design, "What the user sees" and "An index from an older version"); the window adds its keys.

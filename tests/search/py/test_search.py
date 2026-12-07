@@ -116,6 +116,34 @@ class AnswerTest(Search):
         self.assertEqual(answers, [{"outcome": "found", "text": self.expected("alpha")}])
         self.assertEqual([e[0] for e in self.fake.events], ["budget", "load", "encode"])
 
+    def test_a_search_cancelled_while_it_waits_for_the_model_does_no_work_once_it_has_its_turn(self):
+        # Codex second review, point 5: the server's search_code, cancelled while the first load holds the model,
+        # neither loads nor encodes when its turn comes, so a search asked after it is not kept waiting for it.
+        self.write("a.ts", "alpha\n")
+        self.published()
+        self.fresh()
+        self.fake.events.clear()
+        gate, load = threading.Event(), self.fake.load
+        self.addCleanup(gate.set)
+        self.patch("_load", lambda *args: (gate.wait(fs.PATIENCE), load(*args))[1])
+        searcher = self.searcher()  # its first load waits on the gate, holding the model's turn
+        server = cs._server(searcher)
+
+        async def cancelled():
+            call = asyncio.ensure_future(server.call_tool("search_code", {"question": "cancelled"}))
+            await asyncio.to_thread(fs.wait_until, lambda: searcher.models.turn.waiting() == 1,
+                                    "the search to wait for the model")
+            call.cancel()
+            try:
+                await call
+            except asyncio.CancelledError:
+                pass
+
+        asyncio.run(cancelled())
+        gate.set()
+        self.assertEqual(searcher.search("alpha"), {"outcome": "found", "text": self.expected("alpha")})
+        self.assertEqual(self.fake.encoded(), ["task: code retrieval | query: alpha"])
+
     def test_a_newer_current_is_picked_up_without_a_restart(self):
         self.write("a.ts", "alpha\n")
         self.published()

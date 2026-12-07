@@ -2,7 +2,7 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bus, type ErrorEvent } from "../../src/core/bus.js";
-import { answerFor, saveAnswer } from "../../src/search/asked.js";
+import { answerFile, answerFor, saveAnswer } from "../../src/search/asked.js";
 import { envPython, type Installed, type InstallOptions, isInstalled, type Ready } from "../../src/search/install.js";
 import { indexable, type Listed } from "../../src/search/files.js";
 import { ENCODER, indexFolder, lockFolder, searchPaths } from "../../src/search/paths.js";
@@ -1200,6 +1200,57 @@ describe("settling and closing", () => {
     expect(await Promise.race([closed, pause(RETRY * 2).then(() => "still listing")])).toBe("closed");
     expect(refreshes(m)).toEqual([]);
     expect(currentOf(s.index)).toBe(v);
+  });
+});
+
+// Codex second review, point 1: "An index that does not match never starts a build on its own" (the design, "An index
+// from an older version"). A window serving a matching index, whose refresh then finds another encoder's index (another
+// window, another version, published it), rebuilds over it only with the user's yes.
+describe("another encoder's index published during the session", () => {
+  it("is not rebuilt by a window with no yes: nothing is sent, and search goes off saying why", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    const m = service(s);
+    await m.search.start();
+    await m.search.settle();
+    expect(refreshes(m)).toHaveLength(1);
+    const other = publishVersion(s.index, "bfloat16", OLDER);
+    m.search.refresh();
+    await m.search.settle();
+    expect(refreshes(m)).toHaveLength(1);
+    expect(currentOf(s.index)).toBe(other);
+    expect(last(m)).toEqual(offWith(SEARCH_WORDS.offIndex("version")));
+    expect(m.errors.map((e) => e.message)).toEqual([SEARCH_WORDS.offIndex("version")]);
+  });
+
+  it("is rebuilt by a window with the saved yes for the installed encoder", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    await saveAnswer(s.project, "yes", ENCODER, s.data);
+    const m = service(s);
+    await m.search.start();
+    await m.search.settle();
+    const other = publishVersion(s.index, "bfloat16", OLDER);
+    m.search.refresh();
+    await m.search.settle();
+    expect(refreshes(m).map((r) => [r.seen, r.whole])).toEqual([[expect.any(String), true], [other, true]]);
+    expect(last(m)).toEqual({ is: "ready" });
+  });
+
+  it("is rebuilt by a window whose user said yes in this session (/index)", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    const m = service(s);
+    await m.search.start();
+    await m.search.settle();
+    expect(m.search.approve()).toBe("started");
+    await m.search.settle();
+    rmSync(answerFile(s.index, ENCODER)); // the yes is this session's, whether or not it was saved
+    const other = publishVersion(s.index, "bfloat16", OLDER);
+    m.search.refresh();
+    await m.search.settle();
+    expect(refreshes(m).at(-1)).toMatchObject({ seen: other, whole: true });
+    expect(last(m)).toEqual({ is: "ready" });
   });
 });
 

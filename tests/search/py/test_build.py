@@ -285,6 +285,25 @@ class RefreshTest(Build):
         self.published()
         self.assertEqual(len(self.fake.encoded()), 3)
 
+    def test_with_a_whole_re_encode_forbidden_a_refresh_that_can_reuse_no_piece_writes_nothing(self):
+        # Codex second review, point 4: every piece changed (a branch switch, say) is the whole project encoded again,
+        # which -p never does (Q14 (b)); one piece kept is a refresh.
+        self.write("a.ts", "alpha\n")
+        self.write("b.ts", "beta\n")
+        name = self.published()["version"]
+        self.write("a.ts", "alpha changed\n")
+        self.write("b.ts", "beta changed\n")
+        before = self.snapshot(self.index)
+        self.fake.events.clear()
+        result = self.run_build(whole=False)
+        self.assertEqual(result["outcome"], "not allowed", result)
+        self.assertEqual(self.fake.encoded(), [])
+        self.assertEqual(self.snapshot(self.index), before)
+        self.assertEqual(cs.read_current(self.index), name)
+        self.assert_lock_free()
+        self.write("b.ts", "beta\n")
+        self.assertEqual(self.published(whole=False)["encoded"], 1)
+
 
 class SavedWorkTest(Build):
     def test_a_build_ended_by_an_error_leaves_work_that_the_next_build_finishes(self):
@@ -750,6 +769,32 @@ class FilesTest(Build):
         self.assertLessEqual(read[big], cs.SNIFF)
         self.assertEqual(texts, [("late.ts", "x" * cs.SNIFF + "\0tail\n")])
         self.assertEqual(read[late], cs.SNIFF + 6)
+
+    def test_an_index_folder_that_is_a_link_is_never_read_written_or_cleaned(self):
+        # Codex second review, point 2: the project's index folder itself, a junction here, is refused as CURRENT is.
+        self.write("a.ts", "alpha\n")
+        target = os.path.join(self.base, "target")
+        os.mkdir(target)
+        name = self.version_in(target)
+        cs.publish(target, name)
+        before = self.snapshot(target)
+        link_folder(target, self.index)
+        self.links.append(self.index)
+        with self.assertRaisesRegex(cs.PublishFailed, re.escape(f"{self.index} is a link")):
+            self.run_build(seen=name)
+        self.assertEqual(self.snapshot(target), before)
+        with self.assertRaisesRegex(cs.Damaged, re.escape(f"{self.index} is a link")):
+            cs.read_current(self.index)
+        self.assertEqual(self.fake.encoded(), [])
+        self.assert_lock_free()
+
+    def version_in(self, index):
+        """A finished version of one piece, written in `index` as a build writes one."""
+        key = "ab" * 32
+        journal = cs.start(index, cs.encoder("bfloat16"), False, WIDTH)
+        journal.add(key, [1.0] * WIDTH)
+        journal.finish([[1.0] * WIDTH], [{"file": "a.ts", "first": 1, "last": 1, "key": key}])
+        return journal.name
 
     def test_a_link_to_a_file_is_skipped_where_one_can_be_made(self):
         target = os.path.join(self.base, "target.ts")

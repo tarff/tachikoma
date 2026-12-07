@@ -250,8 +250,9 @@ From the plan:
   are cancelled or the process exits, so in `-p` a hung search process holds the run until Ctrl-C.
 - An exit's wait for a refresh (Q9): Ctrl-C skips it, and an exiting run does not wait for another window's build;
   that window's next refresh, or the next session, picks up the changes.
-- In `-p` (Q14), a refresh that would encode the whole project again (a damaged index, or the move to the processor
-  after the card ran out of memory) stops without writing; the next session in the window does that work.
+- In `-p` (Q14), a refresh that would encode the whole project again (a damaged index, the move to the processor
+  after the card ran out of memory, or no part of the index that can be reused, as after a switch of branch that
+  changed everything) stops without writing; the next session in the window does that work.
 - A file swapped at the moment it is read is not caught: search checks each file, then reads it, as Grep does.
 - One accepted case of a lost "published" note: a writer killed between its first switch and the note, followed by
   the index's `CURRENT` file being lost before any other writer runs, reads as "no index yet". Nothing is lost: the
@@ -295,3 +296,5 @@ Chosen by you during steps 16 to 22, the final review and the Codex review:
   last line Python wrote. Tachikoma passes that text on unchanged.
 - Search is told when one of your hooks starts, not when it ends, so a file that a SessionStart hook or an `async`
   hook writes can miss the refresh that hook set off; the next refresh finds it.
+- Search never searches or refreshes through a project's index folder that is a link, but your yes or no to
+  building it, and the file that names the project folder, are still saved in the folder the link points to.

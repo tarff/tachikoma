@@ -1186,8 +1186,9 @@ processor build, and Tachikoma says so when it sets search up.
 **In `-p` runs.** A `-p` run never asks, never builds a first index and never rebuilds for a new
 model. It uses an index that matches what is installed, refreshes it, and waits for that refresh
 before it ends (Ctrl-C skips the wait); it does not wait for another window's build. A refresh that
-would encode the whole project again, for a damaged index or for a move to the processor after the
-graphics card ran out of memory, stops there without writing anything: with a damaged index search
+would encode the whole project again, for a damaged index, for a move to the processor after the
+graphics card ran out of memory, or because no part of the index can be reused, as after a switch
+of branch that changed everything, stops there without writing anything: with a damaged index search
 is off for that run, and otherwise the index is kept as it is. The next session in the window does
 that work.
 
@@ -4092,6 +4093,9 @@ sessions](#saved-sessions)), leaves these open:
   text on unchanged.
 - **Search is told when one of your hooks starts, not when it ends,** so a file that a SessionStart
   hook or an `async` hook writes can miss the refresh that hook set off; the next refresh finds it.
+- **Search never searches or refreshes through a project's index folder that is a link,** but your
+  yes or no to building it, and the file that names the project folder, are still saved in the
+  folder the link points to.
 
 ### Skills' limits
 
