@@ -312,7 +312,7 @@ describe("install", () => {
     const got = await installed(s);
     expect(got.is).toBe("ready");
 
-    const [uv, python, ...rest] = s.records();
+    const [uv, python, check, ...rest] = s.records();
     expect(rest).toEqual([]);
     expect(uv!.as).toBe("uv");
     expect(uv!.args).toEqual(UV_ARGS("cpu"));
@@ -341,14 +341,23 @@ describe("install", () => {
     expect(seen.urls).toEqual(FILES.map((f) => url(f.path)));
     expect(seen.redirects.every((r) => r === "follow")).toBe(true);
 
-    // The question, asked once of the environment's own Python, with -I and the search process's environment.
+    // The question, asked once of the environment's own Python, with -I, -B (no bytecode written into search's own
+    // folder: the user's "Fix it") and the search process's environment.
     expect(python!.as).toBe("python");
     expect(path.resolve(python!.file)).toBe(path.resolve(envPython(ready.env)));
-    expect(python!.args.slice(0, 2)).toEqual(["-I", "-c"]);
-    expect(python!.args[2]).toContain("machine()");
-    expect(python!.args[3]).toBe(SHIPPED.code);
+    expect(python!.args.slice(0, 3)).toEqual(["-I", "-B", "-c"]);
+    expect(python!.args[3]).toContain("machine()");
+    expect(python!.args.slice(4)).toEqual([SHIPPED.code]);
     for (const [name, value] of Object.entries(searchEnv(s.paths, s.env))) expect(python!.env[name], name).toBe(value);
     expect(path.resolve(python!.cwd)).toBe(path.resolve(s.paths.home));
+    // The check, asked the same way, of this attempt's model folder (the user's "Add it").
+    expect(check!.as).toBe("python");
+    expect(path.resolve(check!.file)).toBe(path.resolve(envPython(ready.env)));
+    expect(check!.args.slice(0, 3)).toEqual(["-I", "-B", "-c"]);
+    expect(check!.args[3]).toContain("sample_ids(sys.argv[2])");
+    expect(check!.args.slice(4)).toEqual([SHIPPED.code, ready.model]);
+    for (const [name, value] of Object.entries(searchEnv(s.paths, s.env))) expect(check!.env[name], name).toBe(value);
+    expect(path.resolve(check!.cwd)).toBe(path.resolve(s.paths.home));
 
     expect(ready).toEqual({
       set: "cpu",
@@ -414,6 +423,75 @@ describe("install", () => {
       is: "failed",
       reason: "asking the environment what this machine can run failed: ModuleNotFoundError: No module named 'torch'",
     });
+  });
+
+  // The user's "Add it", after the model-load investigation of 2026-12-08: the text converter is built from the real
+  // model files, the way the load builds it, and one input's ids must start with <bos> (2) and end with <eos> (1).
+  it("fails with no ready file when the model's text converter cannot be built, with Python's last line", async () => {
+    const failure =
+      "ValueError: Could not load any image processor class for C:/a made-up folder. Missing optional dependencies: " +
+      "torchvision, Pillow.";
+    const s = setup({ TACHI_TEST_SEARCH_CHECK_FAIL: `Traceback (most recent call last):\n${failure}` });
+    served();
+    expect(await installed(s)).toEqual({
+      is: "failed",
+      reason: `checking the model's text converter failed: ${failure}`,
+    });
+    expect(existsSync(s.paths.ready)).toBe(false);
+  });
+
+  it("fails with no ready file when the converter leaves out its start or end marker", async () => {
+    for (const ids of ["[100, 1]", "[2, 100]", "[100]", "[]", "[2, 100, 1, 0]", '"2 100 1"', "not JSON"]) {
+      const s = setup({ TACHI_TEST_SEARCH_IDS: ids });
+      served();
+      expect(await installed(s), ids).toEqual({
+        is: "failed",
+        reason: "the model's text converter did not add its start and end markers",
+      });
+      expect(existsSync(s.paths.ready)).toBe(false);
+    }
+  });
+
+  // The user's "Clear it after install": search's own uv cache (UV_CACHE_DIR, under search's folder) goes once the
+  // install is ready, and stays after a failed one so a retry fetches nothing again.
+  it("removes search's own uv cache after an install, without following a link in it", async () => {
+    const s = setup();
+    served();
+    const outside = path.join(s.top, "outside");
+    mkdirSync(outside);
+    writeFileSync(path.join(outside, "kept.txt"), "not search's\n");
+    mkdirSync(path.join(s.paths.uvCache, "wheels-v7", "a-wheel"), { recursive: true });
+    writeFileSync(path.join(s.paths.uvCache, "wheels-v7", "a-wheel", "a.txt"), "cached\n");
+    symlinkSync(outside, path.join(s.paths.uvCache, "wheels-v7", "a-link"), "junction");
+    // One left by a removal that was cut off goes too.
+    const half = `${s.paths.uvCache}.0a1b2c.removing`;
+    mkdirSync(path.join(half, "archive-v0"), { recursive: true });
+    writeFileSync(path.join(half, "archive-v0", "b.txt"), "cached\n");
+    // A folder of another name beside it stays.
+    const other = path.join(s.paths.root, "uv-cache-not-ours");
+    mkdirSync(other);
+
+    expect((await installed(s)).is).toBe("ready");
+    expect(existsSync(s.paths.uvCache)).toBe(false);
+    expect(existsSync(half)).toBe(false);
+    expect(existsSync(other)).toBe(true);
+    expect(readFileSync(path.join(outside, "kept.txt"), "utf8")).toBe("not search's\n");
+    expect(readdirSync(s.paths.root).filter((n) => n.startsWith("uv-cache."))).toEqual([]);
+  });
+
+  it("keeps search's own uv cache after a failed install", async () => {
+    for (const more of [
+      { TACHI_TEST_SEARCH_CHECK_FAIL: "ValueError: a made-up failure" },
+      { TACHI_TEST_SEARCH_PROBE_FAIL: "ModuleNotFoundError: No module named 'torch'" },
+      { TACHI_TEST_UV_FAIL: "error: a made-up failure" },
+    ] as Record<string, string>[]) {
+      const s = setup(more);
+      served();
+      mkdirSync(path.join(s.paths.uvCache, "wheels-v7"), { recursive: true });
+      writeFileSync(path.join(s.paths.uvCache, "wheels-v7", "a.txt"), "cached\n");
+      expect((await installed(s)).is, JSON.stringify(more)).toBe("failed");
+      expect(readFileSync(path.join(s.paths.uvCache, "wheels-v7", "a.txt"), "utf8")).toBe("cached\n");
+    }
   });
 
   it("puts sfw in front of uv when given so: sfw's record holds uv and the same arguments", async () => {

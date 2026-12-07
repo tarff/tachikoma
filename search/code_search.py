@@ -686,7 +686,9 @@ class LoadFailed(Exception):
     """The model could not be loaded, for a reason other than room on the card (plan 2b item 33)."""
 
 
-# The only lines that call PyTorch or sentence-transformers are the seven functions below; a test stands in for them.
+# The only lines that call PyTorch, sentence-transformers or transformers are the nine functions below; tests stand in
+# for them (tests/search/py/fake_model.py for the process, test_load.py for the load's text route and the installer's
+# check).
 
 
 def machine():
@@ -720,13 +722,52 @@ def _set_budget(budget, total):
 
 def _load(folder, device, precision):
     """The model, after Motoko's load (Motoko tools/code_search.py:156-163): the text part only, the sequence limit
-    LIMIT, and the device and precision passed in."""
+    LIMIT, and the device and precision passed in; the same on every device.
+
+    Its text converter is the model's plain tokenizer, with only the plain-text route kept (the model-load investigation
+    of 2026-12-08; the user's choice "Text-only workaround"). sentence-transformers 6.3.0 always builds the model's
+    whole processor (sentence_transformers/base/modules/transformer.py:913-917, AutoProcessor.from_pretrained, by the
+    name imported at :20), and transformers 5.24.1 builds every part of it (processing_utils.py:1940-2020); the picture
+    part needs Pillow or torchvision (models/auto/image_processing_auto.py:93 and 404-425) and the video part both
+    (video_processing_utils.py:586), and search/uv.lock holds neither. So the tokenizer is handed over in the
+    processor's place. That alone is not enough: the model's own config keeps a "message" route, down which every text
+    is then sent (transformer.py:1407-1408), and a bare tokenizer's chat template adds no special tokens
+    (processing_utils.py:2399), where the full processor's call adds <bos> and <eos> (:2399-2404, and the model's
+    tokenizer.json post-processor); without them the scores fell from 0.72 to 0.48. Keeping only the "text" route
+    (transformer.py:969-987) sends each text to the tokenizer with padding and truncation (:1304-1305), which adds
+    them. Measured on 2026-12-08: the same token ids and bit-identical vectors as the full processor, on the card in
+    bfloat16 and on the processor in float32. The tokenizer stays handed over for the rest of the process, which loads
+    nothing else."""
     import torch
+    import sentence_transformers.base.modules.transformer as st_transformer
     from sentence_transformers import SentenceTransformer
+    st_transformer.AutoProcessor = _TextOnly
     model = SentenceTransformer(str(folder), device=device, config_kwargs=CFG["config_kwargs"],
                                 model_kwargs={"torch_dtype": getattr(torch, precision)})
+    first = model[0]
+    first.modality_config = {"text": first.modality_config["text"]}
+    first.input_formatter.supported_modalities = ["text"]
     model.max_seq_length = LIMIT
     return model
+
+
+def _converter(folder, **kwargs):
+    """The model's text converter: its plain tokenizer, from the model's folder (_load)."""
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(str(folder), **kwargs)
+
+
+class _TextOnly:
+    """What sentence-transformers builds in the processor's place (_load)."""
+    from_pretrained = staticmethod(_converter)
+
+
+def sample_ids(folder):
+    """The token ids _load's text route gives one short input: the tokenizer from the model's folder, called as
+    sentence-transformers' text route calls it (transformer.py:1304-1305). For the installer's check that they start
+    with <bos> and end with <eos> (the user's answer "Add it"); no weights are loaded and no graphics card is used."""
+    ids = _converter(folder)(CFG["query"]("where the model is loaded"), padding=True, truncation="longest_first")
+    return [int(i) for i in ids["input_ids"]]
 
 
 def _no_room(err):

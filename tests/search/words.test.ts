@@ -36,6 +36,7 @@ const TIMES =
   "depends on its size, and a smaller machine takes longer.";
 const DOWNLOAD = "Search is not set up yet, so this first downloads its Python packages and the model";
 const PYTHON = "(and Python itself if needed)";
+const DISK = "; once set up, search takes about 5.1 GB of disk space";
 
 describe("the questions, and the lines after them", () => {
   it("asks for a first build with the measured times, and names the download when search is not set up", () => {
@@ -55,7 +56,8 @@ describe("the questions, and the lines after them", () => {
     expect(said("cpu", "win32")).toBe(`${DOWNLOAD}, about 1.8 GB ${PYTHON}.`);
     expect(said("cpu", "darwin", "arm64")).toBe(`${DOWNLOAD}, about 1.8 GB ${PYTHON}.`);
     expect(said("nvidia", "darwin", "arm64")).toBe(`${DOWNLOAD}, about 1.8 GB ${PYTHON}.`);
-    expect(said("nvidia", "win32")).toBe(`${DOWNLOAD}, about 3.7 GB ${PYTHON}.`);
+    // The disk figure only where it was measured: Windows with a card (2026-12-08, Python included).
+    expect(said("nvidia", "win32")).toBe(`${DOWNLOAD}, about 3.7 GB ${PYTHON}${DISK}.`);
     expect(said("nvidia", "linux", "x64")).toBe(`${DOWNLOAD}, about 4.6 GB ${PYTHON}.`);
     expect(said("nvidia", "linux", "arm64")).toBe(`${DOWNLOAD}, about 4.8 GB ${PYTHON}.`);
     // No size on record: Linux's CPU build (PyTorch's server gives none), and Linux with a card on another processor.
@@ -71,7 +73,8 @@ describe("the questions, and the lines after them", () => {
     );
     expect(W.rebuild("machine", { set: "nvidia", system: "win32", arch: "x64" })).toBe(
       "Search by meaning: this project's index was built for a graphics card feature this machine does not have, so " +
-        `it cannot be searched. A rebuild reads every file again. ${TIMES} ${DOWNLOAD}, about 3.7 GB ${PYTHON}. ` +
+        `it cannot be searched. A rebuild reads every file again. ${TIMES} ${DOWNLOAD}, about 3.7 GB ${PYTHON}` +
+        `${DISK}. ` +
         "Rebuild it now?",
     );
   });

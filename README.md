@@ -1153,7 +1153,11 @@ is not asked again. A later Tachikoma whose model, or way of splitting files, ha
 again before it rebuilds. If search is not set up yet, the same yes first downloads its Python
 packages and the model into Tachikoma's data folder, checked against their hashes: about 1.8 GB on
 Windows without an NVIDIA graphics card and on a Mac, about 3.7 GB on Windows with one, and about
-4.6 GB on Linux with one (about 4.8 GB on ARM), plus Python itself if needed. Each adds up the
+4.6 GB on Linux with one (about 4.8 GB on ARM), plus Python itself if needed. Set up, search takes
+more space than it downloads, as the packages are unpacked: about 5.1 GB on Windows with an NVIDIA
+card, Python included (measured on 2026-12-08); the other sets have not been measured. Once search
+is set up, the packages it downloaded are removed; a set-up that fails keeps them, so trying again
+downloads nothing. Each adds up the
 package sizes the lock file Tachikoma ships records, PyTorch's measured builds where the lock
 records no size, and the model's listed size; Linux without an NVIDIA card has no figure, as the
 lock records none. Setting search up needs [uv](https://docs.astral.sh/uv/) on PATH; without uv,

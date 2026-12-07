@@ -38,10 +38,15 @@ const size = ({ set, system, arch }: Download) =>
   : system === "linux" && set === "nvidia" && arch === "x64" ? "about 4.6 GB"
   : system === "linux" && set === "nvidia" && arch === "arm64" ? "about 4.8 GB"
   : undefined;
+// Its space on disk once set up, only where it was measured (the user's choice, 2026-12-08): Windows with an NVIDIA
+// card, 5,144,009,728 bytes allocated for search's whole folder, Python included and uv's cache removed. The lock
+// records download sizes only, so the other sets have no figure.
+const disk = ({ set, system }: Download) => system === "win32" && set === "nvidia" ? "about 5.1 GB" : undefined;
 const download = (d: Download) => {
   const s = size(d);
+  const k = disk(d);
   return "Search is not set up yet, so this first downloads its Python packages and the model" +
-    `${s ? `, ${s}` : ""} (and Python itself if needed).`;
+    `${s ? `, ${s}` : ""} (and Python itself if needed)${k ? `; once set up, search takes ${k} of disk space` : ""}.`;
 };
 
 // Why an index is not used: another model, revision or splitting rules; bfloat16 on a machine that cannot run it,

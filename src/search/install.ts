@@ -31,8 +31,9 @@ import { SHIPPED } from "./shipped.js";
 // Search's installer (release 11 plan, step 10), modelled on memory's (src/memory/install.ts). Under the install lock
 // in search's own folder it finds the graphics card and picks the NVIDIA or CPU set, installs the shipped lock with uv
 // into a folder of this attempt's own, puts the model's files in a folder of this attempt's own, each kept only if its
-// SHA-256 is the recorded one, asks the environment's own Python what this machine can run, and only then writes the
-// ready file, which names those two folders (plan 2b items 31 and 33). A folder the ready file does not name is never
+// SHA-256 is the recorded one, asks the environment's own Python what this machine can run, checks the model's text
+// converter with it, and only then writes the ready file, which names those two folders (plan 2b items 31 and 33), and
+// removes search's own uv cache. A folder the ready file does not name is never
 // used, so a uv that outlives a stopped Tachikoma, or its sfw wrapper, can only write where nobody looks. What it
 // answers is for its caller, which words it (src/search/words.ts); none of it is shown as it is.
 
@@ -198,9 +199,20 @@ export function searchEnv(
 }
 
 // The question to the environment's Python: search/code_search.py's own machine(), loaded from its path.
-const PROBE =
+const LOADED =
   "import importlib.util, json, sys; s = importlib.util.spec_from_file_location('code_search', sys.argv[1]); " +
-  "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); print(json.dumps(m.machine()))";
+  "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); ";
+const PROBE = `${LOADED}print(json.dumps(m.machine()))`;
+// The check (the user's "Add it", after the model-load investigation of 2026-12-08): the token ids of one short input,
+// from the model's text converter built from this attempt's model folder as the load builds it (code_search.py,
+// sample_ids); no weights are loaded and no graphics card is used. They must start with <bos> and end with <eos>, ids 2
+// and 1 in the model's tokenizer.json, which the load's text route adds and whose loss changed every vector.
+const CHECK = `${LOADED}print(json.dumps(m.sample_ids(sys.argv[2])))`;
+const BOS = 2;
+const EOS = 1;
+// The environment's Python is asked with -I, and with -B so that it writes no bytecode into search's own folder (the
+// repo's search/__pycache__ in development, the package's in an npm install: the user's "Fix it").
+const ASKED = ["-I", "-B", "-c"];
 
 // nvidia-smi's list of the cards' names, one a line (plan 2b item 17: it runs and lists a card).
 const SMI_QUERY = ["--query-gpu=name", "--format=csv,noheader"];
@@ -449,10 +461,10 @@ async function installLocked(o: InstallOptions, env: NodeJS.ProcessEnv, uv: Prog
     if (!kept.has(f.path)) await download(model.url(f.path), placed(folder, f.path), f, signal);
   }
 
-  // The environment's own Python with -I and the search process's environment, asked once.
+  // The environment's own Python with -I, -B and the search process's environment, asked once, then checked once.
   const p = (o.launch ?? ((file: string) => ({ command: file, args: [] })))(python);
   const asked = await run(
-    { command: p.command, args: [...p.args, "-I", "-c", PROBE, SHIPPED.code] },
+    { command: p.command, args: [...p.args, ...ASKED, PROBE, SHIPPED.code] },
     paths.home,
     searchEnv(paths, env),
     signal,
@@ -461,6 +473,15 @@ async function installLocked(o: InstallOptions, env: NodeJS.ProcessEnv, uv: Prog
   if (asked.code !== 0) throw new Error(`asking the environment what this machine can run failed: ${said(asked)}`);
   const machine = answer(asked.stdout);
   if (!machine) throw new Error(`the environment's answer to what this machine can run was not understood`);
+  const checked = await run(
+    { command: p.command, args: [...p.args, ...ASKED, CHECK, SHIPPED.code, folder] },
+    paths.home,
+    searchEnv(paths, env),
+    signal,
+    o.kill,
+  );
+  if (checked.code !== 0) throw new Error(`checking the model's text converter failed: ${said(checked)}`);
+  if (!hasMarkers(checked.stdout)) throw new Error("the model's text converter did not add its start and end markers");
   if (signal?.aborted) throw new Stopped();
 
   const ready: Ready = {
@@ -475,6 +496,7 @@ async function installLocked(o: InstallOptions, env: NodeJS.ProcessEnv, uv: Prog
   const temp = `${paths.ready}.${path.basename(attempt)}.tmp`;
   writeFileSync(temp, `${JSON.stringify(ready)}\n`);
   renameSync(temp, paths.ready);
+  await emptyCache(paths);
   return { is: "ready", ready };
 }
 
@@ -484,6 +506,43 @@ function answer(stdout: string): Machine | null {
     return isMachine(m) ? { device: m.device, bfloat16: m.bfloat16 } : null;
   } catch {
     return null;
+  }
+}
+
+// Whether the check's last line is a list of token ids starting with <bos> and ending with <eos>.
+function hasMarkers(stdout: string): boolean {
+  try {
+    const ids: unknown = JSON.parse(stdout.trim().split("\n").at(-1) ?? "");
+    return Array.isArray(ids) && ids.length >= 2 && ids[0] === BOS && ids.at(-1) === EOS;
+  } catch {
+    return false;
+  }
+}
+
+// Search's own uv cache (UV_CACHE_DIR, uvEnv: <search>/uv-cache), removed once an install is ready (the user's "Clear
+// it after install": it held 3.5 GB of downloaded packages beside the 3.5 GB environment). Only after an install that
+// is ready, so a failed one keeps it and its retry fetches nothing again. Under the install lock, so no uv of search's
+// is using it. It is renamed first, so a removal that is cut off never leaves uv a half-removed cache, then removed
+// without following a link or junction; one left by a removal that was cut off, of the same name with a random part
+// and ".removing", is removed now. What cannot be removed is left for the next install.
+async function emptyCache(paths: SearchPaths): Promise<void> {
+  const name = path.basename(paths.uvCache);
+  const parent = path.dirname(paths.uvCache);
+  try {
+    renameSync(paths.uvCache, `${paths.uvCache}.${randomBytes(3).toString("hex")}.removing`);
+  } catch {
+    // none there, or in use: nothing to set aside
+  }
+  let entries;
+  try {
+    entries = readdirSync(parent, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (e.isDirectory() && e.name.startsWith(name) && /^\.[0-9a-f]{6}\.removing$/.test(e.name.slice(name.length))) {
+      await removeTree(path.join(parent, e.name)).catch(() => {});
+    }
   }
 }
 

@@ -34,6 +34,10 @@ one (`node dist\cli.js` from this folder works too).
   ARM), plus Python itself if needed. Linux without an NVIDIA card has no figure, as the lock records none. Each is
   a sum of the package sizes the shipped lock file records, PyTorch's measured builds where the lock records no
   size, and the model's listed size. None was measured by a real install.
+- **Space on disk.** On this PC the question adds "once set up, search takes about 5.1 GB of disk space": search's
+  whole folder took 5,144,009,728 bytes after a real install on 2026-12-08 (the environment 3.5 GB, the model
+  1.5 GB, Python 0.09 GB), with the downloaded packages removed. Only Windows with an NVIDIA card was measured, so
+  the other sets' questions give no disk figure.
 - **Build time.** The question says a build took "about 7 minutes on an RTX 4070 graphics card (measured on
   2026-12-06)". That is 428.5 s for a whole build of Tachikoma's own git-tracked files, measured on 2026-12-05 and
   06 with a measuring script and an older PyTorch (2.14.1). On the processor it is an estimate of about 2 hours on
@@ -52,8 +56,8 @@ for a graphics card and then takes the install path.
    not only by the words in them. On Tachikoma's own code, a build took about 7 minutes on an RTX 4070 graphics
    card (measured on 2026-12-06) and is estimated at about 2 hours on a processor using 12 threads (from a 5-minute
    sample). Your project's time depends on its size, and a smaller machine takes longer. Search is not set up yet,
-   so this first downloads its Python packages and the model, about 3.7 GB (and Python itself if needed). Build it
-   now? [y/n]"
+   so this first downloads its Python packages and the model, about 3.7 GB (and Python itself if needed); once set
+   up, search takes about 5.1 GB of disk space. Build it now? [y/n]"
 
    Check that it says "about 3.7 GB". That shows the card check found the NVIDIA card. "about 1.8 GB" here would
    mean it did not.
@@ -206,6 +210,14 @@ case), the lock check against the shipped lock with nothing fetched, and the pac
 files are in it; no test file, no `.search-test/`, no `.pyc` file and no `__pycache__` folder). Measurement 8
 checked once that PyTorch stops with its own out-of-memory error under the budget a build sets, with one piece, on
 the older PyTorch.
+
+**A real install and a trial build** (2026-12-08, outside a window): the production build's installer set search up
+on this PC with the NVIDIA set in 92 s, reusing files already downloaded; the check of the model's text converter
+passed, uv's downloaded packages were removed, and search's folder took about 5.1 GB, its longest path 231
+characters. Through the real search process, a trial folder of copies of search's 12 source files was built on the
+graphics card in 39 s (13 pieces); `SearchCode` put `words.ts` first for "where the download size is worked out"
+and `install.ts` first for "where the graphics card is looked for", and a refresh after one change encoded only
+that file's piece, in 149 ms. The trial's index was removed with Tachikoma's own removal; the install was kept.
 
 **The CI-equivalent test run** (2026-12-08, CI's own command and settings, with search's test Python named): CI's
 command leaves out `tests/tui/external.test.ts`, so this is not the full suite. No test failed. 8,636 tests passed

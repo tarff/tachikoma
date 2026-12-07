@@ -1214,13 +1214,26 @@ class TorchCallsTest(unittest.TestCase):
         torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: mps))
         torch.set_num_threads = lambda n: calls.append(("threads", n))
         st = types.ModuleType("sentence_transformers")
+        # The module whose processor _load hands over, and the first module whose routes it pins (test_load.py).
+        transformer = types.ModuleType("sentence_transformers.base.modules.transformer")
+        st.base = types.ModuleType("sentence_transformers.base")
+        st.base.modules = types.ModuleType("sentence_transformers.base.modules")
+        st.base.modules.transformer = transformer
 
         class SentenceTransformer:
             def __init__(self, folder, device, config_kwargs, model_kwargs):
                 calls.append(("load", folder, device, config_kwargs, model_kwargs))
+                self.first = types.SimpleNamespace(modality_config={"text": {}, "message": {}},
+                                                   input_formatter=types.SimpleNamespace())
+
+            def __getitem__(self, i):
+                return self.first
 
         st.SentenceTransformer = SentenceTransformer
-        patch = mock.patch.dict(sys.modules, {"torch": torch, "sentence_transformers": st})
+        patch = mock.patch.dict(sys.modules, {
+            "torch": torch, "sentence_transformers": st, "sentence_transformers.base": st.base,
+            "sentence_transformers.base.modules": st.base.modules,
+            "sentence_transformers.base.modules.transformer": transformer})
         patch.start()
         self.addCleanup(patch.stop)
         return torch, calls
