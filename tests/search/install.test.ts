@@ -350,13 +350,16 @@ describe("install", () => {
     expect(python!.args.slice(4)).toEqual([SHIPPED.code]);
     for (const [name, value] of Object.entries(searchEnv(s.paths, s.env))) expect(python!.env[name], name).toBe(value);
     expect(path.resolve(python!.cwd)).toBe(path.resolve(s.paths.home));
-    // The check, asked the same way, of this attempt's model folder (the user's "Add it").
+    // The check, asked the same way, of this attempt's model folder (the user's "Load and encode once"), with any
+    // graphics card hidden from it; the question above sees the card.
     expect(check!.as).toBe("python");
     expect(path.resolve(check!.file)).toBe(path.resolve(envPython(ready.env)));
     expect(check!.args.slice(0, 3)).toEqual(["-I", "-B", "-c"]);
-    expect(check!.args[3]).toContain("sample_ids(sys.argv[2])");
+    expect(check!.args[3]).toContain("m.check(sys.argv[2])");
     expect(check!.args.slice(4)).toEqual([SHIPPED.code, ready.model]);
-    for (const [name, value] of Object.entries(searchEnv(s.paths, s.env))) expect(check!.env[name], name).toBe(value);
+    const hidden = { ...searchEnv(s.paths, s.env), CUDA_VISIBLE_DEVICES: "-1" };
+    for (const [name, value] of Object.entries(hidden)) expect(check!.env[name], name).toBe(value);
+    expect(python!.env.CUDA_VISIBLE_DEVICES).toBe(searchEnv(s.paths, s.env).CUDA_VISIBLE_DEVICES);
     expect(path.resolve(check!.cwd)).toBe(path.resolve(s.paths.home));
 
     expect(ready).toEqual({
@@ -425,9 +428,13 @@ describe("install", () => {
     });
   });
 
-  // The user's "Add it", after the model-load investigation of 2026-12-08: the text converter is built from the real
-  // model files, the way the load builds it, and one input's ids must start with <bos> (2) and end with <eos> (1).
-  it("fails with no ready file when the model's text converter cannot be built, with Python's last line", async () => {
+  // The user's "Load and encode once", after the review of the model-load fix: the model is loaded from the real model
+  // files as search loads it, on the processor, and one question encoded; the ids its encode made must start with
+  // <bos> (2) and end with <eos> (1), and the vector must have the width the model names and the length 1.
+  const sample = (ids: unknown, width: unknown, dimension: unknown, length: unknown) =>
+    JSON.stringify({ ids, width, dimension, length });
+
+  it("fails with no ready file when the model cannot be loaded or encoded on the processor", async () => {
     const failure =
       "ValueError: Could not load any image processor class for C:/a made-up folder. Missing optional dependencies: " +
       "torchvision, Pillow.";
@@ -435,20 +442,70 @@ describe("install", () => {
     served();
     expect(await installed(s)).toEqual({
       is: "failed",
-      reason: `checking the model's text converter failed: ${failure}`,
+      reason: `checking the model on the processor failed: ${failure}`,
     });
     expect(existsSync(s.paths.ready)).toBe(false);
   });
 
-  it("fails with no ready file when the converter leaves out its start or end marker", async () => {
-    for (const ids of ["[100, 1]", "[2, 100]", "[100]", "[]", "[2, 100, 1, 0]", '"2 100 1"', "not JSON"]) {
-      const s = setup({ TACHI_TEST_SEARCH_IDS: ids });
+  it("fails with no ready file when the check's answer is not understood", async () => {
+    for (const answer of [
+      '"2 100 1"',
+      "not JSON",
+      "[2, 100, 1]",
+      "NaN",
+      '{"ids": [2, 100, 1]}',
+      sample([2, "100", 1], 768, 768, 1),
+      sample([2, 100, 1], "768", 768, 1),
+      sample([2, 100, 1], 768, 0, 1),
+      sample([2, 100, 1], 768, 768, "1"),
+      '{"ids": [2, 100, 1], "width": 768, "dimension": 768, "length": NaN}',
+    ]) {
+      const s = setup({ TACHI_TEST_SEARCH_CHECK: answer });
       served();
-      expect(await installed(s), ids).toEqual({
+      expect(await installed(s), answer).toEqual({
+        is: "failed",
+        reason: "the answer from checking the model was not understood",
+      });
+      expect(existsSync(s.paths.ready)).toBe(false);
+    }
+  });
+
+  it("fails with no ready file when the ids its encode made leave out the start or end marker", async () => {
+    for (const ids of [[100, 1], [2, 100], [100], [], [2, 100, 1, 0]]) {
+      const s = setup({ TACHI_TEST_SEARCH_CHECK: sample(ids, 768, 768, 1) });
+      served();
+      expect(await installed(s), JSON.stringify(ids)).toEqual({
         is: "failed",
         reason: "the model's text converter did not add its start and end markers",
       });
       expect(existsSync(s.paths.ready)).toBe(false);
+    }
+  });
+
+  it("fails with no ready file when the vector is not the width the model names", async () => {
+    const s = setup({ TACHI_TEST_SEARCH_CHECK: sample([2, 100, 1], 767, 768, 1) });
+    served();
+    expect(await installed(s)).toEqual({
+      is: "failed",
+      reason: "the model gave a vector of 767 numbers where it names 768",
+    });
+    expect(existsSync(s.paths.ready)).toBe(false);
+  });
+
+  it("fails with no ready file when the vector is not of length 1, and takes float32's rounding", async () => {
+    for (const length of [1.01, 0.5, 0, 1.0002, 0.9998]) {
+      const s = setup({ TACHI_TEST_SEARCH_CHECK: sample([2, 100, 1], 768, 768, length) });
+      served();
+      expect(await installed(s), String(length)).toEqual({
+        is: "failed",
+        reason: `the model's vector was not scaled to length 1 (its length was ${length})`,
+      });
+      expect(existsSync(s.paths.ready)).toBe(false);
+    }
+    for (const length of [1.0000000107740814, 1.00009, 0.99991]) {
+      const s = setup({ TACHI_TEST_SEARCH_CHECK: sample([2, 100, 1], 768, 768, length) });
+      served();
+      expect((await installed(s)).is, String(length)).toBe("ready");
     }
   });
 

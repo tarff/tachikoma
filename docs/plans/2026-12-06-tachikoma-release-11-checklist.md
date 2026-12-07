@@ -212,9 +212,11 @@ checked once that PyTorch stops with its own out-of-memory error under the budge
 the older PyTorch.
 
 **A real install and a trial build** (2026-12-08, outside a window): the production build's installer set search up
-on this PC with the NVIDIA set in 92 s, reusing files already downloaded; the check of the model's text converter
-passed, uv's downloaded packages were removed, and search's folder took about 5.1 GB, its longest path 231
-characters. Through the real search process, a trial folder of copies of search's 12 source files was built on the
+on this PC with the NVIDIA set in 92 s, reusing files already downloaded; uv's downloaded packages were removed, and
+search's folder took about 5.1 GB, its longest path 231 characters. The install's check as it now is (the model
+loaded on the processor and one question encoded, with the graphics card hidden) was then run on that install as the
+installer runs it: it passed in about 8.6 s, at a peak of 2.3 GB of memory in use; Windows set aside up to 4.5 GB
+for it. Through the real search process, a trial folder of copies of search's 12 source files was built on the
 graphics card in 39 s (13 pieces); `SearchCode` put `words.ts` first for "where the download size is worked out"
 and `install.ts` first for "where the graphics card is looked for", and a refresh after one change encoded only
 that file's piece, in 149 ms. The trial's index was removed with Tachikoma's own removal; the install was kept.
@@ -252,6 +254,10 @@ From the plan:
 - Intel Macs, and Windows on ARM with an NVIDIA card, cannot install from the lock: search needs an Apple-silicon
   Mac with macOS 14 or newer. On those machines setting search up should fail (not tried) and search stays off with
   the reason. The lock is not narrowed (your choice at step 1).
+- Setting search up briefly needs about 2.3 GB of free memory: before it says search is ready, it loads the model on
+  the processor and encodes one question with it, to check that the model works. Measured on this PC on 2026-12-08,
+  that step took 2.3 GB of memory at its peak and about 8.5 seconds, and Windows set aside up to 4.5 GB for it. A
+  machine with less free memory was not tried.
 - The Linux download sizes are the lock's sums, not a real download; Linux without an NVIDIA card has no figure.
 - The title the model reads with each file (the project folder's name and the file's path) was measured only on
   Tachikoma's own code.

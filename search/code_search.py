@@ -762,12 +762,19 @@ class _TextOnly:
     from_pretrained = staticmethod(_converter)
 
 
-def sample_ids(folder):
-    """The token ids _load's text route gives one short input: the tokenizer from the model's folder, called as
-    sentence-transformers' text route calls it (transformer.py:1304-1305). For the installer's check that they start
-    with <bos> and end with <eos> (the user's answer "Add it"); no weights are loaded and no graphics card is used."""
-    ids = _converter(folder)(CFG["query"]("where the model is loaded"), padding=True, truncation="longest_first")
-    return [int(i) for i in ids["input_ids"]]
+def check(folder):
+    """The installer's check that search's own load works (the user's answer "Load and encode once"): the model
+    loaded by _load on the processor in float32, and one question encoded as search encodes one. Gives the token ids
+    sentence-transformers' encode makes for it, by the model's preprocess, which its encode calls for each batch
+    (sentence-transformers 6.3.0, sentence_transformer/model.py:969, with no prompt: the model's default_prompt_name
+    is null), the vector's width, the width the model gives, and the vector's length. The installer checks them and
+    hides any graphics card from this process."""
+    model = _load(folder, "cpu", "float32")
+    question = "where the model is loaded"
+    ids = model.preprocess([CFG["query"](question)])["input_ids"][0].tolist()
+    [vector] = encode(model, CFG, [question], "query", 1)
+    return {"ids": [int(i) for i in ids], "width": len(vector), "dimension": int(model.get_embedding_dimension()),
+            "length": float(np.linalg.norm(np.asarray(vector, dtype=np.float64)))}
 
 
 def _no_room(err):

@@ -1153,14 +1153,14 @@ is not asked again. A later Tachikoma whose model, or way of splitting files, ha
 again before it rebuilds. If search is not set up yet, the same yes first downloads its Python
 packages and the model into Tachikoma's data folder, checked against their hashes: about 1.8 GB on
 Windows without an NVIDIA graphics card and on a Mac, about 3.7 GB on Windows with one, and about
-4.6 GB on Linux with one (about 4.8 GB on ARM), plus Python itself if needed. Set up, search takes
-more space than it downloads, as the packages are unpacked: about 5.1 GB on Windows with an NVIDIA
-card, Python included (measured on 2026-12-08); the other sets have not been measured. Once search
-is set up, the packages it downloaded are removed; a set-up that fails keeps them, so trying again
-downloads nothing. Each adds up the
+4.6 GB on Linux with one (about 4.8 GB on ARM), plus Python itself if needed. Each adds up the
 package sizes the lock file Tachikoma ships records, PyTorch's measured builds where the lock
 records no size, and the model's listed size; Linux without an NVIDIA card has no figure, as the
-lock records none. Setting search up needs [uv](https://docs.astral.sh/uv/) on PATH; without uv,
+lock records none. Set up, search takes more space than it downloads, as the packages are unpacked:
+about 5.1 GB on Windows with an NVIDIA card, Python included (measured on 2026-12-08); the other
+sets have not been measured. Once search is set up, the packages it downloaded are removed; a set-up
+that fails keeps them, so trying again downloads nothing. Setting search up needs
+[uv](https://docs.astral.sh/uv/) on PATH; without uv,
 search stays off and a line says so. uv goes through sfw when sfw is on PATH; the model's download
 does not. The build runs in the background while you work, and the status line's `index` part shows
 how far it has got, such as `index 3,120/11,764, about 40 min left`; `--status` takes `index`.
@@ -4078,6 +4078,11 @@ sessions](#saved-sessions)), leaves these open:
   no NVIDIA build for it. On Intel Macs, and on Windows on ARM with an NVIDIA card, setting search
   up should fail (not tried), and search stays off with the reason. Windows on ARM without an
   NVIDIA card gets the processor build, which PyTorch has for it; that was not tried either.
+- **Setting search up briefly needs about 2.3 GB of free memory.** Before it says search is ready,
+  it loads the model on the processor and encodes one question with it, to check that the model
+  works. On the PC this was measured on (Windows with an NVIDIA card, 2026-12-08), that step took
+  2.3 GB of memory at its peak and about 8.5 seconds, and Windows set aside up to 4.5 GB for it. A
+  machine with less free memory was not tried.
 - **The title the model reads with each file was measured only on Tachikoma's own code.** That
   title is the project folder's name and the file's path; the measurement used `tachikoma/` and the
   path, so how well search finds files under other titles, in other projects, was not measured.

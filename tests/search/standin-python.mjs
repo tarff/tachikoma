@@ -8,7 +8,7 @@
 // it. That stand-in is a script at the Python's own path, which the test starts with Node; it loads this file again,
 // which then acts as that Python, taking only `-I -B -c` (no bytecode written): `-I -B -c <code> <program>` (the
 // installer's question) prints what PyTorch would report, and `-I -B -c <code> <program> <model folder>` (the
-// installer's check, its code calling sample_ids) prints the token ids of one short input.
+// installer's check, its code calling check()) prints what loading the model and encoding one question gave.
 // Run as `node standin-python.mjs --sfw <program> <arguments>` it acts as sfw: it records the rest and runs it as a
 // program, passing on its output and exit code.
 //
@@ -22,7 +22,8 @@
 //   fails, as a wrapper that exits while what it started goes on;
 // - TACHI_TEST_SEARCH_MACHINE: the JSON the Python prints, {"device":"cpu","bfloat16":false} when not set;
 // - TACHI_TEST_SEARCH_PROBE_FAIL: the Python writes this to its error stream and exits 1;
-// - TACHI_TEST_SEARCH_IDS: what the check prints, "[2, 100, 1]" (<bos>, a word, <eos>) when not set;
+// - TACHI_TEST_SEARCH_CHECK: the JSON the check prints; when not set, the token ids <bos>, a word and <eos>, a vector
+//   of the 768 numbers the model names, and the length 1;
 // - TACHI_TEST_SEARCH_CHECK_FAIL: the check writes this to its error stream and exits 1.
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -64,12 +65,13 @@ if (role === "sfw") {
   }
 } else if (python) {
   const asked = args[0] === "-I" && args[1] === "-B" && args[2] === "-c";
-  if (asked && args.length === 6 && args[3].includes("sample_ids(")) {
+  if (asked && args.length === 6 && args[3].includes(".check(")) {
     if (process.env.TACHI_TEST_SEARCH_CHECK_FAIL) {
       process.stderr.write(`${process.env.TACHI_TEST_SEARCH_CHECK_FAIL}\n`);
       process.exitCode = 1;
     } else {
-      process.stdout.write(`${process.env.TACHI_TEST_SEARCH_IDS ?? "[2, 100, 1]"}\n`);
+      const fine = '{"ids": [2, 100, 1], "width": 768, "dimension": 768, "length": 1.0}';
+      process.stdout.write(`${process.env.TACHI_TEST_SEARCH_CHECK ?? fine}\n`);
     }
   } else if (asked && args.length === 5) {
     if (process.env.TACHI_TEST_SEARCH_PROBE_FAIL) {

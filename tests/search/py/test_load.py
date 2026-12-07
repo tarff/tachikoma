@@ -1,5 +1,6 @@
-"""The model's load takes the text route only, and the installer's check asks for that route's token ids (the
-model-load investigation of 2026-12-08 and the user's answers after it: "Text-only workaround" and "Add it").
+"""The model's load takes the text route only, and the installer's check loads the model that way and encodes one
+question (the model-load investigation of 2026-12-08 and the user's answers after it: "Text-only workaround", "Add it"
+and, after the fix's review, "Load and encode once").
 
 sentence-transformers 6.3.0 always builds the model's whole processor, whose picture and video parts need Pillow and
 torchvision, which search/uv.lock does not hold. search/code_search.py's _load hands it the plain tokenizer in the
@@ -9,11 +10,14 @@ transformers are stood in for here by modules of the test's own, so nothing is l
 measured equal to the full processor's in the investigation and on the real install.
 """
 import importlib.util
+import math
 import sys
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import numpy as np
 
 CODE = Path(__file__).resolve().parents[3] / "search" / "code_search.py"
 FOLDER = "C:/a made-up model folder"
@@ -77,7 +81,9 @@ def stand_ins():
 
     class SentenceTransformer:
         """Builds its first module as sentence-transformers does: the processor from the name its transformer module
-        imported (transformer.py:20 and 913-917), with the hub's keyword arguments."""
+        imported (transformer.py:20 and 913-917), with the hub's keyword arguments. Its encode turns each text into
+        ids by its preprocess (sentence_transformer/model.py:969), down the "message" route while that route is there
+        (transformer.py:1407-1408: the chat template, no markers) and else down the text route (:1304-1305)."""
 
         def __init__(self, folder, **kwargs):
             seen["model"] = (folder, kwargs)
@@ -86,6 +92,24 @@ def stand_ins():
 
         def __getitem__(self, i):
             return self.modules[i]
+
+        def preprocess(self, inputs, prompt=None):
+            seen.setdefault("preprocess", []).append((list(inputs), prompt))
+            first = self.modules[0]
+            rows = [first.processor(t, padding=True, truncation="longest_first")["input_ids"] for t in inputs]
+            if "message" in first.modality_config:
+                rows = [row[1:-1] for row in rows]
+            return {"input_ids": np.array(rows)}
+
+        def encode(self, texts, batch_size, normalize_embeddings):
+            seen.setdefault("encode", []).append((list(texts), batch_size, normalize_embeddings))
+            for t in texts:
+                self.preprocess([t])
+            vector = np.array([3.0, 4.0], dtype=np.float32) / (5 if normalize_embeddings else 1)
+            return np.stack([vector] * len(texts))
+
+        def get_embedding_dimension(self):
+            return 2
 
     torch = types.ModuleType("torch")
     torch.bfloat16, torch.float32 = "bf16 dtype", "fp32 dtype"
@@ -123,26 +147,33 @@ class Load(unittest.TestCase):
                 self.assertEqual(model.max_seq_length, cs.LIMIT)
 
 
-class SampleIds(unittest.TestCase):
-    def test_the_check_tokenizes_one_short_input_as_the_text_route_does(self):
+class Check(unittest.TestCase):
+    def test_the_check_loads_the_model_as_search_does_on_the_processor_in_float32(self):
         fakes, seen = stand_ins()
         with mock.patch.dict(sys.modules, fakes):
-            ids = cs.sample_ids(FOLDER)
-        [tok] = seen["tokenizers"]
-        self.assertEqual(tok.folder, FOLDER)
-        # sentence-transformers' text route calls the tokenizer with these (transformer.py:1304-1305).
-        [(text, kwargs)] = tok.calls
-        self.assertEqual(kwargs, {"padding": True, "truncation": "longest_first"})
-        self.assertTrue(text.startswith("task: code retrieval | query: "))
-        self.assertEqual(ids[0], 2)
-        self.assertEqual(ids[-1], 1)
-        self.assertTrue(all(type(i) is int for i in ids))
+            cs.check(FOLDER)
+        self.assertEqual(seen["model"], (FOLDER, {
+            "device": "cpu", "config_kwargs": {"vision_config": None, "audio_config": None},
+            "model_kwargs": {"torch_dtype": "fp32 dtype"}}))
 
-    def test_the_check_loads_no_model(self):
+    def test_the_check_gives_the_ids_its_encode_made_and_the_vector_s_width_and_length(self):
         fakes, seen = stand_ins()
         with mock.patch.dict(sys.modules, fakes):
-            cs.sample_ids(FOLDER)
-        self.assertNotIn("model", seen)
+            got = cs.check(FOLDER)
+        # One query, encoded as search encodes a question; the ids are the ones its encode's preprocess made for it.
+        [(texts, batch, normalized)] = seen["encode"]
+        self.assertEqual((len(texts), batch, normalized), (1, 1, True))
+        self.assertTrue(texts[0].startswith("task: code retrieval | query: "))
+        self.assertEqual(seen["preprocess"][0], (texts, None))
+        self.assertTrue(all(p == (texts, None) for p in seen["preprocess"]))
+        [tok] = seen["tokenizers"]
+        self.assertEqual(got["ids"], tok(texts[0])["input_ids"])
+        self.assertEqual((got["ids"][0], got["ids"][-1]), (2, 1))
+        self.assertTrue(all(type(i) is int for i in got["ids"]))
+        self.assertEqual((got["width"], got["dimension"]), (2, 2))
+        self.assertTrue(math.isclose(got["length"], 1.0, rel_tol=1e-6))
+        self.assertTrue(all(type(got[k]) is int for k in ("width", "dimension")))
+        self.assertIs(type(got["length"]), float)
 
 
 if __name__ == "__main__":

@@ -31,9 +31,9 @@ import { SHIPPED } from "./shipped.js";
 // Search's installer (release 11 plan, step 10), modelled on memory's (src/memory/install.ts). Under the install lock
 // in search's own folder it finds the graphics card and picks the NVIDIA or CPU set, installs the shipped lock with uv
 // into a folder of this attempt's own, puts the model's files in a folder of this attempt's own, each kept only if its
-// SHA-256 is the recorded one, asks the environment's own Python what this machine can run, checks the model's text
-// converter with it, and only then writes the ready file, which names those two folders (plan 2b items 31 and 33), and
-// removes search's own uv cache. A folder the ready file does not name is never
+// SHA-256 is the recorded one, asks the environment's own Python what this machine can run, loads the model with it
+// on the processor and encodes one question, and only then writes the ready file, which names those two folders (plan
+// 2b items 31 and 33), and removes search's own uv cache. A folder the ready file does not name is never
 // used, so a uv that outlives a stopped Tachikoma, or its sfw wrapper, can only write where nobody looks. What it
 // answers is for its caller, which words it (src/search/words.ts); none of it is shown as it is.
 
@@ -203,13 +203,20 @@ const LOADED =
   "import importlib.util, json, sys; s = importlib.util.spec_from_file_location('code_search', sys.argv[1]); " +
   "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); ";
 const PROBE = `${LOADED}print(json.dumps(m.machine()))`;
-// The check (the user's "Add it", after the model-load investigation of 2026-12-08): the token ids of one short input,
-// from the model's text converter built from this attempt's model folder as the load builds it (code_search.py,
-// sample_ids); no weights are loaded and no graphics card is used. They must start with <bos> and end with <eos>, ids 2
-// and 1 in the model's tokenizer.json, which the load's text route adds and whose loss changed every vector.
-const CHECK = `${LOADED}print(json.dumps(m.sample_ids(sys.argv[2])))`;
+// The check (the user's "Load and encode once", after the review of the model-load fix): the model loaded from this
+// attempt's model folder as search loads it, on the processor in float32, and one question encoded (code_search.py,
+// check). Any graphics card is hidden from it (CUDA_VISIBLE_DEVICES: an index that is not valid shows none of the
+// cards after it). The ids its encode made must start with <bos> and end with <eos>, ids 2 and 1 in the model's
+// tokenizer.json, which the load's text route adds and whose loss changed every vector; the vector must have the
+// width the model names, and the length 1, which search's encode asks for. Measured on 2026-12-08 on this repo's PC:
+// 768 numbers, length 1 within 1.1e-8, 8.3 s.
+const CHECK = `${LOADED}print(json.dumps(m.check(sys.argv[2])))`;
+const HIDDEN = { CUDA_VISIBLE_DEVICES: "-1" };
 const BOS = 2;
 const EOS = 1;
+// How far from 1 the length may be: float32's rounding over the 768 numbers, each rounded to within 2^-24 of itself,
+// is under 768 * 2^-24 (4.6e-5); measured 1.1e-8.
+const ROUNDING = 1e-4;
 // The environment's Python is asked with -I, and with -B so that it writes no bytecode into search's own folder (the
 // repo's search/__pycache__ in development, the package's in an npm install: the user's "Fix it").
 const ASKED = ["-I", "-B", "-c"];
@@ -476,12 +483,21 @@ async function installLocked(o: InstallOptions, env: NodeJS.ProcessEnv, uv: Prog
   const checked = await run(
     { command: p.command, args: [...p.args, ...ASKED, CHECK, SHIPPED.code, folder] },
     paths.home,
-    searchEnv(paths, env),
+    { ...searchEnv(paths, env), ...HIDDEN },
     signal,
     o.kill,
   );
-  if (checked.code !== 0) throw new Error(`checking the model's text converter failed: ${said(checked)}`);
-  if (!hasMarkers(checked.stdout)) throw new Error("the model's text converter did not add its start and end markers");
+  if (checked.code !== 0) throw new Error(`checking the model on the processor failed: ${said(checked)}`);
+  const sample = sampled(checked.stdout);
+  if (!sample) throw new Error("the answer from checking the model was not understood");
+  const { ids, width, dimension, length } = sample;
+  if (ids.length < 2 || ids[0] !== BOS || ids.at(-1) !== EOS) {
+    throw new Error("the model's text converter did not add its start and end markers");
+  }
+  if (width !== dimension) throw new Error(`the model gave a vector of ${width} numbers where it names ${dimension}`);
+  if (!(Math.abs(length - 1) <= ROUNDING)) {
+    throw new Error(`the model's vector was not scaled to length 1 (its length was ${length})`);
+  }
   if (signal?.aborted) throw new Stopped();
 
   const ready: Ready = {
@@ -509,13 +525,24 @@ function answer(stdout: string): Machine | null {
   }
 }
 
-// Whether the check's last line is a list of token ids starting with <bos> and ending with <eos>.
-function hasMarkers(stdout: string): boolean {
+// The check's last line: the token ids, whole numbers; the vector's width and the model's, whole numbers above 0; and
+// the vector's length, a number. Else null.
+interface Sample {
+  ids: number[];
+  width: number;
+  dimension: number;
+  length: number;
+}
+function sampled(stdout: string): Sample | null {
   try {
-    const ids: unknown = JSON.parse(stdout.trim().split("\n").at(-1) ?? "");
-    return Array.isArray(ids) && ids.length >= 2 && ids[0] === BOS && ids.at(-1) === EOS;
+    const s: unknown = JSON.parse(stdout.trim().split("\n").at(-1) ?? "");
+    if (typeof s !== "object" || s === null) return null;
+    const { ids, width, dimension, length } = s as Record<string, unknown>;
+    const count = (n: unknown): n is number => Number.isInteger(n) && (n as number) > 0;
+    if (!Array.isArray(ids) || !ids.every((i) => Number.isInteger(i))) return null;
+    return count(width) && count(dimension) && typeof length === "number" ? { ids, width, dimension, length } : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
