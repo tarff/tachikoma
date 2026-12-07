@@ -4030,9 +4030,11 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
   });
 
   // The same through the real server, which publishes: the index is built first, then the run, then a question finds
-  // the hook's file in what it published.
-  it.skipIf(!python)("ends a -p run whose SessionEnd hook writes a file with a published index holding it, through " +
-    "the real server", async () => {
+  // the hook's file in what it published. Skipped where no Python is named, unless TACHI_TEST_SEARCH_REQUIRED is set,
+  // which makes a missing Python a failure.
+  it.skipIf(!python && !process.env.TACHI_TEST_SEARCH_REQUIRED)("ends a -p run whose SessionEnd hook writes a file " +
+    "with a published index holding it, through the real server", async () => {
+    if (!python) throw new Error("TACHI_TEST_SEARCH_REQUIRED is set, but TACHI_TEST_SEARCH_PYTHON names no Python");
     const c = await searchCase({ installed: true, real: true });
     const first = c.real();
     const files: [string, string][] = [[path.join(c.proj, "a.ts"), "a.ts"]];

@@ -32,7 +32,38 @@ jobs:
           & "$sfw.exe" npm ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path node_modules\typescript)) { throw "sfw npm ci installed nothing" }
+      # Search's Python tests (release 11) run in the `test` group of search/uv.lock: numpy and the MCP package, no
+      # PyTorch, no model. Python 3.13 comes from GitHub's own action, as search/pyproject.toml allows only 3.13.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.13"
+      # uv at the version the lock was made and checked with on the user's PC, through the sfw.exe copied above.
+      - run: |
+          sfw.exe pip install uv==0.13.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((uv --version) -notmatch '^uv 0\.13\.5( |$)') { throw "sfw pip install did not install uv 0.13.5" }
+      # As the installer runs it: no uv config read, and the 7-day cooldown the lock records given on the command line
+      # (without it uv refuses the lock). uv uses only the Python above and never downloads one of its own, as that
+      # download would not pass through sfw. The env's Python is passed on to the later steps.
+      - run: |
+          sfw.exe uv sync --locked --only-group test --exclude-newer "7 days"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = "$env:UV_PROJECT_ENVIRONMENT\Scripts\python.exe"
+          & $python -I -c "import numpy, mcp"
+          if ($LASTEXITCODE -ne 0) { throw "sfw uv sync installed nothing" }
+          "TACHI_TEST_SEARCH_PYTHON=$python" | Out-File -FilePath $env:GITHUB_ENV -Append
+        working-directory: search
+        env:
+          UV_NO_CONFIG: "1"
+          UV_PYTHON: ${{ steps.python.outputs.python-path }}
+          UV_PYTHON_DOWNLOADS: never
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}\search-test-env
+      - run: '& $env:TACHI_TEST_SEARCH_PYTHON -I -B -m unittest discover -s tests/search/py -p "test_*.py"'
       - run: npm run typecheck
       - run: npm run build
-      # external.test.ts is left out, as on the user's PC.
+      # external.test.ts is left out, as on the user's PC. TACHI_TEST_SEARCH_PYTHON (set above) runs the tests that need
+      # search's real Python; TACHI_TEST_SEARCH_REQUIRED makes them fail, not skip, if it names no Python.
       - run: node node_modules/vitest/vitest.mjs run --exclude tests/tui/external.test.ts
+        env:
+          TACHI_TEST_SEARCH_REQUIRED: "1"

@@ -353,9 +353,12 @@ describe("removing them, after the user's yes", () => {
   });
 
   // Windows refuses to rename a folder while a program holds a file in it, as search's Python does: the index is kept
-  // whole, not half removed. Run where the test env's Python is named (TACHI_TEST_SEARCH_PYTHON), on Windows.
+  // whole, not half removed. Run where the test env's Python is named (TACHI_TEST_SEARCH_PYTHON), on Windows; there,
+  // TACHI_TEST_SEARCH_REQUIRED makes a missing Python a failure.
   const python = process.env.TACHI_TEST_SEARCH_PYTHON;
-  it.runIf(process.platform === "win32" && python)("keeps whole an index a program holds a file of", async () => {
+  const wanted = python || process.env.TACHI_TEST_SEARCH_REQUIRED;
+  it.runIf(process.platform === "win32" && wanted)("keeps whole an index a program holds a file of", async () => {
+    if (!python) throw new Error("TACHI_TEST_SEARCH_REQUIRED is set, but TACHI_TEST_SEARCH_PYTHON names no Python");
     const s = setup();
     const index = makeIndex(s.data, path.join(s.projects, "gone"));
     const list = await leftovers(s.data);
