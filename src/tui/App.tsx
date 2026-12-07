@@ -173,9 +173,9 @@ export interface AppProps {
   // without it, as in most tests and with memory switched off, leaving only exits.
   closeMemory?: () => Promise<void>;
   // Search by meaning as the window is left (release 11 plan, step 17; queue.ts, leave): in copy mode, after a review
-  // that applied something, a refresh once the session has ended, waited for; then its close, after memory's. Without
-  // it, as in most tests, leaving leaves search alone.
-  searchService?: Pick<Search, "refresh" | "settle" | "close">;
+  // that applied something, a refresh once the session has ended, waited for unless this window's own build runs;
+  // then its close, after memory's. Without it, as in most tests, leaving leaves search alone.
+  searchService?: Pick<Search, "refresh" | "settle" | "close" | "buildRunning">;
   // Long-term memory in the window, for /memory, /memory setup, /lesson and the status line's marker (8d plan, step
   // 28); without it, as in most tests, memory is as with --no-memory.
   memory?: WindowMemory;

@@ -308,7 +308,10 @@ if (verb === "review") {
       out: (line) => console.log(line),
       err: (line) => console.error(line),
       applied: (root) =>
-        refreshOnce(root, { say: (line) => console.error(styleText("gray", line, { stream: process.stderr })) }),
+        refreshOnce(root, {
+          say: (line) => console.error(styleText("gray", line, { stream: process.stderr })),
+          err: (line) => console.error(prose(line)), // search's rows, as -p prints them
+        }),
     });
     process.exit(code);
   } catch (err) {

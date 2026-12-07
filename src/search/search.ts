@@ -129,6 +129,8 @@ export class Search {
   #serving = false;
   // This window's approved build replaces an index that does not match.
   #rebuilding = false;
+  // This window's own build runs: a first build or a rebuild, with the install before it (buildRunning, below).
+  #building = false;
   // A build or refresh is running or queued; another was asked for meanwhile; the running one waits after "busy".
   #working = false;
   #again = false;
@@ -206,6 +208,13 @@ export class Search {
     }
     this.#begin(true);
     return "started";
+  }
+
+  // Whether this window's own build is running, from the yes until it ends: a first build or a rebuild, and the
+  // install before it, or the install before a matching index's refresh. Leaving does not wait for it (the step 17
+  // review, the user's choice): close stops it, and it indexes the changes when it next runs.
+  buildRunning(): boolean {
+    return this.#building;
   }
 
   // A refresh, after a turn that edited files and the like: run now, or once more after the one running; requests do
@@ -294,17 +303,23 @@ export class Search {
     const old = this.#state.is === "off" ? this.#proc : undefined;
     if (old) this.#proc = undefined;
     this.#serving = true;
+    this.#building = true;
     this.#change({ is: isInstalled(this.#paths) ? "starting" : "installing" });
     this.#run(async () => {
-      if (save) await this.#saveYes();
-      await old?.stop();
-      if (this.#closed) return;
-      const { record } = await published(this.#index, isInstalled(this.#paths));
-      this.#rebuilding = record.state === "another encoder" || record.state === "unreadable";
-      if (!isInstalled(this.#paths) && !(await this.#install())) return;
-      if (this.#closed) return;
-      this.#change({ is: "starting" });
-      await this.#refreshing();
+      try {
+        if (save) await this.#saveYes();
+        await old?.stop();
+        if (this.#closed) return;
+        const { record } = await published(this.#index, isInstalled(this.#paths));
+        this.#rebuilding = record.state === "another encoder" || record.state === "unreadable";
+        if (!isInstalled(this.#paths) && !(await this.#install())) return;
+        if (this.#closed) return;
+        this.#building = record.state !== "matches"; // a matching index is refreshed, which may be waited for
+        this.#change({ is: "starting" });
+        await this.#refreshing();
+      } finally {
+        this.#building = false;
+      }
     });
   }
 

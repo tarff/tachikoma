@@ -8,9 +8,13 @@
 // straight to an outside address.
 // The real module's other exports come from the build the start runs, at the address TACHI_TEST_BUILD gives (cleanup
 // plan, step 14d).
+// "host-box" runs the box's file calls (the helper's loader, the raw-byte program) with this machine's Node, through
+// the runner's own pipes, on the host folder the box was started with at /work, which the helper is given as its root,
+// as tests/sandbox/boxBytes.test.ts's stand-in does (release 11 plan, the step 17 review).
 import { appendFileSync } from "node:fs";
 
-export const { dockerState, HostFileError, lineSplitter } = await import(new URL("sandbox/docker.js", process.env.TACHI_TEST_BUILD).href);
+export const { dockerState, HostFileError, lineSplitter, launch } =
+  await import(new URL("sandbox/docker.js", process.env.TACHI_TEST_BUILD).href);
 
 const ok = (out = "") => ({ code: 0, out, err: "" });
 // This PC's `docker info`, the parts read (tests/sandbox/executor.test.ts).
@@ -62,6 +66,8 @@ const passing = (check) => ({
 // The launch's network, from its create, and the check's made-up name, from the check's command.
 let network = "";
 let check = "";
+// The host folder the box was started with at /work ("host-box").
+let work = "";
 
 export const docker = async (args, opts = {}) => {
   const log = process.env.TACHI_TEST_STANDIN_LOG;
@@ -86,12 +92,20 @@ export const docker = async (args, opts = {}) => {
   if (verb === "image") return ok("sha256:0\n");
   if (verb === "info") return ok(`${INFO}\n`);
   if (verb === "run") {
+    const mount = args.find((a, i) => args[i - 1] === "-v" && a.endsWith(":/work"));
+    if (mount) work = mount.slice(0, -":/work".length);
     if (process.env.TACHI_TEST_STANDIN_DOCKER === "start-fails") return { code: 125, out: "", err: "docker: Error response from daemon: made-up failure.\n" };
     return ok("b0x\n");
   }
   if (verb === "exec" && args.includes("/sys/fs/cgroup/memory.events")) return ok("oom_kill 0\n");
   if (verb === "exec" && args[4] === "git") return ok();
   if (verb === "exec" && args[1] === "-w") return ok("v24.22.2 function"); // the node check
+  if (verb === "exec" && args[1] === "-i" && process.env.TACHI_TEST_STANDIN_DOCKER === "host-box") {
+    const sent = opts.input && JSON.parse(opts.input.toString("utf8"));
+    if (sent) sent.request.root = work;
+    const input = sent ? Buffer.from(JSON.stringify(sent), "utf8") : opts.input;
+    return launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], { ...opts, input });
+  }
   if (verb === "inspect") return ok("true\n");
   if (verb === "ps" && args.includes("-q") && process.env.TACHI_TEST_STANDIN_DOCKER === "stuck") return ok("b0x\n"); // never removed
   return ok();

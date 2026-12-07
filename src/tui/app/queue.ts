@@ -949,10 +949,12 @@ export const queue = (ui: UI, fns: Fns) => {
   // it sees what SessionEnd's hooks wrote, and the window waits for it (Search, settle), saying so with the review gone
   // from the screen. Ctrl-C, the one key read then, cuts the wait (keyRouting.ts, onInput; the user's Q9 (i)); a
   // refresh that waits for another window's build lock is not waited for (Q9 (ii)). Whether it waits is read from
-  // settle() itself, done at once when it has nothing to wait for, as at the end of -p (cli.tsx).
+  // settle() itself, done at once when it has nothing to wait for, as at the end of -p (cli.tsx). During this window's
+  // own build nothing is asked or waited for: the close stops it, as before, and it indexes the change when it next
+  // runs (the step 17 review, the user's choice).
   const refreshed = async () => {
     const s = ui.searchService;
-    if (!s) return;
+    if (!s || s.buildRunning()) return;
     s.refresh();
     ui.refreshWait.current = new AbortController();
     const settling = s.settle(ui.refreshWait.current.signal);

@@ -1078,6 +1078,35 @@ describe("settling and closing", () => {
     expect(refreshes(m).length).toBeGreaterThanOrEqual(1);
   });
 
+  // The step 17 review (the user's choice): a window left during its own build does not wait for it, so the service
+  // says when that build runs, from the yes to its end; a refresh of a matching index is not one.
+  it("says this window's own build is running from the yes to the build's end", async () => {
+    const s = setup({ installed: false });
+    const g = gate();
+    const m = service(s, { refresh: (c, f) => held(c, g.opened, () => f.publish()) });
+    await m.search.start();
+    expect(m.search.buildRunning()).toBe(false);
+    m.search.approve();
+    expect(m.search.buildRunning()).toBe(true);
+    await until(() => refreshes(m).length === 1, "the build");
+    expect(m.search.buildRunning()).toBe(true);
+    g.open();
+    await m.search.settle();
+    expect(m.search.buildRunning()).toBe(false);
+  });
+
+  it("does not call a refresh of a matching index this window's own build", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    const g = gate();
+    const m = service(s, { refresh: (c, f) => held(c, g.opened, () => f.publish()) });
+    await m.search.start();
+    await until(() => refreshes(m).length === 1, "the refresh");
+    expect(m.search.buildRunning()).toBe(false);
+    g.open();
+    await m.search.settle();
+  });
+
   it("closes at once during a wait, stopping the process", async () => {
     const s = setup();
     publishVersion(s.index);

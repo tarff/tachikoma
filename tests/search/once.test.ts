@@ -5,7 +5,7 @@ import { envPython, type Ready } from "../../src/search/install.js";
 import { refreshOnce } from "../../src/search/once.js";
 import { ENCODER, indexFolder, searchPaths } from "../../src/search/paths.js";
 import type { Proc } from "../../src/search/search.js";
-import type { ProcessOptions, RefreshCall, StatusRead } from "../../src/search/process.js";
+import type { ProcessOptions, RefreshCall, Refreshed, StatusRead } from "../../src/search/process.js";
 import { SEARCH_WORDS } from "../../src/search/words.js";
 import { tempDir } from "../helpers.js";
 
@@ -65,8 +65,8 @@ const STATUS: StatusRead = { is: "status", status: {
   model: { state: "loaded", device: "cuda", precision: "bfloat16" } } };
 
 // The stand-in process: its status says the index matches; each refresh is recorded with the files it was sent and
-// whether it may encode the whole project, and publishes once the test lets it.
-function standIn() {
+// whether it may encode the whole project, and publishes once the test lets it, or answers `answer` when given.
+function standIn(answer?: Refreshed) {
   const made: ProcessOptions[] = [];
   const refreshes: { files: string[]; whole: boolean }[] = [];
   let stops = 0;
@@ -79,6 +79,7 @@ function standIn() {
       refresh: async (c: RefreshCall) => {
         refreshes.push({ files: c.files.map(([, shown]) => shown), whole: c.whole });
         await held;
+        if (answer) return answer;
         return { is: "published", version: "gen-2", precision: "bfloat16", device: "cuda", fallback: null, pieces: 1,
           encoded: 1, skipped: {}, notes: [] };
       },
@@ -95,8 +96,9 @@ describe("refreshOnce", () => {
       const w = world({ settings: {} });
       const s = standIn();
       const said: string[] = [];
-      const done = refreshOnce(w.project, { say: (line) => said.push(line), home: w.home, data: w.data,
-        process: s.process });
+      const errs: string[] = [];
+      const done = refreshOnce(w.project, { say: (line) => said.push(line), err: (line) => errs.push(line),
+        home: w.home, data: w.data, process: s.process });
       await expect.poll(() => s.refreshes.length).toBe(1);
       expect(said).toEqual([SEARCH_WORDS.exitWait]);
       s.open();
@@ -104,14 +106,37 @@ describe("refreshOnce", () => {
       expect(s.refreshes).toEqual([{ files: ["a.ts"], whole: false }]);
       expect(s.made).toHaveLength(1);
       expect(s.stops()).toBe(1);
+      expect(errs).toEqual([]);
     });
 
   it("refreshes with no settings file, search being on by default", async () => {
     const w = world();
     const s = standIn();
     s.open();
-    await refreshOnce(w.project, { say: () => {}, home: w.home, data: w.data, process: s.process });
+    await refreshOnce(w.project, { say: () => {}, err: () => {}, home: w.home, data: w.data, process: s.process });
     expect(s.refreshes).toHaveLength(1);
+  });
+
+  // The step 17 review (the user's choice): the service's rows are printed as -p prints them, each its approved line,
+  // a failed refresh's among them.
+  it.each([
+    ["a failed refresh", { is: "failed", outcome: "failed", why: "made-up reason" },
+      SEARCH_WORDS.printNotRefreshed("made-up reason")],
+    ["a process that could not be started", { is: "off", again: false, reason: "made-up reason" },
+      SEARCH_WORDS.notStarted("made-up reason")],
+  ] as [string, Refreshed, string][])("prints the service's line after %s, and stops its process", async (_how, answer,
+    line) => {
+    const w = world({ settings: {} });
+    const s = standIn(answer);
+    s.open();
+    const said: string[] = [];
+    const errs: string[] = [];
+    await refreshOnce(w.project, { say: (l) => said.push(l), err: (l) => errs.push(l), home: w.home, data: w.data,
+      process: s.process });
+    expect(s.refreshes).toHaveLength(1);
+    expect(errs).toEqual([line]);
+    expect(said).toEqual([SEARCH_WORDS.exitWait]);
+    expect(s.stops()).toBe(1);
   });
 
   it.each([
@@ -125,7 +150,8 @@ describe("refreshOnce", () => {
     const s = standIn();
     s.open();
     const said: string[] = [];
-    await refreshOnce(w.project, { say: (line) => said.push(line), home: w.home, data: w.data, process: s.process });
+    await refreshOnce(w.project, { say: (line) => said.push(line), err: (line) => said.push(line), home: w.home,
+      data: w.data, process: s.process });
     expect(s.made).toEqual([]);
     expect(said).toEqual([]);
   });

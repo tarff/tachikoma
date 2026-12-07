@@ -11254,8 +11254,8 @@ describe("App's leave() in copy mode", () => {
   // hooks having run, and waits for it, the review gone and the waiting line shown, Ctrl-C cutting the wait; then
   // memory is closed, then search. With nothing applied it neither asks nor waits. The session's end, memory's close
   // and search are stand-ins that record what is asked of them, in order; with `hold`, a refresh runs until the test
-  // ends it.
-  function searchStandIn(order: string[], hold = false) {
+  // ends it; with `building`, this window's own build is running.
+  function searchStandIn(order: string[], hold = false, building = false) {
     let running: Promise<void> | undefined;
     let end!: () => void;
     const service: NonNullable<AppProps["searchService"]> = {
@@ -11272,11 +11272,12 @@ describe("App's leave() in copy mode", () => {
         });
       },
       close: async () => void order.push("search closed"),
+      buildRunning: () => building,
     };
     return { service, end: () => end() };
   }
-  async function leaving(w: ReturnType<typeof copyWorld> | undefined, order: string[], hold = false) {
-    const s = searchStandIn(order, hold);
+  async function leaving(w: ReturnType<typeof copyWorld> | undefined, order: string[], hold = false, building = false) {
+    const s = searchStandIn(order, hold, building);
     const closeMemory = async () => void order.push("memory closed");
     const m = await mount([], { ...(w ? { copy: w.copy } : {}), closeMemory, searchService: s.service });
     const end = m.session.end.bind(m.session);
@@ -11398,6 +11399,25 @@ describe("App's leave() in copy mode", () => {
     await waitFor(() => order.length === 3);
     expect(order).toEqual(AFTER);
     expect(app.lastFrame()).not.toContain(SEARCH_WORDS.exitWait);
+    await expectExited(app);
+  });
+
+  // The step 17 review (the user's choice): during this window's own build (a first build or a rebuild) nothing is
+  // waited for; the build is stopped as the window closes search, as before, and indexes the change when it next runs.
+  it("neither refreshes nor waits after an apply during this window's own build, and closes search", async () => {
+    const w = copyWorld();
+    const order: string[] = [];
+    const { app } = await leaving(w, order, false, true);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 1 file.");
+    await press(app, "a");
+    await until(app, FINISHED);
+    await press(app, "x");
+    await waitFor(() => order.length === 3);
+    expect(order).toEqual(AFTER);
+    expect(app.lastFrame()).not.toContain(SEARCH_WORDS.exitWait);
+    expect(readFileSync(path.join(w.copy.copy.manifest.root, "a.txt"), "utf8")).toBe("the box's text\n");
     await expectExited(app);
   });
 
