@@ -9,7 +9,7 @@ providers can lead a session. Later releases add handing work to other models an
 `codex` and `kimi` command-line tools, long-term memory, search of the codebase by meaning, and
 lessons learned from its own error log.
 
-This is release 10 of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
+This is release 11 of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
 subagents that read, with a to-do list and your instruction files; a full screen with its own
 scrolling and mouse selection; a settings file, keys you can move, and Claude Code's external
 editor, stash, pictures and vim mode; a Docker sandbox, auto mode (a second model judging
@@ -17,8 +17,9 @@ actions) and a check on dangerous commands; saved sessions you can reopen, with 
 too long for the model shortened into a summary; hooks, your own commands run at set moments
 of a session, in Claude Code's format; MCP servers, whose tools the model can use, set up as in
 Claude Code; long-term memory, with lessons learned from failures; rewinding, going back to an
-earlier prompt with the files put back as they were; and skills, instructions for one kind of task
-that you or the model can call up, superpowers' among them. After 8c came background commands, shell
+earlier prompt with the files put back as they were; skills, instructions for one kind of task
+that you or the model can call up, superpowers' among them; and search by meaning, a tool that
+finds a project's files by what they do. After 8c came background commands, shell
 commands that keep running while the model works, a new look for the screen, and replies drawn as
 markdown. The command is `tachi`.
 So far it has been tested on Windows 11 only; release 14 adds testing on Linux and macOS.
