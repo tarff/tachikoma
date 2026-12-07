@@ -123,6 +123,8 @@ export class Search {
   #state: SearchState;
   #proc: Proc | undefined;
   #started = false;
+  // The start is reading what it decides from; a settle waits for the decision (the step 16 review, the user's choice).
+  #deciding = false;
   // This window may build or refresh: a matching index, a saved yes, or an approve; never once off.
   #serving = false;
   // This window's approved build replaces an index that does not match.
@@ -168,19 +170,27 @@ export class Search {
     this.#started = true;
     const answer = answerFor(this.#o.root, ENCODER, this.#data);
     const ready = isInstalled(this.#paths);
-    const { record } = await published(this.#index, ready);
-    if (this.#closed || this.#serving) return; // an approve came meanwhile
-    const why: OffWhy | undefined =
-      record.state === "unreadable" ? "unreadable" : record.state === "another encoder" ? record.why : undefined;
-    if (record.state === "matches" && ready) {
-      this.#serving = true;
-      this.#change({ is: "starting" });
-      return this.#run(() => this.#serve());
+    this.#deciding = true;
+    try {
+      const { record } = await published(this.#index, ready);
+      if (this.#closed || this.#serving) return; // an approve came meanwhile
+      const why: OffWhy | undefined =
+        record.state === "unreadable" ? "unreadable" : record.state === "another encoder" ? record.why : undefined;
+      if (record.state === "matches" && ready) {
+        this.#serving = true;
+        this.#change({ is: "starting" });
+        return this.#run(() => this.#serve());
+      }
+      if (!this.#o.building) return this.#change(why ? { is: "off", reason: W.offIndex(why) } : { is: "no index" });
+      if (answer === "yes") return this.#begin(false);
+      if (answer === "no") return this.#change(why ? { is: "off", reason: W.offSaidNo(why) } : { is: "no index" });
+      this.#change({ is: "waiting for a yes" });
+    } finally {
+      // A refresh asked for meanwhile, as a quick -p run's end can ask, is the serving work's own first refresh, which
+      // lists the files after it; with nothing to serve there is nothing to refresh.
+      this.#deciding = false;
+      this.#notify();
     }
-    if (!this.#o.building) return this.#change(why ? { is: "off", reason: W.offIndex(why) } : { is: "no index" });
-    if (answer === "yes") return this.#begin(false);
-    if (answer === "no") return this.#change(why ? { is: "off", reason: W.offSaidNo(why) } : { is: "no index" });
-    this.#change({ is: "waiting for a yes" });
   }
 
   // The launch's yes, or /index: records the yes for the installed encoder, installs if needed and builds, or refreshes
@@ -249,7 +259,7 @@ export class Search {
   settle(signal?: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
       const check = () => {
-        if (this.#working && !this.#busy && !signal?.aborted) return;
+        if ((this.#deciding || (this.#working && !this.#busy)) && !signal?.aborted) return;
         this.#waiters.delete(check);
         signal?.removeEventListener("abort", check);
         resolve();

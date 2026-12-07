@@ -39,6 +39,7 @@ import { NO_UV } from "../src/memory/memory.js";
 import { memoryPaths, roomName } from "../src/memory/paths.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
 import { NOT_BUILT, NOT_INSTALLED, NOT_RUNNING } from "../src/sandbox/image.js";
+import { answerFor } from "../src/search/asked.js";
 import { envPython, type Ready } from "../src/search/install.js";
 import { ENCODER, indexFolder, lockFolder, searchPaths } from "../src/search/paths.js";
 import { SearchProcess } from "../src/search/process.js";
@@ -3681,6 +3682,7 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
   const jsonLines = (file: string) =>
     existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
   const plain = (text: string) => stripVTControlCharacters(text);
+  const VERSION: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
 
   // A ready install as step 10's installer leaves it, laid out as tests/search/search.test.ts lays one out: the
   // NVIDIA set, on a machine that runs bfloat16.
@@ -3777,6 +3779,31 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
       });
       return { child, closed, stdout: () => stdout, stderr: () => plain(stderr) };
     };
+    // A launch in the window, with the stand-in terminal, as memory's window cases launch one; /exit once it is drawn.
+    const window = () => {
+      const { argv, options } = launch(["--no-memory", "--lead", "openai:lead", env]);
+      const imports = ["tests/standin/register.mjs", "tests/standin/terminal.mjs"];
+      argv.splice(0, 0, ...imports.flatMap((f) => ["--import", pathToFileURL(path.resolve(f)).href]));
+      const terminal = { CI: "0", CONTINUOUS_INTEGRATION: "0", TACHI_CLASSIC: "1", WT_SESSION: "" };
+      const child = spawn(process.execPath, argv, { ...options, env: { ...options.env, ...terminal } });
+      stopAtEnd(child);
+      let stdout = "";
+      child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+      child.stderr.resume();
+      const closed = new Promise<number | null>((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", resolve);
+      });
+      const write = (keys: string) => void child.stdin.write(keys);
+      const exit = async () => {
+        await vi.waitFor(() => expect(plain(stdout)).toContain(`Tachikoma ${VERSION}`), WAIT);
+        write("/exit");
+        await sleep(200);
+        write("\r");
+        return closed;
+      };
+      return { write, exit, stdout: () => stdout };
+    };
     const records = () => jsonLines(path.join(control, "record.jsonl"));
     // The files each refresh call was sent, by their shown paths.
     const refreshes = (): string[][] =>
@@ -3797,9 +3824,37 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
         lock: path.join(lockFolder(proj, data), "build.lock"),
         launch: (_file, args) => ({ command: python!, args: ["-I", "-B", FAKE_SERVER, server, ...args.slice(2)] }),
       });
-    return { top, proj, data, index, sigint, sent, settings, run, records, refreshes, sessions, ids, started, toolsOf,
-      go, real };
+    return { top, proj, data, index, sigint, sent, settings, run, window, records, refreshes, sessions, ids, started,
+      toolsOf, go, real };
   }
+  // The window's question with nothing published and search installed, so no card is looked for (needsCard).
+  const QUESTION = `${SEARCH_WORDS.firstBuild()} [y/n] `;
+
+  // The step 16 review (the user's choice): the window's launch question, answered by key as memory's is.
+  it("asks in the window with no saved answer; \"n\" saves a no, and the next launch does not ask", async () => {
+    const c = await searchCase({ installed: true });
+    const w = c.window();
+    await vi.waitFor(() => expect(w.stdout()).toContain(QUESTION), WAIT);
+    w.write("n");
+    expect(await w.exit()).toBe(0);
+    expect(w.stdout()).toContain(`${QUESTION}n\n${SEARCH_WORDS.saidNo}\n`);
+    expect(answerFor(c.proj, ENCODER, c.data)).toBe("no");
+    const again = c.window();
+    expect(await again.exit()).toBe(0);
+    expect(again.stdout()).not.toContain("Search by meaning");
+    expect(c.records()).toEqual([]); // no process started
+  });
+
+  it("sets search up on \"y\" in the window: the yes is saved and the index built, through the stand-ins", async () => {
+    const c = await searchCase({ installed: true });
+    const w = c.window();
+    await vi.waitFor(() => expect(w.stdout()).toContain(QUESTION), WAIT);
+    w.write("y");
+    await vi.waitFor(() => expect(c.refreshes()).toEqual([["a.ts"]]), WAIT);
+    expect(await w.exit()).toBe(0);
+    expect(w.stdout()).toContain(`${QUESTION}y\n${SEARCH_WORDS.started("build", false)}\n`);
+    expect(answerFor(c.proj, ENCODER, c.data)).toBe("yes");
+  });
 
   it("never asks with -p, and a new session with no usable index has no SearchCode in its first line", async () => {
     const c = await searchCase();
@@ -3868,6 +3923,8 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
     const c = await searchCase({ installed: true, index: "matches", control: { hold: ["refresh"] } });
     const p = c.run("-p", "hi");
     await vi.waitFor(() => expect(p.stderr()).toContain(`${SEARCH_WORDS.exitWait}\n`), WAIT);
+    // The process's start is recorded once it runs, which can come after the line.
+    await vi.waitFor(() => expect(c.records().some((e) => e.start)).toBe(true), WAIT);
     const pid: number = c.records().find((e) => e.start)!.start.pid;
     writeFileSync(c.sigint, "");
     expect(await p.closed).toBe(0);

@@ -215,6 +215,27 @@ describe("starting", () => {
     expect(m.errors).toEqual([]);
   });
 
+  // The step 16 review (the user's choice): a refresh asked for while the start is still deciding, as a quick -p
+  // run's end can ask, is kept and run once the service serves, and a settle waits for it; with nothing to serve it
+  // is dropped then.
+  it("keeps a refresh asked for before the start has decided, and settles after it, in -p", async () => {
+    const s = setup();
+    const v = publishVersion(s.index);
+    const m = service(s, {}, { building: false });
+    const starting = m.search.start();
+    m.search.refresh();
+    await m.search.settle();
+    expect(refreshes(m)).toEqual([{ root: expect.any(String), files: ["a.ts"], seen: v, whole: false }]);
+    await starting;
+    const none = service(setup(), {}, { building: false });
+    const deciding = none.search.start();
+    none.search.refresh();
+    await none.search.settle();
+    await deciding;
+    expect(none.fakes).toEqual([]);
+    expect(none.search.state).toEqual({ is: "no index" });
+  });
+
   it("is switched off by the setting: nothing starts and the tool is never offered", async () => {
     const s = setup();
     publishVersion(s.index);
