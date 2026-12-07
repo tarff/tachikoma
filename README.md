@@ -1143,9 +1143,9 @@ nor data files such as `.json`, `.csv`, `.txt` or `.log`), and the lead model ge
 `SearchCode`, that answers a question in plain words with up to 10 best-matching files, best first,
 one per line as `path:first-last  score`, where first-last is the file's best-matching part. Scores
 only rank the files against each other. Only the lead model gets `SearchCode`, never a subagent,
-and it never asks, in any permission mode. The index keeps itself current: it is refreshed in the
-background at each session's start and, outside copy mode, after a turn that may have changed
-files, so an answer can be a little behind the latest edits.
+and `SearchCode` never asks, in any permission mode. The index keeps itself current: it is
+refreshed in the background at each session's start and, outside copy mode, after a turn that
+may have changed files, so an answer can be a little behind the latest edits.
 
 **Nothing is built without your yes.** The first time Tachikoma opens in its window in a project
 with no index, it asks whether to build one, `[y/n]`. The answer is kept for that project, and a no
@@ -4068,9 +4068,9 @@ sessions](#saved-sessions)), leaves these open:
 - **On a Mac, search runs on Apple's graphics, in float32;** this was never run.
 - **Search needs an Apple-silicon Mac with macOS 14 or newer,** as PyTorch 2.15.0 has no build for
   Intel Macs, and on Windows on ARM it cannot be set up with an NVIDIA card, as PyTorch's server has
-  no NVIDIA build for it. On those machines setting search up should fail (not tried), and search
-  stays off with the reason. Windows on ARM without an NVIDIA card gets the processor build, which
-  PyTorch has for it; that was not tried either.
+  no NVIDIA build for it. On Intel Macs, and on Windows on ARM with an NVIDIA card, setting search
+  up should fail (not tried), and search stays off with the reason. Windows on ARM without an
+  NVIDIA card gets the processor build, which PyTorch has for it; that was not tried either.
 - **The title the model reads with each file was measured only on Tachikoma's own code.** That
   title is the project folder's name and the file's path; the measurement used `tachikoma/` and the
   path, so how well search finds files under other titles, in other projects, was not measured.
@@ -4078,9 +4078,10 @@ sessions](#saved-sessions)), leaves these open:
   the PowerShell command that lists the display adapters, hangs, the launch waits until Ctrl-C.
 - **A build waiting for another window's build of the same project shows nothing on the status
   line,** so nothing says it is waiting.
-- **On Linux, `/index` never lists an index whose project folder was directly in `/mnt`,
-  `/media/<you>` or `/run/media/<you>`, or directly on a drive mounted at `/media/<drive>`,** even
-  once the folder is gone: there, a deleted folder cannot be told from an unplugged drive.
+- **On Linux and macOS, `/index` never lists an index whose project folder was directly in
+  `/Volumes`, `/mnt`, `/media/<you>` or `/run/media/<you>`, or directly on a drive mounted at
+  `/media/<drive>`,** even once the folder is gone: there, a deleted folder cannot be told from an
+  unplugged drive.
 - **If removing an index fails partway,** a `<hash>.<letters and digits>.removing` folder can be
   left in the `index` folder, which nothing removes, and `/index` still counts that index in its
   `Removed <n> indexes.` line.
