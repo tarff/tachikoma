@@ -1175,9 +1175,9 @@ bring an index with it, and moving a project folder means a fresh build.
 default, and a change takes effect at the next launch. `/index` builds the index, or refreshes it
 if there is one, at any time while search is on, after a no too, and sets search up again if
 setting it up failed. It says when the index is ready, and from then on the model can use
-`SearchCode` in the same window.
-It then lists the indexes whose project folder no longer exists and removes them after asking; an
-index whose folder cannot be checked, such as one on a drive that is not plugged in, is kept.
+`SearchCode` in the same window. It then lists the indexes whose project folder no longer exists
+and removes them after asking; an index whose folder cannot be checked, such as one on a drive
+that is not plugged in, is kept.
 
 **AMD graphics cards are not used yet:** a machine whose only graphics card is AMD's gets the
 processor build, and Tachikoma says so when it sets search up.
