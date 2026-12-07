@@ -24,6 +24,11 @@ import { LONGEST_ENTRY } from "../../memory/saver.js";
 import { canonicalName, switchFields, type SwitchSource } from "../../providers/switching.js";
 import { appliedSomething, dropIfNothing } from "../../sandbox/copies.js";
 import { copyLock } from "../../sandbox/snapshot.js";
+import { isInstalled } from "../../search/install.js";
+import { leftovers, removeLeftovers } from "../../search/leftovers.js";
+import { indexFolder, searchPaths } from "../../search/paths.js";
+import { published } from "../../search/published.js";
+import type { SearchState } from "../../search/search.js";
 import { SEARCH_WORDS } from "../../search/words.js";
 import { SETTINGS, shownFile } from "../../settings.js";
 import { draftAfterCommand, draftAfterOffer, type Drafted, NOTHING_TO_DRAFT } from "../../skills/draft.js";
@@ -231,6 +236,16 @@ export const queue = (ui: UI, fns: Fns) => {
           if (!words.length) return await memoryShown();
           if (words.length === 1 && words[0]!.toLowerCase() === "setup") return await memorySetup();
           return fns.say({ text: MEMORY_WORDS.usage, color: "error" });
+        } finally {
+          ui.working.current = false;
+        }
+      }
+      // Search by meaning (release 11 plan, step 19): /index, which may wait on what is published and on its question,
+      // so what is typed meanwhile waits in the queue, as during /memory setup.
+      if (command === "/index") {
+        ui.working.current = true;
+        try {
+          return await index(words);
         } finally {
           ui.working.current = false;
         }
@@ -885,6 +900,51 @@ export const queue = (ui: UI, fns: Fns) => {
     if (!(await (ui.asking.current?.(question, undefined, undefined, true) ?? false))) return;
     fns.say(gray(MEMORY_WORDS.settingUpNow));
     m.setUp();
+  };
+  // /index (release 11 plan, step 19; the design, "What the user sees" and "Where the index lives"), in search's
+  // words (words.ts): records a yes for the installed encoder, installs if needed and builds, or refreshes a matching
+  // index as session start does (the user's Q8); after a saved no, a failed install or a model that could not be
+  // loaded too. Its first line names what starts, from what is published and installed as it is typed; once the index
+  // is ready it says so, and the session offers SearchCode from its next request (step 15). A missing uv, which the
+  // service says without an error row, it says. Then the indexes whose project folder is gone are listed and, on the
+  // window's own yes, removed (leftovers.ts), each one kept said with its reason.
+  const index = async (words: string[]) => {
+    if (words.length) return fns.say({ text: SEARCH_WORDS.usage, color: "error" });
+    const s = ui.searchService;
+    const data = ui.searchData;
+    if (!s || data === undefined || s.state.is === "switched off") return fns.say(gray(SEARCH_WORDS.switchedOff));
+    const ready = isInstalled(searchPaths(data));
+    const { record } = await published(indexFolder(ui.root, data), ready);
+    const kind = record.state === "matches" ? "refresh" : record.state === "nothing" ? "build" : "rebuild";
+    const started = s.approve();
+    if (started === "already") fns.say(gray(SEARCH_WORDS.already));
+    if (started === "started") {
+      fns.say(gray(SEARCH_WORDS.started(kind, ready === null)));
+      const done = (state: SearchState) => {
+        if (state.is === "installing" || state.is === "starting" || state.is === "building") return;
+        ui.bus.off("search", done);
+        if (state.is === "ready") ui.bus.emit("note", SEARCH_WORDS.ready);
+        else if (state.is === "off" && state.reason === SEARCH_WORDS.noUv) ui.bus.emit("note", SEARCH_WORDS.noUv);
+      };
+      ui.bus.on("search", done);
+    }
+    if (started === "closed") return;
+    const gone = await leftovers(data);
+    if (!gone.length) return;
+    fns.say(...[SEARCH_WORDS.goneHeading, ...gone.map((l) => visible(l.project, { tabs: true }))].map(gray));
+    // The window's question puts its own after it.
+    const question = SEARCH_WORDS.removeGone(gone.length).replace(/\?$/, "");
+    if (!(await (ui.asking.current?.(question, undefined, undefined, true) ?? false))) return;
+    const outcomes = await removeLeftovers(gone, { data });
+    const removed = outcomes.filter((o) => o.is === "removed").length;
+    const kept = outcomes.flatMap(({ leftover, is }) => {
+      const project = visible(leftover.project, { tabs: true });
+      if (is === "in use") return [SEARCH_WORDS.keptInUse(project)];
+      if (is === "cannot tell") return [SEARCH_WORDS.keptUnsure(project)]; // the user's answer to step 19's Q3
+      return is === "back" ? [SEARCH_WORDS.keptBack(project)] : [];
+    });
+    const lines = [...(removed ? [SEARCH_WORDS.removed(removed)] : []), ...kept];
+    if (lines.length) fns.say(...lines.map(gray));
   };
   // /lesson <text>: stored as record_lesson stores it (step 23), in the lessons' room under its label, a repeat of a
   // lesson already held not added and a text over MemPalace's longest entry refused, in the tool's lines. Not while

@@ -42,6 +42,7 @@ import { readTranscript, sessionPaths, Transcript } from "../../src/core/transcr
 import type { CompletionRequest, Message, Provider, Setup, Turn } from "../../src/core/types.js";
 import type { TodoItem } from "../../src/tools/todo.js";
 import { connect, type Palace } from "../../src/memory/client.js";
+import { tryLock } from "../../src/memory/oslock.js";
 import { type MemoryState, NO_UV } from "../../src/memory/memory.js";
 import { LESSONS } from "../../src/memory/paths.js";
 import { Saver } from "../../src/memory/saver.js";
@@ -71,8 +72,13 @@ import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState } from "../../src/sandbox/executor.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
-import type { SearchState } from "../../src/search/search.js";
+import { answerFor, saveAnswer } from "../../src/search/asked.js";
+import { envPython, type Installed, isInstalled, type Ready } from "../../src/search/install.js";
+import { ENCODER, indexFolder, searchPaths } from "../../src/search/paths.js";
+import type { Asked, Refreshed, StatusRead } from "../../src/search/process.js";
+import { Search, type SearchState } from "../../src/search/search.js";
 import { SEARCH_WORDS } from "../../src/search/words.js";
+import { searchCodeTool } from "../../src/tools/searchCode.js";
 import { type Loaded, readSettings, type Settings, settingsDir, shownFile } from "../../src/settings.js";
 import { App, type AppProps } from "../../src/tui/App.js";
 import { Bindings, type Context, DEFAULTS, tableOf } from "../../src/tui/bindings.js";
@@ -254,6 +260,10 @@ async function mount(
     closeMemory?: AppProps["closeMemory"]; // memory's closing as the window is left; none when not given
     // Search's refresh, settle and close as the window is left (release 11 plan, step 17); none when not given.
     searchService?: AppProps["searchService"];
+    // Search by meaning as cli.tsx gives it (release 11 plan, steps 16 and 19): the service, made on the mount's bus
+    // for its project folder, with Tachikoma's data folder; SearchCode registered with the session, offered as the
+    // service says. None when not given.
+    search?: (bus: Bus, root: string) => { service: Search; data: string };
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -341,9 +351,14 @@ async function mount(
     takeAway: (names) => session.takeAway(names),
     note: (line) => bus.emit("note", line),
   });
+  const searching = opts.search?.(bus, ctx.root);
   const session = new Session({
     lead,
-    tools: skill && opts.skills?.listed ? [...tools, skill] : tools, // the skill tool among them, as cli.tsx has it
+    tools: [
+      ...(skill && opts.skills?.listed ? [...tools, skill] : tools), // the skill tool among them, as cli.tsx has it
+      ...(searching ? [searchCodeTool({ search: searching.service, copy: false })] : []),
+    ],
+    ...(searching ? { offeredNow: (name: string) => name !== "SearchCode" || searching.service.offered() } : {}),
     system: "t",
     // The instruction files read again (release 8a plan, choice 3), and those they put in (release 8e plan, step 15).
     systemNow: async () => ({ system: "t, read again", files: opts.instructions ?? [] }),
@@ -440,7 +455,8 @@ async function mount(
       {...(mcp ? { mcp } : {})}
       memory={opts.memory}
       closeMemory={opts.closeMemory}
-      searchService={opts.searchService}
+      searchService={searching?.service ?? opts.searchService}
+      searchData={searching?.data}
       skills={typing}
       editorRun={opts.editorRun ?? (async () => Promise.reject(new Error("no editor in this test")))}
     />
@@ -11274,6 +11290,7 @@ describe("App's leave() in copy mode", () => {
       },
       close: async () => void order.push("search closed"),
       buildRunning: () => building,
+      approve: () => "started", // /index's (step 19), never typed here
       state: { is: "ready" }, // the status line's index part shows nothing (step 18)
     };
     return { service, end: () => end() };
@@ -16272,7 +16289,7 @@ describe("long-term memory in the window", () => {
 
   it("names /memory and /lesson <text> in the unknown command's list", async () => {
     const { app } = await memoryOf(undefined, "/nope");
-    await shows(app, "/mcp, /memory, /lesson <text>, /new-skill [words], /errors, /screen");
+    await shows(app, "/mcp, /memory, /lesson <text>, /index, /new-skill [words], /errors, /screen"); // /index: step 19
   });
 
   // As -p prints it (the user's choice at step 27): the line names memory itself.
@@ -16318,6 +16335,7 @@ describe("search by meaning in the window", () => {
       settle: async () => {},
       close: async () => {},
       buildRunning: () => false,
+      approve: () => "started", // /index's (step 19), never typed here
     };
     const change = (bus: Bus, to: SearchState) => {
       service.state = to;
@@ -16341,6 +16359,308 @@ describe("search by meaning in the window", () => {
     bus.emit("error", { kind: "search", attempted: "search", message: line, lead: "a" });
     await soon(() => expect(flat(app)).toContain(`✗ ${line}`));
     expect(flat(app)).not.toContain("search: Search");
+  });
+});
+
+// Release 11 plan, step 19: /index in the window. It records a yes, installs if needed and builds, or refreshes a
+// matching index (the user's Q8), saying it has started and, once the index is ready, that SearchCode can be used,
+// which the next request then offers; then it lists the indexes whose project folder is gone and removes them on the
+// window's own yes. The service is the real one (search.ts) over a data folder the test made, with an installer that
+// lays out a ready install as step 10's leaves it and a process that publishes a version for each refresh and answers
+// each question with one line; nothing installs, starts Python or loads a model.
+describe("/index in the window", () => {
+  const soon = (check: () => void) => vi.waitFor(check, { timeout: 5_000 });
+  const flat = (app: ReturnType<typeof render>) => app.lastFrame()!.replaceAll(/ *\n */g, " "); // a long line wraps
+  const unboxed = (app: ReturnType<typeof render>) => flat(app).replaceAll("│", "").replaceAll(/ +/g, " ");
+  const shows = (app: ReturnType<typeof render>, text: string) => soon(() => expect(unboxed(app)).toContain(text));
+  const FOUND = "src/a.ts:1-9  0.5000";
+
+  // A lead that records the tools each request was sent, and replays its turns.
+  class Seeing implements Provider {
+    readonly id = "fake:a";
+    readonly tools: string[][] = [];
+    constructor(private readonly turns: Turn[]) {}
+    async complete(req: CompletionRequest): Promise<Turn> {
+      this.tools.push(req.tools.map((t) => t.name));
+      const next = this.turns.shift();
+      if (!next) throw new Error("Seeing ran out of turns");
+      return next;
+    }
+  }
+
+  // The data folder, the installer and the process. `install` answers each run of the installer by its number, from
+  // 1; a ready install otherwise. `ask` answers each question by its number; the line FOUND otherwise. `hold`: each
+  // refresh waits until the test lets it go.
+  interface World {
+    installed?: boolean;
+    install?: (n: number) => Installed | undefined;
+    ask?: (n: number) => Asked | undefined;
+    hold?: boolean;
+  }
+  function world(o: World = {}) {
+    const top = realpathSync(tempDir("tachi-app-index-"));
+    const data = path.join(top, "data");
+    const runs = { install: 0, ask: 0, refresh: 0 };
+    const held: (() => void)[] = [];
+    let serial = 0;
+    const ready = (): Ready => {
+      const paths = searchPaths(data);
+      const env = path.join(paths.envParent.cpu, "abc123", "env");
+      const model = path.join(paths.modelParent, "def456");
+      mkdirSync(path.dirname(envPython(env)), { recursive: true });
+      writeFileSync(envPython(env), "a stand-in for the environment's Python\n");
+      mkdirSync(model, { recursive: true });
+      writeFileSync(path.join(model, "config.json"), "{}\n");
+      for (const dir of [paths.home, paths.tmp]) mkdirSync(dir, { recursive: true });
+      const r: Ready = { set: "cpu", revision: ENCODER.revision, env, model, files: { "config.json": 3 },
+        machine: { device: "cpu", bfloat16: false } };
+      writeFileSync(paths.ready, JSON.stringify(r));
+      return r;
+    };
+    // A version as step 3's writer publishes one, CURRENT switched to it.
+    const publish = (index: string): Refreshed => {
+      const version = `gen-20261207T${String(++serial).padStart(12, "0")}Z`;
+      mkdirSync(path.join(index, version), { recursive: true });
+      const record = { encoder: { ...ENCODER, precision: "float32" }, fallback: false };
+      writeFileSync(path.join(index, version, "record.json"), JSON.stringify(record));
+      writeFileSync(path.join(index, version, "done"), "");
+      writeFileSync(path.join(index, "CURRENT"), version);
+      writeFileSync(path.join(index, "PUBLISHED"), "");
+      return { is: "published", version, precision: "float32", device: "cpu", fallback: null, pieces: 1, encoded: 1,
+        skipped: {}, notes: [] };
+    };
+    const status: StatusRead = { is: "status", status: {
+      current: null, record: { state: "matches", precision: "float32" }, searchable: { state: "yes" },
+      "saved work": false, machine: { device: "cpu", bfloat16: false },
+      model: { state: "loaded", device: "cpu", precision: "float32" } } };
+    if (o.installed ?? true) ready();
+    const make = (bus: Bus, root: string) => {
+      const service = new Search({
+        search: true, root, bus, lead: () => "fake:a", building: true, data,
+        process: (p) => ({
+          ask: async () => {
+            runs.ask++;
+            return o.ask?.(runs.ask) ?? { is: "found", text: FOUND };
+          },
+          refresh: async () => {
+            runs.refresh++;
+            if (o.hold) await new Promise<void>((resolve) => held.push(resolve));
+            return publish(p.index);
+          },
+          status: async () => status,
+          stop: async () => {},
+        }),
+        install: async () => {
+          runs.install++;
+          return o.install?.(runs.install) ?? { is: "ready", ready: ready() };
+        },
+      });
+      onTestFinished(() => service.close());
+      return { service, data };
+    };
+    return { data, runs, make, publish, release: () => held.splice(0).forEach((go) => go()) };
+  }
+  // The world's service for mount(), kept for the test, which reads it once mounted.
+  function keep(w: ReturnType<typeof world>) {
+    let service: Search | undefined;
+    const search = (bus: Bus, root: string) => {
+      const made = w.make(bus, root);
+      service = made.service;
+      return made;
+    };
+    return { search, made: () => service! };
+  }
+
+  it("is a command, not a prompt: without search, or with search switched off, it says so", async () => {
+    const off = await mount([]);
+    await type(off.app, "/index");
+    await shows(off.app, 'Search by meaning is switched off: "search": false in settings.json.');
+    expect(off.session.messages).toEqual([]);
+    const w = world();
+    const m = await mount([], {
+      search: (bus, root) => {
+        const service = new Search({ search: false, root, bus, lead: () => "fake:a", building: true, data: w.data });
+        return { service, data: w.data };
+      },
+    });
+    await type(m.app, "/index");
+    await shows(m.app, 'Search by meaning is switched off: "search": false in settings.json.');
+    expect(m.session.messages).toEqual([]);
+    expect(w.runs).toEqual({ install: 0, ask: 0, refresh: 0 });
+  });
+
+  it("says its usage for any words after it, starting nothing", async () => {
+    const w = world();
+    const { app, session } = await mount([], { search: w.make });
+    await type(app, "/index now");
+    await shows(app, "Usage: /index");
+    expect(session.messages).toEqual([]);
+    expect(w.runs).toEqual({ install: 0, ask: 0, refresh: 0 });
+  });
+
+  it("after a saved no, sets up and builds; once ready the next request offers SearchCode, which answers", async () => {
+    const w = world({ installed: false });
+    const lead = new Seeing([reply("first"), callTool("c1", "SearchCode", { question: "where" }), reply("done")]);
+    const { search, made } = keep(w);
+    const { app, session, ctx } = await mount([], { lead, search });
+    const service = made();
+    await saveAnswer(ctx.root, "no", ENCODER, w.data);
+    await service.start();
+    expect(service.state).toEqual({ is: "no index" });
+    await type(app, "hi");
+    await soon(() => expect(lead.tools).toHaveLength(1));
+    expect(lead.tools[0]).not.toContain("SearchCode");
+    await type(app, "/index");
+    await shows(app, "Setting up search, then building this project's index in the background; you can keep working.");
+    await shows(app, "This project's index is ready; the model can now use SearchCode.");
+    expect(answerFor(ctx.root, ENCODER, w.data)).toBe("yes");
+    expect(w.runs.install).toBe(1);
+    await type(app, "find it");
+    await soon(() => expect(lead.tools).toHaveLength(3));
+    expect(lead.tools[1]).toContain("SearchCode");
+    const results = session.messages.flatMap((msg) => msg.parts.flatMap((p) => (p.type === "tool_result" ? [p] : [])));
+    expect(results).toEqual([expect.objectContaining({ output: FOUND, isError: false })]);
+  });
+
+  it("refreshes a matching index, as session start does, and says when it is already running", async () => {
+    const w = world({ hold: true });
+    const { search, made } = keep(w);
+    const { app, ctx } = await mount([], { search });
+    const service = made();
+    w.publish(indexFolder(ctx.root, w.data));
+    await type(app, "/index");
+    await shows(app, "Refreshing this project's index in the background; you can keep working.");
+    await soon(() => expect(w.runs.refresh).toBe(1));
+    await type(app, "/index");
+    await shows(app, "This project's index is already being built or refreshed.");
+    w.release();
+    await shows(app, "This project's index is ready; the model can now use SearchCode.");
+    expect(service.offered()).toBe(true);
+    expect(w.runs.install).toBe(0);
+  });
+
+  it("tries again after an install that failed in this window, which withdrew the tool", async () => {
+    const failed = { is: "failed", reason: "exit code: 2" } as const;
+    const w = world({ installed: false, install: (n) => (n === 1 ? failed : undefined) });
+    const lead = new Seeing([reply("one"), reply("two")]);
+    const { app } = await mount([], { lead, search: w.make });
+    await type(app, "/index");
+    await shows(app, SEARCH_WORDS.setUpFailed("exit code: 2"));
+    await type(app, "hi");
+    await soon(() => expect(lead.tools).toHaveLength(1));
+    expect(lead.tools[0]).not.toContain("SearchCode");
+    await type(app, "/index");
+    await shows(app, "This project's index is ready; the model can now use SearchCode.");
+    expect(w.runs.install).toBe(2);
+    await type(app, "again");
+    await soon(() => expect(lead.tools).toHaveLength(2));
+    expect(lead.tools[1]).toContain("SearchCode");
+  });
+
+  it("runs the installer again after the model could not be loaded", async () => {
+    const w = world({ ask: (n) => (n === 1 ? { is: "could not be loaded", why: "a damaged file" } : undefined) });
+    const lead = new Seeing([callTool("c1", "SearchCode", { question: "where" }), reply("done")]);
+    const { search, made } = keep(w);
+    const { app, ctx } = await mount([], { lead, search });
+    const service = made();
+    w.publish(indexFolder(ctx.root, w.data));
+    await service.start();
+    await service.settle();
+    await type(app, "find it");
+    await shows(app, "Search by meaning is off for this session: the model could not be loaded (a damaged file).");
+    expect(isInstalled(searchPaths(w.data))).toBeNull();
+    await type(app, "/index");
+    await shows(app, SEARCH_WORDS.started("refresh", true));
+    await shows(app, "This project's index is ready; the model can now use SearchCode.");
+    expect(w.runs.install).toBe(1);
+  });
+
+  it("says search needs uv when the install finds none", async () => {
+    const w = world({ installed: false, install: () => ({ is: "no uv" }) });
+    const { app } = await mount([], { search: w.make });
+    await type(app, "/index");
+    await shows(app, SEARCH_WORDS.noUv);
+  });
+
+  // An index left by a project folder that is gone, as a build leaves one, and one of a project that is there.
+  function leftBehind(data: string, top: string) {
+    const gone = path.join(top, "gone project");
+    const index = indexFolder(gone, data);
+    mkdirSync(path.join(index, "gen-1"), { recursive: true });
+    writeFileSync(path.join(index, "project"), gone);
+    writeFileSync(path.join(index, "CURRENT"), "gen-1");
+    return { gone, index };
+  }
+
+  it("lists the indexes whose project folder is gone, and removes them on yes, not on no", async () => {
+    const w = world();
+    const { gone, index } = leftBehind(w.data, path.dirname(w.data));
+    const no = await mount([], { search: w.make });
+    await type(no.app, "/index");
+    await shows(no.app, `These indexes belong to project folders that no longer exist: ${gone}`);
+    await shows(no.app, "Remove this index? [y/n]");
+    await press(no.app, "n");
+    await soon(() => expect(no.app.lastFrame()).not.toContain("[y/n]"));
+    expect(existsSync(path.join(index, "CURRENT"))).toBe(true);
+    expect(no.app.lastFrame()).not.toContain("Removed");
+    const yes = await mount([], { search: w.make });
+    await type(yes.app, "/index");
+    await shows(yes.app, "Remove this index? [y/n]");
+    await press(yes.app, "y");
+    await shows(yes.app, "Removed 1 index.");
+    expect(existsSync(index)).toBe(false);
+    expect(readdirSync(path.join(w.data, "index"))).toHaveLength(2); // the two windows' own projects' indexes
+  });
+
+  it("says which it kept: one a window is using, one whose project folder is back", async () => {
+    const w = world();
+    const top = path.dirname(w.data);
+    const used = leftBehind(w.data, top);
+    const back = { gone: path.join(top, "back project") };
+    const backIndex = indexFolder(back.gone, w.data);
+    mkdirSync(backIndex, { recursive: true });
+    writeFileSync(path.join(backIndex, "project"), back.gone);
+    const locks = path.join(w.data, "index-locks", path.basename(used.index));
+    mkdirSync(locks, { recursive: true });
+    const lock = tryLock(locks, "build")!;
+    onTestFinished(() => lock.release());
+    const { app } = await mount([], { search: w.make });
+    await type(app, "/index");
+    await shows(app, "Remove these 2 indexes? [y/n]");
+    mkdirSync(back.gone);
+    await press(app, "y");
+    await shows(app, `Kept the index of ${used.gone}: a window is using it.`);
+    await shows(app, `Kept the index of ${back.gone}: its project folder is there again.`);
+    expect(unboxed(app)).not.toContain("Removed");
+    expect(existsSync(path.join(used.index, "CURRENT"))).toBe(true);
+    expect(existsSync(path.join(backIndex, "project"))).toBe(true);
+  });
+
+  // The user's answer to step 19's Q3: one that cannot be told about when it looks again, with both locks held, is
+  // kept and said so. The folder above it becomes, before the yes, a junction whose target the test then removes, so
+  // the junction itself is there but cannot be listed; nothing is unplugged and no permission is changed.
+  it("says it kept one that it cannot tell about when it looks again", async () => {
+    const w = world();
+    const top = path.dirname(w.data);
+    const above = path.join(top, "unsure");
+    const gone = path.join(above, "gone project");
+    const index = indexFolder(gone, w.data);
+    mkdirSync(path.join(index, "gen-1"), { recursive: true });
+    writeFileSync(path.join(index, "project"), gone);
+    mkdirSync(above);
+    const { app } = await mount([], { search: w.make });
+    await type(app, "/index");
+    await shows(app, "Remove this index? [y/n]");
+    await rm(above, { recursive: true });
+    const target = path.join(top, "target");
+    mkdirSync(target);
+    symlinkSync(target, above, "junction");
+    onTestFinished(() => rmSync(above, { force: true })); // the junction, as an entry
+    await rm(target, { recursive: true });
+    await press(app, "y");
+    await shows(app, `Kept the index of ${gone}: whether its project folder is there could not be told.`);
+    expect(unboxed(app)).not.toContain("Removed");
+    expect(existsSync(path.join(index, "project"))).toBe(true);
   });
 });
 

@@ -181,6 +181,8 @@ to an earlier prompt in the conversation, the files or both (Esc Esc does too), 
 subagents and background commands (/tasks t1 shows one, /tasks stop stops them), /hooks lists
 the hooks in force, /mcp lists the MCP servers, /memory shows long-term memory's state
 (/memory setup sets it up), /lesson <text> records a lesson, /errors summarises the error log,
+/index builds or refreshes this project's index for search by meaning and offers to remove the
+indexes of project folders that no longer exist,
 /screen switches between full screen and classic, /settings opens the settings file in your
 editor, /keybindings opens the keys file in your editor, /vim switches vim mode in this
 window, /exit quits.
@@ -957,12 +959,15 @@ const tools = [
 let searchDecided = false;
 const offeredNow = (name: string) =>
   name !== "SearchCode" || (searchDecided ? search.offered() : searchYes || searchAtLaunch.offered);
-// The service started where memory is, or approved on the launch's yes (a later start() then does nothing).
+// The service started where memory is, or approved on the launch's yes (a later start() then does nothing). A service
+// not started has nothing to decide: it offers nothing, as the launch said, and from then on its own answer counts, so
+// that once /index approves it the next request offers SearchCode (release 11 plan, step 19).
 const startSearch = () => {
   if (searchYes) {
     search.approve();
     searchDecided = true;
   } else if (searchAtLaunch.start) void search.start().then(() => (searchDecided = true));
+  else searchDecided = true;
 };
 // The session's transcript (release 8a plan, Task 6): a new one's start line, with -p marked so, or the saved session
 // opened above, or its copy. Its lines are said before the conversation is loaded, and the error log's rows carry its id.
@@ -1387,6 +1392,7 @@ if (parsed.print !== undefined) {
       // Search as the window is left (release 11 plan, step 17; queue.ts, leave): copy mode's refresh after an apply,
       // and the close, after memory's.
       searchService: search,
+      searchData: data, // for /index (release 11 plan, step 19)
       // Long-term memory for /memory, /lesson and the status line (8d plan, step 28): which of the user's choices
       // switched it off, read from the flag and the file, as resolve() gives "off" for both (step 15's duty).
       memory: {

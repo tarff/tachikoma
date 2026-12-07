@@ -17,14 +17,14 @@ describe("commandMenu", () => {
       ...["/lead <provider:model>", "/model", "/login chatgpt", "/logout chatgpt"],
       ...["/clear", "/resume", "/branch [name]", "/rename <name>", "/export [file]", "/compact [words]", "/autocompact <tokens>"],
       "/rewind",
-      ...["/tasks", "/hooks", "/mcp", "/memory", "/lesson <text>", "/new-skill [words]", "/errors"],
+      ...["/tasks", "/hooks", "/mcp", "/memory", "/lesson <text>", "/index", "/new-skill [words]", "/errors"],
       ...["/screen", "/settings", "/keybindings", "/vim", "/exit"],
     ]);
     expect(m!.entries[0]).toMatchObject({ note: "Switch the lead model; alone, pick it from a list", fill: "/lead ", run: "/lead" });
-    expect(m!.entries[20]).toMatchObject({
+    expect(m!.entries[21]).toMatchObject({
       note: "Open the settings file in your editor", fill: "/settings ", run: "/settings",
     });
-    expect(m!.entries[21]).toMatchObject({
+    expect(m!.entries[22]).toMatchObject({
       note: "Open the keys file in your editor", fill: "/keybindings ", run: "/keybindings",
     });
   });
@@ -37,9 +37,17 @@ describe("commandMenu", () => {
     ]);
   });
 
+  // Release 11 plan, step 19: /index after /lesson, in the note the user approved (the answer to W1).
+  it("lists /index after /lesson, saying what it does", () => {
+    expect(commandMenu("/", 1)!.entries[17]).toEqual({
+      label: "/index", note: "Build or refresh this project's search index", fill: "/index ", run: "/index",
+    });
+    expect(labels(commandMenu("/in", 3))).toEqual(["/index"]);
+  });
+
   // Release 10 plan, step 23: /new-skill after /lesson.
   it("lists /new-skill after /lesson, saying what it does", () => {
-    expect(commandMenu("/", 1)!.entries[17]).toEqual({
+    expect(commandMenu("/", 1)!.entries[18]).toEqual({
       label: "/new-skill [words]",
       note: "Draft a skill from this conversation, or from what you say it should cover",
       fill: "/new-skill ",

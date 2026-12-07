@@ -184,6 +184,11 @@ export const SEARCH_WORDS = {
   removed: (count: number) => `Removed ${n(count)} ${count === 1 ? "index" : "indexes"}.`,
   keptInUse: (project: string) => `Kept the index of ${project}: a window is using it.`,
   keptBack: (project: string) => `Kept the index of ${project}: its project folder is there again.`,
+  // The user's answers to step 19's questions: an index kept when its project folder cannot be told about (Q3), and
+  // /index's note in the / menu (W1).
+  keptUnsure: (project: string) =>
+    `Kept the index of ${project}: whether its project folder is there could not be told.`,
+  menuNote: "Build or refresh this project's search index",
 
   // An exit waiting for a refresh (plan Q9 (i)), and the settings' note, as the other entries' (liveEdits.ts).
   exitWait: "Refreshing this project's index before exiting (Ctrl-C skips the wait).",

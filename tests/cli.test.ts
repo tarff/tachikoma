@@ -1829,7 +1829,16 @@ setInterval(() => {}, 1000);`,
   it("lists /memory and /lesson in the help, before /errors", () => {
     expect(tachi("--help").stdout).toContain(
       "/mcp lists the MCP servers, /memory shows long-term memory's state\n(/memory setup sets it up), " +
-        "/lesson <text> records a lesson, /errors summarises the error log,\n/screen switches",
+        "/lesson <text> records a lesson, /errors summarises the error log,\n/index builds",
+    );
+  });
+
+  // Release 11 plan, step 19: /index after /errors, in the two lines the user approved (the answer to W2).
+  it("lists /index in the help, after /errors and before /screen", () => {
+    expect(tachi("--help").stdout).toContain(
+      "/errors summarises the error log,\n" +
+        "/index builds or refreshes this project's index for search by meaning and offers to remove the\n" +
+        "indexes of project folders that no longer exist,\n/screen switches",
     );
   });
 });
@@ -3714,10 +3723,13 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
   // the lead stand-in, and its -p launches. `real`: the real server through fake_server.py, with its settings file.
   // `tool`: the lead's first reply calls this tool with this input, once the stand-in has been sent the start's
   // refresh, so the service is serving by then (release 11 plan, step 17). `box`: the stand-in Docker runs the box's
-  // file calls with this machine's Node, on the folder the box has at /work (tests/standin/docker.mjs).
+  // file calls with this machine's Node, on the folder the box has at /work (tests/standin/docker.mjs). `noUv`: PATH is
+  // an empty folder of the case's own, so no uv is found (release 11 plan, step 19).
   async function searchCase(o: { installed?: boolean; index?: "matches" | "other"; control?: object;
-    real?: boolean; tool?: { name: string; input: object }; box?: boolean } = {}) {
+    real?: boolean; tool?: { name: string; input: object }; box?: boolean; noUv?: boolean } = {}) {
     const top = realpathSync.native(tempDir("tachi-cli-search-"));
+    const empty = path.join(top, "empty");
+    if (o.noUv) mkdirSync(empty);
     const proj = path.join(top, "proj");
     const home = path.join(top, "home");
     const control = path.join(top, "control");
@@ -3773,6 +3785,7 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
       ),
       TACHI_TEST_MEMORY: JSON.stringify({ signal: { file: sigint, name: "SIGINT" } }),
       ...(o.box && { TACHI_TEST_STANDIN_DOCKER: "host-box" }),
+      ...(o.noUv && { PATH: empty, Path: empty }),
     };
     const run = (...args: string[]) => {
       const { argv, options } = launch(["--no-memory", "--lead", "openai:lead", ...args, env]);
@@ -3903,6 +3916,28 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
     expect(await w.exit()).toBe(0);
     expect(w.stdout()).toContain(`${QUESTION}y\n${SEARCH_WORDS.started("build", false)}\n`);
     expect(answerFor(c.proj, ENCODER, c.data)).toBe("yes");
+  });
+
+  // Release 11 plan, step 19: a launch that starts nothing (no uv, search not set up) leaves the service's own answer
+  // to count from then on, so once /index has built the index the next request offers SearchCode. The install is laid
+  // out after the launch, as one made since would be, so the /index has nothing to install.
+  it("offers SearchCode after /index in a window whose launch started nothing, for want of uv", async () => {
+    const c = await searchCase({ noUv: true });
+    const w = c.window();
+    await vi.waitFor(() => expect(plain(w.stdout())).toContain(`Tachikoma ${VERSION}`), WAIT);
+    expect(plain(w.stdout())).toContain("it needs uv, which was not found on PATH."); // memory is off
+    installReady(c.data);
+    w.write("/index");
+    await sleep(200);
+    w.write("\r");
+    await vi.waitFor(() => expect(c.refreshes()).toEqual([["a.ts"]]), WAIT);
+    await vi.waitFor(() => expect(plain(w.stdout())).toContain(SEARCH_WORDS.ready), WAIT);
+    w.write("hi");
+    await sleep(200);
+    w.write("\r");
+    await vi.waitFor(() => expect(c.sent).toHaveLength(1), WAIT);
+    expect(c.toolsOf(0)).toContain("SearchCode");
+    expect(await w.exit()).toBe(0);
   });
 
   it("never asks with -p, and a new session with no usable index has no SearchCode in its first line", async () => {
