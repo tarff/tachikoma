@@ -9821,6 +9821,31 @@ describe("Session, files that may have changed (release 11 plan, step 15)", () =
     expect(session.messages.at(-1)!.parts).toEqual([{ type: "text", text: "Again." }]);
   });
 
+  // Round 4: the turn's end is written and handed to the saver before the option is called, so an option that throws at
+  // once loses neither the turn's line nor its hand-off.
+  it("writes the turn's line and hands the turn off when the option throws at once", async () => {
+    const filesChanged = () => {
+      throw new Error("refresh broke");
+    };
+    const dir = tempDir("tachi-thrown-");
+    const file = path.join(dir, "s1.jsonl");
+    const transcript = new Transcript(file, path.join(dir, "s1", "pictures"));
+    transcript.write({
+      t: "start", v: 1, id: "s1", project: dir, lead: "fake:a", version: "0.8.0", print: false, system: "t", tools: [],
+    });
+    const handed: SavedTurn[] = [];
+    const memory = { hand: (turn: SavedTurn) => void handed.push(turn), send: () => {} };
+    const lead = new FakeProvider("a", [writing("c1", "a.txt", "one"), reply("Written.")]);
+    const ctx = await tempContext();
+    const session = new Session({
+      lead, tools: [writeFileTool], system: "t", ctx, bus: new Bus(), filesChanged, transcript, memory, id: "s1",
+    });
+    await expect(session.send("write")).rejects.toThrow("refresh broke");
+    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Line);
+    expect(lines.filter((l) => l.t === "turn").map((l) => l.t === "turn" && l.n)).toEqual([1]);
+    expect(handed.map((h) => [h.n, h.typed, h.texts])).toEqual([[1, "write", ["Written."]]]);
+  });
+
   // Q10 (i)(a): a command started counts, by the shell tool, by a skill the model calls, and by a skill the user types,
   // through the same entry the window and -p use (skill.typed); the skill's commands are told through the context
   // cli.tsx builds, here the session's word.

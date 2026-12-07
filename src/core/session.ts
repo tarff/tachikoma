@@ -1208,16 +1208,17 @@ export class Session {
       const typed: Part[] = typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text;
       return await this.#turn(typed, signal, supply, sent, skill);
     } finally {
-      // Read and cleared first, the turn over, and then acted on, before the steps below, so no throw there or from the
-      // option can leave it set, lose the turn's call or leave the session running (the step 15 review's fixes).
+      // Read and cleared first, the turn over and its end written, and then acted on, before the steps below, so no
+      // throw there or from the option can leave it set, lose the turn's call, its line or its hand-off, or leave the
+      // session running (the step 15 review's fixes).
       const changed = this.#mayHaveChanged;
       this.#mayHaveChanged = undefined;
       this.#turnModel = undefined; // the next turn is the lead's again
       this.#turnFollows = false;
       this.#running = false;
+      this.#ended();
       if (changed) this.opts.filesChanged?.(); // never waited for (release 11 plan, step 15)
       this.#dropTakenAway();
-      this.#ended();
       const calls = this.#turnCalls();
       this.#askLesson(calls);
       this.#askOffer(calls, this.numbers.length > prompts ? this.numbers.at(-1) : undefined);
