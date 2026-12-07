@@ -110,9 +110,9 @@ export class Hooks {
     this.#shared.servers = servers;
   }
 
-  // Told each time a hook's command is started, with its event, a subagent's hooks' too, as a command may write files
-  // (release 11 plan, step 15; Q10 (iii)(a)): the lead session's word that files may have changed, given by cli.tsx. An
-  // mcp_tool hook starts no command, so it tells nothing.
+  // Told each time the lead's hook's command is started, with its event, as a command may write files (release 11 plan,
+  // step 15; Q10 (iii)(a)): the lead session's word that files may have changed, given by cli.tsx. An mcp_tool hook
+  // starts no command, and a subagent never counts, so neither tells anything.
   onCommand(started: (event: Event) => void): void {
     this.#shared.started = started;
   }
@@ -247,7 +247,7 @@ export class Hooks {
       // is not waited for, so it has none there.
       const status = hook.async ? undefined : hook.statusMessage;
       if (status !== undefined) this.#bus.emit("hook-status", status, true);
-      if (!hook.mcp) this.#shared.started?.(event);
+      if (!hook.mcp && !this.#where.agent) this.#shared.started?.(event);
       let ran: Ran;
       try {
         // runHook adds commandEnv and CLAUDE_PROJECT_DIR; the folder is the project's root (release 8b plan, choice 3). An

@@ -9787,6 +9787,22 @@ describe("Session, files that may have changed (release 11 plan, step 15)", () =
       expect(heard.n).toBe(4);
     });
 
+  // The step 15 review's fix: a turn-end step that throws (here the lesson ask's memory) cannot leave the turn's mark
+  // set, so a word told after that turn still calls it at once.
+  it("calls it at once after a turn whose end threw", async () => {
+    const { heard, filesChanged } = counting();
+    const memory = { on: () => { throw new Error("memory broke"); }, lesson: () => {} };
+    const lessonAsk = { memory, room: "r", timeout: 1 };
+    const lead = new FakeProvider("a", [writing("c1", "a.txt", "one"), reply("Written.")]);
+    const ctx = await tempContext();
+    const session = new Session({
+      lead, tools: [writeFileTool], system: "t", ctx, bus: new Bus(), filesChanged, lessonAsk,
+    });
+    await expect(session.send("write")).rejects.toThrow("memory broke");
+    session.filesMayHaveChanged();
+    expect(heard.n).toBe(1);
+  });
+
   // Q10 (i)(a): a command started counts, by the shell tool, by a skill the model calls, and by a skill the user types,
   // through the same entry the window and -p use (skill.typed); the skill's commands are told through the context
   // cli.tsx builds, here the session's word.

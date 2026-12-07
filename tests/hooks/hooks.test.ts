@@ -786,10 +786,10 @@ describe("Hooks", { timeout: 15_000 }, () => {
 });
 
 // Release 11 plan, step 15 (Q10 (iii)(a)): a hook's command may write files, so each one started is told, with its
-// event, from the one place hooks' commands are started, a subagent's Hooks telling the same listener; an mcp_tool hook
-// starts no command and tells nothing.
+// event, from the one place hooks' commands are started; an mcp_tool hook starts no command and tells nothing, and a
+// subagent's Hooks tell nothing, as a subagent never counts (the step 15 review's fix).
 describe("Hooks' word that a hook's command was started", { timeout: 15_000 }, () => {
-  it("tells each command hook started with its event, sync and async, a subagent's too, and no mcp_tool hook",
+  it("tells each command hook started with its event, sync and async, and no mcp_tool hook nor a subagent's",
     async () => {
     const p = await place();
     const mcp: Hook = {
@@ -807,7 +807,8 @@ describe("Hooks' word that a hook's command was started", { timeout: 15_000 }, (
     expect(heard).toEqual(["PreToolUse", "PreToolUse", "SessionEnd"]);
     const sub = hooks.for({ id: "t1" }, new Bus());
     await sub.fire("SessionEnd", { reason: "other" }, { match: "other" });
-    expect(heard).toEqual(["PreToolUse", "PreToolUse", "SessionEnd", "SessionEnd"]);
+    expect(p.inputs("end")).toHaveLength(2); // the subagent's ran, and told nothing
+    expect(heard).toEqual(["PreToolUse", "PreToolUse", "SessionEnd"]);
     expect(p.inputs("pre")).toHaveLength(1);
   });
 

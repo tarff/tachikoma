@@ -1208,6 +1208,9 @@ export class Session {
       const typed: Part[] = typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text;
       return await this.#turn(typed, signal, supply, sent, skill);
     } finally {
+      // Read and cleared first, so no step below that throws can leave it set (the step 15 review's fix).
+      const changed = this.#mayHaveChanged;
+      this.#mayHaveChanged = undefined;
       this.#dropTakenAway();
       this.#turnModel = undefined; // the next turn is the lead's again
       this.#turnFollows = false;
@@ -1216,8 +1219,6 @@ export class Session {
       const calls = this.#turnCalls();
       this.#askLesson(calls);
       this.#askOffer(calls, this.numbers.length > prompts ? this.numbers.at(-1) : undefined);
-      const changed = this.#mayHaveChanged;
-      this.#mayHaveChanged = undefined;
       if (changed) this.opts.filesChanged?.(); // never waited for (release 11 plan, step 15)
     }
   }
