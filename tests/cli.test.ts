@@ -2,6 +2,7 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -38,6 +39,10 @@ import { NO_UV } from "../src/memory/memory.js";
 import { memoryPaths, roomName } from "../src/memory/paths.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
 import { NOT_BUILT, NOT_INSTALLED, NOT_RUNNING } from "../src/sandbox/image.js";
+import { envPython, type Ready } from "../src/search/install.js";
+import { ENCODER, indexFolder, lockFolder, searchPaths } from "../src/search/paths.js";
+import { SearchProcess } from "../src/search/process.js";
+import { SEARCH_WORDS } from "../src/search/words.js";
 import { OFFER_REQUEST } from "../src/skills/offer.js";
 import { removeTree, tempDir } from "./helpers.js";
 import { type FakeOptions, fakeHelper, fakeServer, httpFake, readLog, signInFake } from "./mcp/fake.js";
@@ -1834,16 +1839,24 @@ setInterval(() => {}, 1000);`,
 // records (input.ts), so the keys written arrive as typed. A case waits on what the launch writes before the window, or
 // on what the window starts, as the window's frames are redrawn in place.
 // Long-term memory is off here (8d plan, step 27), so no case meets its first-use question; its own cases launch with
-// it (below).
+// it (below). Search by meaning is off too (release 11 plan, step 16): with uv on this machine's PATH, a window with it
+// on would look for the graphics cards and ask its first-build question; its own cases are with -p (below).
 function windowLater(...args: (string | Record<string, string>)[]) {
-  return screenLater([...args, "--no-memory"]);
+  return screenLater([...args, "--no-memory"], [], true);
 }
 
 // windowLater()'s start, for any command line drawn on the stand-in terminal: `tachi review <name>` too, which takes no
 // --no-memory, with `more` stand-ins given with --import as well (cleanup plan, step 14a). `closed` is its exit code once
-// it has closed.
-function screenLater(args: (string | Record<string, string>)[], more: string[] = []) {
+// it has closed. With `searchOff`, "search": false is put in the settings file of the home the launch is given, added
+// to the case's own settings.
+function screenLater(args: (string | Record<string, string>)[], more: string[] = [], searchOff = false) {
   const { argv, options } = launch(args);
+  if (searchOff) {
+    const file = path.join(options.env.HOME!, ".tachikoma", "settings.json");
+    const settings = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ ...settings, search: false }));
+  }
   argv.splice(0, 0, "--import", pathToFileURL(path.resolve("tests/standin/terminal.mjs")).href); // before the program
   for (const file of more) argv.splice(0, 0, "--import", pathToFileURL(path.resolve(file)).href);
   const terminal = { CI: "0", CONTINUOUS_INTEGRATION: "0", TACHI_CLASSIC: "1", WT_SESSION: "" };
@@ -2819,7 +2832,8 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
         server.closeAllConnections();
       });
       const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
-      const settings = homeWith(JSON.stringify({ network: "sites", allowedSites: ["github.com"] }));
+      // Search off, as windowLater has it (release 11 plan, step 16).
+      const settings = homeWith(JSON.stringify({ network: "sites", allowedSites: ["github.com"], search: false }));
       // With the recording stand-in (cleanup plan, step 14d).
       const record = path.join(top, "loaded.txt");
       const env = { cwd: proj, TACHI_DATA_DIR: path.join(top, "data"), OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, TACHI_TEST_LOADED: record };
@@ -3091,7 +3105,9 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
     const calls = path.join(top, "calls");
     for (const dir of [proj, path.join(home, ".tachikoma"), bin, hub, calls]) mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(proj, "notes.txt"), "made-up notes\n");
-    if (o.settings) writeFileSync(path.join(home, ".tachikoma", "settings.json"), JSON.stringify(o.settings));
+    // Search by meaning off, unless the case says (release 11 plan, step 16): it is not what these cases are about, and
+    // its own question and no-uv line would come with memory's.
+    writeFileSync(path.join(home, ".tachikoma", "settings.json"), JSON.stringify({ search: false, ...o.settings }));
     const uvName = process.platform === "win32" ? "uv.exe" : "uv";
     if (o.uv !== false) writeFileSync(path.join(bin, uvName), "", { mode: 0o755 });
     const data = path.join(top, "data", "tachikoma");
@@ -3632,5 +3648,276 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
     expect(stripVTControlCharacters(p.stderr())).toBe("Resumed: hi.\n");
     expect(systemOf(c.sent[0]!)).not.toContain(MEMORY_LINE);
     expect(systemOf(c.sent[1]!)).toContain(MEMORY_LINE);
+  });
+});
+
+// Release 11 plan, step 16: search by meaning at a -p run's launch and end, launched for real with the stand-in search
+// (tests/standin/search.mjs, through register.mjs): its process is tests/search/standin.mjs, told by a control folder
+// of the case's own, or, where TACHI_TEST_SEARCH_PYTHON names a Python with numpy and the MCP package, the real server
+// through tests/search/py/fake_server.py. Where a case needs search set up, its data folder holds an install as step
+// 10's installer leaves one, so nothing is installed. The lead is a stand-in for OpenAI's chat completions served here,
+// which answers "done". Memory is off.
+describe("tachi's search by meaning", { timeout: 90_000 }, () => {
+  const WAIT = { timeout: 30_000, interval: 50 };
+  const STANDIN = path.resolve("tests/search/standin.mjs");
+  const FAKE_SERVER = path.resolve("tests/search/py/fake_server.py");
+  const python = process.env.TACHI_TEST_SEARCH_PYTHON;
+  const CHANGED =
+    "The tools have changed since this session was saved, so its earlier replies are sent without their thinking.";
+  // What the stand-in's status says of a matching index that can be searched, which the service then refreshes.
+  const MATCHES = {
+    current: "gen-1", record: { state: "matches", precision: "bfloat16" }, searchable: { state: "yes" },
+    "saved work": false, machine: { device: "cuda", bfloat16: true },
+    model: { state: "loaded", device: "cuda", precision: "bfloat16" },
+  };
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === "EPERM";
+    }
+  };
+  const jsonLines = (file: string) =>
+    existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const plain = (text: string) => stripVTControlCharacters(text);
+
+  // A ready install as step 10's installer leaves it, laid out as tests/search/search.test.ts lays one out: the
+  // NVIDIA set, on a machine that runs bfloat16.
+  function installReady(data: string) {
+    const paths = searchPaths(data);
+    const env = path.join(paths.envParent.nvidia, "abc123", "env");
+    const model = path.join(paths.modelParent, "def456");
+    mkdirSync(path.dirname(envPython(env)), { recursive: true });
+    writeFileSync(envPython(env), "a stand-in for the environment's Python\n");
+    mkdirSync(model, { recursive: true });
+    writeFileSync(path.join(model, "config.json"), "{}\n");
+    for (const dir of [paths.home, paths.tmp]) mkdirSync(dir, { recursive: true });
+    const ready: Ready = { set: "nvidia", revision: ENCODER.revision, env, model, files: { "config.json": 3 },
+      machine: { device: "cuda", bfloat16: true } };
+    writeFileSync(paths.ready, JSON.stringify(ready));
+  }
+  // A published version with its record, as step 3's writer leaves one, CURRENT switched to it.
+  function publish(index: string, encoder: typeof ENCODER) {
+    const name = "gen-20261207T000000000001Z";
+    mkdirSync(path.join(index, name), { recursive: true });
+    writeFileSync(path.join(index, name, "record.json"),
+      JSON.stringify({ encoder: { ...encoder, precision: "bfloat16" }, fallback: false }));
+    writeFileSync(path.join(index, name, "done"), "");
+    writeFileSync(path.join(index, "CURRENT"), name);
+    writeFileSync(path.join(index, "PUBLISHED"), "");
+  }
+
+  // A case: its folders, set up and published as told (`other`: an index of another encoder), the stand-in's control,
+  // the lead stand-in, and its -p launches. `real`: the real server through fake_server.py, with its settings file.
+  async function searchCase(o: { installed?: boolean; index?: "matches" | "other"; control?: object;
+    real?: boolean } = {}) {
+    const top = realpathSync.native(tempDir("tachi-cli-search-"));
+    const proj = path.join(top, "proj");
+    const home = path.join(top, "home");
+    const control = path.join(top, "control");
+    for (const dir of [proj, path.join(home, ".tachikoma"), control]) mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(proj, "a.ts"), "export const a = 1;\n");
+    const settings = (given: object) =>
+      writeFileSync(path.join(home, ".tachikoma", "settings.json"), JSON.stringify(given));
+    settings({});
+    const data = path.join(top, "data", "tachikoma");
+    const index = indexFolder(proj, data);
+    if (o.installed) installReady(data);
+    if (o.index) publish(index, o.index === "other" ? { ...ENCODER, revision: "0".repeat(40) } : ENCODER);
+    writeFileSync(path.join(control, "settings.json"), JSON.stringify({ status: MATCHES, ...o.control }));
+    const server = path.join(top, "server.json");
+    writeFileSync(server, JSON.stringify({ device: "cuda", bfloat16: true, control }));
+    // memory's stand-in sends the run SIGINT once this file is made, as a terminal's Ctrl-C reaches -p
+    // (tests/standin/memory.mjs).
+    const sigint = path.join(top, "sigint");
+    const sent: { tools?: { function: { name: string } }[] }[] = [];
+    const lead = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        sent.push(JSON.parse(body));
+        const choice = { index: 0, finish_reason: "stop", message: { role: "assistant", content: "done" } };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const reply = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply));
+      });
+    });
+    await new Promise<void>((resolve) => lead.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      lead.close();
+      lead.closeAllConnections();
+    });
+    const env = {
+      cwd: proj,
+      USERPROFILE: home,
+      HOME: home,
+      TACHI_DATA_DIR: data,
+      OPENAI_API_KEY: "x",
+      OPENAI_BASE_URL: `http://127.0.0.1:${(lead.address() as AddressInfo).port}/v1`,
+      TACHI_TEST_SEARCH: JSON.stringify(
+        o.real ? { python, server: FAKE_SERVER, settings: server } : { standin: STANDIN, control },
+      ),
+      TACHI_TEST_MEMORY: JSON.stringify({ signal: { file: sigint, name: "SIGINT" } }),
+    };
+    const run = (...args: string[]) => {
+      const { argv, options } = launch(["--no-memory", "--lead", "openai:lead", ...args, env]);
+      argv.splice(0, 0, "--import", pathToFileURL(path.resolve("tests/standin/register.mjs")).href);
+      const child = spawn(process.execPath, argv, options);
+      stopAtEnd(child);
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+      child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+      child.stdin.end();
+      const closed = new Promise<number | null>((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", resolve);
+      });
+      return { child, closed, stdout: () => stdout, stderr: () => plain(stderr) };
+    };
+    const records = () => jsonLines(path.join(control, "record.jsonl"));
+    // The files each refresh call was sent, by their shown paths.
+    const refreshes = (): string[][] =>
+      records().flatMap((e) => (e.call?.name === "refresh" ? [e.call.arguments.files.map((f: string[]) => f[1])] : []));
+    const sessions = sessionsDir(proj, data);
+    const ids = () =>
+      readdirSync(sessions).filter((f) => f.endsWith(".jsonl")).map((f) => f.slice(0, -".jsonl".length));
+    // The tools in a saved session's start line, and in a request the lead was sent.
+    const started = (id: string) =>
+      (jsonLines(path.join(sessions, `${id}.jsonl`))[0].tools as { name: string }[]).map((t) => t.name);
+    const toolsOf = (n: number) => (sent[n]!.tools ?? []).map((t) => t.function.name);
+    const go = (name: string) => writeFileSync(path.join(control, `go-${name}`), "");
+    // The real server on the case's index, as tests/search/process.test.ts starts it.
+    const real = () =>
+      new SearchProcess({
+        paths: searchPaths(data),
+        index,
+        lock: path.join(lockFolder(proj, data), "build.lock"),
+        launch: (_file, args) => ({ command: python!, args: ["-I", "-B", FAKE_SERVER, server, ...args.slice(2)] }),
+      });
+    return { top, proj, data, index, sigint, sent, settings, run, records, refreshes, sessions, ids, started, toolsOf,
+      go, real };
+  }
+
+  it("never asks with -p, and a new session with no usable index has no SearchCode in its first line", async () => {
+    const c = await searchCase();
+    const p = c.run("-p", "hi");
+    expect(await p.closed).toBe(0);
+    expect(p.stdout()).toBe("done\n");
+    expect(p.stderr()).not.toContain("Search by meaning");
+    expect(c.started(c.ids()[0]!)).not.toContain("SearchCode");
+    expect(c.toolsOf(0)).not.toContain("SearchCode");
+    expect(c.records()).toEqual([]); // no process started
+    // Another encoder's index: the reason, no question, nothing built.
+    const o = await searchCase({ installed: true, index: "other" });
+    const q = o.run("-p", "hi");
+    expect(await q.closed).toBe(0);
+    expect(q.stdout()).toBe("done\n");
+    expect(q.stderr()).toContain(`${SEARCH_WORDS.offIndex("version")}\n`);
+    expect(q.stderr()).not.toContain("Search by meaning:");
+    expect(q.stderr()).not.toContain("[y/n]");
+    expect(o.started(o.ids()[0]!)).not.toContain("SearchCode");
+    expect(o.records()).toEqual([]);
+  });
+
+  it("offers SearchCode from a new -p session's first line with a matching index, and refreshes it", async () => {
+    const c = await searchCase({ installed: true, index: "matches" });
+    const p = c.run("-p", "hi");
+    expect(await p.closed).toBe(0);
+    expect(p.stdout()).toBe("done\n");
+    expect(c.started(c.ids()[0]!)).toContain("SearchCode");
+    expect(c.toolsOf(0)).toContain("SearchCode");
+    expect(c.refreshes()).toHaveLength(1);
+  });
+
+  // A reply with Anthropic's thinking is added to the saved session, as only such a reply makes a resume say the line.
+  it("resumes a -p session saved with SearchCode with no changed-tools line while the index matches", async () => {
+    const c = await searchCase({ installed: true, index: "matches" });
+    expect(await c.run("-p", "hi").closed).toBe(0);
+    const [id] = c.ids();
+    const native = { provider: "anthropic", content: [{ type: "thinking", thinking: "hm", signature: "x" }] };
+    const message = { role: "assistant", parts: [{ type: "text", text: "Thought." }], native };
+    appendFileSync(path.join(c.sessions, `${id}.jsonl`),
+      `${JSON.stringify({ t: "message", at: new Date().toISOString(), message })}\n`);
+    const again = c.run("-p", "again", "-r", id!);
+    expect(await again.closed).toBe(0);
+    expect(again.stderr()).not.toContain(CHANGED);
+    // With the index gone, SearchCode is withheld, and the same resume says the line.
+    rmSync(c.index, { recursive: true });
+    const gone = c.run("-p", "more", "-r", id!);
+    expect(await gone.closed).toBe(0);
+    expect(gone.stderr()).toContain(CHANGED);
+  });
+
+  it("ends a -p run that never calls SearchCode only after the refresh of a changed file has published", async () => {
+    const c = await searchCase({ installed: true, index: "matches", control: { hold: ["refresh"] } });
+    writeFileSync(path.join(c.proj, "b.ts"), "export const b = 2;\n");
+    const p = c.run("-p", "hi");
+    await vi.waitFor(() => expect(p.stderr()).toContain(`${SEARCH_WORDS.exitWait}\n`), WAIT);
+    expect(p.stdout()).toBe("done\n");
+    // The refresh's call reaches the stand-in once its list is read, which can come after the line.
+    await vi.waitFor(() => expect(c.refreshes()).toEqual([["a.ts", "b.ts"]]), WAIT);
+    expect(p.child.exitCode).toBe(null);
+    c.go("refresh");
+    expect(await p.closed).toBe(0);
+  });
+
+  it("cuts -p's wait for a refresh at the first Ctrl-C, as a run that was not stopped, its process gone", async () => {
+    const c = await searchCase({ installed: true, index: "matches", control: { hold: ["refresh"] } });
+    const p = c.run("-p", "hi");
+    await vi.waitFor(() => expect(p.stderr()).toContain(`${SEARCH_WORDS.exitWait}\n`), WAIT);
+    const pid: number = c.records().find((e) => e.start)!.start.pid;
+    writeFileSync(c.sigint, "");
+    expect(await p.closed).toBe(0);
+    expect(p.stdout()).toBe("done\n");
+    expect(alive(pid)).toBe(false);
+  });
+
+  // Q10 (iii)(a): a hook's command counts. The SessionEnd hook writes late.ts into the project.
+  it("ends a -p run whose SessionEnd hook writes a file with that file sent to a refresh after the hook", async () => {
+    const c = await searchCase({ installed: true, index: "matches" });
+    const script = path.join(c.top, "late.cjs");
+    writeFileSync(script, `require("fs").writeFileSync(${JSON.stringify(path.join(c.proj, "late.ts"))}, "late\\n");`);
+    const hook = { type: "command", command: process.execPath, args: [script] };
+    c.settings({ hooks: { SessionEnd: [{ hooks: [hook] }] } });
+    const p = c.run("-p", "hi");
+    expect(await p.closed).toBe(0);
+    expect(existsSync(path.join(c.proj, "late.ts"))).toBe(true);
+    expect(c.refreshes().at(-1)).toEqual(["a.ts", "late.ts"]);
+  });
+
+  // The same through the real server, which publishes: the index is built first, then the run, then a question finds
+  // the hook's file in what it published.
+  it.skipIf(!python)("ends a -p run whose SessionEnd hook writes a file with a published index holding it, through " +
+    "the real server", async () => {
+    const c = await searchCase({ installed: true, real: true });
+    const first = c.real();
+    const files: [string, string][] = [[path.join(c.proj, "a.ts"), "a.ts"]];
+    expect(await first.refresh({ root: c.proj, files, seen: null, whole: true })).toMatchObject({ is: "published" });
+    await first.stop();
+    const script = path.join(c.top, "late.cjs");
+    writeFileSync(script, `require("fs").writeFileSync(${JSON.stringify(path.join(c.proj, "late.ts"))}, "late\\n");`);
+    const hook = { type: "command", command: process.execPath, args: [script] };
+    c.settings({ hooks: { SessionEnd: [{ hooks: [hook] }] } });
+    const p = c.run("-p", "hi");
+    expect(await p.closed).toBe(0);
+    expect(p.stderr()).not.toContain("Search by meaning");
+    const after = c.real();
+    const answer = await after.ask("late");
+    await after.stop();
+    expect(answer.is).toBe("found");
+    expect((answer as { text: string }).text).toContain("late.ts");
+  });
+
+  it("lets a -p run end when its refresh gets no answer twice, with the reason printed", async () => {
+    const c = await searchCase({ installed: true, index: "matches", control: { die: "refresh" } });
+    const p = c.run("-p", "hi");
+    expect(await p.closed).toBe(0);
+    expect(p.stdout()).toBe("done\n");
+    expect(p.stderr()).toContain(`${SEARCH_WORDS.noAnswerTwice}\n`);
+    expect(p.stderr()).not.toContain("search: ");
+    expect(c.refreshes()).toHaveLength(2);
   });
 });

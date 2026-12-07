@@ -177,7 +177,7 @@ const OFF: Setup = { sandbox: "off", git: "none" };
 const unsaved = () =>
   new WindowSessions(
     path.join(unsavedTop, "data", "sessions"),
-    { project: "", version: "test", tools: [] },
+    { project: "", version: "test", tools: () => [] },
     { setup: OFF, full: "" },
   );
 
@@ -303,7 +303,8 @@ async function mount(
   const opened = opts.save ? newSaved(sessions, { id: randomUUID(), ...begin }) : undefined;
   // The launch's place "off", as cli.tsx gives it with no sandbox, where an opened session's leftovers are cleared
   // (release 9 plan, step 18: the user's answer).
-  const windowSessions = new WindowSessions(sessions, start, { setup: OFF, full: opts.prompt ?? "t" }, opened, "off");
+  const offered = { ...start, tools: () => start.tools };
+  const windowSessions = new WindowSessions(sessions, offered, { setup: OFF, full: opts.prompt ?? "t" }, opened, "off");
   const mcp = opts.mcp && { project: [], ...opts.mcp(bus) };
   if (mcp) onTestFinished(() => mcp.servers.stopAll());
   if (mcp && hooks) mcp.servers.forms.useHooks(hooks); // as cli.tsx gives the servers' forms the hooks (release 8c plan, Task 12)
@@ -6941,7 +6942,11 @@ async function onTerminal(
       bus={bus}
       stats={new Stats(bus)}
       mode="ask"
-      saved={opened ? new WindowSessions(sessions, start, { setup: OFF, full: "t" }, opened) : unsaved()}
+      saved={
+        opened
+          ? new WindowSessions(sessions, { ...start, tools: () => start.tools }, { setup: OFF, full: "t" }, opened)
+          : unsaved()
+      }
       onMode={() => {}}
       onRules={() => {}}
       project="proj"
@@ -9505,6 +9510,27 @@ describe("App's live settings", () => {
     expect(await edit({ superpowers: true }, { superpowers: false })).toContain(line);
     expect(await edit({ superpowers: false }, {})).toContain(line);
     expect(await edit({ superpowers: false }, { superpowers: true })).toContain(line);
+  });
+
+  // Release 11 plan, step 16: search is read at the launch only, so a live edit says so, with SEARCH_WORDS.nextLaunch,
+  // and changes nothing in the session; no entry means on, so going between it and true says nothing.
+  it("says an edit to search waits for the next launch, and nothing between no entry and true", async () => {
+    const line = '"search" changes in settings.json take effect at the next launch';
+    const a = await watching([], {});
+    const before = JSON.stringify([a.session.messages, a.session.system]);
+    a.write({ search: false });
+    await sees(a.app, line);
+    expect(flat(a.app)).not.toContain("is not a setting");
+    expect(JSON.stringify([a.session.messages, a.session.system])).toBe(before);
+    const edit = async (from: Settings, to: Settings) => {
+      const b = await watching([], from);
+      b.write({ ...to, theme: "dark" });
+      await sees(b.app, '"theme" changes in settings.json');
+      return flat(b.app);
+    };
+    expect(await edit({}, { search: true })).not.toContain(line);
+    expect(await edit({ search: true }, {})).not.toContain(line);
+    expect(await edit({ search: false }, {})).toContain(line);
   });
 
   // Release 8a plan, choice 26: "autoCompactWindow" is LIVE, set as /autocompact sets it; a bad one keeps the last good.

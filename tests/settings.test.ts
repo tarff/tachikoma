@@ -369,6 +369,23 @@ describe("readSettings", () => {
     });
   });
 
+  // Release 11 plan, step 16: search, true or false, as superpowers is; no entry leaves it unset (on, resolve's).
+  describe("search", () => {
+    it("reads false and true with no warning, and leaves it unset when absent", () => {
+      expect(read({ search: false })).toEqual({ settings: { search: false }, warnings: [] });
+      expect(read({ search: true })).toEqual({ settings: { search: true }, warnings: [] });
+      expect(read({})).toEqual({ settings: {}, warnings: [] });
+    });
+
+    it("refuses a value that is not true or false, with disableAllHooks's words", () => {
+      for (const bad of ["no", "false", 0, null, {}]) {
+        expect(problem({ search: bad })).toBe(
+          `settings.json: "search" must be true or false, without quotes (got ${JSON.stringify(bad)})`,
+        );
+      }
+    });
+  });
+
   // Release 8b plan, Task 1: the hooks themselves are read in src/hooks/config.ts (tests/hooks/config.test.ts).
   describe("hooks and disableAllHooks", () => {
     it("applies the other entries when hooks holds only events Tachikoma does not run", () => {

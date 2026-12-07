@@ -7,6 +7,7 @@ import { mergeServers } from "../../mcp/config.js";
 import { switchFields } from "../../providers/switching.js";
 import { NO_RULES } from "../../safety/rules.js";
 import { rules } from "../../sandbox/sites.js";
+import { SEARCH_WORDS } from "../../search/words.js";
 import { hooksOf, type Loaded, SETTINGS, type Settings, settingsDir } from "../../settings.js";
 import type { Fns } from "../App.js";
 import { editorCommand } from "../external.js";
@@ -23,11 +24,12 @@ const same = (a: unknown, b: unknown) => {
 // An entry's value as compared: the allowed sites as a set, so the same sites in another order are no change, and no
 // list is the same as an empty one (8c-2b plan, Step 3's review). File copies as on or off, so no entry, which is on,
 // is the same as true (release 9 plan, step 2's review, the user's choice). superpowers the same way (release 10 plan,
-// step 7).
+// step 7), and search (release 11 plan, step 16).
 const compared = (s: Settings, key: (typeof LIVE)[number]) =>
   key === "allowedSites" ? (s.allowedSites ?? []).map(rules.siteText).sort()
   : key === "fileCheckpointingEnabled" ? s.fileCheckpointingEnabled !== false
   : key === "superpowers" ? s.superpowers !== false
+  : key === "search" ? s.search !== false
   : s[key];
 // What fixed an entry for this session, a flag or a variable, so an edit of it is left as that set it (onSettings).
 // VISUAL and EDITOR come before the file's editor, as a flag comes before an entry (external.ts, editorCommand).
@@ -35,7 +37,8 @@ const fixedBy = (ui: UI, key: (typeof LIVE)[number]) =>
   key === "editor" ? (process.env.VISUAL ? "VISUAL" : process.env.EDITOR ? "EDITOR" : undefined) : ui.live?.given[key];
 // The entries whose edit only says it takes effect at the next launch (applyEntry).
 const NEXT_LAUNCH: readonly (typeof LIVE)[number][] = [
-  "mode", "sandbox", "network", "judge", "allowedSites", "memory", "fileCheckpointingEnabled", "superpowers", "theme"];
+  "mode", "sandbox", "network", "judge", "allowedSites", "memory", "fileCheckpointingEnabled", "superpowers", "search",
+  "theme"];
 
 // ConfigChange before a read of the settings file applies (release 8e plan, step 16; design, "Notification,
 // InstructionsLoaded, ConfigChange"), `fns` the latest drawing's (App.tsx). Its hooks in force decide, sent the source and
@@ -199,6 +202,9 @@ export const liveEdits = (ui: UI, fns: Fns) => {
     } else if (key === "superpowers") {
       // Read at the launch only, with the same line (release 10 plan, step 7 and question Q13).
       fns.note(gray(`"superpowers" changes in ${SETTINGS} take effect at the next launch`));
+    } else if (key === "search") {
+      // Read at the launch only, with the same line (release 11 plan, step 16).
+      fns.note(gray(SEARCH_WORDS.nextLaunch));
     } else if (key === "theme") {
       // Read at the launch only (TUI design pass, Task 1), with the same line; auto unless the launch's file set it.
       fns.note(gray(`"theme" changes in ${SETTINGS} take effect at the next launch; it stays ${ui.live?.loaded.settings.theme ?? "auto"}`));

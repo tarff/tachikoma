@@ -1178,6 +1178,13 @@ describe("resolve", () => {
     }
   });
 
+  // Release 11 plan, step 16: search is on unless the file says false.
+  it("takes search from the file, on when absent", () => {
+    expect(resolve({}, {}, {}).search).toBe(true);
+    expect(resolve({}, {}, { search: true }).search).toBe(true);
+    expect(resolve({}, {}, { search: false }).search).toBe(false);
+  });
+
   it("takes auto mode from the flag or the file", () => {
     expect(resolve({ mode: "auto" }, {}, { mode: "ask" }).mode).toBe("auto");
     expect(resolve({}, {}, { mode: "auto" }).mode).toBe("auto");
@@ -1778,7 +1785,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       // The window's session as cli.tsx makes it, the file opened as the launch opens it under `prompt`.
       const windowOn = async (id: string, prompt: { setup: Setup; full: string } = SAVED) => {
         const o = open(id, { prompt });
-        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, prompt, o);
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, prompt, o);
         const { seen, lead } = keeping();
         const session = new Session({ lead, tools: [], system: o.conversation.system, ctx: await tempContext(), bus: new Bus(),
           rewinding: w });
@@ -1832,7 +1839,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       it("gives the reason a file could not be read back for, or the whole problem when it names none", () => {
         const file = path.join(dir, "rw-broken.jsonl");
         writeFileSync(file, "not a start line\n");
-        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED);
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, SAVED);
         expect(w.reread(new Transcript(file, sessionPaths(dir, "rw-broken").pictures))).toEqual({ reason: "its first line is missing or damaged" });
         const odd = "C:\\Program Files (x86)\\s.jsonl";
         expect(unreadReason(`${odd} could not be read as a session (EBUSY: resource busy or locked, open '${odd}').`)).toBe(
@@ -1850,7 +1857,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       const twoPrompts = async (id: string) => {
         const file = saved(dir, id, [start(id)]);
         const o = open(id);
-        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED, o);
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, SAVED, o);
         const ctx = await tempContext();
         const [a, b] = ["a.txt", "b.txt"].map((f) => path.join(ctx.root, f)) as [string, string];
         writeFileSync(a, "a0");
@@ -2079,7 +2086,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       first.release();
       const summary: Message = { role: "user", parts: [{ type: "text", text: "the summary" }] };
       appendFileSync(file, `${JSON.stringify({ t: "summarized", at, side: "from", n: 2, message: summary })}\n`);
-      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, inBox);
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, inBox);
       const live = w.reread(new Transcript(file, sessionPaths(dir, "moved-summed").pictures));
       if ("reason" in live) throw new Error(live.reason);
       const again = open("moved-summed", { prompt: inBox });
@@ -2107,7 +2114,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
     // System prompt plan, Task 8: /clear's prompt is built with that day's date, which its start line records, so the
     // new conversation's first request needs no date note.
     it("sends no date note after a /clear on a later day, the new prompt having the date", async () => {
-      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED);
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, SAVED);
       const fresh = w.fresh("fake:a", { system: "Fresh prompt of 2026-11-18.", date: "2026-11-18" });
       onTestFinished(fresh.release);
       expect(await sendAfter(fresh, OFF, "2026-11-18")).toEqual([]);
@@ -2239,7 +2246,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       // /branch's copy, as WindowSessions hands its lost lines out.
       it("is told once in /branch's copy, which marks it there and not in the original", () => {
         const original = saved(dir, "branchcmd", [...talk("branchcmd", "go"), command("t1", "npm run dev")]);
-        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED);
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, SAVED);
         onTestFinished(() => w.release());
         const next = w.branch("branchcmd", "fake:a", "a branch");
         if ("problem" in next) throw new Error(next.problem);
@@ -2409,7 +2416,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
 
     it("hands out the open session's lost lines once, then marks them reported", () => {
       saved(dir, "w1", lost("w1"));
-      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED, opened("w1"));
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, SAVED, opened("w1"));
       onTestFinished(() => w.release());
       expect(w.lost()).toEqual(["Subagent t1 (find x) had not finished when the session ended; its answer was lost."]);
       expect(marked("w1")).toBe(true);
@@ -2418,7 +2425,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
 
     it("lets the last session go on a switch, its lost lines dropped and never marked, and starts a fresh one", () => {
       saved(dir, "w2", lost("w2"));
-      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED, opened("w2"));
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, SAVED, opened("w2"));
       onTestFinished(() => w.release());
       const next = w.fresh("fake:b", { system: "Fresh prompt.", date: "2026-11-18", setup: LIVE_ON });
       w.switched(next);
@@ -2437,7 +2444,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
     it("opens /resume's pick under the launch's sandbox setting and prompt, as the launch opens one", () => {
       const file = saved(dir, "w4", talk("w4", "one"));
       const boxed = { setup: LIVE_OFF, full: "Box prompt." };
-      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, boxed);
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, boxed);
       const next = w.resume("w4", (saved) => saved);
       if ("problem" in next) throw new Error(next.problem);
       onTestFinished(next.release);
@@ -2451,7 +2458,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
 
     it("branches a copy of a session under its name, leaving the original as it was", () => {
       const file = saved(dir, "w3", talk("w3", "one"));
-      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED);
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, SAVED);
       const copy = w.branch("w3", "fake:a", "side");
       if ("problem" in copy) throw new Error(copy.problem);
       onTestFinished(copy.release);
@@ -2467,7 +2474,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       const own = path.join(dir, "w5");
       for (const folder of ["pictures", "subagents", "checkpoints", path.join("restores", "r1")]) mkdirSync(path.join(own, folder), { recursive: true });
       writeFileSync(path.join(own, "copies-incomplete"), "1");
-      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED);
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, SAVED);
       const copy = w.branch("w5", "fake:a", "side");
       if ("problem" in copy) throw new Error(copy.problem);
       onTestFinished(copy.release);
@@ -2477,6 +2484,45 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       const r = readTranscript(file, sessionPaths(dir, copy.conversation.id).pictures);
       if ("problem" in r) throw new Error(r.problem);
       expect(r.incomplete).toEqual([{ at: 3, branch: true }]);
+    });
+
+    // Release 11 plan, step 16 (2b item 39): the tools a session opens with are the ones offered when it is opened,
+    // which the search service changes during the window, not a list fixed at launch.
+    const searchCode: ToolSpec =
+      { name: "SearchCode", description: "Finds files by meaning.", inputSchema: { type: "object" } };
+    const native = { provider: "anthropic", content: [{ type: "thinking", thinking: "hm", signature: "x" }] };
+    const changed =
+      "The tools have changed since this session was saved, so its earlier replies are sent without their thinking.";
+    const thought = (id: string, under = tools) =>
+      saved(dir, id, [start(id, { tools: under }), message(prompt("hi")), message(said("Done.", native))]);
+    const linesOf = (o: Opened | { problem: string }) => {
+      if ("problem" in o) throw new Error(o.problem);
+      o.release();
+      return o.lines.map((l) => l.text);
+    };
+
+    it("opens /clear's, /resume's and /branch's session with the tools offered at that moment", () => {
+      thought("w6");
+      let now = tools;
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => now }, SAVED);
+      expect(linesOf(w.resume("w6", (s) => s))).toEqual(["Resumed: hi."]);
+      expect(linesOf(w.branch("w6", "fake:a", "side"))).toEqual(["Resumed: side."]);
+      now = [...tools, searchCode];
+      const fresh = w.fresh("fake:a", { system: "Fresh prompt.", date: "2026-11-18" });
+      onTestFinished(fresh.release);
+      const first = lines(fresh.conversation.transcript!.file)[0];
+      expect(first).toMatchObject({ t: "start", tools: [...tools, searchCode] });
+      expect(linesOf(w.resume("w6", (s) => s))).toEqual(["Resumed: hi.", changed]);
+      expect(linesOf(w.branch("w6", "fake:a", "side"))).toEqual(["Resumed: side.", changed]);
+    });
+
+    it("resumes a session saved with SearchCode with no line while it is offered, and the line while withheld", () => {
+      thought("w7", [...tools, searchCode]);
+      let now = [...tools, searchCode];
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => now }, SAVED);
+      expect(linesOf(w.resume("w7", (s) => s))).toEqual(["Resumed: hi."]);
+      now = tools;
+      expect(linesOf(w.resume("w7", (s) => s))).toEqual(["Resumed: hi.", changed]);
     });
   });
 
