@@ -71,6 +71,7 @@ import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState } from "../../src/sandbox/executor.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
+import type { SearchState } from "../../src/search/search.js";
 import { SEARCH_WORDS } from "../../src/search/words.js";
 import { type Loaded, readSettings, type Settings, settingsDir, shownFile } from "../../src/settings.js";
 import { App, type AppProps } from "../../src/tui/App.js";
@@ -11273,6 +11274,7 @@ describe("App's leave() in copy mode", () => {
       },
       close: async () => void order.push("search closed"),
       buildRunning: () => building,
+      state: { is: "ready" }, // the status line's index part shows nothing (step 18)
     };
     return { service, end: () => end() };
   }
@@ -16299,6 +16301,46 @@ describe("long-term memory in the window", () => {
     const off = await mount([], { memory: settings });
     await tick();
     expect(off.app.lastFrame()).not.toContain("memory");
+  });
+});
+
+// Release 11 plan, step 18: search by meaning in the window: its progress on the status line while a build or refresh
+// encodes pieces, redrawn from the service's `search` events, and its failures' rows, each its line alone as memory's.
+// The service is a stand-in whose state a test changes as the service's events would.
+describe("search by meaning in the window", () => {
+  const soon = (check: () => void) => vi.waitFor(check, { timeout: 5_000 });
+  const flat = (app: ReturnType<typeof render>) => app.lastFrame()!.replaceAll(/ *\n */g, " "); // a long line wraps
+
+  it("shows the index's progress on the status line while a build runs, and nothing otherwise", async () => {
+    const service: NonNullable<AppProps["searchService"]> & { state: SearchState } = {
+      state: { is: "starting" },
+      refresh: () => {},
+      settle: async () => {},
+      close: async () => {},
+      buildRunning: () => false,
+    };
+    const change = (bus: Bus, to: SearchState) => {
+      service.state = to;
+      bus.emit("search", to);
+    };
+    const { app, bus } = await mount([], { searchService: service, segments: ["index", "mode"] });
+    await tick();
+    expect(app.lastFrame()).not.toContain("index");
+    change(bus, { is: "building", done: 0, total: 11_764 });
+    await soon(() => expect(app.lastFrame()).toContain(" index 0/11,764 | perm ask"));
+    change(bus, { is: "building", done: 3_120, total: 11_764, secondsLeft: 2_400 });
+    await soon(() => expect(app.lastFrame()).toContain(" index 3,120/11,764, about 40 min left | perm ask"));
+    change(bus, { is: "ready" });
+    await soon(() => expect(app.lastFrame()).not.toContain("index"));
+  });
+
+  // As -p prints it (release 11 plan, step 16): the line names search itself.
+  it("draws a search failure's row as its line alone", async () => {
+    const line = SEARCH_WORDS.notStarted("exit code: 1");
+    const { app, bus } = await mount([]);
+    bus.emit("error", { kind: "search", attempted: "search", message: line, lead: "a" });
+    await soon(() => expect(flat(app)).toContain(`✗ ${line}`));
+    expect(flat(app)).not.toContain("search: Search");
   });
 });
 

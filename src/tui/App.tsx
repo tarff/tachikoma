@@ -18,7 +18,7 @@ import type { MemoryState } from "../memory/memory.js";
 import type { ModelGroup } from "../providers/models.js";
 import type { UserRules } from "../safety/rules.js";
 import type { Shell } from "../safety/split.js";
-import type { Search } from "../search/search.js";
+import type { Search, SearchState } from "../search/search.js";
 import { SETTINGS, type Settings, shownFile } from "../settings.js";
 import { watchSettings } from "../settingsWatch.js";
 import type { Offer as SkillOffer } from "../skills/offer.js";
@@ -93,6 +93,11 @@ export interface WindowMemory {
 // 21); none otherwise, so none for the user's own choices ("switched off", "not set up") or a missing uv.
 const memoryMarker = (state: MemoryState | undefined): Pick<StatusInfo, "memory"> =>
   state?.is === "setting up" || state?.is === "off" || state?.is === "failing" ? { memory: state.is } : {};
+
+// The status line's index part (release 11 plan, step 18; 2b item 18): search's progress while a build or refresh
+// encodes pieces; none in any other state, whose failures are said as rows instead (onError).
+const indexProgress = (state: SearchState | undefined): Pick<StatusInfo, "index"> =>
+  state?.is === "building" ? { index: { done: state.done, total: state.total, secondsLeft: state.secondsLeft } } : {};
 
 export interface AppProps {
   session: Session;
@@ -174,8 +179,9 @@ export interface AppProps {
   closeMemory?: () => Promise<void>;
   // Search by meaning as the window is left (release 11 plan, step 17; queue.ts, leave): in copy mode, after a review
   // that applied something, a refresh once the session has ended, waited for unless this window's own build runs;
-  // then its close, after memory's. Without it, as in most tests, leaving leaves search alone.
-  searchService?: Pick<Search, "refresh" | "settle" | "close" | "buildRunning">;
+  // then its close, after memory's. Without it, as in most tests, leaving leaves search alone. Its state gives the
+  // status line's index part (step 18).
+  searchService?: Pick<Search, "refresh" | "settle" | "close" | "buildRunning" | "state">;
   // Long-term memory in the window, for /memory, /memory setup, /lesson and the status line's marker (8d plan, step
   // 28); without it, as in most tests, memory is as with --no-memory.
   memory?: WindowMemory;
@@ -437,8 +443,9 @@ export function App(props: AppProps) {
       // lines are (onHookNote).
       // An MCP failure's line names its server too (release 8c plan, choice 26), and is escaped whole, as it carries what
       // the server or the system said. So does long-term memory's, which names memory, as -p prints it (8d plan, step
-      // 28; the user's choice at step 27), and can carry a path and what MemPalace, Node or uv said.
-      else if (e.kind === "hook" || e.kind === "mcp" || e.kind === "memory")
+      // 28; the user's choice at step 27), and can carry a path and what MemPalace, Node or uv said. So does search's,
+      // which names search, as -p prints it (release 11 plan, steps 16 and 18), and can carry what Python said.
+      else if (e.kind === "hook" || e.kind === "mcp" || e.kind === "memory" || e.kind === "search")
         say({ text: `✗ ${visible(e.message, { tabs: true })}`, color: "error" });
       else if (e.kind === "saving" || e.kind === "shortening") say({ text: `✗ ${e.message}`, color: "error" });
       else say({ text: `✗ ${e.kind}: ${e.message}`, color: "error" });
@@ -529,6 +536,9 @@ export function App(props: AppProps) {
     // Long-term memory's changes redraw the status line's marker (8d plan, step 28).
     const onMemory = () => ui.rerender((n) => n + 1);
     ui.bus.on("memory", onMemory);
+    // Search's changes redraw the status line's index part (release 11 plan, step 18).
+    const onSearch = () => ui.rerender((n) => n + 1);
+    ui.bus.on("search", onSearch);
     // An offer of a skill waits until the window is free, then is asked (release 10 plan, step 22b; queue.ts, next).
     const onOffer = (o: SkillOffer) => {
       ui.offers.current.push(o);
@@ -644,6 +654,7 @@ export function App(props: AppProps) {
       ui.bus.off("hook-status", onHookStatus);
       ui.bus.off("mcp-note", onMcpNote);
       ui.bus.off("memory", onMemory);
+      ui.bus.off("search", onSearch);
       ui.bus.off("offer", onOffer);
       unbindForms?.();
       // However the screen closes, /exit or Ctrl-C or Ctrl-D twice, no subagent goes on spending; nor does a turn, which
@@ -1191,6 +1202,7 @@ export function App(props: AppProps) {
           elapsed: ui.now - ui.started.current,
           running: ui.tasks.running,
           ...memoryMarker(ui.memory?.service.state),
+          ...indexProgress(ui.searchService?.state),
         }}
       />
       {tooled && <ToolLine calls={ui.calls.current} names={ui.run.options.names} />}

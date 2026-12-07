@@ -2,12 +2,15 @@ import { Text } from "ink";
 import { useContext } from "react";
 import stringWidth from "string-width";
 import { type Mode, visible } from "../core/permissions.js";
+import { SEARCH_WORDS } from "../search/words.js";
 import { type Colour, type Look, type Palette, ThemeContext } from "./theme.js";
 
 // The status line's parts, and `tools`, the line under it (release 3 design, "On screen"); `tasks`,
-// how many subagents run (release 4 design, "On screen"); `memory`, long-term memory's marker (8d plan, Q14).
+// how many subagents run (release 4 design, "On screen"); `memory`, long-term memory's marker (8d plan, Q14);
+// `index`, search's progress while it encodes pieces (release 11 plan, step 18).
 export type Segment =
-  | "lead" | "context" | "tokens" | "cost" | "mode" | "errors" | "memory" | "project" | "time" | "tasks" | "tools";
+  | "lead" | "context" | "tokens" | "cost" | "mode" | "errors" | "memory" | "index" | "project" | "time" | "tasks"
+  | "tools";
 export type LineSegment = Exclude<Segment, "tools">;
 
 export interface StatusInfo {
@@ -27,6 +30,9 @@ export interface StatusInfo {
   // Long-term memory, when it has something to say (8d plan, Q14): setting up, or off or failing for a reason of this
   // run; none when all is well, and none for the user's own choices or a missing uv.
   memory?: "setting up" | "off" | "failing";
+  // Search's progress while a build or refresh encodes pieces (release 11 plan, 2b item 18): the pieces done and in
+  // all, and the seconds left once one piece has been encoded in this run; none at any other time.
+  index?: { done: number; total: number; secondsLeft?: number };
 }
 
 // The unit is picked after rounding, so 999,999 shows as 1.0M, not 1000.0k.
@@ -108,6 +114,8 @@ export function pieces(s: LineSegment, i: StatusInfo, p: Palette, look: Look): P
           ? { text: "memory: setting up", color: p.warning }
           : { text: `memory ${i.memory}`, color: p.error },
       ];
+    case "index": // the approved words (search/words.ts), shown only while pieces are encoded (zero, below)
+      return [{ text: SEARCH_WORDS.status(i.index!.done, i.index!.total, i.index!.secondsLeft), color: p.warning }];
     case "project": {
       // Folder and branch names come from the disk, so they are escaped like everything else on screen.
       const folder: Piece = { text: visible(i.project), color: p.warning };
@@ -123,10 +131,11 @@ export function pieces(s: LineSegment, i: StatusInfo, p: Palette, look: Look): P
 
 // A part with nothing to say yet (TUI design pass, Task 10): no errors, no tokens either way, a cost of 0 that is known.
 // The ChatGPT plan's cost part still says the plan is in use (costText). `tasks` shows only while a subagent runs,
-// `memory` only with a marker.
+// `memory` only with a marker, `index` only while pieces are encoded.
 function zero(s: LineSegment, i: StatusInfo): boolean {
   if (s === "tasks") return i.running === 0;
   if (s === "memory") return i.memory === undefined;
+  if (s === "index") return i.index === undefined;
   if (s === "errors") return i.errors === 0;
   if (s === "tokens") return i.input === 0 && i.output === 0;
   return s === "cost" && i.cost === 0 && !i.costUnknown && !i.lead.startsWith("chatgpt:");

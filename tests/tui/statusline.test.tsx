@@ -111,7 +111,7 @@ describe("StatusLine's pieces", () => {
     const shown = SEGMENTS.filter((s): s is LineSegment => s !== "tools");
     for (const mode of ["ask", "project", "auto", "never"] as const)
       for (const context of [100_000, 750_000, 900_000]) {
-        const i = { ...info, mode, context, contextWindow: 1_000_000, errors: 1, running: 1, memory: "off" as const };
+        const i = { ...info, mode, context, contextWindow: 1_000_000, errors: 1, running: 1, memory: "off" as const, index: { done: 1, total: 2 } };
         for (const s of shown) for (const p of pieces(s, i, none, off)) expect(p.color).toBeUndefined();
         const line = coloured(i, shown, { look: off, palette: none });
         expect(line).toContain("█");
@@ -169,8 +169,8 @@ describe("StatusLine's pieces", () => {
   it("are each drawn in their own colour, every piece of every part", () => {
     const shown = SEGMENTS.filter((s): s is LineSegment => s !== "tools");
     for (const i of [
-      { ...info, running: 1, memory: "setting up" },
-      { ...info, contextWindow: null, errors: 1, mode: "never", branch: null, running: 1, memory: "off" },
+      { ...info, running: 1, memory: "setting up", index: { done: 3_120, total: 11_764, secondsLeft: 2_400 } },
+      { ...info, contextWindow: null, errors: 1, mode: "never", branch: null, running: 1, memory: "off", index: { done: 0, total: 9 } },
     ] satisfies StatusInfo[]) {
       const line = coloured(i, shown);
       for (const s of shown)
@@ -205,6 +205,29 @@ describe("StatusLine's memory part", () => {
     expect(of("setting up")).toEqual([{ text: "memory: setting up", color: dark.warning }]);
     expect(of("off")).toEqual([{ text: "memory off", color: dark.error }]);
     expect(of("failing")).toEqual([{ text: "memory failing", color: dark.error }]);
+  });
+});
+
+// Release 11 plan, step 18 (2b item 18): search's progress while a build or refresh encodes pieces, in the approved
+// words (search/words.ts, status), with no time before the first piece; nothing at any other time.
+describe("StatusLine's index part", () => {
+  it("says the pieces done, the pieces in all and the time left while a build runs", () => {
+    const index = { done: 3_120, total: 11_764, secondsLeft: 40 * 60 };
+    expect(frame({ ...info, index }, ["errors", "index"])).toBe(" 2 errors | index 3,120/11,764, about 40 min left");
+  });
+
+  it("leaves the time out before the first piece is done", () => {
+    expect(frame({ ...info, index: { done: 0, total: 11_764 } }, ["errors", "index"])).toBe(" 2 errors | index 0/11,764");
+  });
+
+  it("is absent while no build runs", () => {
+    expect(frame(info, ["errors", "index"])).toBe(" 2 errors");
+  });
+
+  it("colours the progress as work under way, as memory's setting up", () => {
+    expect(pieces("index", { ...info, index: { done: 1, total: 2, secondsLeft: 30 } }, dark, on)).toEqual([
+      { text: "index 1/2, about 1 min left", color: dark.warning },
+    ]);
   });
 });
 
@@ -283,7 +306,7 @@ describe("StatusLine's fit", () => {
 describe("StatusLine", () => {
   it("shows every part by default", () => {
     expect(SEGMENTS).toEqual([
-      "lead", "context", "tokens", "cost", "mode", "errors", "memory", "project", "time", "tasks", "tools",
+      "lead", "context", "tokens", "cost", "mode", "errors", "memory", "index", "project", "time", "tasks", "tools",
     ]);
     // In two parts: all of them are wider than the test terminal's 100 columns.
     const shown = frame(info, SEGMENTS.slice(0, 4));
