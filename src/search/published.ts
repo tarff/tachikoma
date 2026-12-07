@@ -129,8 +129,11 @@ function versionRecord(index: string, name: string): Used | null {
 
 // What is published in the index folder. `ready` is the install's record (isInstalled): a bfloat16 index on a machine
 // it says cannot run bfloat16 is taken as another encoder's (2b items 14 and 31), whichever set is installed; with no
-// record, nothing says the machine cannot, and the running process's own answer decides later (2b item 31).
+// record, nothing says the machine cannot, and the running process's own answer decides later (2b item 31). An index
+// folder that is itself a link, as its parent's listing shows it, cannot be read and nothing in it is opened, as
+// Python's reader refuses it (Codex third review, point 3).
 export async function published(index: string, ready: Ready | null): Promise<Publication> {
+  if (linked(path.dirname(index), path.basename(index))) return { current: null, record: { state: "unreadable" } };
   const current = await readCurrent(index);
   if (current === null) return { current: null, record: { state: "nothing" } };
   if (current === DAMAGED) return { current: null, record: { state: "unreadable" } };

@@ -265,6 +265,17 @@ describe("what is published", () => {
     });
   });
 
+  // Codex third review, point 3: as Python's reader, which refuses it (search/code_search.py, _index_linked).
+  it("does not follow an index folder that is itself a junction to a valid index: it cannot be read", async () => {
+    const s = setup();
+    const elsewhere = path.join(s.top, "elsewhere");
+    mkdirSync(elsewhere);
+    publish(elsewhere, A);
+    rmSync(s.index, { recursive: true });
+    link(elsewhere, s.index);
+    expect(await published(s.index, ready(true))).toEqual(unreadable(null));
+  });
+
   it("does not follow a correctly named junction to a valid version: it cannot be read", async () => {
     const s = setup();
     publish(s.index, A);
@@ -424,6 +435,14 @@ def junction(index):
     link(os.path.join(elsewhere, name), os.path.join(index, "gen-20200101T000000000001Z"))
     put(index, cs.CURRENT, "gen-20200101T000000000001Z")
 
+def index_linked(index):
+    """The project's index folder itself a link to a whole valid index (Codex third review, point 3)."""
+    os.rmdir(index)
+    target = os.path.join(top, "index-elsewhere")
+    os.mkdir(target)
+    published(target)
+    link(target, index)
+
 FIXTURES = {
     "an empty folder": lambda index: None,
     "an unfinished version alone": unfinished,
@@ -452,6 +471,7 @@ FIXTURES = {
     "CURRENT gone from a published index": lambda index: (published(index),
                                                           os.remove(os.path.join(index, cs.CURRENT))),
     "a junction to a valid version": junction,
+    "the index folder is a junction to a valid index": index_linked,
     "a marker that is a link": lambda index: linked(index, cs.MARKER),
     "a record that is a link": lambda index: linked(index, cs.RECORD),
     "the note is a link": lambda index: note_linked(index, False),
@@ -539,6 +559,7 @@ const EXPECTED: Record<string, string> = {
   "a record without its fallback": "unreadable",
   "CURRENT gone from a published index": "unreadable",
   "a junction to a valid version": "unreadable",
+  "the index folder is a junction to a valid index": "unreadable",
   "a marker that is a link": "unreadable",
   "a record that is a link": "unreadable",
   "the note is a link": "unreadable",

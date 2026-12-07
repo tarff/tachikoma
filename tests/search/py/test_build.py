@@ -304,6 +304,112 @@ class RefreshTest(Build):
         self.write("b.ts", "beta\n")
         self.assertEqual(self.published(whole=False)["encoded"], 1)
 
+    def test_with_a_whole_re_encode_forbidden_repeated_pieces_none_reusable_still_write_nothing(self):
+        # Codex third review, point 1: a piece repeated in a file counts once to encode but twice in the project.
+        self.write("a.md", "# A\nsame\n# A\nsame\n")
+        name = self.published()["version"]
+        self.write("a.md", "# B\nother\n# B\nother\n")
+        before = self.snapshot(self.index)
+        self.fake.events.clear()
+        result = self.run_build(whole=False)
+        self.assertEqual(result["outcome"], "not allowed", result)
+        self.assertEqual(self.fake.encoded(), [])
+        self.assertEqual(self.snapshot(self.index), before)
+        self.assertEqual(cs.read_current(self.index), name)
+
+
+class OutputPinTest(Build):
+    """Codex third review, point 2: what a first build and a refresh give, pinned from the code as it was before the
+    refresh's memory use was reworked, so the rework is shown to change none of it. A project of several files, a
+    binary one, a piece repeated in one file, a text repeated under another title, a title with no room, a file that
+    vanished and one that cannot be opened."""
+
+    # The SHA-256 of everything below, keys, vectors and inputs encoded included, as the code at 0b95756 gave it.
+    PIN = "2b017bc7bf90afca17b4e3ce0db66a55b2d8c57e9ae5890031ccfad43bcd41c2"
+
+    def run_pinned(self, files):
+        progress = []
+        result = self.run_build(files=files, progress=lambda done, total, spent: progress.append((done, total)))
+        name, record, vectors, parts = self.current()
+        return {"result": {k: v for k, v in result.items() if k != "version"}, "record": record, "parts": parts,
+                "vectors": np.asarray(vectors).tolist(), "progress": progress, "encoded": self.fake.encoded()}
+
+    def test_a_build_and_a_refresh_give_exactly_what_they_gave_before_the_rework(self):
+        self.write("a.ts", "alpha one\nalpha two\n")
+        self.write("c.ts", "alpha one\nalpha two\n")  # a.ts's text under another title
+        self.write("docs/b.md", "# Same\nsame text\n# Same\nsame text\n# Other\nother\n")  # a piece repeated
+        self.write("bin.dat", b"abc\0def")
+        self.write("long.ts", "never cut\n")
+        self.fake.tokenizer.long_titles.add("proj/long.ts")
+        held = self.write("held.ts", "held\n")
+        real = open
+
+        def refuse(path, mode="r"):
+            if path == held:
+                raise PermissionError(13, "held by another program", path)
+            return real(path, mode)
+
+        gone = [(os.path.join(self.root, "gone.ts"), "gone.ts")]
+        with mock.patch.object(cs, "_open_file", refuse):
+            first = self.run_pinned(self.files() + gone)
+            self.fake.events.clear()
+            self.write("a.ts", "alpha one\nalpha changed\n")
+            self.write("d.ts", "delta\n")
+            second = self.run_pinned(self.files() + gone)
+        skipped = {"vanished": 1, "binary": 1, "no room for the title": 1, "could not be opened": 1}
+        self.assertEqual(first["result"]["skipped"], skipped)
+        self.assertEqual(second["result"]["skipped"], skipped)
+        self.assertEqual([(p["file"], p["first"], p["last"]) for p in first["parts"]],
+                         [("a.ts", 1, 2), ("c.ts", 1, 2), ("docs/b.md", 1, 2), ("docs/b.md", 3, 4),
+                          ("docs/b.md", 5, 6)])
+        self.assertEqual(first["progress"], [(1, 4), (2, 4), (3, 4), (4, 4)])
+        self.assertEqual([(p["file"], p["first"], p["last"]) for p in second["parts"]],
+                         [("a.ts", 1, 2), ("c.ts", 1, 2), ("d.ts", 1, 1), ("docs/b.md", 1, 2), ("docs/b.md", 3, 4),
+                          ("docs/b.md", 5, 6)])
+        self.assertEqual(second["progress"], [(1, 2), (2, 2)])
+        dump = json.dumps([first, second], sort_keys=True)
+        self.assertEqual(hashlib.sha256(dump.encode("utf-8")).hexdigest(), self.PIN, dump)
+
+
+class MemoryTest(Build):
+    """Codex third review, point 2: a build or refresh holds one file's text at a time, and model input only for the
+    pieces it still has to encode."""
+
+    def test_each_file_is_read_and_cut_before_the_next_is_read(self):
+        self.write("a.ts", "alpha\n")
+        self.write("b.ts", "beta\n")
+        order, read, cut = [], cs._open_file, cs.pieces
+
+        def reading(path, mode="r"):
+            order.append(("read", os.path.basename(path)))
+            return read(path, mode)
+
+        def cutting(files):
+            order.append(("cut", files[0][1]))
+            return cut(files)
+
+        with mock.patch.object(cs, "_open_file", reading), mock.patch.object(cs, "pieces", cutting):
+            self.published()
+        self.assertEqual(order, [("read", "a.ts"), ("cut", "a.ts"), ("read", "b.ts"), ("cut", "b.ts")])
+
+    def test_only_the_pieces_still_to_encode_keep_their_model_input(self):
+        self.write("a.ts", "alpha\n")
+        self.write("b.ts", "beta\n")
+        self.published()
+        self.write("b.ts", "beta changed\n")
+        kept, real = [], cs._parts
+
+        def parts(*args, **kwargs):
+            got = real(*args, **kwargs)
+            kept.append(got)
+            return got
+
+        with mock.patch.object(cs, "_parts", parts):
+            self.published()
+        ((made, inputs),) = kept
+        self.assertEqual([p["file"] for p in made], ["a.ts", "b.ts"])
+        self.assertEqual(list(inputs.values()), [("proj/b.ts", "beta changed\n")])
+
 
 class SavedWorkTest(Build):
     def test_a_build_ended_by_an_error_leaves_work_that_the_next_build_finishes(self):
@@ -465,8 +571,7 @@ class EncoderTest(Build):
     def test_a_pass_that_cannot_reuse_the_current_version_always_gives_a_real_reason(self):
         self.write_many(1)
         os.mkdir(self.index)
-        texts, skipped = cs._texts(self.files())
-        common = dict(index=self.index, root=self.root, texts=texts, skipped=skipped, models=self.models,
+        common = dict(index=self.index, root=self.root, files=self.files(), models=self.models,
                       device="cuda", fallback=False, whole=False, stop=None, progress=None)
         result = cs._attempt(precision="bfloat16", current=None, damaged=None, **common)
         self.assertEqual(result["outcome"], "not allowed")
@@ -764,7 +869,8 @@ class FilesTest(Build):
             return Counted(path, real(path, mode))
 
         with mock.patch.object(cs, "_open_file", counted):
-            texts, skipped = cs._texts([(big, "big.bin"), (late, "late.ts")])
+            skipped = cs._skipped()
+            texts = list(cs._texts([(big, "big.bin"), (late, "late.ts")], skipped))
         self.assertEqual(skipped["binary"], 1)
         self.assertLessEqual(read[big], cs.SNIFF)
         self.assertEqual(texts, [("late.ts", "x" * cs.SNIFF + "\0tail\n")])

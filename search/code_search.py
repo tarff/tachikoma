@@ -981,19 +981,22 @@ def _file_bytes(path):
         return "could not be opened"
 
 
-def _texts(files, stop=None):
-    """[(path to show, text)] for the files that are read, and how many were skipped and why. Text is UTF-8 with bad
-    bytes replaced and line endings left as they are (plan 2b item 26). Raises _Stopped before the next file once
-    `stop` is set."""
-    texts, skipped = [], {"vanished": 0, "binary": 0, "no room for the title": 0, "could not be opened": 0}
+def _skipped():
+    """How many files were skipped, by why, none yet."""
+    return {"vanished": 0, "binary": 0, "no room for the title": 0, "could not be opened": 0}
+
+
+def _texts(files, skipped, stop=None):
+    """(path to show, text) for each file that is read, one file at a time, so only one file's text is held (Codex
+    third review, point 2); the files skipped are counted in `skipped` by why. Text is UTF-8 with bad bytes replaced
+    and line endings left as they are (plan 2b item 26). Raises _Stopped before the next file once `stop` is set."""
     for path, shown in files:
         _check(stop)
         data = _file_bytes(path)
         if isinstance(data, str):
             skipped[data] += 1
         else:
-            texts.append((shown, data.decode("utf-8", "replace")))
-    return texts, skipped
+            yield shown, data.decode("utf-8", "replace")
 
 
 def _key(used, text):
@@ -1006,9 +1009,10 @@ def _check(stop):
         raise _Stopped()
 
 
-def _parts(model, project, texts, used, skipped, turn, stop):
+def _parts(model, project, texts, used, skipped, turn, stop, old):
     """The parts of every file, split and cut with the copied functions, as ({"file", "first", "last", "key"}, and
-    {key: (title, text)}). Around the copied fit (plan 2b item 27): a file whose title leaves no room for text is
+    {key: (title, text)} for the keys not in `old`: model input is kept only for the parts still to encode (Codex third
+    review, point 2). Around the copied fit (plan 2b item 27): a file whose title leaves no room for text is
     skipped and counted, and an empty part is dropped. The copied fit returns only each part's text; the parts are one
     unbroken run ending at the end of the piece, so each part's place is found by counting back from that end by the
     parts' lengths, and checked. Each file is cut within a turn of the model, since a search uses the same tokenizer.
@@ -1035,7 +1039,8 @@ def _parts(model, project, texts, used, skipped, turn, stop):
                         key = _key(used, doc_input(model, CFG, title, part))
                         parts.append({"file": shown, "first": first + bisect.bisect_right(ends, at),
                                       "last": first + bisect.bisect_right(ends, at + len(part) - 1), "key": key})
-                        inputs[key] = (title, part)
+                        if key not in old:
+                            inputs[key] = (title, part)
     return parts, inputs
 
 
@@ -1149,12 +1154,12 @@ def _build(index, root, files, models, whole, stop, progress):
         if why is not None:
             return {"outcome": "not allowed", "why": why}
     os.makedirs(index, exist_ok=True)  # only now, so a refusal leaves nothing behind; the lock is outside this folder
-    texts, skipped = _texts(files, stop)
     why = None
     while True:
         try:
-            result = _attempt(index, root, texts, dict(skipped), models, precision, device, fallback, current, damaged,
-                              whole, stop, progress)
+            # Each pass reads the files again, one at a time (Codex third review, point 2).
+            result = _attempt(index, root, files, models, precision, device, fallback, current, damaged, whole, stop,
+                              progress)
             if result["outcome"] == "published":
                 result["fallback"] = why
             return result
@@ -1188,10 +1193,11 @@ def _refused(current, damaged, record, precision, carried):
     return None
 
 
-def _attempt(index, root, texts, skipped, models, precision, device, fallback, current, damaged, whole, stop, progress):
+def _attempt(index, root, files, models, precision, device, fallback, current, damaged, whole, stop, progress):
     """One pass at `precision` on `device`: everything that can be reused is taken, the rest encoded one piece at a time
-    (design, "Measured" choice 1), each written to the journal as it is done, and the new version published. Raises
-    NoRoom for the route in _build()."""
+    (design, "Measured" choice 1), each written to the journal as it is done, and the new version published. The files
+    are read and cut one at a time once the reusable vectors are known, so every part's key is known, and the total
+    progress counts, before the first piece is encoded. Raises NoRoom for the route in _build()."""
     used = encoder(precision)
     notes = []
     if device == "cpu":
@@ -1222,10 +1228,13 @@ def _attempt(index, root, texts, skipped, models, precision, device, fallback, c
     for got, vectors in saved_work(index, current, width).values():
         if got["encoder"] == used:
             old.update(vectors)
-    parts, inputs = _parts(words, os.path.basename(root), texts, used, skipped, models.turn, stop)
+    skipped = _skipped()
+    parts, inputs = _parts(words, os.path.basename(root), _texts(files, skipped, stop), used, skipped, models.turn,
+                           stop, old)
     new = to_encode([part["key"] for part in parts], old)
-    if not whole and parts and len(new) == len(parts):
-        # Every piece encoded again, as after a branch switch, is the whole project (Codex second review, point 4).
+    if not whole and parts and not any(part["key"] in old for part in parts):
+        # Every piece encoded again, as after a branch switch, is the whole project (Codex second review, point 4),
+        # a piece repeated in the project included (Codex third review, point 1).
         return {"outcome": "not allowed",
                 "why": "no part of the index can be reused, and a refresh here may not encode the whole project"}
     journal, made, spent = None, {}, 0.0
