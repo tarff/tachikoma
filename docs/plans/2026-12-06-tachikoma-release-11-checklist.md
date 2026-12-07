@@ -102,10 +102,15 @@ so if the new file is not in the answer, ask again a moment later.
 3. **A shell command that changes a file.** Ask: `With the shell tool, append a line about fog horns to
    notes\search-trial.md.` Approve it. Then ask: `Use SearchCode to find the file about fog horns.` It should find
    `notes/search-trial.md`.
-4. **A rewind that puts a file back.** Type `/rewind`, pick the prompt from 1 (the one that created the file) and
-   choose `Restore code`. A file the lead made is deleted, so `notes\search-trial.md` goes. (Rewinding tracks only
-   the model's own file tools, which is why this uses the file from 1.) Ask: `Use SearchCode to find the file about
-   counting ships at a lighthouse.` `notes/search-trial.md` should no longer be in the answer.
+4. **A rewind that puts a file back.** Type `/rewind`, pick the prompt from step 1 (the one that created the file)
+   and choose `Restore code`. Because step 3's shell command changed the file after the model wrote it, a question
+   comes first:
+
+   "These files changed since the lead last wrote them: notes/search-trial.md. Restore anyway? [y/n]"
+
+   Answer `y`. Restore code puts each file back as it was before that prompt, and a file the model made is deleted,
+   so `notes\search-trial.md` goes (a `notes` folder the model made stays). Ask: `Use SearchCode to find the file
+   about counting ships at a lighthouse.` `notes/search-trial.md` should no longer be in the answer.
 5. **A hook (optional).** If you already have a hook whose command writes a file in the project, a turn in which it
    ran also refreshes the index. No new hook is needed for this checklist.
 6. If `notes\search-trial.md` is still there, delete it (`Remove-Item notes\search-trial.md`). The next refresh
@@ -115,10 +120,13 @@ so if the new file is not in the answer, ask again a moment later.
 
 This uses a small new folder, so the repository's own index is not touched.
 
-1. From this folder, make the trial folder and copy a few files into it:
+1. From this folder, make the trial folder and copy a few files into it. On a re-run, `-Force` keeps the folder
+   from an earlier try instead of stopping with an error: files left in it stay, and the copied files are replaced
+   with fresh copies. An index or a saved no from the earlier try is kept too, so the launch may not ask; for a
+   fresh start, do section 9's clean-up first, which removes both.
 
    ```
-   New-Item -ItemType Directory "$HOME\search-trial"
+   New-Item -ItemType Directory -Force "$HOME\search-trial"
    Copy-Item "src\search\*.ts" "$HOME\search-trial\"
    cd "$HOME\search-trial"
    tachi
@@ -199,11 +207,12 @@ files are in it; no test file, no `.search-test/`, no `.pyc` file and no `__pyca
 checked once that PyTorch stops with its own out-of-memory error under the budget a build sets, with one piece, on
 the older PyTorch.
 
-**The CI-equivalent test run** (2026-12-08, CI's own command and settings, with search's test Python named): no
-test failed. 8,636 tests passed and 122 were skipped, in 184 test files passed and 3 skipped. None of the skipped
-tests is one that needs search's real Python: with the setting CI uses, those fail instead of skipping. The run
-took 13 minutes (783 s) on this PC, against the CI comment's "about 6 minutes", so CI's 30-minute limit has less
-room than before; GitHub's machine has not been timed.
+**The CI-equivalent test run** (2026-12-08, CI's own command and settings, with search's test Python named): CI's
+command leaves out `tests/tui/external.test.ts`, so this is not the full suite. No test failed. 8,636 tests passed
+and 122 were skipped, in 184 test files passed and 3 skipped. None of the skipped tests is one that needs search's
+real Python: with the setting CI uses, those fail instead of skipping. The run took 13 minutes (783 s) on this PC,
+against the CI comment's "about 6 minutes", so CI's 30-minute limit has less room than before; GitHub's machine has
+not been timed.
 
 Two kinds of check were skipped on this PC only because this Windows account cannot make a link to a file: one
 Python test (a link to a file is skipped when indexing), and two tests of the readers (a link in an index is never
