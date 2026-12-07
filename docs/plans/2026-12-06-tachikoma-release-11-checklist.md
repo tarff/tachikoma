@@ -291,5 +291,5 @@ Chosen by you during steps 16 to 22 and the final review:
   time on GitHub's machine is unmeasured.
 - Some of search's error lines pass on a library's own words, which can include a file path on your computer, such
   as the model's folder. These are the model failing to load (the lead model sees that line too), a refresh that
-  fails or cannot load the model, an index that cannot be read, and, when search's process crashes, the last line
-  Python wrote. Tachikoma passes that text on unchanged.
+  fails or cannot load the model, an index that cannot be read, and, when search's process cannot be started, the
+  last line Python wrote. Tachikoma passes that text on unchanged.
