@@ -9787,9 +9787,9 @@ describe("Session, files that may have changed (release 11 plan, step 15)", () =
       expect(heard.n).toBe(4);
     });
 
-  // The step 15 review's fix: a turn-end step that throws (here the lesson ask's memory) cannot leave the turn's mark
-  // set, so a word told after that turn still calls it at once.
-  it("calls it at once after a turn whose end threw", async () => {
+  // The step 15 review's fixes: a turn-end step that throws (here the lesson ask's memory) neither loses the turn's own
+  // call nor leaves the turn's mark set, so a word told after that turn still calls it at once.
+  it("calls it for a turn whose end threw, and at once after it", async () => {
     const { heard, filesChanged } = counting();
     const memory = { on: () => { throw new Error("memory broke"); }, lesson: () => {} };
     const lessonAsk = { memory, room: "r", timeout: 1 };
@@ -9799,8 +9799,9 @@ describe("Session, files that may have changed (release 11 plan, step 15)", () =
       lead, tools: [writeFileTool], system: "t", ctx, bus: new Bus(), filesChanged, lessonAsk,
     });
     await expect(session.send("write")).rejects.toThrow("memory broke");
-    session.filesMayHaveChanged();
     expect(heard.n).toBe(1);
+    session.filesMayHaveChanged();
+    expect(heard.n).toBe(2);
   });
 
   // Q10 (i)(a): a command started counts, by the shell tool, by a skill the model calls, and by a skill the user types,
