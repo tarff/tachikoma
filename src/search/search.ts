@@ -184,7 +184,7 @@ export class Search {
         return this.#run(() => this.#serve());
       }
       if (!this.#o.building) return this.#change(why ? { is: "off", reason: W.offIndex(why) } : { is: "no index" });
-      if (answer === "yes") return this.#begin(false);
+      if (answer === "yes") return this.#begin(false, false);
       if (answer === "no") return this.#change(why ? { is: "off", reason: W.offSaidNo(why) } : { is: "no index" });
       this.#change({ is: "waiting for a yes" });
     } finally {
@@ -197,8 +197,9 @@ export class Search {
 
   // The launch's yes, or /index: records the yes for the installed encoder, installs if needed and builds, or refreshes
   // a matching index (the user's Q8). After search went off it starts again with a new process, since a process that is
-  // off stays off (release 11 step 11).
-  approve(): "started" | "already" | "switched off" | "closed" {
+  // off stays off (release 11 step 11). `launch`: the launch's yes, whose lines already said the AMD line (launch.ts);
+  // otherwise an install on a machine whose only card is AMD's says it (the step 20 review, the user's choice).
+  approve(o: { launch?: boolean } = {}): "started" | "already" | "switched off" | "closed" {
     if (this.#state.is === "switched off") return "switched off";
     if (this.#closed) return "closed";
     this.#started = true;
@@ -206,7 +207,7 @@ export class Search {
       this.#track(this.#saveYes());
       return "already";
     }
-    this.#begin(true);
+    this.#begin(true, !o.launch);
     return "started";
   }
 
@@ -298,8 +299,8 @@ export class Search {
   }
 
   // Records the yes (unless the launch's saved one starts it), installs if needed, and builds. A process that went off
-  // is replaced.
-  #begin(save: boolean): void {
+  // is replaced. `sayCard`: an install says the AMD line, as the launch's lines do for its own set-ups.
+  #begin(save: boolean, sayCard: boolean): void {
     const old = this.#state.is === "off" ? this.#proc : undefined;
     if (old) this.#proc = undefined;
     this.#serving = true;
@@ -312,7 +313,7 @@ export class Search {
         if (this.#closed) return;
         const { record } = await published(this.#index, isInstalled(this.#paths));
         this.#rebuilding = record.state === "another encoder" || record.state === "unreadable";
-        if (!isInstalled(this.#paths) && !(await this.#install())) return;
+        if (!isInstalled(this.#paths) && !(await this.#install(sayCard))) return;
         if (this.#closed) return;
         this.#building = record.state !== "matches"; // a matching index is refreshed, which may be waited for
         this.#change({ is: "starting" });
@@ -334,11 +335,16 @@ export class Search {
 
   // Runs the installer, trying again every LOCK_RETRY while another window installs, and then looking at the ready file
   // again, as memory does (src/memory/memory.ts, #install), so two windows answering yes together end with one install.
-  async #install(): Promise<boolean> {
+  // An install on a machine whose only card is AMD's says so, as a grey note, when `sayCard` (the design, "Other
+  // machines"); the installer tells the cards only when it really installs, once.
+  async #install(sayCard: boolean): Promise<boolean> {
     this.#change({ is: "installing" });
+    const onCard = (card: Card) => {
+      if (sayCard && card.amd && !card.nvidia && !this.#closed) this.#o.bus.emit("note", W.amd);
+    };
     for (;;) {
       const r = await (this.#o.install ?? install)({ paths: this.#paths, ...(this.#o.env && { env: this.#o.env }),
-        ...(this.#o.card && { card: this.#o.card }), signal: this.#stop.signal });
+        ...(this.#o.card && { card: this.#o.card }), onCard, signal: this.#stop.signal });
       if (this.#closed) return false;
       if (r.is === "ready") return true;
       if (r.is === "another window is installing") {

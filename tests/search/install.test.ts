@@ -23,6 +23,7 @@ import { uvEnv } from "../../src/memory/env.js";
 import type { Program } from "../../src/memory/install.js";
 import { tryLock, type OsLock } from "../../src/memory/oslock.js";
 import {
+  type Card,
   cardPrograms,
   envPython,
   findCard,
@@ -361,6 +362,17 @@ describe("install", () => {
     served();
     expect((await installed(t, { card: { nvidia: false, amd: true } })).is).toBe("ready");
     expect(t.records()[0]!.args).toEqual(UV_ARGS("cpu"));
+  });
+
+  // So the service can say the AMD line when /index sets search up (the step 20 review, the user's choice).
+  it("tells the caller the cards it installs for, once, and nothing when search is installed already", async () => {
+    const s = setup();
+    served();
+    const told: Card[] = [];
+    expect((await installed(s, { card: { nvidia: false, amd: true }, onCard: (c) => told.push(c) })).is).toBe("ready");
+    expect(told).toEqual([{ nvidia: false, amd: true }]);
+    expect((await installed(s, { card: { nvidia: false, amd: true }, onCard: (c) => told.push(c) })).is).toBe("ready");
+    expect(told).toHaveLength(1);
   });
 
   it("records what the environment's Python says this machine can run", async () => {

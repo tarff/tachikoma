@@ -967,6 +967,58 @@ describe("what the process reports", () => {
   });
 });
 
+// The design's "Other machines" (the step 20 review, the user's choice): a set-up on a machine whose only graphics card
+// is AMD's says the approved line, once, when an install really runs; the launch's own yes and saved yes have said it
+// in the launch's lines already.
+describe("the AMD line", () => {
+  const AMD_ONLY = { nvidia: false, amd: true };
+  // An installer that, as the real one does once it installs, reports the cards it set up for, then lays out a ready
+  // install.
+  const installingWith = (s: Setup, card: { nvidia: boolean; amd: boolean }) => async (o: InstallOptions) => {
+    o.onCard?.(card);
+    return { is: "ready", ready: installReady(s) } as Installed;
+  };
+
+  it("is said once when /index sets search up on a machine whose only card is AMD's", async () => {
+    const s = setup({ installed: false });
+    const m = service(s, {}, { install: installingWith(s, AMD_ONLY) });
+    expect(m.search.approve()).toBe("started");
+    await m.search.settle();
+    expect(last(m)).toEqual({ is: "ready" });
+    expect(m.notes.filter((n) => n === SEARCH_WORDS.amd)).toHaveLength(1);
+    // Installed now: a second /index installs nothing, and says nothing about the card.
+    expect(m.search.approve()).toBe("started");
+    await m.search.settle();
+    expect(m.notes.filter((n) => n === SEARCH_WORDS.amd)).toHaveLength(1);
+  });
+
+  it("is not said with an NVIDIA card beside the AMD one, nor with no card", async () => {
+    for (const card of [{ nvidia: true, amd: true }, { nvidia: false, amd: false }]) {
+      const s = setup({ installed: false });
+      const m = service(s, {}, { install: installingWith(s, card) });
+      m.search.approve();
+      await m.search.settle();
+      expect(last(m)).toEqual({ is: "ready" });
+      expect(m.notes).not.toContain(SEARCH_WORDS.amd);
+    }
+  });
+
+  it("is not said again for the launch's yes or a saved yes, whose launch lines said it", async () => {
+    const s = setup({ installed: false });
+    const m = service(s, {}, { install: installingWith(s, AMD_ONLY) });
+    m.search.approve({ launch: true });
+    await m.search.settle();
+    expect(last(m)).toEqual({ is: "ready" });
+    const t = setup({ installed: false });
+    await saveAnswer(t.project, "yes", ENCODER, t.data);
+    const n = service(t, {}, { install: installingWith(t, AMD_ONLY) });
+    await n.search.start();
+    await n.search.settle();
+    expect(last(n)).toEqual({ is: "ready" });
+    expect([...m.notes, ...n.notes]).not.toContain(SEARCH_WORDS.amd);
+  });
+});
+
 describe("offered, and why not", () => {
   const failingInstall = (r: Installed) => async () => r;
   for (const [what, r, reason] of [

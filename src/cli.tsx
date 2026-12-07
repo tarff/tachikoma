@@ -964,7 +964,7 @@ const offeredNow = (name: string) =>
 // that once /index approves it the next request offers SearchCode (release 11 plan, step 19).
 const startSearch = () => {
   if (searchYes) {
-    search.approve();
+    search.approve({ launch: true }); // the launch's lines said the AMD line already
     searchDecided = true;
   } else if (searchAtLaunch.start) void search.start().then(() => (searchDecided = true));
   else searchDecided = true;

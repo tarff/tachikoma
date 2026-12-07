@@ -1,7 +1,7 @@
 # Tachikoma
 
-> **Work in progress.** Release 10 of 15 is done (skills), after 9 (rewinding); the rest is being
-> built.
+> **Work in progress.** Release 11 of 15 is done (search by meaning), after 10 (skills); the rest is
+> being built.
 > Expect missing features and changes that break things, and don't rely on it for real work yet.
 
 Tachikoma is a coding-agent harness written from scratch in TypeScript. Any of several model
@@ -1138,12 +1138,13 @@ a key Tachikoma keeps in that private folder, so other accounts on this computer
 Tachikoma can find a project's files by what they do, not only by the words in them, with
 [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2), a model that runs on your
 computer. It keeps an index of the project's text files (not what the `.gitignore` files leave out,
-nor data files such as `.json`, `.csv` or `.log`), and the lead model gets a read-only tool,
+nor data files such as `.json`, `.csv`, `.txt` or `.log`), and the lead model gets a read-only tool,
 `SearchCode`, that answers a question in plain words with up to 10 best-matching files, best first,
 one per line as `path:first-last  score`, where first-last is the file's best-matching part. Scores
-only rank the files against each other. `SearchCode` never asks, in any permission mode. The index
-keeps itself current: it is refreshed in the background at each session's start and after a turn
-that may have changed files, so an answer can be a little behind the latest edits.
+only rank the files against each other. Only the lead model gets `SearchCode`, never a subagent,
+and it never asks, in any permission mode. The index keeps itself current: it is refreshed in the
+background at each session's start and, outside copy mode, after a turn that may have changed
+files, so an answer can be a little behind the latest edits.
 
 **Nothing is built without your yes.** The first time Tachikoma opens in its window in a project
 with no index, it asks whether to build one, `[y/n]`. The answer is kept for that project, and a no
@@ -1151,9 +1152,13 @@ is not asked again. A later Tachikoma whose model, or way of splitting files, ha
 again before it rebuilds. If search is not set up yet, the same yes first downloads its Python
 packages and the model into Tachikoma's data folder, checked against their hashes: about 1.8 GB on
 Windows without an NVIDIA graphics card and on a Mac, about 3.7 GB on Windows with one, and about
-4.6 GB on Linux with one (about 4.8 GB on ARM), as the sizes in the lock file Tachikoma ships add
-up, plus Python itself if needed. Linux without an NVIDIA card has no figure, as PyTorch's server
-gives none. The build runs in the background while you work.
+4.6 GB on Linux with one (about 4.8 GB on ARM), plus Python itself if needed. Each adds up the
+package sizes the lock file Tachikoma ships records, PyTorch's measured builds where the lock
+records no size, and the model's listed size; Linux without an NVIDIA card has no figure, as the
+lock records none. Setting search up needs [uv](https://docs.astral.sh/uv/) on PATH; without uv,
+search stays off and a line says so. uv goes through sfw when sfw is on PATH; the model's download
+does not. The build runs in the background while you work, and the status line's `index` part shows
+how far it has got, such as `index 3,120/11,764, about 40 min left`; `--status` takes `index`.
 
 **How long a build takes** was measured on Tachikoma's own repository, its git-tracked files, on
 2026-12-05 and 06, with a measuring script and an older PyTorch (2.14.1). A whole build took about
@@ -1168,13 +1173,14 @@ bring an index with it, and moving a project folder means a fresh build.
 
 **Controls.** `"search": false` in the settings file turns search off everywhere; it is on by
 default, and a change takes effect at the next launch. `/index` builds the index, or refreshes it
-if there is one, at any time, after a no too, and sets search up again if setting it up failed. It
-says when the index is ready, and from then on the model can use `SearchCode` in the same window.
+if there is one, at any time while search is on, after a no too, and sets search up again if
+setting it up failed. It says when the index is ready, and from then on the model can use
+`SearchCode` in the same window.
 It then lists the indexes whose project folder no longer exists and removes them after asking; an
 index whose folder cannot be checked, such as one on a drive that is not plugged in, is kept.
 
-**AMD graphics cards are not used yet:** a machine with one gets the processor build, and
-Tachikoma says so when it sets search up.
+**AMD graphics cards are not used yet:** a machine whose only graphics card is AMD's gets the
+processor build, and Tachikoma says so when it sets search up.
 
 **In `-p` runs.** A `-p` run never asks, never builds a first index and never rebuilds for a new
 model. It uses an index that matches what is installed, refreshes it, and waits for that refresh
@@ -1186,7 +1192,8 @@ that work.
 
 **With the sandbox.** Search runs outside the box and only reads the project's files. In copy mode
 the index follows your own folder, not the box's copy: it is refreshed when a review applies
-changes, at the window's exit or in `tachi review`, not when the model edits the copy.
+changes, at the window's exit or in `tachi review`, and after a turn in which one of your hooks ran
+a command, as hooks run in your own folder; not when the model edits the copy.
 
 ## Skills
 
@@ -4059,12 +4066,23 @@ sessions](#saved-sessions)), leaves these open:
   elsewhere) is indexed.
 - **On a Mac, search runs on Apple's graphics, in float32;** this was never run.
 - **Search needs an Apple-silicon Mac with macOS 14 or newer,** as PyTorch 2.15.0 has no build for
-  Intel Macs, and on Windows on ARM the NVIDIA build cannot be installed, as PyTorch's server has
-  none. On those machines setting search up should fail (not tried), and search stays off with the
-  reason.
+  Intel Macs, and on Windows on ARM it cannot be set up with an NVIDIA card, as PyTorch's server has
+  no NVIDIA build for it. On those machines setting search up should fail (not tried), and search
+  stays off with the reason. Windows on ARM without an NVIDIA card gets the processor build, which
+  PyTorch has for it; that was not tried either.
 - **The title the model reads with each file was measured only on Tachikoma's own code.** That
   title is the project folder's name and the file's path; the measurement used `tachikoma/` and the
   path, so how well search finds files under other titles, in other projects, was not measured.
+- **Looking for a graphics card at the launch has no time limit:** if `nvidia-smi`, or on Windows
+  the PowerShell command that lists the display adapters, hangs, the launch waits until Ctrl-C.
+- **A build waiting for another window's build of the same project shows nothing on the status
+  line,** so nothing says it is waiting.
+- **On Linux, `/index` never lists an index whose project folder was directly in `/mnt`,
+  `/media/<you>` or `/run/media/<you>`, or directly on a drive mounted at `/media/<drive>`,** even
+  once the folder is gone: there, a deleted folder cannot be told from an unplugged drive.
+- **If removing an index fails partway,** a `<hash>.<letters and digits>.removing` folder can be
+  left in the `index` folder, which nothing removes, and `/index` still counts that index in its
+  `Removed <n> indexes.` line.
 
 ### Skills' limits
 
@@ -4192,9 +4210,10 @@ sessions](#saved-sessions)), leaves these open:
 9. Rewinding: going back to an earlier message, with the files put back as they were then (see
    [Rewinding](#rewinding)) (done).
 10. Skills: the loader, the bundled superpowers skills, and Tachikoma's own; Tachikoma offers to
-    turn what it has learned into new skills, saved only on your yes (see [Skills](#skills)) (this
-    release).
-11. Search of the codebase by meaning, with EmbeddingGemma 2.
+    turn what it has learned into new skills, saved only on your yes (see [Skills](#skills))
+    (done).
+11. Search of the codebase by meaning, with EmbeddingGemma 2 (see
+    [Search by meaning](#search-by-meaning)) (this release).
 12. A budget controller, then handing work to the `claude`, `codex` and `kimi` command-line tools.
 13. Loops: on a timer, and until a task is done; then workflows, saved routes of steps joined by
     checks.

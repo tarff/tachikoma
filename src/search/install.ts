@@ -166,6 +166,9 @@ export interface InstallOptions {
   uv?: Program | null;
   // The cards, when the caller has already looked (the launch words its question by the set); else findCard.
   card?: Card;
+  // Told the cards once an install really runs, before it fetches anything: so /index's set-up can say the AMD line
+  // (the design, "Other machines"; the step 20 review, the user's choice). Not called when search is installed already.
+  onCard?: (card: Card) => void;
   model?: { url: (file: string) => string; files: ModelFile[] };
   // How a program is started by its full path: as it is. A test starts the stand-in Python's script with Node.
   launch?: (file: string) => Program;
@@ -389,7 +392,9 @@ async function installLocked(o: InstallOptions, env: NodeJS.ProcessEnv, uv: Prog
   const now = isInstalled(paths);
   if (now) return { is: "ready", ready: now };
   const before = readReady(paths.ready);
-  const set: InstallSet = (o.card ?? (await findCard({ env, signal }))).nvidia ? "nvidia" : "cpu";
+  const card = o.card ?? (await findCard({ env, signal }));
+  o.onCard?.(card);
+  const set: InstallSet = card.nvidia ? "nvidia" : "cpu";
   const model = o.model ?? MODEL;
   for (const dir of [paths.tmp, paths.home, paths.envParent[set], paths.modelParent]) {
     mkdirSync(dir, { recursive: true });
