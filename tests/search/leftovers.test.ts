@@ -134,6 +134,29 @@ describe("listing the indexes whose project is gone", () => {
     expect(names(await leftovers(s.data, look))).toEqual([deleted]);
   });
 
+  // The review's follow-up: /run is emptied at each boot and /run/media/<user> can go with its last drive, so the walk
+  // from a project in a mount tree can stop at the mount folder, a user's folder in it, or a folder above it, / too:
+  // each is "cannot tell". Below a drive that is there, a missing folder is gone as anywhere else.
+  it("does not list one in a mount tree whose walk stops at or above the mount folder", async () => {
+    const knowing = (...folders: string[]): Look => ({
+      lstat: async (p) => (folders.includes(p.replaceAll("\\", "/")) ? {} : Promise.reject(failing("ENOENT"))),
+      readdir: async (p) => (folders.includes(p.replaceAll("\\", "/")) ? [] : Promise.reject(failing("ENOENT"))),
+    });
+    const listed = async (project: string, look: Look) => {
+      const s = setup();
+      makeIndex(s.data, project);
+      return names(await leftovers(s.data, look));
+    };
+    const usb = "/run/media/ann/USB/proj";
+    expect(await listed(usb, knowing("/", "/run"))).toEqual([]);
+    expect(await listed(usb, knowing("/"))).toEqual([]);
+    expect(await listed(usb, knowing("/", "/run", "/run/media"))).toEqual([]);
+    const old = "/Volumes/Drive/old/proj";
+    expect(await listed(old, knowing("/", "/Volumes", "/Volumes/Drive"))).toEqual([old]);
+    const deleted = "/home/ann/gone/proj";
+    expect(await listed(deleted, knowing("/", "/home", "/home/ann"))).toEqual([deleted]);
+  });
+
   it("does not list a folder without the project-path file, or whose path file is not a plain file", async () => {
     const s = setup();
     const index = makeIndex(s.data, path.join(s.projects, "gone"));
