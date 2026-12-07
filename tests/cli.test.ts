@@ -3712,8 +3712,10 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
 
   // A case: its folders, set up and published as told (`other`: an index of another encoder), the stand-in's control,
   // the lead stand-in, and its -p launches. `real`: the real server through fake_server.py, with its settings file.
+  // `shell`: the lead's first reply calls the shell tool with this command, once the stand-in has been sent the start's
+  // refresh, so the service is serving by then (release 11 plan, step 17).
   async function searchCase(o: { installed?: boolean; index?: "matches" | "other"; control?: object;
-    real?: boolean } = {}) {
+    real?: boolean; shell?: string } = {}) {
     const top = realpathSync.native(tempDir("tachi-cli-search-"));
     const proj = path.join(top, "proj");
     const home = path.join(top, "home");
@@ -3738,9 +3740,16 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
       let body = "";
       req.setEncoding("utf8");
       req.on("data", (d: string) => (body += d));
-      req.on("end", () => {
+      req.on("end", async () => {
         sent.push(JSON.parse(body));
-        const choice = { index: 0, finish_reason: "stop", message: { role: "assistant", content: "done" } };
+        const call = o.shell !== undefined && sent.length === 1;
+        if (call) await vi.waitFor(() => expect(refreshes()).toHaveLength(1), WAIT);
+        const calls = [{ id: "c1", type: "function", function: { name: "shell",
+          arguments: JSON.stringify({ command: o.shell }) } }];
+        const message = call
+          ? { role: "assistant", content: null, tool_calls: calls }
+          : { role: "assistant", content: "done" };
+        const choice = { index: 0, finish_reason: call ? "tool_calls" : "stop", message };
         const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
         const reply = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply));
@@ -3804,6 +3813,44 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
       };
       return { write, exit, stdout: () => stdout };
     };
+    // A copy, s1, of the project in the data folder, made by hand as the snapshot leaves one, in which the box changed
+    // a.ts; and `tachi review s1` on the stand-in terminal, as "tachi review"'s own case opens one (release 11 plan,
+    // step 17).
+    const copied = () => {
+      const folder = path.join(data, "copies", "s1");
+      for (const sub of ["base", "work"]) mkdirSync(path.join(folder, sub), { recursive: true });
+      writeFileSync(path.join(folder, "base", "a.ts"), "export const a = 1;\n");
+      writeFileSync(path.join(folder, "work", "a.ts"), "export const a = 2;\n");
+      const st = statSync(path.join(folder, "work", "a.ts"));
+      const sha256 = createHash("sha256").update("export const a = 1;\n").digest("hex");
+      const entries = { "a.ts": { type: "file", sha256, exec: false, size: st.size, mtimeMs: st.mtimeMs } };
+      const manifest = { session: "s1", pid: 0, root: proj, at: new Date().toISOString(), entries, leftOut: [] };
+      writeFileSync(path.join(folder, "manifest.json"), JSON.stringify(manifest));
+    };
+    const review = () => {
+      const { argv, options } = launch(["review", "s1", env]);
+      const imports = ["tests/standin/register.mjs", "tests/standin/terminal.mjs"];
+      argv.splice(0, 0, ...imports.flatMap((f) => ["--import", pathToFileURL(path.resolve(f)).href]));
+      const terminal = { CI: "0", CONTINUOUS_INTEGRATION: "0", TACHI_CLASSIC: "1", WT_SESSION: "" };
+      const child = spawn(process.execPath, argv, { ...options, env: { ...options.env, ...terminal } });
+      stopAtEnd(child);
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+      child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+      const closed = new Promise<number | null>((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", resolve);
+      });
+      // Applies the one change, then closes the finished screen.
+      const apply = async () => {
+        await vi.waitFor(() => expect(plain(stdout)).toContain("Review the copy's changes: 1 file."), WAIT);
+        child.stdin.write("a");
+        await vi.waitFor(() => expect(plain(stdout)).toContain("any other key closes"), WAIT);
+        child.stdin.write("x");
+      };
+      return { apply, closed, stdout: () => plain(stdout), stderr: () => plain(stderr) };
+    };
     const records = () => jsonLines(path.join(control, "record.jsonl"));
     // The files each refresh call was sent, by their shown paths.
     const refreshes = (): string[][] =>
@@ -3824,8 +3871,8 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
         lock: path.join(lockFolder(proj, data), "build.lock"),
         launch: (_file, args) => ({ command: python!, args: ["-I", "-B", FAKE_SERVER, server, ...args.slice(2)] }),
       });
-    return { top, proj, data, index, sigint, sent, settings, run, window, records, refreshes, sessions, ids, started,
-      toolsOf, go, real };
+    return { top, proj, data, index, sigint, sent, settings, run, window, copied, review, records, refreshes, sessions,
+      ids, started, toolsOf, go, real };
   }
   // The window's question with nothing published and search installed, so no card is looked for (needsCard).
   const QUESTION = `${SEARCH_WORDS.firstBuild()} [y/n] `;
@@ -3976,5 +4023,60 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
     expect(p.stderr()).toContain(`${SEARCH_WORDS.noAnswerTwice}\n`);
     expect(p.stderr()).not.toContain("search: ");
     expect(c.refreshes()).toHaveLength(2);
+  });
+
+  // Release 11 plan, step 17 (2b item 16, and the step 16 review): in copy mode the box changes its copy, which the
+  // index never follows, so a command the box runs asks for no refresh. The start's refresh is held until the run waits
+  // at its end; one asked for meanwhile would run once more after it.
+  it("asks for no refresh in copy mode for a command the box ran", async () => {
+    const c = await searchCase({ installed: true, index: "matches", control: { hold: ["refresh"] },
+      shell: "echo made-up" });
+    const p = c.run("--sandbox", "copy", "--mode", "never", "-p", "hi");
+    await vi.waitFor(() => expect(p.stderr()).toContain(`${SEARCH_WORDS.exitWait}\n`), WAIT);
+    expect(c.sent).toHaveLength(2); // the call's reply, and the answer's
+    c.go("refresh");
+    expect(await p.closed).toBe(0);
+    expect(p.stdout()).toBe("done\n");
+    expect(c.refreshes()).toHaveLength(1);
+  });
+
+  // Release 11 plan, step 17: `tachi review` applies the copy's change to the project, then refreshes its index once,
+  // when the settings in the case's home have search on, it is installed and the index matches.
+  it("refreshes the index once after tachi review applies a change", async () => {
+    const c = await searchCase({ installed: true, index: "matches" });
+    c.copied();
+    const r = c.review();
+    await r.apply();
+    expect(await r.closed).toBe(0);
+    expect(readFileSync(path.join(c.proj, "a.ts"), "utf8")).toBe("export const a = 2;\n");
+    // One refresh, of the project as the apply left it (with the apply's backup of a.ts under .tachikoma/ too).
+    expect(c.refreshes()).toHaveLength(1);
+    expect(c.refreshes()[0]).toContain("a.ts");
+  });
+
+  it("starts no search process after tachi review applies a change, with search off in the settings", async () => {
+    const c = await searchCase({ installed: true, index: "matches" });
+    c.settings({ search: false });
+    c.copied();
+    const r = c.review();
+    await r.apply();
+    expect(await r.closed).toBe(0);
+    expect(readFileSync(path.join(c.proj, "a.ts"), "utf8")).toBe("export const a = 2;\n");
+    expect(c.records()).toEqual([]);
+    expect(r.stderr()).not.toContain(SEARCH_WORDS.exitWait);
+  });
+
+  // An interrupt there ends the program at once (cli.tsx), and the exit's handlers end the stand-in child with it.
+  it("ends tachi review and its search process on an interrupt during the wait for the refresh", async () => {
+    const c = await searchCase({ installed: true, index: "matches", control: { hold: ["refresh"] } });
+    c.copied();
+    const r = c.review();
+    await r.apply();
+    await vi.waitFor(() => expect(r.stderr()).toContain(`${SEARCH_WORDS.exitWait}\n`), WAIT);
+    await vi.waitFor(() => expect(c.refreshes()).toHaveLength(1), WAIT);
+    const pid: number = c.records().find((e) => e.start)!.start.pid;
+    writeFileSync(c.sigint, "");
+    expect(await r.closed).toBe(128 + constants.signals.SIGINT);
+    expect(alive(pid)).toBe(false);
   });
 });

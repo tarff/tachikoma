@@ -97,6 +97,7 @@ import { copyLock } from "./sandbox/snapshot.js";
 import { answerFor, saveAnswer } from "./search/asked.js";
 import { findCard, isInstalled } from "./search/install.js";
 import { launch as searchLaunch, needsCard } from "./search/launch.js";
+import { refreshOnce } from "./search/once.js";
 import { ENCODER, indexFolder, searchPaths } from "./search/paths.js";
 import { published } from "./search/published.js";
 import { Search } from "./search/search.js";
@@ -295,7 +296,9 @@ if (verb === "sandbox") {
 // exits (release 7 plan, Task 21; choice 28). Opening and discarding need a terminal; with none, nothing is done. Ctrl-C
 // while Docker is asked or another review is waited for, with raw mode off, ends it through process.exit, so the lock's
 // exit handler runs; in the review it is a key, and a discard's removal goes on through it (copies.ts, uninterrupted).
-// The signals that end a session end it the same way, the terminal put back.
+// The signals that end a session end it the same way, the terminal put back. After a review that applied something, the
+// project's index is refreshed once (search/once.ts; release 11 plan, step 17), its wait said in grey as -p says it; a
+// Ctrl-C then ends the program, and its search process with it.
 if (verb === "review") {
   process.on("SIGINT", () => process.exit(128 + constants.signals.SIGINT));
   for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning));
@@ -304,6 +307,8 @@ if (verb === "review") {
       ...(process.stdin.isTTY ? { ask: askAtStart, open: async (copy, protection) => (await screens()).drawReview(copy, protection) } : {}),
       out: (line) => console.log(line),
       err: (line) => console.error(line),
+      applied: (root) =>
+        refreshOnce(root, { say: (line) => console.error(styleText("gray", line, { stream: process.stderr })) }),
     });
     process.exit(code);
   } catch (err) {
@@ -1374,14 +1379,11 @@ if (parsed.print !== undefined) {
         },
       },
       // Memory's closing as the window is left (8d plan, step 27; Q16): the lesson requests cancelled, the saver's
-      // last chance, then the hub left. Then search's (release 11 plan, step 16; step 17 gives it its own place).
-      closeMemory: async () => {
-        try {
-          if (saveLast) await memory.close({ lessons: "cancel", save: saveLast });
-        } finally {
-          await search.close();
-        }
-      },
+      // last chance, then the hub left.
+      ...(saveLast ? { closeMemory: () => memory.close({ lessons: "cancel", save: saveLast }) } : {}),
+      // Search as the window is left (release 11 plan, step 17; queue.ts, leave): copy mode's refresh after an apply,
+      // and the close, after memory's.
+      searchService: search,
       // Long-term memory for /memory, /lesson and the status line (8d plan, step 28): which of the user's choices
       // switched it off, read from the flag and the file, as resolve() gives "off" for both (step 15's duty).
       memory: {

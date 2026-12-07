@@ -12,7 +12,7 @@ import { type Protection, visible } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
 import { type GitSettings, gitSettings } from "../safety/gitconfig.js";
 import { NOT_GONE, reviewUnopened } from "../tui/app/constants.js";
-import type { ReviewCopy, ReviewEnd } from "../tui/Review.js";
+import type { Done, ReviewCopy, ReviewEnd } from "../tui/Review.js";
 import { DISCARDED, discardAsked, kept, notRemoved, removing } from "../tui/reviewWords.js";
 import { appliedSoFar, type ToReview, toReview } from "./apply.js";
 import { docker, type DockerRun } from "./docker.js";
@@ -51,7 +51,14 @@ export interface ReviewIo {
   gitSettings?: (root: string) => Promise<GitSettings | undefined>;
   data?: string;
   remove?: (folder: string) => Promise<void>; // a test's stand-in for removeCopy
+  // Told the project's folder once a review that applied something has printed its lines (release 11 plan, step 17).
+  applied?: (root: string) => Promise<void>;
 }
+
+// Whether a review applied something to the project (release 11 plan, step 17, part A): a change applied, or a conflict
+// merged with its markers. A review stopped at a conflict's question counts by the changes applied before it.
+export const appliedSomething = (outcomes: Done[]) =>
+  outcomes.some((o) => o.result === "applied" || (o.result === "conflict" && o.mergedTo !== undefined));
 
 // `tachi review` lists the copies waiting, `tachi review <name>` opens one, and `tachi review <name> --discard` discards
 // one after asking. The exit code: 0, or 1 when nothing was done.
@@ -183,6 +190,7 @@ export async function boxCheck(manifest: Manifest, run: DockerRun = docker): Pro
 
 // The half-done apply's report first, then the review, with the protection git's settings name on the host (as leave()
 // works it out); without them, no review, as at the session's end. The review's lines are printed once its screen is gone.
+// Then, after one that applied something, the caller is told the project's folder (release 11 plan, step 17).
 async function openCopy(copy: ReviewCopy, data: string, io: ReviewIo): Promise<number> {
   await earlierApply(copy, data, io);
   let protection: Protection;
@@ -195,6 +203,7 @@ async function openCopy(copy: ReviewCopy, data: string, io: ReviewIo): Promise<n
   }
   const end = await io.open!(copy, protection);
   for (const line of end.lines) io.out(line);
+  if (appliedSomething(end.outcomes)) await io.applied?.(copy.manifest.root);
   return 0;
 }
 

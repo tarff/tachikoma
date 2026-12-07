@@ -18,6 +18,7 @@ import type { MemoryState } from "../memory/memory.js";
 import type { ModelGroup } from "../providers/models.js";
 import type { UserRules } from "../safety/rules.js";
 import type { Shell } from "../safety/split.js";
+import type { Search } from "../search/search.js";
 import { SETTINGS, type Settings, shownFile } from "../settings.js";
 import { watchSettings } from "../settingsWatch.js";
 import type { Offer as SkillOffer } from "../skills/offer.js";
@@ -171,6 +172,10 @@ export interface AppProps {
   // Long-term memory's closing as the window is left, once SessionEnd is done (queue.ts, leave; 8d plan, step 27);
   // without it, as in most tests and with memory switched off, leaving only exits.
   closeMemory?: () => Promise<void>;
+  // Search by meaning as the window is left (release 11 plan, step 17; queue.ts, leave): in copy mode, after a review
+  // that applied something, a refresh once the session has ended, waited for; then its close, after memory's. Without
+  // it, as in most tests, leaving leaves search alone.
+  searchService?: Pick<Search, "refresh" | "settle" | "close">;
   // Long-term memory in the window, for /memory, /memory setup, /lesson and the status line's marker (8d plan, step
   // 28); without it, as in most tests, memory is as with --no-memory.
   memory?: WindowMemory;

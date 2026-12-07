@@ -21,7 +21,7 @@ import { mergeServers, type ServerConfig } from "../../src/mcp/config.js";
 import { Servers } from "../../src/mcp/servers.js";
 import { approveOf, mcpTools } from "../../src/mcp/tools.js";
 import { type Ask, type Mode, type Owner, PermissionGate } from "../../src/core/permissions.js";
-import { system32 } from "../../src/exec/env.js";
+import { onPath, system32 } from "../../src/exec/env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "../../src/exec/executor.js";
 import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
@@ -71,6 +71,7 @@ import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState } from "../../src/sandbox/executor.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
+import { SEARCH_WORDS } from "../../src/search/words.js";
 import { type Loaded, readSettings, type Settings, settingsDir, shownFile } from "../../src/settings.js";
 import { App, type AppProps } from "../../src/tui/App.js";
 import { Bindings, type Context, DEFAULTS, tableOf } from "../../src/tui/bindings.js";
@@ -249,6 +250,9 @@ async function mount(
     // The editor's start for a draft's edit (release 10 plan, step 25): one that fails when not given, so no test
     // starts a real editor.
     editorRun?: AppProps["editorRun"];
+    closeMemory?: AppProps["closeMemory"]; // memory's closing as the window is left; none when not given
+    // Search's refresh, settle and close as the window is left (release 11 plan, step 17); none when not given.
+    searchService?: AppProps["searchService"];
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -434,6 +438,8 @@ async function mount(
       hooks={hooks}
       {...(mcp ? { mcp } : {})}
       memory={opts.memory}
+      closeMemory={opts.closeMemory}
+      searchService={opts.searchService}
       skills={typing}
       editorRun={opts.editorRun ?? (async () => Promise.reject(new Error("no editor in this test")))}
     />
@@ -11241,6 +11247,179 @@ describe("App's leave() in copy mode", () => {
     expect(w.ended).toEqual([]);
     expect(existsSync(path.join(w.folder, "manifest.json"))).toBe(true);
     expect(existsSync(path.join(w.folder, "work", "a.txt"))).toBe(true);
+  });
+
+  // Release 11 plan, step 17: the index follows the real folder, so after a review that applied something (a change
+  // applied, or a conflict merged) the window asks search for a refresh once the session has ended, its SessionEnd
+  // hooks having run, and waits for it, the review gone and the waiting line shown, Ctrl-C cutting the wait; then
+  // memory is closed, then search. With nothing applied it neither asks nor waits. The session's end, memory's close
+  // and search are stand-ins that record what is asked of them, in order; with `hold`, a refresh runs until the test
+  // ends it.
+  function searchStandIn(order: string[], hold = false) {
+    let running: Promise<void> | undefined;
+    let end!: () => void;
+    const service: NonNullable<AppProps["searchService"]> = {
+      refresh: () => {
+        order.push("refresh");
+        if (hold) running = new Promise((resolve) => (end = resolve));
+      },
+      settle: (signal) => {
+        order.push("settle");
+        return new Promise<void>((resolve) => {
+          if (!running || signal?.aborted) return resolve();
+          void running.then(resolve);
+          signal?.addEventListener("abort", () => (order.push("cut"), resolve()), { once: true });
+        });
+      },
+      close: async () => void order.push("search closed"),
+    };
+    return { service, end: () => end() };
+  }
+  async function leaving(w: ReturnType<typeof copyWorld> | undefined, order: string[], hold = false) {
+    const s = searchStandIn(order, hold);
+    const closeMemory = async () => void order.push("memory closed");
+    const m = await mount([], { ...(w ? { copy: w.copy } : {}), closeMemory, searchService: s.service });
+    const end = m.session.end.bind(m.session);
+    m.session.end = async (...a) => {
+      await end(...a);
+      order.push("session ended");
+    };
+    return { ...m, s };
+  }
+  // Another file of the project: the snapshot's text, the box's, and the user's own since, when given.
+  function another(w: ReturnType<typeof copyWorld>, rel: string, box: string, user?: string) {
+    const root = w.copy.copy.manifest.root;
+    for (const where of [root, path.join(w.folder, "base")]) writeFileSync(path.join(where, rel), "made-up text\n");
+    writeFileSync(path.join(w.folder, "work", rel), box);
+    const st = statSync(path.join(w.folder, "work", rel));
+    const sha256 = createHash("sha256").update("made-up text\n").digest("hex");
+    w.copy.copy.manifest.entries[rel] = { type: "file", sha256, exec: false, size: st.size, mtimeMs: st.mtimeMs };
+    if (user !== undefined) writeFileSync(path.join(root, rel), user);
+  }
+  const AFTER = ["session ended", "memory closed", "search closed"];
+  const FINISHED = "any other key closes";
+
+  it("refreshes after an apply once the session has ended, waiting, the review gone and the line shown", async () => {
+    const w = copyWorld();
+    const order: string[] = [];
+    const { app, s } = await leaving(w, order, true);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 1 file.");
+    await press(app, "a");
+    await until(app, FINISHED);
+    expect(order).toEqual([]);
+    await press(app, "x");
+    await until(app, SEARCH_WORDS.exitWait);
+    expect(app.lastFrame()).not.toContain("1 applied");
+    expect(app.lastFrame()).not.toContain(FINISHED);
+    expect(order).toEqual(["session ended", "refresh", "settle"]);
+    expect(readFileSync(path.join(w.copy.copy.manifest.root, "a.txt"), "utf8")).toBe("the box's text\n");
+    await press(app, "x"); // a key does not end the wait
+    expect(order).toEqual(["session ended", "refresh", "settle"]);
+    s.end();
+    await waitFor(() => order.length === 5);
+    expect(order).toEqual(["session ended", "refresh", "settle", "memory closed", "search closed"]);
+    await expectExited(app);
+  });
+
+  it("cuts the wait for the refresh on Ctrl-C, and exits", async () => {
+    const w = copyWorld();
+    const order: string[] = [];
+    const { app } = await leaving(w, order, true);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 1 file.");
+    await press(app, "a");
+    await until(app, FINISHED);
+    await press(app, "x");
+    await until(app, SEARCH_WORDS.exitWait);
+    await press(app, "\u0003");
+    await waitFor(() => order.length === 6);
+    expect(order).toEqual(["session ended", "refresh", "settle", "cut", "memory closed", "search closed"]);
+    await expectExited(app);
+  });
+
+  it("refreshes after a review that merged a conflict", async (t) => {
+    if (!onPath("git")) t.skip("no git on PATH");
+    // git's settings files are the test's own, empty, so the user's are never read.
+    const cfg = path.join(tempDir("tachi-leave-git-"), "empty.gitconfig");
+    writeFileSync(cfg, "");
+    vi.stubEnv("GIT_CONFIG_GLOBAL", cfg);
+    vi.stubEnv("GIT_CONFIG_SYSTEM", cfg);
+    const w = copyWorld();
+    writeFileSync(path.join(w.copy.copy.manifest.root, "a.txt"), "the user's text\n");
+    const order: string[] = [];
+    const { app } = await leaving(w, order);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 1 file.");
+    await press(app, "a");
+    await until(app, "a.txt changed in your folder since the copy was made.");
+    await press(app, "m");
+    await until(app, FINISHED);
+    expect(app.lastFrame()).toContain("1 merged with conflicts in a.txt.tachikoma-merge");
+    await press(app, "x");
+    await waitFor(() => order.length === 5);
+    expect(order).toEqual(["session ended", "refresh", "settle", "memory closed", "search closed"]);
+  });
+
+  it("refreshes after a review that applied one change and was then stopped at a conflict's question", async () => {
+    const w = copyWorld();
+    another(w, "b.txt", "b, the box's\n", "b, the user's\n");
+    const order: string[] = [];
+    const { app } = await leaving(w, order);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 2 files.");
+    await press(app, "a");
+    await until(app, "b.txt changed in your folder since the copy was made.");
+    await press(app, "\u0003");
+    await until(app, FINISHED);
+    expect(app.lastFrame()).toContain("1 applied, 0 skipped, 1 left in the copy");
+    await press(app, "x");
+    await waitFor(() => order.length === 5);
+    expect(order).toEqual(["session ended", "refresh", "settle", "memory closed", "search closed"]);
+  });
+
+  // The box's edit to a.txt, made during the session, is the change each of these leaves unapplied.
+  it.each([
+    ["left for later", ["l"]],
+    ["discarded", ["d", "y"]],
+    ["whose every change was skipped", [" ", "a", "x"]],
+  ])("neither refreshes nor waits after a review %s", async (_how, keys) => {
+    const w = copyWorld();
+    const order: string[] = [];
+    const { app } = await leaving(w, order);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 1 file.");
+    await press(app, ...keys);
+    await waitFor(() => order.length === 3);
+    expect(order).toEqual(AFTER);
+    expect(app.lastFrame()).not.toContain(SEARCH_WORDS.exitWait);
+    await expectExited(app);
+  });
+
+  it("closes search after memory when there was no review", async () => {
+    const w = copyWorld();
+    const order: string[] = [];
+    const { app } = await leaving(w, order);
+    await type(app, "/exit");
+    w.gone(false); // Docker still lists the box: no review
+    await waitFor(() => order.length === 3);
+    expect(order).toEqual(AFTER);
+    await expectExited(app);
+  });
+
+  it("exits without waiting outside copy mode while a refresh runs, closing search after memory", async () => {
+    const order: string[] = [];
+    const { app, s } = await leaving(undefined, order, true);
+    s.service.refresh(); // as after a turn that edited files
+    await type(app, "/exit");
+    await waitFor(() => order.length === 4);
+    expect(order).toEqual(["refresh", ...AFTER]);
+    await expectExited(app);
   });
 });
 

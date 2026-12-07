@@ -22,8 +22,9 @@ import { type MemoryState, NO_UV } from "../../memory/memory.js";
 import { LESSONS } from "../../memory/paths.js";
 import { LONGEST_ENTRY } from "../../memory/saver.js";
 import { canonicalName, switchFields, type SwitchSource } from "../../providers/switching.js";
-import { dropIfNothing } from "../../sandbox/copies.js";
+import { appliedSomething, dropIfNothing } from "../../sandbox/copies.js";
 import { copyLock } from "../../sandbox/snapshot.js";
+import { SEARCH_WORDS } from "../../search/words.js";
 import { SETTINGS, shownFile } from "../../settings.js";
 import { draftAfterCommand, draftAfterOffer, type Drafted, NOTHING_TO_DRAFT } from "../../skills/draft.js";
 import { type Offer, offerQuestion } from "../../skills/offer.js";
@@ -921,9 +922,11 @@ export const queue = (ui: UI, fns: Fns) => {
   // handed back, to print once Ink has ended (release 7 plan, Task 21). From the first step the App's own keys, pastes
   // and mouse are off (phase.ts, review), and nothing more starts. A view printed out comes back first, so the review
   // can draw. A copy with nothing to review is removed instead, its line printed (choice 121; copies.ts, dropIfNothing).
-  // Then, in every mode, SessionEnd fires (endSession, below) before Ink ends (release 8b plan, Task 10), and then
-  // long-term memory closes, its lesson requests cancelled, the saver's last chance given and the hub left (8d plan,
-  // step 27; Q16); a failure there ends nothing more.
+  // Then, in every mode, SessionEnd fires (endSession, below) before Ink ends (release 8b plan, Task 10). Then, in copy
+  // mode after a review that applied something, search's index is refreshed and waited for (refreshed, below; release
+  // 11 plan, step 17). Then long-term memory closes, its lesson requests cancelled, the saver's last chance given and
+  // the hub left (8d plan, step 27; Q16); a failure there ends nothing more. Then search closes, its process stopped
+  // (the design, "Quitting"), in every mode.
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;
@@ -932,10 +935,32 @@ export const queue = (ui: UI, fns: Fns) => {
     ui.tasks.close(); // commands too, unrecorded, so a resume reports them (background commands plan, choice 29, the user's)
     ui.rerender((n) => n + 1);
     const c = ui.copy;
-    void (c ? review(c) : Promise.resolve())
-      .then(endSession)
+    void (c ? review(c) : Promise.resolve(false))
+      .then(async (applied) => {
+        await endSession();
+        if (applied) await refreshed();
+      })
       .then(() => ui.closeMemory?.().catch(() => {}))
+      .then(() => ui.searchService?.close().catch(() => {}))
       .finally(() => ui.exit());
+  };
+  // Copy mode's refresh as the user leaves (release 11 plan, step 17; 2b items 16 and 38): the index follows the real
+  // folder, so after a review that applied something to it search is asked for a refresh, after the session's end, so
+  // it sees what SessionEnd's hooks wrote, and the window waits for it (Search, settle), saying so with the review gone
+  // from the screen. Ctrl-C, the one key read then, cuts the wait (keyRouting.ts, onInput; the user's Q9 (i)); a
+  // refresh that waits for another window's build lock is not waited for (Q9 (ii)). Whether it waits is read from
+  // settle() itself, done at once when it has nothing to wait for, as at the end of -p (cli.tsx).
+  const refreshed = async () => {
+    const s = ui.searchService;
+    if (!s) return;
+    s.refresh();
+    ui.refreshWait.current = new AbortController();
+    const settling = s.settle(ui.refreshWait.current.signal);
+    if ((await Promise.race([settling, Promise.resolve("waiting")])) !== "waiting") return;
+    ui.leavingLine.current = SEARCH_WORDS.exitWait;
+    ui.setReviewing(null);
+    ui.rerender((n) => n + 1);
+    await settling;
   };
   // SessionEnd as the user leaves, once copy mode's review is done: the screen stays as it is meanwhile, its keys off
   // (phase.ts, review), and its hooks have 1.5 s, or a hook's own longer timeout up to 60 s (hooks.ts). Its lines are said
@@ -964,12 +989,13 @@ export const queue = (ui: UI, fns: Fns) => {
     // (handover.tsx).
     else await new Promise((resolve) => setTimeout(resolve, 0));
   };
-  // Copy mode's part of leaving (leave, above). Its failures are its own lines, so it never rejects.
+  // Copy mode's part of leaving (leave, above), true when the review applied something (copies.ts, appliedSomething;
+  // release 11 plan, step 17, part A). Its failures are its own lines, so it never rejects.
   const review = (c: NonNullable<UI["copy"]>) =>
     (async () => {
       await fns.comeBack();
       if (!(await c.stop())) return c.ended([NOT_GONE, kept(c.copy.session)]);
-      await withLock(copyLock(c.copy.folder), async () => {
+      return withLock(copyLock(c.copy.folder), async () => {
         // Nothing to review: no review, and the copy is removed (choice 121), before git's settings are read, as they
         // only matter to a review.
         const read = await dropIfNothing(c.copy, (line) => {
@@ -987,8 +1013,11 @@ export const queue = (ui: UI, fns: Fns) => {
         }
         const end = await new Promise<ReviewEnd>((onEnd) => ui.setReviewing({ protection, onEnd, read }));
         c.ended(end.lines);
+        return appliedSomething(end.outcomes);
       });
-    })().catch((err) => c.ended([visible(errorText(err)), kept(c.copy.session)]));
+    })()
+      .catch((err) => c.ended([visible(errorText(err)), kept(c.copy.session)]))
+      .then((applied) => applied === true);
   // /clear, /resume and /branch are refused while a subagent or a background command runs, so no answer or ending can
   // arrive in the wrong session (release 8a design, "Resuming"; background commands design, confirmed); during a turn
   // they wait in the queue, as every command does. Null when none runs.
