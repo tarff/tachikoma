@@ -166,6 +166,7 @@ describe("the window's search process, against the stand-in", () => {
     expect(await p.ask("where are the settings read?")).toEqual({ is: "found", text: "src/a.ts:1-9  0.5000" });
     expect(launched).toEqual([{ python: envPython(s.ready.env), args: ["-I", SHIPPED.code, s.index, s.lock,
       s.ready.model] }]);
+    expect(p.installed).toEqual(s.ready); // the install it was started from (Codex fourth review, point 2)
     expect(calls(s, "search_code")[0]!.arguments).toEqual({ question: "where are the settings read?" });
     // In search's home, so it holds no folder of the project open, and with the lock's folder made for Python.
     expect(path.resolve(starts(s)[0]!.cwd)).toBe(path.resolve(s.paths.home));

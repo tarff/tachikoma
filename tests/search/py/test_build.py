@@ -425,6 +425,63 @@ class MemoryTest(Build):
 
 
 class SavedWorkTest(Build):
+    def changed(self):
+        """A published index of three files, two of them changed since, nothing encoded yet."""
+        self.write_many(3)
+        name = self.published()["version"]
+        self.write("f0.ts", "content 0 changed\n")
+        self.write("f1.ts", "content 1 changed\n")
+        self.fake.events.clear()
+        return name
+
+    def assert_stopped_then_reused(self, stop, name):
+        self.assertEqual(self.run_build(stop=stop), {"outcome": "stopped"})
+        self.assertEqual(cs.read_current(self.index), name)  # nothing published
+        self.assert_lock_free()
+        self.fake.between = None
+        self.fake.events.clear()
+        result = self.published()
+        self.assertEqual(self.fake.encoded(), [])  # both finished vectors taken as saved work
+        self.assertEqual((result["pieces"], result["encoded"]), (3, 0))
+
+    def test_a_refresh_stopped_during_its_last_piece_publishes_nothing_and_keeps_its_work(self):
+        # Codex fourth review, point 3: the stop is checked before the version is finished.
+        name = self.changed()
+        stop = threading.Event()
+        self.fake.between = lambda: len(self.fake.encoded()) == 2 and stop.set()
+        self.assert_stopped_then_reused(stop, name)
+
+    def test_a_refresh_stopped_while_it_finishes_its_version_publishes_nothing_and_keeps_its_work(self):
+        # Codex fourth review, point 3: and again before CURRENT is switched.
+        name = self.changed()
+        stop, finish = threading.Event(), cs.Journal.finish
+
+        def finishing(journal, *args):
+            finish(journal, *args)
+            stop.set()
+
+        with mock.patch.object(cs.Journal, "finish", finishing):
+            self.assert_stopped_then_reused(stop, name)
+
+    def test_a_refresh_with_nothing_to_encode_stopped_after_cutting_publishes_nothing(self):
+        # Codex fourth review, point 3.
+        self.write_many(2)
+        name = self.published()["version"]
+        before = self.snapshot(self.index)
+        stop, cut, seen = threading.Event(), cs.pieces, []
+
+        def cutting(files):
+            seen.append(files[0][1])
+            if len(seen) == 2:
+                stop.set()  # during the last file's cut, after which no file is checked
+            return cut(files)
+
+        with mock.patch.object(cs, "pieces", cutting):
+            self.assertEqual(self.run_build(stop=stop), {"outcome": "stopped"})
+        self.assertEqual(cs.read_current(self.index), name)
+        self.assertEqual(self.snapshot(self.index), before)  # nothing written
+        self.assert_lock_free()
+
     def test_a_build_ended_by_an_error_leaves_work_that_the_next_build_finishes(self):
         self.write_many(5)
         self.fake.fail_at = 3
@@ -743,6 +800,29 @@ class FallbackTest(Build):
         self.assertEqual((result["precision"], result["device"]), ("float32", "cpu"))
         self.assertIn(("load", "cpu", "float32"), self.fake.events)
         self.assertEqual(self.fake.encoded(), [doc("proj/f0.ts", "content 0 changed\n")])
+
+    def test_out_of_memory_on_apple_graphics_moves_to_the_cpu_and_keeps_its_work(self):
+        # Codex fourth review, point 1: Apple graphics run float32, so they take float32 on the card's route.
+        for where in ("encoding", "loading"):
+            with self.subTest(where):
+                self.setUp()
+                self.use(fm.Fake(device="mps", bfloat16=False))
+                self.write_many(3)
+                self.published()
+                self.write("f0.ts", "content 0 changed\n")
+                self.write("f1.ts", "content 1 changed\n")
+                self.fresh()
+                self.fake.events.clear()
+                if where == "loading":
+                    self.fake.oom_load.add(("mps", "float32"))
+                else:  # the first piece is encoded on Apple's graphics, the second runs out of memory
+                    self.fake.between = lambda: self.fake.oom_encode.add(("mps", "float32"))
+                result = self.published()
+                self.assertEqual((result["precision"], result["device"]), ("float32", "cpu"))
+                self.assertIn("ran out of memory", result["fallback"])
+                self.assertEqual(self.record(), {"encoder": cs.encoder("float32"), "fallback": False})
+                on = [e[1] for e in self.fake.events if e[0] == "encode"]
+                self.assertEqual(on, ["cpu", "cpu"] if where == "loading" else ["mps", "cpu"])  # nothing twice
 
     def test_the_next_refresh_of_a_float32_index_stays_float32_on_the_card(self):
         self.float32_index()
@@ -1170,6 +1250,12 @@ class TorchCallsTest(unittest.TestCase):
                                   {"torch_dtype": "the bfloat16 type"})])
         self.assertTrue(cs._no_room(torch.OutOfMemoryError("no room")))
         self.assertFalse(cs._no_room(RuntimeError("other")))
+        # Apple graphics' allocator raises a plain RuntimeError (Codex fourth review, point 1; PyTorch 2.15.0,
+        # aten/src/ATen/mps/MPSAllocator.mm:457-482), its message as there.
+        self.assertTrue(cs._no_room(RuntimeError(
+            "MPS backend out of memory (MPS allocated: 8.00 GB, other allocations: 1.00 GB). Tried to allocate "
+            "256.00 MB on private pool.")))
+        self.assertFalse(cs._no_room(ValueError("MPS backend out of memory")))
         cs._release()
         self.assertEqual(calls[-1], ("empty cache",))
         with mock.patch.dict(sys.modules, {"torch": None}):

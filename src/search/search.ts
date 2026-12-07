@@ -52,8 +52,9 @@ export type Searched =
   | { is: "no answer"; reason: string }
   | { is: "off"; reason: string };
 
-// The process's four calls (src/search/process.ts).
-export type Proc = Pick<SearchProcess, "ask" | "refresh" | "status" | "stop">;
+// The process's four calls (src/search/process.ts), and the install it was started from where it keeps one.
+export type Proc = Pick<SearchProcess, "ask" | "refresh" | "status" | "stop"> &
+  Partial<Pick<SearchProcess, "installed">>;
 
 export interface SearchOptions {
   // The "search" setting (step 16): false switches search off everywhere.
@@ -489,12 +490,13 @@ export class Search {
   }
 
   // The model could not be loaded (2b item 33): off for the session, the process stopped, and the install marked not
-  // ready, so that /index or the next interactive start sets it up again.
+  // ready, so that /index or the next interactive start sets it up again; an install that replaced the one the process
+  // was started from is kept, and /index starts a process from it (Codex fourth review, point 2).
   #lost(why: string): void {
     if (this.#closed) return;
     this.#fail(W.notLoaded(why));
     try {
-      markNotReady(this.#paths);
+      markNotReady(this.#paths, this.#proc?.installed);
     } catch {
       // the ready file could not be removed: the next install checks it as it does any
     }

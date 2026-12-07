@@ -730,9 +730,13 @@ def _load(folder, device, precision):
 
 
 def _no_room(err):
-    """Whether `err` is PyTorch's own out-of-memory error; never, when PyTorch was not loaded."""
+    """Whether `err` is PyTorch's own out-of-memory error; never, when PyTorch was not loaded. Apple graphics' allocator
+    raises a plain RuntimeError whose message starts "MPS backend out of memory" (PyTorch 2.15.0,
+    aten/src/ATen/mps/MPSAllocator.mm:457-482, TORCH_CHECK, which c10/util/Exception.cpp:115-131 throws as c10::Error
+    and torch/csrc/Exceptions.h:53-58 and 96 raise as RuntimeError, message first; Codex fourth review, point 1)."""
     torch = sys.modules.get("torch")
-    return torch is not None and isinstance(err, torch.OutOfMemoryError)
+    return torch is not None and (isinstance(err, torch.OutOfMemoryError) or (
+        isinstance(err, RuntimeError) and str(err).startswith("MPS backend out of memory")))
 
 
 def _release():
@@ -1167,8 +1171,9 @@ def _build(index, root, files, models, whole, stop, progress):
             return result
         except NoRoom as err:
             # Out of card memory takes one route (design, "Out of graphics memory during a build"): bfloat16 moves to
-            # the CPU in float32 and encodes everything again; float32 on the card moves to the CPU and keeps its work.
-            if device != "cuda":
+            # the CPU in float32 and encodes everything again; float32 on the card moves to the CPU and keeps its work,
+            # as Apple graphics, always float32, do (Codex fourth review, point 1).
+            if device == "cpu":
                 raise
             why = str(err)
             if precision == "bfloat16":
@@ -1262,12 +1267,18 @@ def _attempt(index, root, files, models, precision, device, fallback, current, d
             made[key] = vector
             if progress is not None:
                 progress(done, len(new), spent)
+        # A stop during the last piece, or with nothing to encode, is kept to as well; what was encoded stays as saved
+        # work (Codex fourth review, point 3).
+        if stop is not None and stop.is_set():
+            return {"outcome": "stopped"}
         if journal is None:
             journal = _begin(index, root, used, fallback, width)
         journal.finish([made[part["key"]] if part["key"] in made else old[part["key"]] for part in parts], parts)
     finally:
         if journal is not None:
             journal.close()
+    if stop is not None and stop.is_set():
+        return {"outcome": "stopped"}
     publish(index, journal.name)
     return {"outcome": "published", "version": journal.name, "precision": precision, "device": device,
             "pieces": len(parts), "encoded": len(new), "skipped": skipped, "notes": notes}

@@ -935,6 +935,22 @@ describe("isInstalled and markNotReady", () => {
     expect(existsSync(path.dirname(old.env))).toBe(false);
   });
 
+  // Codex fourth review, point 2: another window's process, started from an install since replaced, fails late.
+  it("leaves a newer install's ready file in place when the install that failed was an older one", async () => {
+    const s = setup();
+    served();
+    expect((await installed(s)).is).toBe("ready");
+    const old = readyOf(s);
+    expect(markNotReady(s.paths, old)).toBe(true);
+    expect(existsSync(s.paths.ready)).toBe(false);
+    expect((await installed(s)).is).toBe("ready");
+    const now = readyOf(s);
+    expect(now.model).not.toBe(old.model);
+    expect(markNotReady(s.paths, old)).toBe(true);
+    expect(readyOf(s)).toEqual(now);
+    expect(isInstalled(s.paths)).toEqual(now);
+  });
+
   it("does not mark not ready while another window holds the install lock", async () => {
     const s = setup();
     served();

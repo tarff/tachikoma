@@ -4066,7 +4066,9 @@ sessions](#saved-sessions)), leaves these open:
 - **A file swapped at the moment it is read is not caught:** search checks each file, then reads
   it, as Grep does, so a file replaced in that instant by a hard link (a second name for a file
   elsewhere) is indexed.
-- **On a Mac, search runs on Apple's graphics, in float32;** this was never run.
+- **On a Mac, search runs on Apple's graphics, in float32;** this was never run. A build that runs
+  out of their memory moves to the processor and keeps the pieces already done; that was never run
+  either.
 - **Search needs an Apple-silicon Mac with macOS 14 or newer,** as PyTorch 2.15.0 has no build for
   Intel Macs, and on Windows on ARM it cannot be set up with an NVIDIA card, as PyTorch's server has
   no NVIDIA build for it. On Intel Macs, and on Windows on ARM with an NVIDIA card, setting search

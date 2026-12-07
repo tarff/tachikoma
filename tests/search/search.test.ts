@@ -126,6 +126,8 @@ class Fake {
   readonly refreshes: Sent[] = [];
   readonly asks: string[] = [];
   stops = 0;
+  // The install record it was started from, as SearchProcess keeps it; none unless a test gives one.
+  installed?: Ready | null;
   constructor(readonly o: ProcessOptions, readonly script: Script) {}
   async ask(question: string): Promise<Asked> {
     this.asks.push(question);
@@ -952,6 +954,28 @@ describe("what the process reports", () => {
     expect(m.errors).toHaveLength(1);
     expect(isInstalled(searchPaths(s.data))).toBe(null);
     expect(m.fakes[0]!.stops).toBe(1);
+  });
+
+  // Codex fourth review, point 2: another window set search up again while this window's process still ran.
+  it("leaves a newer install in place when a process started from an older one cannot load the model", async () => {
+    const s = setup();
+    publishVersion(s.index);
+    const now = isInstalled(searchPaths(s.data))!;
+    const m = service(s, { ask: (_q, f): Asked =>
+      (f === m.fakes[0] ? { is: "could not be loaded", why: "a file was damaged" } : FOUND) });
+    await m.search.start();
+    await m.search.settle();
+    m.fakes[0]!.installed = { ...now, model: path.join(path.dirname(now.model), "an older install") };
+    const reason = SEARCH_WORDS.notLoaded("a file was damaged");
+    expect(await m.search.ask("where?")).toEqual({ is: "off", reason });
+    expect(isInstalled(searchPaths(s.data))).toEqual(now);
+    // /index then starts a process from the newer install, with nothing to set up.
+    expect(m.search.approve()).toBe("started");
+    await m.search.settle();
+    expect(m.installs).toEqual([]);
+    expect(m.fakes).toHaveLength(2);
+    expect(last(m)).toEqual({ is: "ready" });
+    expect(await m.search.ask("where?")).toEqual(FOUND);
   });
 
   it("stays ready and offered when the card has no room for a search", async () => {

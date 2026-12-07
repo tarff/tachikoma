@@ -8,7 +8,7 @@ import { collect, killTree, running } from "../exec/local.js";
 import { MAX_TIMER_MS } from "../hooks/config.js";
 import { VERSION } from "../memory/client.js";
 import type { Program } from "../memory/install.js";
-import { envPython, type InUse, isInstalled, type Machine, markInUse, searchEnv } from "./install.js";
+import { envPython, type InUse, isInstalled, type Machine, markInUse, type Ready, searchEnv } from "./install.js";
 import type { SearchPaths } from "./paths.js";
 import { SHIPPED } from "./shipped.js";
 
@@ -173,6 +173,8 @@ export class SearchProcess {
   private off?: Off;
   // A process was started before, so a failed start is a failed restart.
   private started = false;
+  // The install record the process was last started from (Codex fourth review, point 2).
+  installed: Ready | null = null;
 
   constructor(private readonly o: ProcessOptions) {}
 
@@ -301,6 +303,7 @@ export class SearchProcess {
     if (!ready) return off("search is not installed");
     if (!mark) return off("its environment and model folders could not be marked in use");
     const held = mark;
+    this.installed = ready;
 
     const launch = this.o.launch ?? ((file: string, args: string[]) => ({ command: file, args }));
     const p = launch(envPython(ready.env), ["-I", SHIPPED.code, this.o.index, this.o.lock, ready.model]);

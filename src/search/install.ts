@@ -347,8 +347,9 @@ export function isInstalled(paths: SearchPaths): Ready | null {
 
 // Marks the install not ready, after the model could not be loaded (plan 2b item 33): the ready file is removed under
 // the install lock. False when another window holds that lock, whose install checks every file anyway, or when the
-// lock could not be taken with a ready file there.
-export function markNotReady(paths: SearchPaths): boolean {
+// lock could not be taken with a ready file there. `failed` is the install the failing process was started from: a
+// ready file naming other folders is a newer install, which is kept (Codex fourth review, point 2).
+export function markNotReady(paths: SearchPaths, failed?: Ready | null): boolean {
   let lock;
   try {
     lock = tryLock(paths.root, "install");
@@ -357,6 +358,8 @@ export function markNotReady(paths: SearchPaths): boolean {
   }
   if (!lock) return false;
   try {
+    const now = failed && readReady(paths.ready);
+    if (now && (now.env !== failed.env || now.model !== failed.model)) return true;
     rmSync(paths.ready, { force: true });
     return true;
   } finally {

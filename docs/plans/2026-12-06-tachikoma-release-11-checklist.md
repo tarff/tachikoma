@@ -234,8 +234,9 @@ followed). They run wherever such a link can be made; whether GitHub's machine c
 
 From the plan:
 
-- The Mac path (Apple's graphics, in float32) and AMD cards were not run here. A machine whose only graphics card
-  is AMD's gets the processor build.
+- The Mac path (Apple's graphics, in float32, and the move to the processor, keeping the pieces already done, when a
+  build runs out of their memory) and AMD cards were not run here. A machine whose only graphics card is AMD's gets
+  the processor build.
 - Intel Macs, and Windows on ARM with an NVIDIA card, cannot install from the lock: search needs an Apple-silicon
   Mac with macOS 14 or newer. On those machines setting search up should fail (not tried) and search stays off with
   the reason. The lock is not narrowed (your choice at step 1).
