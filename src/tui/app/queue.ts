@@ -916,12 +916,15 @@ export const queue = (ui: UI, fns: Fns) => {
     const ready = isInstalled(searchPaths(data));
     const { record } = await published(indexFolder(ui.root, data), ready);
     const kind = record.state === "matches" ? "refresh" : record.state === "nothing" ? "build" : "rebuild";
+    const working = (state: SearchState) =>
+      state.is === "installing" || state.is === "starting" || state.is === "building";
     const started = s.approve();
     if (started === "already") fns.say(gray(SEARCH_WORDS.already));
-    if (started === "started") {
-      fns.say(gray(SEARCH_WORDS.started(kind, ready === null)));
+    if (started === "started") fns.say(gray(SEARCH_WORDS.started(kind, ready === null)));
+    // Once what it started, or a build it found running (step 19's review, the user's choice), ends.
+    if (started === "started" || (started === "already" && working(s.state))) {
       const done = (state: SearchState) => {
-        if (state.is === "installing" || state.is === "starting" || state.is === "building") return;
+        if (working(state)) return;
         ui.bus.off("search", done);
         if (state.is === "ready") ui.bus.emit("note", SEARCH_WORDS.ready);
         else if (state.is === "off" && state.reason === SEARCH_WORDS.noUv) ui.bus.emit("note", SEARCH_WORDS.noUv);

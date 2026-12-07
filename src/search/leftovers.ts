@@ -34,6 +34,14 @@ export interface Leftover {
 type Where = "there" | "gone" | "cannot tell";
 const missing = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT";
 
+// The usual mount folders (step 19's review, the user's choice): a drive unplugged on macOS or Linux takes its folder
+// under one away while the mount folder stays, so a missing part directly under one is "cannot tell", never gone.
+// /Volumes (macOS); /media, /media/<user>, /run/media/<user> and /mnt (Linux). A Windows path never names one.
+const MOUNTS = ["/Volumes", "/media", "/mnt"];
+const MOUNTS_BY_USER = ["/media", "/run/media"];
+const mountFolder = (folder: string) =>
+  MOUNTS.includes(folder) || MOUNTS_BY_USER.includes(path.posix.dirname(folder));
+
 // 2b item 37: gone when, walking up from the recorded path, every missing part answers "no such file or folder" and a
 // folder above is found and can be listed. Any other answer on the way (permission refused, a drive or share that does
 // not answer), or no folder above at all, as for a drive that is not there, is "cannot tell".
@@ -51,6 +59,7 @@ async function whereIs(project: string, look: Look): Promise<Where> {
       if (missing(err)) continue;
       return "cannot tell";
     }
+    if (mountFolder(up)) return "cannot tell";
     try {
       await look.readdir(up);
       return "gone";

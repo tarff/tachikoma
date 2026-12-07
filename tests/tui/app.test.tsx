@@ -16539,6 +16539,22 @@ describe("/index in the window", () => {
     expect(w.runs.install).toBe(0);
   });
 
+  // Step 19's review (the user's choice): a build that /index found running, here one the launch's yes started, has
+  // the ready line said when it ends, as one /index started has.
+  it("says the index is ready once a build it found already running ends", async () => {
+    const w = world({ hold: true });
+    const { search, made } = keep(w);
+    const { app, ctx } = await mount([], { search });
+    const service = made();
+    w.publish(indexFolder(ctx.root, w.data));
+    expect(service.approve()).toBe("started"); // as the launch's yes does
+    await soon(() => expect(w.runs.refresh).toBe(1));
+    await type(app, "/index");
+    await shows(app, "This project's index is already being built or refreshed.");
+    w.release();
+    await shows(app, "This project's index is ready; the model can now use SearchCode.");
+  });
+
   it("tries again after an install that failed in this window, which withdrew the tool", async () => {
     const failed = { is: "failed", reason: "exit code: 2" } as const;
     const w = world({ installed: false, install: (n) => (n === 1 ? failed : undefined) });

@@ -115,6 +115,25 @@ describe("listing the indexes whose project is gone", () => {
     expect(await leftovers(s.data, absent)).toEqual([]);
   });
 
+  // Step 19's review (the user's choice): an unplugged drive on macOS or Linux takes its folder under a mount folder
+  // away while the mount folder stays, so a missing part directly under one is "cannot tell", never gone. The paths are
+  // macOS's and Linux's, answered by a look-up that knows only the folders listed, so this runs on any system.
+  it("does not list one on an unplugged drive under a mount folder, but lists one in a deleted tree", async () => {
+    const s = setup();
+    const folders = new Set(["/", "/Volumes", "/media", "/media/ann", "/run", "/run/media", "/run/media/ann", "/mnt",
+      "/home", "/home/ann"]);
+    const look: Look = {
+      lstat: async (p) => (folders.has(p.replaceAll("\\", "/")) ? {} : Promise.reject(failing("ENOENT"))),
+      readdir: async (p) => (folders.has(p.replaceAll("\\", "/")) ? [] : Promise.reject(failing("ENOENT"))),
+    };
+    const unplugged = ["/Volumes/Backup/code/proj", "/media/ann/USB/proj", "/media/USB/proj",
+      "/run/media/ann/USB/proj", "/mnt/usb/proj"];
+    for (const project of unplugged) makeIndex(s.data, project);
+    const deleted = "/home/ann/gone/proj";
+    makeIndex(s.data, deleted);
+    expect(names(await leftovers(s.data, look))).toEqual([deleted]);
+  });
+
   it("does not list a folder without the project-path file, or whose path file is not a plain file", async () => {
     const s = setup();
     const index = makeIndex(s.data, path.join(s.projects, "gone"));
