@@ -9804,6 +9804,23 @@ describe("Session, files that may have changed (release 11 plan, step 15)", () =
     expect(heard.n).toBe(2);
   });
 
+  // The step 15 review's fixes, round 3: an option that throws at once reaches the caller, but the turn is over first,
+  // so the session is not left running and the next turn is accepted.
+  it("does not leave the session running when the option throws at once", async () => {
+    let calls = 0;
+    const filesChanged = () => {
+      calls++;
+      throw new Error("refresh broke");
+    };
+    const lead = new FakeProvider("a", [writing("c1", "a.txt", "one"), reply("Written."), reply("Again.")]);
+    const ctx = await tempContext();
+    const session = new Session({ lead, tools: [writeFileTool], system: "t", ctx, bus: new Bus(), filesChanged });
+    await expect(session.send("write")).rejects.toThrow("refresh broke");
+    expect(calls).toBe(1);
+    await session.send("talk");
+    expect(session.messages.at(-1)!.parts).toEqual([{ type: "text", text: "Again." }]);
+  });
+
   // Q10 (i)(a): a command started counts, by the shell tool, by a skill the model calls, and by a skill the user types,
   // through the same entry the window and -p use (skill.typed); the skill's commands are told through the context
   // cli.tsx builds, here the session's word.
