@@ -213,7 +213,7 @@ const PCI = "/sys/bus/pci/devices";
 const AMD_VENDOR = "0x1002";
 const DISPLAY_CLASS = "0x03";
 
-export interface CardPrograms {
+interface CardPrograms {
   nvidia: Program | null;
   adapters: Program | null;
 }

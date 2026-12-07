@@ -15,7 +15,7 @@ import { ENCODER, indexFolder, lockFolder } from "./paths.js";
 // moment they write, which removing a leftover index takes too (2b item 36), so a save never makes a folder again that
 // is being removed.
 
-export type Encoder = typeof ENCODER;
+type Encoder = typeof ENCODER;
 export type Answer = "yes" | "no";
 
 // A refused try for the lock is tried again every 500 ms, the figure already in the code (src/memory/hub.ts:44; plan

@@ -259,7 +259,7 @@ From the plan:
 - When `SearchCode` appears or goes during a session, the earlier replies of an Anthropic model are sent again
   without their thinking, as already happens when a skill takes tools away.
 
-Chosen by you during steps 16 to 21:
+Chosen by you during steps 16 to 22 and the final review:
 
 - Looking for a graphics card at the launch has no time limit: if `nvidia-smi`, or the PowerShell command that lists
   the display adapters, hangs, the launch waits until Ctrl-C.
@@ -289,3 +289,7 @@ Chosen by you during steps 16 to 21:
 - In CI (step 21): the import check's message says "installed nothing" for any import failure (still a loud
   failure); `sfw.exe` and `uv` are called by their bare names, which only the first CI run proves; the whole job's
   time on GitHub's machine is unmeasured.
+- Some of search's error lines pass on a library's own words, which can include a file path on your computer, such
+  as the model's folder. These are the model failing to load (the lead model sees that line too), a refresh that
+  fails or cannot load the model, an index that cannot be read, and, when search's process crashes, the last line
+  Python wrote. Tachikoma passes that text on unchanged.

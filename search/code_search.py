@@ -1560,7 +1560,7 @@ def _server(searcher):
 
     @server.tool()
     async def search_code(question: str) -> str:
-        """The 10 files of the project that best match the question by meaning, or why there is no answer."""
+        """Up to 10 best-matching files of the project for the question, by meaning, or why there is no answer."""
         return await off_the_loop(searcher.search, question)
 
     @server.tool()

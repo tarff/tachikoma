@@ -13,7 +13,7 @@ import { defineTool, type TextTool } from "./tool.js";
 
 const NAME = "SearchCode";
 
-export interface SearchCodeOptions {
+interface SearchCodeOptions {
   // Search's service; the tool asks it questions only.
   search: Pick<Search, "ask">;
   // Copy mode, where the description says the index shows the project as it was before this session's changes are

@@ -211,7 +211,7 @@ tachi review [<name> [--discard]]                  list the copies kept for revi
 --worker <spec>   the model subagents run on (or set TACHI_WORKER); the lead's model unless set
 --max-tasks <n>   how many subagents run at once (default: 8)
 --status <list>   status line parts, comma-separated:
-                  lead,context,tokens,cost,mode,errors,memory,project,time,tasks,tools
+                  lead,context,tokens,cost,mode,errors,memory,index,project,time,tasks,tools
 --classic         use the terminal's own scrollback, not the full screen (or set TACHI_CLASSIC=1)
 --scroll-speed <n>  lines a wheel notch scrolls in full screen, above 0 and up to 20
                     (default: 3; or set TACHI_SCROLL_SPEED)
@@ -4085,6 +4085,11 @@ sessions](#saved-sessions)), leaves these open:
 - **If removing an index fails partway,** a `<hash>.<letters and digits>.removing` folder can be
   left in the `index` folder, which nothing removes, and `/index` still counts that index in its
   `Removed <n> indexes.` line.
+- **Some of search's error lines pass on a library's own words,** which can include a file path on
+  your computer, such as the model's folder. These are the model failing to load (the lead model
+  sees that line too), a refresh that fails or cannot load the model, an index that cannot be read,
+  and, when search's process crashes, the last line Python wrote. Tachikoma passes that text on
+  unchanged.
 
 ### Skills' limits
 

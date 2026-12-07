@@ -119,7 +119,7 @@ export interface Outcome {
   is: "removed" | "in use" | "back" | "cannot tell";
 }
 
-export interface RemoveOptions {
+interface RemoveOptions {
   data?: string;
   look?: Look;
   // How a lock is taken: tryLock (src/memory/oslock.ts); a test gives one that acts as it takes.

@@ -21,7 +21,7 @@ import { SHIPPED } from "./shipped.js";
 
 // Why there is no answer, and whether Tachikoma itself ended the call: a stop, a cancel, or a process that was
 // closing, which happens only when Tachikoma has closed its input.
-export type NoAnswer = { is: "no answer"; ours: boolean; reason: string };
+type NoAnswer = { is: "no answer"; ours: boolean; reason: string };
 // The process could not be started, the first time or again after it ended: search is off (the design, "The process
 // dies mid-session"), and no call starts it again.
 export type Off = { is: "off"; again: boolean; reason: string };

@@ -36,7 +36,7 @@ const DOWNLOADS = (name: string) =>
 // after step 8), and TMPDIR, which Python's tempfile looks at before them on every system.
 // It and uvEnv take any object holding the folders they read, so search's folders serve as memory's do (release 11
 // plan, step 7).
-export type OwnFolders = Pick<
+type OwnFolders = Pick<
   MemoryPaths,
   "home" | "appData" | "localAppData" | "xdgData" | "xdgState" | "xdgCache" | "xdgConfig" | "tmp"
 >;
