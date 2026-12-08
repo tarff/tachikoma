@@ -56,6 +56,8 @@ list (see "Prices").
   what is reported").
 - **`-p` stopped by a limit:** an exit code of its own (option chosen: "A code of its own").
 - **The status line:** inside the parts it has (option chosen: "Inside the parts it has").
+- **What the model is told:** its limits, what is used and left, and a pacing hint, on each request
+  while a limit is set (option chosen: "Show it, plus a pacing hint"; see section 1).
 
 ## 1. The limits and how they are set
 
@@ -95,6 +97,20 @@ Each turns the warning colour at 80% used, and the error colour once its limit r
 a display choice, not a measured figure: it was offered as part of the option and the user chose
 it.
 With no limits set the status line does not change.
+
+**The model sees its limits too** (added 2026-12-09, after the design was approved; option chosen:
+"Show it, plus a pacing hint"). The user asked for the design to be checked against Anthropic's
+"Unhobbling agent harnesses" (claude.dev, Lance Martin, 2026-12-08), which found that "Claude can't
+plan around a limit it can't see, and a limit that's too small stops the work early", and advises:
+"Show Claude the real time and token limits it should plan around", "Say whether to finish quickly
+or use the resources available", and "keep hard limits as backstops". As first designed, the model
+learnt of a limit only when something was refused. Now, when any limit is set, each model request
+carries one short line with what is used and what is left of each limit set, and a pacing hint to
+use the time available rather than rush. It goes beside the newest tool result or the user's
+message, never in the system prompt, whose figures would change on every request and so undo the
+prompt cache. The exact words are the user's to approve in the build plan. With no limits set the
+model is told nothing new. The limits stay hard backstops: what the model is told changes nothing
+about when work is stopped.
 
 ## 2. What draws on the limits
 
@@ -260,6 +276,9 @@ The main design's budget tests, less the parts that belong to 12b and 12c:
 - the dollar limit's refusals, at launch and at each switch;
 - exit code 3 and the `--json` event;
 - the status line's text and colours;
+- the model's line on its limits: present on each request while a limit is set, with the figures
+  as they stand, beside the newest tool result or user message and never in the system prompt;
+  absent with no limits;
 - OpenRouter's reported cost, zero included, as the charge (if the check finds one).
 
 The user's terminal checklist at the end, as for every release.
