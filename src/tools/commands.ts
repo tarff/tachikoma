@@ -46,6 +46,7 @@ export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolea
       if (ctx.signal?.aborted) throw new Error("Cancelled");
       // A window's background command has no time limit; under -p its timeout is its limit (design, "What the model gets").
       const t = tasks.adopt(ctx.executor.start(command, ctx.root), { command, ...(opts.headless && timeout !== undefined ? { limit: timeout } : {}) });
+      ctx.mayHaveChanged?.(); // a command started may write anything (release 11 plan, step 15; Q10 (i)(a))
       ctx.running?.();
       return `Started ${t.id} in the background.`;
     },
@@ -57,6 +58,7 @@ export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolea
     if (ctx.signal?.aborted) throw new Error("Cancelled");
     const started = Date.now();
     const run = ctx.executor.start(command, ctx.root);
+    ctx.mayHaveChanged?.(); // as a background start's
     const way = await firstOf(run, ms, ctx.signal);
     // A stop's end is awaited, as exec awaited it: the box's comes once its kill has run there, and an Esc that cannot
     // reach the box rejects with the sandbox's failure, not Cancelled (release 7 plan, choice 87).

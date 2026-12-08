@@ -7,6 +7,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Mode } from "../../src/core/permissions.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
+import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
+import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import type { Changing, ToolContext } from "../../src/tools/tool.js";
 import { editFileTool, programEnvironment, readFileTool, inData, inSettings, resolveIn, sameIgnoringCase, writeFileTool } from "../../src/tools/files.js";
 import { fakeWorkspace, shortName, tempContext, tempDir } from "../helpers.js";
@@ -833,5 +835,86 @@ describe("protected writes", () => {
     const planted = path.join(ctx.root, ".GIT", "hooks", "x");
     await expect(writeFileTool.run({ path: ".GIT/hooks/x", content: "x" }, ctx)).rejects.toThrow(notAllowed(planted, ".GIT"));
     expect(readdirSync(ctx.root)).toEqual([]);
+  });
+});
+
+// Release 11 plan, step 15 (Q10 (i)): write_file and edit_file say a write was made inside the project, once each,
+// after the write, so the lead's turn counts as one that may have changed files. Whether the path is inside comes from
+// the workspace's own resolve, not from comparing host paths, so a write in the sandbox's live mode, where the root is
+// the box's /work and the write lands in the real project, counts too. A write outside the project, approved or not, a
+// refused one and a failed one say nothing.
+describe("the file tools' word that files may have changed", () => {
+  const counting = () => {
+    const heard = { n: 0 };
+    return { heard, mayHaveChanged: () => void heard.n++ };
+  };
+
+  it("is given once by each write inside the project, after the write, and never by a read", async () => {
+    const root = path.resolve("/made/up/project");
+    const a = path.join(root, "a.txt");
+    const { workspace, files } = fakeWorkspace(root, { [a]: "one\ntwo\n" });
+    const { heard, mayHaveChanged } = counting();
+    const writeText = async (abs: string, text: string) => {
+      expect(heard.n).toBe(0); // not yet: only once the write was made
+      return workspace.writeText(abs, text);
+    };
+    const ctx = { ...(await tempContext("never")), root, workspace: { ...workspace, writeText }, mayHaveChanged };
+    await readFileTool.run({ path: "a.txt" }, ctx);
+    expect(heard.n).toBe(0);
+    await writeFileTool.run({ path: "b.txt", content: "new" }, { ...ctx, workspace });
+    expect(heard.n).toBe(1);
+    await editFileTool.run({ path: "a.txt", old_text: "two", new_text: "three" }, { ...ctx, workspace });
+    expect(heard.n).toBe(2);
+    expect(files[a]).toBe("one\nthree\n");
+  });
+
+  it("is not given by a write outside the project the user approved, through the real tool and a real gate",
+    async () => {
+    const ctx = await tempContext("ask", [true, true]);
+    const away = tempDir("tachi-away-");
+    const far = path.join(away, "far.txt");
+    await writeFile(far, "one\n");
+    const { heard, mayHaveChanged } = counting();
+    expect(await writeFileTool.run({ path: path.join(away, "new.txt"), content: "x" }, { ...ctx, mayHaveChanged }))
+      .toBe(`Wrote 1 characters to ${path.join(away, "new.txt")}`);
+    expect(await editFileTool.run({ path: far, old_text: "one", new_text: "two" }, { ...ctx, mayHaveChanged }))
+      .toBe(`Edited ${far}`);
+    expect(ctx.asked).toEqual([`write ${path.join(away, "new.txt")}`, `edit ${far}`]);
+    expect([heard.n, await readFile(far, "utf8")]).toEqual([0, "two\n"]);
+  });
+
+  it("is not given by a refused write, nor by one that failed", async () => {
+    const root = path.resolve("/made/up/project");
+    const a = path.join(root, "a.txt");
+    const { workspace } = fakeWorkspace(root, { [a]: "one\n" });
+    const { heard, mayHaveChanged } = counting();
+    const refused = { ...(await tempContext("ask", [false, false])), root, workspace, mayHaveChanged };
+    await expect(writeFileTool.run({ path: "a.txt", content: "x" }, refused)).rejects.toThrow("The user declined");
+    const editing = { path: "a.txt", old_text: "one", new_text: "two" };
+    await expect(editFileTool.run(editing, refused)).rejects.toThrow("The user declined");
+    const failing = { ...workspace, writeText: async () => Promise.reject(new Error("disk full")) };
+    const failed = { ...(await tempContext("never")), root, workspace: failing, mayHaveChanged };
+    await expect(writeFileTool.run({ path: "a.txt", content: "x" }, failed)).rejects.toThrow("disk full");
+    await expect(editFileTool.run(editing, failed)).rejects.toThrow("disk full");
+    await expect(editFileTool.run({ ...editing, old_text: "nine" }, failed)).rejects.toThrow("old_text was not found");
+    expect(heard.n).toBe(0);
+  });
+
+  // The box's workspace with the host's Node in Docker's place (as tests/core/restore.test.ts's stand-in): its root, a
+  // host folder here, plays /work, the project itself in live mode.
+  it("is given by a write in the sandbox's live mode, through the box's workspace", async () => {
+    const standIn: DockerRun = async (args, o = {}) => {
+      if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
+      if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
+      return launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], o);
+    };
+    const ctx = await tempContext("never");
+    const workspace = new BoxWorkspace("box1", standIn, ctx.root);
+    await writeFile(path.join(ctx.root, "a.txt"), "one\n");
+    const { heard, mayHaveChanged } = counting();
+    const live = { ...ctx, workspace, mayHaveChanged };
+    await writeFileTool.run({ path: "b.txt", content: "new" }, live);
+    await editFileTool.run({ path: "a.txt", old_text: "one", new_text: "two" }, live);
+    expect([heard.n, await readFile(path.join(ctx.root, "b.txt"), "utf8")]).toEqual([2, "new"]);
   });
 });

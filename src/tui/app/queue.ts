@@ -22,8 +22,14 @@ import { type MemoryState, NO_UV } from "../../memory/memory.js";
 import { LESSONS } from "../../memory/paths.js";
 import { LONGEST_ENTRY } from "../../memory/saver.js";
 import { canonicalName, switchFields, type SwitchSource } from "../../providers/switching.js";
-import { dropIfNothing } from "../../sandbox/copies.js";
+import { appliedSomething, dropIfNothing } from "../../sandbox/copies.js";
 import { copyLock } from "../../sandbox/snapshot.js";
+import { isInstalled } from "../../search/install.js";
+import { leftovers, removeLeftovers } from "../../search/leftovers.js";
+import { searchPaths } from "../../search/paths.js";
+import { published } from "../../search/published.js";
+import type { SearchState } from "../../search/search.js";
+import { SEARCH_WORDS } from "../../search/words.js";
 import { SETTINGS, shownFile } from "../../settings.js";
 import { draftAfterCommand, draftAfterOffer, type Drafted, NOTHING_TO_DRAFT } from "../../skills/draft.js";
 import { type Offer, offerQuestion } from "../../skills/offer.js";
@@ -230,6 +236,16 @@ export const queue = (ui: UI, fns: Fns) => {
           if (!words.length) return await memoryShown();
           if (words.length === 1 && words[0]!.toLowerCase() === "setup") return await memorySetup();
           return fns.say({ text: MEMORY_WORDS.usage, color: "error" });
+        } finally {
+          ui.working.current = false;
+        }
+      }
+      // Search by meaning (release 11 plan, step 19): /index, which may wait on what is published and on its question,
+      // so what is typed meanwhile waits in the queue, as during /memory setup.
+      if (command === "/index") {
+        ui.working.current = true;
+        try {
+          return await index(words);
         } finally {
           ui.working.current = false;
         }
@@ -885,6 +901,55 @@ export const queue = (ui: UI, fns: Fns) => {
     fns.say(gray(MEMORY_WORDS.settingUpNow));
     m.setUp();
   };
+  // /index (release 11 plan, step 19; the design, "What the user sees" and "Where the index lives"), in search's
+  // words (words.ts): records a yes for the installed encoder, installs if needed and builds, or refreshes a matching
+  // index as session start does (the user's Q8); after a saved no, a failed install or a model that could not be
+  // loaded too. Its first line names what starts, from what is published and installed as it is typed; once the index
+  // is ready it says so, and the session offers SearchCode from its next request (step 15). A missing uv, which the
+  // service says without an error row, it says. Then the indexes whose project folder is gone are listed and, on the
+  // window's own yes, removed (leftovers.ts), each one kept said with its reason.
+  const index = async (words: string[]) => {
+    if (words.length) return fns.say({ text: SEARCH_WORDS.usage, color: "error" });
+    const s = ui.searchService;
+    const data = ui.searchData;
+    if (!s || data === undefined || s.state.is === "switched off") return fns.say(gray(SEARCH_WORDS.switchedOff));
+    const ready = isInstalled(searchPaths(data));
+    // The service's own index folder, named as the session started (the user's choice after the CI failures).
+    const { record } = await published(s.index, ready);
+    const kind = record.state === "matches" ? "refresh" : record.state === "nothing" ? "build" : "rebuild";
+    const working = (state: SearchState) =>
+      state.is === "installing" || state.is === "starting" || state.is === "building";
+    const started = s.approve();
+    if (started === "already") fns.say(gray(SEARCH_WORDS.already));
+    if (started === "started") fns.say(gray(SEARCH_WORDS.started(kind, ready === null)));
+    // Once what it started, or a build it found running (step 19's review, the user's choice), ends.
+    if (started === "started" || (started === "already" && working(s.state))) {
+      const done = (state: SearchState) => {
+        if (working(state)) return;
+        ui.bus.off("search", done);
+        if (state.is === "ready") ui.bus.emit("note", SEARCH_WORDS.ready);
+        else if (state.is === "off" && state.reason === SEARCH_WORDS.noUv) ui.bus.emit("note", SEARCH_WORDS.noUv);
+      };
+      ui.bus.on("search", done);
+    }
+    if (started === "closed") return;
+    const gone = await leftovers(data);
+    if (!gone.length) return;
+    fns.say(...[SEARCH_WORDS.goneHeading, ...gone.map((l) => visible(l.project, { tabs: true }))].map(gray));
+    // The window's question puts its own after it.
+    const question = SEARCH_WORDS.removeGone(gone.length).replace(/\?$/, "");
+    if (!(await (ui.asking.current?.(question, undefined, undefined, true) ?? false))) return;
+    const outcomes = await removeLeftovers(gone, { data });
+    const removed = outcomes.filter((o) => o.is === "removed").length;
+    const kept = outcomes.flatMap(({ leftover, is }) => {
+      const project = visible(leftover.project, { tabs: true });
+      if (is === "in use") return [SEARCH_WORDS.keptInUse(project)];
+      if (is === "cannot tell") return [SEARCH_WORDS.keptUnsure(project)]; // the user's answer to step 19's Q3
+      return is === "back" ? [SEARCH_WORDS.keptBack(project)] : [];
+    });
+    const lines = [...(removed ? [SEARCH_WORDS.removed(removed)] : []), ...kept];
+    if (lines.length) fns.say(...lines.map(gray));
+  };
   // /lesson <text>: stored as record_lesson stores it (step 23), in the lessons' room under its label, a repeat of a
   // lesson already held not added and a text over MemPalace's longest entry refused, in the tool's lines. Not while
   // memory is not on, saying why; a request the palace did not answer, refused or failed says so in the tool's words.
@@ -921,9 +986,11 @@ export const queue = (ui: UI, fns: Fns) => {
   // handed back, to print once Ink has ended (release 7 plan, Task 21). From the first step the App's own keys, pastes
   // and mouse are off (phase.ts, review), and nothing more starts. A view printed out comes back first, so the review
   // can draw. A copy with nothing to review is removed instead, its line printed (choice 121; copies.ts, dropIfNothing).
-  // Then, in every mode, SessionEnd fires (endSession, below) before Ink ends (release 8b plan, Task 10), and then
-  // long-term memory closes, its lesson requests cancelled, the saver's last chance given and the hub left (8d plan,
-  // step 27; Q16); a failure there ends nothing more.
+  // Then, in every mode, SessionEnd fires (endSession, below) before Ink ends (release 8b plan, Task 10). Then, in copy
+  // mode after a review that applied something, search's index is refreshed and waited for (refreshed, below; release
+  // 11 plan, step 17). Then long-term memory closes, its lesson requests cancelled, the saver's last chance given and
+  // the hub left (8d plan, step 27; Q16); a failure there ends nothing more. Then search closes, its process stopped
+  // (the design, "Quitting"), in every mode.
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;
@@ -932,10 +999,34 @@ export const queue = (ui: UI, fns: Fns) => {
     ui.tasks.close(); // commands too, unrecorded, so a resume reports them (background commands plan, choice 29, the user's)
     ui.rerender((n) => n + 1);
     const c = ui.copy;
-    void (c ? review(c) : Promise.resolve())
-      .then(endSession)
+    void (c ? review(c) : Promise.resolve(false))
+      .then(async (applied) => {
+        await endSession();
+        if (applied) await refreshed();
+      })
       .then(() => ui.closeMemory?.().catch(() => {}))
+      .then(() => ui.searchService?.close().catch(() => {}))
       .finally(() => ui.exit());
+  };
+  // Copy mode's refresh as the user leaves (release 11 plan, step 17; 2b items 16 and 38): the index follows the real
+  // folder, so after a review that applied something to it search is asked for a refresh, after the session's end, so
+  // it sees what SessionEnd's hooks wrote, and the window waits for it (Search, settle), saying so with the review gone
+  // from the screen. Ctrl-C, the one key read then, cuts the wait (keyRouting.ts, onInput; the user's Q9 (i)); a
+  // refresh that waits for another window's build lock is not waited for (Q9 (ii)). Whether it waits is read from
+  // settle() itself, done at once when it has nothing to wait for, as at the end of -p (cli.tsx). During this window's
+  // own build nothing is asked or waited for: the close stops it, as before, and it indexes the change when it next
+  // runs (the step 17 review, the user's choice).
+  const refreshed = async () => {
+    const s = ui.searchService;
+    if (!s || s.buildRunning()) return;
+    s.refresh();
+    ui.refreshWait.current = new AbortController();
+    const settling = s.settle(ui.refreshWait.current.signal);
+    if ((await Promise.race([settling, Promise.resolve("waiting")])) !== "waiting") return;
+    ui.leavingLine.current = SEARCH_WORDS.exitWait;
+    ui.setReviewing(null);
+    ui.rerender((n) => n + 1);
+    await settling;
   };
   // SessionEnd as the user leaves, once copy mode's review is done: the screen stays as it is meanwhile, its keys off
   // (phase.ts, review), and its hooks have 1.5 s, or a hook's own longer timeout up to 60 s (hooks.ts). Its lines are said
@@ -964,12 +1055,13 @@ export const queue = (ui: UI, fns: Fns) => {
     // (handover.tsx).
     else await new Promise((resolve) => setTimeout(resolve, 0));
   };
-  // Copy mode's part of leaving (leave, above). Its failures are its own lines, so it never rejects.
+  // Copy mode's part of leaving (leave, above), true when the review applied something (copies.ts, appliedSomething;
+  // release 11 plan, step 17, part A). Its failures are its own lines, so it never rejects.
   const review = (c: NonNullable<UI["copy"]>) =>
     (async () => {
       await fns.comeBack();
       if (!(await c.stop())) return c.ended([NOT_GONE, kept(c.copy.session)]);
-      await withLock(copyLock(c.copy.folder), async () => {
+      return withLock(copyLock(c.copy.folder), async () => {
         // Nothing to review: no review, and the copy is removed (choice 121), before git's settings are read, as they
         // only matter to a review.
         const read = await dropIfNothing(c.copy, (line) => {
@@ -987,8 +1079,11 @@ export const queue = (ui: UI, fns: Fns) => {
         }
         const end = await new Promise<ReviewEnd>((onEnd) => ui.setReviewing({ protection, onEnd, read }));
         c.ended(end.lines);
+        return appliedSomething(end.outcomes);
       });
-    })().catch((err) => c.ended([visible(errorText(err)), kept(c.copy.session)]));
+    })()
+      .catch((err) => c.ended([visible(errorText(err)), kept(c.copy.session)]))
+      .then((applied) => applied === true);
   // /clear, /resume and /branch are refused while a subagent or a background command runs, so no answer or ending can
   // arrive in the wrong session (release 8a design, "Resuming"; background commands design, confirmed); during a turn
   // they wait in the queue, as every command does. Null when none runs.

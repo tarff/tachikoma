@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { MemoryState } from "../memory/memory.js";
+import type { SearchState } from "../search/search.js";
 import type { Offer } from "../skills/offer.js";
 import type { TodoItem } from "../tools/todo.js";
 import type { Message, Usage } from "./types.js";
@@ -10,9 +11,10 @@ export interface ErrorEvent {
   // conversation too long for the model could not be shortened, or was still too long once it was (Task 12); "hook": a
   // hook failed, which stops nothing (release 8b plan, choice 22); "mcp": an MCP server failed or stopped, or the project's
   // answers could not be read, which fails no -p run (release 8c plan, choice 26); "memory": long-term memory went off
-  // or is failing, one row per change of state, which fails no -p run (8d plan, Q15)
+  // or is failing, one row per change of state, which fails no -p run (8d plan, Q15); "search": search by meaning went
+  // off, or a refresh of its index failed, one row each, handled in -p as memory's (release 11 plan, 2b item 19)
   kind: "tool" | "provider" | "refusal" | "max_tokens" | "fallback" | "judge" | "saving" | "shortening" | "hook" |
-    "mcp" | "memory";
+    "mcp" | "memory" | "search";
   attempted: string;
   message: string;
   lead: string;
@@ -50,6 +52,8 @@ export interface Events {
   "mcp-note": [line: string];
   // Long-term memory's state, at each change (8d plan, step 21).
   memory: [MemoryState];
+  // Search by meaning's state, at each change (release 11 plan, step 13).
+  search: [SearchState];
   // An offer of a skill, for the window to ask once it is free (release 10 plan, step 22b).
   offer: [Offer];
 }

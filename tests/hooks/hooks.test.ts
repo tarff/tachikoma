@@ -785,6 +785,46 @@ describe("Hooks", { timeout: 15_000 }, () => {
   });
 });
 
+// Release 11 plan, step 15 (Q10 (iii)(a)): a hook's command may write files, so each one started is told, with its
+// event, from the one place hooks' commands are started; an mcp_tool hook starts no command and tells nothing, and a
+// subagent's Hooks tell nothing, as a subagent never counts (the step 15 review's fix).
+describe("Hooks' word that a hook's command was started", { timeout: 15_000 }, () => {
+  it("tells each command hook started with its event, sync and async, and no mcp_tool hook nor a subagent's",
+    async () => {
+    const p = await place();
+    const mcp: Hook = {
+      event: "PreToolUse", matcher: { all: true }, command: "", mcp: { server: "memory", tool: "search", input: {} },
+      async: false, where: '"PreToolUse"',
+    };
+    const end = p.hook("end", { event: "SessionEnd" });
+    const { hooks } = setup(p, [p.hook("pre"), p.hook("later", { async: true }), mcp, end]);
+    const heard: Event[] = [];
+    hooks.onCommand((event) => void heard.push(event));
+    await hooks.fire("PreToolUse", {});
+    await vi.waitFor(() => expect(p.inputs("later")).toHaveLength(1));
+    expect(heard).toEqual(["PreToolUse", "PreToolUse"]);
+    await hooks.fire("SessionEnd", { reason: "other" }, { match: "other" });
+    expect(heard).toEqual(["PreToolUse", "PreToolUse", "SessionEnd"]);
+    const sub = hooks.for({ id: "t1" }, new Bus());
+    await sub.fire("SessionEnd", { reason: "other" }, { match: "other" });
+    expect(p.inputs("end")).toHaveLength(2); // the subagent's ran, and told nothing
+    expect(heard).toEqual(["PreToolUse", "PreToolUse", "SessionEnd"]);
+    expect(p.inputs("pre")).toHaveLength(1);
+  });
+
+  it("tells nothing when no hook matches, and runs as before when nobody listens", async () => {
+    const p = await place();
+    const { hooks } = setup(p, [p.hook("pre", { matcher: { names: ["Bash"] } })]);
+    await hooks.fire("PreToolUse", {}, { match: "Read" });
+    const heard: Event[] = [];
+    hooks.onCommand((event) => void heard.push(event));
+    await hooks.fire("PreToolUse", {}, { match: "Read" });
+    expect(heard).toEqual([]);
+    const quiet = setup(p, [p.hook("pre")]).hooks;
+    expect((await quiet.fire("PreToolUse", {})).failures).toEqual([]);
+  });
+});
+
 // Release 8c plan, choice 35 (the plan review, finding 4): the answers a form's hooks give, through the real fire. Task 12
 // fires these events; here they are fired as it will, matched on the server's name.
 describe.each(["Elicitation", "ElicitationResult"] as const)("Hooks at %s", { timeout: 15_000 }, (event) => {

@@ -1,4 +1,4 @@
-import { appendFileSync, lstatSync } from "node:fs";
+import { appendFileSync, lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { privateDir, readPrivate } from "../auth/private.js";
 import { dataDir, projectFile } from "../core/datadir.js";
@@ -87,6 +87,34 @@ export function answersFor(root: string, dir: string = dataDir(), warn: (message
       append({ name, reset: true });
       answers.reset(name);
     },
+  };
+}
+
+// The project's real path, as projectFile (src/core/datadir.ts) names the answers' file by it.
+function realPath(root: string): string {
+  try {
+    return realpathSync.native(root);
+  } catch {
+    return path.resolve(root);
+  }
+}
+
+// The project's answers for a launch (choice 24), read once, the first time a project's server needs one. A file that
+// cannot be read throws, then and at every later call. The file is named by the project folder's real path as it is
+// when this is made, at the launch, so a folder written another way (an 8.3 short name, a link) and gone by the time a
+// server first needs its answers still finds them (the user's choice after the release 11 CI failures).
+export function answersOnce(root: string, dir: string = dataDir(), warn: (message: string) => void = () => {}): () => Answers {
+  const real = realPath(root);
+  let answers: Answers | undefined;
+  let unread: { err: unknown } | undefined;
+  return () => {
+    if (unread) throw unread.err;
+    try {
+      return (answers ??= answersFor(real, dir, warn));
+    } catch (err) {
+      unread = { err };
+      throw err;
+    }
   };
 }
 

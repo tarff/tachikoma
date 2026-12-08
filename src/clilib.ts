@@ -207,6 +207,7 @@ export function resolve(flags: Flags, env: NodeJS.ProcessEnv, settings: Settings
     memory: flags["no-memory"] || settings.memory === false
       ? ("off" as const)
       : typeof settings.memory === "object" ? settings.memory : ("own" as const),
+    search: settings.search !== false, // release 11 plan, step 16: on unless the file says false
   };
 }
 
@@ -1196,9 +1197,11 @@ export class WindowSessions {
 
   // `place`: the launch's, as the store marks it (placeOf), where /resume and /branch clear the leftovers of a session
   // they open with an interrupted restore, as the launch clears its own (release 9 plan, step 18: the user's answer).
+  // `start.tools`: the tools offered at the moment a session is opened, which search changes during the window
+  // (release 11 plan, step 16; 2b item 39).
   constructor(
     readonly dir: string,
-    readonly start: { project: string; version: string; tools: ToolSpec[] },
+    readonly start: { project: string; version: string; tools: () => ToolSpec[] },
     readonly prompt: { setup: Setup; full: string },
     open?: Opened,
     readonly place?: string,
@@ -1218,7 +1221,9 @@ export class WindowSessions {
   // /clear's session: a new one under a fresh id, as the launch starts one, its start line recording the fresh prompt's
   // date and setup, or the window's setup when the session found none (system prompt plan, Task 8).
   fresh(lead: string, fresh: { system: string; date: string; setup?: Setup }): Opened {
-    const begin = { id: randomUUID(), ...this.start, lead, print: false, system: fresh.system };
+    const { project, version } = this.start;
+    const begin = { id: randomUUID(), project, version, tools: this.start.tools(), lead, print: false,
+      system: fresh.system };
     return newSaved(this.dir, { ...begin, date: fresh.date, setup: fresh.setup ?? this.prompt.setup });
   }
 
@@ -1227,13 +1232,15 @@ export class WindowSessions {
   // it.
   resume(id: string, lead: (saved: string) => string): Opened | { problem: string } {
     const s = openSaved(this.dir, id, { fork: false });
-    return "problem" in s ? s : resumed(s, { tools: this.start.tools, lead: lead(s.read.lead), prompt: this.prompt, interactive: true });
+    if ("problem" in s) return s;
+    return resumed(s, { tools: this.start.tools(), lead: lead(s.read.lead), prompt: this.prompt, interactive: true });
   }
 
   // /branch's copy of the session open now, named, its lock taken before it is written, as --fork-session's is.
   branch(id: string, lead: string, name: string): Opened | { problem: string } {
     const s = openSaved(this.dir, id, { fork: true });
-    return "problem" in s ? s : resumed(s, { tools: this.start.tools, lead, name, prompt: this.prompt, interactive: true });
+    if ("problem" in s) return s;
+    return resumed(s, { tools: this.start.tools(), lead, name, prompt: this.prompt, interactive: true });
   }
 
   // A rewind's two reads of the session's file, `t` the session's own transcript (release 9 plan, step 5), writing

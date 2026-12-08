@@ -21,7 +21,7 @@ import { mergeServers, type ServerConfig } from "../../src/mcp/config.js";
 import { Servers } from "../../src/mcp/servers.js";
 import { approveOf, mcpTools } from "../../src/mcp/tools.js";
 import { type Ask, type Mode, type Owner, PermissionGate } from "../../src/core/permissions.js";
-import { system32 } from "../../src/exec/env.js";
+import { onPath, system32 } from "../../src/exec/env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "../../src/exec/executor.js";
 import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
@@ -42,6 +42,7 @@ import { readTranscript, sessionPaths, Transcript } from "../../src/core/transcr
 import type { CompletionRequest, Message, Provider, Setup, Turn } from "../../src/core/types.js";
 import type { TodoItem } from "../../src/tools/todo.js";
 import { connect, type Palace } from "../../src/memory/client.js";
+import { tryLock } from "../../src/memory/oslock.js";
 import { type MemoryState, NO_UV } from "../../src/memory/memory.js";
 import { LESSONS } from "../../src/memory/paths.js";
 import { Saver } from "../../src/memory/saver.js";
@@ -71,6 +72,13 @@ import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState } from "../../src/sandbox/executor.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
+import { answerFor, saveAnswer } from "../../src/search/asked.js";
+import { envPython, type Installed, isInstalled, type Ready } from "../../src/search/install.js";
+import { ENCODER, indexFolder, searchPaths } from "../../src/search/paths.js";
+import type { Asked, Refreshed, StatusRead } from "../../src/search/process.js";
+import { Search, type SearchState } from "../../src/search/search.js";
+import { SEARCH_WORDS } from "../../src/search/words.js";
+import { searchCodeTool } from "../../src/tools/searchCode.js";
 import { type Loaded, readSettings, type Settings, settingsDir, shownFile } from "../../src/settings.js";
 import { App, type AppProps } from "../../src/tui/App.js";
 import { Bindings, type Context, DEFAULTS, tableOf } from "../../src/tui/bindings.js";
@@ -132,6 +140,31 @@ async function until(app: ReturnType<typeof render>, text: string) {
   expect(app.lastFrame()).toContain(text);
 }
 
+// Whether the screen says `text`, each of its lines on rows of the screen's in order with nothing between them, however
+// the test screen's 100 columns wrap it. A line naming a file in the mount's folder is as long as this machine's Temp
+// folder's path, so it may be broken at a space, or inside the path when the path is longer than a row, and go on on the
+// next row, indented as the screen indents it (the user's choice after the release 11 CI failures). The screen's rows
+// are read without colour, their blanks at the end, the question box's sides and, in full screen, the scroll bar's
+// column. `rows`: its lines are whole rows of the screen's, each from the row's start to its end, as `from` gives them.
+function onScreen(app: ReturnType<typeof render>, text: string, full = false, rows = false): boolean {
+  const shown = stripVTControlCharacters(app.lastFrame() ?? "").split("\n")
+    .map((r) => (full ? r.slice(0, 99) : r).trimEnd().replace(/^│ /, "").replace(/ *│$/, ""));
+  const wrap = String.raw`\n *`;
+  const line = (l: string) => {
+    const lead = /^ */.exec(l)![0];
+    const parts = [...l.slice(lead.length)].map((c) => (c === " " ? `(?: |${wrap})` : c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    return lead + parts.join(`(?:${wrap})?`);
+  };
+  const lines = text.split("\n").map(line).join(String.raw`\n`);
+  return new RegExp(rows ? String.raw`(?:^|\n)${lines}(?=\n|$)` : lines).test(shown.join("\n"));
+}
+
+// Wait until the screen says `text`, however it wraps (onScreen).
+async function untilOnScreen(app: ReturnType<typeof render>, text: string, full = false) {
+  for (let i = 0; i < 40 && !onScreen(app, text, full); i++) await tick();
+  expect(onScreen(app, text, full), `${text}\n\nnot on the screen:\n${app.lastFrame()}`).toBe(true);
+}
+
 // Wait until `check` holds.
 async function waitFor(check: () => boolean) {
   for (let i = 0; i < 40 && !check(); i++) await tick();
@@ -177,7 +210,7 @@ const OFF: Setup = { sandbox: "off", git: "none" };
 const unsaved = () =>
   new WindowSessions(
     path.join(unsavedTop, "data", "sessions"),
-    { project: "", version: "test", tools: [] },
+    { project: "", version: "test", tools: () => [] },
     { setup: OFF, full: "" },
   );
 
@@ -249,6 +282,13 @@ async function mount(
     // The editor's start for a draft's edit (release 10 plan, step 25): one that fails when not given, so no test
     // starts a real editor.
     editorRun?: AppProps["editorRun"];
+    closeMemory?: AppProps["closeMemory"]; // memory's closing as the window is left; none when not given
+    // Search's refresh, settle and close as the window is left (release 11 plan, step 17); none when not given.
+    searchService?: AppProps["searchService"];
+    // Search by meaning as cli.tsx gives it (release 11 plan, steps 16 and 19): the service, made on the mount's bus
+    // for its project folder, with Tachikoma's data folder; SearchCode registered with the session, offered as the
+    // service says. None when not given.
+    search?: (bus: Bus, root: string) => { service: Search; data: string };
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -303,7 +343,8 @@ async function mount(
   const opened = opts.save ? newSaved(sessions, { id: randomUUID(), ...begin }) : undefined;
   // The launch's place "off", as cli.tsx gives it with no sandbox, where an opened session's leftovers are cleared
   // (release 9 plan, step 18: the user's answer).
-  const windowSessions = new WindowSessions(sessions, start, { setup: OFF, full: opts.prompt ?? "t" }, opened, "off");
+  const offered = { ...start, tools: () => start.tools };
+  const windowSessions = new WindowSessions(sessions, offered, { setup: OFF, full: opts.prompt ?? "t" }, opened, "off");
   const mcp = opts.mcp && { project: [], ...opts.mcp(bus) };
   if (mcp) onTestFinished(() => mcp.servers.stopAll());
   if (mcp && hooks) mcp.servers.forms.useHooks(hooks); // as cli.tsx gives the servers' forms the hooks (release 8c plan, Task 12)
@@ -335,9 +376,14 @@ async function mount(
     takeAway: (names) => session.takeAway(names),
     note: (line) => bus.emit("note", line),
   });
+  const searching = opts.search?.(bus, ctx.root);
   const session = new Session({
     lead,
-    tools: skill && opts.skills?.listed ? [...tools, skill] : tools, // the skill tool among them, as cli.tsx has it
+    tools: [
+      ...(skill && opts.skills?.listed ? [...tools, skill] : tools), // the skill tool among them, as cli.tsx has it
+      ...(searching ? [searchCodeTool({ search: searching.service, copy: false })] : []),
+    ],
+    ...(searching ? { offeredNow: (name: string) => name !== "SearchCode" || searching.service.offered() } : {}),
     system: "t",
     // The instruction files read again (release 8a plan, choice 3), and those they put in (release 8e plan, step 15).
     systemNow: async () => ({ system: "t, read again", files: opts.instructions ?? [] }),
@@ -433,6 +479,9 @@ async function mount(
       hooks={hooks}
       {...(mcp ? { mcp } : {})}
       memory={opts.memory}
+      closeMemory={opts.closeMemory}
+      searchService={searching?.service ?? opts.searchService}
+      searchData={searching?.data}
       skills={typing}
       editorRun={opts.editorRun ?? (async () => Promise.reject(new Error("no editor in this test")))}
     />
@@ -582,7 +631,7 @@ describe("App", () => {
   it("asks before a write and goes ahead on y", async () => {
     const { app, ctx } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")]);
     await type(app, "make a file");
-    await until(app, `Allow write ${path.join(ctx.root, "a.txt")}? [y/n]`);
+    await untilOnScreen(app, `Allow write ${path.join(ctx.root, "a.txt")}? [y/n]`);
     app.stdin.write("y");
     await until(app, "written");
   });
@@ -591,7 +640,7 @@ describe("App", () => {
     const { app, ctx } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")]);
     await type(app, "make a file");
     const target = path.join(ctx.root, "a.txt");
-    await until(app, `Allow write ${target}? [y/n]`);
+    await untilOnScreen(app, `Allow write ${target}? [y/n]`);
     app.stdin.write("\u0003");
     await until(app, "  ⎿ You cancelled this.");
     await gone(app, "Esc to stop");
@@ -617,7 +666,7 @@ describe("App", () => {
     const { app, ctx } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")]);
     await type(app, "make a file");
     const target = path.join(ctx.root, "a.txt");
-    await until(app, `Allow write ${target}? [y/n]`);
+    await untilOnScreen(app, `Allow write ${target}? [y/n]`);
     // Two key events before the screen redraws; one chunk "yn" would arrive as a single input.
     app.stdin.write("y");
     app.stdin.write("n");
@@ -1104,7 +1153,7 @@ describe("App", () => {
     mkdirSync(dir);
     const { app } = await mount([reply("still here")], { errorFile: dir });
     await type(app, "/errors");
-    await until(app, `${dir} is not a plain file, so it was not used`);
+    await untilOnScreen(app, `${dir} is not a plain file, so it was not used`);
     await type(app, "hi");
     await until(app, "still here");
   });
@@ -1221,12 +1270,14 @@ describe("App", () => {
       const frame = app.lastFrame()!;
       const line = "\u001b[90mAuto mode paused after 3 refusals; approving this resumes it.";
       expect(frame).toContain(line);
-      expect(frame.indexOf(line)).toBeLessThan(frame.indexOf(`\u001b[33mAllow write ${path.join(folder, "d.txt")}?`));
+      // The one question, in yellow, below the grey line; the file it names wraps as the Temp folder's path is long.
+      expect(frame.indexOf(line)).toBeLessThan(frame.indexOf("\u001b[33mAllow write"));
+      expect(onScreen(app, `Allow write ${path.join(folder, "d.txt")}?`, full)).toBe(true);
       await press(app, "y");
       await until(app, "carried on");
       expect(existsSync(path.join(folder, "d.txt"))).toBe(true);
       expect(existsSync(path.join(folder, "e.txt"))).toBe(true);
-      expect(app.lastFrame()).toContain(`write ${path.join(folder, "d.txt")}: You allowed this.`); // after its preview (choice 66)
+      expect(onScreen(app, `write ${path.join(folder, "d.txt")}: You allowed this.`, full)).toBe(true); // after its preview (choice 66)
       expect(judge.seen).toHaveLength(4);
     });
   });
@@ -1489,7 +1540,7 @@ describe("App's keys for stopping and exiting", () => {
     const { app, ctx } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("carried on")]);
     await type(app, "make a file");
     const target = path.join(ctx.root, "a.txt");
-    await until(app, `Allow write ${target}? [y/n] · Esc to decline`);
+    await untilOnScreen(app, `Allow write ${target}? [y/n] · Esc to decline`);
     await press(app, "\u001b");
     await until(app, "carried on");
     expect(app.lastFrame()).toContain("  ⎿ You declined this."); // under the call after its preview (TUI design pass, Task 8)
@@ -1819,7 +1870,7 @@ describe("App's queue", () => {
     await until(app, "Esc to stop");
     await press(app, "two", "\r");
     release();
-    await until(app, `Allow write ${path.join(ctx.root, "a.txt")}?`);
+    await untilOnScreen(app, `Allow write ${path.join(ctx.root, "a.txt")}?`);
     await press(app, "\u0003");
     await gone(app, "Esc to stop");
     expect(app.lastFrame()).toContain(`› two\n${RULE}\n? for shortcuts`);
@@ -2732,7 +2783,7 @@ describe("App's answers", () => {
     const { app, ctx } = await mount([], { lead, full });
     await type(app, "make a file");
     const target = path.join(ctx.root, "a.txt");
-    await until(app, `Allow write ${target}?`);
+    await untilOnScreen(app, `Allow write ${target}?`, full);
     await press(app, "n");
     await until(app, "carried on");
     const r = from(app, full, "● write_file a.txt");
@@ -4099,7 +4150,7 @@ describe("App's one path per edit", () => {
     mkdirSync(path.dirname(file));
     writeFileSync(file, "one\n");
     await type(app, "edit it");
-    await until(app, `Allow edit ${file}?`);
+    await untilOnScreen(app, `Allow edit ${file}?`, full);
     await press(app, "y");
     await until(app, "edited");
     expect(from(app, full, "● edit_file src/save.ts").slice(0, 9)).toEqual([
@@ -4113,7 +4164,7 @@ describe("App's one path per edit", () => {
       "",
       "● edited",
     ]);
-    expect(app.lastFrame()).not.toContain(file);
+    expect(onScreen(app, file, full)).toBe(false);
     expect(readFileSync(file, "utf8")).toBe("uno\n");
   });
 
@@ -4123,10 +4174,11 @@ describe("App's one path per edit", () => {
     writeFileSync(file, "one\n");
     const { app } = await mount([callTool("c1", "edit_file", { path: file, old_text: "one", new_text: "uno" }), reply("edited")], { full });
     await type(app, "edit it");
-    await until(app, `Allow edit ${file}?`);
+    await untilOnScreen(app, `Allow edit ${file}?`, full);
     await press(app, "y");
     await until(app, "edited");
-    expect(from(app, full, `● edit_file ${file}`).slice(0, 7)).toEqual([
+    // Whole rows, as `from` gives them; the file's path is the Temp folder's, so they may wrap (onScreen).
+    expect(onScreen(app, [
       `● edit_file ${file}`,
       "",
       `┌ edit ${file} (2 lines)`,
@@ -4134,7 +4186,7 @@ describe("App's one path per edit", () => {
       "+ uno",
       "  ⎿ You allowed this.",
       "  ⎿ ok",
-    ]);
+    ].join("\n"), full, true)).toBe(true);
   });
 
   // A subagent's call row is not in the conversation, so its answer names what it answers: the file as its heading does.
@@ -4142,17 +4194,17 @@ describe("App's one path per edit", () => {
     const { app, ask, ctx } = await mount([], { full });
     const inside = path.join(ctx.root, "src", "save.ts");
     const first = ask(`edit ${inside}`, "- one\n+ uno", asker("t2 (x)").owner);
-    await until(app, `Allow t2 (x) to edit ${inside}?`);
+    await untilOnScreen(app, `Allow t2 (x) to edit ${inside}?`, full);
     await press(app, "y");
     expect(await first).toBe(true);
     expect(from(app, full, "┌ edit src/save.ts (2 lines)").slice(0, 4)).toEqual(["┌ edit src/save.ts (2 lines)", "- one", "+ uno", "t2 (x) to edit src/save.ts: You allowed this."]);
-    expect(app.lastFrame()).not.toContain(inside);
+    expect(onScreen(app, inside, full)).toBe(false);
     const outside = path.join(path.dirname(ctx.root), "elsewhere.ts");
     const second = ask(`edit ${outside}`, "- one\n+ uno", asker("t3 (y)").owner);
-    await until(app, `Allow t3 (y) to edit ${outside}?`);
+    await untilOnScreen(app, `Allow t3 (y) to edit ${outside}?`, full);
     await press(app, "y");
     expect(await second).toBe(true);
-    expect(from(app, full, `┌ edit ${outside} (2 lines)`).slice(0, 4)).toEqual([`┌ edit ${outside} (2 lines)`, "- one", "+ uno", `t3 (y) to edit ${outside}: You allowed this.`]);
+    expect(onScreen(app, [`┌ edit ${outside} (2 lines)`, "- one", "+ uno", `t3 (y) to edit ${outside}: You allowed this.`].join("\n"), full, true)).toBe(true);
   });
 
   // A path with one of files.ts's three notes after it (resolveIn) is named in full, as the question names it. The lines
@@ -4177,7 +4229,7 @@ describe("App's one path per edit", () => {
     const { app, ask, ctx } = await mount([], { full });
     const file = path.join(ctx.root, "notes (1)");
     const answer = ask(`edit ${file}`, "- one\n+ uno", asker("t2 (x)").owner);
-    await until(app, `Allow t2 (x) to edit ${file}?`);
+    await untilOnScreen(app, `Allow t2 (x) to edit ${file}?`, full);
     await press(app, "y");
     expect(await answer).toBe(true);
     expect(from(app, full, "┌ edit notes (1) (2 lines)").slice(0, 4)).toEqual(["┌ edit notes (1) (2 lines)", "- one", "+ uno", "t2 (x) to edit notes (1): You allowed this."]);
@@ -4194,11 +4246,11 @@ describe("App's one path per edit", () => {
     writeFileSync(file, "one\n");
     turns.push(callTool("c1", "edit_file", { path: form === "absolute" ? file : form, old_text: "one", new_text: "uno" }), reply("edited"));
     await type(app, "edit it");
-    await until(app, `Allow edit ${file}?`);
+    await untilOnScreen(app, `Allow edit ${file}?`, full);
     await press(app, "y");
     await until(app, "edited");
     expect(from(app, full, "● edit_file src/save.ts").slice(0, 7)).toEqual(["● edit_file src/save.ts", "", "┌ edit src/save.ts (2 lines)", "- one", "+ uno", "  ⎿ You allowed this.", "  ⎿ ok"]);
-    expect(app.lastFrame()).not.toContain(file);
+    expect(onScreen(app, file, full)).toBe(false);
   });
 
   it.each([true, false])("names a write typed as an absolute path in the project relative on its row and heading (full screen: %s)", async (full) => {
@@ -4207,11 +4259,11 @@ describe("App's one path per edit", () => {
     const file = path.join(ctx.root, "new.ts");
     turns.push(callTool("c1", "write_file", { path: file, content: "x" }), reply("written"));
     await type(app, "write it");
-    await until(app, `Allow write ${file}?`);
+    await untilOnScreen(app, `Allow write ${file}?`, full);
     await press(app, "y");
     await until(app, "written");
     expect(from(app, full, "● write_file new.ts").slice(0, 6)).toEqual(["● write_file new.ts", "", "┌ write new.ts (1 line)", "x", "  ⎿ You allowed this.", "  ⎿ ok"]);
-    expect(app.lastFrame()).not.toContain(file);
+    expect(onScreen(app, file, full)).toBe(false);
   });
 
   // Only an edit's and a write's rows: a read's row, here one of its own as it failed, names the path as typed.
@@ -4269,7 +4321,7 @@ describe("App's one path per edit", () => {
     await until(app, "tried");
     expect(from(app, full, "● write_file .").slice(0, 5)).toEqual(["● write_file .", "", "┌ write . (1 line)", "x", "  ⎿ You allowed this."]);
     const answer = ask(`write ${ctx.root}`, "x", asker("t2 (x)").owner);
-    await until(app, `Allow t2 (x) to write ${ctx.root}?`);
+    await untilOnScreen(app, `Allow t2 (x) to write ${ctx.root}?`, full);
     await press(app, "y");
     expect(await answer).toBe(true);
     expect(rows(app, full)).toContain("t2 (x) to write .: You allowed this.");
@@ -4283,10 +4335,10 @@ describe("App's one path per edit", () => {
     const { app, ctx } = await mount([callTool("c1", "write_file", { path: name, content: "x" }), reply("written")], { full });
     const escaped = path.join(ctx.root, "evil\\u202etxt.exe");
     await type(app, "write it");
-    await until(app, `Allow write ${escaped}?`);
+    await untilOnScreen(app, `Allow write ${escaped}?`, full);
     await press(app, "y");
     await until(app, "written");
-    expect(from(app, full, "● write_file evil\\u202etxt.exe").slice(0, 5)).toEqual(["● write_file evil\\u202etxt.exe", "", `┌ write ${escaped} (1 line)`, "x", "  ⎿ You allowed this."]);
+    expect(onScreen(app, ["● write_file evil\\u202etxt.exe", "", `┌ write ${escaped} (1 line)`, "x", "  ⎿ You allowed this."].join("\n"), full, true)).toBe(true);
     expect(app.lastFrame()).not.toContain("evil/u202e");
   });
 
@@ -4533,7 +4585,7 @@ describe("App's keys for the modes, the model list and the last turn", () => {
     await press(app, "\u001b[Z");
     expect(app.lastFrame()).toContain("mode is now ask");
     judge.answer('{"allow": true}');
-    await until(app, `Allow write ${target}?`);
+    await untilOnScreen(app, `Allow write ${target}?`);
     await press(app, "n");
     await until(app, "carried on");
     expect(existsSync(target)).toBe(false);
@@ -6941,7 +6993,11 @@ async function onTerminal(
       bus={bus}
       stats={new Stats(bus)}
       mode="ask"
-      saved={opened ? new WindowSessions(sessions, start, { setup: OFF, full: "t" }, opened) : unsaved()}
+      saved={
+        opened
+          ? new WindowSessions(sessions, { ...start, tools: () => start.tools }, { setup: OFF, full: "t" }, opened)
+          : unsaved()
+      }
       onMode={() => {}}
       onRules={() => {}}
       project="proj"
@@ -9507,6 +9563,27 @@ describe("App's live settings", () => {
     expect(await edit({ superpowers: false }, { superpowers: true })).toContain(line);
   });
 
+  // Release 11 plan, step 16: search is read at the launch only, so a live edit says so, with SEARCH_WORDS.nextLaunch,
+  // and changes nothing in the session; no entry means on, so going between it and true says nothing.
+  it("says an edit to search waits for the next launch, and nothing between no entry and true", async () => {
+    const line = '"search" changes in settings.json take effect at the next launch';
+    const a = await watching([], {});
+    const before = JSON.stringify([a.session.messages, a.session.system]);
+    a.write({ search: false });
+    await sees(a.app, line);
+    expect(flat(a.app)).not.toContain("is not a setting");
+    expect(JSON.stringify([a.session.messages, a.session.system])).toBe(before);
+    const edit = async (from: Settings, to: Settings) => {
+      const b = await watching([], from);
+      b.write({ ...to, theme: "dark" });
+      await sees(b.app, '"theme" changes in settings.json');
+      return flat(b.app);
+    };
+    expect(await edit({}, { search: true })).not.toContain(line);
+    expect(await edit({ search: true }, {})).not.toContain(line);
+    expect(await edit({ search: false }, {})).toContain(line);
+  });
+
   // Release 8a plan, choice 26: "autoCompactWindow" is LIVE, set as /autocompact sets it; a bad one keeps the last good.
   it("sets the /autocompact size from a live autoCompactWindow, off when removed, and says a bad one", async () => {
     const { app, session, write } = await watching([], {});
@@ -9634,7 +9711,7 @@ describe("App's live settings", () => {
     onTestFinished(() => stream.mockRestore());
     const { app, ctx, write } = await watching([], { effort: "high" }, { lead: new AnthropicProvider("claude-test", "high") });
     await type(app, "make a file");
-    await until(app, `Allow write ${path.join(ctx.root, "a.txt")}? [y/n]`);
+    await untilOnScreen(app, `Allow write ${path.join(ctx.root, "a.txt")}? [y/n]`);
     write({ effort: "low" });
     await sees(app, `effort is now low ${FROM}`);
     app.stdin.write("y");
@@ -11215,6 +11292,202 @@ describe("App's leave() in copy mode", () => {
     expect(w.ended).toEqual([]);
     expect(existsSync(path.join(w.folder, "manifest.json"))).toBe(true);
     expect(existsSync(path.join(w.folder, "work", "a.txt"))).toBe(true);
+  });
+
+  // Release 11 plan, step 17: the index follows the real folder, so after a review that applied something (a change
+  // applied, or a conflict merged) the window asks search for a refresh once the session has ended, its SessionEnd
+  // hooks having run, and waits for it, the review gone and the waiting line shown, Ctrl-C cutting the wait; then
+  // memory is closed, then search. With nothing applied it neither asks nor waits. The session's end, memory's close
+  // and search are stand-ins that record what is asked of them, in order; with `hold`, a refresh runs until the test
+  // ends it; with `building`, this window's own build is running.
+  function searchStandIn(order: string[], hold = false, building = false) {
+    let running: Promise<void> | undefined;
+    let end!: () => void;
+    const service: NonNullable<AppProps["searchService"]> = {
+      refresh: () => {
+        order.push("refresh");
+        if (hold) running = new Promise((resolve) => (end = resolve));
+      },
+      settle: (signal) => {
+        order.push("settle");
+        return new Promise<void>((resolve) => {
+          if (!running || signal?.aborted) return resolve();
+          void running.then(resolve);
+          signal?.addEventListener("abort", () => (order.push("cut"), resolve()), { once: true });
+        });
+      },
+      close: async () => void order.push("search closed"),
+      buildRunning: () => building,
+      approve: () => "started", // /index's (step 19), never typed here
+      index: "", // what /index reads, never typed here
+      state: { is: "ready" }, // the status line's index part shows nothing (step 18)
+    };
+    return { service, end: () => end() };
+  }
+  async function leaving(w: ReturnType<typeof copyWorld> | undefined, order: string[], hold = false, building = false) {
+    const s = searchStandIn(order, hold, building);
+    const closeMemory = async () => void order.push("memory closed");
+    const m = await mount([], { ...(w ? { copy: w.copy } : {}), closeMemory, searchService: s.service });
+    const end = m.session.end.bind(m.session);
+    m.session.end = async (...a) => {
+      await end(...a);
+      order.push("session ended");
+    };
+    return { ...m, s };
+  }
+  // Another file of the project: the snapshot's text, the box's, and the user's own since, when given.
+  function another(w: ReturnType<typeof copyWorld>, rel: string, box: string, user?: string) {
+    const root = w.copy.copy.manifest.root;
+    for (const where of [root, path.join(w.folder, "base")]) writeFileSync(path.join(where, rel), "made-up text\n");
+    writeFileSync(path.join(w.folder, "work", rel), box);
+    const st = statSync(path.join(w.folder, "work", rel));
+    const sha256 = createHash("sha256").update("made-up text\n").digest("hex");
+    w.copy.copy.manifest.entries[rel] = { type: "file", sha256, exec: false, size: st.size, mtimeMs: st.mtimeMs };
+    if (user !== undefined) writeFileSync(path.join(root, rel), user);
+  }
+  const AFTER = ["session ended", "memory closed", "search closed"];
+  const FINISHED = "any other key closes";
+
+  it("refreshes after an apply once the session has ended, waiting, the review gone and the line shown", async () => {
+    const w = copyWorld();
+    const order: string[] = [];
+    const { app, s } = await leaving(w, order, true);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 1 file.");
+    await press(app, "a");
+    await until(app, FINISHED);
+    expect(order).toEqual([]);
+    await press(app, "x");
+    await until(app, SEARCH_WORDS.exitWait);
+    expect(app.lastFrame()).not.toContain("1 applied");
+    expect(app.lastFrame()).not.toContain(FINISHED);
+    expect(order).toEqual(["session ended", "refresh", "settle"]);
+    expect(readFileSync(path.join(w.copy.copy.manifest.root, "a.txt"), "utf8")).toBe("the box's text\n");
+    await press(app, "x"); // a key does not end the wait
+    expect(order).toEqual(["session ended", "refresh", "settle"]);
+    s.end();
+    await waitFor(() => order.length === 5);
+    expect(order).toEqual(["session ended", "refresh", "settle", "memory closed", "search closed"]);
+    await expectExited(app);
+  });
+
+  it("cuts the wait for the refresh on Ctrl-C, and exits", async () => {
+    const w = copyWorld();
+    const order: string[] = [];
+    const { app } = await leaving(w, order, true);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 1 file.");
+    await press(app, "a");
+    await until(app, FINISHED);
+    await press(app, "x");
+    await until(app, SEARCH_WORDS.exitWait);
+    await press(app, "\u0003");
+    await waitFor(() => order.length === 6);
+    expect(order).toEqual(["session ended", "refresh", "settle", "cut", "memory closed", "search closed"]);
+    await expectExited(app);
+  });
+
+  it("refreshes after a review that merged a conflict", async (t) => {
+    if (!onPath("git")) t.skip("no git on PATH");
+    // git's settings files are the test's own, empty, so the user's are never read.
+    const cfg = path.join(tempDir("tachi-leave-git-"), "empty.gitconfig");
+    writeFileSync(cfg, "");
+    vi.stubEnv("GIT_CONFIG_GLOBAL", cfg);
+    vi.stubEnv("GIT_CONFIG_SYSTEM", cfg);
+    const w = copyWorld();
+    writeFileSync(path.join(w.copy.copy.manifest.root, "a.txt"), "the user's text\n");
+    const order: string[] = [];
+    const { app } = await leaving(w, order);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 1 file.");
+    await press(app, "a");
+    await until(app, "a.txt changed in your folder since the copy was made.");
+    await press(app, "m");
+    await until(app, FINISHED);
+    expect(app.lastFrame()).toContain("1 merged with conflicts in a.txt.tachikoma-merge");
+    await press(app, "x");
+    await waitFor(() => order.length === 5);
+    expect(order).toEqual(["session ended", "refresh", "settle", "memory closed", "search closed"]);
+  });
+
+  it("refreshes after a review that applied one change and was then stopped at a conflict's question", async () => {
+    const w = copyWorld();
+    another(w, "b.txt", "b, the box's\n", "b, the user's\n");
+    const order: string[] = [];
+    const { app } = await leaving(w, order);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 2 files.");
+    await press(app, "a");
+    await until(app, "b.txt changed in your folder since the copy was made.");
+    await press(app, "\u0003");
+    await until(app, FINISHED);
+    expect(app.lastFrame()).toContain("1 applied, 0 skipped, 1 left in the copy");
+    await press(app, "x");
+    await waitFor(() => order.length === 5);
+    expect(order).toEqual(["session ended", "refresh", "settle", "memory closed", "search closed"]);
+  });
+
+  // The box's edit to a.txt, made during the session, is the change each of these leaves unapplied.
+  it.each([
+    ["left for later", ["l"]],
+    ["discarded", ["d", "y"]],
+    ["whose every change was skipped", [" ", "a", "x"]],
+  ])("neither refreshes nor waits after a review %s", async (_how, keys) => {
+    const w = copyWorld();
+    const order: string[] = [];
+    const { app } = await leaving(w, order);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 1 file.");
+    await press(app, ...keys);
+    await waitFor(() => order.length === 3);
+    expect(order).toEqual(AFTER);
+    expect(app.lastFrame()).not.toContain(SEARCH_WORDS.exitWait);
+    await expectExited(app);
+  });
+
+  // The step 17 review (the user's choice): during this window's own build (a first build or a rebuild) nothing is
+  // waited for; the build is stopped as the window closes search, as before, and indexes the change when it next runs.
+  it("neither refreshes nor waits after an apply during this window's own build, and closes search", async () => {
+    const w = copyWorld();
+    const order: string[] = [];
+    const { app } = await leaving(w, order, false, true);
+    await type(app, "/exit");
+    w.gone(true);
+    await until(app, "Review the copy's changes: 1 file.");
+    await press(app, "a");
+    await until(app, FINISHED);
+    await press(app, "x");
+    await waitFor(() => order.length === 3);
+    expect(order).toEqual(AFTER);
+    expect(app.lastFrame()).not.toContain(SEARCH_WORDS.exitWait);
+    expect(readFileSync(path.join(w.copy.copy.manifest.root, "a.txt"), "utf8")).toBe("the box's text\n");
+    await expectExited(app);
+  });
+
+  it("closes search after memory when there was no review", async () => {
+    const w = copyWorld();
+    const order: string[] = [];
+    const { app } = await leaving(w, order);
+    await type(app, "/exit");
+    w.gone(false); // Docker still lists the box: no review
+    await waitFor(() => order.length === 3);
+    expect(order).toEqual(AFTER);
+    await expectExited(app);
+  });
+
+  it("exits without waiting outside copy mode while a refresh runs, closing search after memory", async () => {
+    const order: string[] = [];
+    const { app, s } = await leaving(undefined, order, true);
+    s.service.refresh(); // as after a turn that edited files
+    await type(app, "/exit");
+    await waitFor(() => order.length === 4);
+    expect(order).toEqual(["refresh", ...AFTER]);
+    await expectExited(app);
   });
 });
 
@@ -13048,6 +13321,40 @@ describe("App's /rewind code choices", () => {
       expect(readFileSync(file, "utf8")).toBe("by hand");
     });
   });
+
+  // Release 11 plan, step 15 (Q10 (ii)): a Restore code that put at least one file back tells the session files may
+  // have changed, once, as Tachikoma itself changed them; one that put none back, was declined or was refused tells
+  // nothing.
+  it.each([["Restore code", 2], ["Restore code and conversation", 0]] as const)(
+    "says files may have changed once %s put a file back", async (_, at) => {
+      const { app, session } = await edited({}, "a0", [reply("Again.")]);
+      const told = vi.spyOn(session, "filesMayHaveChanged");
+      await open(app, 1);
+      await choose(app, at);
+      await waitFor(() => shows(app, at === 2 ? R.putBack(1, 1) : R.rewoundBoth(1, 1)));
+      expect(told.mock.calls).toEqual([[]]);
+    });
+
+  it("says nothing of files changed when Restore code put none back, was declined or was refused", async () => {
+    const { app, session, file } = await edited({}, "a0");
+    const told = vi.spyOn(session, "filesMayHaveChanged");
+    writeFileSync(file, "by hand");
+    await open(app, 1);
+    await choose(app, 2);
+    await waitFor(() => shows(app, asked(["a.txt"])));
+    await press(app, "n");
+    await waitFor(() => !shows(app, asked(["a.txt"])));
+    rmSync(file);
+    mkdirSync(file); // a folder where the file was: not a plain file
+    await open(app, 1);
+    await choose(app, 2);
+    await waitFor(() => shows(app, R.notPutBack("a.txt", R.reasons.notPlain)));
+    vi.spyOn(session, "restoreCode").mockResolvedValue({ kind: "refused", refusal: { why: "gaps" } });
+    await open(app, 1);
+    await choose(app, 2);
+    await waitFor(() => shows(app, R.gaps));
+    expect(told).not.toHaveBeenCalled();
+  });
 });
 
 // Release 8a plan, Task 8: /export writes the conversation as text to a file, from the project folder, never over one
@@ -13084,7 +13391,7 @@ describe("App's /export", () => {
       const file = path.join(ctx.root, "talk.txt");
       writeFileSync(file, "mine");
       await type(app, "/export talk.txt");
-      await until(app, "already exists");
+      await untilOnScreen(app, "already exists");
       said(app, `${file} already exists; nothing was written.`, true);
       expect(readFileSync(file, "utf8")).toBe("mine");
     });
@@ -13099,7 +13406,7 @@ describe("App's /export", () => {
       const { app, ctx } = await talk();
       writeFileSync(path.join(ctx.root, "notes"), "a file, not a folder");
       await type(app, "/export notes/talk.txt");
-      await until(app, "could not be written");
+      await untilOnScreen(app, "could not be written");
       const why = process.platform === "win32" ? "ENOENT: no such file or directory" : "ENOTDIR: not a directory";
       said(app, `${path.join(ctx.root, "notes", "talk.txt")} could not be written (${why}).`, true);
       expect(bare(stripVTControlCharacters(app.lastFrame()!))).not.toContain(bare(`open '${path.join(ctx.root, "notes")}`));
@@ -13126,7 +13433,7 @@ describe("App's /export", () => {
       symlinkSync(target, link, "junction");
       onTestFinished(() => unlinkSync(link));
       await type(app, "/export planted.txt");
-      await until(app, "already exists");
+      await untilOnScreen(app, "already exists");
       said(app, `${link} already exists; nothing was written.`, true);
       expect(existsSync(target)).toBe(false);
     });
@@ -16011,7 +16318,7 @@ describe("long-term memory in the window", () => {
 
   it("names /memory and /lesson <text> in the unknown command's list", async () => {
     const { app } = await memoryOf(undefined, "/nope");
-    await shows(app, "/mcp, /memory, /lesson <text>, /new-skill [words], /errors, /screen");
+    await shows(app, "/mcp, /memory, /lesson <text>, /index, /new-skill [words], /errors, /screen"); // /index: step 19
   });
 
   // As -p prints it (the user's choice at step 27): the line names memory itself.
@@ -16040,6 +16347,379 @@ describe("long-term memory in the window", () => {
     const off = await mount([], { memory: settings });
     await tick();
     expect(off.app.lastFrame()).not.toContain("memory");
+  });
+});
+
+// Release 11 plan, step 18: search by meaning in the window: its progress on the status line while a build or refresh
+// encodes pieces, redrawn from the service's `search` events, and its failures' rows, each its line alone as memory's.
+// The service is a stand-in whose state a test changes as the service's events would.
+describe("search by meaning in the window", () => {
+  const soon = (check: () => void) => vi.waitFor(check, { timeout: 5_000 });
+  const flat = (app: ReturnType<typeof render>) => app.lastFrame()!.replaceAll(/ *\n */g, " "); // a long line wraps
+
+  it("shows the index's progress on the status line while a build runs, and nothing otherwise", async () => {
+    const service: NonNullable<AppProps["searchService"]> & { state: SearchState } = {
+      state: { is: "starting" },
+      refresh: () => {},
+      settle: async () => {},
+      close: async () => {},
+      buildRunning: () => false,
+      approve: () => "started", // /index's (step 19), never typed here
+      index: "", // what /index reads, never typed here
+    };
+    const change = (bus: Bus, to: SearchState) => {
+      service.state = to;
+      bus.emit("search", to);
+    };
+    const { app, bus } = await mount([], { searchService: service, segments: ["index", "mode"] });
+    await tick();
+    expect(app.lastFrame()).not.toContain("index");
+    change(bus, { is: "building", done: 0, total: 11_764 });
+    await soon(() => expect(app.lastFrame()).toContain(" index 0/11,764 | perm ask"));
+    change(bus, { is: "building", done: 3_120, total: 11_764, secondsLeft: 2_400 });
+    await soon(() => expect(app.lastFrame()).toContain(" index 3,120/11,764, about 40 min left | perm ask"));
+    change(bus, { is: "ready" });
+    await soon(() => expect(app.lastFrame()).not.toContain("index"));
+  });
+
+  // As -p prints it (release 11 plan, step 16): the line names search itself.
+  it("draws a search failure's row as its line alone", async () => {
+    const line = SEARCH_WORDS.notStarted("exit code: 1");
+    const { app, bus } = await mount([]);
+    bus.emit("error", { kind: "search", attempted: "search", message: line, lead: "a" });
+    await soon(() => expect(flat(app)).toContain(`✗ ${line}`));
+    expect(flat(app)).not.toContain("search: Search");
+  });
+});
+
+// Release 11 plan, step 19: /index in the window. It records a yes, installs if needed and builds, or refreshes a
+// matching index (the user's Q8), saying it has started and, once the index is ready, that SearchCode can be used,
+// which the next request then offers; then it lists the indexes whose project folder is gone and removes them on the
+// window's own yes. The service is the real one (search.ts) over a data folder the test made, with an installer that
+// lays out a ready install as step 10's leaves it and a process that publishes a version for each refresh and answers
+// each question with one line; nothing installs, starts Python or loads a model.
+describe("/index in the window", () => {
+  const soon = (check: () => void) => vi.waitFor(check, { timeout: 5_000 });
+  const flat = (app: ReturnType<typeof render>) => app.lastFrame()!.replaceAll(/ *\n */g, " "); // a long line wraps
+  const unboxed = (app: ReturnType<typeof render>) => flat(app).replaceAll("│", "").replaceAll(/ +/g, " ");
+  const shows = (app: ReturnType<typeof render>, text: string) => soon(() => expect(unboxed(app)).toContain(text));
+  const FOUND = "src/a.ts:1-9  0.5000";
+
+  // A lead that records the tools each request was sent, and replays its turns.
+  class Seeing implements Provider {
+    readonly id = "fake:a";
+    readonly tools: string[][] = [];
+    constructor(private readonly turns: Turn[]) {}
+    async complete(req: CompletionRequest): Promise<Turn> {
+      this.tools.push(req.tools.map((t) => t.name));
+      const next = this.turns.shift();
+      if (!next) throw new Error("Seeing ran out of turns");
+      return next;
+    }
+  }
+
+  // The data folder, the installer and the process. `install` answers each run of the installer by its number, from
+  // 1; a ready install otherwise. `ask` answers each question by its number; the line FOUND otherwise. `hold`: each
+  // refresh waits until the test lets it go.
+  interface World {
+    installed?: boolean;
+    install?: (n: number) => Installed | undefined;
+    ask?: (n: number) => Asked | undefined;
+    hold?: boolean;
+  }
+  function world(o: World = {}) {
+    const top = realpathSync(tempDir("tachi-app-index-"));
+    const data = path.join(top, "data");
+    const runs = { install: 0, ask: 0, refresh: 0 };
+    const held: (() => void)[] = [];
+    let serial = 0;
+    const ready = (): Ready => {
+      const paths = searchPaths(data);
+      const env = path.join(paths.envParent.cpu, "abc123", "env");
+      const model = path.join(paths.modelParent, "def456");
+      mkdirSync(path.dirname(envPython(env)), { recursive: true });
+      writeFileSync(envPython(env), "a stand-in for the environment's Python\n");
+      mkdirSync(model, { recursive: true });
+      writeFileSync(path.join(model, "config.json"), "{}\n");
+      for (const dir of [paths.home, paths.tmp]) mkdirSync(dir, { recursive: true });
+      const r: Ready = { set: "cpu", revision: ENCODER.revision, env, model, files: { "config.json": 3 },
+        machine: { device: "cpu", bfloat16: false } };
+      writeFileSync(paths.ready, JSON.stringify(r));
+      return r;
+    };
+    // A version as step 3's writer publishes one, CURRENT switched to it.
+    const publish = (index: string): Refreshed => {
+      const version = `gen-20261207T${String(++serial).padStart(12, "0")}Z`;
+      mkdirSync(path.join(index, version), { recursive: true });
+      const record = { encoder: { ...ENCODER, precision: "float32" }, fallback: false };
+      writeFileSync(path.join(index, version, "record.json"), JSON.stringify(record));
+      writeFileSync(path.join(index, version, "done"), "");
+      writeFileSync(path.join(index, "CURRENT"), version);
+      writeFileSync(path.join(index, "PUBLISHED"), "");
+      return { is: "published", version, precision: "float32", device: "cpu", fallback: null, pieces: 1, encoded: 1,
+        skipped: {}, notes: [] };
+    };
+    const status: StatusRead = { is: "status", status: {
+      current: null, record: { state: "matches", precision: "float32" }, searchable: { state: "yes" },
+      "saved work": false, machine: { device: "cpu", bfloat16: false },
+      model: { state: "loaded", device: "cpu", precision: "float32" } } };
+    if (o.installed ?? true) ready();
+    const make = (bus: Bus, root: string) => {
+      const service = new Search({
+        search: true, root, bus, lead: () => "fake:a", building: true, data,
+        process: (p) => ({
+          ask: async () => {
+            runs.ask++;
+            return o.ask?.(runs.ask) ?? { is: "found", text: FOUND };
+          },
+          refresh: async () => {
+            runs.refresh++;
+            if (o.hold) await new Promise<void>((resolve) => held.push(resolve));
+            return publish(p.index);
+          },
+          status: async () => status,
+          stop: async () => {},
+        }),
+        install: async () => {
+          runs.install++;
+          return o.install?.(runs.install) ?? { is: "ready", ready: ready() };
+        },
+      });
+      onTestFinished(() => service.close());
+      return { service, data };
+    };
+    return { data, runs, make, publish, release: () => held.splice(0).forEach((go) => go()) };
+  }
+  // The world's service for mount(), kept for the test, which reads it once mounted.
+  function keep(w: ReturnType<typeof world>) {
+    let service: Search | undefined;
+    const search = (bus: Bus, root: string) => {
+      const made = w.make(bus, root);
+      service = made.service;
+      return made;
+    };
+    return { search, made: () => service! };
+  }
+
+  it("is a command, not a prompt: without search, or with search switched off, it says so", async () => {
+    const off = await mount([]);
+    await type(off.app, "/index");
+    await shows(off.app, 'Search by meaning is switched off: "search": false in settings.json.');
+    expect(off.session.messages).toEqual([]);
+    const w = world();
+    const m = await mount([], {
+      search: (bus, root) => {
+        const service = new Search({ search: false, root, bus, lead: () => "fake:a", building: true, data: w.data });
+        return { service, data: w.data };
+      },
+    });
+    await type(m.app, "/index");
+    await shows(m.app, 'Search by meaning is switched off: "search": false in settings.json.');
+    expect(m.session.messages).toEqual([]);
+    expect(w.runs).toEqual({ install: 0, ask: 0, refresh: 0 });
+  });
+
+  it("says its usage for any words after it, starting nothing", async () => {
+    const w = world();
+    const { app, session } = await mount([], { search: w.make });
+    await type(app, "/index now");
+    await shows(app, "Usage: /index");
+    expect(session.messages).toEqual([]);
+    expect(w.runs).toEqual({ install: 0, ask: 0, refresh: 0 });
+  });
+
+  it("after a saved no, sets up and builds; once ready the next request offers SearchCode, which answers", async () => {
+    const w = world({ installed: false });
+    const lead = new Seeing([reply("first"), callTool("c1", "SearchCode", { question: "where" }), reply("done")]);
+    const { search, made } = keep(w);
+    const { app, session, ctx } = await mount([], { lead, search });
+    const service = made();
+    await saveAnswer(ctx.root, "no", ENCODER, w.data);
+    await service.start();
+    expect(service.state).toEqual({ is: "no index" });
+    await type(app, "hi");
+    await soon(() => expect(lead.tools).toHaveLength(1));
+    expect(lead.tools[0]).not.toContain("SearchCode");
+    await type(app, "/index");
+    await shows(app, "Setting up search, then building this project's index in the background; you can keep working.");
+    await shows(app, "This project's index is ready; the model can now use SearchCode.");
+    expect(answerFor(ctx.root, ENCODER, w.data)).toBe("yes");
+    expect(w.runs.install).toBe(1);
+    await type(app, "find it");
+    await soon(() => expect(lead.tools).toHaveLength(3));
+    expect(lead.tools[1]).toContain("SearchCode");
+    const results = session.messages.flatMap((msg) => msg.parts.flatMap((p) => (p.type === "tool_result" ? [p] : [])));
+    expect(results).toEqual([expect.objectContaining({ output: FOUND, isError: false })]);
+  });
+
+  it("refreshes a matching index, as session start does, and says when it is already running", async () => {
+    const w = world({ hold: true });
+    const { search, made } = keep(w);
+    const { app, ctx } = await mount([], { search });
+    const service = made();
+    w.publish(indexFolder(ctx.root, w.data));
+    await type(app, "/index");
+    await shows(app, "Refreshing this project's index in the background; you can keep working.");
+    await soon(() => expect(w.runs.refresh).toBe(1));
+    await type(app, "/index");
+    await shows(app, "This project's index is already being built or refreshed.");
+    w.release();
+    await shows(app, "This project's index is ready; the model can now use SearchCode.");
+    expect(service.offered()).toBe(true);
+    expect(w.runs.install).toBe(0);
+  });
+
+  // The user's choice after the CI failures (build-ci-fix.md): its first line is read from the session's own index
+  // folder, so a project folder written another way than its real path (the mount's is in Temp, an 8.3 short name
+  // when Temp is written so, as on GitHub's Windows runner) still names the refresh once the folder is gone.
+  it("names the refresh of the session's matching index once the project folder is gone", async () => {
+    const w = world();
+    const { app, ctx } = await mount([], { search: w.make });
+    w.publish(indexFolder(ctx.root, w.data));
+    rmSync(ctx.root, { recursive: true });
+    await type(app, "/index");
+    await shows(app, "Refreshing this project's index in the background; you can keep working.");
+  });
+
+  // Step 19's review (the user's choice): a build that /index found running, here one the launch's yes started, has
+  // the ready line said when it ends, as one /index started has.
+  it("says the index is ready once a build it found already running ends", async () => {
+    const w = world({ hold: true });
+    const { search, made } = keep(w);
+    const { app, ctx } = await mount([], { search });
+    const service = made();
+    w.publish(indexFolder(ctx.root, w.data));
+    expect(service.approve()).toBe("started"); // as the launch's yes does
+    await soon(() => expect(w.runs.refresh).toBe(1));
+    await type(app, "/index");
+    await shows(app, "This project's index is already being built or refreshed.");
+    w.release();
+    await shows(app, "This project's index is ready; the model can now use SearchCode.");
+  });
+
+  it("tries again after an install that failed in this window, which withdrew the tool", async () => {
+    const failed = { is: "failed", reason: "exit code: 2" } as const;
+    const w = world({ installed: false, install: (n) => (n === 1 ? failed : undefined) });
+    const lead = new Seeing([reply("one"), reply("two")]);
+    const { app } = await mount([], { lead, search: w.make });
+    await type(app, "/index");
+    await shows(app, SEARCH_WORDS.setUpFailed("exit code: 2"));
+    await type(app, "hi");
+    await soon(() => expect(lead.tools).toHaveLength(1));
+    expect(lead.tools[0]).not.toContain("SearchCode");
+    await type(app, "/index");
+    await shows(app, "This project's index is ready; the model can now use SearchCode.");
+    expect(w.runs.install).toBe(2);
+    await type(app, "again");
+    await soon(() => expect(lead.tools).toHaveLength(2));
+    expect(lead.tools[1]).toContain("SearchCode");
+  });
+
+  it("runs the installer again after the model could not be loaded", async () => {
+    const w = world({ ask: (n) => (n === 1 ? { is: "could not be loaded", why: "a damaged file" } : undefined) });
+    const lead = new Seeing([callTool("c1", "SearchCode", { question: "where" }), reply("done")]);
+    const { search, made } = keep(w);
+    const { app, ctx } = await mount([], { lead, search });
+    const service = made();
+    w.publish(indexFolder(ctx.root, w.data));
+    await service.start();
+    await service.settle();
+    await type(app, "find it");
+    await shows(app, "Search by meaning is off for this session: the model could not be loaded (a damaged file).");
+    expect(isInstalled(searchPaths(w.data))).toBeNull();
+    await type(app, "/index");
+    await shows(app, SEARCH_WORDS.started("refresh", true));
+    await shows(app, "This project's index is ready; the model can now use SearchCode.");
+    expect(w.runs.install).toBe(1);
+  });
+
+  it("says search needs uv when the install finds none", async () => {
+    const w = world({ installed: false, install: () => ({ is: "no uv" }) });
+    const { app } = await mount([], { search: w.make });
+    await type(app, "/index");
+    await shows(app, SEARCH_WORDS.noUv);
+  });
+
+  // An index left by a project folder that is gone, as a build leaves one, and one of a project that is there.
+  function leftBehind(data: string, top: string) {
+    const gone = path.join(top, "gone project");
+    const index = indexFolder(gone, data);
+    mkdirSync(path.join(index, "gen-1"), { recursive: true });
+    writeFileSync(path.join(index, "project"), gone);
+    writeFileSync(path.join(index, "CURRENT"), "gen-1");
+    return { gone, index };
+  }
+
+  it("lists the indexes whose project folder is gone, and removes them on yes, not on no", async () => {
+    const w = world();
+    const { gone, index } = leftBehind(w.data, path.dirname(w.data));
+    const no = await mount([], { search: w.make });
+    await type(no.app, "/index");
+    await shows(no.app, `These indexes belong to project folders that no longer exist: ${gone}`);
+    await shows(no.app, "Remove this index? [y/n]");
+    await press(no.app, "n");
+    await soon(() => expect(no.app.lastFrame()).not.toContain("[y/n]"));
+    expect(existsSync(path.join(index, "CURRENT"))).toBe(true);
+    expect(no.app.lastFrame()).not.toContain("Removed");
+    const yes = await mount([], { search: w.make });
+    await type(yes.app, "/index");
+    await shows(yes.app, "Remove this index? [y/n]");
+    await press(yes.app, "y");
+    await shows(yes.app, "Removed 1 index.");
+    expect(existsSync(index)).toBe(false);
+    expect(readdirSync(path.join(w.data, "index"))).toHaveLength(2); // the two windows' own projects' indexes
+  });
+
+  it("says which it kept: one a window is using, one whose project folder is back", async () => {
+    const w = world();
+    const top = path.dirname(w.data);
+    const used = leftBehind(w.data, top);
+    const back = { gone: path.join(top, "back project") };
+    const backIndex = indexFolder(back.gone, w.data);
+    mkdirSync(backIndex, { recursive: true });
+    writeFileSync(path.join(backIndex, "project"), back.gone);
+    const locks = path.join(w.data, "index-locks", path.basename(used.index));
+    mkdirSync(locks, { recursive: true });
+    const lock = tryLock(locks, "build")!;
+    onTestFinished(() => lock.release());
+    const { app } = await mount([], { search: w.make });
+    await type(app, "/index");
+    await shows(app, "Remove these 2 indexes? [y/n]");
+    mkdirSync(back.gone);
+    await press(app, "y");
+    await shows(app, `Kept the index of ${used.gone}: a window is using it.`);
+    await shows(app, `Kept the index of ${back.gone}: its project folder is there again.`);
+    expect(unboxed(app)).not.toContain("Removed");
+    expect(existsSync(path.join(used.index, "CURRENT"))).toBe(true);
+    expect(existsSync(path.join(backIndex, "project"))).toBe(true);
+  });
+
+  // The user's answer to step 19's Q3: one that cannot be told about when it looks again, with both locks held, is
+  // kept and said so. The folder above it becomes, before the yes, a junction whose target the test then removes, so
+  // the junction itself is there but cannot be listed; nothing is unplugged and no permission is changed.
+  it("says it kept one that it cannot tell about when it looks again", async () => {
+    const w = world();
+    const top = path.dirname(w.data);
+    const above = path.join(top, "unsure");
+    const gone = path.join(above, "gone project");
+    const index = indexFolder(gone, w.data);
+    mkdirSync(path.join(index, "gen-1"), { recursive: true });
+    writeFileSync(path.join(index, "project"), gone);
+    mkdirSync(above);
+    const { app } = await mount([], { search: w.make });
+    await type(app, "/index");
+    await shows(app, "Remove this index? [y/n]");
+    await rm(above, { recursive: true });
+    const target = path.join(top, "target");
+    mkdirSync(target);
+    symlinkSync(target, above, "junction");
+    onTestFinished(() => rmSync(above, { force: true })); // the junction, as an entry
+    await rm(target, { recursive: true });
+    await press(app, "y");
+    // The path is the Temp folder's and longer, so it may be broken inside (onScreen).
+    await soon(() => expect(onScreen(app, `Kept the index of ${gone}: whether its project folder is there could not be told.`)).toBe(true));
+    expect(unboxed(app)).not.toContain("Removed");
+    expect(existsSync(path.join(index, "project"))).toBe(true);
   });
 });
 
@@ -18460,7 +19140,7 @@ describe("App's offers of a skill", { timeout: 30_000 }, () => {
       await until(app, "done");
       await waitFor(() => lead.offers.length === 1);
       await type(app, "two");
-      await until(app, `Allow write ${path.join(ctx.root, "new.txt")}? [y/n]`);
+      await untilOnScreen(app, `Allow write ${path.join(ctx.root, "new.txt")}? [y/n]`);
       lead.offers[0]!.answer("reading the right file");
       await tick();
       expect(app.lastFrame()).not.toContain("This could be a skill");

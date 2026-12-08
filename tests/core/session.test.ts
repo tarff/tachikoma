@@ -9508,3 +9508,422 @@ describe("Session, using-superpowers at session start", { timeout: 15_000 }, () 
     expect(lead.seen[0]!.at(-1)!.parts).toEqual([text, typedPart("go")]);
   });
 });
+
+// Release 11 plan, step 15 (2b item 12): an own tool that comes and goes within a session, SearchCode. Whether it is
+// offered is asked once as each request is put together, and that one answer sizes the request, is sent, goes in the
+// tools line saved when the tools change, and is what the reply is recorded as made under; a call that arrives is asked
+// again, live, and refused with search's sentence while the tool is withheld, as a tool taken away is refused.
+describe("Session, a tool that comes and goes (release 11 plan, step 15)", () => {
+  const finder = defineTool("SearchCode", "Finds files by meaning", z.object({ question: z.string() }),
+    async () => "src/a.ts:1-9  0.5000");
+  const WITHHELD = "Tool SearchCode is not available right now.";
+  // Each request's tools by name and its messages; a turn given as a function runs when its request is made.
+  class Model implements Provider {
+    readonly tools: string[][] = [];
+    readonly sent: Message[][] = [];
+    constructor(
+      readonly id: string,
+      private readonly turns: (Turn | (() => Turn))[],
+    ) {}
+    async complete(req: CompletionRequest): Promise<Turn> {
+      this.tools.push(req.tools.map((t) => t.name));
+      this.sent.push(req.messages);
+      const next = this.turns.shift();
+      if (!next) throw new Error("the stand-in model ran out of turns");
+      return typeof next === "function" ? next() : next;
+    }
+    // Each reply request `i` sends, by the label of its thinking, or "-" for one sent without it.
+    thinking = (i: number) =>
+      this.sent[i]!.filter((m) => m.role === "assistant")
+        .map((m) => (m.native ? (m.native.content as { thinking: string }[])[0]!.thinking : "-"));
+  }
+  // A turn as Anthropic's adapter gives one back, its thinking in its own content, labelled.
+  const thought = (turn: Turn, label: string): Turn =>
+    ({ ...turn, native: { provider: "anthropic", content: [{ type: "thinking", thinking: label, signature: "s" }] } });
+  const outputs = (m: Message) => m.parts.map((p) => (p.type === "tool_result" ? p.output : ""));
+  // The check, its answer for SearchCode set by the test; every other tool is offered.
+  const check = () => {
+    const state = { on: false, asked: 0 };
+    return { state, offeredNow: (name: string) => (state.asked++, name !== "SearchCode" || state.on) };
+  };
+  // A session over echo and SearchCode, leading with `lead`, given the check and the other options.
+  const sessionOf = async (lead: Provider, more: Partial<ConstructorParameters<typeof Session>[0]>) =>
+    new Session({ lead, tools: [echo, finder], system: "t", ctx: await tempContext(), bus: new Bus(), ...more });
+  // The tools each start and tools line saved, in order.
+  const savedTools = (file: string) =>
+    readFileSync(file, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Line)
+      .flatMap((l) => (l.t === "start" || l.t === "tools" ? [l.tools.map((t) => t.name)] : []));
+  // A saved session's file with its start line, holding the tools offered at the launch (cli.tsx, step 16).
+  const saved = (tools: ToolSpec[]) => {
+    const dir = tempDir("tachi-offered-");
+    const [file, pictures] = [path.join(dir, "s1.jsonl"), path.join(dir, "s1", "pictures")];
+    const transcript = new Transcript(file, pictures);
+    transcript.write({
+      t: "start", v: 1, id: "s1", project: dir, lead: "fake:a", version: "0.8.0", print: false, system: "t", tools,
+    });
+    return { file, pictures, transcript };
+  };
+
+  it("leaves a withheld tool out of the request and refuses a call to it with search's sentence, as a refusal",
+    async () => {
+      const { state, offeredNow } = check();
+      const lead = new Model("fake:a", [callTool("c1", "SearchCode", { question: "where" }), reply("ok")]);
+      const bus = new Bus();
+      const errors = collectErrors(bus);
+      const session = await sessionOf(lead, { bus, offeredNow });
+      await session.send("go");
+      expect(lead.tools).toEqual([["echo"], ["echo"]]);
+      expect(session.messages[2]!.parts)
+        .toEqual([{ type: "tool_result", callId: "c1", output: WITHHELD, isError: true }]);
+      expect(errors).toEqual([]);
+      expect(state.on).toBe(false);
+    });
+
+  it("offers it again on the next request once the check says yes, and runs a call to it", async () => {
+    const { state, offeredNow } = check();
+    const lead = new Model("fake:a", [reply("one"), callTool("c1", "SearchCode", { question: "where" }), reply("two")]);
+    const session = await sessionOf(lead, { offeredNow });
+    await session.send("go");
+    state.on = true;
+    await session.send("again");
+    expect(lead.tools).toEqual([["echo"], ["echo", "SearchCode"], ["echo", "SearchCode"]]);
+    expect(outputs(session.messages[4]!)).toEqual(["src/a.ts:1-9  0.5000"]);
+  });
+
+  it("asks again, live, when a call arrives: a tool withheld since its request was made is refused", async () => {
+    const { state, offeredNow } = check();
+    state.on = true;
+    const withdrawn = () => ((state.on = false), callTool("c1", "SearchCode", { question: "where" }));
+    const lead = new Model("fake:a", [withdrawn, reply("ok")]);
+    const session = await sessionOf(lead, { offeredNow });
+    await session.send("go");
+    expect(lead.tools[0]).toEqual(["echo", "SearchCode"]);
+    expect(outputs(session.messages[2]!)).toEqual([WITHHELD]);
+  });
+
+  // The reply is recorded as made under the tools its request sent, not under the check's answer once it came: so the
+  // next request, under the other set, sends it without its thinking (keepThinking).
+  it("records a reply under its request's answer when the check changes before the reply comes", async () => {
+    const { state, offeredNow } = check();
+    state.on = true;
+    const changed = () => ((state.on = false), thought(callTool("c1", "echo", { text: "x" }), "r1"));
+    const lead = new Model("fake:a", [changed, thought(reply("done"), "r2")]);
+    const session = await sessionOf(lead, { offeredNow });
+    await session.send("go");
+    expect(lead.tools).toEqual([["echo", "SearchCode"], ["echo"]]);
+    expect(lead.thinking(1)).toEqual(["-"]);
+  });
+
+  // As the `skill` tool's list (release 10 plan, step 12): the fit check's exact count, while there is no ratio yet,
+  // the request sent, the tools line saved and the record of the reply all hold the first answer.
+  it("holds the first answer for the size, the tools sent, the tools line and the record when the check changes " +
+    "while the size is counted", async () => {
+    const { state, offeredNow } = check();
+    const counted: string[][] = [];
+    const turns = [thought(callTool("c1", "echo", { text: "x" }), "r1"), thought(reply("done"), "r2")];
+    const lead = Object.assign(new Model("fake:a", turns), {
+      contextWindow: async () => 1_000_000,
+      countTokens: async (req: CompletionRequest) => {
+        counted.push(req.tools.map((t) => t.name));
+        state.on = false;
+        return 1;
+      },
+    });
+    const { file, transcript } = saved([echo.spec]);
+    const session = await sessionOf(lead, { offeredNow, transcript });
+    state.on = true; // offered after the launch, whose start line holds echo alone
+    await session.send("go");
+    expect(counted[0]).toEqual(["echo", "SearchCode"]);
+    expect(lead.tools).toEqual([["echo", "SearchCode"], ["echo"]]);
+    expect(savedTools(file)).toEqual([["echo"], ["echo", "SearchCode"], ["echo"]]);
+    expect(lead.thinking(1)).toEqual(["-"]);
+  });
+
+  it("asks the check once a request, and writes one tools line at each change, none while it holds", async () => {
+    const { state, offeredNow } = check();
+    const lead = new Model("fake:a", [reply("one"), reply("two"), reply("three"), reply("four")]);
+    const { file, transcript } = saved([echo.spec]);
+    const session = await sessionOf(lead, { offeredNow, transcript });
+    state.asked = 0;
+    await session.send("one");
+    expect(state.asked).toBe(2); // once for each of the two tools
+    state.on = true;
+    await session.send("two");
+    await session.send("three");
+    state.on = false;
+    await session.send("four");
+    expect(savedTools(file)).toEqual([["echo"], ["echo", "SearchCode"], ["echo"]]);
+  });
+
+  // Saved across both changes and resumed: each earlier reply goes with or without its thinking as the live session
+  // would send it, by the tools each was made under, read back from the tools lines (Task 6b's quality review's rule).
+  it("sends after a resume what the live session sends, across a withheld, offered and withheld again tool",
+    async () => {
+      const { state, offeredNow } = check();
+      const { file, pictures, transcript } = saved([echo.spec]);
+      const turns = ["one", "two", "three", "four"].map((text, i) => thought(reply(text), `r${i + 1}`));
+      const lead = new Model("fake:a", turns);
+      const live = await sessionOf(lead, { offeredNow, transcript });
+      await live.send("one");
+      state.on = true;
+      await live.send("two");
+      state.on = false;
+      await live.send("three");
+      const r = readTranscript(file, pictures);
+      if ("problem" in r) throw new Error(r.problem);
+      await live.send("four");
+      expect([0, 1, 2, 3].map((i) => lead.thinking(i))).toEqual([[], ["-"], ["-", "-"], ["-", "-", "r3"]]);
+
+      const again = new Model("fake:a", [thought(reply("four"), "r4")]);
+      const resumed = await sessionOf(again, { offeredNow });
+      const { messages } = r.withTools(r.tools, r.system);
+      const { system, prompts, calls, nextPicture, nextTask, tools } = r;
+      resumed.load({ id: "s1", messages, system, prompts, calls, nextPicture, nextTask, tools });
+      await resumed.send("four");
+      expect([again.thinking(0), again.tools[0]]).toEqual([lead.thinking(3), lead.tools[3]]);
+    });
+});
+
+// Release 11 plan, step 15 (Q10): the files option, called once at the end of a lead turn that may have changed files:
+// one in which write_file or edit_file wrote inside the project, the shell tool or a skill started a command, or a
+// hook's command was started; never awaited. Outside a turn, and for SessionEnd's hooks, the word calls it at once. A
+// subagent's session never calls it.
+describe("Session, files that may have changed (release 11 plan, step 15)", () => {
+  const counting = () => {
+    const heard = { n: 0 };
+    return { heard, filesChanged: () => void heard.n++ };
+  };
+  const outputs = (m: Message) => m.parts.map((p) => (p.type === "tool_result" ? p.output : ""));
+  const FILE_TOOLS = [readFileTool, writeFileTool, editFileTool];
+  const writing = (id: string, p: string, content: string) => callTool(id, "write_file", { path: p, content });
+
+  it("calls it once at the end of a turn with one write, and of one with two, with checkpoints off and no path " +
+    "skills", async () => {
+    const { heard, filesChanged } = counting();
+    const edit = callTool("c3", "edit_file", { path: "a.txt", old_text: "one", new_text: "three" });
+    const lead = new FakeProvider("a", [
+      writing("c1", "a.txt", "one"),
+      reply("Written."),
+      { parts: [...writing("c2", "b.txt", "two").parts, ...edit.parts], usage },
+      reply("Both."),
+    ]);
+    const ctx = await tempContext();
+    const session = new Session({ lead, tools: FILE_TOOLS, system: "t", ctx, bus: new Bus(), filesChanged });
+    const send = session.send("write");
+    expect(heard.n).toBe(0);
+    await send;
+    expect(heard.n).toBe(1);
+    await session.send("again");
+    expect([heard.n, readFileSync(path.join(ctx.root, "a.txt"), "utf8")]).toEqual([2, "three"]);
+  });
+
+  it("does not call it for a turn with only reads, a failed write or a refused one", async () => {
+    const { heard, filesChanged } = counting();
+    const ctx = await tempContext("ask", [false]);
+    writeFileSync(path.join(ctx.root, "a.txt"), "one");
+    const lead = new FakeProvider("a", [
+      callTool("c1", "read_file", { path: "a.txt" }),
+      callTool("c2", "edit_file", { path: "a.txt", old_text: "nine", new_text: "two" }),
+      writing("c3", "b.txt", "two"),
+      reply("Nothing."),
+    ]);
+    const session = new Session({ lead, tools: FILE_TOOLS, system: "t", ctx, bus: new Bus(), filesChanged });
+    await session.send("go");
+    expect(outputs(session.messages[4]!)[0]).toContain("old_text was not found");
+    expect(outputs(session.messages[6]!)[0]).toContain("The user declined");
+    expect(heard.n).toBe(0);
+  });
+
+  it("never calls it from a subagent's session", async () => {
+    const { heard, filesChanged } = counting();
+    const lead = new FakeProvider("a", [writing("c1", "a.txt", "one"), reply("Written.")]);
+    const ctx = await tempContext();
+    const session = new Session({
+      lead, tools: [writeFileTool], system: "t", ctx, bus: new Bus(), filesChanged, subagent: true,
+    });
+    await session.send("write");
+    session.filesMayHaveChanged();
+    expect(heard.n).toBe(0);
+  });
+
+  it("ends the turn without waiting for it", async () => {
+    let called = false;
+    const filesChanged = () => {
+      called = true;
+      return new Promise<void>(() => {}); // never settles
+    };
+    const lead = new FakeProvider("a", [writing("c1", "a.txt", "one"), reply("Written.")]);
+    const ctx = await tempContext();
+    const session = new Session({ lead, tools: [writeFileTool], system: "t", ctx, bus: new Bus(), filesChanged });
+    const ended = await Promise.race([session.send("write").then(() => "ended"), sleep(2_000).then(() => "waited")]);
+    expect([ended, called]).toEqual(["ended", true]);
+  });
+
+  // A SessionEnd hook's command told during a turn, as when the session ends while one runs, is called at once too:
+  // no turn end may come.
+  it("calls it at once outside a turn and for SessionEnd, and once at a turn's end however many times it is told",
+    async () => {
+      const { heard, filesChanged } = counting();
+      let session!: Session;
+      let during = 0;
+      const told = defineTool("told", "Tells", z.object({}), async () => {
+        session.filesMayHaveChanged();
+        session.filesMayHaveChanged("PostToolUse");
+        session.filesMayHaveChanged("SessionEnd");
+        during = heard.n;
+        return "told";
+      });
+      const lead = new FakeProvider("a", [callTool("c1", "told", {}), reply("ok")]);
+      const ctx = await tempContext();
+      session = new Session({ lead, tools: [told], system: "t", ctx, bus: new Bus(), filesChanged });
+      session.filesMayHaveChanged();
+      expect(heard.n).toBe(1);
+      await session.send("go");
+      expect([during, heard.n]).toEqual([2, 3]);
+      session.filesMayHaveChanged(); // after the turn, at once again
+      expect(heard.n).toBe(4);
+    });
+
+  // The step 15 review's fixes: a turn-end step that throws (here the lesson ask's memory) neither loses the turn's own
+  // call nor leaves the turn's mark set, so a word told after that turn still calls it at once.
+  it("calls it for a turn whose end threw, and at once after it", async () => {
+    const { heard, filesChanged } = counting();
+    const memory = { on: () => { throw new Error("memory broke"); }, lesson: () => {} };
+    const lessonAsk = { memory, room: "r", timeout: 1 };
+    const lead = new FakeProvider("a", [writing("c1", "a.txt", "one"), reply("Written.")]);
+    const ctx = await tempContext();
+    const session = new Session({
+      lead, tools: [writeFileTool], system: "t", ctx, bus: new Bus(), filesChanged, lessonAsk,
+    });
+    await expect(session.send("write")).rejects.toThrow("memory broke");
+    expect(heard.n).toBe(1);
+    session.filesMayHaveChanged();
+    expect(heard.n).toBe(2);
+  });
+
+  // The step 15 review's fixes, round 3: an option that throws at once reaches the caller, but the turn is over first,
+  // so the session is not left running and the next turn is accepted.
+  it("does not leave the session running when the option throws at once", async () => {
+    let calls = 0;
+    const filesChanged = () => {
+      calls++;
+      throw new Error("refresh broke");
+    };
+    const lead = new FakeProvider("a", [writing("c1", "a.txt", "one"), reply("Written."), reply("Again.")]);
+    const ctx = await tempContext();
+    const session = new Session({ lead, tools: [writeFileTool], system: "t", ctx, bus: new Bus(), filesChanged });
+    await expect(session.send("write")).rejects.toThrow("refresh broke");
+    expect(calls).toBe(1);
+    await session.send("talk");
+    expect(session.messages.at(-1)!.parts).toEqual([{ type: "text", text: "Again." }]);
+  });
+
+  // Round 4: the turn's end is written and handed to the saver before the option is called, so an option that throws at
+  // once loses neither the turn's line nor its hand-off.
+  it("writes the turn's line and hands the turn off when the option throws at once", async () => {
+    const filesChanged = () => {
+      throw new Error("refresh broke");
+    };
+    const dir = tempDir("tachi-thrown-");
+    const file = path.join(dir, "s1.jsonl");
+    const transcript = new Transcript(file, path.join(dir, "s1", "pictures"));
+    transcript.write({
+      t: "start", v: 1, id: "s1", project: dir, lead: "fake:a", version: "0.8.0", print: false, system: "t", tools: [],
+    });
+    const handed: SavedTurn[] = [];
+    const memory = { hand: (turn: SavedTurn) => void handed.push(turn), send: () => {} };
+    const lead = new FakeProvider("a", [writing("c1", "a.txt", "one"), reply("Written.")]);
+    const ctx = await tempContext();
+    const session = new Session({
+      lead, tools: [writeFileTool], system: "t", ctx, bus: new Bus(), filesChanged, transcript, memory, id: "s1",
+    });
+    await expect(session.send("write")).rejects.toThrow("refresh broke");
+    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Line);
+    expect(lines.filter((l) => l.t === "turn").map((l) => l.t === "turn" && l.n)).toEqual([1]);
+    expect(handed.map((h) => [h.n, h.typed, h.texts])).toEqual([[1, "write", ["Written."]]]);
+  });
+
+  // Q10 (i)(a): a command started counts, by the shell tool, by a skill the model calls, and by a skill the user types,
+  // through the same entry the window and -p use (skill.typed); the skill's commands are told through the context
+  // cli.tsx builds, here the session's word.
+  it("counts a turn in which the shell tool, a skill the model called or a typed skill started a command", async () => {
+    const { heard, filesChanged } = counting();
+    const ended: ExecResult = { code: 0, signal: null, stdout: "out\n", stderr: "" };
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("not used")),
+      start: () => standInRun(Promise.resolve(ended)),
+    };
+    let session!: Session;
+    const text = "---\nname: alpha\ndescription: does alpha\n---\nalpha: !`echo alpha`\n";
+    const skill = skillFrom(text, "/skills/alpha", "userSettings").skill!;
+    const tool = skillTool({
+      registry: {
+        model: () => [skill], lookup: (n) => (n === "alpha" ? skill : undefined),
+        kept: { user: { refused: "not used" }, project: { refused: "not used" } },
+      },
+      uses: new Map(),
+      active: new Set(),
+      context: () => ({
+        sessionId: session.id, projectDir: "/work", effort: "", gate: new PermissionGate("never", async () => true),
+        executor, cwd: "/work", where: "host", timeout: DEFAULT_TIMEOUT, platform: "linux", gitBash: () => null,
+        onPath: () => "/usr/bin/bash", started: () => session.filesMayHaveChanged(),
+      }),
+      takeAway: () => {},
+      note: () => {},
+    });
+    const ctx = { ...(await tempContext()), executor };
+    const lead = new FakeProvider("a", [
+      callTool("c1", "shell", { command: "npm test" }), reply("Ran."),
+      callTool("c2", "skill", { skill: "alpha" }), reply("Skilled."),
+      reply("Typed."),
+      reply("Nothing."),
+    ]);
+    const tasks = new Tasks({ bus: new Bus(), max: 1, worker: () => lead, system: "s", tools: [], ctx });
+    const shell = shellTools(tasks, { shell: "bash", headless: false });
+    session = new Session({
+      lead, tools: [tool, ...shell], system: "t", ctx, bus: new Bus(), skills: tool, filesChanged,
+    });
+    await session.send("run");
+    expect(heard.n).toBe(1);
+    await session.send("skill");
+    expect(heard.n).toBe(2);
+    await session.send("/alpha", undefined, undefined, undefined, tool.typed(skill, ""));
+    expect(heard.n).toBe(3);
+    await session.send("talk");
+    expect(heard.n).toBe(3);
+  });
+
+  // Q10 (iii)(a): a hook's command is told with its event through the hooks' listener, which cli.tsx connects to the
+  // session's word: in a turn the turn counts; at SessionEnd, outside any turn, it is called at once; an mcp_tool hook
+  // starts no command, and a turn with only one counts for nothing. Stood-in runs, so no program is started.
+  it("counts a turn in which a hook's command ran, calls it at once for a SessionEnd hook's, and not for an " +
+    "mcp_tool hook", async () => {
+    const real = vi.mocked(runHook).getMockImplementation()!;
+    onTestFinished(() => void vi.mocked(runHook).mockImplementation(real));
+    vi.mocked(runHook).mockImplementation(async () => ({ code: 0, stdout: "", stderr: "", ms: 1 }));
+    const { heard, filesChanged } = counting();
+    const bus = new Bus();
+    const ctx = await tempContext();
+    const where: Where = {
+      sessionId: () => "s1", transcript: () => undefined, root: ctx.root, mode: () => "never", effort: () => undefined,
+      lead: () => "fake:a",
+    };
+    const hook = (event: Event, over: Partial<Hook> = {}): Hook =>
+      ({ event, matcher: { all: true }, command: "a hook", async: false, where: "", ...over });
+    const mcp = { command: "", mcp: { server: "memory", tool: "search", input: {} } };
+    const hooks = new Hooks({ hooks: [hook("UserPromptSubmit", mcp)], off: false, leftOut: [] }, where, bus);
+    const lead = new FakeProvider("a", [reply("one"), reply("two")]);
+    const session = new Session({ lead, tools: [echo], system: "t", ctx, bus, hooks, filesChanged });
+    hooks.onCommand((event) => session.filesMayHaveChanged(event));
+    await session.send("one");
+    expect(heard.n).toBe(0);
+    hooks.set({ hooks: [hook("UserPromptSubmit"), hook("SessionEnd")], off: false, leftOut: [] });
+    await session.send("two");
+    expect(heard.n).toBe(1);
+    await session.end("other");
+    expect(heard.n).toBe(2);
+  });
+});

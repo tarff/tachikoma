@@ -75,7 +75,7 @@ import { gitBash } from "./exec/env.js";
 import { LocalExecutor, LocalWorkspace, shellFor } from "./exec/local.js";
 import { Hooks } from "./hooks/hooks.js";
 import { pathsFor } from "./hooks/tools.js";
-import { type Answers, answersFor, launchAnswers } from "./mcp/answers.js";
+import { answersOnce, launchAnswers } from "./mcp/answers.js";
 import { AuthStore } from "./mcp/auth.js";
 import { mergeServers, readProjectFile } from "./mcp/config.js";
 import type { McpSandbox } from "./mcp/place.js";
@@ -94,6 +94,14 @@ import { docker } from "./sandbox/docker.js";
 import { sandboxCommand } from "./sandbox/image.js";
 import { ignoresCase } from "./sandbox/mounts.js";
 import { copyLock } from "./sandbox/snapshot.js";
+import { answerFor, saveAnswer } from "./search/asked.js";
+import { findCard, isInstalled } from "./search/install.js";
+import { launch as searchLaunch, needsCard } from "./search/launch.js";
+import { refreshOnce } from "./search/once.js";
+import { ENCODER, indexFolder, searchPaths } from "./search/paths.js";
+import { published } from "./search/published.js";
+import { Search } from "./search/search.js";
+import { SEARCH_WORDS } from "./search/words.js";
 import { gitSettings } from "./safety/gitconfig.js";
 import { judgeOf } from "./safety/judge.js";
 import { NO_RULES } from "./safety/rules.js";
@@ -106,6 +114,7 @@ import { delegateTool } from "./tools/delegate.js";
 import { editFileTool } from "./tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS } from "./tools/index.js";
 import { memoryTools } from "./tools/memory.js";
+import { searchCodeTool } from "./tools/searchCode.js";
 import { skillTool } from "./tools/skill.js";
 import { todoTool } from "./tools/todo.js";
 import { MEMORY_WORDS, NAMES, NOT_GONE } from "./tui/app/constants.js";
@@ -172,6 +181,8 @@ to an earlier prompt in the conversation, the files or both (Esc Esc does too), 
 subagents and background commands (/tasks t1 shows one, /tasks stop stops them), /hooks lists
 the hooks in force, /mcp lists the MCP servers, /memory shows long-term memory's state
 (/memory setup sets it up), /lesson <text> records a lesson, /errors summarises the error log,
+/index builds or refreshes this project's index for search by meaning and offers to remove the
+indexes of project folders that no longer exist,
 /screen switches between full screen and classic, /settings opens the settings file in your
 editor, /keybindings opens the keys file in your editor, /vim switches vim mode in this
 window, /exit quits.
@@ -287,7 +298,9 @@ if (verb === "sandbox") {
 // exits (release 7 plan, Task 21; choice 28). Opening and discarding need a terminal; with none, nothing is done. Ctrl-C
 // while Docker is asked or another review is waited for, with raw mode off, ends it through process.exit, so the lock's
 // exit handler runs; in the review it is a key, and a discard's removal goes on through it (copies.ts, uninterrupted).
-// The signals that end a session end it the same way, the terminal put back.
+// The signals that end a session end it the same way, the terminal put back. After a review that applied something, the
+// project's index is refreshed once (search/once.ts; release 11 plan, step 17), its wait said in grey as -p says it; a
+// Ctrl-C then ends the program, and its search process with it.
 if (verb === "review") {
   process.on("SIGINT", () => process.exit(128 + constants.signals.SIGINT));
   for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning));
@@ -296,6 +309,11 @@ if (verb === "review") {
       ...(process.stdin.isTTY ? { ask: askAtStart, open: async (copy, protection) => (await screens()).drawReview(copy, protection) } : {}),
       out: (line) => console.log(line),
       err: (line) => console.error(line),
+      applied: (root) =>
+        refreshOnce(root, {
+          say: (line) => console.error(styleText("gray", line, { stream: process.stderr })),
+          err: (line) => console.error(prose(line)), // search's rows, as -p prints them
+        }),
     });
     process.exit(code);
   } catch (err) {
@@ -478,7 +496,12 @@ let ready: Ready | undefined;
 let mcpServers: Servers | undefined;
 // Then, of long-term memory, only this window's "in use" file is removed (8d plan, step 27), once it is made (below).
 let memoryKilled: (() => void) | undefined;
-const stopServers = () => (mcpServers ? stopSoon(mcpServers) : Promise.resolve()).finally(() => memoryKilled?.());
+// And search is closed beside the servers, its process stopped (release 11 plan, step 16), once it is made (below).
+let searchClose: (() => Promise<void>) | undefined;
+const stopServers = () =>
+  Promise.all([mcpServers ? stopSoon(mcpServers) : undefined, searchClose?.()])
+    .then(() => {})
+    .finally(() => memoryKilled?.());
 for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning, stopServers));
 // Copy mode's copy is removed when the launch ends before the session starts, however it ends (clilib.ts, dropOnExit).
 // From the image's steps until the box has started, Ctrl-C, with raw mode off, ends the launch through process.exit, so
@@ -567,17 +590,7 @@ const mcpSandbox: McpSandbox =
 // file private is grey, as the launch's other notes are. A file that cannot be read leaves every project server
 // unanswered: Servers says why in red (Task 5), and in the window each is asked about again, its answer kept for this
 // launch only (launchOnly), as nothing can be written there.
-let answers: Answers | undefined;
-let unread: { err: unknown } | undefined;
-const projectAnswers = (): Answers => {
-  if (unread) throw unread.err;
-  try {
-    return (answers ??= answersFor(root, data, (line) => console.error(gray(line))));
-  } catch (err) {
-    unread = { err };
-    throw err;
-  }
-};
+const projectAnswers = answersOnce(root, data, (line) => console.error(gray(line)));
 const launchOnly = launchAnswers();
 // In the window, after the instruction files' question, one question per project server that starts in this sandbox
 // and is not yet answered for it (choice 23; 8c-2a plan, Task 8): with the box's network off, only those in the box.
@@ -628,6 +641,49 @@ if (interactive && memory.state.is === "not set up" && !dontAsk(memoryAt)) {
     }
   }
 }
+// Search by meaning (release 11 plan, step 16): what the launch does is launch.ts's, from the setting, the mode,
+// whether search is installed, the saved answer for the installed encoder, what is published and whether uv is found;
+// the cards are looked for only where the window may set search up. Its question is asked as the others before the
+// screen (askAtStart), yes or no, and the lines after the answer printed as memory's; a no is saved, so it is not
+// asked again. The service is made beside memory's, with no building in -p, and started, or approved on the yes, once
+// the bus's listeners are on (below).
+const searchReady = options.search ? isInstalled(searchPaths(data)) : null;
+const searchFacts = {
+  search: options.search,
+  interactive,
+  installed: searchReady !== null,
+  answer: options.search ? answerFor(root, ENCODER, data) : null,
+  record: options.search
+    ? (await published(indexFolder(root, data), searchReady)).record
+    : { state: "nothing" as const },
+  uv: uvProgram() !== null,
+  system: process.platform,
+  arch: process.arch,
+};
+const card = needsCard(searchFacts) ? await findCard() : undefined;
+const searchAtLaunch = searchLaunch({ ...searchFacts, ...(card && { card }) });
+let searchYes = false;
+if (searchAtLaunch.ask) {
+  searchYes = await askAtStart(`${searchAtLaunch.ask.question} [y/n]`);
+  if (!searchYes) {
+    try {
+      await saveAnswer(root, "no", ENCODER, data);
+    } catch {
+      // not kept: the next launch asks again
+    }
+  }
+  for (const line of searchYes ? searchAtLaunch.ask.yes : [searchAtLaunch.ask.no]) console.log(line);
+}
+const search = new Search({
+  search: options.search,
+  root,
+  bus,
+  lead: () => session.lead.id,
+  building: interactive,
+  data,
+  ...(card && { card }),
+});
+searchClose = () => search.close();
 // Each request's time limit (the user's choices): a search 3.4 s (M8, step 11; Q9), an add 13 s, 5 times the slowest
 // whole part's add, 2,565.4 ms (decided at step 22 for the saver, and before step 27 for the tools and a lesson's
 // store), and the exit's last save 14 s (M2, step 10).
@@ -780,6 +836,27 @@ servers.forms.useHooks(hooks);
 const paths = pathsFor(root, box ? { mode: sandbox === "copy" ? "copy" : "live" } : null);
 // ctx.root and the workspace's root are one place: /work in the box (Task 14's review).
 const { executor, workspace } = where;
+// Files may have changed (release 11 plan, step 15; Q10), each word going to the lead's session, which calls search's
+// refresh once at the turn's end, or at once outside a turn. In copy mode the file tools, the shell, a skill's
+// commands, a background command's ending and a rewind change the box's copy, which the index never follows (2b item
+// 16): only a hook's command, run in the real folder, counts there (Q10 (iii)(a)), and the others are not connected or
+// are let through only after a hook's. A background command stopped by the window's or the run's close counts for
+// nothing, so no refresh starts from the shutdown (the step 15 review): a command that close stopped is the only one
+// stopped with no one named as stopping it (tasks.ts). Never throws, as a word comes from a turn's end, a tool, a
+// rewind or Tasks (the step 15 review).
+const copyMode = sandbox === "copy";
+let hookRan = false;
+const filesChanged = () => {
+  try {
+    if (copyMode && !hookRan) return;
+    hookRan = false;
+    search.refresh();
+  } catch {
+    // the refresh's own failure is search's to say
+  }
+};
+const closedTasks = () =>
+  tasks.all.some((t) => t.kind === "command" && t.state === "stopped" && t.stoppedBy === undefined);
 const tasks = new Tasks({
   bus,
   max: maxTasks,
@@ -795,6 +872,19 @@ const tasks = new Tasks({
   mcp: servers, // each subagent's own MCP tools, its trusted read-only ones only (Task 7)
   // A background command's time limit, under -p only (background commands plan, choice 8 and Task 11).
   ...(interactive ? {} : { limits: { started: HEADLESS_LIMIT, moved: HEADLESS_LIMIT, most: MOST_TIMEOUT } }),
+  ...(!copyMode && {
+    commandEnded: () => {
+      if (!closedTasks()) session.filesMayHaveChanged();
+    },
+  }),
+});
+// A SessionEnd hook's command in -p is told at its start, before it has written anything: the run asks for the refresh
+// once the session has ended instead, so it sees what the hook wrote (release 11 plan, step 16; below).
+let endHookRan = false;
+hooks.onCommand((event) => {
+  hookRan = true;
+  if (event === "SessionEnd" && !interactive) endHookRan = true;
+  else session.filesMayHaveChanged(event);
 });
 // The to-do list and delegate are the lead's alone; the screen shows the list from the bus. In the box the shell tool says
 // bash, whatever the host. The shell tool keeps its place after edit_file, so the order the model sees is as before,
@@ -831,6 +921,7 @@ const skill = skillTool({
     // another provider when the model calls it; none with -p, where nobody can answer.
     fork: { tasks, wait: !interactive },
     ...(interactive && { ask: (question: string) => ask(question, undefined, undefined, true) }),
+    ...(!copyMode && { started: () => session.filesMayHaveChanged() }), // a skill's command started (above)
   }),
   takeAway: (names) => session.takeAway(names),
   note: (line) => bus.emit("note", line),
@@ -850,10 +941,29 @@ const tools = [
   delegateTool(tasks, { headless: !interactive }),
   skill,
   ...(remembering ? [remembering.search, remembering.save, remembering.lesson] : []), // last, on at the launch (Q1)
+  // SearchCode whenever the setting is on, the lead's alone (release 11 plan, step 16; 2b item 11).
+  ...(options.search ? [searchCodeTool({ search, copy: copyMode })] : []),
 ];
+// Whether one of Tachikoma's own tools is offered now (release 11 plan, step 15; 2b item 12): SearchCode as the service
+// says once it has decided at its start, and as the launch decided until then.
+let searchDecided = false;
+const offeredNow = (name: string) =>
+  name !== "SearchCode" || (searchDecided ? search.offered() : searchYes || searchAtLaunch.offered);
+// The service started where memory is, or approved on the launch's yes (a later start() then does nothing). A service
+// not started has nothing to decide: it offers nothing, as the launch said, and from then on its own answer counts, so
+// that once /index approves it the next request offers SearchCode (release 11 plan, step 19).
+const startSearch = () => {
+  if (searchYes) {
+    search.approve({ launch: true }); // the launch's lines said the AMD line already
+    searchDecided = true;
+  } else if (searchAtLaunch.start) void search.start().then(() => (searchDecided = true));
+  else searchDecided = true;
+};
 // The session's transcript (release 8a plan, Task 6): a new one's start line, with -p marked so, or the saved session
 // opened above, or its copy. Its lines are said before the conversation is loaded, and the error log's rows carry its id.
-const specs = tools.map((t) => t.spec);
+// The tools a session is opened with are those offered at that moment, not every one registered (2b item 39).
+const offeredSpecs = () => tools.filter((t) => offeredNow(t.spec.name)).map((t) => t.spec);
+const specs = offeredSpecs();
 const name = parsed.name?.trim() || undefined;
 // The launch's prompt and the setup it was built under, which a resume compares with the saved one's (system prompt
 // plan, Task 6).
@@ -886,7 +996,7 @@ const said = [...opened.lines, ...opened.interrupted.map((text) => ({ text })), 
 // once handed out: the window's session's, which /clear, /resume and /branch switch (release 8a plan, Task 7).
 const windowSessions = new WindowSessions(
   sessions,
-  { project: root, version: VERSION, tools: specs },
+  { project: root, version: VERSION, tools: offeredSpecs },
   launchPrompt,
   opened,
   placeOf(sandbox, sessionId), // where /resume and /branch clear a session's leftovers (release 9 plan, step 18)
@@ -952,6 +1062,10 @@ const { session, pictures } = leadSession({
     lessons: { memory, timeout: SEARCH_LIMIT },
     lessonAsk: { memory, room, timeout: ADD_LIMIT },
   }),
+  // Search (release 11 plan, steps 15 and 16): SearchCode offered as the service says, and files that may have changed
+  // sent to its refresh, the lead's session alone.
+  offeredNow,
+  filesChanged,
 });
 // SessionStart's source, by how the launch opened the conversation (release 8b plan, Task 10): a copy opened as another
 // window holds the session is still a resume, as -c or -r asked for one.
@@ -969,8 +1083,9 @@ if (parsed.print !== undefined) {
     // does a transcript that cannot be saved (release 8a plan, Task 5), nor a shortening's line after which the request was
     // sent as it is (Task 13): a later line that ends the turn has no mark, and still fails it. Nor does a hook that failed
     // (release 8b design, "What the user sees"), nor an MCP server, nor the project's answers (release 8c plan, choice 26).
-    // Nor long-term memory: work never stops for memory (8d plan, Q15).
-    const harmless = ["tool", "fallback", "judge", "saving", "hook", "mcp", "memory"];
+    // Nor long-term memory: work never stops for memory (8d plan, Q15). Nor search, which is off rather than
+    // half-working (release 11 design).
+    const harmless = ["tool", "fallback", "judge", "saving", "hook", "mcp", "memory", "search"];
     if (!harmless.includes(e.kind) && !(e.kind === "shortening" && e.sent)) failed = true;
   });
   if (parsed.json) {
@@ -984,8 +1099,8 @@ if (parsed.print !== undefined) {
     bus.on("error", (e) => {
       if (e.kind === "fallback") console.error(prose(`note: ${e.message}`));
       // The line alone, as the window shows a saving or shortening line; memory's alone too, as its line names memory
-      // already (the user's choice, 2026-11-20).
-      else if (e.kind === "saving" || e.kind === "shortening" || e.kind === "memory") console.error(prose(e.message));
+      // already (the user's choice, 2026-11-20), and search's, which names search (release 11 plan, step 16).
+      else if (["saving", "shortening", "memory", "search"].includes(e.kind)) console.error(prose(e.message));
       // A hook's line is escaped whole, as the window escapes it (App.tsx): it carries the hook's own words and its command.
       else if (e.kind === "hook") console.error(`hook: ${visible(e.message, { tabs: true })}`);
       else if (e.kind !== "tool") console.error(prose(`${e.kind}: ${e.message}`));
@@ -1002,6 +1117,8 @@ if (parsed.print !== undefined) {
   // background, which the prompt never waits for (Q9).
   servers.startAll();
   memory.start();
+  startSearch(); // and search, which never asks here (release 11 plan, step 16)
+  for (const line of searchAtLaunch.say) console.error(gray(line));
   for (const line of mcpLines(servers, { print: true })) bus.emit("mcp-note", line);
   // The skills skipped or warned of at load, grey, as the window says them at its launch (release 10 plan, step 18).
   for (const line of registry.lines) console.error(gray(line));
@@ -1071,6 +1188,17 @@ if (parsed.print !== undefined) {
   // The run's session ends here, after its answer, however its turn ended, a stop by Ctrl-C too (release 8b plan, Task 10).
   // Then the MCP servers stop, after SessionEnd, whose mcp_tool hooks call them (release 8c plan, Task 8's code review).
   await session.end("other");
+  // Then search (release 11 plan, step 16; 2b item 38): a refresh for SessionEnd's hooks is asked for now, after they
+  // ran (Q10 (iii)(a)); it, and one the turn asked for, are waited for, with the line saying so, and the run's stop
+  // signal cuts the wait (the user's Q9 (i)); a refresh that waits for another window's build lock is not (Q9 (ii)).
+  // Whether it waits is read from settle() itself, done at once when it has nothing to wait for. A Ctrl-C here comes
+  // after the run's work, so it does not mark the run stopped. Then the service is closed, its process stopped.
+  if (endHookRan) search.refresh();
+  const settling = search.settle(stop.signal);
+  const waits = (await Promise.race([settling, Promise.resolve("waiting")])) === "waiting";
+  if (waits) console.error(gray(SEARCH_WORDS.exitWait));
+  await settling;
+  await search.close();
   await servers.stopAll();
   // Nobody can review here, so the copy is kept (choice 29), unless it has nothing to review: then, as at the session's
   // end in the interface (queue.ts, leave), once the box is gone and under the copy's lock, it is removed (choice 121).
@@ -1199,6 +1327,7 @@ if (parsed.print !== undefined) {
         // (release 10 plan, step 12's review).
         ...[
           instructionsLine(instructions, os.homedir()), ...(box?.lines ?? []), ...(noUv ? [noUv] : []),
+          ...searchAtLaunch.say, // search's launch lines after memory's (release 11 plan, step 16)
           ...registry.lines,
         ].flatMap(
           (text) => (text === null ? [] : [{ text, color: "muted" as const }]),
@@ -1250,6 +1379,10 @@ if (parsed.print !== undefined) {
       // Memory's closing as the window is left (8d plan, step 27; Q16): the lesson requests cancelled, the saver's
       // last chance, then the hub left.
       ...(saveLast ? { closeMemory: () => memory.close({ lessons: "cancel", save: saveLast }) } : {}),
+      // Search as the window is left (release 11 plan, step 17; queue.ts, leave): copy mode's refresh after an apply,
+      // and the close, after memory's.
+      searchService: search,
+      searchData: data, // for /index (release 11 plan, step 19)
       // Long-term memory for /memory, /lesson and the status line (8d plan, step 28): which of the user's choices
       // switched it off, read from the flag and the file, as resolve() gives "off" for both (step 15's duty).
       memory: {
@@ -1278,6 +1411,7 @@ if (parsed.print !== undefined) {
   servers.startAll();
   memory.start();
   if (settingUp) setUpMemory(); // "Yes"
+  startSearch();
   for (const line of mcpLines(servers, { print: false })) bus.emit("mcp-note", line);
   for (const message of unsaved) bus.emit("error", { kind: "mcp", attempted: "MCP answers", message, lead: session.lead.id });
   // The intro, its interrupted restores' lines among them, is drawn by now, so they are marked said, before the load,

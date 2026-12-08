@@ -22,7 +22,11 @@ import { fakeServer, readLog } from "../mcp/fake.js";
 
 async function setup(
   worker: Provider | (() => Provider),
-  opts: { max?: number; ask?: Ask; transcript?: () => Transcript | undefined; limits?: { started: number; moved: number; most: number } } = {},
+  opts: {
+    max?: number; ask?: Ask; transcript?: () => Transcript | undefined;
+    limits?: { started: number; moved: number; most: number };
+    commandEnded?: () => void;
+  } = {},
 ) {
   const bus = new Bus();
   const ctx = await tempContext();
@@ -36,6 +40,7 @@ async function setup(
     ctx: { ...ctx, gate },
     ...(opts.transcript ? { transcript: opts.transcript } : {}),
     ...(opts.limits ? { limits: opts.limits } : {}),
+    ...(opts.commandEnded && { commandEnded: opts.commandEnded }),
   });
   return { bus, tasks, ctx, errors: collectErrors(bus) };
 }
@@ -994,4 +999,37 @@ describe("Tasks, background commands", () => {
     expect([tasks.all.at(-1)!.state, worker.asked.length]).toEqual(["running", 9]);
     tasks.stop();
   });
+
+  // Release 11 plan, step 15 (Q10 (i)(a)): a background command can write after its turn has ended, so each command's
+  // ending says files may have changed, whenever it comes, however it ends: by itself, failed, stopped, or at close. A
+  // subagent's ending says nothing: subagents only read.
+  it("says files may have changed at each command's ending, by itself, failed, stopped or at close, and not for a " +
+    "subagent",
+    async () => {
+      let heard = 0;
+      const worker = new Held();
+      const { tasks } = await setup(worker, { commandEnded: () => void heard++ });
+      const [a, b, c, d] = [command(), command(), command(), command()];
+      const ta = tasks.adopt(a.run, { command: "npm test" });
+      const tb = tasks.adopt(b.run, { command: "npm run build" });
+      const tc = tasks.adopt(c.run, { command: "npm run dev" });
+      const td = tasks.adopt(d.run, { command: "npm run watch" });
+      const sub = tasks.start("find x", { background: true });
+      await settle();
+      expect(heard).toBe(0);
+      a.end(0);
+      await ta.done;
+      expect(heard).toBe(1); // once, as it ended, no turn running
+      b.fail(new Error("spawn failed"));
+      await tb.done;
+      tasks.stop("t3");
+      await tc.done;
+      expect([ta.state, tb.state, tc.state, heard]).toEqual(["done", "failed", "stopped", 3]);
+      worker.answer("found");
+      await sub.done;
+      expect(heard).toBe(3);
+      tasks.close();
+      await td.done;
+      expect([td.state, heard]).toEqual(["stopped", 4]);
+    });
 });

@@ -87,6 +87,13 @@ describe("changes", () => {
     expect(step('{"mode": ')).toEqual(broken);
   });
 
+  // Release 11 plan, step 16: an edit of "search" is passed on, as a setting, never as an unknown name.
+  it("passes an edit of search on with no warning", () => {
+    const step = from("{}");
+    expect(step('{"search": false}')).toEqual({ settings: { search: false }, warnings: [] });
+    expect(step('{"search": true}')).toEqual({ settings: { search: true }, warnings: [] });
+  });
+
   // Release 6 plan, Task 11: the keys file follows the same rules.
   it("skips an empty keys file", () => {
     const step = changes(readKeybindings);

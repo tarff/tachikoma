@@ -1,0 +1,94 @@
+{
+ "torch": "2.14.1+cu130",
+ "cuda": "13.0",
+ "card": "NVIDIA GeForce RTX 4070",
+ "not_counted_by_torch_note": "read for the whole card (torch.cuda.mem_get_info), so other programs' use of the card during the run moves it too",
+ "card_total_mb": 12281.5,
+ "card_limit_mb": 10240.0,
+ "load_seconds_bf16": 2.89,
+ "files": 552,
+ "pieces": 2187,
+ "longest_piece": {
+  "title": "tachikoma/scripts/8d/measure-hub.mjs",
+  "tokens": 8193
+ },
+ "warm_up_seconds": 1.748,
+ "measured_pass_seconds": 0.806,
+ "piece_peak_allocated_mb": 1749.5,
+ "piece_peak_reserved_mb": 2736.0,
+ "not_counted_by_torch_during_both_encodes_mb": 40.0,
+ "not_counted_by_torch_during_measured_pass_mb": 0.0,
+ "cache_released_before_budget": true,
+ "budget_floor_mb": 538.0,
+ "budget_floor_source": "torch.cuda.memory_reserved() after empty_cache(), just before the budgeted pass",
+ "allocated_after_load_mb": 516.9,
+ "budget_bytes": 1199283968,
+ "budget_mb": 1143.7,
+ "budget_fraction_of_card": 0.09312594702270692,
+ "budgeted_attempt_seconds": 0.094,
+ "torch_out_of_memory_error": true,
+ "budgeted_attempt_error": "OutOfMemoryError: CUDA out of memory. Tried to allocate 384.00 MiB. GPU 0 has a total capacity of 11.99 GiB of which 9.70 GiB is free.",
+ "budgeted_attempt_error_note": "trimmed after the run for privacy: PyTorch's full message went on to list every process using the card by its process id, each with 17179869184.00 GiB in use (Windows gives no real figure), then said this process had 17179869184.00 GiB in use including non-PyTorch memory, 1.12 GiB allowed, 1.08 GiB allocated by PyTorch and 24.74 MiB reserved by PyTorch but unallocated, and pointed to PyTorch's memory documentation",
+ "budgeted_attempt_peak_allocated_mb": 1109.3,
+ "budgeted_attempt_peak_reserved_mb": 1134.0,
+ "budget_minus_budgeted_attempt_peak_reserved_mb": 9.7,
+ "card_free_after_budgeted_attempt_mb": 9932.0,
+ "reading": "enforced",
+ "reading_means": "PyTorch raised its own out-of-memory error, stayed within its budget, and the card had more free than the piece needs, so the refusal was PyTorch's, not the card's",
+ "stages": {
+  "start": {
+   "card_free_mb": 11106.0,
+   "torch_reserved_mb": 0.0,
+   "torch_allocated_mb": 0.0,
+   "torch_peak_reserved_mb": 0.0,
+   "torch_peak_allocated_mb": 0.0,
+   "not_counted_by_torch_mb": 0.0,
+   "pc_free_mb": 21656.2
+  },
+  "after_load": {
+   "card_free_mb": 10588.0,
+   "torch_reserved_mb": 518.0,
+   "torch_allocated_mb": 516.9,
+   "torch_peak_reserved_mb": 518.0,
+   "torch_peak_allocated_mb": 516.9,
+   "not_counted_by_torch_mb": 0.0,
+   "pc_free_mb": 22502.1
+  },
+  "after_warm_up": {
+   "card_free_mb": 8330.0,
+   "torch_reserved_mb": 2736.0,
+   "torch_allocated_mb": 525.0,
+   "torch_peak_reserved_mb": 2736.0,
+   "torch_peak_allocated_mb": 1749.5,
+   "not_counted_by_torch_mb": 40.0,
+   "pc_free_mb": 21857.1
+  },
+  "after_measured_pass": {
+   "card_free_mb": 8330.0,
+   "torch_reserved_mb": 2736.0,
+   "torch_allocated_mb": 525.0,
+   "torch_peak_reserved_mb": 2736.0,
+   "torch_peak_allocated_mb": 1749.5,
+   "not_counted_by_torch_mb": 40.0,
+   "pc_free_mb": 21854.3
+  },
+  "before_budgeted_attempt": {
+   "card_free_mb": 10528.0,
+   "torch_reserved_mb": 538.0,
+   "torch_allocated_mb": 525.0,
+   "torch_peak_reserved_mb": 538.0,
+   "torch_peak_allocated_mb": 525.0,
+   "not_counted_by_torch_mb": 40.0,
+   "pc_free_mb": 21857.8
+  },
+  "after_budgeted_attempt": {
+   "card_free_mb": 9932.0,
+   "torch_reserved_mb": 1134.0,
+   "torch_allocated_mb": 525.0,
+   "torch_peak_reserved_mb": 1134.0,
+   "torch_peak_allocated_mb": 1109.3,
+   "not_counted_by_torch_mb": 40.0,
+   "pc_free_mb": 21837.1
+  }
+ }
+}

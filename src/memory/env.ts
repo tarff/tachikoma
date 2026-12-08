@@ -34,8 +34,15 @@ const DOWNLOADS = (name: string) =>
 // folders inside the home on every system (the user's choice after its re-check, "Fix both"); the settings set below,
 // MEMPALACE_CONFIG_DIR, HF_HOME and uv's folders, are read before them. TEMP and TMP inside memory/ (the user's choice
 // after step 8), and TMPDIR, which Python's tempfile looks at before them on every system.
-function own(
-  paths: MemoryPaths,
+// It and uvEnv take any object holding the folders they read, so search's folders serve as memory's do (release 11
+// plan, step 7).
+type OwnFolders = Pick<
+  MemoryPaths,
+  "home" | "appData" | "localAppData" | "xdgData" | "xdgState" | "xdgCache" | "xdgConfig" | "tmp"
+>;
+export type UvFolders = OwnFolders & Pick<MemoryPaths, "uvCache" | "python" | "pythonCache" | "pythonBin">;
+export function own(
+  paths: OwnFolders,
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
   set: Record<string, string>,
@@ -67,7 +74,7 @@ function own(
 // user's (UV_NO_CONFIG, steps 1 and 3), and only a Python it manages itself (UV_PYTHON_PREFERENCE, the user's choice at
 // step 3). The user's download settings are kept; these names still win over the user's own.
 export function uvEnv(
-  paths: MemoryPaths,
+  paths: UvFolders,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {

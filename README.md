@@ -1,7 +1,7 @@
 # Tachikoma
 
-> **Work in progress.** Release 10 of 15 is done (skills), after 9 (rewinding); the rest is being
-> built.
+> **Work in progress.** Release 11 of 15 is done (search by meaning), after 10 (skills); the rest is
+> being built.
 > Expect missing features and changes that break things, and don't rely on it for real work yet.
 
 Tachikoma is a coding-agent harness written from scratch in TypeScript. Any of several model
@@ -9,7 +9,7 @@ providers can lead a session. Later releases add handing work to other models an
 `codex` and `kimi` command-line tools, long-term memory, search of the codebase by meaning, and
 lessons learned from its own error log.
 
-This is release 10 of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
+This is release 11 of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
 subagents that read, with a to-do list and your instruction files; a full screen with its own
 scrolling and mouse selection; a settings file, keys you can move, and Claude Code's external
 editor, stash, pictures and vim mode; a Docker sandbox, auto mode (a second model judging
@@ -17,8 +17,9 @@ actions) and a check on dangerous commands; saved sessions you can reopen, with 
 too long for the model shortened into a summary; hooks, your own commands run at set moments
 of a session, in Claude Code's format; MCP servers, whose tools the model can use, set up as in
 Claude Code; long-term memory, with lessons learned from failures; rewinding, going back to an
-earlier prompt with the files put back as they were; and skills, instructions for one kind of task
-that you or the model can call up, superpowers' among them. After 8c came background commands, shell
+earlier prompt with the files put back as they were; skills, instructions for one kind of task
+that you or the model can call up, superpowers' among them; and search by meaning, a tool that
+finds a project's files by what they do. After 8c came background commands, shell
 commands that keep running while the model works, a new look for the screen, and replies drawn as
 markdown. The command is `tachi`.
 So far it has been tested on Windows 11 only; release 14 adds testing on Linux and macOS.
@@ -210,7 +211,7 @@ tachi review [<name> [--discard]]                  list the copies kept for revi
 --worker <spec>   the model subagents run on (or set TACHI_WORKER); the lead's model unless set
 --max-tasks <n>   how many subagents run at once (default: 8)
 --status <list>   status line parts, comma-separated:
-                  lead,context,tokens,cost,mode,errors,memory,project,time,tasks,tools
+                  lead,context,tokens,cost,mode,errors,memory,index,project,time,tasks,tools
 --classic         use the terminal's own scrollback, not the full screen (or set TACHI_CLASSIC=1)
 --scroll-speed <n>  lines a wheel notch scrolls in full screen, above 0 and up to 20
                     (default: 3; or set TACHI_SCROLL_SPEED)
@@ -1132,6 +1133,73 @@ anything you pasted, and the notes and lessons the model or you saved. It stays 
 in a folder only you can read. Several Tachikoma windows share it through one MemPalace server on
 this computer, which stops when the last window exits. That server answers only requests that bring
 a key Tachikoma keeps in that private folder, so other accounts on this computer cannot use it.
+
+## Search by meaning
+
+Tachikoma can find a project's files by what they do, not only by the words in them, with
+[EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2), a model that runs on your
+computer. It keeps an index of the project's text files (not what the `.gitignore` files leave out,
+nor data files such as `.json`, `.csv`, `.txt` or `.log`), and the lead model gets a read-only tool,
+`SearchCode`, that answers a question in plain words with up to 10 best-matching files, best first,
+one per line as `path:first-last  score`, where first-last is the file's best-matching part. Scores
+only rank the files against each other. Only the lead model gets `SearchCode`, never a subagent,
+and `SearchCode` never asks, in any permission mode. The index keeps itself current: it is
+refreshed in the background at each session's start and, outside copy mode, after a turn that
+may have changed files, so an answer can be a little behind the latest edits.
+
+**Nothing is built without your yes.** The first time Tachikoma opens in its window in a project
+with no index, it asks whether to build one, `[y/n]`. The answer is kept for that project, and a no
+is not asked again. A later Tachikoma whose model, or way of splitting files, has changed asks
+again before it rebuilds. If search is not set up yet, the same yes first downloads its Python
+packages and the model into Tachikoma's data folder, checked against their hashes: about 1.8 GB on
+Windows without an NVIDIA graphics card and on a Mac, about 3.7 GB on Windows with one, and about
+4.6 GB on Linux with one (about 4.8 GB on ARM), plus Python itself if needed. Each adds up the
+package sizes the lock file Tachikoma ships records, PyTorch's measured builds where the lock
+records no size, and the model's listed size; Linux without an NVIDIA card has no figure, as the
+lock records none. Set up, search takes more space than it downloads, as the packages are unpacked:
+about 5.1 GB on Windows with an NVIDIA card, Python included (measured on 2026-12-08); the other
+sets have not been measured. Once search is set up, the packages it downloaded are removed; a set-up
+that fails keeps them, so trying again downloads nothing. Setting search up needs
+[uv](https://docs.astral.sh/uv/) on PATH; without uv,
+search stays off and a line says so. uv goes through sfw when sfw is on PATH; the model's download
+does not. The build runs in the background while you work, and the status line's `index` part shows
+how far it has got, such as `index 3,120/11,764, about 40 min left`; `--status` takes `index`.
+
+**How long a build takes** was measured on Tachikoma's own repository, its git-tracked files, on
+2026-12-05 and 06, with a measuring script and an older PyTorch (2.14.1). A whole build took about
+7 minutes on an RTX 4070 graphics card (428.5 s), and is estimated at about 2 hours on 12 of a
+processor's 24 threads, from one 5-minute sample. Tachikoma's own build lists the files another way
+and has not been timed, and neither figure says how long your project will take.
+
+**Where it lives.** The index is kept in Tachikoma's data folder (see
+[Saved sessions](#saved-sessions)), in `index/<hash>/`, where `<hash>` is named after the project
+folder's real path, as the error log's file is. It is never in the project, so a project cannot
+bring an index with it, and moving a project folder means a fresh build.
+
+**Controls.** `"search": false` in the settings file turns search off everywhere; it is on by
+default, and a change takes effect at the next launch. `/index` builds the index, or refreshes it
+if there is one, at any time while search is on, after a no too, and sets search up again if
+setting it up failed. It says when the index is ready, and from then on the model can use
+`SearchCode` in the same window. It then lists the indexes whose project folder no longer exists
+and removes them after asking; an index whose folder cannot be checked, such as one on a drive
+that is not plugged in, is kept.
+
+**AMD graphics cards are not used yet:** a machine whose only graphics card is AMD's gets the
+processor build, and Tachikoma says so when it sets search up.
+
+**In `-p` runs.** A `-p` run never asks, never builds a first index and never rebuilds for a new
+model. It uses an index that matches what is installed, refreshes it, and waits for that refresh
+before it ends (Ctrl-C skips the wait); it does not wait for another window's build. A refresh that
+would encode the whole project again, for a damaged index, for a move to the processor after the
+graphics card ran out of memory, or because no part of the index can be reused, as after a switch
+of branch that changed everything, stops there without writing anything: with a damaged index search
+is off for that run, and otherwise the index is kept as it is. The next session in the window does
+that work.
+
+**With the sandbox.** Search runs outside the box and only reads the project's files. In copy mode
+the index follows your own folder, not the box's copy: it is refreshed when a review applies
+changes, at the window's exit or in `tachi review`, and after a turn in which one of your hooks ran
+a command, as hooks run in your own folder; not when the model edits the copy.
 
 ## Skills
 
@@ -3988,6 +4056,58 @@ sessions](#saved-sessions)), leaves these open:
   there were no real lessons to measure.
 - **With the sandbox on, the subagents' line naming `memory_search` was not tested.**
 
+### Search by meaning's limits
+
+- **Another program taking graphics card memory during a build is not covered.** A build holds
+  PyTorch to what it already holds plus what the card has free when the build starts, less 40 MB,
+  so that running out of card memory stops with PyTorch's own error and the build moves to the
+  processor, in float32, instead of the Windows driver moving the overflow into the PC's main
+  memory. That was checked once, with one piece on one RTX 4070 and an older PyTorch. If another
+  program takes card memory while a build runs, the driver may again move the overflow into main
+  memory. NVIDIA's driver has its own setting for each program, "CUDA - Sysmem Fallback Policy",
+  which can be set to "Prefer No Sysmem Fallback". It is yours to change; Tachikoma never changes
+  it.
+- **A file swapped at the moment it is read is not caught:** search checks each file, then reads
+  it, as Grep does, so a file replaced in that instant by a hard link (a second name for a file
+  elsewhere) is indexed.
+- **On a Mac, search runs on Apple's graphics, in float32;** this was never run. A build that runs
+  out of Apple's graphics memory moves to the processor and keeps the pieces already done; that was
+  never run either.
+- **Search needs an Apple-silicon Mac with macOS 14 or newer,** as PyTorch 2.15.0 has no build for
+  Intel Macs, and on Windows on ARM it cannot be set up with an NVIDIA card, as PyTorch's server has
+  no NVIDIA build for it. On Intel Macs, and on Windows on ARM with an NVIDIA card, setting search
+  up should fail (not tried), and search stays off with the reason. Windows on ARM without an
+  NVIDIA card gets the processor build, which PyTorch has for it; that was not tried either.
+- **Setting search up briefly needs about 2.3 GB of free memory.** Before it says search is ready,
+  it loads the model on the processor and encodes one question with it, to check that the model
+  works. On the PC this was measured on (Windows with an NVIDIA card, 2026-12-08), that step took
+  2.3 GB of memory at its peak and about 8.5 seconds, and Windows set aside up to 4.5 GB for it. A
+  machine with less free memory was not tried.
+- **The title the model reads with each file was measured only on Tachikoma's own code.** That
+  title is the project folder's name and the file's path; the measurement used `tachikoma/` and the
+  path, so how well search finds files under other titles, in other projects, was not measured.
+- **Looking for a graphics card at the launch has no time limit:** if `nvidia-smi`, or on Windows
+  the PowerShell command that lists the display adapters, hangs, the launch waits until Ctrl-C.
+- **A build waiting for another window's build of the same project shows nothing on the status
+  line,** so nothing says it is waiting.
+- **On Linux and macOS, `/index` never lists an index whose project folder was directly in
+  `/Volumes`, `/mnt`, `/media/<you>` or `/run/media/<you>`, or directly on a drive mounted at
+  `/media/<drive>`,** even once the folder is gone: there, a deleted folder cannot be told from an
+  unplugged drive.
+- **If removing an index fails partway,** a `<hash>.<letters and digits>.removing` folder can be
+  left in the `index` folder, which nothing removes, and `/index` still counts that index in its
+  `Removed <n> indexes.` line.
+- **Some of search's error lines pass on a library's own words,** which can include a file path on
+  your computer, such as the model's folder. These are the model failing to load (the lead model
+  sees that line too), a refresh that fails or cannot load the model, an index that cannot be read,
+  and, when search's process cannot be started, the last line Python wrote. Tachikoma passes that
+  text on unchanged.
+- **Search is told when one of your hooks starts, not when it ends,** so a file that a SessionStart
+  hook or an `async` hook writes can miss the refresh that hook set off; the next refresh finds it.
+- **Search never searches or refreshes through a project's index folder that is a link,** but your
+  yes or no to building it, and the file that names the project folder, are still saved in the
+  folder the link points to.
+
 ### Skills' limits
 
 - **How often the lead finds a turn worth a skill, and how often you say yes,** has never been
@@ -4114,9 +4234,10 @@ sessions](#saved-sessions)), leaves these open:
 9. Rewinding: going back to an earlier message, with the files put back as they were then (see
    [Rewinding](#rewinding)) (done).
 10. Skills: the loader, the bundled superpowers skills, and Tachikoma's own; Tachikoma offers to
-    turn what it has learned into new skills, saved only on your yes (see [Skills](#skills)) (this
-    release).
-11. Search of the codebase by meaning, with EmbeddingGemma 2.
+    turn what it has learned into new skills, saved only on your yes (see [Skills](#skills))
+    (done).
+11. Search of the codebase by meaning, with EmbeddingGemma 2 (see
+    [Search by meaning](#search-by-meaning)) (this release).
 12. A budget controller, then handing work to the `claude`, `codex` and `kimi` command-line tools.
 13. Loops: on a timer, and until a task is done; then workflows, saved routes of steps joined by
     checks.

@@ -74,6 +74,8 @@ export function useAppState({
   saved,
   leftLines,
   closeMemory,
+  searchService,
+  searchData,
   memory,
   hooks,
   mcp,
@@ -143,6 +145,8 @@ export function useAppState({
   // worked out for it and where its end goes (release 7 plan, Task 21).
   const leaving = useRef(false);
   const leavingLine = useRef<string | null>(null); // the removing line in the box's line's place (choice 121)
+  // The leaving's wait for search's refresh, which Ctrl-C cuts (release 11 plan, step 17; keyRouting.ts, onInput).
+  const refreshWait = useRef<AbortController | null>(null);
   const [reviewing, setReviewing] = useState<{ protection: Protection; onEnd: (end: ReviewEnd) => void; read?: ToReview } | null>(null);
   // Who has the terminal (owner.ts): how many hand-overs hold the keyboard, and whether Ink is suspended.
   const [owner] = useState(
@@ -383,7 +387,7 @@ export function useAppState({
     abort, nextId, printUpTo, lookups, shownSegments, setSegments, speed, setSpeed, fileNow, warned, effortNow, waiting,
     leadFromFile, rules, keysWarned, keysRead, launchKeys, launched, asked, notes, newEdit, typed, history, running, phaseRefs,
     happening, late, toolLine, answered, run, copy, leaving, leavingLine, reviewing, setReviewing, saved, sessions, setSessions,
-    editingBack, leftLines, closeMemory, memory,
+    editingBack, leftLines, closeMemory, searchService, searchData, refreshWait, memory,
     hooks, hookStatus, mcp, mcpList, setMcpList, form, setForm, palette, lastSaid, command, skills,
     formOpen, notifyWait, waitOn, keyed, idleWait, settingsStop, rewindList, setRewindList, rewinding, offers,
     editorRun,

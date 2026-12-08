@@ -85,7 +85,7 @@ describe("readSettings", () => {
       expect(problem({ scrollSpeed: bad })).toBe(`settings.json: "scrollSpeed" must be a number above 0, up to 20 (got "${bad}")`);
     }
     expect(problem({ status: ["lead", "nope"] })).toBe(
-      'settings.json: "status" must be one of: lead, context, tokens, cost, mode, errors, memory, project, time, ' +
+      'settings.json: "status" must be one of: lead, context, tokens, cost, mode, errors, memory, index, project, time, ' +
         'tasks, tools (got "nope")',
     );
   });
@@ -364,6 +364,23 @@ describe("readSettings", () => {
       for (const bad of ["no", "false", 0, null, {}]) {
         expect(problem({ superpowers: bad })).toBe(
           `settings.json: "superpowers" must be true or false, without quotes (got ${JSON.stringify(bad)})`,
+        );
+      }
+    });
+  });
+
+  // Release 11 plan, step 16: search, true or false, as superpowers is; no entry leaves it unset (on, resolve's).
+  describe("search", () => {
+    it("reads false and true with no warning, and leaves it unset when absent", () => {
+      expect(read({ search: false })).toEqual({ settings: { search: false }, warnings: [] });
+      expect(read({ search: true })).toEqual({ settings: { search: true }, warnings: [] });
+      expect(read({})).toEqual({ settings: {}, warnings: [] });
+    });
+
+    it("refuses a value that is not true or false, with disableAllHooks's words", () => {
+      for (const bad of ["no", "false", 0, null, {}]) {
+        expect(problem({ search: bad })).toBe(
+          `settings.json: "search" must be true or false, without quotes (got ${JSON.stringify(bad)})`,
         );
       }
     });

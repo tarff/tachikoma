@@ -593,6 +593,33 @@ describe("expand", () => {
   });
 });
 
+// Release 11 plan, step 15 (Q10 (i)(a)): each command the skill starts is said through the caller's started, so the
+// lead's turn counts as one that may have changed files; one blocked, refused or never reached starts nothing and says
+// nothing.
+describe("expand's word that a command was started", () => {
+  it("is given once for each command started, as it starts", async () => {
+    const heard: string[] = [];
+    const s = setup("A: !`first`\nB: !`second`", { more: { started: () => void heard.push("started") } });
+    const start = s.e.executor.start;
+    s.e.executor = { ...s.e.executor, start: (...a) => (heard.push("start"), start(...a)) };
+    await expand(s.e);
+    expect(heard).toEqual(["start", "started", "start", "started"]);
+  });
+
+  it("is not given for a command a hook blocked, nor when the skill was refused before running any", async () => {
+    let heard = 0;
+    const started = () => void heard++;
+    const blocked = setup("A: !`first`\nB: !`second`", { hooks: { first: { block: "nope" } }, more: { started } });
+    await expand(blocked.e);
+    expect(heard).toBe(1);
+    const no = setup("A: !`first`\nB: !`second`", { answers: [true, false], more: { started } });
+    expect(await expand(no.e)).toHaveProperty("declined", true);
+    const stop = setup("A: !`first`", { hooks: { first: { stop: "enough" } }, more: { started } });
+    expect(await expand(stop.e)).toHaveProperty("declined", true);
+    expect(heard).toBe(1);
+  });
+});
+
 // Real dispatch (plan, revision 2, G2): the hooks are Tachikoma's own, running a Node script in exec form, no shell.
 describe("expand with real hooks", { timeout: 15_000 }, () => {
   const SCRIPT = `const fs = require("fs");

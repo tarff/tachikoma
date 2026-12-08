@@ -24,6 +24,10 @@ export interface ToolContext {
   // the read came back or the write was made, for the `paths` skills a file switches on (release 10 plan, step 14; A7).
   // Given by the lead's session alone, for every call, hooks or none; unlike `report` it costs no read.
   touched?: (abs: string, outside: boolean) => void;
+  // Files may have changed (release 11 plan, step 15; Q10 (i)): write_file and edit_file call it once a write inside
+  // the project was made, and the shell tool once it has started a command. Given by the session for every call,
+  // whatever else is on; a subagent's session tells nothing.
+  mayHaveChanged?: () => void;
 }
 
 // The answer to "about to change this file": `refused`, why the file must not be written, as no record of a missing

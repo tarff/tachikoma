@@ -2,3 +2,5 @@ node_modules/
 dist/
 dist-test-*/
 .tachikoma/
+.search-test/
+__pycache__/

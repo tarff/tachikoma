@@ -1,0 +1,957 @@
+{
+ "commit": "2ac698efa76d8d4c8f277f6ef35837af381dd780",
+ "files": 536,
+ "binary_skipped": 0,
+ "pieces": 2032,
+ "build_seconds_bf16": 405.7,
+ "T_main_first_ts_file": {
+  "questions": 34,
+  "first": 7,
+  "top_5": 24,
+  "top_10": 30,
+  "positions": [
+   2,
+   2,
+   145,
+   3,
+   2,
+   2,
+   2,
+   6,
+   2,
+   8,
+   7,
+   1,
+   8,
+   7,
+   2,
+   1,
+   2,
+   4,
+   1,
+   14,
+   2,
+   5,
+   2,
+   10,
+   11,
+   3,
+   4,
+   1,
+   1,
+   3,
+   1,
+   13,
+   4,
+   1
+  ]
+ },
+ "T_any_answer": {
+  "questions": 34,
+  "first": 16,
+  "top_5": 29,
+  "top_10": 32,
+  "positions": [
+   2,
+   2,
+   145,
+   3,
+   1,
+   1,
+   2,
+   1,
+   2,
+   8,
+   7,
+   1,
+   8,
+   1,
+   2,
+   1,
+   2,
+   1,
+   1,
+   1,
+   2,
+   1,
+   2,
+   1,
+   11,
+   1,
+   4,
+   1,
+   1,
+   2,
+   1,
+   3,
+   2,
+   1
+  ]
+ },
+ "T_main_exact": {
+  "questions": 17,
+  "first": 5,
+  "top_5": 13,
+  "top_10": 16,
+  "positions": [
+   2,
+   3,
+   2,
+   8,
+   7,
+   1,
+   8,
+   2,
+   2,
+   1,
+   2,
+   2,
+   11,
+   4,
+   1,
+   1,
+   1
+  ]
+ },
+ "T_main_looser": {
+  "questions": 17,
+  "first": 2,
+  "top_5": 11,
+  "top_10": 14,
+  "positions": [
+   2,
+   145,
+   2,
+   2,
+   6,
+   2,
+   7,
+   1,
+   4,
+   14,
+   5,
+   10,
+   3,
+   1,
+   3,
+   13,
+   4
+  ]
+ },
+ "D_any_answer": {
+  "questions": 8,
+  "first": 7,
+  "top_5": 7,
+  "top_10": 7,
+  "positions": [
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   14,
+   1
+  ]
+ },
+ "questions": [
+  {
+   "id": "T1",
+   "kind": "exact",
+   "ts": 2,
+   "any": 2,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/tests/core/datadir.test.ts",
+    "tachikoma/src/core/datadir.ts",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a.md",
+    "tachikoma/tests/tools/files.test.ts",
+    "tachikoma/docs/plans/2026-11-25-tachikoma-cleanup-design.md",
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-30-review-fixes.md",
+    "tachikoma/docs/plans/2026-10-23-tachikoma-release-2.md",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/tests/cli.test.ts"
+   ]
+  },
+  {
+   "id": "T2",
+   "kind": "looser",
+   "ts": 2,
+   "any": 2,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/src/exec/env.ts",
+    "tachikoma/skills/superpowers/using-superpowers/references/tachikoma-tools.md",
+    "tachikoma/README.md",
+    "tachikoma/src/safety/rules.ts",
+    "tachikoma/docs/plans/2026-10-23-tachikoma-release-2.md",
+    "tachikoma/src/auth/private.ts",
+    "tachikoma/tests/exec/env.test.ts",
+    "tachikoma/src/safety/split.ts",
+    "tachikoma/tests/safety/rules.test.ts"
+   ]
+  },
+  {
+   "id": "T3",
+   "kind": "looser",
+   "ts": 145,
+   "any": 145,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-release-1.md",
+    "tachikoma/src/exec/env.ts",
+    "tachikoma/src/tools/shell.ts",
+    "tachikoma/docs/plans/2026-11-23-tachikoma-release-8e-design.md",
+    "tachikoma/docs/plans/2026-11-13-tachikoma-background-commands.md",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/src/safety/split.ts",
+    "tachikoma/docs/plans/2026-11-09-tachikoma-release-8b.md",
+    "tachikoma/src/hooks/tools.ts"
+   ]
+  },
+  {
+   "id": "T4",
+   "kind": "exact",
+   "ts": 3,
+   "any": 3,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-11-13-tachikoma-background-commands.md",
+    "tachikoma/docs/plans/2026-11-13-tachikoma-background-commands-design.md",
+    "tachikoma/src/tools/commands.ts",
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-11-23-tachikoma-release-8e-design.md",
+    "tachikoma/src/tui/app/constants.ts",
+    "tachikoma/docs/plans/2026-11-09-tachikoma-release-8b.md",
+    "tachikoma/src/clilib.ts",
+    "tachikoma/tests/tools/commands.test.ts",
+    "tachikoma/docs/plans/2026-10-25-tachikoma-release-4-design.md"
+   ]
+  },
+  {
+   "id": "T5",
+   "kind": "looser",
+   "ts": 2,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-11-13-tachikoma-background-commands-design.md",
+    "tachikoma/src/tools/commands.ts",
+    "tachikoma/docs/plans/2026-11-13-tachikoma-background-commands.md",
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-25-tachikoma-release-4-design.md",
+    "tachikoma/skills/superpowers/using-superpowers/references/codex-tools.md",
+    "tachikoma/src/exec/executor.ts",
+    "tachikoma/src/core/tasks.ts",
+    "tachikoma/tests/tools/commands.test.ts",
+    "tachikoma/src/memory/hub.ts"
+   ]
+  },
+  {
+   "id": "T6",
+   "kind": "looser",
+   "ts": 2,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-11-13-tachikoma-background-commands-design.md",
+    "tachikoma/src/exec/log.ts",
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-11-19-tachikoma-release-8d-design.md",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md",
+    "tachikoma/src/tui/app/constants.ts",
+    "tachikoma/scripts/8d/measure-note.mjs",
+    "tachikoma/src/memory/hub.ts",
+    "tachikoma/src/cli.tsx",
+    "tachikoma/src/clilib.ts"
+   ]
+  },
+  {
+   "id": "T7",
+   "kind": "exact",
+   "ts": 2,
+   "any": 2,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/src/core/permissions.ts",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/docs/plans/2026-10-30-tachikoma-release-7-design.md",
+    "tachikoma/src/cli.tsx",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-design.md",
+    "tachikoma/src/clilib.ts",
+    "tachikoma/docs/plans/2026-11-18-tachikoma-release-8c-2b-design.md",
+    "tachikoma/tests/core/permissions.test.ts",
+    "tachikoma/docs/plans/2026-11-23-tachikoma-release-8e-design.md"
+   ]
+  },
+  {
+   "id": "T8",
+   "kind": "looser",
+   "ts": 6,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-30-tachikoma-release-7-design.md",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/src/skills/models.ts",
+    "tachikoma/docs/plans/2026-11-23-tachikoma-release-8e-design.md",
+    "tachikoma/src/core/permissions.ts",
+    "tachikoma/tests/core/auto.test.ts",
+    "tachikoma/src/tui/app/constants.ts",
+    "tachikoma/src/core/session.ts",
+    "tachikoma/src/tui/app/queue.ts"
+   ]
+  },
+  {
+   "id": "T9",
+   "kind": "looser",
+   "ts": 2,
+   "any": 2,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/src/safety/rules.ts",
+    "tachikoma/docs/plans/2026-10-30-tachikoma-release-7-design.md",
+    "tachikoma/tests/safety/rules.test.ts",
+    "tachikoma/README.md",
+    "tachikoma/src/safety/split.ts",
+    "tachikoma/src/settings.ts",
+    "tachikoma/tests/safety/split.test.ts",
+    "tachikoma/tests/settings.test.ts",
+    "tachikoma/src/hooks/config.ts"
+   ]
+  },
+  {
+   "id": "T10",
+   "kind": "exact",
+   "ts": 8,
+   "any": 8,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/docs/plans/2026-10-30-tachikoma-release-7-design.md",
+    "tachikoma/src/core/permissions.ts",
+    "tachikoma/docs/plans/2026-11-23-tachikoma-release-8e-design.md",
+    "tachikoma/src/skills/models.ts",
+    "tachikoma/docs/plans/2026-11-17-tachikoma-system-prompt-design.md",
+    "tachikoma/src/safety/judge.ts",
+    "tachikoma/tests/core/auto.test.ts",
+    "tachikoma/src/tui/app/constants.ts"
+   ]
+  },
+  {
+   "id": "T11",
+   "kind": "exact",
+   "ts": 7,
+   "any": 7,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-10-30-tachikoma-release-7-design.md",
+    "tachikoma/README.md",
+    "tachikoma/src/safety/gitconfig.ts",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/tests/safety/rules.test.ts",
+    "tachikoma/.gitignore",
+    "tachikoma/src/safety/protected.ts",
+    "tachikoma/src/safety/rules.ts",
+    "tachikoma/docs/plans/2026-11-09-tachikoma-release-8b-design.md",
+    "tachikoma/src/sandbox/mounts.ts"
+   ]
+  },
+  {
+   "id": "T12",
+   "kind": "exact",
+   "ts": 1,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/src/core/fit.ts",
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a.md",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a-design.md",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md",
+    "tachikoma/tests/core/fit.test.ts",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-design.md",
+    "tachikoma/src/core/shorten.ts",
+    "tachikoma/tests/core/shorten.test.ts",
+    "tachikoma/scripts/live-8a.mjs"
+   ]
+  },
+  {
+   "id": "T13",
+   "kind": "exact",
+   "ts": 8,
+   "any": 8,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/src/core/rewindWords.ts",
+    "tachikoma/src/tui/app/constants.ts",
+    "tachikoma/src/core/session.ts",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a.md",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a-design.md",
+    "tachikoma/src/core/shorten.ts",
+    "tachikoma/src/core/transcript.ts",
+    "tachikoma/docs/plans/2026-11-17-tachikoma-system-prompt-design.md"
+   ]
+  },
+  {
+   "id": "T14",
+   "kind": "looser",
+   "ts": 7,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-11-29-tachikoma-release-9-design.md",
+    "tachikoma/docs/plans/2026-10-28-tachikoma-release-6-design.md",
+    "tachikoma/src/core/rewindWords.ts",
+    "tachikoma/src/core/checkpoints.ts",
+    "tachikoma/src/core/transcript.ts",
+    "tachikoma/src/core/restore.ts",
+    "tachikoma/src/tui/app/rewind.ts",
+    "tachikoma/tests/core/restore.test.ts",
+    "tachikoma/src/clilib.ts"
+   ]
+  },
+  {
+   "id": "T15",
+   "kind": "exact",
+   "ts": 2,
+   "any": 2,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-10-25-tachikoma-release-4-design.md",
+    "tachikoma/src/core/instructions.ts",
+    "tachikoma/docs/plans/2026-10-26-tachikoma-release-4.md",
+    "tachikoma/skills/superpowers/diagnosing-superpowers/templates/case.md",
+    "tachikoma/src/cli.tsx",
+    "tachikoma/tests/core/instructions.test.ts",
+    "tachikoma/README.md",
+    "tachikoma/skills/superpowers/using-superpowers/references/muse-tools.md",
+    "tachikoma/src/clilib.ts",
+    "tachikoma/skills/superpowers/diagnosing-superpowers/references/session-discovery.md"
+   ]
+  },
+  {
+   "id": "T16",
+   "kind": "looser",
+   "ts": 1,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/src/tui/git.ts",
+    "tachikoma/skills/superpowers/finishing-a-development-branch/SKILL.md",
+    "tachikoma/skills/superpowers/using-superpowers/references/codex-tools.md",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/src/clilib.ts",
+    "tachikoma/skills/superpowers/subagent-driven-development/scripts/sdd-repo",
+    "tachikoma/docs/plans/2026-11-17-tachikoma-system-prompt-design.md",
+    "tachikoma/README.md",
+    "tachikoma/src/sandbox/copies.ts",
+    "tachikoma/src/tui/app/state.ts"
+   ]
+  },
+  {
+   "id": "T17",
+   "kind": "exact",
+   "ts": 2,
+   "any": 2,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/src/core/exportText.ts",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a.md",
+    "tachikoma/src/core/transcript.ts",
+    "tachikoma/skills/superpowers/executing-plans/SKILL.md",
+    "tachikoma/src/core/session.ts",
+    "tachikoma/docs/plans/2026-11-09-tachikoma-release-8b.md",
+    "tachikoma/src/clilib.ts",
+    "tachikoma/src/tui/app/constants.ts",
+    "tachikoma/src/tools/shell.ts"
+   ]
+  },
+  {
+   "id": "T18",
+   "kind": "looser",
+   "ts": 4,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/tests/sandbox/livelink.test.ts",
+    "tachikoma/src/sandbox/mounts.ts",
+    "tachikoma/src/safety/gitconfig.ts",
+    "tachikoma/docs/plans/2026-10-30-tachikoma-release-7-design.md",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md",
+    "tachikoma/docs/plans/2026-11-09-tachikoma-release-8b-design.md",
+    "tachikoma/docs/plans/2026-11-17-tachikoma-system-prompt-design.md",
+    "tachikoma/src/clilib.ts"
+   ]
+  },
+  {
+   "id": "T19",
+   "kind": "exact",
+   "ts": 1,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/src/sandbox/image.ts",
+    "tachikoma/tests/sandbox/image.test.ts",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/src/sandbox/executor.ts",
+    "tachikoma/README.md",
+    "tachikoma/tests/sandbox/sitesReal.test.ts",
+    "tachikoma/tests/sandbox/docker.test.ts",
+    "tachikoma/tests/sandbox/executor.test.ts",
+    "tachikoma/docs/plans/2026-10-30-tachikoma-release-7-design.md",
+    "tachikoma/src/sandbox/docker.ts"
+   ]
+  },
+  {
+   "id": "T20",
+   "kind": "looser",
+   "ts": 14,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/docs/plans/2026-11-29-tachikoma-release-9-design.md",
+    "tachikoma/src/sandbox/copies.ts",
+    "tachikoma/tests/core/session.test.ts",
+    "tachikoma/tests/sandbox/copies.test.ts",
+    "tachikoma/skills/tachikoma/reviewing-sandbox-work/SKILL.md",
+    "tachikoma/src/core/checkpoints.ts",
+    "tachikoma/src/clilib.ts",
+    "tachikoma/tests/sandbox/copy.test.ts"
+   ]
+  },
+  {
+   "id": "T21",
+   "kind": "exact",
+   "ts": 2,
+   "any": 2,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/src/sandbox/executor.ts",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/docs/plans/2026-10-30-tachikoma-release-7-design.md",
+    "tachikoma/tests/sandbox/executor.test.ts",
+    "tachikoma/scripts/measure-sandbox.mjs",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md",
+    "tachikoma/src/sandbox/image.ts",
+    "tachikoma/src/settings.ts",
+    "tachikoma/tests/sandbox/docker.test.ts"
+   ]
+  },
+  {
+   "id": "T22",
+   "kind": "looser",
+   "ts": 5,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-11-09-tachikoma-release-8b-design.md",
+    "tachikoma/docs/plans/2026-11-23-tachikoma-release-8e-design.md",
+    "tachikoma/docs/plans/2026-11-09-tachikoma-release-8b.md",
+    "tachikoma/src/hooks/answer.ts",
+    "tachikoma/src/hooks/hooks.ts",
+    "tachikoma/src/hooks/run.ts",
+    "tachikoma/tests/hooks/answer.test.ts",
+    "tachikoma/src/core/session.ts",
+    "tachikoma/tests/tui/describe.test.ts"
+   ]
+  },
+  {
+   "id": "T23",
+   "kind": "exact",
+   "ts": 2,
+   "any": 2,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/src/hooks/hooks.ts",
+    "tachikoma/src/core/session.ts",
+    "tachikoma/docs/plans/2026-11-09-tachikoma-release-8b.md",
+    "tachikoma/docs/plans/2026-11-09-tachikoma-release-8b-design.md",
+    "tachikoma/docs/plans/2026-11-23-tachikoma-release-8e-design.md",
+    "tachikoma/tests/hooks/hooks.test.ts",
+    "tachikoma/tests/core/session.test.ts",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a.md",
+    "tachikoma/src/cli.tsx"
+   ]
+  },
+  {
+   "id": "T24",
+   "kind": "looser",
+   "ts": 10,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-design.md",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c.md",
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-11-17-tachikoma-release-8c-2a.md",
+    "tachikoma/src/mcp/tools.ts",
+    "tachikoma/src/mcp/servers.ts",
+    "tachikoma/src/mcp/server.ts",
+    "tachikoma/src/cli.tsx",
+    "tachikoma/scripts/8d/lesson-families.mjs",
+    "tachikoma/src/mcp/answers.ts"
+   ]
+  },
+  {
+   "id": "T25",
+   "kind": "exact",
+   "ts": 11,
+   "any": 11,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-design.md",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c.md",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-design-review.md",
+    "tachikoma/skills/superpowers/writing-skills/references/anthropic-best-practices.md",
+    "tachikoma/src/mcp/tools.ts",
+    "tachikoma/src/mcp/search.ts",
+    "tachikoma/src/settings.ts",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-review.md",
+    "tachikoma/src/hooks/tools.ts"
+   ]
+  },
+  {
+   "id": "T26",
+   "kind": "looser",
+   "ts": 3,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md",
+    "tachikoma/src/mcp/place.ts",
+    "tachikoma/docs/plans/2026-11-17-tachikoma-release-8c-2a-design.md",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-design.md",
+    "tachikoma/docs/plans/2026-11-17-tachikoma-release-8c-2a.md",
+    "tachikoma/tests/sandbox/mcpBox.test.ts",
+    "tachikoma/src/mcp/box.ts",
+    "tachikoma/docs/plans/2026-11-18-tachikoma-release-8c-2b-design.md",
+    "tachikoma/docs/plans/2026-11-13-tachikoma-background-commands-design.md"
+   ]
+  },
+  {
+   "id": "T27",
+   "kind": "exact",
+   "ts": 4,
+   "any": 4,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-11-19-tachikoma-release-8d-design.md",
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md",
+    "tachikoma/src/tools/memory.ts",
+    "tachikoma/src/memory/saver.ts",
+    "tachikoma/scripts/8d/measure-search.mjs",
+    "tachikoma/src/memory/client.ts",
+    "tachikoma/src/core/session.ts",
+    "tachikoma/scripts/8d/measure-note.mjs",
+    "tachikoma/scripts/8d/measure-save.mjs"
+   ]
+  },
+  {
+   "id": "T28",
+   "kind": "looser",
+   "ts": 1,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/src/memory/saver.ts",
+    "tachikoma/docs/plans/2026-11-19-tachikoma-release-8d-design.md",
+    "tachikoma/tests/memory/saver.test.ts",
+    "tachikoma/scripts/8d/measure-save.mjs",
+    "tachikoma/README.md",
+    "tachikoma/tests/memory/turns.test.ts",
+    "tachikoma/src/core/session.ts",
+    "tachikoma/scripts/8d/turns.mjs",
+    "tachikoma/src/memory/lessons.ts",
+    "tachikoma/tests/tools/memory.test.ts"
+   ]
+  },
+  {
+   "id": "T29",
+   "kind": "exact",
+   "ts": 1,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/src/skills/listing.ts",
+    "tachikoma/tests/skills/listing.test.ts",
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-12-02-tachikoma-release-10-design.md",
+    "tachikoma/src/core/fit.ts",
+    "tachikoma/src/tools/skill.ts",
+    "tachikoma/tests/skills/draft.test.ts",
+    "tachikoma/src/skills/draft.ts",
+    "tachikoma/src/core/session.ts",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md"
+   ]
+  },
+  {
+   "id": "T30",
+   "kind": "looser",
+   "ts": 3,
+   "any": 2,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/tests/skills/disallowed.test.ts",
+    "tachikoma/README.md",
+    "tachikoma/src/skills/disallowed.ts",
+    "tachikoma/docs/plans/2026-12-02-tachikoma-release-10-design.md",
+    "tachikoma/src/skills/commands.ts",
+    "tachikoma/tests/skills/commands.test.ts",
+    "tachikoma/src/tools/skill.ts",
+    "tachikoma/src/exec/executor.ts",
+    "tachikoma/tests/tools/skill.test.ts",
+    "tachikoma/src/safety/rules.ts"
+   ]
+  },
+  {
+   "id": "T31",
+   "kind": "exact",
+   "ts": 1,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/src/providers/pricing.ts",
+    "tachikoma/src/providers/windows.ts",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md",
+    "tachikoma/src/core/stats.ts",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-release-1.md",
+    "tachikoma/README.md",
+    "tachikoma/src/providers/switching.ts",
+    "tachikoma/src/providers/models.ts",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-release-2-design.md",
+    "tachikoma/tests/providers/models.test.ts"
+   ]
+  },
+  {
+   "id": "T32",
+   "kind": "looser",
+   "ts": 13,
+   "any": 3,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-11-23-tachikoma-release-8e-design.md",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-release-1.md",
+    "tachikoma/src/core/session.ts",
+    "tachikoma/src/clilib.ts",
+    "tachikoma/docs/plans/2026-12-02-tachikoma-release-10-design.md",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-design.md",
+    "tachikoma/skills/tachikoma/memory-and-lessons/SKILL.md",
+    "tachikoma/src/core/types.ts",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c.md"
+   ]
+  },
+  {
+   "id": "T33",
+   "kind": "looser",
+   "ts": 4,
+   "any": 2,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-10-28-tachikoma-release-6-design.md",
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-28-tachikoma-release-6.md",
+    "tachikoma/src/settingsWatch.ts",
+    "tachikoma/src/tui/app/liveEdits.ts",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-design.md",
+    "tachikoma/src/settings.ts",
+    "tachikoma/src/tui/app/constants.ts",
+    "tachikoma/docs/plans/2026-11-29-tachikoma-release-9-design.md",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a.md"
+   ]
+  },
+  {
+   "id": "T34",
+   "kind": "exact",
+   "ts": 1,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/src/auth/store.ts",
+    "tachikoma/src/core/datadir.ts",
+    "tachikoma/docs/plans/2026-10-23-tachikoma-release-2.md",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-release-2-design.md",
+    "tachikoma/tests/auth/keychain.test.ts",
+    "tachikoma/src/auth/chatgpt.ts",
+    "tachikoma/src/tui/app/constants.ts",
+    "tachikoma/docs/plans/2026-10-28-tachikoma-release-6.md",
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md"
+   ]
+  },
+  {
+   "id": "D1",
+   "kind": "exact",
+   "ts": null,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-11-18-tachikoma-release-8c-2b-design.md",
+    "tachikoma/src/sandbox/sites.ts",
+    "tachikoma/src/mcp/place.ts",
+    "tachikoma/src/sandbox/proxy.ts",
+    "tachikoma/tests/sandbox/sites.test.ts",
+    "tachikoma/tests/sandbox/sitesReal.test.ts",
+    "tachikoma/src/sandbox/sitesNet.ts",
+    "tachikoma/tests/sandbox/sitesNet.test.ts",
+    "tachikoma/docs/plans/2026-11-17-tachikoma-release-8c-2a-design.md"
+   ]
+  },
+  {
+   "id": "D2",
+   "kind": "looser",
+   "ts": null,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-11-29-tachikoma-release-9-design.md",
+    "tachikoma/README.md",
+    "tachikoma/src/core/rewindWords.ts",
+    "tachikoma/src/tui/app/rewind.ts",
+    "tachikoma/src/core/session.ts",
+    "tachikoma/src/tui/PromptList.tsx",
+    "tachikoma/docs/plans/2026-10-28-tachikoma-release-6-design.md",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a-design.md",
+    "tachikoma/docs/plans/2026-11-17-tachikoma-system-prompt-design.md",
+    "tachikoma/src/core/transcript.ts"
+   ]
+  },
+  {
+   "id": "D3",
+   "kind": "exact",
+   "ts": null,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/src/clilib.ts",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a-design.md",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a.md",
+    "tachikoma/src/core/sessions.ts",
+    "tachikoma/src/cli.tsx",
+    "tachikoma/src/tui/SessionList.tsx",
+    "tachikoma/src/tui/app/queue.ts",
+    "tachikoma/src/core/transcript.ts",
+    "tachikoma/src/tui/app/constants.ts"
+   ]
+  },
+  {
+   "id": "D4",
+   "kind": "looser",
+   "ts": null,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c.md",
+    "tachikoma/docs/plans/2026-11-17-tachikoma-release-8c-2a.md",
+    "tachikoma/docs/plans/2026-11-17-tachikoma-release-8c-2a-design.md",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-design.md",
+    "tachikoma/src/clilib.ts",
+    "tachikoma/docs/plans/2026-11-18-tachikoma-release-8c-2b-design.md",
+    "tachikoma/src/mcp/answers.ts",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md",
+    "tachikoma/src/cli.tsx"
+   ]
+  },
+  {
+   "id": "D5",
+   "kind": "looser",
+   "ts": 18,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-11-09-tachikoma-release-8b-design.md",
+    "tachikoma/docs/plans/2026-11-09-tachikoma-release-8b.md",
+    "tachikoma/src/hooks/tools.ts",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-design.md",
+    "tachikoma/docs/plans/2026-10-30-tachikoma-release-7-design.md",
+    "tachikoma/src/hooks/run.ts",
+    "tachikoma/src/hooks/hooks.ts",
+    "tachikoma/tests/hooks/tools.test.ts",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md"
+   ]
+  },
+  {
+   "id": "D6",
+   "kind": "exact",
+   "ts": null,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/README.md",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-release-2-design.md",
+    "tachikoma/docs/plans/2026-10-23-tachikoma-release-2.md",
+    "tachikoma/src/auth/chatgpt.ts",
+    "tachikoma/src/providers/models.ts",
+    "tachikoma/tests/auth/chatgpt.test.ts",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md",
+    "tachikoma/src/providers/chatgpt.ts",
+    "tachikoma/src/auth/store.ts",
+    "tachikoma/src/auth/access.ts"
+   ]
+  },
+  {
+   "id": "D7",
+   "kind": "exact",
+   "ts": null,
+   "any": 14,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/docs/plans/2026-11-25-tachikoma-cleanup-design.md",
+    "tachikoma/docs/plans/2026-11-10-tachikoma-release-8c-review.md",
+    "tachikoma/docs/plans/2026-11-23-tachikoma-release-8e-design.md",
+    "tachikoma/docs/plans/2026-10-25-tachikoma-release-3.md",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-release-1.md",
+    "tachikoma/docs/plans/2026-10-30-review-fixes.md",
+    "tachikoma/docs/plans/2026-10-26-tachikoma-release-4.md",
+    "tachikoma/docs/plans/2026-11-19-tachikoma-release-8d-design.md",
+    "tachikoma/docs/plans/2026-10-23-tachikoma-release-2.md",
+    "tachikoma/docs/plans/2026-11-06-tachikoma-release-8a-design.md"
+   ]
+  },
+  {
+   "id": "D8",
+   "kind": "looser",
+   "ts": null,
+   "any": 1,
+   "missing_answers": [],
+   "top_10": [
+    "tachikoma/skills/tachikoma/reviewing-sandbox-work/SKILL.md",
+    "tachikoma/README.md",
+    "tachikoma/tests/sandbox/copies.test.ts",
+    "tachikoma/skills/superpowers/using-superpowers/references/codex-tools.md",
+    "tachikoma/docs/plans/2026-10-30-tachikoma-release-7-design.md",
+    "tachikoma/src/sandbox/apply.ts",
+    "tachikoma/docs/plans/2026-10-31-tachikoma-release-7.md",
+    "tachikoma/tests/sandbox/copy.test.ts",
+    "tachikoma/docs/plans/2026-10-22-tachikoma-design.md",
+    "tachikoma/src/sandbox/changes.ts"
+   ]
+  }
+ ]
+}

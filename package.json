@@ -12,6 +12,7 @@
     "dist",
     "memory",
     "sandbox",
+    "search",
     "skills"
   ],
   "engines": {

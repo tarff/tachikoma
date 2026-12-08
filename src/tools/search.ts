@@ -18,19 +18,28 @@ const posix = (p: string) => p.split(path.sep).join("/");
 // The .gitignore in `folder`, read with the `ignore` library, which skips a line that does not parse
 // as git does. No git is run: a repository's own settings can make git run programs. One that is a
 // link is not followed, as git does not (gitignore(5), git 2.41), and one with more than one name is
-// checked as read_file checks a path, since it may be a hard link to a file in the data folder.
-export async function rulesIn(folder: string): Promise<Rules> {
+// checked as read_file checks a path, since it may be a hard link to a file in the data folder. `unread`, when given,
+// is told of one that is there but cannot be looked up or read, or that the check refuses (release 11 plan, step 8,
+// and its review, the user's choice); Glob and Grep give none.
+export async function rulesIn(folder: string, unread?: (p: string) => void): Promise<Rules> {
   const file = path.join(folder, ".gitignore");
-  const kind = await lstat(file, { bigint: true }).catch(() => null);
+  const kind = await lstat(file, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== "ENOENT") unread?.(file);
+    return null;
+  });
   if (!kind?.isFile()) return [];
   if (kind.nlink > 1n) {
     try {
       resolveIn(folder, file);
     } catch {
+      unread?.(file);
       return [];
     }
   }
-  const text = await readFile(file, "utf8").catch(() => null);
+  const text = await readFile(file, "utf8").catch(() => {
+    unread?.(file);
+    return null;
+  });
   return text === null ? [] : [{ base: folder, rules: ignore().add(text) }];
 }
 
@@ -51,19 +60,29 @@ const id = (p: string) => stat(p, { bigint: true }).catch(() => null);
 // Every file under `folder`, as git would list them: no `.git`, nothing the .gitignore files leave
 // out (a folder they leave out is not looked inside, since git cannot bring back what is in it), and
 // Tachikoma's data folder and settings files skipped. No link or junction is followed, so the walk
-// cannot loop or be led out of the folder. A folder that cannot be read is skipped. `settings` is what
-// the settings folder is; a folder is compared with it only when it holds a file with one of the
-// settings files' names.
-async function* walk(folder: string, rules: Rules, data: BigIntStats | null, settings: BigIntStats | null, signal?: AbortSignal): AsyncGenerator<string> {
+// cannot loop or be led out of the folder. A folder that cannot be read is skipped, and `unread`, when
+// given, told of it, as rulesIn tells it. `settings` is what the settings folder is; a folder is
+// compared with it only when it holds a file with one of the settings files' names.
+async function* walk(
+  folder: string,
+  rules: Rules,
+  data: BigIntStats | null,
+  settings: BigIntStats | null,
+  signal?: AbortSignal,
+  unread?: (p: string) => void,
+): AsyncGenerator<string> {
   signal?.throwIfAborted();
-  const here = [...rules, ...(await rulesIn(folder))];
-  const entries = await readdir(folder, { withFileTypes: true }).catch(() => []);
+  const here = [...rules, ...(await rulesIn(folder, unread))];
+  const entries = await readdir(folder, { withFileTypes: true }).catch(() => {
+    unread?.(folder);
+    return [];
+  });
   for (const e of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
     const abs = path.join(folder, e.name);
     if (e.isSymbolicLink()) continue;
     if (e.isDirectory()) {
       if (e.name === ".git" || ignored(here, abs, true) || same(await id(abs), data)) continue;
-      yield* walk(abs, here, data, settings, signal);
+      yield* walk(abs, here, data, settings, signal, unread);
     } else if (e.isFile() && !ignored(here, abs, false) && !(settingsName(e.name) && same(await id(folder), settings))) yield abs;
   }
 }
@@ -76,15 +95,21 @@ async function allowed(start: string, ctx: ToolContext, verb: string): Promise<v
 }
 
 // The files under `abs`, a folder or one file, once checked, with the project's .gitignore rules from the root down
-// when it is inside the project: LocalWorkspace's walk (exec/local.ts).
-export async function* filesIn(root: string, abs: string, outside: boolean, signal?: AbortSignal): AsyncGenerator<string> {
+// when it is inside the project: LocalWorkspace's walk (exec/local.ts). `unread` as for walk.
+export async function* filesIn(
+  root: string,
+  abs: string,
+  outside: boolean,
+  signal?: AbortSignal,
+  unread?: (p: string) => void,
+): AsyncGenerator<string> {
   const real = await realpath(abs);
   // The rules of each folder above the start, from the project root down; the walk reads the start's own.
   const rules: Rules = [];
   if (!outside) {
     let folder = await realpath(root);
     for (const part of path.relative(folder, real).split(path.sep).filter(Boolean)) {
-      rules.push(...(await rulesIn(folder)));
+      rules.push(...(await rulesIn(folder, unread)));
       folder = path.join(folder, part);
     }
   }
@@ -92,7 +117,7 @@ export async function* filesIn(root: string, abs: string, outside: boolean, sign
     if (!ignored(rules, real, false)) yield real;
     return;
   }
-  yield* walk(real, rules, await id(dataDir()), await id(settingsDir()), signal);
+  yield* walk(real, rules, await id(dataDir()), await id(settingsDir()), signal, unread);
 }
 
 // Lines up to the size every tool's output is cut at, leaving room for the note of how many more;

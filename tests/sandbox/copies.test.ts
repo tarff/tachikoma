@@ -6,9 +6,9 @@ import { describe, expect, it, onTestFinished } from "vitest";
 import { dropOnExit } from "../../src/clilib.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import { toReview } from "../../src/sandbox/apply.js";
-import { boxCheck, dropIfNothing, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
+import { appliedSomething, boxCheck, dropIfNothing, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
-import type { ReviewEnd } from "../../src/tui/Review.js";
+import type { Done, ReviewEnd } from "../../src/tui/Review.js";
 import { removeTree, tempDir } from "../helpers.js";
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -286,6 +286,51 @@ describe("tachi review <name>", () => {
       "The copy is kept; tachi review s1 opens it again.",
     ]);
   });
+
+  // Release 11 plan, step 17, part A: the review's outcomes reach the caller, which is told the project's folder after
+  // a review that applied something: a change applied, or a conflict merged; a review stopped at a conflict's question
+  // still counts when an earlier change was applied. "Later", a discard, and a review whose every change was skipped,
+  // refused or failed tell it nothing.
+  const ended = (outcomes: Done[], how: ReviewEnd["how"] = "applied"): ReviewEnd =>
+    ({ how, outcomes, removed: false, lines: ["made-up summary"] });
+  it.each([
+    ["one change applied", [{ path: "a.txt", result: "applied" }]],
+    ["a conflict merged", [{ path: "a.txt", result: "conflict", mergedTo: "a.txt.tachikoma-merge" }]],
+    ["one applied, then stopped at a conflict's question",
+      [{ path: "a.txt", result: "applied" }, { path: "b.txt", result: "conflict", why: "changed" }]],
+  ] as [string, Done[]][])("tells the caller the project's folder after a review with %s", async (_what, outcomes) => {
+    const w = world();
+    const c = w.copy("s1", { "a.txt": "made-up a\n" });
+    const r = io(w.data, { terminal: true });
+    const applied: string[] = [];
+    r.io.open = async () => ended(outcomes);
+    r.io.applied = async (root) => void applied.push(root);
+    expect(await reviewCommand(["s1"], r.io)).toBe(0);
+    expect(applied).toEqual([c.root]);
+    expect(r.out).toEqual(["made-up summary"]); // the lines first
+    expect(appliedSomething(outcomes)).toBe(true);
+  });
+
+  it.each([
+    ["left for later", ended([], "later")],
+    ["discarded in the review", ended([], "discarded")],
+    ["every change skipped, refused or failed", ended([
+      { path: "a.txt", result: "skipped" },
+      { path: "b.txt", result: "refused", why: "links are applied by hand" },
+      { path: "c.txt", result: "failed", why: "made-up disk failure" },
+      { path: "d.txt", result: "conflict", why: "a binary file; resolve it by hand" },
+    ])],
+  ])("tells the caller nothing after a review %s", async (_what, end) => {
+    const w = world();
+    w.copy("s1", { "a.txt": "made-up a\n" });
+    const r = io(w.data, { terminal: true });
+    const applied: string[] = [];
+    r.io.open = async () => end;
+    r.io.applied = async (root) => void applied.push(root);
+    expect(await reviewCommand(["s1"], r.io)).toBe(0);
+    expect(applied).toEqual([]);
+    expect(appliedSomething(end.outcomes)).toBe(false);
+  });
 });
 
 describe("tachi review <name> --discard", () => {
@@ -298,6 +343,18 @@ describe("tachi review <name> --discard", () => {
     expect(r.out).toEqual(["Removing the copy (2 files)...", "The copy was discarded."]);
     expect(existsSync(c.folder)).toBe(false);
     expect(readdirSync(c.root).sort()).toEqual(["a.txt", "b.txt"]);
+  });
+
+  // Release 11 plan, step 17: a discard applies nothing, so the caller is told nothing.
+  it("tells the caller nothing after a discard", async () => {
+    const w = world();
+    w.copy("s1", { "a.txt": "made-up a\n" }, { changed: { "a.txt": "A\n" } });
+    const r = io(w.data, { answer: true });
+    const applied: string[] = [];
+    r.io.applied = async (root) => void applied.push(root);
+    expect(await reviewCommand(["s1", "--discard"], r.io)).toBe(0);
+    expect(r.out.at(-1)).toBe("The copy was discarded.");
+    expect(applied).toEqual([]);
   });
 
   it("keeps the copy after a no", async () => {

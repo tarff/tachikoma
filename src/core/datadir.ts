@@ -4,9 +4,12 @@ import os from "node:os";
 import path from "node:path";
 
 // Where Tachikoma keeps its own data, such as the saved ChatGPT login (design, "Install").
-// TACHI_DATA_DIR moves it, so tests never touch the real one.
+// TACHI_DATA_DIR moves it, so tests never touch the real one. A relative one is made a full path from the folder
+// Tachikoma was started in, as search and memory hand it to programs run in other folders (Codex second review,
+// point 3).
 export function dataDir(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home = os.homedir()): string {
-  if (env.TACHI_DATA_DIR) return env.TACHI_DATA_DIR;
+  const moved = env.TACHI_DATA_DIR;
+  if (moved) return path.isAbsolute(moved) ? moved : path.resolve(moved);
   if (platform === "win32") return path.join(env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "tachikoma");
   if (platform === "darwin") return path.join(home, "Library", "Application Support", "tachikoma");
   return path.join(home, ".local", "share", "tachikoma");

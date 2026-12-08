@@ -4,6 +4,7 @@ import type { Prompt } from "@modelcontextprotocol/client";
 import { visible } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
 import type { Servers } from "../mcp/servers.js";
+import { SEARCH_WORDS } from "../search/words.js";
 import { clean } from "../skills/listing.js";
 import { resolveIn } from "../tools/files.js";
 import { EXPORT_WORDS, MEMORY_WORDS, REWIND_WORDS, SESSION_WORDS, SHORTEN_WORDS } from "./app/constants.js";
@@ -48,6 +49,7 @@ const COMMANDS: { label: string; run: string; note: string }[] = [
   { label: "/mcp", run: "/mcp", note: "List the MCP servers" }, // release 8c plan, "Lines this plan adds"
   { label: "/memory", run: "/memory", note: MEMORY_WORDS.memoryNote }, // 8d plan, step 28
   { label: "/lesson <text>", run: "/lesson", note: MEMORY_WORDS.lessonNote },
+  { label: "/index", run: "/index", note: SEARCH_WORDS.menuNote }, // release 11 plan, step 19 (the user's W1)
   // Release 10 plan, step 23.
   {
     label: "/new-skill [words]",

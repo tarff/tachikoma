@@ -76,6 +76,9 @@ export interface Settings {
   // true, as no entry, on. Read at the launch only, so a live edit says it waits for the next one (release 10 plan,
   // step 7 and question Q13).
   superpowers?: boolean;
+  // Search of the codebase by meaning (release 11 design): false switches it off everywhere; true, as no entry, on.
+  // Read at the launch only, so a live edit says it waits for the next one (release 11 plan, step 16).
+  search?: boolean;
 }
 
 // The box's limits as the user wrote them (release 7 plan, Task 12): memory in Docker's own units, g or m. Each one
@@ -136,7 +139,9 @@ export function readSettings(text: string, env: NodeJS.ProcessEnv = process.env)
         settings.allowedSites = read.sites;
       }
       else if (name === "hooks") settings.hooks = readHooks(entry, value, warnings, (hooksLeftOut = []));
-      else if (name === "disableAllHooks" || name === "fileCheckpointingEnabled" || name === "superpowers") {
+      else if (
+        name === "disableAllHooks" || name === "fileCheckpointingEnabled" || name === "superpowers" || name === "search"
+      ) {
         if (typeof value !== "boolean") throw wrongType(entry, "true or false, without quotes", value);
         settings[name] = value;
       } else if (name === "mcpServers") settings.mcpServers = readServers(SETTINGS, value, env, warnings);

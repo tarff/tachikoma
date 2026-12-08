@@ -172,7 +172,7 @@ interface Ran {
 }
 
 // What a program said of its failure: its own last line, else its exit code (the user's choice at step 19).
-function said(ran: Ran): string {
+export function said(ran: Ran): string {
   return ran.stderr.split("\n").map((l) => l.trim()).filter(Boolean).at(-1) ?? `exit code: ${ran.code}`;
 }
 
@@ -182,7 +182,7 @@ function said(ran: Ran): string {
 // like) in a path stay as they are; `& exit` so cmd exits with the program's code. A known limit: cmd still expands
 // `%name%` inside quotes (and `!name!` where the user has turned its delayed expansion on), so a path holding a
 // variable's name between two such signs would not reach the program whole.
-function started(p: Program): { file: string; args: string[]; verbatim: boolean } {
+export function started(p: Program): { file: string; args: string[]; verbatim: boolean } {
   if (process.platform !== "win32" || !/\.cmd$/i.test(p.command)) {
     return { file: p.command, args: p.args, verbatim: false };
   }

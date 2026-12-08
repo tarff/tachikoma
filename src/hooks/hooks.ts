@@ -61,13 +61,14 @@ const runsFor = (hook: Hook, event: Event, match?: string, every = false) =>
 // Held by the lead's Hooks and every subagent's, so a live edit reaches them all, and a subagent, which has no prompt of
 // its own, sends the lead's prompt id. `left` stops the async hooks still running as Tachikoma exits, a subagent's
 // among them (stopAsync). `servers`: the MCP servers mcp_tool hooks call (useServers). `launched`: the window's first
-// SessionStart, the launch's, has fired.
+// SessionStart, the launch's, has fired. `started`: told of each hook's command started (onCommand).
 interface Shared {
   config: HooksConfig;
   promptId?: string;
   left: AbortController;
   servers?: Servers;
   launched?: boolean;
+  started?: (event: Event) => void;
 }
 
 // The runs of fires outside a turn, for the next lead turn to begin its list with (release 8e plan, step 4): `runs` those
@@ -107,6 +108,13 @@ export class Hooks {
   // no server is running for one.
   useServers(servers: Servers): void {
     this.#shared.servers = servers;
+  }
+
+  // Told each time the lead's hook's command is started, with its event, as a command may write files (release 11 plan,
+  // step 15; Q10 (iii)(a)): the lead session's word that files may have changed, given by cli.tsx. An mcp_tool hook
+  // starts no command, and a subagent never counts, so neither tells anything.
+  onCommand(started: (event: Event) => void): void {
+    this.#shared.started = started;
   }
 
   // This turn's runs, each added once it has answered, an async hook's to the turn it started in, one fired outside a turn
@@ -239,6 +247,7 @@ export class Hooks {
       // is not waited for, so it has none there.
       const status = hook.async ? undefined : hook.statusMessage;
       if (status !== undefined) this.#bus.emit("hook-status", status, true);
+      if (!hook.mcp && !this.#where.agent) this.#shared.started?.(event);
       let ran: Ran;
       try {
         // runHook adds commandEnv and CLAUDE_PROJECT_DIR; the folder is the project's root (release 8b plan, choice 3). An
