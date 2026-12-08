@@ -66,6 +66,12 @@ function dollarUnits(usd: unknown): number | undefined {
   return whole <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(whole) : undefined;
 }
 
+// A limit must be a safe whole number of its unit above 0 (the plan's A12, as step 7's parsers require); anything else
+// would lift a block or never run out (step 5 review, finding 2).
+function checkLimit(kind: string, value: number): void {
+  if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`budget: the ${kind} limit must be a whole number above 0 (got ${value})`);
+}
+
 export interface BudgetOptions {
   // Each limit unset unless given: time in milliseconds, requests as a count, cost in units (UNITS_PER_DOLLAR a dollar).
   limits?: Partial<Record<LimitKind, number>>;
@@ -88,6 +94,8 @@ export class Budget {
   #limits: Partial<Record<LimitKind, number>>;
   #now: () => number;
   #start: number;
+  #lastTime = 0; // time used at the clock's last good reading
+  #stopping = false; // a hard stop's stoppers and abort are running
   #requests = 0;
   #units = 0;
   #unknown = 0;
@@ -102,6 +110,7 @@ export class Budget {
   #faults = new Set<(e: unknown) => void>();
 
   constructor(o: BudgetOptions = {}) {
+    for (const [kind, value] of Object.entries(o.limits ?? {})) if (value !== undefined) checkLimit(kind, value);
     this.#limits = { ...o.limits };
     this.#now = o.now ?? (() => Date.now());
     this.#start = this.#now();
@@ -145,8 +154,10 @@ export class Budget {
   }
 
   // Sets, changes or (with undefined) removes a limit. One set at or below what is used is reached at once: a hard
-  // one stops everything, and its hit is reported.
+  // one stops everything, and its hit is reported. A value that is not a safe whole number above 0 is refused with a
+  // RangeError and changes nothing.
   set(kind: LimitKind, value: number | undefined): void {
+    if (value !== undefined) checkLimit(kind, value);
     if (value === undefined) delete this.#limits[kind];
     else this.#limits[kind] = value;
     this.#reported.delete(kind);
@@ -176,13 +187,21 @@ export class Budget {
     this.#report(reason);
   }
 
+  // A clock that throws does not break the display: time used is then the last good reading, and a time limit is
+  // left out of what blocks (step 5 review, finding 4).
   snapshot(): BudgetSnapshot {
+    let used = this.#lastTime;
+    try {
+      used = this.#time();
+    } catch {
+      // the last good reading stands
+    }
     return {
-      time: { used: this.#now() - this.#start, max: this.#limits.time },
+      time: { used, max: this.#limits.time },
       requests: { used: this.#requests, max: this.#limits.requests },
       cost: { used: this.#units, max: this.#limits.cost },
       unknown: this.#unknown,
-      blocked: this.#blocking(this.#blockers()),
+      blocked: this.#blocking(this.#blockers(() => {})),
     };
   }
 
@@ -211,17 +230,28 @@ export class Budget {
     return () => this.#faults.delete(fn);
   }
 
+  #time(): number {
+    this.#lastTime = this.#now() - this.#start;
+    return this.#lastTime;
+  }
+
   #out(kind: LimitKind): boolean {
     const max = this.#limits[kind];
     if (max === undefined) return false;
-    const used = kind === "time" ? this.#now() - this.#start : kind === "requests" ? this.#requests : this.#units;
+    const used = kind === "time" ? this.#time() : kind === "requests" ? this.#requests : this.#units;
     return used >= max;
   }
 
-  // What blocks new work now, hard limits first.
-  #blockers(): Reason[] {
+  // What blocks new work now, hard limits first. The clock is read only for a time limit; if it throws, the error
+  // goes to `clockFault` when one is given (the time limit then left out), else out of the call.
+  #blockers(clockFault?: (e: unknown) => void): Reason[] {
     const b: Reason[] = [];
-    if (this.#out("time")) b.push("time");
+    try {
+      if (this.#out("time")) b.push("time");
+    } catch (e) {
+      if (!clockFault) throw e;
+      clockFault(e);
+    }
     if (this.#out("cost")) b.push("cost");
     if (this.#out("requests")) b.push("requests");
     const l = this.#limits;
@@ -234,34 +264,45 @@ export class Budget {
     return this.#named !== undefined && b.includes(this.#named) ? this.#named : b[0];
   }
 
-  // Carries out a hard stop that is due, or lifts one that no longer is; returns what blocks now.
+  // Carries out a hard stop that is due, reports a hard limit that ran out while one is in force, or lifts a stop that
+  // is no longer due; returns what blocks now. A clock that throws keeps neither a money stop from happening nor its
+  // error from coming out of the call afterwards, and while the clock cannot be read no stop is lifted (step 5
+  // review, finding 1).
   #sync(): Reason[] {
-    const b = this.#blockers();
+    const clockFaults: unknown[] = [];
+    const b = this.#blockers((e) => clockFaults.push(e));
     const hard = b.filter((r) => HARD.includes(r));
-    if (this.#named !== undefined && !b.includes(this.#named)) this.#named = hard[0];
+    if (clockFaults.length === 0 && this.#named !== undefined && !b.includes(this.#named)) this.#named = hard[0];
     if (hard.length > 0 && !this.#stopped) {
       const reason = this.#blocking(hard)!;
       this.#named ??= reason;
-      this.#hardStop(reason);
-    } else if (hard.length === 0 && this.#stopped) {
+      this.#hardStop([reason, ...hard.filter((r) => r !== reason)]);
+    } else if (hard.length > 0) {
+      // Each hard limit is reported once, though the stop runs once (step 5 review, finding 3); one that runs out
+      // while the stop's stoppers run is reported after them, by #hardStop.
+      if (!this.#stopping) for (const r of hard) this.#hit(r);
+    } else if (clockFaults.length === 0 && this.#stopped) {
       this.#stopped = false;
       this.#stop = new AbortController();
       this.#changed();
     }
+    if (clockFaults.length > 0) throw clockFaults[0];
     return b;
   }
 
   // The order of the plan's section 5: the state first, so every later ask is refused; then each stopper on its own;
-  // then the signal's abort; and only then the reporters. Nothing thrown on the way undoes the stop.
-  #hardStop(reason: Reason): void {
+  // then the signal's abort; and only then the reporters, for each hard limit run out. Nothing thrown on the way
+  // undoes the stop.
+  #hardStop(reasons: Reason[]): void {
     this.#stopped = true;
-    const report = !this.#reported.has(reason);
-    this.#reported.add(reason);
+    this.#stopping = true;
+    const report = reasons.filter((r) => !this.#reported.has(r));
+    for (const r of reasons) this.#reported.add(r);
     const stop = this.#stop;
     for (const s of [...this.#stoppers]) {
       try {
-        const r = s();
-        if (r instanceof Promise) r.catch((e: unknown) => this.#fault(e));
+        // Any thenable, not only a native promise, has its rejection reported (step 5 review, finding 5).
+        Promise.resolve(s()).catch((e: unknown) => this.#fault(e));
       } catch (e) {
         this.#fault(e);
       }
@@ -271,7 +312,9 @@ export class Budget {
     } catch (e) {
       this.#fault(e);
     }
-    if (report) this.#report(reason);
+    this.#stopping = false;
+    for (const r of report) this.#report(r);
+    for (const r of this.#blockers(() => {})) if (HARD.includes(r)) this.#hit(r);
     this.#changed();
   }
 

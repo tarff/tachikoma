@@ -296,9 +296,118 @@ describe("Budget: the hard stop", () => {
     broken = false;
     expect(b.snapshot().requests.used).toBe(0);
   });
+
+  // Step 5 review, finding 1: a money stop must not depend on the clock.
+  it("stops everything when money runs out though the clock throws, then lets the clock's error out", () => {
+    let broken = false;
+    const boom = new Error("clock broke");
+    const { b, hits } = watched({
+      limits: { time: 60_000, cost: D },
+      now: () => {
+        if (broken) throw boom;
+        return 0;
+      },
+    });
+    let stopped = 0;
+    b.addStopper(() => stopped++);
+    broken = true;
+    expect(() => b.settle({ usd: 1.5 })).toThrow(boom);
+    expect([stopped, b.signal.aborted, hits]).toEqual([1, true, ["cost"]]);
+    broken = false;
+    expect(b.snapshot().cost.used).toBe(1.5 * D);
+  });
+
+  it("does not lift a time stop while the clock throws", () => {
+    let now = 0;
+    let broken = false;
+    const boom = new Error("clock broke");
+    const { b } = watched({
+      limits: { time: 1000 },
+      now: () => {
+        if (broken) throw boom;
+        return now;
+      },
+    });
+    now = 1000;
+    expect(refusal(() => b.admit("tool"))).toMatchObject({ reason: "time" });
+    const stopped = b.signal;
+    broken = true;
+    expect(() => b.set("requests", 5)).toThrow(boom);
+    expect(b.signal).toBe(stopped);
+    expect(b.signal.aborted).toBe(true);
+  });
+
+  // Step 5 review, finding 3: each hard limit that runs out is reported once, and the stop runs once.
+  it("reports money running out after time already stopped everything, without stopping again", () => {
+    let now = 0;
+    const { b, hits } = watched({ limits: { time: 1000, cost: D }, now: () => now });
+    let stopped = 0;
+    b.addStopper(() => stopped++);
+    now = 1000;
+    refusal(() => b.admit("tool"));
+    expect(hits).toEqual(["time"]);
+    b.settle({ usd: 1 });
+    b.settle({ usd: 1 });
+    expect(hits).toEqual(["time", "cost"]);
+    expect(stopped).toBe(1);
+  });
+
+  it("reports both hard limits when they run out at once, stopping once", () => {
+    let now = 0;
+    const { b, hits } = watched({ limits: { time: 1000, cost: D }, now: () => now });
+    let stopped = 0;
+    b.addStopper(() => stopped++);
+    now = 1000;
+    b.settle({ usd: 1 });
+    expect(hits).toEqual(["time", "cost"]);
+    expect(stopped).toBe(1);
+  });
+
+  // Step 5 review, finding 5: any thenable a stopper returns, not only a native promise.
+  it("hands a stopper's rejected thenable to the fault reporter", async () => {
+    const { b, faults } = watched({ limits: { cost: D } });
+    const boom = new Error("thenable broke");
+    b.addStopper(() => ({ then: (_ok: unknown, fail: (e: unknown) => void) => fail(boom) }));
+    b.settle({ usd: 1 });
+    await new Promise((r) => setImmediate(r));
+    expect(faults).toEqual([boom]);
+  });
+
+  // Step 5 review, finding 4: a clock fault does not break the display.
+  it("gives a snapshot though the clock throws, with the last time it read", () => {
+    for (const limits of [{}, { time: 60_000 }]) {
+      let now = 0;
+      let broken = false;
+      const b = new Budget({
+        limits,
+        now: () => {
+          if (broken) throw new Error("clock broke");
+          return now;
+        },
+      });
+      now = 5000;
+      expect(b.snapshot().time.used).toBe(5000);
+      broken = true;
+      expect(b.snapshot().time, JSON.stringify(limits)).toMatchObject({ used: 5000 });
+    }
+  });
 });
 
 describe("Budget: changes", () => {
+  // Step 5 review, finding 2: a limit must be a safe whole number above 0 (the plan's A12), as the parsers require.
+  it("refuses a limit that is not a safe whole number above 0, changing nothing", () => {
+    const { b } = watched({ limits: { cost: 2 * D } });
+    b.settle("unknown");
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1, 0, 1.5, 2 ** 53]) {
+      expect(() => b.set("requests", bad), String(bad)).toThrow(RangeError);
+      expect(() => b.set("cost", bad), String(bad)).toThrow(RangeError);
+      expect(() => b.set("time", bad), String(bad)).toThrow(RangeError);
+    }
+    expect(b.snapshot()).toMatchObject({ requests: { max: undefined }, cost: { max: 2 * D }, time: { max: undefined }, blocked: "unknown" });
+    expect(() => new Budget({ limits: { requests: Number.NaN } })).toThrow(RangeError);
+    expect(() => new Budget({ limits: { cost: 0 } })).toThrow(RangeError);
+  });
+
   it("sets, changes and removes each limit at any time", () => {
     const { b } = watched();
     expect(b.snapshot()).toMatchObject({ time: { max: undefined }, requests: { max: undefined }, cost: { max: undefined } });
