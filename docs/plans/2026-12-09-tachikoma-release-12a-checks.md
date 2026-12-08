@@ -274,6 +274,6 @@ Served by model: anthropic/claude-haiku-5.5
 
 **Result: replies carry a cost: `usage.cost`, without the request asking for it.**
 
-Working (the builder's, not the reply's): 29 prompt tokens x 0.0000001 + 5 reply tokens x 0.0000005 =
+Check by hand (the builder's arithmetic, not the reply's): 29 prompt tokens x 0.0000001 + 5 reply tokens x 0.0000005 =
 0.0000029 + 0.0000025 = 0.0000054 dollars, the same as the reported `usage.cost`, so the reported cost matches the
 model list's price for this request.
