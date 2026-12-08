@@ -242,3 +242,38 @@ today, and reads `usage` from one whole reply), no `usage` field, no `stream_opt
 
 The probe sends no extra field: OpenRouter's documentation says the cost comes in every reply without asking, and
 that `usage: { include: true }` is deprecated and has no effect.
+
+## 3b. OpenRouter's cost, as a reply gave it
+
+**Run on:** 2026-12-09, by the user, on their own key: one request, no second.
+**Model:** `anthropic/claude-haiku-5.5` (picked from OpenRouter's public model list,
+`https://openrouter.ai/api/v1/models`, which gives it prompt 0.0000001 and completion 0.0000005 dollars per token).
+
+**The request:** exactly the one section 3a fixes. A POST to `https://openrouter.ai/api/v1/chat/completions` with the
+headers `Authorization` and `Content-Type: application/json`, and a JSON body with two fields only: `model`, and
+`messages` (a `system` message "You are a helpful assistant.", then a `user` message "Reply with one word: hello.").
+No `tools`, no `stream`, no `usage`, no `stream_options`. The request did not ask for the cost.
+
+**The printed lines, exactly as the probe gave them:**
+
+```
+HTTP status: 200
+Cost field: yes, at usage.cost, value 0.0000054
+Tokens: usage.prompt_tokens = 29
+Tokens: usage.completion_tokens = 5
+Tokens: usage.total_tokens = 34
+Tokens: usage.prompt_tokens_details.cached_tokens = 0
+Tokens: usage.prompt_tokens_details.cache_write_tokens = 0
+Tokens: usage.prompt_tokens_details.audio_tokens = 0
+Tokens: usage.prompt_tokens_details.video_tokens = 0
+Tokens: usage.completion_tokens_details.reasoning_tokens = 0
+Tokens: usage.completion_tokens_details.image_tokens = 0
+Tokens: usage.completion_tokens_details.audio_tokens = 0
+Served by model: anthropic/claude-haiku-5.5
+```
+
+**Result: replies carry a cost: `usage.cost`, without the request asking for it.**
+
+Working (the builder's, not the reply's): 29 prompt tokens x 0.0000001 + 5 reply tokens x 0.0000005 =
+0.0000029 + 0.0000025 = 0.0000054 dollars, the same as the reported `usage.cost`, so the reported cost matches the
+model list's price for this request.
