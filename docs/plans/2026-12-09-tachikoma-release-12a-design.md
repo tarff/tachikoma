@@ -16,6 +16,12 @@ the user's choice: each attempt counts as a request (option chosen: "Count each 
 request whose cost is unknown counts at the most it could cost (option chosen: "Count the most it
 could cost"). The other four are worded more exactly below, with no change of choice.
 
+A second review found five more, each checked against the code. One needed the user's choice: a
+ceiling's bounds (option chosen: "Wide but certain bounds"). The other four are worded more
+exactly: an attempt with no reply is settled before its retry, the time and dollar stops stay
+armed during the last request, Ctrl-C keeps its behaviour today, and the `--json` event takes the
+form the others have.
+
 ## The choices
 
 - **Release 12 in three parts,** as release 8 was (option chosen: "Three parts, as release 8"):
@@ -94,6 +100,13 @@ every attempt passes through Tachikoma first and takes a request from the limit;
 the retry is not made and the request fails with the limit's line. Anthropic's token count and
 the model lookups are not model requests (no reply comes from a model) and do not count.
 
+**Each attempt is settled before its retry.** An attempt that got no reply (the connection dropped
+or timed out after it was sent) may still be billed, and a retry's reply reports only the retry's
+own usage. So such an attempt counts at its ceiling (below), or takes the unknown path, before the
+retry is checked against the limits; if that uses up the money, the retry is not made. An attempt
+the provider answered with an error, such as a rate-limit or overload error, was not served and
+costs nothing.
+
 **When the requests run out,** no new request or subagent starts. Requests already sent may finish,
 and the tool calls in their replies may still run, within the other limits. Anything that needed a
 request is refused with the limit's line: the next turn, a shortening, the lesson question, and
@@ -113,13 +126,24 @@ by a skill's `model` line. A change that fails the check is refused, and the old
 most it could cost"). Even on a priced model, a request can end with no usage reported: one
 cancelled or cut off part way (it may still be billed; today such a request records nothing), or
 an Anthropic fallback attempt that declined before any output, whose price Anthropic leaves open.
-Such a request counts at its ceiling: everything sent, at the model's dearest input rate (its
-cache-write rate), plus the request's whole output allowance at its output rate. The output
-allowance is the `max_tokens` the request was sent with (every Anthropic request sets one); an
-OpenAI-format request sets none, so for OpenRouter it is that model's largest output in
-OpenRouter's model list. A declined Anthropic attempt reports its input, and had no output. When
-no ceiling can be worked out (the model has no price, or no largest output is listed), a run whose
-only limit is dollars admits no more work until a time or request limit is added with `/budget`.
+Such a request counts at its ceiling, which must never be less than its real cost. A second
+review found that bounds taken from what was sent could fall short (Anthropic's own token count
+ran 49 tokens short of a real request, measured at a 1,000,000-token window; OpenRouter's listed
+largest output is one provider's, which may not be the one that serves), so the bounds are wide
+but certain (option chosen: "Wide but certain bounds"):
+- **Input:** the model's whole input window, at its dearest input rate (the cache-write rate, and
+  for Haiku 5.5 its price above 100K tokens). Anthropic gives each model's window; OpenRouter's
+  model list gives each model's context length.
+- **Output:** a cap the provider enforces, at the output rate. Every Anthropic request already sends
+  `max_tokens` of 64,000. Under a dollar limit, OpenAI-format requests send a cap too: the model's
+  largest output in OpenRouter's model list. Without a dollar limit they send none, as today.
+
+At Opus 5.5's prices with a 1,000,000-token window, one lost reply counts $6.28 ($5.00 of input,
+$1.28 of output), so a small dollar limit can be used up by one. A declined Anthropic attempt
+reports its input and had no output, so its ceiling is that input at the cache-write rate. When no
+ceiling can be worked out (no price, no window or no cap), the request takes the unknown path: a
+run whose only limit is dollars admits no more work until a time or request limit is added with
+`/budget`.
 
 **A dollar limit can be passed** by the requests in flight when it runs out, since a request already
 sent may still be billed. The report shows the spend in three parts, next to the limit: confirmed
@@ -132,8 +156,8 @@ sent may still be billed. The report shows the spend in three parts, next to the
 subagent, a background command, a hook or a check command. Once time or money runs out, nothing new
 starts. Once the requests run out, only new requests and subagents are stopped (section 2).
 
-**When time or money runs out, or the user presses Ctrl-C, the work in progress stops,** as Ctrl-C
-stops it today:
+**When time or money runs out, the work in progress stops,** all of it, in the ways each part stops
+today:
 - every request in flight is aborted;
 - every command's whole process tree is killed: shell commands, background commands, hook commands
   and whatever they started;
@@ -144,6 +168,11 @@ stops it today:
   raised. (A box Tachikoma cannot reach turns those tools off until the next launch, as today; a
   stop never removes the box on purpose.)
 
+**Ctrl-C does not change.** It stops the turn in front of the user, as today; background commands
+and background subagents go on until `/tasks stop` stops them. Stopping everything at once is the
+budget stop's alone. (The main design put Ctrl-C beside time and money here; the session's Ctrl-C
+has never stopped background work, and 12a leaves it so.)
+
 **In a window,** one line says which limit ran out, with used against the limit, such as `The time
 limit ran out: 1h of 1h (working time). Raise it with /budget to go on.` Dollars and requests get
 lines of the same kind; the build plan settles their exact words with the user. The session stays
@@ -153,12 +182,18 @@ the same line until the limit is raised or removed.
 **With `-p`,** a run the limit stops before it finishes ends with exit code 3. Today `-p` exits 0
 when it finishes, 1 when it fails or a permission is declined, and 130 on Ctrl-C; 2 and 3 are not
 used. Standard error gets the same line and the totals against every limit, and `--json` gets an
-event, `{"type":"limit","limit":"time","used":…,"max":…}`. A run that finishes on its last allowed
+event in the form every `--json` event has:
+`{"event":"limit","data":{"limit":"time","used":…,"max":…}}`, where `limit` is `time`, `requests`
+or `cost`, and `used` and `max` are seconds, a count of requests, or US dollars. A run that
+finishes on its last allowed
 request exits 0, as any finished run does: using up a limit is not hitting it. A request that
 would come after the answer, such as the lesson question or a skill offer, refused by the limit
 does not change the exit code; a line says it was skipped.
 
-**Whichever limit runs out first wins.** Each is checked on its own.
+**Whichever limit stops the work first is the one named.** Each is checked on its own, and the time
+and dollar stops stay armed while the last allowed request runs: running out of requests stops
+nothing already sent, so if the time runs out during that last request, it is aborted and the time
+limit is named.
 
 **A subagent stopped by a limit** reports to the lead as an error result, as a failed subagent does
 today. The lead does not see it, since the turn has already ended; the line on screen is what the
@@ -210,6 +245,12 @@ The main design's budget tests, less the parts that belong to 12b and 12c:
 - retries and the `--fallback` request: with `--max-requests 1`, an SDK retry is not made;
 - a request cancelled or cut off part way, and a declined fallback attempt, counted at their
   ceiling, and a dollar-only run stopped when there is none;
+- a reply lost after its attempt was sent, whose ceiling uses up the money before the SDK retries:
+  the retry is not made;
+- an OpenAI-format request under a dollar limit sending its output cap, and one without a dollar
+  limit sending none;
+- the time running out during the last allowed request: it is aborted, and the time limit named;
+- Ctrl-C with a background command and a background subagent running: both go on, as today;
 - time running out during a command, which kills its whole process tree;
 - changes not yet reviewed in copy mode, kept;
 - in the sandbox, a shell and a file tool call that work after the limit is raised, with copy
@@ -229,7 +270,8 @@ The user's terminal checklist at the end, as for every release.
 ## README
 
 The new flags, `/budget` and the `timeLimitCounts` entry. Known limits: a dollar limit can be passed
-by requests in flight; the 80% warning point is a display choice, not measured; an OpenRouter price
+by requests in flight; a lost reply counts at its whole window and output cap, so one can use up a
+small dollar limit; the 80% warning point is a display choice, not measured; an OpenRouter price
 from the copy may be out of date; in 12a the limits cover only subagents that read. The known limit
 "No budget limit (release 12)" is removed.
 
