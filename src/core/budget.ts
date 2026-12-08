@@ -1,0 +1,328 @@
+import { hasPrice, PRICES, PRICES_BY_PROMPT, type Rates } from "../providers/pricing.js";
+import type { Usage } from "./types.js";
+
+// The budget controller (release 12a plan, step 5; the plan's section 5): one per launch. It holds the limits on time,
+// model requests and dollars, and the counts against them, and answers synchronously whether a request may be sent or
+// new work may start, so two askers can never both get the last request. It knows no words and no bus: callers turn
+// its reasons into lines, and its reports into events. Time here is only what step 5 needs (a limit against the clock
+// it is given, read when asked); step 6 adds working time and the timer.
+
+export type LimitKind = "time" | "requests" | "cost";
+// What blocks work: a limit run out, or the unknown path (a charge not reported, in a run whose only limit is dollars).
+export type Reason = LimitKind | "unknown";
+export type Refused = "request" | "tool" | "subagent" | "command" | "hook";
+
+// The budget's refusal: its own class, so every catch on a path that asks the budget can tell it from other errors
+// (the plan's section 4). An optional request's refusal (the lesson question, the skill offer) is marked so.
+export class BudgetRefusal extends Error {
+  constructor(readonly reason: Reason, readonly refused: Refused, readonly optional = false) {
+    super(`budget: ${refused} refused (${reason})`);
+  }
+}
+
+// x (finite, zero or more) as JavaScript writes it, the shortest decimal that reads back as x: digits * 10 ** exp.
+function decimal(x: number): { digits: bigint; exp: number } {
+  const m = /^(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(x))!;
+  return { digits: BigInt(m[1]! + (m[2] ?? "")), exp: Number(m[3] ?? 0) - (m[2]?.length ?? 0) };
+}
+
+// x's decimal times 10 ** places, rounded up to a whole number, and whether nothing was rounded.
+function scaled(x: number, places: number): { whole: bigint; exact: boolean } {
+  const { digits, exp } = decimal(x);
+  const shift = exp + places;
+  if (shift >= 0) return { whole: digits * 10n ** BigInt(shift), exact: true };
+  const d = 10n ** BigInt(-shift);
+  return digits % d === 0n ? { whole: digits / d, exact: true } : { whole: digits / d + 1n, exact: false };
+}
+
+// Dollars are kept as whole numbers of one small unit, never as a running sum of fractions that can drift (the plan's
+// step 5). The price list gives each rate in dollars per million tokens as a decimal. Let d be the most decimal places
+// any rate in either list is written with (3 today: Haiku 5.5's 0.125 and 0.625). The unit is one dollar over a
+// million over 10 ** d, so every rate, as the price of one token, is a whole number of units: the rate times 10 ** d.
+const RATES = [...Object.values(PRICES), ...Object.values(PRICES_BY_PROMPT).flatMap((p) => [p.low, p.high])];
+const RATE_PLACES = Math.max(0, ...RATES.flatMap((r) => [r.input, r.output, r.cacheRead, r.cacheWrite]).map((x) => -decimal(x).exp));
+export const UNITS_PER_DOLLAR = 10 ** (6 + RATE_PLACES);
+
+// A rate in dollars per million tokens as units per token; undefined when it is not a whole number of units.
+export function rateUnits(rate: number): number | undefined {
+  if (!Number.isFinite(rate) || rate < 0) return undefined;
+  const s = scaled(rate, RATE_PLACES);
+  return s.exact && s.whole <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(s.whole) : undefined;
+}
+
+// A usage at a model's list rates, in units, exactly; undefined when a rate is not a whole number of units.
+export function usageUnits(rates: Rates, u: Usage): number | undefined {
+  const [i, o, r, w] = [rates.input, rates.output, rates.cacheRead, rates.cacheWrite].map(rateUnits);
+  if (i === undefined || o === undefined || r === undefined || w === undefined) return undefined;
+  const units = u.input * i + u.output * o + u.cacheRead * r + u.cacheWrite * w;
+  return Number.isSafeInteger(units) && units >= 0 ? units : undefined;
+}
+
+// A charge in dollars as units, rounded up to the unit (never under-counting); undefined unless it is a finite number of
+// zero or more that the program can hold exactly.
+function dollarUnits(usd: unknown): number | undefined {
+  if (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) return undefined;
+  const whole = scaled(usd, 6 + RATE_PLACES).whole;
+  return whole <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(whole) : undefined;
+}
+
+export interface BudgetOptions {
+  // Each limit unset unless given: time in milliseconds, requests as a count, cost in units (UNITS_PER_DOLLAR a dollar).
+  limits?: Partial<Record<LimitKind, number>>;
+  now?: () => number; // milliseconds; for tests
+}
+
+// For display: each limit's used figure and its maximum (undefined when unset), in the units of BudgetOptions; how
+// many charges were not reported; and what blocks new work now, if anything.
+export interface BudgetSnapshot {
+  time: { used: number; max: number | undefined };
+  requests: { used: number; max: number | undefined };
+  cost: { used: number; max: number | undefined };
+  unknown: number;
+  blocked: Reason | undefined;
+}
+
+const HARD: readonly Reason[] = ["time", "cost"];
+
+export class Budget {
+  #limits: Partial<Record<LimitKind, number>>;
+  #now: () => number;
+  #start: number;
+  #requests = 0;
+  #units = 0;
+  #unknown = 0;
+  #stop = new AbortController();
+  #stopped = false; // a hard stop has been carried out and is still in force
+  #named: Reason | undefined; // the first limit that stopped or refused work, while it still blocks
+  #reported = new Set<Reason>(); // limits whose hit was reported since they were last changed
+  #reportedBy = new WeakSet<BudgetRefusal>(); // refusals that reported their limit's hit
+  #stoppers = new Set<() => unknown>();
+  #hits = new Set<(reason: Reason) => void>();
+  #changes = new Set<() => void>();
+  #faults = new Set<(e: unknown) => void>();
+
+  constructor(o: BudgetOptions = {}) {
+    this.#limits = { ...o.limits };
+    this.#now = o.now ?? (() => Date.now());
+    this.#start = this.#now();
+  }
+
+  // Aborts at a hard stop (time or money run out); a fresh one replaces it once no hard stop is in force.
+  get signal(): AbortSignal {
+    return this.#stop.signal;
+  }
+
+  // Takes one request, or throws the refusal: when the requests are used up, at a hard stop, or on the unknown path.
+  takeRequest(o: { optional?: boolean } = {}): void {
+    this.#ask("request", o.optional ?? false);
+    this.#requests++;
+    this.#changed();
+  }
+
+  // Lets new work start, or throws the refusal: at a hard stop or on the unknown path, and a subagent also when the
+  // requests are used up. Tool calls, commands and hooks still start when only the requests have run out (design,
+  // section 2).
+  admit(what: Exclude<Refused, "request">): void {
+    this.#ask(what, false);
+  }
+
+  // Whether a new turn would be refused now, and why; it reports, names and stops nothing.
+  turnRefusal(): Reason | undefined {
+    return this.#blocking(this.#blockers());
+  }
+
+  // Settles one charge: dollars a reply reported, units priced from the list, or "unknown". A charge that is not a
+  // finite number of zero or more counts as one unknown charge and adds no dollars.
+  settle(charge: { usd: unknown } | { units: number } | "unknown"): void {
+    const units =
+      charge === "unknown" ? undefined
+      : "units" in charge ? (Number.isSafeInteger(charge.units) && charge.units >= 0 ? charge.units : undefined)
+      : dollarUnits(charge.usd);
+    if (units === undefined) this.#unknown++;
+    else this.#units += units;
+    this.#sync();
+    this.#changed();
+  }
+
+  // Sets, changes or (with undefined) removes a limit. One set at or below what is used is reached at once: a hard
+  // one stops everything, and its hit is reported.
+  set(kind: LimitKind, value: number | undefined): void {
+    if (value === undefined) delete this.#limits[kind];
+    else this.#limits[kind] = value;
+    this.#reported.delete(kind);
+    this.#reported.delete("unknown"); // any change can lift or bring back the unknown path
+    if (this.#sync().includes(kind)) {
+      this.#named ??= kind;
+      this.#hit(kind);
+    }
+    this.#changed();
+  }
+
+  // The dollar-limit check: the first of `ids` with no price when a dollar limit would stand with neither a time nor a
+  // request limit, counting `after`, the change about to be made; undefined otherwise.
+  unpriced(ids: readonly string[], after?: { kind: LimitKind; value: number | undefined }): string | undefined {
+    const set = (k: LimitKind) => (after?.kind === k ? after.value : this.#limits[k]) !== undefined;
+    if (!set("cost") || set("time") || set("requests")) return undefined;
+    return ids.find((id) => !hasPrice(id));
+  }
+
+  // A refusal of something the user just asked for, reported every time (A9); a refusal that already reported its
+  // limit's hit is not reported twice.
+  userRefused(what: BudgetRefusal | Reason): void {
+    if (what instanceof BudgetRefusal && this.#reportedBy.has(what)) return;
+    const reason = what instanceof BudgetRefusal ? what.reason : what;
+    this.#named ??= reason;
+    this.#reported.add(reason);
+    this.#report(reason);
+  }
+
+  snapshot(): BudgetSnapshot {
+    return {
+      time: { used: this.#now() - this.#start, max: this.#limits.time },
+      requests: { used: this.#requests, max: this.#limits.requests },
+      cost: { used: this.#units, max: this.#limits.cost },
+      unknown: this.#unknown,
+      blocked: this.#blocking(this.#blockers()),
+    };
+  }
+
+  // Run at a hard stop, each on its own; a throw, or a promise that rejects, goes to the fault reporters.
+  addStopper(fn: () => unknown): () => void {
+    this.#stoppers.add(fn);
+    return () => this.#stoppers.delete(fn);
+  }
+
+  // Told the first time a limit stops or refuses something that was not optional, once until that limit is changed,
+  // and each time userRefused is called.
+  onHit(fn: (reason: Reason) => void): () => void {
+    this.#hits.add(fn);
+    return () => this.#hits.delete(fn);
+  }
+
+  // Told whenever the snapshot's state changes.
+  onChange(fn: () => void): () => void {
+    this.#changes.add(fn);
+    return () => this.#changes.delete(fn);
+  }
+
+  // Told of anything a stopper, reporter or change listener threw; it never undoes a stop.
+  onFault(fn: (e: unknown) => void): () => void {
+    this.#faults.add(fn);
+    return () => this.#faults.delete(fn);
+  }
+
+  #out(kind: LimitKind): boolean {
+    const max = this.#limits[kind];
+    if (max === undefined) return false;
+    const used = kind === "time" ? this.#now() - this.#start : kind === "requests" ? this.#requests : this.#units;
+    return used >= max;
+  }
+
+  // What blocks new work now, hard limits first.
+  #blockers(): Reason[] {
+    const b: Reason[] = [];
+    if (this.#out("time")) b.push("time");
+    if (this.#out("cost")) b.push("cost");
+    if (this.#out("requests")) b.push("requests");
+    const l = this.#limits;
+    if (this.#unknown > 0 && l.cost !== undefined && l.time === undefined && l.requests === undefined) b.push("unknown");
+    return b;
+  }
+
+  // The reason to give among `b`: the one named while it still blocks, else the first.
+  #blocking(b: Reason[]): Reason | undefined {
+    return this.#named !== undefined && b.includes(this.#named) ? this.#named : b[0];
+  }
+
+  // Carries out a hard stop that is due, or lifts one that no longer is; returns what blocks now.
+  #sync(): Reason[] {
+    const b = this.#blockers();
+    const hard = b.filter((r) => HARD.includes(r));
+    if (this.#named !== undefined && !b.includes(this.#named)) this.#named = hard[0];
+    if (hard.length > 0 && !this.#stopped) {
+      const reason = this.#blocking(hard)!;
+      this.#named ??= reason;
+      this.#hardStop(reason);
+    } else if (hard.length === 0 && this.#stopped) {
+      this.#stopped = false;
+      this.#stop = new AbortController();
+      this.#changed();
+    }
+    return b;
+  }
+
+  // The order of the plan's section 5: the state first, so every later ask is refused; then each stopper on its own;
+  // then the signal's abort; and only then the reporters. Nothing thrown on the way undoes the stop.
+  #hardStop(reason: Reason): void {
+    this.#stopped = true;
+    const report = !this.#reported.has(reason);
+    this.#reported.add(reason);
+    const stop = this.#stop;
+    for (const s of [...this.#stoppers]) {
+      try {
+        const r = s();
+        if (r instanceof Promise) r.catch((e: unknown) => this.#fault(e));
+      } catch (e) {
+        this.#fault(e);
+      }
+    }
+    try {
+      stop.abort();
+    } catch (e) {
+      this.#fault(e);
+    }
+    if (report) this.#report(reason);
+    this.#changed();
+  }
+
+  #ask(what: Refused, optional: boolean): void {
+    const b = this.#sync();
+    const applies = what === "tool" || what === "command" || what === "hook" ? b.filter((r) => r !== "requests") : b;
+    const reason = this.#blocking(applies);
+    if (reason === undefined) return;
+    const refusal = new BudgetRefusal(reason, what, optional);
+    if (!optional) {
+      this.#named ??= reason;
+      if (this.#hit(reason)) this.#reportedBy.add(refusal);
+    }
+    throw refusal;
+  }
+
+  // Reports a limit's hit unless it was reported since it was last changed; whether it reported.
+  #hit(reason: Reason): boolean {
+    if (this.#reported.has(reason)) return false;
+    this.#reported.add(reason);
+    this.#report(reason);
+    return true;
+  }
+
+  #report(reason: Reason): void {
+    for (const fn of [...this.#hits]) {
+      try {
+        fn(reason);
+      } catch (e) {
+        this.#fault(e);
+      }
+    }
+  }
+
+  #changed(): void {
+    for (const fn of [...this.#changes]) {
+      try {
+        fn();
+      } catch (e) {
+        this.#fault(e);
+      }
+    }
+  }
+
+  #fault(e: unknown): void {
+    for (const fn of [...this.#faults]) {
+      try {
+        fn(e);
+      } catch {
+        // a fault reporter that throws has nowhere left to report to
+      }
+    }
+  }
+}
