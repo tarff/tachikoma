@@ -760,7 +760,9 @@ describe("Budget: time", () => {
     expect(b.signal.aborted).toBe(true);
   });
 
-  it("aborts the signal and names time when time runs out while the last allowed request runs", () => {
+  // The name stays the first limit that stopped or refused work (A9; answers.md item 27): the requests here, though
+  // time's stop still runs and its hit is still reported.
+  it("aborts the signal when time runs out while the last allowed request runs, still naming the requests", () => {
     const t = fakeTime();
     const { b, hits } = watched({ limits: { time: 5000, requests: 1 }, ...clock(t) });
     let stopped = 0;
@@ -772,9 +774,10 @@ describe("Budget: time", () => {
     expect(b.signal.aborted).toBe(false);
     t.advance(1);
     expect([stopped, b.signal.aborted, hits]).toEqual([1, true, ["requests", "time"]]);
-    expect(refusal(() => b.admit("tool"))).toMatchObject({ reason: "time" });
-    expect(refusal(() => b.takeRequest())).toMatchObject({ reason: "time" });
-    expect(b.snapshot().blocked).toBe("time");
+    expect(refusal(() => b.admit("tool"))).toMatchObject({ reason: "time" }); // the requests do not block a tool call
+    expect(refusal(() => b.takeRequest())).toMatchObject({ reason: "requests" });
+    expect(b.snapshot().blocked).toBe("requests");
+    expect(b.turnRefusal()).toBe("requests");
   });
 
   it("runs again once a run-out limit is raised, and stops again when the new one runs out", () => {

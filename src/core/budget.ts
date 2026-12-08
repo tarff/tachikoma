@@ -412,10 +412,10 @@ export class Budget {
     const hard = b.filter((r) => HARD.includes(r));
     if (clockFaults.length === 0 && this.#named !== undefined && !b.includes(this.#named)) this.#named = hard[0];
     if (hard.length > 0 && !this.#stopped) {
-      // The limit that stops the work is named, over a soft block named before it (the plan's step 6: time running
-      // out names time though the requests were already used up).
+      // The name stays the first limit that stopped or refused work, a soft block named before included (A9; answers.md
+      // item 27); the stop still runs, and its own hit is still reported.
       const reason = this.#blocking(hard)!;
-      this.#named = reason;
+      this.#named ??= reason;
       this.#hardStop([reason, ...hard.filter((r) => r !== reason)], report);
     } else if (hard.length > 0) {
       // Each hard limit is reported once, though the stop runs once (step 5 review, finding 3); one that runs out
