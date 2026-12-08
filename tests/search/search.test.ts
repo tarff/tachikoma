@@ -1,4 +1,7 @@
-import { mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bus, type ErrorEvent } from "../../src/core/bus.js";
@@ -55,9 +58,11 @@ interface Setup {
   index: string;
 }
 
-// A data folder and a project folder holding one file, all in a folder the test made; installed unless told not.
+// A data folder and a project folder holding one file, all in a folder the test made; installed unless told not. By
+// their real paths, as projectFile's native call gives them, so a project that is gone hashes as the one that was there
+// (Temp may be an 8.3 short name, as C:\Users\RUNNER~1 on GitHub's Windows runner, or reached through a link).
 function setup(o: { installed?: boolean; bfloat16?: boolean } = {}): Setup {
-  const top = tempDir("tachi-search-service-");
+  const top = realpathSync.native(tempDir("tachi-search-service-"));
   const data = path.join(top, "data");
   const project = path.join(top, "project");
   mkdirSync(project);
@@ -1275,6 +1280,58 @@ describe("another encoder's index published during the session", () => {
     await m.search.settle();
     expect(refreshes(m).at(-1)).toMatchObject({ seen: other, whole: true });
     expect(last(m)).toEqual({ is: "ready" });
+  });
+});
+
+// The user's choice after the CI failures (build-ci-fix.md): a project folder written another way than its real path
+// hashes for the whole session as it did when the session started, once the folder is gone too, so its saved yes is
+// found and its answers are kept in its own index folder.
+describe("a project folder written another way, gone during the session", () => {
+  // The project's folder as Temp gives the test's folder: its 8.3 short name when Temp is written so, as
+  // C:\Users\RUNNER~1 on GitHub's Windows runner, otherwise its real path; or through a link to it (a junction on
+  // Windows).
+  const WAYS = ["Temp", "link"] as const;
+  function writtenAs(s: Setup, way: (typeof WAYS)[number]): string {
+    if (way === "Temp") return path.join(tmpdir(), path.basename(s.top), "project");
+    const link = path.join(s.top, "link");
+    symlinkSync(s.project, link, "junction");
+    return link;
+  }
+
+  it("finds the saved yes over another encoder's index, and is off saying the folder may not be read", async () => {
+    for (const way of WAYS) {
+      const s = setup();
+      const root = writtenAs(s, way);
+      publishVersion(s.index);
+      await saveAnswer(root, "yes", ENCODER, s.data);
+      const m = service(s, {}, { root });
+      await m.search.start();
+      await m.search.settle();
+      expect(last(m), way).toEqual({ is: "ready" });
+      rmSync(s.project, { recursive: true });
+      publishVersion(s.index, "bfloat16", OLDER);
+      m.search.refresh();
+      await m.search.settle();
+      const listed = await indexable(root);
+      expect(listed.is, way).toBe("refused");
+      expect(last(m), way).toEqual(offWith(SEARCH_WORDS.projectRefused((listed as { reason: string }).reason)));
+    }
+  });
+
+  it("keeps /index's yes in the session's own index folder", async () => {
+    for (const way of WAYS) {
+      const s = setup();
+      const root = writtenAs(s, way);
+      publishVersion(s.index);
+      const m = service(s, {}, { root });
+      await m.search.start();
+      await m.search.settle();
+      rmSync(s.project, { recursive: true });
+      expect(m.search.approve(), way).toBe("started");
+      await m.search.settle();
+      expect(readdirSync(path.join(s.data, "index")), way).toEqual([path.basename(s.index)]);
+      expect(answerFor(s.project, ENCODER, s.data), way).toBe("yes");
+    }
   });
 });
 

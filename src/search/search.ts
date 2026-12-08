@@ -103,7 +103,10 @@ const unlessCut = <T>(work: () => Promise<T>, signal?: AbortSignal) =>
     work().then(resolve, reject).finally(() => signal?.removeEventListener("abort", cut));
   });
 
-// The project's real path, which the writer names the index's titles and project file by (release 11 step 6).
+// The project's real path, which the writer names the index's titles and project file by (release 11 step 6). Read once,
+// as the service is made, and every later look-up of the project's answers goes by it, so a folder written another way
+// (an 8.3 short name, a link) and gone during the session still finds its own (the user's choice after the CI
+// failures).
 function realPath(root: string): string {
   try {
     return realpathSync.native(root);
@@ -161,6 +164,11 @@ export class Search {
     return this.#state;
   }
 
+  // The project's index folder, named as the service was made: /index reads what is published there.
+  get index(): string {
+    return this.#index;
+  }
+
   // "Is SearchCode offered now?" (2b item 12): while an approved install or build runs, and once an index is ready.
   offered(): boolean {
     return SERVED.includes(this.#state.is);
@@ -173,7 +181,7 @@ export class Search {
   async start(): Promise<void> {
     if (this.#started || this.#closed || this.#state.is === "switched off") return;
     this.#started = true;
-    const answer = answerFor(this.#o.root, ENCODER, this.#data);
+    const answer = answerFor(this.#root, ENCODER, this.#data);
     const ready = isInstalled(this.#paths);
     this.#deciding = true;
     try {
@@ -331,7 +339,7 @@ export class Search {
   // A save cut by closing writes nothing; one that fails leaves this session's build going, its yes unsaved.
   async #saveYes(): Promise<void> {
     try {
-      await saveAnswer(this.#o.root, "yes", ENCODER, this.#data, this.#stop.signal);
+      await saveAnswer(this.#root, "yes", ENCODER, this.#data, this.#stop.signal);
     } catch {
       // the build's own failure, if the data folder cannot be written, is said by the build
     }
@@ -410,7 +418,7 @@ export class Search {
       // installed encoder (Codex second review, point 1; the design, "An index that does not match never starts a
       // build on its own"). The writer publishes only over the version read here (2b item 35). -p never rebuilds.
       if (this.#o.building && record.state === "another encoder" && !this.#yes &&
-        answerFor(this.#o.root, ENCODER, this.#data) !== "yes") {
+        answerFor(this.#root, ENCODER, this.#data) !== "yes") {
         return this.#fail(W.offIndex(record.why));
       }
       // The close's signal ends the walk (Codex review, point 4); a listing it cut is never sent.

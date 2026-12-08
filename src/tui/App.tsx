@@ -180,8 +180,8 @@ export interface AppProps {
   // Search by meaning as the window is left (release 11 plan, step 17; queue.ts, leave): in copy mode, after a review
   // that applied something, a refresh once the session has ended, waited for unless this window's own build runs;
   // then its close, after memory's. Without it, as in most tests, leaving leaves search alone. Its state gives the
-  // status line's index part (step 18). /index approves it (step 19).
-  searchService?: Pick<Search, "refresh" | "settle" | "close" | "buildRunning" | "state" | "approve">;
+  // status line's index part (step 18). /index approves it (step 19), reading what is published in its index folder.
+  searchService?: Pick<Search, "refresh" | "settle" | "close" | "buildRunning" | "state" | "approve" | "index">;
   // Tachikoma's data folder, given with the service, for /index (release 11 plan, step 19): what is published and
   // installed, which its first line names, and every project's index, among which it finds those whose project folder
   // is gone. Without it, as in most tests, /index says search is switched off.

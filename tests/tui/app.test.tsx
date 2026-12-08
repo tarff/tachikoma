@@ -11291,6 +11291,7 @@ describe("App's leave() in copy mode", () => {
       close: async () => void order.push("search closed"),
       buildRunning: () => building,
       approve: () => "started", // /index's (step 19), never typed here
+      index: "", // what /index reads, never typed here
       state: { is: "ready" }, // the status line's index part shows nothing (step 18)
     };
     return { service, end: () => end() };
@@ -16336,6 +16337,7 @@ describe("search by meaning in the window", () => {
       close: async () => {},
       buildRunning: () => false,
       approve: () => "started", // /index's (step 19), never typed here
+      index: "", // what /index reads, never typed here
     };
     const change = (bus: Bus, to: SearchState) => {
       service.state = to;
@@ -16537,6 +16539,18 @@ describe("/index in the window", () => {
     await shows(app, "This project's index is ready; the model can now use SearchCode.");
     expect(service.offered()).toBe(true);
     expect(w.runs.install).toBe(0);
+  });
+
+  // The user's choice after the CI failures (build-ci-fix.md): its first line is read from the session's own index
+  // folder, so a project folder written another way than its real path (the mount's is in Temp, an 8.3 short name
+  // when Temp is written so, as on GitHub's Windows runner) still names the refresh once the folder is gone.
+  it("names the refresh of the session's matching index once the project folder is gone", async () => {
+    const w = world();
+    const { app, ctx } = await mount([], { search: w.make });
+    w.publish(indexFolder(ctx.root, w.data));
+    rmSync(ctx.root, { recursive: true });
+    await type(app, "/index");
+    await shows(app, "Refreshing this project's index in the background; you can keep working.");
   });
 
   // Step 19's review (the user's choice): a build that /index found running, here one the launch's yes started, has

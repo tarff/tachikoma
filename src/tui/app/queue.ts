@@ -26,7 +26,7 @@ import { appliedSomething, dropIfNothing } from "../../sandbox/copies.js";
 import { copyLock } from "../../sandbox/snapshot.js";
 import { isInstalled } from "../../search/install.js";
 import { leftovers, removeLeftovers } from "../../search/leftovers.js";
-import { indexFolder, searchPaths } from "../../search/paths.js";
+import { searchPaths } from "../../search/paths.js";
 import { published } from "../../search/published.js";
 import type { SearchState } from "../../search/search.js";
 import { SEARCH_WORDS } from "../../search/words.js";
@@ -914,7 +914,8 @@ export const queue = (ui: UI, fns: Fns) => {
     const data = ui.searchData;
     if (!s || data === undefined || s.state.is === "switched off") return fns.say(gray(SEARCH_WORDS.switchedOff));
     const ready = isInstalled(searchPaths(data));
-    const { record } = await published(indexFolder(ui.root, data), ready);
+    // The service's own index folder, named as the session started (the user's choice after the CI failures).
+    const { record } = await published(s.index, ready);
     const kind = record.state === "matches" ? "refresh" : record.state === "nothing" ? "build" : "rebuild";
     const working = (state: SearchState) =>
       state.is === "installing" || state.is === "starting" || state.is === "building";

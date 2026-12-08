@@ -28,9 +28,10 @@ async function until(check: () => boolean, what: string): Promise<void> {
 }
 
 // A data folder and a folder for projects, all in a folder the test made, by their real paths, so a project that is
-// gone hashes as the one that was there.
+// gone hashes as the one that was there. The native call, as projectFile's: it also gives the long name of an 8.3 short
+// one in Temp (GitHub's Windows runner has C:\Users\RUNNER~1), which the plain call keeps.
 function setup() {
-  const top = realpathSync(tempDir("tachi-search-leftovers-"));
+  const top = realpathSync.native(tempDir("tachi-search-leftovers-"));
   const data = path.join(top, "data");
   const projects = path.join(top, "projects");
   mkdirSync(projects);
