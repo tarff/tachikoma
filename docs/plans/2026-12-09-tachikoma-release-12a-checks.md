@@ -16,8 +16,7 @@ the date it was read; nothing is worked out unless the line says so.
    - `shared/model-migration.md`, the "Pricing" lines of "Migrating to Claude Fable 5.1 from Claude Fable 5",
      "Migrating to Claude Opus 5.5" and "Migrating to Claude Sonnet 5.5", and the openings of "Migrating to Claude
      Haiku 5.5" and "Migrating to Claude Fable 5.2";
-   - `shared/prompt-caching.md`, "Economics";
-   - `shared/opentelemetry.md`, one sentence on what `input_tokens` holds.
+   - `shared/prompt-caching.md`, "Economics".
 2. Anthropic's public pricing page, `https://platform.claude.com/docs/en/about-claude/pricing.md`, read 2026-12-09:
    "Model pricing" table and footnotes, "Feature-specific pricing" > "Prompt caching" and "Long context pricing".
 3. Anthropic's public prompt-caching page, `https://platform.claude.com/docs/en/build-with-claude/prompt-caching.md`
@@ -72,7 +71,8 @@ Copied from:
 ### 1.3 What the 100K point counts
 
 **Which token counts make up "the prompt":** all of a request's input tokens, cache reads and cache writes included.
-In the Messages API's reported usage that is `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`.
+In the Messages API's reported usage that is `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
+(my restatement of the prompt-caching page's `total_input_tokens` formula, quoted in the third bullet below).
 
 - Pricing page, "Long context pricing": "Claude Haiku 5.5 is priced by prompt length: a request whose prompt is over
   100,000 tokens pays higher prices. A request’s prompt length counts all of its input tokens, including cache reads
