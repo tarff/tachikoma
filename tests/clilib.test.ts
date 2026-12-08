@@ -5,6 +5,7 @@ import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
 import { privateDir } from "../src/auth/private.js";
+import { UNITS_PER_DOLLAR } from "../src/core/budget.js";
 import { Bus } from "../src/core/bus.js";
 import { Checkpoints } from "../src/core/checkpoints.js";
 import { projectFile } from "../src/core/datadir.js";
@@ -1232,6 +1233,45 @@ describe("resolve", () => {
         '(got "nope")',
     );
     expect(() => resolve({ "scroll-speed": "21" }, {}, { scrollSpeed: 2 })).toThrow('--scroll-speed must be a number above 0, up to 20 (got "21")');
+  });
+
+  // Release 12a plan, step 8: the three limits, each unset unless its flag is given, in the controller's units
+  // (milliseconds, a count, units of UNITS_PER_DOLLAR); there is no settings entry for them (the plan's A11).
+  it("takes the limits from --max-time, --max-requests and --max-cost, each unset unless given", () => {
+    expect(resolve({}, {}, {}).limits).toEqual({});
+    expect(resolve({ "max-time": "1h30m" }, {}, {}).limits).toEqual({ time: 5_400_000 });
+    expect(resolve({ "max-requests": "50" }, {}, {}).limits).toEqual({ requests: 50 });
+    expect(resolve({ "max-cost": "0.50" }, {}, {}).limits).toEqual({ cost: UNITS_PER_DOLLAR / 2 });
+    expect(resolve({ "max-time": "90s", "max-requests": "1", "max-cost": "2" }, {}, {}).limits).toEqual({
+      time: 90_000,
+      requests: 1,
+      cost: 2 * UNITS_PER_DOLLAR,
+    });
+  });
+
+  // W38, a value too large to hold exactly getting the same line as any other bad one.
+  it("refuses a bad --max-time, --max-requests or --max-cost in the flag's words, a too-large one too", () => {
+    for (const bad of ["90", "1.5h", "0", "", "9".repeat(20) + "h"]) {
+      expect(() => resolve({ "max-time": bad }, {}, {})).toThrow(`--max-time must be a time such as 90s, 30m, 1h or 1h30m (got "${bad}")`);
+    }
+    for (const bad of ["0", "1e1", "1.5", "9007199254740992", "9".repeat(30)]) {
+      expect(() => resolve({ "max-requests": bad }, {}, {})).toThrow(`--max-requests must be a whole number from 1 (got "${bad}")`);
+    }
+    for (const bad of ["0", "-1", "1e1", "$2", "9".repeat(30)]) {
+      expect(() => resolve({ "max-cost": bad }, {}, {})).toThrow(
+        `--max-cost must be a number of US dollars above 0, such as 2 or 0.50 (got "${bad}")`,
+      );
+    }
+  });
+
+  // How the time limit counts: the flag, else the settings entry, else working time (answers.md item 3).
+  it("takes how time counts from --time-counts, then the file's timeLimitCounts, then working", () => {
+    expect(resolve({}, {}, {}).timeCounts).toBe("working");
+    expect(resolve({}, {}, { timeLimitCounts: "wall" }).timeCounts).toBe("wall");
+    expect(resolve({ "time-counts": "wall" }, {}, {}).timeCounts).toBe("wall");
+    expect(resolve({ "time-counts": "working" }, {}, { timeLimitCounts: "wall" }).timeCounts).toBe("working");
+    expect(resolve({ "time-counts": "wall" }, {}, { timeLimitCounts: "working" }).timeCounts).toBe("wall");
+    expect(() => resolve({ "time-counts": "x" }, {}, { timeLimitCounts: "wall" })).toThrow('--time-counts must be one of: working, wall (got "x")');
   });
 });
 

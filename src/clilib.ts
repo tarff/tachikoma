@@ -5,6 +5,8 @@ import { constants } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { privateDir } from "./auth/private.js";
+import type { LimitKind } from "./core/budget.js";
+import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts } from "./core/budgetText.js";
 import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
@@ -173,6 +175,11 @@ export interface Flags {
   network?: string;
   judge?: string;
   "no-memory"?: boolean;
+  // The spending limits and how time counts (release 12a plan, step 8).
+  "max-time"?: string;
+  "max-requests"?: string;
+  "max-cost"?: string;
+  "time-counts"?: string;
 }
 
 // Where commands run, and whether the box reaches the internet (release 7 design, "Launching"): both off unless asked for.
@@ -208,6 +215,14 @@ export function resolve(flags: Flags, env: NodeJS.ProcessEnv, settings: Settings
       ? ("off" as const)
       : typeof settings.memory === "object" ? settings.memory : ("own" as const),
     search: settings.search !== false, // release 11 plan, step 16: on unless the file says false
+    // Release 12a plan, step 8: each limit unset unless its flag is given (flags and /budget only, the plan's A11), in the
+    // controller's units; how time counts from the flag, then the file, then working time (answers.md item 3).
+    limits: {
+      ...(flags["max-time"] === undefined ? {} : { time: parseTime(flags["max-time"], FLAG_NAMES.time) }),
+      ...(flags["max-requests"] === undefined ? {} : { requests: parseRequests(flags["max-requests"], FLAG_NAMES.requests) }),
+      ...(flags["max-cost"] === undefined ? {} : { cost: parseCost(flags["max-cost"], FLAG_NAMES.cost) }),
+    } as Partial<Record<LimitKind, number>>,
+    timeCounts: parseTimeCounts(flags["time-counts"], "--time-counts") ?? settings.timeLimitCounts ?? "working",
   };
 }
 

@@ -1,5 +1,6 @@
 import path from "node:path";
 import { resolve } from "../../clilib.js";
+import { TIME_COUNTS_LIVE } from "../../core/budgetText.js";
 import { visible } from "../../core/permissions.js";
 import { errorText, type Provider } from "../../core/types.js";
 import { KEYBINDINGS, type KeysLoaded } from "../../keybindings.js";
@@ -38,7 +39,7 @@ const fixedBy = (ui: UI, key: (typeof LIVE)[number]) =>
 // The entries whose edit only says it takes effect at the next launch (applyEntry).
 const NEXT_LAUNCH: readonly (typeof LIVE)[number][] = [
   "mode", "sandbox", "network", "judge", "allowedSites", "memory", "fileCheckpointingEnabled", "superpowers", "search",
-  "theme"];
+  "theme", "timeLimitCounts"];
 
 // ConfigChange before a read of the settings file applies (release 8e plan, step 16; design, "Notification,
 // InstructionsLoaded, ConfigChange"), `fns` the latest drawing's (App.tsx). Its hooks in force decide, sent the source and
@@ -196,6 +197,9 @@ export const liveEdits = (ui: UI, fns: Fns) => {
     } else if (key === "memory") {
       // Read at the launch only, with the same line (8d plan, step 15 and question Q20).
       fns.note(gray(`"memory" changes in ${SETTINGS} take effect at the next launch`));
+    } else if (key === "timeLimitCounts") {
+      // Read at the launch only, with W40 (release 12a plan, step 8; the plan's A11).
+      fns.note(gray(TIME_COUNTS_LIVE));
     } else if (key === "fileCheckpointingEnabled") {
       // Read at the launch only, with the same line (release 9 plan, step 2 and question Q3).
       fns.note(gray(`"fileCheckpointingEnabled" changes in ${SETTINGS} take effect at the next launch`));

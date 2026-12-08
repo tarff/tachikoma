@@ -177,11 +177,13 @@ export const isCommand = (text: string, skill: (first: string) => boolean = () =
 // question Q20). fileCheckpointingEnabled is release 9's, here for its line, as it waits for the next launch too
 // (release 9 plan, step 2 and question Q3). superpowers is release 10's, here for its line, as it waits for the next
 // launch too (release 10 plan, step 7 and question Q13). search is release 11's, here for its line, as it waits for
-// the next launch too (release 11 plan, step 16).
+// the next launch too (release 11 plan, step 16). timeLimitCounts is release 12a's, here for its line, as it waits for
+// the next launch too (release 12a plan, step 8; the plan's A11).
 export const LIVE = [
   "lead", "mode", "sandbox", "network", "allowedSites", "judge", "effort", "fallback", "worker", "maxTasks",
   "status", "screen", "scrollSpeed", "editorMode", "vimInsertModeRemaps", "editor", "dangerousCommands", "autoCompactWindow",
   "hooks", "disableAllHooks", "mcpServers", "theme", "memory", "fileCheckpointingEnabled", "superpowers", "search",
+  "timeLimitCounts",
 ] as const;
 export const FROM = ` (from ${SETTINGS})`;
 

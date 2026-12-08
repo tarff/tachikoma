@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { type Network, NETWORKS, oneOf, SANDBOXES, type Sandbox, speedValue, statusSegments, taskCount } from "./clilib.js";
+import type { TimeCounts } from "./core/budget.js";
+import { parseTimeCounts } from "./core/budgetText.js";
 import { SETTINGS, SETTINGS_DIR, settingsDir } from "./core/datadir.js";
 import { MODES, type Mode, OFFERED } from "./core/permissions.js";
 import { errorText } from "./core/types.js";
@@ -79,6 +81,9 @@ export interface Settings {
   // Search of the codebase by meaning (release 11 design): false switches it off everywhere; true, as no entry, on.
   // Read at the launch only, so a live edit says it waits for the next one (release 11 plan, step 16).
   search?: boolean;
+  // How --max-time counts, working or wall-clock time, kept for every launch; the --time-counts flag wins for one (release
+  // 12a plan, step 8; answers.md item 3). Read at the launch only, so a live edit says it waits for the next one.
+  timeLimitCounts?: TimeCounts;
 }
 
 // The box's limits as the user wrote them (release 7 plan, Task 12): memory in Docker's own units, g or m. Each one
@@ -108,6 +113,7 @@ export function readSettings(text: string, env: NodeJS.ProcessEnv = process.env)
       if (name === "$schema") continue;
       else if (name === "lead" || name === "fallback" || name === "worker" || name === "editor" || name === "judge") settings[name] = textOf(entry, value);
       else if (name === "mode") settings.mode = oneOf(entry, textOf(entry, value), MODES, OFFERED);
+      else if (name === "timeLimitCounts") settings.timeLimitCounts = parseTimeCounts(textOf(entry, value), entry); // W39
       else if (name === "sandbox") settings.sandbox = oneOf(entry, textOf(entry, value), SANDBOXES);
       else if (name === "network") settings.network = oneOf(entry, textOf(entry, value), NETWORKS);
       else if (name === "effort") settings.effort = oneOf(entry, textOf(entry, value), EFFORTS);

@@ -22,6 +22,7 @@ import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { boxProtection, dropOnExit, keptForReview, type Network, sandboxReady, sandboxStart } from "../src/clilib.js";
+import { HELP_BUDGET, HELP_FLAGS } from "../src/core/budgetText.js";
 import { projectFile } from "../src/core/datadir.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { openSession, sessionsDir } from "../src/core/sessions.js";
@@ -1809,11 +1810,35 @@ setInterval(() => {}, 1000);`,
   // Release 8b plan, Task 12: /hooks among the commands, in the user's words (2026-11-10), after the /tasks part.
   // Release 8c plan, Task 10: /mcp after the /hooks part, in the plan's words.
   // Background commands plan, Task 9: /tasks lists both kinds, in the plan's words.
+  // Release 12a plan, step 8: /budget now sits between the /tasks part and /hooks (W35).
   it("lists /hooks in the help, after /tasks, and /mcp after it", () => {
     expect(tachi("--help").stdout).toContain(
-      "/tasks lists\nsubagents and background commands (/tasks t1 shows one, /tasks stop stops them), /hooks lists\n" +
+      "/tasks lists\nsubagents and background commands (/tasks t1 shows one, /tasks stop stops them), /budget shows\n" +
+        "the limits and what is used (/budget time 45m, /budget requests 100 and /budget cost 3 set one;\n" +
+        "/budget cost off removes it), /hooks lists\n" +
         "the hooks in force, /mcp lists the MCP servers, /memory",
     );
+  });
+
+  // Release 12a plan, step 8: W35 in the "In a session" paragraph, after the /tasks part, word for word as approved.
+  it("lists /budget in the help, after /tasks", () => {
+    const help = tachi("--help").stdout.replace(/\s+/g, " ");
+    expect(help).toContain(`/tasks stop stops them), ${HELP_BUDGET} /hooks lists`);
+  });
+
+  // Release 12a plan, step 8: W34, after the --no-memory line, as approved.
+  it("lists --max-time, --max-requests, --max-cost and --time-counts in the help, after --no-memory", () => {
+    const line = '  --no-memory       run this launch without long-term memory (to keep it off, set "memory": false)';
+    expect(tachi("--help").stdout).toContain(`\n${line}\n${HELP_FLAGS}\n  -p, --print <prompt>`);
+  });
+
+  // Release 12a plan, step 8: a bad limit flag ends the launch with exit 1 and its line (W38).
+  it("stops the launch on a bad --max-time with exit 1 and its line", () => {
+    for (const bad of ["90", "1.5h"]) {
+      const r = tachi("--lead", "ollama:none", "--max-time", bad, "-p", "hi");
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain(`--max-time must be a time such as 90s, 30m, 1h or 1h30m (got "${bad}")`);
+    }
   });
 
   // Release 9 plan, step 21 (the user's choice Q2 (c)): /rewind after /autocompact, as in the / menu, before /tasks.

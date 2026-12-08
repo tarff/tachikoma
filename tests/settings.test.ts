@@ -61,6 +61,16 @@ describe("readSettings", () => {
     expect(problem({ theme: 5 })).toBe('settings.json: "theme" must be text in quotes (got 5)');
   });
 
+  // Release 12a plan, step 8: read as mode is (W39), and unset when absent, so the launch's own default applies.
+  it("reads timeLimitCounts as working or wall, unset when absent", () => {
+    for (const timeLimitCounts of ["working", "wall"]) {
+      expect(read({ timeLimitCounts })).toEqual({ settings: { timeLimitCounts }, warnings: [] });
+    }
+    expect(read({ mode: "ask" })).toEqual({ settings: { mode: "ask" }, warnings: [] });
+    expect(problem({ timeLimitCounts: "x" })).toBe('settings.json: "timeLimitCounts" must be one of: working, wall (got "x")');
+    expect(problem({ timeLimitCounts: 5 })).toBe('settings.json: "timeLimitCounts" must be text in quotes (got 5)');
+  });
+
   it("has every entry optional", () => {
     expect(readSettings("{}")).toEqual({ settings: {}, warnings: [] });
   });

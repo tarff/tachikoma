@@ -60,6 +60,7 @@ import {
   waitForBackground,
   WindowSessions,
 } from "./clilib.js";
+import { HELP_FLAGS } from "./core/budgetText.js";
 import { Bus } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
@@ -161,6 +162,7 @@ sites allows only the settings' "allowedSites"
   --scroll-speed <n>  lines a wheel notch scrolls in full screen, above 0 and up to 20
                       (default: 3; or set TACHI_SCROLL_SPEED)
   --no-memory       run this launch without long-term memory (to keep it off, set "memory": false)
+${HELP_FLAGS}
   -p, --print <prompt>  run without the interface
   --json            with -p, print every event as one JSON line
   --raw             with -p, print the answer exactly as written, control codes and all
@@ -178,7 +180,9 @@ In a session: /lead <provider:model> switches the lead model, /lead or /model pi
 it, /compact [words] shortens it into a summary now, /autocompact <tokens> shortens it once it
 passes that many tokens (/autocompact off: only when a request would not fit), /rewind goes back
 to an earlier prompt in the conversation, the files or both (Esc Esc does too), /tasks lists
-subagents and background commands (/tasks t1 shows one, /tasks stop stops them), /hooks lists
+subagents and background commands (/tasks t1 shows one, /tasks stop stops them), /budget shows
+the limits and what is used (/budget time 45m, /budget requests 100 and /budget cost 3 set one;
+/budget cost off removes it), /hooks lists
 the hooks in force, /mcp lists the MCP servers, /memory shows long-term memory's state
 (/memory setup sets it up), /lesson <text> records a lesson, /errors summarises the error log,
 /index builds or refreshes this project's index for search by meaning and offers to remove the
@@ -339,6 +343,11 @@ try {
       classic: { type: "boolean" },
       "scroll-speed": { type: "string" },
       "no-memory": { type: "boolean" }, // the one flag, not Node's allowNegative (release 8d plan, question Q13)
+      // The spending limits and how time counts, checked by resolve (release 12a plan, step 8).
+      "max-time": { type: "string" },
+      "max-requests": { type: "string" },
+      "max-cost": { type: "string" },
+      "time-counts": { type: "string" },
       print: { type: "string", short: "p" },
       json: { type: "boolean" },
       raw: { type: "boolean" },
