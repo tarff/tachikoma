@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { projectFile } from "../../src/core/datadir.js";
-import { answersFor, launchAnswers } from "../../src/mcp/answers.js";
+import { answersFor, answersOnce, launchAnswers } from "../../src/mcp/answers.js";
 import { tempDir } from "../helpers.js";
 
 // Release 8c plan, choice 24: the project's answers to "use this project's MCP server?", one line per answer, each holding
@@ -220,6 +221,33 @@ describe("launchAnswers", () => {
     answers.reset("sanity");
     for (const setup of ["host", "box copy network off", undefined]) {
       expect(answers.get("sanity", "entry-a", setup)).toBeUndefined();
+    }
+  });
+});
+
+// The user's choice after the release 11 CI failures (build-ci-fix.md): the launch's project answers, read the first time
+// a project's server needs one, are found by the project folder's path as it was at the launch, so a folder written
+// another way and gone by then is not asked about again.
+describe("answersOnce", { timeout: 15_000 }, () => {
+  // The project's folder as Temp gives the test's folder: its 8.3 short name when Temp is written so, as
+  // C:\Users\RUNNER~1 on GitHub's Windows runner, otherwise its real path; or through a link to it (a junction on
+  // Windows), which is what is removed.
+  it("reads the answers saved for the folder's real path, once the folder written another way is gone", () => {
+    for (const way of ["Temp", "link"] as const) {
+      const top = realpathSync.native(tempDir("tachi-answers-once-"));
+      const data = path.join(top, "data");
+      const real = path.join(top, "project");
+      mkdirSync(real);
+      let root = path.join(tmpdir(), path.basename(top), "project");
+      if (way === "link") {
+        root = path.join(top, "link");
+        symlinkSync(real, root, "junction");
+      }
+      answersFor(root, data).set("sanity", "entry-a", true);
+      const answers = answersOnce(root, data);
+      rmSync(way === "link" ? root : real, { recursive: true });
+      expect(answers().get("sanity", "entry-a"), way).toBe(true);
+      expect(answers(), way).toBe(answers());
     }
   });
 });

@@ -408,18 +408,24 @@ describe("install", () => {
     expect(readyOf(s).machine).toEqual({ device: "cuda", bfloat16: true });
   });
 
-  it("fails with no ready file when the question fails, or its answer is not what it should be", async () => {
-    for (const more of [
-      { TACHI_TEST_SEARCH_PROBE_FAIL: "ModuleNotFoundError: No module named 'torch'" } as Record<string, string>,
-      { TACHI_TEST_SEARCH_MACHINE: '{"device": "a made-up device", "bfloat16": false}' },
-      { TACHI_TEST_SEARCH_MACHINE: "not JSON" },
-    ]) {
+  // One install a test (here and below): each is a second or more, and ten in one test passed CI's 15 s limit (CI run
+  // 47960893726; the user's choice).
+  it.each([
+    { TACHI_TEST_SEARCH_PROBE_FAIL: "ModuleNotFoundError: No module named 'torch'" } as Record<string, string>,
+    { TACHI_TEST_SEARCH_MACHINE: '{"device": "a made-up device", "bfloat16": false}' },
+    { TACHI_TEST_SEARCH_MACHINE: "not JSON" },
+  ].map((more) => [JSON.stringify(more), more] as const))(
+    "fails with no ready file when the question fails, or its answer is not what it should be: %s",
+    async (_, more) => {
       const s = setup(more);
       served();
       const got = await installed(s);
       expect(got.is, JSON.stringify(more)).toBe("failed");
       expect(existsSync(s.paths.ready)).toBe(false);
-    }
+    },
+  );
+
+  it("says why when asking the environment what this machine can run fails", async () => {
     const s = setup({ TACHI_TEST_SEARCH_PROBE_FAIL: "ModuleNotFoundError: No module named 'torch'" });
     served();
     expect(await installed(s)).toEqual({
@@ -447,31 +453,30 @@ describe("install", () => {
     expect(existsSync(s.paths.ready)).toBe(false);
   });
 
-  it("fails with no ready file when the check's answer is not understood", async () => {
-    for (const answer of [
-      '"2 100 1"',
-      "not JSON",
-      "[2, 100, 1]",
-      "NaN",
-      '{"ids": [2, 100, 1]}',
-      sample([2, "100", 1], 768, 768, 1),
-      sample([2, 100, 1], "768", 768, 1),
-      sample([2, 100, 1], 768, 0, 1),
-      sample([2, 100, 1], 768, 768, "1"),
-      '{"ids": [2, 100, 1], "width": 768, "dimension": 768, "length": NaN}',
-    ]) {
-      const s = setup({ TACHI_TEST_SEARCH_CHECK: answer });
-      served();
-      expect(await installed(s), answer).toEqual({
-        is: "failed",
-        reason: "the answer from checking the model was not understood",
-      });
-      expect(existsSync(s.paths.ready)).toBe(false);
-    }
+  it.each([
+    '"2 100 1"',
+    "not JSON",
+    "[2, 100, 1]",
+    "NaN",
+    '{"ids": [2, 100, 1]}',
+    sample([2, "100", 1], 768, 768, 1),
+    sample([2, 100, 1], "768", 768, 1),
+    sample([2, 100, 1], 768, 0, 1),
+    sample([2, 100, 1], 768, 768, "1"),
+    '{"ids": [2, 100, 1], "width": 768, "dimension": 768, "length": NaN}',
+  ])("fails with no ready file when the check's answer is not understood: %s", async (answer) => {
+    const s = setup({ TACHI_TEST_SEARCH_CHECK: answer });
+    served();
+    expect(await installed(s), answer).toEqual({
+      is: "failed",
+      reason: "the answer from checking the model was not understood",
+    });
+    expect(existsSync(s.paths.ready)).toBe(false);
   });
 
-  it("fails with no ready file when the ids its encode made leave out the start or end marker", async () => {
-    for (const ids of [[100, 1], [2, 100], [100], [], [2, 100, 1, 0]]) {
+  it.each([[100, 1], [2, 100], [100], [], [2, 100, 1, 0]].map((ids) => [JSON.stringify(ids), ids] as const))(
+    "fails with no ready file when the ids its encode made leave out the start or end marker: %s",
+    async (_, ids) => {
       const s = setup({ TACHI_TEST_SEARCH_CHECK: sample(ids, 768, 768, 1) });
       served();
       expect(await installed(s), JSON.stringify(ids)).toEqual({
@@ -479,8 +484,8 @@ describe("install", () => {
         reason: "the model's text converter did not add its start and end markers",
       });
       expect(existsSync(s.paths.ready)).toBe(false);
-    }
-  });
+    },
+  );
 
   it("fails with no ready file when the vector is not the width the model names", async () => {
     const s = setup({ TACHI_TEST_SEARCH_CHECK: sample([2, 100, 1], 767, 768, 1) });
@@ -492,21 +497,20 @@ describe("install", () => {
     expect(existsSync(s.paths.ready)).toBe(false);
   });
 
-  it("fails with no ready file when the vector is not of length 1, and takes float32's rounding", async () => {
-    for (const length of [1.01, 0.5, 0, 1.0002, 0.9998]) {
-      const s = setup({ TACHI_TEST_SEARCH_CHECK: sample([2, 100, 1], 768, 768, length) });
-      served();
-      expect(await installed(s), String(length)).toEqual({
-        is: "failed",
-        reason: `the model's vector was not scaled to length 1 (its length was ${length})`,
-      });
-      expect(existsSync(s.paths.ready)).toBe(false);
-    }
-    for (const length of [1.0000000107740814, 1.00009, 0.99991]) {
-      const s = setup({ TACHI_TEST_SEARCH_CHECK: sample([2, 100, 1], 768, 768, length) });
-      served();
-      expect((await installed(s)).is, String(length)).toBe("ready");
-    }
+  it.each([1.01, 0.5, 0, 1.0002, 0.9998])("fails with no ready file when the vector is not of length 1: %s", async (length) => {
+    const s = setup({ TACHI_TEST_SEARCH_CHECK: sample([2, 100, 1], 768, 768, length) });
+    served();
+    expect(await installed(s), String(length)).toEqual({
+      is: "failed",
+      reason: `the model's vector was not scaled to length 1 (its length was ${length})`,
+    });
+    expect(existsSync(s.paths.ready)).toBe(false);
+  });
+
+  it.each([1.0000000107740814, 1.00009, 0.99991])("takes float32's rounding of a vector's length 1: %s", async (length) => {
+    const s = setup({ TACHI_TEST_SEARCH_CHECK: sample([2, 100, 1], 768, 768, length) });
+    served();
+    expect((await installed(s)).is, String(length)).toBe("ready");
   });
 
   // The user's "Clear it after install": search's own uv cache (UV_CACHE_DIR, under search's folder) goes once the
@@ -536,20 +540,21 @@ describe("install", () => {
     expect(readdirSync(s.paths.root).filter((n) => n.startsWith("uv-cache."))).toEqual([]);
   });
 
-  it("keeps search's own uv cache after a failed install", async () => {
-    for (const more of [
-      { TACHI_TEST_SEARCH_CHECK_FAIL: "ValueError: a made-up failure" },
-      { TACHI_TEST_SEARCH_PROBE_FAIL: "ModuleNotFoundError: No module named 'torch'" },
-      { TACHI_TEST_UV_FAIL: "error: a made-up failure" },
-    ] as Record<string, string>[]) {
+  it.each(([
+    { TACHI_TEST_SEARCH_CHECK_FAIL: "ValueError: a made-up failure" },
+    { TACHI_TEST_SEARCH_PROBE_FAIL: "ModuleNotFoundError: No module named 'torch'" },
+    { TACHI_TEST_UV_FAIL: "error: a made-up failure" },
+  ] as Record<string, string>[]).map((more) => [JSON.stringify(more), more] as const))(
+    "keeps search's own uv cache after a failed install: %s",
+    async (_, more) => {
       const s = setup(more);
       served();
       mkdirSync(path.join(s.paths.uvCache, "wheels-v7"), { recursive: true });
       writeFileSync(path.join(s.paths.uvCache, "wheels-v7", "a.txt"), "cached\n");
       expect((await installed(s)).is, JSON.stringify(more)).toBe("failed");
       expect(readFileSync(path.join(s.paths.uvCache, "wheels-v7", "a.txt"), "utf8")).toBe("cached\n");
-    }
-  });
+    },
+  );
 
   it("puts sfw in front of uv when given so: sfw's record holds uv and the same arguments", async () => {
     const s = setup();

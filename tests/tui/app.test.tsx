@@ -140,6 +140,31 @@ async function until(app: ReturnType<typeof render>, text: string) {
   expect(app.lastFrame()).toContain(text);
 }
 
+// Whether the screen says `text`, each of its lines on rows of the screen's in order with nothing between them, however
+// the test screen's 100 columns wrap it. A line naming a file in the mount's folder is as long as this machine's Temp
+// folder's path, so it may be broken at a space, or inside the path when the path is longer than a row, and go on on the
+// next row, indented as the screen indents it (the user's choice after the release 11 CI failures). The screen's rows
+// are read without colour, their blanks at the end, the question box's sides and, in full screen, the scroll bar's
+// column. `rows`: its lines are whole rows of the screen's, each from the row's start to its end, as `from` gives them.
+function onScreen(app: ReturnType<typeof render>, text: string, full = false, rows = false): boolean {
+  const shown = stripVTControlCharacters(app.lastFrame() ?? "").split("\n")
+    .map((r) => (full ? r.slice(0, 99) : r).trimEnd().replace(/^│ /, "").replace(/ *│$/, ""));
+  const wrap = String.raw`\n *`;
+  const line = (l: string) => {
+    const lead = /^ */.exec(l)![0];
+    const parts = [...l.slice(lead.length)].map((c) => (c === " " ? `(?: |${wrap})` : c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    return lead + parts.join(`(?:${wrap})?`);
+  };
+  const lines = text.split("\n").map(line).join(String.raw`\n`);
+  return new RegExp(rows ? String.raw`(?:^|\n)${lines}(?=\n|$)` : lines).test(shown.join("\n"));
+}
+
+// Wait until the screen says `text`, however it wraps (onScreen).
+async function untilOnScreen(app: ReturnType<typeof render>, text: string, full = false) {
+  for (let i = 0; i < 40 && !onScreen(app, text, full); i++) await tick();
+  expect(onScreen(app, text, full), `${text}\n\nnot on the screen:\n${app.lastFrame()}`).toBe(true);
+}
+
 // Wait until `check` holds.
 async function waitFor(check: () => boolean) {
   for (let i = 0; i < 40 && !check(); i++) await tick();
@@ -606,7 +631,7 @@ describe("App", () => {
   it("asks before a write and goes ahead on y", async () => {
     const { app, ctx } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")]);
     await type(app, "make a file");
-    await until(app, `Allow write ${path.join(ctx.root, "a.txt")}? [y/n]`);
+    await untilOnScreen(app, `Allow write ${path.join(ctx.root, "a.txt")}? [y/n]`);
     app.stdin.write("y");
     await until(app, "written");
   });
@@ -615,7 +640,7 @@ describe("App", () => {
     const { app, ctx } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")]);
     await type(app, "make a file");
     const target = path.join(ctx.root, "a.txt");
-    await until(app, `Allow write ${target}? [y/n]`);
+    await untilOnScreen(app, `Allow write ${target}? [y/n]`);
     app.stdin.write("\u0003");
     await until(app, "  ⎿ You cancelled this.");
     await gone(app, "Esc to stop");
@@ -641,7 +666,7 @@ describe("App", () => {
     const { app, ctx } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")]);
     await type(app, "make a file");
     const target = path.join(ctx.root, "a.txt");
-    await until(app, `Allow write ${target}? [y/n]`);
+    await untilOnScreen(app, `Allow write ${target}? [y/n]`);
     // Two key events before the screen redraws; one chunk "yn" would arrive as a single input.
     app.stdin.write("y");
     app.stdin.write("n");
@@ -1128,7 +1153,7 @@ describe("App", () => {
     mkdirSync(dir);
     const { app } = await mount([reply("still here")], { errorFile: dir });
     await type(app, "/errors");
-    await until(app, `${dir} is not a plain file, so it was not used`);
+    await untilOnScreen(app, `${dir} is not a plain file, so it was not used`);
     await type(app, "hi");
     await until(app, "still here");
   });
@@ -1245,12 +1270,14 @@ describe("App", () => {
       const frame = app.lastFrame()!;
       const line = "\u001b[90mAuto mode paused after 3 refusals; approving this resumes it.";
       expect(frame).toContain(line);
-      expect(frame.indexOf(line)).toBeLessThan(frame.indexOf(`\u001b[33mAllow write ${path.join(folder, "d.txt")}?`));
+      // The one question, in yellow, below the grey line; the file it names wraps as the Temp folder's path is long.
+      expect(frame.indexOf(line)).toBeLessThan(frame.indexOf("\u001b[33mAllow write"));
+      expect(onScreen(app, `Allow write ${path.join(folder, "d.txt")}?`, full)).toBe(true);
       await press(app, "y");
       await until(app, "carried on");
       expect(existsSync(path.join(folder, "d.txt"))).toBe(true);
       expect(existsSync(path.join(folder, "e.txt"))).toBe(true);
-      expect(app.lastFrame()).toContain(`write ${path.join(folder, "d.txt")}: You allowed this.`); // after its preview (choice 66)
+      expect(onScreen(app, `write ${path.join(folder, "d.txt")}: You allowed this.`, full)).toBe(true); // after its preview (choice 66)
       expect(judge.seen).toHaveLength(4);
     });
   });
@@ -1513,7 +1540,7 @@ describe("App's keys for stopping and exiting", () => {
     const { app, ctx } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("carried on")]);
     await type(app, "make a file");
     const target = path.join(ctx.root, "a.txt");
-    await until(app, `Allow write ${target}? [y/n] · Esc to decline`);
+    await untilOnScreen(app, `Allow write ${target}? [y/n] · Esc to decline`);
     await press(app, "\u001b");
     await until(app, "carried on");
     expect(app.lastFrame()).toContain("  ⎿ You declined this."); // under the call after its preview (TUI design pass, Task 8)
@@ -1843,7 +1870,7 @@ describe("App's queue", () => {
     await until(app, "Esc to stop");
     await press(app, "two", "\r");
     release();
-    await until(app, `Allow write ${path.join(ctx.root, "a.txt")}?`);
+    await untilOnScreen(app, `Allow write ${path.join(ctx.root, "a.txt")}?`);
     await press(app, "\u0003");
     await gone(app, "Esc to stop");
     expect(app.lastFrame()).toContain(`› two\n${RULE}\n? for shortcuts`);
@@ -2756,7 +2783,7 @@ describe("App's answers", () => {
     const { app, ctx } = await mount([], { lead, full });
     await type(app, "make a file");
     const target = path.join(ctx.root, "a.txt");
-    await until(app, `Allow write ${target}?`);
+    await untilOnScreen(app, `Allow write ${target}?`, full);
     await press(app, "n");
     await until(app, "carried on");
     const r = from(app, full, "● write_file a.txt");
@@ -4123,7 +4150,7 @@ describe("App's one path per edit", () => {
     mkdirSync(path.dirname(file));
     writeFileSync(file, "one\n");
     await type(app, "edit it");
-    await until(app, `Allow edit ${file}?`);
+    await untilOnScreen(app, `Allow edit ${file}?`, full);
     await press(app, "y");
     await until(app, "edited");
     expect(from(app, full, "● edit_file src/save.ts").slice(0, 9)).toEqual([
@@ -4137,7 +4164,7 @@ describe("App's one path per edit", () => {
       "",
       "● edited",
     ]);
-    expect(app.lastFrame()).not.toContain(file);
+    expect(onScreen(app, file, full)).toBe(false);
     expect(readFileSync(file, "utf8")).toBe("uno\n");
   });
 
@@ -4147,10 +4174,11 @@ describe("App's one path per edit", () => {
     writeFileSync(file, "one\n");
     const { app } = await mount([callTool("c1", "edit_file", { path: file, old_text: "one", new_text: "uno" }), reply("edited")], { full });
     await type(app, "edit it");
-    await until(app, `Allow edit ${file}?`);
+    await untilOnScreen(app, `Allow edit ${file}?`, full);
     await press(app, "y");
     await until(app, "edited");
-    expect(from(app, full, `● edit_file ${file}`).slice(0, 7)).toEqual([
+    // Whole rows, as `from` gives them; the file's path is the Temp folder's, so they may wrap (onScreen).
+    expect(onScreen(app, [
       `● edit_file ${file}`,
       "",
       `┌ edit ${file} (2 lines)`,
@@ -4158,7 +4186,7 @@ describe("App's one path per edit", () => {
       "+ uno",
       "  ⎿ You allowed this.",
       "  ⎿ ok",
-    ]);
+    ].join("\n"), full, true)).toBe(true);
   });
 
   // A subagent's call row is not in the conversation, so its answer names what it answers: the file as its heading does.
@@ -4166,17 +4194,17 @@ describe("App's one path per edit", () => {
     const { app, ask, ctx } = await mount([], { full });
     const inside = path.join(ctx.root, "src", "save.ts");
     const first = ask(`edit ${inside}`, "- one\n+ uno", asker("t2 (x)").owner);
-    await until(app, `Allow t2 (x) to edit ${inside}?`);
+    await untilOnScreen(app, `Allow t2 (x) to edit ${inside}?`, full);
     await press(app, "y");
     expect(await first).toBe(true);
     expect(from(app, full, "┌ edit src/save.ts (2 lines)").slice(0, 4)).toEqual(["┌ edit src/save.ts (2 lines)", "- one", "+ uno", "t2 (x) to edit src/save.ts: You allowed this."]);
-    expect(app.lastFrame()).not.toContain(inside);
+    expect(onScreen(app, inside, full)).toBe(false);
     const outside = path.join(path.dirname(ctx.root), "elsewhere.ts");
     const second = ask(`edit ${outside}`, "- one\n+ uno", asker("t3 (y)").owner);
-    await until(app, `Allow t3 (y) to edit ${outside}?`);
+    await untilOnScreen(app, `Allow t3 (y) to edit ${outside}?`, full);
     await press(app, "y");
     expect(await second).toBe(true);
-    expect(from(app, full, `┌ edit ${outside} (2 lines)`).slice(0, 4)).toEqual([`┌ edit ${outside} (2 lines)`, "- one", "+ uno", `t3 (y) to edit ${outside}: You allowed this.`]);
+    expect(onScreen(app, [`┌ edit ${outside} (2 lines)`, "- one", "+ uno", `t3 (y) to edit ${outside}: You allowed this.`].join("\n"), full, true)).toBe(true);
   });
 
   // A path with one of files.ts's three notes after it (resolveIn) is named in full, as the question names it. The lines
@@ -4201,7 +4229,7 @@ describe("App's one path per edit", () => {
     const { app, ask, ctx } = await mount([], { full });
     const file = path.join(ctx.root, "notes (1)");
     const answer = ask(`edit ${file}`, "- one\n+ uno", asker("t2 (x)").owner);
-    await until(app, `Allow t2 (x) to edit ${file}?`);
+    await untilOnScreen(app, `Allow t2 (x) to edit ${file}?`, full);
     await press(app, "y");
     expect(await answer).toBe(true);
     expect(from(app, full, "┌ edit notes (1) (2 lines)").slice(0, 4)).toEqual(["┌ edit notes (1) (2 lines)", "- one", "+ uno", "t2 (x) to edit notes (1): You allowed this."]);
@@ -4218,11 +4246,11 @@ describe("App's one path per edit", () => {
     writeFileSync(file, "one\n");
     turns.push(callTool("c1", "edit_file", { path: form === "absolute" ? file : form, old_text: "one", new_text: "uno" }), reply("edited"));
     await type(app, "edit it");
-    await until(app, `Allow edit ${file}?`);
+    await untilOnScreen(app, `Allow edit ${file}?`, full);
     await press(app, "y");
     await until(app, "edited");
     expect(from(app, full, "● edit_file src/save.ts").slice(0, 7)).toEqual(["● edit_file src/save.ts", "", "┌ edit src/save.ts (2 lines)", "- one", "+ uno", "  ⎿ You allowed this.", "  ⎿ ok"]);
-    expect(app.lastFrame()).not.toContain(file);
+    expect(onScreen(app, file, full)).toBe(false);
   });
 
   it.each([true, false])("names a write typed as an absolute path in the project relative on its row and heading (full screen: %s)", async (full) => {
@@ -4231,11 +4259,11 @@ describe("App's one path per edit", () => {
     const file = path.join(ctx.root, "new.ts");
     turns.push(callTool("c1", "write_file", { path: file, content: "x" }), reply("written"));
     await type(app, "write it");
-    await until(app, `Allow write ${file}?`);
+    await untilOnScreen(app, `Allow write ${file}?`, full);
     await press(app, "y");
     await until(app, "written");
     expect(from(app, full, "● write_file new.ts").slice(0, 6)).toEqual(["● write_file new.ts", "", "┌ write new.ts (1 line)", "x", "  ⎿ You allowed this.", "  ⎿ ok"]);
-    expect(app.lastFrame()).not.toContain(file);
+    expect(onScreen(app, file, full)).toBe(false);
   });
 
   // Only an edit's and a write's rows: a read's row, here one of its own as it failed, names the path as typed.
@@ -4293,7 +4321,7 @@ describe("App's one path per edit", () => {
     await until(app, "tried");
     expect(from(app, full, "● write_file .").slice(0, 5)).toEqual(["● write_file .", "", "┌ write . (1 line)", "x", "  ⎿ You allowed this."]);
     const answer = ask(`write ${ctx.root}`, "x", asker("t2 (x)").owner);
-    await until(app, `Allow t2 (x) to write ${ctx.root}?`);
+    await untilOnScreen(app, `Allow t2 (x) to write ${ctx.root}?`, full);
     await press(app, "y");
     expect(await answer).toBe(true);
     expect(rows(app, full)).toContain("t2 (x) to write .: You allowed this.");
@@ -4307,10 +4335,10 @@ describe("App's one path per edit", () => {
     const { app, ctx } = await mount([callTool("c1", "write_file", { path: name, content: "x" }), reply("written")], { full });
     const escaped = path.join(ctx.root, "evil\\u202etxt.exe");
     await type(app, "write it");
-    await until(app, `Allow write ${escaped}?`);
+    await untilOnScreen(app, `Allow write ${escaped}?`, full);
     await press(app, "y");
     await until(app, "written");
-    expect(from(app, full, "● write_file evil\\u202etxt.exe").slice(0, 5)).toEqual(["● write_file evil\\u202etxt.exe", "", `┌ write ${escaped} (1 line)`, "x", "  ⎿ You allowed this."]);
+    expect(onScreen(app, ["● write_file evil\\u202etxt.exe", "", `┌ write ${escaped} (1 line)`, "x", "  ⎿ You allowed this."].join("\n"), full, true)).toBe(true);
     expect(app.lastFrame()).not.toContain("evil/u202e");
   });
 
@@ -4557,7 +4585,7 @@ describe("App's keys for the modes, the model list and the last turn", () => {
     await press(app, "\u001b[Z");
     expect(app.lastFrame()).toContain("mode is now ask");
     judge.answer('{"allow": true}');
-    await until(app, `Allow write ${target}?`);
+    await untilOnScreen(app, `Allow write ${target}?`);
     await press(app, "n");
     await until(app, "carried on");
     expect(existsSync(target)).toBe(false);
@@ -9683,7 +9711,7 @@ describe("App's live settings", () => {
     onTestFinished(() => stream.mockRestore());
     const { app, ctx, write } = await watching([], { effort: "high" }, { lead: new AnthropicProvider("claude-test", "high") });
     await type(app, "make a file");
-    await until(app, `Allow write ${path.join(ctx.root, "a.txt")}? [y/n]`);
+    await untilOnScreen(app, `Allow write ${path.join(ctx.root, "a.txt")}? [y/n]`);
     write({ effort: "low" });
     await sees(app, `effort is now low ${FROM}`);
     app.stdin.write("y");
@@ -13363,7 +13391,7 @@ describe("App's /export", () => {
       const file = path.join(ctx.root, "talk.txt");
       writeFileSync(file, "mine");
       await type(app, "/export talk.txt");
-      await until(app, "already exists");
+      await untilOnScreen(app, "already exists");
       said(app, `${file} already exists; nothing was written.`, true);
       expect(readFileSync(file, "utf8")).toBe("mine");
     });
@@ -13378,7 +13406,7 @@ describe("App's /export", () => {
       const { app, ctx } = await talk();
       writeFileSync(path.join(ctx.root, "notes"), "a file, not a folder");
       await type(app, "/export notes/talk.txt");
-      await until(app, "could not be written");
+      await untilOnScreen(app, "could not be written");
       const why = process.platform === "win32" ? "ENOENT: no such file or directory" : "ENOTDIR: not a directory";
       said(app, `${path.join(ctx.root, "notes", "talk.txt")} could not be written (${why}).`, true);
       expect(bare(stripVTControlCharacters(app.lastFrame()!))).not.toContain(bare(`open '${path.join(ctx.root, "notes")}`));
@@ -13405,7 +13433,7 @@ describe("App's /export", () => {
       symlinkSync(target, link, "junction");
       onTestFinished(() => unlinkSync(link));
       await type(app, "/export planted.txt");
-      await until(app, "already exists");
+      await untilOnScreen(app, "already exists");
       said(app, `${link} already exists; nothing was written.`, true);
       expect(existsSync(target)).toBe(false);
     });
@@ -16688,7 +16716,8 @@ describe("/index in the window", () => {
     onTestFinished(() => rmSync(above, { force: true })); // the junction, as an entry
     await rm(target, { recursive: true });
     await press(app, "y");
-    await shows(app, `Kept the index of ${gone}: whether its project folder is there could not be told.`);
+    // The path is the Temp folder's and longer, so it may be broken inside (onScreen).
+    await soon(() => expect(onScreen(app, `Kept the index of ${gone}: whether its project folder is there could not be told.`)).toBe(true));
     expect(unboxed(app)).not.toContain("Removed");
     expect(existsSync(path.join(index, "project"))).toBe(true);
   });
@@ -19111,7 +19140,7 @@ describe("App's offers of a skill", { timeout: 30_000 }, () => {
       await until(app, "done");
       await waitFor(() => lead.offers.length === 1);
       await type(app, "two");
-      await until(app, `Allow write ${path.join(ctx.root, "new.txt")}? [y/n]`);
+      await untilOnScreen(app, `Allow write ${path.join(ctx.root, "new.txt")}? [y/n]`);
       lead.offers[0]!.answer("reading the right file");
       await tick();
       expect(app.lastFrame()).not.toContain("This could be a skill");

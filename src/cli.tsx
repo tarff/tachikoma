@@ -75,7 +75,7 @@ import { gitBash } from "./exec/env.js";
 import { LocalExecutor, LocalWorkspace, shellFor } from "./exec/local.js";
 import { Hooks } from "./hooks/hooks.js";
 import { pathsFor } from "./hooks/tools.js";
-import { type Answers, answersFor, launchAnswers } from "./mcp/answers.js";
+import { answersOnce, launchAnswers } from "./mcp/answers.js";
 import { AuthStore } from "./mcp/auth.js";
 import { mergeServers, readProjectFile } from "./mcp/config.js";
 import type { McpSandbox } from "./mcp/place.js";
@@ -590,17 +590,7 @@ const mcpSandbox: McpSandbox =
 // file private is grey, as the launch's other notes are. A file that cannot be read leaves every project server
 // unanswered: Servers says why in red (Task 5), and in the window each is asked about again, its answer kept for this
 // launch only (launchOnly), as nothing can be written there.
-let answers: Answers | undefined;
-let unread: { err: unknown } | undefined;
-const projectAnswers = (): Answers => {
-  if (unread) throw unread.err;
-  try {
-    return (answers ??= answersFor(root, data, (line) => console.error(gray(line))));
-  } catch (err) {
-    unread = { err };
-    throw err;
-  }
-};
+const projectAnswers = answersOnce(root, data, (line) => console.error(gray(line)));
 const launchOnly = launchAnswers();
 // In the window, after the instruction files' question, one question per project server that starts in this sandbox
 // and is not yet answered for it (choice 23; 8c-2a plan, Task 8): with the box's network off, only those in the box.
