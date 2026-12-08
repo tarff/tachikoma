@@ -22,6 +22,13 @@ exactly: an attempt with no reply is settled before its retry, the time and doll
 armed during the last request, Ctrl-C keeps its behaviour today, and the `--json` event takes the
 form the others have.
 
+A third review found that certain ceilings were still not certain: one Anthropic request can run,
+and bill, both a model and its fallback; OpenRouter's providers can charge different rates for one
+model; and an error reply does not prove nothing was billed. Asked how a dollar limit should treat
+a request whose charge is not reported, the user chose to drop ceilings (option chosen: "Count
+only what is reported"), which replaces the two ceiling choices above and the OpenRouter price
+list (see "Prices").
+
 ## The choices
 
 - **Release 12 in three parts,** as release 8 was (option chosen: "Three parts, as release 8"):
@@ -38,11 +45,15 @@ form the others have.
 - **At the limit, in a window:** the work stops and the window stays (option chosen: "Stop the
   work, keep the window").
 - **Prices:** Anthropic's current models added, and OpenRouter's own figure (option chosen:
-  "Anthropic plus OpenRouter's own figure"); if OpenRouter's replies carry no cost, its own
-  per-token prices, copied at the build and looked up again when running (the user, approving
-  section 4: "If openrouter doesn't return the cost with the api request their website does lost
-  costs per in and out tokens so get it from there", then "Copy price list the look up again when
-  running").
+  "Anthropic plus OpenRouter's own figure"). Approving section 4, the user asked for OpenRouter's
+  own per-token prices if its replies carry no cost ("If openrouter doesn't return the cost with
+  the api request their website does lost costs per in and out tokens so get it from there", then
+  "Copy price list the look up again when running"). The third review's choice ("Count only what
+  is reported") put a reply with no reported cost on the unknown path, which leaves that list
+  nothing to price, so it is not built; if the check before the build finds OpenRouter's replies
+  carry no cost, the user decides then, with that result, whether to bring list prices back.
+- **A charge that is not reported:** counted as unknown, not estimated (option chosen: "Count only
+  what is reported").
 - **`-p` stopped by a limit:** an exit code of its own (option chosen: "A code of its own").
 - **The status line:** inside the parts it has (option chosen: "Inside the parts it has").
 
@@ -100,12 +111,14 @@ every attempt passes through Tachikoma first and takes a request from the limit;
 the retry is not made and the request fails with the limit's line. Anthropic's token count and
 the model lookups are not model requests (no reply comes from a model) and do not count.
 
-**Each attempt is settled before its retry.** An attempt that got no reply (the connection dropped
-or timed out after it was sent) may still be billed, and a retry's reply reports only the retry's
-own usage. So such an attempt counts at its ceiling (below), or takes the unknown path, before the
-retry is checked against the limits; if that uses up the money, the retry is not made. An attempt
-the provider answered with an error, such as a rate-limit or overload error, was not served and
-costs nothing.
+**Each attempt is settled before its retry.** An attempt whose charge was not reported (the
+connection dropped or timed out after it was sent, or an error came after the reply had begun)
+may still be billed, and a retry's reply reports only the retry's own usage. So such an attempt
+takes the unknown path (below) before the retry is checked against the limits; in a run whose only
+limit is dollars, the retry is then not made. An error the provider sends instead of a reply, such
+as a rate-limit or overload error, counts as $0 only where that provider's documentation says
+such errors are not billed, checked before the build for Anthropic and OpenRouter; otherwise it
+takes the unknown path too.
 
 **When the requests run out,** no new request or subagent starts. Requests already sent may finish,
 and the tool calls in their replies may still run, within the other limits. Anything that needed a
@@ -122,33 +135,25 @@ limit as well, or the launch is refused with a line naming the model. The same c
 every `/lead` switch, every `/budget` change, every change of worker, and every new model brought in
 by a skill's `model` line. A change that fails the check is refused, and the old one stays.
 
-**A request whose cost is unknown counts at the most it could cost** (option chosen: "Count the
-most it could cost"). Even on a priced model, a request can end with no usage reported: one
-cancelled or cut off part way (it may still be billed; today such a request records nothing), or
-an Anthropic fallback attempt that declined before any output, whose price Anthropic leaves open.
-Such a request counts at its ceiling, which must never be less than its real cost. A second
-review found that bounds taken from what was sent could fall short (Anthropic's own token count
-ran 49 tokens short of a real request, measured at a 1,000,000-token window; OpenRouter's listed
-largest output is one provider's, which may not be the one that serves), so the bounds are wide
-but certain (option chosen: "Wide but certain bounds"):
-- **Input:** the model's whole input window, at its dearest input rate (the cache-write rate, and
-  for Haiku 5.5 its price above 100K tokens). Anthropic gives each model's window; OpenRouter's
-  model list gives each model's context length.
-- **Output:** a cap the provider enforces, at the output rate. Every Anthropic request already sends
-  `max_tokens` of 64,000. Under a dollar limit, OpenAI-format requests send a cap too: the model's
-  largest output in OpenRouter's model list. Without a dollar limit they send none, as today.
+**A dollar limit counts only charges that were reported** (option chosen: "Count only what is
+reported"): usage the provider reported, priced from the list, or a cost OpenRouter reported. A
+request whose charge was not reported takes **the unknown path**; it is never estimated. That is:
+- a request cancelled or cut off part way, or whose connection dropped (it may still be billed;
+  today such a request records nothing);
+- an attempt that ended in an error after its reply had begun, or an error the provider's
+  documentation does not say is free (above);
+- an Anthropic fallback attempt that declined before any output, whose price Anthropic leaves open
+  (one Anthropic request can run, and bill, both a model and its fallback);
+- an OpenRouter reply that carries no cost.
 
-At Opus 5.5's prices with a 1,000,000-token window, one lost reply counts $6.28 ($5.00 of input,
-$1.28 of output), so a small dollar limit can be used up by one. A declined Anthropic attempt
-reports its input and had no output, so its ceiling is that input at the cache-write rate. When no
-ceiling can be worked out (no price, no window or no cap), the request takes the unknown path: a
-run whose only limit is dollars admits no more work until a time or request limit is added with
-`/budget`.
+On the unknown path, a run whose only limit is dollars takes no new work, as if the money had run
+out, until a time or request limit is added with `/budget`; its line names the unknown charge.
+With `-p`, where no one can add one, the run ends with exit code 3. A run that also has a time or
+request limit goes on, with its dollar limit counting the reported charges only.
 
-**A dollar limit can be passed** by the requests in flight when it runs out, since a request already
-sent may still be billed. The report shows the spend in three parts, next to the limit: confirmed
-(from reported usage or a reported cost), at most (ceilings, which may be less), and unknown
-(requests with no ceiling, counted by number).
+**A dollar limit can be passed,** then, by the requests in flight when it runs out and by charges
+that were not reported. The report shows the spend in two parts, next to the limit: confirmed
+(reported), and unknown (requests whose charge was not reported, counted by number).
 
 ## 3. When a limit runs out
 
@@ -185,10 +190,9 @@ used. Standard error gets the same line and the totals against every limit, and 
 event in the form every `--json` event has:
 `{"event":"limit","data":{"limit":"time","used":…,"max":…}}`, where `limit` is `time`, `requests`
 or `cost`, and `used` and `max` are seconds, a count of requests, or US dollars. A run that
-finishes on its last allowed
-request exits 0, as any finished run does: using up a limit is not hitting it. A request that
-would come after the answer, such as the lesson question or a skill offer, refused by the limit
-does not change the exit code; a line says it was skipped.
+finishes on its last allowed request exits 0, as any finished run does: using up a limit is not
+hitting it. A request that would come after the answer, such as the lesson question or a skill
+offer, refused by the limit does not change the exit code; a line says it was skipped.
 
 **Whichever limit stops the work first is the one named.** Each is checked on its own, and the time
 and dollar stops stay armed while the last allowed request runs: running out of requests stops
@@ -213,26 +217,20 @@ from the claude-api reference, with the date, and the three already in the list 
 5.5, Sonnet 5.5) are checked against it. Haiku 5.5 has two prices, one for prompts up to 100K
 tokens and one above; each request is priced by its own prompt's size.
 
-**OpenRouter,** in this order:
-1. **The cost its reply carries,** if a check before the build shows that a reply carries one. One
-   small request is made with the user's OpenRouter key, which the user loads with the line given to
-   them; Claude never reads the key file.
-2. **Otherwise, OpenRouter's own per-token prices,** the figures its website shows, from its public
-   model list (`openrouter.ai/api/v1/models`, which needs no key):
-   - **Looked up when running:** when an OpenRouter model joins a session (at launch, `/lead`,
-     worker, fallback or judge), Tachikoma reads that model's input, output and cache prices.
-   - **Copied at the build:** the whole list is copied into Tachikoma with its date, and used for a
-     model when the lookup fails. The screen then says the price is from the copy and gives the
-     copy's date, since a price may have changed since then.
-   - If the lookup fails and the model is not in the copy, it has no price for that session (a
-     dollar limit with it needs a time or request limit as well).
+**OpenRouter: the cost its reply carries.** Before the build, one small request is made with the
+user's OpenRouter key, which the user loads with the line given to them (Claude never reads the
+key file), to see whether a reply carries its cost.
+- **If it does,** OpenRouter models count as priced: each reply's reported cost is its charge, zero
+  included, whichever provider served it (`openrouter/auto` included). A reply with no cost takes
+  the unknown path (section 2).
+- **If it does not,** OpenRouter models have no price, so a dollar limit with one needs a time or
+  request limit as well. The user decides then, with the check's result, whether to bring back
+  the price list they asked for while approving section 4 (copied at the build, looked up when
+  running); a third review found it could not price a reply with certainty, since OpenRouter's
+  providers charge different rates for one model.
 
-**OpenRouter, for each reply:** a cost the reply reports wins, zero included. Otherwise the reply
-is priced from the list, only when everything that needs is there: the model that actually served
-it (the reply's own `model`, as `openrouter/auto` charges at the rate of the model it picks), that
-model's prices, and the reply's usage, with cache reads and cache writes where OpenRouter reports
-them (the OpenAI-format adapter reads cache writes as 0 today; it reads them in 12a). A reply that
-falls short counts at the most it could cost (section 2).
+**The errors that are free:** the same check reads Anthropic's and OpenRouter's documentation for
+which errors sent instead of a reply are not billed, and records it with the date (section 2).
 
 **Every other provider** stays as today: no price, so a dollar limit with it needs a time or request
 limit as well.
@@ -243,12 +241,12 @@ The main design's budget tests, less the parts that belong to 12b and 12c:
 - many subagents taking the last request at once;
 - tool calls after the last request;
 - retries and the `--fallback` request: with `--max-requests 1`, an SDK retry is not made;
-- a request cancelled or cut off part way, and a declined fallback attempt, counted at their
-  ceiling, and a dollar-only run stopped when there is none;
-- a reply lost after its attempt was sent, whose ceiling uses up the money before the SDK retries:
-  the retry is not made;
-- an OpenAI-format request under a dollar limit sending its output cap, and one without a dollar
-  limit sending none;
+- each way onto the unknown path (a request cancelled or cut off part way, an error after the reply
+  began, an error not documented as free, a declined fallback attempt, an OpenRouter reply with no
+  cost): a dollar-only run takes no new work until a time or request limit is added, `-p` ends
+  with exit code 3, and a run with another limit goes on;
+- a reply lost after its attempt was sent, in a dollar-only run: the SDK's retry is not made;
+- an error documented as free costing $0;
 - the time running out during the last allowed request: it is aborted, and the time limit named;
 - Ctrl-C with a background command and a background subagent running: both go on, as today;
 - time running out during a command, which kills its whole process tree;
@@ -262,18 +260,17 @@ The main design's budget tests, less the parts that belong to 12b and 12c:
 - the dollar limit's refusals, at launch and at each switch;
 - exit code 3 and the `--json` event;
 - the status line's text and colours;
-- OpenRouter's price: from the reply (if the check finds one), from the lookup, from the copy when
-  the lookup fails, and none when the model is in neither.
+- OpenRouter's reported cost, zero included, as the charge (if the check finds one).
 
 The user's terminal checklist at the end, as for every release.
 
 ## README
 
 The new flags, `/budget` and the `timeLimitCounts` entry. Known limits: a dollar limit can be passed
-by requests in flight; a lost reply counts at its whole window and output cap, so one can use up a
-small dollar limit; the 80% warning point is a display choice, not measured; an OpenRouter price
-from the copy may be out of date; in 12a the limits cover only subagents that read. The known limit
-"No budget limit (release 12)" is removed.
+by requests in flight and by charges that were not reported; a dropped connection or an open-priced
+fallback attempt stops a run whose only limit is dollars until a time or request limit is added;
+the 80% warning point is a display choice, not measured; in 12a the limits cover only subagents
+that read. The known limit "No budget limit (release 12)" is removed.
 
 ## Not in 12a
 
