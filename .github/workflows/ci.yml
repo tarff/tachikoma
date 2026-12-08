@@ -1,6 +1,7 @@
 # The type check, the build and the tests on a clean Windows machine, for each pull request and each push to main. A
 # trial (user, 2026-11-07): Windows only, as the tests have passed only there; Linux, macOS and the fresh-install check
-# come with release 14. Packages install through Socket Firewall (sfw), as every registry install does here.
+# come with release 14. Until then one test file also runs on Linux (the `linux-mode` job below). Packages install
+# through Socket Firewall (sfw), as every registry install does here.
 name: CI
 
 on:
@@ -67,3 +68,24 @@ jobs:
       - run: node node_modules/vitest/vitest.mjs run --exclude tests/tui/external.test.ts
         env:
           TACHI_TEST_SEARCH_REQUIRED: "1"
+
+  # The script that brings in superpowers gives an executable file its mode on disk on Linux and macOS; Windows has no
+  # such bit, so the job above skips that test. This job runs the script's test file on Linux (user, 2026-12-09), until
+  # release 14 runs the whole suite there.
+  linux-mode:
+    runs-on: ubuntu-latest
+    # Not measured yet: the same limit as the job above.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        with:
+          mode: firewall-free
+      # The check that something was installed, as on Windows, where `sfw npm ci` once passed having done nothing.
+      - run: |
+          sfw npm ci
+          test -d node_modules/typescript || { echo "sfw npm ci installed nothing"; exit 1; }
+      - run: node node_modules/vitest/vitest.mjs run tests/scripts/updateSuperpowers.test.ts
