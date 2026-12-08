@@ -1,10 +1,63 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Budget, BudgetRefusal, rateUnits, UNITS_PER_DOLLAR, usageUnits, type Reason } from "../../src/core/budget.js";
 import { PRICES, PRICES_BY_PROMPT, type Rates } from "../../src/providers/pricing.js";
 
-// Release 12a plan, step 5: the controller's requests, dollars, unknown path, changes and hard stop. Time comes in
-// step 6; here it is only what the plan's step 5 tests need (a time limit against an injected clock, read when asked).
-// Every limit, count and charge below is a test fixture (the plan's A17), not a product setting.
+// Release 12a plan, step 5: the controller's requests, dollars, unknown path, changes and hard stop; step 6: time,
+// working or wall-clock, and its timer. Step 5's tests that use a time limit count wall-clock time with timers that never
+// fire, so time is read only when something asks, as they were written (step 6 changed only how they set up time).
+// Every limit, count, duration and charge below is a test fixture (the plan's A17), not a product setting.
+
+// Timers that never fire.
+const NO_TIMER = { setTimer: () => 0, clearTimer: () => {} };
+
+// Node's longest timer: a delay above 2,147,483,647 ms is not honoured (Node's timers documentation).
+const LONGEST = 2_147_483_647;
+
+// A fake clock and timers. As Node does, a delay above LONGEST, below 1 or not a number is taken as 1 ms.
+function fakeTime() {
+  let now = 0;
+  let next = 0;
+  let fired = 0;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const delays: number[] = [];
+  return {
+    now: () => now,
+    setTimer: (fn: () => void, ms: number) => {
+      delays.push(ms);
+      timers.set(++next, { at: now + (ms >= 1 && ms <= LONGEST ? ms : 1), fn });
+      return next;
+    },
+    clearTimer: (id: unknown) => void timers.delete(id as number),
+    // Moves the clock on by ms, firing each timer that falls due on the way at its own moment.
+    advance(ms: number) {
+      const end = now + ms;
+      for (;;) {
+        let due: [number, { at: number; fn: () => void }] | undefined;
+        for (const e of timers) if (e[1].at <= end && (!due || e[1].at < due[1].at)) due = e;
+        if (!due) break;
+        if (++fired > 1000) throw new Error("a timer keeps firing");
+        timers.delete(due[0]);
+        now = due[1].at;
+        due[1].fn();
+      }
+      now = end;
+    },
+    pending: () => timers.size,
+    delays,
+  };
+}
+
+// The clock and timer options for a controller driven by `t`.
+function clock(t: ReturnType<typeof fakeTime>) {
+  return { now: t.now, setTimer: t.setTimer, clearTimer: t.clearTimer };
+}
+
+// How much of the next second the controller counts as time used.
+function counted(t: ReturnType<typeof fakeTime>, b: Budget): number {
+  const before = b.snapshot().time.used;
+  t.advance(1000);
+  return b.snapshot().time.used - before;
+}
 
 // What a refused call threw, or undefined when it went ahead.
 function refusal(f: () => void): BudgetRefusal | undefined {
@@ -84,7 +137,7 @@ describe("Budget: requests", () => {
 
   it("answers whether a new turn would be refused without reporting, naming or stopping anything", () => {
     let now = 0;
-    const { b, hits } = watched({ limits: { requests: 1, time: 1000 }, now: () => now });
+    const { b, hits } = watched({ limits: { requests: 1, time: 1000 }, counts: "wall", now: () => now, ...NO_TIMER });
     let stopped = 0;
     b.addStopper(() => stopped++);
     expect(b.turnRefusal()).toBeUndefined();
@@ -245,7 +298,7 @@ describe("Budget: the hard stop", () => {
 
   it("stays in force when one of two hard limits run out is raised, naming the other, with no fresh signal", () => {
     let now = 0;
-    const { b } = watched({ limits: { cost: D, time: 1000 }, now: () => now });
+    const { b } = watched({ limits: { cost: D, time: 1000 }, counts: "wall", now: () => now, ...NO_TIMER });
     b.settle({ usd: 1 });
     const stopped = b.signal;
     expect(stopped.aborted).toBe(true);
@@ -285,10 +338,12 @@ describe("Budget: the hard stop", () => {
     const boom = new Error("clock broke");
     const { b } = watched({
       limits: { requests: 5, time: 1000 },
+      counts: "wall",
       now: () => {
         if (broken) throw boom;
         return 0;
       },
+      ...NO_TIMER,
     });
     broken = true;
     expect(() => b.takeRequest()).toThrow(boom);
@@ -303,10 +358,12 @@ describe("Budget: the hard stop", () => {
     const boom = new Error("clock broke");
     const { b, hits } = watched({
       limits: { time: 60_000, cost: D },
+      counts: "wall",
       now: () => {
         if (broken) throw boom;
         return 0;
       },
+      ...NO_TIMER,
     });
     let stopped = 0;
     b.addStopper(() => stopped++);
@@ -323,10 +380,12 @@ describe("Budget: the hard stop", () => {
     const boom = new Error("clock broke");
     const { b } = watched({
       limits: { time: 1000 },
+      counts: "wall",
       now: () => {
         if (broken) throw boom;
         return now;
       },
+      ...NO_TIMER,
     });
     now = 1000;
     expect(refusal(() => b.admit("tool"))).toMatchObject({ reason: "time" });
@@ -340,7 +399,7 @@ describe("Budget: the hard stop", () => {
   // Step 5 review, finding 3: each hard limit that runs out is reported once, and the stop runs once.
   it("reports money running out after time already stopped everything, without stopping again", () => {
     let now = 0;
-    const { b, hits } = watched({ limits: { time: 1000, cost: D }, now: () => now });
+    const { b, hits } = watched({ limits: { time: 1000, cost: D }, counts: "wall", now: () => now, ...NO_TIMER });
     let stopped = 0;
     b.addStopper(() => stopped++);
     now = 1000;
@@ -354,7 +413,7 @@ describe("Budget: the hard stop", () => {
 
   it("reports both hard limits when they run out at once, stopping once", () => {
     let now = 0;
-    const { b, hits } = watched({ limits: { time: 1000, cost: D }, now: () => now });
+    const { b, hits } = watched({ limits: { time: 1000, cost: D }, counts: "wall", now: () => now, ...NO_TIMER });
     let stopped = 0;
     b.addStopper(() => stopped++);
     now = 1000;
@@ -380,10 +439,12 @@ describe("Budget: the hard stop", () => {
       let broken = false;
       const b = new Budget({
         limits,
+        counts: "wall",
         now: () => {
           if (broken) throw new Error("clock broke");
           return now;
         },
+        ...NO_TIMER,
       });
       now = 5000;
       expect(b.snapshot().time.used).toBe(5000);
@@ -447,7 +508,7 @@ describe("Budget: changes", () => {
 
   it("stops everything at once when a time limit is lowered below what is used", () => {
     let now = 0;
-    const { b, hits } = watched({ limits: { time: 10_000 }, now: () => now });
+    const { b, hits } = watched({ limits: { time: 10_000 }, counts: "wall", now: () => now, ...NO_TIMER });
     let stopped = 0;
     b.addStopper(() => stopped++);
     now = 5000;
@@ -551,5 +612,256 @@ describe("Budget: the dollar-limit check", () => {
 
     const alone = new Budget();
     expect(alone.unpriced([priced, unpriced], { kind: "cost", value: D })).toBe(unpriced);
+  });
+});
+
+// Release 12a plan, step 6, and its A14: what counts as working.
+describe("Budget: time", () => {
+  it("counts wall-clock time from when it is made, and working time only while something works, over the same events", () => {
+    const script = (counts: "working" | "wall") => {
+      const t = fakeTime();
+      const b = new Budget({ counts, ...clock(t) });
+      const seen: number[] = [];
+      t.advance(1000); // nothing working yet
+      seen.push(b.snapshot().time.used);
+      const endTurn = b.turn();
+      t.advance(2000);
+      seen.push(b.snapshot().time.used);
+      endTurn();
+      t.advance(3000); // between turns
+      seen.push(b.snapshot().time.used);
+      const endCommand = b.work();
+      t.advance(500);
+      endCommand();
+      seen.push(b.snapshot().time.used);
+      return seen;
+    };
+    expect(script("wall")).toEqual([1000, 3000, 6000, 6500]);
+    expect(script("working")).toEqual([0, 2000, 2000, 2500]);
+    expect(new Budget().counts).toBe("working");
+  });
+
+  it("runs while a background command runs, though the lead has a question open", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    b.turn();
+    b.question();
+    b.work();
+    expect(counted(t, b)).toBe(1000);
+  });
+
+  it("stops while the lead's turn has only a question open for the user, and runs again once it is answered", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    b.turn();
+    expect(counted(t, b)).toBe(1000);
+    const answered = b.question();
+    expect(counted(t, b)).toBe(0);
+    answered();
+    expect(counted(t, b)).toBe(1000);
+  });
+
+  it("stops while the lead only waits for a subagent whose question is open, with nothing else working", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    b.turn();
+    b.subagent("t1");
+    b.waiting();
+    expect(counted(t, b)).toBe(1000); // the subagent works
+    const answered = b.question("t1");
+    expect(counted(t, b)).toBe(0);
+    answered();
+    expect(counted(t, b)).toBe(1000);
+  });
+
+  it("runs while one of two subagents the lead waits for works, the other with a question open", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    b.turn();
+    b.waiting();
+    b.waiting();
+    b.subagent("t1");
+    b.subagent("t2");
+    b.question("t1");
+    expect(counted(t, b)).toBe(1000);
+    b.question("t2");
+    expect(counted(t, b)).toBe(0);
+  });
+
+  it("runs while a subagent has a question open and the lead runs another tool call", () => {
+    // The subagent was started in the background, so nothing of the lead's is only waiting for it.
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    b.turn();
+    b.subagent("t1");
+    b.question("t1");
+    expect(counted(t, b)).toBe(1000);
+  });
+
+  it("does not run for a subagent waiting for a place, and runs from when it has one until it ends", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    b.turn();
+    b.waiting(); // the lead waits for a subagent that has no place yet
+    expect(counted(t, b)).toBe(0);
+    const ended = b.subagent("t1");
+    expect(counted(t, b)).toBe(1000);
+    ended();
+    expect(counted(t, b)).toBe(0);
+  });
+
+  it("runs while a request's attempt is out, not between its settling and the retry's sending, and again while the retry is out", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t)); // a request outside a turn
+    const first = b.work();
+    expect(counted(t, b)).toBe(1000);
+    first();
+    expect(counted(t, b)).toBe(0);
+    const retry = b.work();
+    expect(counted(t, b)).toBe(1000);
+    retry();
+    expect(counted(t, b)).toBe(0);
+  });
+
+  it("counts overlapping work once, and ends each piece once however often it is told", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    const turn = b.turn();
+    const command = b.work();
+    const subagent = b.subagent("t1");
+    const hook = b.work();
+    t.advance(1000);
+    expect(b.snapshot().time.used).toBe(1000);
+    turn();
+    command();
+    command();
+    subagent();
+    expect(counted(t, b)).toBe(1000); // the hook's command still runs
+    hook();
+    expect(counted(t, b)).toBe(0);
+    expect(b.snapshot().time.used).toBe(2000);
+  });
+
+  it("arms its timer only while the working-time clock runs", () => {
+    const t = fakeTime();
+    const b = new Budget({ limits: { time: 1000 }, ...clock(t) });
+    expect(t.pending()).toBe(0);
+    const endTurn = b.turn();
+    expect(t.pending()).toBe(1);
+    t.advance(400);
+    endTurn();
+    expect(t.pending()).toBe(0);
+    t.advance(5000);
+    expect(b.signal.aborted).toBe(false);
+    b.turn();
+    t.advance(599);
+    expect(b.signal.aborted).toBe(false);
+    t.advance(1);
+    expect(b.signal.aborted).toBe(true);
+  });
+
+  it("aborts the signal and names time when time runs out while the last allowed request runs", () => {
+    const t = fakeTime();
+    const { b, hits } = watched({ limits: { time: 5000, requests: 1 }, ...clock(t) });
+    let stopped = 0;
+    b.addStopper(() => stopped++);
+    b.takeRequest();
+    b.work(); // its attempt is out
+    expect(refusal(() => b.takeRequest())).toMatchObject({ reason: "requests" });
+    t.advance(4999);
+    expect(b.signal.aborted).toBe(false);
+    t.advance(1);
+    expect([stopped, b.signal.aborted, hits]).toEqual([1, true, ["requests", "time"]]);
+    expect(refusal(() => b.admit("tool"))).toMatchObject({ reason: "time" });
+    expect(refusal(() => b.takeRequest())).toMatchObject({ reason: "time" });
+    expect(b.snapshot().blocked).toBe("time");
+  });
+
+  it("runs again once a run-out limit is raised, and stops again when the new one runs out", () => {
+    const t = fakeTime();
+    const { b, hits } = watched({ limits: { time: 1000 }, ...clock(t) });
+    b.turn();
+    t.advance(1000);
+    const stopped = b.signal;
+    expect(stopped.aborted).toBe(true);
+    b.set("time", 3000);
+    expect(b.signal).not.toBe(stopped);
+    expect(b.signal.aborted).toBe(false);
+    expect(refusal(() => b.admit("tool"))).toBeUndefined();
+    t.advance(1999);
+    expect(b.signal.aborted).toBe(false);
+    t.advance(1);
+    expect(b.signal.aborted).toBe(true);
+    expect(hits).toEqual(["time", "time"]);
+  });
+
+  it("reaches a limit longer than Node's longest timer at its moment, not at the first re-arm", () => {
+    const t = fakeTime();
+    const b = new Budget({ counts: "wall", limits: { time: LONGEST + 5000 }, ...clock(t) });
+    t.advance(LONGEST);
+    expect(b.signal.aborted).toBe(false);
+    expect(t.pending()).toBe(1);
+    t.advance(4999);
+    expect(b.signal.aborted).toBe(false);
+    t.advance(1);
+    expect(b.signal.aborted).toBe(true);
+    expect(t.delays.length).toBeGreaterThan(1);
+    for (const d of t.delays) expect(d).toBeLessThanOrEqual(LONGEST);
+  });
+
+  it("hands out a timer that does not hold the process open", () => {
+    const set = vi.spyOn(globalThis, "setTimeout");
+    const clear = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      const b = new Budget({ counts: "wall", limits: { time: 3_600_000 } });
+      const i = set.mock.calls.findIndex((c) => typeof c[1] === "number" && c[1] > 3_500_000);
+      expect(i).toBeGreaterThanOrEqual(0);
+      const timer = set.mock.results[i]!.value as NodeJS.Timeout;
+      expect(timer.hasRef()).toBe(false);
+      b.set("time", undefined);
+      expect(clear).toHaveBeenCalledWith(timer);
+    } finally {
+      set.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
+  it("tells the change listener when a wall-clock limit runs out with nothing running, and reports it only once something is refused", () => {
+    // The plan's A9: such a limit says nothing until something is refused; the status line turns at once.
+    const t = fakeTime();
+    const { b, hits } = watched({ counts: "wall", limits: { time: 1000 }, ...clock(t) });
+    let told = 0;
+    b.onChange(() => told++);
+    let stopped = 0;
+    b.addStopper(() => stopped++);
+    t.advance(1000);
+    expect(told).toBeGreaterThan(0);
+    expect([stopped, b.signal.aborted, b.snapshot().blocked]).toEqual([1, true, "time"]);
+    expect(hits).toEqual([]);
+    expect(refusal(() => b.takeRequest({ optional: true }))).toMatchObject({ reason: "time" });
+    expect(hits).toEqual([]);
+    const r = refusal(() => b.admit("tool"))!;
+    expect(r).toMatchObject({ reason: "time" });
+    b.userRefused(r); // the same refusal already reported it
+    expect(hits).toEqual(["time"]);
+  });
+
+  // Step 5's fixes-only re-check, point (a), handed to step 6 (answers.md item 26).
+  it("keeps time in what blocks while a time stop is in force and the clock throws", () => {
+    let now = 0;
+    let broken = false;
+    const b = new Budget({
+      counts: "wall",
+      limits: { time: 1000 },
+      now: () => {
+        if (broken) throw new Error("clock broke");
+        return now;
+      },
+      ...NO_TIMER,
+    });
+    now = 1000;
+    expect(refusal(() => b.admit("tool"))).toMatchObject({ reason: "time" });
+    broken = true;
+    expect(b.snapshot().blocked).toBe("time");
   });
 });

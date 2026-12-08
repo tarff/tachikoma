@@ -4,10 +4,12 @@ import type { Usage } from "./types.js";
 // The budget controller (release 12a plan, step 5; the plan's section 5): one per launch. It holds the limits on time,
 // model requests and dollars, and the counts against them, and answers synchronously whether a request may be sent or
 // new work may start, so two askers can never both get the last request. It knows no words and no bus: callers turn
-// its reasons into lines, and its reports into events. Time here is only what step 5 needs (a limit against the clock
-// it is given, read when asked); step 6 adds working time and the timer.
+// its reasons into lines, and its reports into events. Time (step 6) counts working time or wall-clock time, chosen when
+// the controller is made, and a timer runs the hard stop when the time limit runs out.
 
 export type LimitKind = "time" | "requests" | "cost";
+// How the time limit counts: only while Tachikoma works (the plan's A14), or all the time since the controller was made.
+export type TimeCounts = "working" | "wall";
 // What blocks work: a limit run out, or the unknown path (a charge not reported, in a run whose only limit is dollars).
 export type Reason = LimitKind | "unknown";
 export type Refused = "request" | "tool" | "subagent" | "command" | "hook";
@@ -72,10 +74,18 @@ function checkLimit(kind: string, value: number): void {
   if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`budget: the ${kind} limit must be a whole number above 0 (got ${value})`);
 }
 
+// Node's longest timer: a delay above 2,147,483,647 ms is not honoured (Node's timers documentation), so a deadline
+// further off is reached by re-arming (the plan's step 6).
+const LONGEST_TIMER = 2_147_483_647;
+
 export interface BudgetOptions {
   // Each limit unset unless given: time in milliseconds, requests as a count, cost in units (UNITS_PER_DOLLAR a dollar).
   limits?: Partial<Record<LimitKind, number>>;
+  counts?: TimeCounts; // working time unless given (the design's default)
   now?: () => number; // milliseconds; for tests
+  // For tests; by default Node's own, the timer unref'd so it never keeps a finished `-p` run alive.
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (timer: unknown) => void;
 }
 
 // For display: each limit's used figure and its maximum (undefined when unset), in the units of BudgetOptions; how
@@ -91,10 +101,22 @@ export interface BudgetSnapshot {
 const HARD: readonly Reason[] = ["time", "cost"];
 
 export class Budget {
+  readonly counts: TimeCounts;
   #limits: Partial<Record<LimitKind, number>>;
   #now: () => number;
+  #setTimer: (fn: () => void, ms: number) => unknown;
+  #clearTimer: (timer: unknown) => void;
+  #timer: unknown; // armed while the clock runs and the time limit has not run out
   #start: number;
   #lastTime = 0; // time used at the clock's last good reading
+  // Working time (A14): what is working now, the time worked before the clock last started, and when it started.
+  #turns = 0; // the lead's turns
+  #waits = 0; // things of the lead's doing nothing but wait for a subagent
+  #works = 0; // background commands, hooks' commands and requests' attempts
+  #subagents = new Set<string>(); // subagents with a place, by id
+  #questions = new Map<string | undefined, number>(); // questions open for the user, by subagent id (the lead's: undefined)
+  #worked = 0;
+  #since: number | undefined; // when the working-time clock last started, while it runs
   #stopping = false; // a hard stop's stoppers and abort are running
   #requests = 0;
   #units = 0;
@@ -112,8 +134,46 @@ export class Budget {
   constructor(o: BudgetOptions = {}) {
     for (const [kind, value] of Object.entries(o.limits ?? {})) if (value !== undefined) checkLimit(kind, value);
     this.#limits = { ...o.limits };
+    this.counts = o.counts ?? "working";
     this.#now = o.now ?? (() => Date.now());
+    this.#setTimer = o.setTimer ?? ((fn, ms) => setTimeout(fn, ms).unref());
+    this.#clearTimer = o.clearTimer ?? ((t) => clearTimeout(t as ReturnType<typeof setTimeout>));
     this.#start = this.#now();
+    this.#arm();
+  }
+
+  // Working time (A14): each says something has started working, or started to stop or pause the lead's or a
+  // subagent's work, and returns the call that ends it (once; a second call does nothing). Wall-clock counting keeps
+  // track all the same, to know whether anything is running when the time runs out.
+  // A background command, a hook's command, or one attempt of a request, from its sending to its settling.
+  work(): () => void {
+    return this.#begin(() => this.#works++, () => this.#works--);
+  }
+
+  // The lead's turn. It does not count while the lead has a question open, or while something of the lead's only
+  // waits for a subagent (`waiting`).
+  turn(): () => void {
+    return this.#begin(() => this.#turns++, () => this.#turns--);
+  }
+
+  // A subagent, by its id, from when it has a place until it ends; it does not count while it has a question open.
+  subagent(id: string): () => void {
+    return this.#begin(() => this.#subagents.add(id), () => this.#subagents.delete(id));
+  }
+
+  // A question open for the user: the lead's, or the subagent's whose id is given.
+  question(subagent?: string): () => void {
+    const add = (n: number) => {
+      const left = (this.#questions.get(subagent) ?? 0) + n;
+      if (left > 0) this.#questions.set(subagent, left);
+      else this.#questions.delete(subagent);
+    };
+    return this.#begin(() => add(1), () => add(-1));
+  }
+
+  // Something of the lead's that does nothing but wait for a subagent: a `delegate` call's wait, or a fork skill's.
+  waiting(): () => void {
+    return this.#begin(() => this.#waits++, () => this.#waits--);
   }
 
   // Aborts at a hard stop (time or money run out); a fresh one replaces it once no hard stop is in force.
@@ -167,6 +227,7 @@ export class Budget {
       this.#hit(kind);
     }
     this.#changed();
+    this.#arm();
   }
 
   // The dollar-limit check: the first of `ids` with no price when a dollar limit would stand with neither a time nor a
@@ -188,7 +249,8 @@ export class Budget {
   }
 
   // A clock that throws does not break the display: time used is then the last good reading, and a time limit is
-  // left out of what blocks (step 5 review, finding 4).
+  // left out of what blocks (step 5 review, finding 4), unless a stop is in force with a time limit set, which then
+  // still blocks for time (step 5's re-check, answers.md item 26).
   snapshot(): BudgetSnapshot {
     let used = this.#lastTime;
     try {
@@ -196,12 +258,15 @@ export class Budget {
     } catch {
       // the last good reading stands
     }
+    let clockFault = false;
+    const b = this.#blockers(() => (clockFault = true));
+    if (clockFault && this.#stopped && this.#limits.time !== undefined) b.unshift("time");
     return {
       time: { used, max: this.#limits.time },
       requests: { used: this.#requests, max: this.#limits.requests },
       cost: { used: this.#units, max: this.#limits.cost },
       unknown: this.#unknown,
-      blocked: this.#blocking(this.#blockers(() => {})),
+      blocked: this.#blocking(b),
     };
   }
 
@@ -230,9 +295,82 @@ export class Budget {
     return () => this.#faults.delete(fn);
   }
 
+  // Time used: since the controller was made, or the time worked (the clock is then read only while it runs).
   #time(): number {
-    this.#lastTime = this.#now() - this.#start;
+    this.#lastTime =
+      this.counts === "wall" ? this.#now() - this.#start
+      : this.#worked + (this.#since === undefined ? 0 : this.#now() - this.#since);
     return this.#lastTime;
+  }
+
+  #begin(start: () => unknown, end: () => unknown): () => void {
+    start();
+    this.#moved();
+    let open = true;
+    return () => {
+      if (!open) return;
+      open = false;
+      end();
+      this.#moved();
+    };
+  }
+
+  // Whether the working-time clock runs now (A14); overlaps count once.
+  #working(): boolean {
+    if (this.#works > 0) return true;
+    for (const id of this.#subagents) if (!this.#questions.has(id)) return true;
+    return this.#turns > 0 && this.#waits === 0 && !this.#questions.has(undefined);
+  }
+
+  // Whether anything is running at all, working or not (a turn with a question open is still running).
+  #busy(): boolean {
+    return this.#turns > 0 || this.#works > 0 || this.#subagents.size > 0;
+  }
+
+  // After a change to what is working: starts or stops the working-time clock to match, and re-arms the timer when
+  // it did. A clock that throws lets its error out of the call, after the change is recorded.
+  #moved(): void {
+    if (this.counts === "wall") return;
+    const run = this.#working();
+    if (run === (this.#since !== undefined)) return;
+    const now = this.#now();
+    if (run) this.#since = now;
+    else {
+      this.#worked += now - this.#since!;
+      this.#since = undefined;
+    }
+    this.#arm();
+  }
+
+  // Arms the timer for the moment the time limit would run out while the clock runs, and none while it does not. A
+  // limit already run out with no stop in force gets one at once, so its stop is carried out. A deadline further off
+  // than Node's longest timer is reached by re-arming for what is left each time it fires.
+  #arm(): void {
+    if (this.#timer !== undefined) this.#clearTimer(this.#timer);
+    this.#timer = undefined;
+    const max = this.#limits.time;
+    if (max === undefined) return;
+    const left = max - this.#time();
+    if (left <= 0 ? this.#stopped : this.counts === "working" && this.#since === undefined) return;
+    this.#timer = this.#setTimer(() => this.#fire(), Math.min(Math.max(left, 0), LONGEST_TIMER));
+  }
+
+  // The timer: at the limit, the hard stop runs with time as the reason, and the change listeners are told. Its hit
+  // is reported only if something is running: a limit that runs out while nothing runs says nothing until something
+  // is refused (A9). Short of the limit (a step towards a far deadline) it only re-arms. A throw here would have no
+  // caller, so it goes to the fault reporters.
+  #fire(): void {
+    this.#timer = undefined;
+    try {
+      const max = this.#limits.time;
+      if (max !== undefined && this.#time() >= max) {
+        this.#sync(this.#busy());
+        this.#changed();
+      }
+      this.#arm();
+    } catch (e) {
+      this.#fault(e);
+    }
   }
 
   #out(kind: LimitKind): boolean {
@@ -267,20 +405,22 @@ export class Budget {
   // Carries out a hard stop that is due, reports a hard limit that ran out while one is in force, or lifts a stop that
   // is no longer due; returns what blocks now. A clock that throws keeps neither a money stop from happening nor its
   // error from coming out of the call afterwards, and while the clock cannot be read no stop is lifted (step 5
-  // review, finding 1).
-  #sync(): Reason[] {
+  // review, finding 1). With `report` false (an optional ask, or the timer with nothing running) no hit is reported.
+  #sync(report = true): Reason[] {
     const clockFaults: unknown[] = [];
     const b = this.#blockers((e) => clockFaults.push(e));
     const hard = b.filter((r) => HARD.includes(r));
     if (clockFaults.length === 0 && this.#named !== undefined && !b.includes(this.#named)) this.#named = hard[0];
     if (hard.length > 0 && !this.#stopped) {
+      // The limit that stops the work is named, over a soft block named before it (the plan's step 6: time running
+      // out names time though the requests were already used up).
       const reason = this.#blocking(hard)!;
-      this.#named ??= reason;
-      this.#hardStop([reason, ...hard.filter((r) => r !== reason)]);
+      this.#named = reason;
+      this.#hardStop([reason, ...hard.filter((r) => r !== reason)], report);
     } else if (hard.length > 0) {
       // Each hard limit is reported once, though the stop runs once (step 5 review, finding 3); one that runs out
       // while the stop's stoppers run is reported after them, by #hardStop.
-      if (!this.#stopping) for (const r of hard) this.#hit(r);
+      if (!this.#stopping && report) for (const r of hard) this.#hit(r);
     } else if (clockFaults.length === 0 && this.#stopped) {
       this.#stopped = false;
       this.#stop = new AbortController();
@@ -292,12 +432,12 @@ export class Budget {
 
   // The order of the plan's section 5: the state first, so every later ask is refused; then each stopper on its own;
   // then the signal's abort; and only then the reporters, for each hard limit run out. Nothing thrown on the way
-  // undoes the stop.
-  #hardStop(reasons: Reason[]): void {
+  // undoes the stop. With `report` false the hits are left for the next ask to report.
+  #hardStop(reasons: Reason[], report: boolean): void {
     this.#stopped = true;
     this.#stopping = true;
-    const report = reasons.filter((r) => !this.#reported.has(r));
-    for (const r of reasons) this.#reported.add(r);
+    const toReport = report ? reasons.filter((r) => !this.#reported.has(r)) : [];
+    for (const r of toReport) this.#reported.add(r);
     const stop = this.#stop;
     for (const s of [...this.#stoppers]) {
       try {
@@ -313,20 +453,22 @@ export class Budget {
       this.#fault(e);
     }
     this.#stopping = false;
-    for (const r of report) this.#report(r);
-    for (const r of this.#blockers(() => {})) if (HARD.includes(r)) this.#hit(r);
+    for (const r of toReport) this.#report(r);
+    if (report) for (const r of this.#blockers(() => {})) if (HARD.includes(r)) this.#hit(r);
     this.#changed();
   }
 
   #ask(what: Refused, optional: boolean): void {
-    const b = this.#sync();
+    const before = new Set(this.#reported);
+    const b = this.#sync(!optional);
     const applies = what === "tool" || what === "command" || what === "hook" ? b.filter((r) => r !== "requests") : b;
     const reason = this.#blocking(applies);
     if (reason === undefined) return;
     const refusal = new BudgetRefusal(reason, what, optional);
     if (!optional) {
       this.#named ??= reason;
-      if (this.#hit(reason)) this.#reportedBy.add(refusal);
+      // Reported by this ask, here or by the stop it carried out, so userRefused does not say it again.
+      if (this.#hit(reason) || !before.has(reason)) this.#reportedBy.add(refusal);
     }
     throw refusal;
   }
