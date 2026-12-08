@@ -7,21 +7,49 @@ export interface Rates {
   cacheWrite: number;
 }
 
-// USD per million tokens, copied 2026-10-22 from the claude-api skill: input, output and cache reads
-// from each model's notes in shared/models.md, cache writes 1.25x input for the 5-minute cache
-// (shared/prompt-caching.md, "Economics"). Claude Haiku 5.5 is left out because its price changes
-// above 100K-token prompts.
+// USD per million tokens, cache writes for the 5-minute cache. Copied 2026-12-09 into
+// docs/plans/2026-12-09-tachikoma-release-12a-checks.md, section 1 (release 12a plan, step 4), from the claude-api
+// skill and Anthropic's pricing and prompt-caching pages; that file names each source and quotes each price. The
+// first three were copied 2026-10-22 from the claude-api skill and checked again there: Sonnet 5.5's cache read is
+// 0.10 since that check (the user's decision, 2026-12-09).
 // A model missing here shows its cost as "?"; we never guess a price.
 export const PRICES: Record<string, Rates> = {
   "anthropic:claude-fable-5-1": { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
+  "anthropic:claude-fable-5-2": { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
   "anthropic:claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
-  "anthropic:claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
+  "anthropic:claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
 };
+
+// Models priced by prompt length (the checks file, sections 1.2 and 1.3): a prompt of up to `upTo` tokens takes
+// `low`, a longer one `high`.
+export const PRICES_BY_PROMPT: Record<string, { upTo: number; low: Rates; high: Rates }> = {
+  "anthropic:claude-haiku-5-5": {
+    upTo: 100_000,
+    low: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
+    high: { input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 },
+  },
+};
+
+// A model's prices for a prompt of `prompt` tokens; undefined when the lists have none.
+export function ratesFor(provider: string, prompt: number): Rates | undefined {
+  if (Object.hasOwn(PRICES_BY_PROMPT, provider)) {
+    const p = PRICES_BY_PROMPT[provider]!;
+    return prompt > p.upTo ? p.high : p.low;
+  }
+  return Object.hasOwn(PRICES, provider) ? PRICES[provider] : undefined;
+}
+
+// Whether the dollar limit can count this `provider:model` (release 12a plan, step 4, A1 and A2): a model in either
+// list, and any Ollama model ($0, local). A ChatGPT-plan model has none, though cost() gives it 0.
+export function hasPrice(provider: string): boolean {
+  return provider.startsWith("ollama:") || ratesFor(provider, 0) !== undefined;
+}
 
 export function cost(provider: string, u: Usage): number | null {
   if (provider.startsWith("ollama:")) return 0; // runs locally
   if (provider.startsWith("chatgpt:")) return 0; // billed to the ChatGPT plan, not per token
-  const r = PRICES[provider];
+  // A request's prompt is all of its input, cache reads and writes included (the checks file, section 1.3).
+  const r = ratesFor(provider, u.input + u.cacheRead + u.cacheWrite);
   if (!r) return null;
   return (u.input * r.input + u.output * r.output + u.cacheRead * r.cacheRead + u.cacheWrite * r.cacheWrite) / 1_000_000;
 }
