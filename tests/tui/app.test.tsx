@@ -9511,6 +9511,19 @@ describe("App's live settings", () => {
     await sees(a.app, '"memory" changes in settings.json take effect at the next launch');
   });
 
+  // Release 12a plan, step 8's review: timeLimitCounts is read at the launch only, so a live edit says W40, and cannot
+  // fall through to scrollSpeed's branch, which would set the speed and say "timeLimitCounts is now 3".
+  it("says an edit to timeLimitCounts waits for the next launch, and leaves the scroll speed as it is", async () => {
+    const { app, mouse, write } = await watching([], {}, { full: true, intro: said(80), scrollSpeed: 1 }, { scrollSpeed: "--scroll-speed" });
+    const top = () => Number(/^said (\d+)\.$/.exec(shown(app)[0]!)![1]);
+    write({ timeLimitCounts: "wall" });
+    await sees(app, '"timeLimitCounts" changes in settings.json take effect at the next launch');
+    expect(flat(app)).not.toContain("timeLimitCounts is now");
+    const from = top();
+    await wheel(mouse, "up");
+    expect(top()).toBe(from - 1);
+  });
+
   // Release 9 plan, step 2 and question Q3 (a): file copies for rewinding are read at the launch only, so a live edit says so.
   it("says an edit to fileCheckpointingEnabled waits for the next launch", async () => {
     const a = await watching([], {});
