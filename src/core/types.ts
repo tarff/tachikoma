@@ -133,6 +133,9 @@ export interface Turn {
   // Attempts by models that declined before this reply, each with its own usage; `usage` above covers
   // only the attempt that answered. `priceKnown` is false when whether it was billed is not known.
   declined?: { provider: string; usage: Usage; priceKnown: boolean }[];
+  // The charge the provider reported for this reply, in US dollars (OpenRouter's), which the budget counts in place of
+  // the list price (release 12a plan, step 9).
+  cost?: number;
 }
 
 export interface CompletionRequest {
@@ -151,6 +154,9 @@ export interface CompletionRequest {
   // False for the judge's request (release 7 plan, Task 9): its one message is different every time, so a cache of it
   // would never be read, and Anthropic's prompt cache is not asked for, which would only add its write price.
   cache?: boolean;
+  // An optional request (the lesson question, the skill offer): the budget's refusal of it is not reported as hitting
+  // the limit (release 12a plan, step 9; A10).
+  optional?: boolean;
 }
 
 export interface Provider {
