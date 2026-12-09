@@ -368,16 +368,18 @@ export class Tasks {
     lead?.write({ t: "subagent", id: t.id, description: t.description, file: `${t.id}.jsonl` });
     const file = (l: Transcript) => path.join(pathsOf(l.file).subagents, `${t.id}.jsonl`);
     const own = lead && !lead.failed ? new Transcript(file(lead), pathsOf(file(lead)).pictures, { inherits: true }) : undefined;
-    const result = (await this.#place(signal)) ? await this.#work(t, provider, fallback, signal, own, takenAway) : null;
+    const placed = await this.#place(signal);
+    const result = placed ? await this.#work(t, provider, fallback, signal, own, takenAway) : null;
     const stopped = this.#stops.get(t.id)!;
     // A hook's stop comes with its own result and its stopReason (#work).
     // The words, said after "was stopped": a stop by stop_task says so (choice 27, the user's, 2026-11-13).
     const byWhom = stopped.by ? ` by ${stopped.by === "user" ? "the user" : "stop_task"} before it finished` : "";
-    // The budget's stop ends it as failed with W31, its entry starting no turn (release 12a plan, step 16).
+    // The budget's stop ends it as failed, its entry starting no turn (release 12a plan, step 16): with W31 once it had its
+    // place, with W31b while it still waited for one (answers.md item 35).
     const limit = result ? undefined : stopped.limit;
+    const limited = limit && (placed ? subagentStopped(t.id, limit) : subagentNotStarted(t.id, limit));
     const { hook, ...r }: Result & { hook?: string } =
-      result ??
-      (limit ? { state: "failed", text: subagentStopped(t.id, limit) } : { state: "stopped", text: `${t.id} was stopped${byWhom}.` });
+      result ?? (limited ? { state: "failed", text: limited } : { state: "stopped", text: `${t.id} was stopped${byWhom}.` });
     // How it ended, when the lead was told it failed or was stopped, waiting or running, so a resumed session never
     // reports it lost (release 8a plan, choice 4). A finished one's answer, its last reply, says so already.
     if (r.state !== "done") own?.write({ t: "ended", state: r.state });

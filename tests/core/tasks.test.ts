@@ -1152,6 +1152,48 @@ describe("Tasks and the budget (release 12a plan, step 16)", () => {
     expect(tasks.take()).toEqual(["Background task t2 (b) failed: t2 was stopped: the cost limit ran out."]);
   });
 
+  // Review fix (answers.md item 35): one still waiting for a place was never started, so the user chose W31b for it.
+  it("ends a subagent still waiting for a place at the budget's stop as failed with W31b, sending nothing for it, and " +
+    "one running as failed with W31", async () => {
+    const worker = new Held();
+    const budget = new Budget({ limits: { cost: 100 } });
+    const { tasks } = await setup(worker, { budget, max: 1 });
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = tasks.budgetStop(budget.snapshot().blocked!)));
+    const running = tasks.start("a", { background: true });
+    const waiting = tasks.start("b", { background: true });
+    await settle();
+    expect([running.state, waiting.state]).toEqual(["running", "waiting"]);
+    budget.settle({ units: 100 });
+    await stopping;
+    expect([running.state, waiting.state]).toEqual(["failed", "failed"]);
+    expect(await running.done).toEqual({ state: "failed", text: "t1 was stopped: the cost limit ran out." });
+    expect(await waiting.done).toEqual({ state: "failed", text: "t2 was not started: the cost limit ran out." });
+    expect(worker.asked).toHaveLength(1);
+    expect(tasks.wakes()).toBe(false);
+  });
+
+  // Review fix (answers.md item 35): a controller that fails at the second ask (not a refusal) lets its error out of
+  // `done`, and the place is freed for the next subagent.
+  it("lets an error other than a refusal out of the second ask, freeing the place", async () => {
+    const budget = new Budget();
+    const admit = budget.admit.bind(budget);
+    let asks = 0;
+    budget.admit = (what) => {
+      if (++asks === 2) throw new Error("the clock could not be read");
+      admit(what);
+    };
+    const worker = new Held();
+    const { tasks } = await setup(worker, { budget, max: 1 });
+    await expect(tasks.start("a", { background: true }).done).rejects.toThrow("the clock could not be read");
+    expect(worker.asked).toHaveLength(0);
+    const next = tasks.start("b", { background: true });
+    await settle();
+    expect([next.state, worker.asked.length]).toEqual(["running", 1]);
+    worker.answer("x");
+    expect(await next.done).toEqual({ state: "done", text: "x" });
+  });
+
   it("leaves a waking entry for a background subagent whose own request a soft block refused, failed with W31", async () => {
     const call = { id: "c1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } };
     const sent = stubbed(chat({ tool_calls: [call] }, "tool_calls"));
