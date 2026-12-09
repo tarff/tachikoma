@@ -1,6 +1,8 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { BetaContentBlock, BetaContentBlockParam, BetaMessage, BetaMessageParam, BetaTool } from "@anthropic-ai/sdk/resources/beta/messages/messages";
+import type { Budget } from "../core/budget.js";
 import { type CompletionRequest, connectReason, type Message, marker, type Part, type Prepared, type Provider, type Turn } from "../core/types.js";
+import { Meter } from "./metered.js";
 import { fitted, LIMITS } from "./pictures.js";
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -121,17 +123,23 @@ export class AnthropicProvider implements Provider {
   #client: Anthropic;
   #window?: number | null;
   #effort: Effort | undefined;
+  #meter?: Meter;
 
+  // With a budget (release 12a plan, step 10), every attempt the SDK makes for complete() goes through the request
+  // meter: its client sends through the meter's fetch, with the SDK's own retries as installed. Without one, nothing
+  // is counted.
   constructor(
     readonly model: string,
     effort?: Effort,
+    budget?: Budget,
   ) {
     this.#effort = effort;
     // An API key only. Left to itself the SDK also signs in with ANTHROPIC_AUTH_TOKEN or a stored login
     // profile, either of which can carry a subscription token, which the design rules out.
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) throw new Error("Set ANTHROPIC_API_KEY to use anthropic");
-    this.#client = new Anthropic({ apiKey, authToken: null });
+    if (budget) this.#meter = new Meter(budget, `anthropic:${model}`);
+    this.#client = new Anthropic({ apiKey, authToken: null, ...(this.#meter ? { fetch: this.#meter.fetch } : {}) });
     this.id = `anthropic:${model}`;
   }
 
@@ -179,9 +187,12 @@ export class AnthropicProvider implements Provider {
     return (await this.#client.beta.messages.countTokens(count, { signal: req.signal })).input_tokens;
   }
 
+  // The request is fitted before the meter's run, so the model lookup it may make (a request with over 100 pictures)
+  // is not counted, as the token count is not (release 12a plan, step 10; step 9's review, answers.md item 30).
   async #complete(req: CompletionRequest): Promise<Turn> {
-    const stream = this.#client.beta.messages.stream(await this.#request(req), { signal: req.signal });
-    return fromAnthropic(await stream.finalMessage());
+    const params = await this.#request(req);
+    const send = async (r: CompletionRequest) => fromAnthropic(await this.#client.beta.messages.stream(params, { signal: r.signal }).finalMessage());
+    return this.#meter ? this.#meter.run(req, send) : send(req);
   }
 
   // The request as complete() sends it, its pictures fitted to Anthropic's limits; countTokens() counts the same one.

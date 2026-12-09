@@ -3,10 +3,12 @@ import { type BetaMessage, Messages } from "@anthropic-ai/sdk/resources/beta/mes
 import { Models } from "@anthropic-ai/sdk/resources/models";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Budget, BudgetRefusal, UNITS_PER_DOLLAR, usageUnits } from "../../src/core/budget.js";
 import { Session } from "../../src/core/session.js";
 import { readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message, Picture, Prepared, Turn } from "../../src/core/types.js";
 import { AnthropicProvider, fromAnthropic, toAnthropic } from "../../src/providers/anthropic.js";
+import { PRICES } from "../../src/providers/pricing.js";
 import { judge } from "../../src/safety/judge.js";
 import { Bus, collectErrors, FakeProvider, reply, tempContext, tempDir } from "../helpers.js";
 
@@ -426,6 +428,145 @@ describe("AnthropicProvider", () => {
     expect(retrieve.mock.calls[0]![2]?.signal).toBe(turn.signal);
     expect(await provider.contextWindow()).toBe(1_000_000);
     expect(retrieve).toHaveBeenCalledTimes(2);
+  });
+});
+
+// Release 12a plan, step 10: with a budget, each attempt the SDK makes for complete() goes through the request meter
+// (src/providers/metered.ts), and the model lookup and the token count stay outside it. The global fetch is stubbed
+// before each provider is made, as the SDK takes it then; no request leaves the machine.
+describe("AnthropicProvider with a budget", () => {
+  beforeEach(() => vi.stubEnv("ANTHROPIC_API_KEY", "test-key"));
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  const req = { system: "s", messages: [] as Message[], tools: [] };
+  const used = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 10 };
+  type Used = typeof used;
+  // A usage at a listed model's rates, in the budget's units.
+  const units = (model: string, u: Used = used) =>
+    usageUnits(PRICES[`anthropic:${model}`]!, { input: u.input_tokens, output: u.output_tokens, cacheRead: u.cache_read_input_tokens, cacheWrite: u.cache_creation_input_tokens })!;
+  const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+  // A retryable error status (529, overloaded). The SDK waits as long as `retry-after-ms` says when it is above zero
+  // (node_modules/@anthropic-ai/sdk/client.js, retryRequest), so 1 ms, the least it takes, makes its retry come at once.
+  const overloaded = () => json({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }, 529, { "retry-after-ms": "1" });
+  // A streamed reply as server-sent events: the whole message in message_start, then message_stop. `cut` ends the body
+  // before message_stop; `error` sends an error event in its place, as a stream that fails after it began does.
+  const streamed = (fields: Partial<BetaMessage> = {}, end: "stop" | "cut" | "error" = "stop") => {
+    const events: [string, unknown][] = [["message_start", { type: "message_start", message: message({ usage: used, ...fields } as Partial<BetaMessage>) }]];
+    if (end === "stop") events.push(["message_stop", { type: "message_stop" }]);
+    if (end === "error") events.push(["error", { type: "error", error: { type: "overloaded_error", message: "Overloaded" } }]);
+    const body = events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join("");
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  // Answers each request with the next of `replies`, and records each one's method and path.
+  const stubFetch = (...replies: (() => Response)[]) => {
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+      sent.push(`${init?.method ?? "GET"} ${new URL(String(url)).pathname}`);
+      const next = replies.shift();
+      if (!next) throw new Error("no more replies in this test");
+      return next();
+    });
+    return sent;
+  };
+  const fallback = (model: string, iterations: object[]) =>
+    ({ model, usage: { ...used, iterations: [...iterations, { type: "fallback_message", model, ...used, cache_creation: null }] } }) as unknown as Partial<BetaMessage>;
+
+  it("does not retry a retryable error status with one request allowed, and ends with the refusal", async () => {
+    const sent = stubFetch(overloaded, () => streamed());
+    const budget = new Budget({ limits: { requests: 1 } });
+    const err = await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete(req).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BudgetRefusal);
+    expect(err).toMatchObject({ reason: "requests", refused: "request" });
+    expect(sent).toEqual(["POST /v1/messages"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1 });
+  });
+
+  it("makes the SDK's retry with three requests allowed, and counts two", async () => {
+    const sent = stubFetch(overloaded, () => streamed());
+    const budget = new Budget({ limits: { requests: 3 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete(req);
+    expect(sent).toEqual(["POST /v1/messages", "POST /v1/messages"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 2 }, unknown: 1, cost: { used: units("claude-opus-5-5") } });
+  });
+
+  it("settles a full streamed reply's usage as confirmed dollars", async () => {
+    stubFetch(() => streamed());
+    const budget = new Budget({ limits: { requests: 1 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete(req);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 0, cost: { used: units("claude-opus-5-5") } });
+  });
+
+  it("prices a reply Anthropic's fallback served at the serving model's rates, and one served by a model not in the list as unknown", async () => {
+    expect(units("claude-sonnet-5-5")).not.toBe(units("claude-opus-5-5"));
+    stubFetch(() => streamed(fallback("claude-sonnet-5-5", [])));
+    const listed = new Budget({ limits: { requests: 1 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, listed).complete(req);
+    expect(listed.snapshot()).toMatchObject({ unknown: 0, cost: { used: units("claude-sonnet-5-5") } });
+
+    stubFetch(() => streamed(fallback("claude-not-in-the-list", [])));
+    const unlisted = new Budget({ limits: { requests: 1 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, unlisted).complete(req);
+    expect(unlisted.snapshot()).toMatchObject({ unknown: 1, cost: { used: 0 } });
+  });
+
+  it("prices a declined fallback attempt with output at its own model's rates, and one with none as unknown", async () => {
+    const declined = { input_tokens: 90, output_tokens: 30, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 };
+    const hop = (output_tokens: number) => ({ type: "message", model: "claude-opus-5-5", ...declined, output_tokens, cache_creation: null });
+    stubFetch(() => streamed(fallback("claude-sonnet-5-5", [hop(30)])));
+    const withOutput = new Budget({ limits: { requests: 1 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, withOutput).complete(req);
+    expect(withOutput.snapshot()).toMatchObject({ unknown: 0, cost: { used: units("claude-opus-5-5", declined) + units("claude-sonnet-5-5") } });
+
+    stubFetch(() => streamed(fallback("claude-sonnet-5-5", [hop(0)])));
+    const without = new Budget({ limits: { requests: 1 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, without).complete(req);
+    expect(without.snapshot()).toMatchObject({ unknown: 1, cost: { used: units("claude-sonnet-5-5") } });
+  });
+
+  it.each(["error", "cut"] as const)("settles a stream that began with a success status and then ended by %s once, as unknown", async (end) => {
+    const sent = stubFetch(() => streamed({}, end));
+    const budget = new Budget({ limits: { requests: 3 } });
+    const err = await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete(req).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(BudgetRefusal);
+    expect(sent).toHaveLength(1);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1, cost: { used: 0 } });
+  });
+
+  it("counts no request for a token count", async () => {
+    const sent = stubFetch(() => json({ input_tokens: 7 }));
+    const budget = new Budget({ limits: { requests: 1 } });
+    expect(await new AnthropicProvider("claude-opus-5-5", undefined, budget).countTokens(req)).toBe(7);
+    expect(sent).toEqual(["POST /v1/messages/count_tokens"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 0 }, unknown: 0 });
+  });
+
+  it("does not retry a reply lost after the attempt was sent, in a run whose only limit is dollars", async () => {
+    const sent = stubFetch(() => {
+      throw new TypeError("fetch failed");
+    }, () => streamed());
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const err = await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete(req).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BudgetRefusal);
+    expect(err).toMatchObject({ reason: "unknown", refused: "request" });
+    expect(sent).toEqual(["POST /v1/messages"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1 });
+  });
+
+  // Step 9's review (answers.md item 30 (1)): a request with over 100 pictures looks up the model's window first; that
+  // lookup is not a model request, so with one request allowed the reply is still asked for and settled from its usage.
+  it("counts no request for the window lookup of a request with over 100 pictures", async () => {
+    const sent = stubFetch(() => json({ type: "model", id: "claude-opus-5-5", max_input_tokens: 1_000_000 }), () => streamed());
+    const budget = new Budget({ limits: { requests: 1 } });
+    const pictures: Message["parts"] = Array.from({ length: 101 }, (_, i) => ({ type: "image", id: i + 1, mediaType: "image/png", data: Buffer.from([0x89, 0x50]) }));
+    await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete({ ...req, messages: [{ role: "user", parts: pictures }] });
+    expect(sent).toEqual(["GET /v1/models/claude-opus-5-5", "POST /v1/messages"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 0, cost: { used: units("claude-opus-5-5") } });
   });
 });
 

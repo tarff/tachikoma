@@ -1,5 +1,6 @@
 import { ChatGPTAuth } from "../auth/access.js";
 import { LoginStore } from "../auth/store.js";
+import type { Budget } from "../core/budget.js";
 import { dataDir } from "../core/datadir.js";
 import type { Provider } from "../core/types.js";
 import { AnthropicProvider, type Effort } from "./anthropic.js";
@@ -12,9 +13,10 @@ export function parseLead(spec: string): { kind: string; model: string } {
   return { kind: spec.slice(0, i), model: spec.slice(i + 1) };
 }
 
-export function createProvider(spec: string, opts: { effort?: Effort } = {}): Provider {
+// `budget`, when given, counts the requests of the provider made (release 12a plan, step 10).
+export function createProvider(spec: string, opts: { effort?: Effort; budget?: Budget } = {}): Provider {
   const { kind, model } = parseLead(spec);
-  if (kind === "anthropic") return new AnthropicProvider(model, opts.effort);
+  if (kind === "anthropic") return new AnthropicProvider(model, opts.effort, opts.budget);
   // The plan, never an API key: `openai:` is the API key (release 2 design, "Choosing it").
   if (kind === "chatgpt") return new ChatGPTProvider(model, new ChatGPTAuth(new LoginStore(dataDir())));
   if (Object.hasOwn(PRESETS, kind)) return new OpenAIProvider(kind, model); // `in` would accept "constructor"
