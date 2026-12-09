@@ -83,6 +83,9 @@ export interface BudgetOptions {
   limits?: Partial<Record<LimitKind, number>>;
   counts?: TimeCounts; // working time unless given (the design's default)
   now?: () => number; // milliseconds; for tests
+  // When the launch started, on `now`'s clock: wall-clock time runs from it (the design: "Wall-clock time runs from
+  // launch"; step 13's review, answers.md item 32). When the controller is made unless given.
+  start?: number;
   // For tests; by default Node's own, the timer unref'd so it never keeps a finished `-p` run alive.
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
@@ -138,7 +141,7 @@ export class Budget {
     this.#now = o.now ?? (() => Date.now());
     this.#setTimer = o.setTimer ?? ((fn, ms) => setTimeout(fn, ms).unref());
     this.#clearTimer = o.clearTimer ?? ((t) => clearTimeout(t as ReturnType<typeof setTimeout>));
-    this.#start = this.#now();
+    this.#start = o.start ?? this.#now();
     this.#arm();
   }
 
@@ -306,7 +309,8 @@ export class Budget {
     return () => this.#faults.delete(fn);
   }
 
-  // Time used: since the controller was made, or the time worked (the clock is then read only while it runs).
+  // Time used: since the launch's start (or the controller's making), or the time worked (the clock is then read only
+  // while it runs).
   #time(): number {
     this.#lastTime =
       this.counts === "wall" ? this.#now() - this.#start

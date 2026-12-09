@@ -129,6 +129,10 @@ import { SEGMENTS } from "./tui/segments.js";
 import { restoreOnExit, restoreWhenInkEnds, Screen, writeBestEffort } from "./tui/terminal.js";
 import { textWidth } from "./tui/view.js";
 
+// When the launch started, before anything is read or chosen (-r's list among them): wall-clock time runs from here
+// (the design: "Wall-clock time runs from launch"; release 12a plan, step 13's review, answers.md item 32).
+const launched = Date.now();
+
 const HELP = `tachi: a coding agent for your terminal
 
 Usage:
@@ -445,7 +449,7 @@ if (chosen !== undefined) {
 // become the `limit` event, in the plan's section 3.10 form: seconds, a count, or US dollars, the unknown path as "cost"
 // with the confirmed dollars (a limit is only hit while it is set). Its fault reporter says W44 on stderr with -p; the
 // window's red line is step 20's.
-const budget = new Budget({ limits: options.limits, counts: options.timeCounts });
+const budget = new Budget({ limits: options.limits, counts: options.timeCounts, start: launched });
 budget.onHit((reason) => {
   const s = budget.snapshot();
   if (reason === "time") bus.emit("limit", { limit: "time", used: s.time.used / 1000, max: s.time.max! / 1000 });

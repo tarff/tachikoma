@@ -1914,6 +1914,15 @@ setInterval(() => {}, 1000);`,
     expect([r.code, r.stdout, r.stderr, sent.length]).toEqual([0, "done\n", "", 1]);
   });
 
+  // The same with --max-time in place of --max-requests (step 13's review, answers.md item 32).
+  it("with --max-cost and --max-time and an unpriced openai: lead, answers and exits 0", async () => {
+    const { url, sent } = await standIn();
+    const { proj, data } = place();
+    const env = { cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url };
+    const r = await tachiLater("--lead", "openai:lead", "--max-cost", "1", "--max-time", "1h", "-p", "hi", env);
+    expect([r.code, r.stdout, r.stderr, sent.length]).toEqual([0, "done\n", "", 1]);
+  });
+
   // Release 9 plan, step 21 (the user's choice Q2 (c)): /rewind after /autocompact, as in the / menu, before /tasks.
   it("lists /rewind in the help, after /autocompact and before /tasks", () => {
     expect(tachi("--help").stdout).toContain(

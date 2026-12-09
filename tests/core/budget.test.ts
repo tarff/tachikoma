@@ -849,6 +849,34 @@ describe("Budget: time", () => {
     expect(hits).toEqual(["time"]);
   });
 
+  // Step 13's review (answers.md item 32): wall-clock time runs from launch (the design), so the launch hands the
+  // controller its start; working time does not use it.
+  it("counts wall-clock time from the launch's start when given one, and arms for what is left", () => {
+    const t = fakeTime();
+    t.advance(3000);
+    const b = new Budget({ counts: "wall", start: 1000, limits: { time: 5000 }, ...clock(t) });
+    expect(b.snapshot().time.used).toBe(2000);
+    expect(t.delays).toEqual([3000]);
+    t.advance(2999);
+    expect(b.signal.aborted).toBe(false);
+    t.advance(1);
+    expect([b.signal.aborted, b.snapshot().blocked]).toEqual([true, "time"]);
+    expect(new Budget({ counts: "working", start: 1000, ...clock(t) }).snapshot().time.used).toBe(0);
+  });
+
+  it("stops at once when a wall-clock limit has already run out since the launch's start", () => {
+    const t = fakeTime();
+    t.advance(5000);
+    const { b, hits } = watched({ counts: "wall", start: 0, limits: { time: 1000 }, ...clock(t) });
+    let stopped = 0;
+    b.addStopper(() => stopped++);
+    expect(b.snapshot().time.used).toBe(5000);
+    t.advance(1); // the timer armed for no wait (taken as 1 ms, as Node does)
+    expect([stopped, b.signal.aborted, b.snapshot().blocked]).toEqual([1, true, "time"]);
+    expect(hits).toEqual([]); // nothing was running (A9)
+    expect(refusal(() => b.admit("tool"))).toMatchObject({ reason: "time" });
+  });
+
   // Step 5's fixes-only re-check, point (a), handed to step 6 (answers.md item 26).
   it("keeps time in what blocks while a time stop is in force and the clock throws", () => {
     let now = 0;
