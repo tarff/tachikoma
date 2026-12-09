@@ -1923,6 +1923,66 @@ setInterval(() => {}, 1000);`,
     expect([r.code, r.stdout, r.stderr, sent.length]).toEqual([0, "done\n", "", 1]);
   });
 
+  // Release 12a plan, step 18: the launch gives its controller to the lead's session and to the hooks. A stand-in
+  // speaking Anthropic's API, as the case above, whose replies were served by a model Anthropic's own fallback picked
+  // that has no price (A3), so each is a charge not reported, and a run whose only limit is dollars is on the unknown
+  // path after the first. Each reply is streamed in turn; `asked` counts the requests.
+  async function unreported(...replies: ({ text: string } | { tool: string; input: object })[]) {
+    const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, iterations: [{ type: "fallback_message" }] };
+    const streamed = (r: (typeof replies)[number]) => [
+      event("message_start", { message: { id: "m", type: "message", role: "assistant", model: "claude-unlisted", content: [], stop_reason: null, usage } }),
+      ...("text" in r
+        ? [
+            event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+            event("content_block_delta", { index: 0, delta: { type: "text_delta", text: r.text } }),
+          ]
+        : [
+            event("content_block_start", { index: 0, content_block: { type: "tool_use", id: "c1", name: r.tool, input: {} } }),
+            event("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(r.input) } }),
+          ]),
+      event("content_block_stop", { index: 0 }),
+      event("message_delta", { delta: { stop_reason: "text" in r ? "end_turn" : "tool_use", stop_sequence: null }, usage: { output_tokens: 1 } }),
+      event("message_stop", {}),
+    ].join("");
+    const model = "claude-opus-5-5";
+    let asked = 0;
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        const json = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o));
+        const at = req.url ?? "";
+        if (at.startsWith("/v1/models/")) return json({ type: "model", id: model, max_input_tokens: 50_000 });
+        if (at.startsWith("/v1/messages/count_tokens")) return json({ input_tokens: 10 });
+        const next = replies[asked++];
+        if (!next) return res.writeHead(500).end();
+        res.writeHead(200, { "content-type": "text/event-stream" }).end(streamed(next));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const { proj, data } = place();
+    return { proj, asked: () => asked, env: { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url }, lead: `anthropic:${model}` };
+  }
+
+  it("gives the lead's session the controller: with --max-cost alone, a tool call after an unreported charge is not run", async () => {
+    const s = await unreported({ tool: "write_file", input: { path: "made.txt", content: "x" } }, { text: "done" });
+    await tachiLater("--lead", s.lead, "--mode", "project", "--max-cost", "1", "-p", "hi", s.env);
+    expect([existsSync(path.join(s.proj, "made.txt")), s.asked()]).toEqual([false, 1]);
+  });
+
+  it("gives the hooks the controller: with --max-cost alone, a Stop hook after an unreported charge is not run", async () => {
+    const s = await unreported({ text: "done" });
+    const ran = path.join(path.dirname(s.proj), "stop.ran");
+    const hooks = { Stop: [{ hooks: [{ type: "command", command: process.execPath, args: ["-e", `require("fs").writeFileSync(${JSON.stringify(ran)}, "ran")`] }] }] };
+    const r = await tachiLater("--lead", s.lead, "--max-cost", "1", "-p", "hi", { ...s.env, ...homeWith(JSON.stringify({ hooks })) });
+    expect([r.stdout, existsSync(ran), s.asked()]).toEqual(["done\n", false, 1]);
+  });
+
   // Release 9 plan, step 21 (the user's choice Q2 (c)): /rewind after /autocompact, as in the / menu, before /tasks.
   it("lists /rewind in the help, after /autocompact and before /tasks", () => {
     expect(tachi("--help").stdout).toContain(

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import { type Mode, PermissionGate, visible } from "../../src/core/permissions.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { gitBash } from "../../src/exec/env.js";
@@ -617,6 +618,21 @@ describe("expand's word that a command was started", () => {
     const stop = setup("A: !`first`", { hooks: { first: { stop: "enough" } }, more: { started } });
     expect(await expand(stop.e)).toHaveProperty("declined", true);
     expect(heard).toBe(1);
+  });
+});
+
+// Release 12a plan, step 18: the budget controller is asked immediately before each of a skill's commands starts; a
+// refusal is thrown as it comes, for the caller to take as the budget's (W28, or the limit ending), and nothing more
+// starts. The cost limit is a fixture (A17).
+describe("expand and the budget (release 12a plan, step 18)", () => {
+  it("asks the controller just before each command starts, and once money is out throws its refusal, starting no more", async () => {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const s = setup("A: !`first`\nB: !`second`", { more: { budget } });
+    const start = s.e.executor.start;
+    s.e.executor = { ...s.e.executor, start: (...a) => (budget.settle({ units: 100 }), start(...a)) };
+    const got = await expand(s.e).catch((err: unknown) => err);
+    expect([got instanceof BudgetRefusal, got]).toEqual([true, expect.objectContaining({ reason: "cost", refused: "command" })]);
+    expect(s.log).toEqual(["ask run for /demo: first", "ask run for /demo: second", "hook first", "hook second", "run first"]);
   });
 });
 

@@ -849,6 +849,7 @@ gate.protection = box?.protection ?? protection;
 // The user's hooks, one object for the window, handed to the lead's session and, through Tasks, each subagent's (release
 // 8b plan, "Architecture"; Task 6). They run in the project's real folder, and are sent its real paths, or the box's in
 // copy mode (design, "Tool hooks"). Its left-out rows, for /hooks, are the launch warnings' (Task 1; settings.ts, Loaded).
+// The budget controller is asked before any of them runs, and its stop ends them (release 12a plan, step 18).
 const hooks = new Hooks(
   hooksOf(loaded.settings, loaded.hooksLeftOut),
   {
@@ -860,6 +861,7 @@ const hooks = new Hooks(
     lead: () => session.lead.id,
   },
   bus,
+  budget,
 );
 // mcp_tool hooks reach the servers only through this, the subagents' Hooks too (release 8c plan, Task 8); a server's forms
 // fire the Elicitation hooks (Task 12).
@@ -909,7 +911,15 @@ const tasks = new Tasks({
       if (!closedTasks()) session.filesMayHaveChanged();
     },
   }),
+  budget, // asked before each subagent and command starts (release 12a plan, steps 16 and 17)
 });
+// The launch's stopper (release 12a plan, step 18): at a hard stop the budget stops every subagent and background
+// command through Tasks, each recorded with the limit (W31, W32). The promise of that stop is kept here, undefined until
+// the first hard stop, and settles once each of them has really ended, a kill in the box included: -p's end and the
+// window's close wait for it before they close the tasks or take the copy-mode box down (steps 19 and 20). Nothing here
+// stops the sandbox's box or the MCP servers.
+let budgetStopped: Promise<void> | undefined;
+budget.addStopper(() => (budgetStopped = tasks.budgetStop(budget.snapshot().blocked!)));
 // A SessionEnd hook's command in -p is told at its start, before it has written anything: the run asks for the refresh
 // once the session has ended instead, so it sees what the hook wrote (release 11 plan, step 16; below).
 let endHookRan = false;
@@ -954,6 +964,7 @@ const skill = skillTool({
     fork: { tasks, wait: !interactive },
     ...(interactive && { ask: (question: string) => ask(question, undefined, undefined, true) }),
     ...(!copyMode && { started: () => session.filesMayHaveChanged() }), // a skill's command started (above)
+    budget, // asked just before each of a skill's commands starts (release 12a plan, step 18)
   }),
   takeAway: (names) => session.takeAway(names),
   note: (line) => bus.emit("note", line),
@@ -1098,6 +1109,7 @@ const { session, pictures } = leadSession({
   // sent to its refresh, the lead's session alone.
   offeredNow,
   filesChanged,
+  budget, // the turn asks it first and carries its stop (release 12a plan, steps 14, 15 and 18)
 });
 // SessionStart's source, by how the launch opened the conversation (release 8b plan, Task 10): a copy opened as another
 // window holds the session is still a resume, as -c or -r asked for one.

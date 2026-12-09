@@ -34,7 +34,7 @@ import {
   type Turn,
 } from "../../src/core/types.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
-import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
+import { LocalExecutor, LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Unknown } from "../../src/exec/workspace.js";
 import { type Event, type Hook, readHooks } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
@@ -10597,5 +10597,177 @@ describe("Session, fork skills and the budget (release 12a plan, step 16)", { ti
       expect(waits).not.toHaveBeenCalled();
       s.tasks.stop();
     }
+  });
+});
+
+// Release 12a plan, step 18: hooks, a skill's commands and the budget's stop of a background command, through a real
+// Session. The Hooks are real, given the controller as the launch gives it (cli.tsx); where a test is about the hooks'
+// own refusal the Session is given none, so the hook's ask is the one that refuses (as step 17's shell test does for the
+// tool's). Every limit and duration is a fixture (A17); `ticking` is step 15's stand-in clock and timer, and each wait
+// for a process to end is the 500 by 20 ms tests/cli.test.ts's async-hook test allows.
+describe("Session, hooks and the budget (release 12a plan, step 18)", { timeout: 15_000 }, () => {
+  function ticking() {
+    let now = 0;
+    let due: (() => void) | undefined;
+    return {
+      clock: { now: () => now, setTimer: (fn: () => void) => ((due = fn), 1), clearTimer: () => void (due = undefined) },
+      run(ms: number) {
+        now += ms;
+        const fn = due;
+        due = undefined;
+        fn?.();
+      },
+    };
+  }
+  const outputs = (m: Message) => m.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []));
+  const recorder = (name: string, ran: string[]) => defineTool(name, "Records that it ran", z.object({}), async () => (ran.push(name), "ran"));
+  const UNKNOWN = "a request's charge was not reported, and the cost limit cannot be counted on alone";
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // Real Hooks at `events`, given `budget`: each hook notes in `<event>.ran` that it ran, then answers a block, which
+  // would refuse the call or the prompt, keep the turn going at Stop and end it at PostToolBatch.
+  function realHooks(root: string, events: Event[], budget: Budget, bus: Bus) {
+    const said = JSON.stringify({ decision: "block", reason: "a hook's own reason" });
+    const hooks: Hook[] = events.map((event) => ({
+      event,
+      matcher: { all: true },
+      command: process.execPath,
+      args: ["-e", `require("fs").appendFileSync(${JSON.stringify(path.join(root, `${event}.ran`))}, "ran\\n"); process.stdout.write(${JSON.stringify(said)});`],
+      async: false,
+      where: `"${event}"`,
+    }));
+    const where: Where = { sessionId: () => "s1", transcript: () => undefined, root, mode: () => "never", effort: () => undefined, lead: () => "fake:a" };
+    return {
+      hooks: new Hooks({ hooks, off: false, leftOut: [] }, where, bus, budget),
+      ran: () => events.filter((e) => existsSync(path.join(root, `${e}.ran`))),
+    };
+  }
+  async function hooked(events: Event[], turns: ConstructorParameters<typeof FakeProvider>[1], tools: Tool[] = []) {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const notes: string[] = [];
+    bus.on("hook-note", (line) => notes.push(line));
+    const ctx = await tempContext();
+    const told = vi.spyOn(ctx.gate, "hookRefused");
+    const { hooks, ran } = realHooks(ctx.root, events, budget, bus);
+    const lead = new FakeProvider("a", turns);
+    const session = new Session({ lead, tools, system: "t", ctx, bus, hooks });
+    budget.settle("unknown");
+    return { session, lead, hits, errors, notes, told, ran };
+  }
+
+  it("ends a call whose PreToolUse hook the budget refuses with W28, running neither the hook nor the tool, with no " +
+    "hook note, and the gate not told a hook refused", async () => {
+    const done: string[] = [];
+    const s = await hooked(["PreToolUse"], [callTool("c1", "after", {}), reply("done")], [recorder("after", done)]);
+    expect(await s.session.send("go")).toBeUndefined();
+    expect(outputs(s.session.messages[2]!)).toEqual([`Not run: ${UNKNOWN}.`]);
+    expect([done, s.ran(), s.notes, s.errors, s.told.mock.calls.length, s.hits]).toEqual([[], [], [], [], 0, ["unknown"]]);
+  });
+
+  it("ends a prompt whose UserPromptSubmit hook the budget refuses with the limit ending, unsent, with no hook note", async () => {
+    const s = await hooked(["UserPromptSubmit"], [reply("never")]);
+    expect(await s.session.send("hi")).toEqual({ limit: "unknown", unsent: true });
+    expect([s.session.messages, s.lead.seen, s.ran(), s.notes, s.errors]).toEqual([[], [], [], [], []]);
+  });
+
+  it("changes nothing about how a turn ends when the budget refuses its Stop hook or its PostToolBatch hook", async () => {
+    const done: string[] = [];
+    const s = await hooked(["Stop", "PostToolBatch"], [callTool("c1", "after", {}), reply("done")], [recorder("after", done)]);
+    expect(await s.session.send("go")).toBeUndefined();
+    expect([s.lead.seen.length, done, s.session.messages.map((m) => m.role), s.ran(), s.notes, s.errors, s.hits])
+      .toEqual([2, ["after"], ["user", "assistant", "user", "assistant"], [], [], [], []]);
+  });
+
+  // The skill's one command is asked about, and the yes puts the run on the unknown path (a charge not reported, with
+  // dollars the only limit), so the command may not start; the Session has the controller, as the lead's does.
+  it("starts no skill command once the budget refuses it: W28 with no tool error when the model starts the skill, the " +
+    "limit ending, unsent, when the user types it", async () => {
+    const text = "---\nname: look\ndescription: Looks\n---\nLook $ARGUMENTS: !`echo look`\n";
+    const skill = skillFrom(text, "/skills/look", "userSettings").skill!;
+    for (const how of ["model", "user"] as const) {
+      const budget = new Budget({ limits: { cost: 100 } });
+      const started: string[] = [];
+      const executor: Executor = {
+        exec: () => Promise.reject(new Error("not used")),
+        start: (command) => (started.push(command), standInRun(Promise.resolve<ExecResult>({ code: 0, signal: null, stdout: "", stderr: "" }))),
+      };
+      const bus = new Bus();
+      const errors = collectErrors(bus);
+      const ctx = await tempContext();
+      let session!: Session;
+      const tool = skillTool({
+        registry: { model: () => [skill], lookup: (n) => (n === skill.name ? skill : undefined), kept: { user: { refused: "not used" }, project: { refused: "not used" } } },
+        uses: new Map(),
+        active: new Set(),
+        context: () => ({
+          sessionId: session.id, projectDir: "/work", effort: "",
+          gate: new PermissionGate("ask", async () => (budget.settle("unknown"), true)),
+          executor, cwd: "/work", where: "host", timeout: DEFAULT_TIMEOUT, platform: "linux", gitBash: () => null,
+          onPath: () => "/usr/bin/bash", budget,
+        }),
+        takeAway: (names) => session.takeAway(names),
+        note: (line) => bus.emit("note", line),
+      });
+      const turns = how === "model" ? [callTool("c1", "skill", { skill: "look", args: "here" }), reply("done")] : [reply("never")];
+      session = new Session({ lead: new FakeProvider("a", turns), tools: [tool], system: "t", ctx, bus, skills: tool, budget });
+      if (how === "model") {
+        expect(await session.send("go")).toBeUndefined();
+        expect(outputs(session.messages[2]!)).toEqual([`Not run: ${UNKNOWN}.`]);
+      } else {
+        expect(await session.send("/look here", undefined, undefined, undefined, tool.typed(skill, "here"))).toEqual({ limit: "unknown", unsent: true });
+        expect(session.messages).toEqual([]);
+      }
+      expect([how, started, errors]).toEqual([how, [], []]);
+    }
+  });
+
+  // A real background command under the real local executor, a Node program that starts a Node child that only
+  // sleeps, both writing their process ids; the budget's stop of the tasks is registered as the launch registers it
+  // (cli.tsx). When time runs out both processes are gone, and the command's record is the budget's (W32).
+  it("kills the whole process tree of a background command running when time runs out", async () => {
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    const bus = new Bus();
+    const ctx = await tempContext();
+    const tasks = new Tasks({ bus, max: 8, worker: () => new FakeProvider("w", []), system: "sub", tools: [readFileTool], ctx, budget });
+    onTestFinished(() => void tasks.stop());
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = tasks.budgetStop(budget.snapshot().blocked!)));
+    writeFileSync(path.join(ctx.root, "parent.js"), [
+      `const child = require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });`,
+      `require("fs").writeFileSync("pids", process.pid + " " + child.pid);`,
+      `setTimeout(() => {}, 60000);`,
+    ].join("\n"));
+    const lead = new FakeProvider("a", [callTool("c1", "shell", { command: "node parent.js", background: true }), reply("started")]);
+    const session = new Session({ lead, tools: shellTools(tasks, { shell: shellFor().name, headless: false }), system: "t", ctx, bus, tasks, budget });
+    expect(await session.send("go")).toBeUndefined();
+    const pidFile = path.join(ctx.root, "pids");
+    for (let i = 0; !existsSync(pidFile) || readFileSync(pidFile, "utf8").split(" ").length < 2; i++) {
+      if (i === 500) throw new Error("the command never started its child");
+      await pause(20);
+    }
+    const pids = readFileSync(pidFile, "utf8").split(" ").map(Number);
+    onTestFinished(async () => {
+      for (const pid of pids) if (alive(pid)) process.kill(pid);
+      for (let i = 0; pids.some(alive) && i < 500; i++) await pause(20);
+    });
+    expect(pids.map(alive)).toEqual([true, true]);
+    t.run(1000);
+    expect(stopping).toBeDefined();
+    await stopping;
+    for (let i = 0; pids.some(alive) && i < 500; i++) await pause(20);
+    expect(pids.map(alive)).toEqual([false, false]);
+    expect(tasks.all.map((x) => [x.state, x.kind === "command" && x.stoppedBy])).toEqual([["stopped", "budget"]]);
   });
 });

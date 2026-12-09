@@ -734,10 +734,19 @@ export const queue = (ui: UI, fns: Fns) => {
     const room = ui.session.messages.length > 0 && !!provider.contextWindow;
     if (!hooked && !room) return ui.session.setLead(provider, switched(provider, source, spec));
     const { got: problem, signal } = await between(async (signal) => {
-      if (hooked && !(await switchAllowed(provider, source, spec, signal))) return null;
+      if (hooked) {
+        // A PreModelSwitch hook the budget refused is taken as a refused shortening is (release 12a plan, step 18).
+        const allowed = await switchAllowed(provider, source, spec, signal).catch((err: unknown) => {
+          if (err instanceof BudgetRefusal) return err;
+          throw err;
+        });
+        if (allowed instanceof BudgetRefusal) return allowed;
+        if (!allowed) return null;
+      }
       return room ? ui.session.makeRoom(provider, signal) : undefined;
     });
-    // A shortening the budget refused: reported, the lead staying as it was (release 12a plan, step 14).
+    // A shortening, or a switch's hook, the budget refused: reported, the lead staying as it was (release 12a plan, steps
+    // 14 and 18).
     if (problem instanceof BudgetRefusal) return limitRefused(problem);
     if (signal.aborted || problem === null) return;
     if (problem === undefined) {

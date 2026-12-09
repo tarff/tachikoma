@@ -325,6 +325,7 @@ async function mount(
         lead: () => session.lead.id,
       },
       bus,
+      opts.budget, // as cli.tsx gives the launch's (release 12a plan, step 18)
     );
   const tasks = new Tasks({
     bus,
@@ -19943,5 +19944,117 @@ describe("a limit refuses what the user asked for between turns", () => {
     await saidOnceMore(app, hits);
     expect(app.lastFrame()).not.toContain("\u001b[31m");
     expect(session.messages).toEqual(before);
+  });
+});
+
+// Release 12a plan, step 18: a hook the budget refuses at something the user asked for between turns, as table 3.13
+// says. The window's Hooks are given the controller as cli.tsx gives them. /compact and /lead report the refusal (the
+// limit's line, through the budget's hit); a settings-file change is held with W54 and no limit line. The limits are
+// fixtures (A17); the runs of the switch and ConfigChange hooks are stood in (switchRuns, configRuns).
+describe("a limit refuses a hook", { timeout: 60_000 }, () => {
+  const flat = (app: ReturnType<typeof render>) => app.lastFrame()!.replaceAll(/ *\n */g, " ");
+  const sees = (app: ReturnType<typeof render>, text: string) => vi.waitFor(() => expect(flat(app)).toContain(text), WATCHED);
+  const unhandled = () => {
+    const got: unknown[] = [];
+    const listen = (err: unknown) => void got.push(err);
+    process.on("unhandledRejection", listen);
+    onTestFinished(() => void process.off("unhandledRejection", listen));
+    return got;
+  };
+  const watched = (budget: Budget) => {
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    return hits;
+  };
+  // A window watching a settings file of `{}` whose reads are handed to it straight, as the ConfigChange tests' launch does.
+  async function launched(more: Parameters<typeof mount>[1]) {
+    const home = tempDir("tachi-home-");
+    mkdirSync(settingsDir(home), { recursive: true });
+    writeFileSync(path.join(settingsDir(home), "settings.json"), "{}");
+    const loaded = readSettings("{}");
+    if ("problem" in loaded) throw new Error(loaded.problem);
+    const m = await mount([], { ...more, home, live: { loaded, given: {} } });
+    const hand = (t: string) => {
+      const w = watchers.get(home)!;
+      w.begin?.();
+      w.on(readSettings(t));
+    };
+    return { ...m, hand };
+  }
+
+  it("limit refuses a hook at /compact: the limit's line, no PreCompact line, the conversation unchanged", async () => {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits = watched(budget);
+    const preCompact: Hook = { event: "PreCompact", matcher: { all: true }, command: "check-compact", async: false, where: "" };
+    const { app, session } = await mount([reply("one")], { budget, save: true, hooks: [preCompact] });
+    await type(app, "first");
+    await until(app, "one");
+    budget.settle("unknown");
+    const before = structuredClone(session.messages);
+    await type(app, "/compact");
+    await waitFor(() => hits.length === 1);
+    await tick();
+    expect(hits).toEqual(["unknown"]);
+    for (const line of ["PreCompact", "blocked it", "budget:", "✗"]) expect(flat(app)).not.toContain(line);
+    expect(session.messages).toEqual(before);
+  });
+
+  it("limit refuses a hook at /lead: the lead stays, the limit's line, no line that a hook stopped it", async () => {
+    const runs = switchRuns();
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits = watched(budget);
+    const got = unhandled();
+    const { app, session } = await mount([], { budget, newLead: new FakeProvider("b", []), hooks: [switchHook()] });
+    budget.settle("unknown");
+    await type(app, "/lead fake:b");
+    await waitFor(() => hits.length === 1);
+    await tick();
+    expect([hits, session.lead.id, runs, got]).toEqual([["unknown"], "fake:a", [], []]);
+    for (const line of ["stopped by a hook", "lead is now", "budget:"]) expect(flat(app)).not.toContain(line);
+  });
+
+  it("limit refuses a hook at the settings file's lead: the lead stays, the limit's line, nothing unhandled", async () => {
+    const runs = switchRuns();
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits = watched(budget);
+    const got = unhandled();
+    const { app, session, hand } = await launched({ budget, newLead: new FakeProvider("b", []), hooks: [switchHook()] });
+    budget.settle("unknown");
+    hand(JSON.stringify({ lead: "ollama:b" }));
+    await waitFor(() => hits.length === 1);
+    await tick();
+    expect([hits, session.lead.id, runs, got]).toEqual([["unknown"], "fake:a", [], []]);
+    for (const line of ["stopped by a hook", "lead is now", "budget:"]) expect(flat(app)).not.toContain(line);
+  });
+
+  // Answer 16: the change is held, W54 said with the reason; saved again once the limit is raised, it is decided afresh.
+  it.each([
+    ["on the unknown path", () => {
+      const budget = new Budget({ limits: { cost: 100 } });
+      budget.settle("unknown");
+      return { budget, reason: "a request's charge was not reported, and the cost limit cannot be counted on alone", raise: () => budget.set("time", 3_600_000) };
+    }],
+    ["with time run out", () => {
+      let now = 0;
+      const budget = new Budget({ limits: { time: 1000 }, counts: "wall", now: () => now, setTimer: () => 0, clearTimer: () => {} });
+      now = 1000;
+      return { budget, reason: "the time limit ran out", raise: () => budget.set("time", 3_600_000) };
+    }],
+  ])("limit refuses a hook at a settings-file change %s: not applied, W54, no hook line and no limit line", async (_how, made) => {
+    const { budget, reason, raise } = made();
+    const hits = watched(budget);
+    const got = unhandled();
+    const runs = configRuns();
+    const hook: Hook = { event: "ConfigChange", matcher: { all: true }, command: "check-config", async: false, where: "" };
+    const { app, session, hand } = await launched({ budget, hooks: [hook] });
+    hand(JSON.stringify({ autoCompactWindow: 200000 }));
+    await sees(app, `The change to settings.json was not applied: ${reason}. Save the file again once the limit is raised.`);
+    await tick();
+    expect([session.autoCompact, runs, hits, got]).toEqual([null, [], [], []]);
+    for (const line of ["A ConfigChange hook stopped", "budget:", "autoCompactWindow is now"]) expect(flat(app)).not.toContain(line);
+    raise();
+    hand(JSON.stringify({ autoCompactWindow: 200000 }));
+    await sees(app, "autoCompactWindow is now 200,000 (from settings.json)");
+    expect([session.autoCompact, runs.length, hits]).toEqual([200000, 1, []]);
   });
 });

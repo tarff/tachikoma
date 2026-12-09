@@ -193,9 +193,10 @@ export class Budget {
 
   // Lets new work start, or throws the refusal: at a hard stop or on the unknown path, and a subagent also when the
   // requests are used up. Tool calls, commands and hooks still start when only the requests have run out (design,
-  // section 2).
-  admit(what: Exclude<Refused, "request">): void {
-    this.#ask(what, false);
+  // section 2). An optional ask refuses the same, reporting nothing, as an optional request's does: the hooks' quiet
+  // ask, where the limit's line must not be said (release 12a plan, step 18; answers.md item 39).
+  admit(what: Exclude<Refused, "request">, o: { optional?: boolean } = {}): void {
+    this.#ask(what, o.optional ?? false);
   }
 
   // Whether a new turn would be refused now, and why; it reports, names and stops nothing.

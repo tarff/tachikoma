@@ -110,6 +110,32 @@ describe("Budget: requests", () => {
     expect(hits).toEqual(["requests"]);
   });
 
+  // Release 12a plan, step 18 (answers.md item 39): the quiet ask hooks use where the limit's line must not be said.
+  it("refuses a quiet ask as admit does, reporting no hit, and still carries out a stop that is due", () => {
+    let now = 0;
+    const { b, hits } = watched({ limits: { requests: 1, cost: D }, counts: "wall", now: () => now, ...NO_TIMER });
+    let stopped = 0;
+    b.addStopper(() => stopped++);
+    b.takeRequest();
+    expect(refusal(() => b.admit("hook", { optional: true }))).toBeUndefined(); // only the requests are out
+    b.set("requests", undefined);
+    b.set("time", 1000);
+    now = 1000; // the time has run out, and nothing has asked yet
+    expect(refusal(() => b.admit("hook", { optional: true }))).toMatchObject({ reason: "time", refused: "hook", optional: true });
+    expect([stopped, b.signal.aborted, hits]).toEqual([1, true, []]);
+    expect(refusal(() => b.admit("hook"))).toMatchObject({ reason: "time", optional: false });
+    expect(hits).toEqual(["time"]);
+  });
+
+  it("refuses a quiet ask on the unknown path without reporting it, and the next ordinary ask reports it", () => {
+    const { b, hits } = watched({ limits: { cost: D } });
+    b.settle("unknown");
+    expect(refusal(() => b.admit("hook", { optional: true }))).toMatchObject({ reason: "unknown", optional: true });
+    expect(hits).toEqual([]);
+    expect(refusal(() => b.admit("hook"))).toMatchObject({ reason: "unknown", optional: false });
+    expect(hits).toEqual(["unknown"]);
+  });
+
   it("reports a limit's hit once until that limit is changed", () => {
     const { b, hits } = watched({ limits: { requests: 1 } });
     b.takeRequest();

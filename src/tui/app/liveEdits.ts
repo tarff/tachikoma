@@ -1,6 +1,7 @@
 import path from "node:path";
 import { resolve } from "../../clilib.js";
-import { TIME_COUNTS_LIVE } from "../../core/budgetText.js";
+import { BudgetRefusal } from "../../core/budget.js";
+import { settingsHeld, TIME_COUNTS_LIVE } from "../../core/budgetText.js";
 import { visible } from "../../core/permissions.js";
 import { errorText, type Provider } from "../../core/types.js";
 import { KEYBINDINGS, type KeysLoaded } from "../../keybindings.js";
@@ -72,9 +73,17 @@ export const configChanges = (ui: UI, fns: () => Pick<Fns, "note" | "onSettings"
     LIVE.some((key) => !NEXT_LAUNCH.includes(key) && !fixedBy(ui, key) &&
       (key === "dangerousCommands" ? tightens(read.settings) : !same(compared(ui.fileNow.current, key), compared(read.settings, key))));
   const decide = async (read: Loaded) => {
-    const c = await ui.hooks!.fire("ConfigChange", { source: "user_settings", file_path: file }, { match: "user_settings", outside: true, signal: stopped.signal });
+    const c = await ui.hooks!
+      .fire("ConfigChange", { source: "user_settings", file_path: file }, { match: "user_settings", outside: true, signal: stopped.signal })
+      .catch((err: unknown) => {
+        if (err instanceof BudgetRefusal) return err;
+        throw err;
+      });
     if (stopped.signal.aborted) return;
     ui.newEdit.current = true; // its lines are its own edit's, as the watcher's begin makes them (App.tsx)
+    // Held by the budget (release 12a plan, step 18; answer 16): not applied, as when a hook blocks it, W54 said grey
+    // through the same note with the budget's reason, and nothing kept for later; the next save is decided afresh.
+    if (c instanceof BudgetRefusal) return fns().note(gray(settingsHeld(c.reason)));
     if (c.block === undefined) return fns().onSettings(read);
     // W7: none given, none said. A full stop after it unless it ends in one, as the switch's line (queue.ts).
     const reason = c.block ? `: ${c.block}${/[.!?]$/.test(c.block) ? "" : "."}` : ".";
@@ -335,7 +344,9 @@ export const liveEdits = (ui: UI, fns: Fns) => {
       .between(async (signal) => {
         if ((await fns.switchAllowed(provider, "command", spec, signal, true)) && !signal.aborted && ui.fileNow.current.lead === spec) set();
       })
-      .catch((err) => fns.note({ text: errorText(err), color: "error" }))
+      // A hook the budget refused is taken as /lead's is: reported as the user's, the lead staying (release 12a plan,
+      // step 18).
+      .catch((err) => (err instanceof BudgetRefusal ? void ui.session.budget?.userRefused(err) : fns.note({ text: errorText(err), color: "error" })))
       .finally(fns.next);
     return true;
   };
