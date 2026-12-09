@@ -6,6 +6,7 @@ import sharp from "sharp";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { z } from "zod";
 import type { ChatGPTAuth } from "../../src/auth/access.js";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import { Session } from "../../src/core/session.js";
 import { readTranscript, Transcript } from "../../src/core/transcript.js";
 import { type Message, type Picture, type Prepared, ProviderError, type ToolSpec, type Turn } from "../../src/core/types.js";
@@ -497,6 +498,67 @@ describe("ChatGPTProvider", () => {
   it("is refused at once when signed out", () => {
     const out = { check: () => { throw new Error("Not signed in to ChatGPT."); } } as unknown as ChatGPTAuth;
     expect(() => new ChatGPTProvider("gpt-6.1-sol", out)).toThrow("Not signed in to ChatGPT.");
+  });
+});
+
+// Release 12a plan, step 12: with a budget, the request complete() sends goes through the request meter
+// (src/providers/metered.ts) and takes one request; a ChatGPT-plan request adds no dollars and no unknown charge, whatever
+// its outcome (A1). The model-list lookup is not counted. Every request goes to the local stand-in above.
+describe("ChatGPTProvider with a budget", () => {
+  const none = { requests: { used: 1 }, unknown: 0, cost: { used: 0 } };
+
+  it("counts one request for each complete(), and none for the model-list lookup", async () => {
+    const api = await fakeApi((_, res) => sse(res, [done(text), completed]));
+    const budget = new Budget({ limits: { requests: 3 } });
+    const provider = new ChatGPTProvider("gpt-6.1-sol", auth, api.base, budget);
+    await provider.complete(request);
+    expect(api.lists()).toBe(1);
+    expect(budget.snapshot()).toMatchObject(none);
+    await provider.complete(request);
+    expect(api.seen).toHaveLength(2);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 2 }, unknown: 0, cost: { used: 0 } });
+  });
+
+  it("is refused with nothing sent when no request is left", async () => {
+    const api = await fakeApi((_, res) => sse(res, [done(text), completed]));
+    const budget = new Budget({ limits: { requests: 1 } });
+    const provider = new ChatGPTProvider("gpt-6.1-sol", auth, api.base, budget);
+    await provider.complete(request);
+    const err = await provider.complete(request).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BudgetRefusal);
+    expect(err).toMatchObject({ reason: "requests", refused: "request" });
+    expect(api.seen).toHaveLength(1);
+    expect(budget.snapshot()).toMatchObject(none);
+  });
+
+  it("adds no dollars and no unknown charge for a reply, an error status, a cancelled request or a stream that ends without usage", async () => {
+    const replied = await fakeApi((_, res) => sse(res, [done(text), completed]));
+    const reply = new Budget({ limits: { requests: 1 } });
+    await new ChatGPTProvider("gpt-6.1-sol", auth, replied.base, reply).complete(request);
+    expect(reply.snapshot()).toMatchObject(none);
+
+    const limited = await fakeApi((_, res) => json(res, 429, { error: { code: "subscription_sharing_usage_limit_exceeded", message: "limit", type: "x", param: null } }));
+    const status = new Budget({ limits: { requests: 1 } });
+    await expect(new ChatGPTProvider("gpt-6.1-sol", auth, limited.base, status).complete(request)).rejects.toBeInstanceOf(ProviderError);
+    expect(status.snapshot()).toMatchObject(none);
+
+    let arrived!: () => void;
+    const asked = new Promise<void>((r) => (arrived = r));
+    const silent = await fakeApi(() => arrived()); // never answered
+    const stop = new AbortController();
+    const cancelled = new Budget({ limits: { requests: 1 } });
+    const turn = new ChatGPTProvider("gpt-6.1-sol", auth, silent.base, cancelled).complete({ ...request, signal: stop.signal });
+    await asked;
+    stop.abort();
+    const err = await turn.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(BudgetRefusal);
+    expect(cancelled.snapshot()).toMatchObject(none);
+
+    const short = await fakeApi((_, res) => sse(res, [done(text)])); // no response.completed, so no usage
+    const unfinished = new Budget({ limits: { requests: 1 } });
+    await expect(new ChatGPTProvider("gpt-6.1-sol", auth, short.base, unfinished).complete(request)).rejects.toThrow("OpenAI's reply stopped before it finished.");
+    expect(unfinished.snapshot()).toMatchObject(none);
   });
 });
 
