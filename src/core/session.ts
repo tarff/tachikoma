@@ -25,6 +25,7 @@ import { fromRoot } from "../skills/paths.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
 import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
+import { noSubagent, notRun, stoppedPartWay } from "./budgetText.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
 import { type Checkpoints, type Kept, LIST } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
@@ -219,7 +220,9 @@ export type Supply = (signal?: AbortSignal, expanding?: Expanding) => Promise<Pa
 // shared path (skills/invoke.ts), started once UserPromptSubmit and UserPromptExpansion have let it through.
 export interface TypedSkill {
   fields: Expansion;
-  run(signal?: AbortSignal): Promise<Invoked>;
+  // `waiting`: from now until the call it returns is made, the run only waits for a subagent (release 12a plan, step 15;
+  // A14), as a tool call's ToolContext says it.
+  run(signal?: AbortSignal, waiting?: () => () => void): Promise<Invoked>;
 }
 
 // One reply's calls (release 8b plan, Task 7): they run under `signal`, the reply's own, joined to the turn's; `stop` is a
@@ -457,6 +460,15 @@ export class Session {
   #effortNow: { effort: Effort | undefined } | undefined;
   #fallback: Provider | undefined;
   #running = false;
+  // The turn's end by the budget's stop (release 12a plan, step 15): the limit that stopped the work, when the
+  // controller's stop came before the caller's own; and whether the turn's prompt has joined the conversation, a limit
+  // ending before then being unsent, so the window gives the words back.
+  #limited: Reason | undefined;
+  #joined = false;
+  // The lead's calls in flight, and a typed skill's run at its turn's start, each with how many of its waits for a
+  // subagent are open, and the controller's report that the lead only waits, held while every one of them waits (A14).
+  #flight = new Set<{ waits: number }>();
+  #onlyWaiting: (() => void) | undefined;
   // Shrunk copies of the conversation's pictures, kept for the session; each request, to the lead or the fallback,
   // still builds its own set from them (release 6 design, "What is sent, request by request").
   readonly #shrunk: Cache = new Map();
@@ -1217,20 +1229,41 @@ export class Session {
     if (this.#running) throw new Error("A turn is already running");
     // A rewind's saved line that could not be read back (Q14 (a)).
     if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
+    const typed: Part[] = typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text;
+    // The budget controller is asked before anything else (release 12a plan, step 15): a turn it would refuse ends with
+    // the limit's ending, unsent, and a prompt of the user's is reported as a refusal of something the user asked for, so
+    // the limit's line is said each time (A9). A turn of background answers alone reports nothing: its caller checks
+    // first (steps 19 and 20).
+    const budget = this.opts.budget;
+    const refused = budget?.turnRefusal();
+    if (refused !== undefined) {
+      if (typed.length && !this.opts.subagent) budget!.userRefused(refused);
+      return { limit: refused, unsent: true };
+    }
     this.#running = true;
     this.#called = (this.opts.lessonAsk || this.opts.offers) && !this.opts.subagent ? [] : undefined;
     this.#mayHaveChanged = false;
     const prompts = this.numbers.length; // a prompt typed in this turn is numbered after them (step 22b)
     this.#dropTakenAway();
+    this.#limited = undefined;
+    this.#joined = false;
+    const stoppable = budget && this.#stoppable(budget, signal);
+    let endTurn: (() => void) | undefined;
     try {
-      const typed: Part[] = typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text;
-      return await this.#turn(typed, signal, supply, sent, skill);
+      // The lead's turn is working time (A14); a subagent's is counted as its subagent (step 16).
+      if (budget && !this.opts.subagent) endTurn = budget.turn();
+      const ended = await this.#turn(typed, stoppable ? stoppable.signal : signal, supply, sent, skill);
+      // A turn the budget's stop ended gives the limit's ending, whichever path returned (release 12a plan, step 15).
+      return this.#limited !== undefined ? this.#limitEnding(this.#limited) : ended;
     } catch (err) {
       // A request of the turn's the budget refused ends it with the limit's ending, said nothing about here (release 12a
-      // plan, step 14): the controller reported the hit when it refused, so no userRefused for a turn's own request.
-      if (err instanceof BudgetRefusal) return { limit: err.reason };
+      // plan, step 14): the controller reported the hit when it refused, so no userRefused for a turn's own request. So
+      // does a typed skill's refusal (step 15).
+      if (err instanceof BudgetRefusal) return this.#limitEnding(err.reason);
       throw err;
     } finally {
+      stoppable?.done();
+      endTurn?.();
       // Read and cleared first, the turn over and its end written, and then acted on, before the steps below, so no
       // throw there or from the option can leave it set, lose the turn's call, its line or its hand-off, or leave the
       // session running (the step 15 review's fixes).
@@ -1245,6 +1278,72 @@ export class Session {
       const calls = this.#turnCalls();
       this.#askLesson(calls);
       this.#askOffer(calls, this.numbers.length > prompts ? this.numbers.at(-1) : undefined);
+    }
+  }
+
+  // The turn's signal (release 12a plan, step 15): it aborts when the caller's does, or when the budget's stop signal,
+  // read at the turn's start, does, so everything a turn stops on its signal stops for the budget too. A stop of the
+  // budget's that comes first is kept as the limit that stopped the work (#limited). `done` lets go of both.
+  #stoppable(budget: Budget, caller?: AbortSignal): { signal: AbortSignal; done: () => void } {
+    const turn = new AbortController();
+    const stop = budget.signal;
+    const byCaller = () => turn.abort(caller!.reason);
+    const byBudget = () => {
+      if (turn.signal.aborted) return;
+      this.#limited = budget.snapshot().blocked;
+      turn.abort();
+    };
+    if (caller?.aborted) byCaller();
+    else caller?.addEventListener("abort", byCaller, { once: true });
+    if (stop.aborted) byBudget();
+    else stop.addEventListener("abort", byBudget, { once: true });
+    return {
+      signal: turn.signal,
+      done: () => {
+        caller?.removeEventListener("abort", byCaller);
+        stop.removeEventListener("abort", byBudget);
+      },
+    };
+  }
+
+  // The limit's ending, unsent while the turn's prompt had not joined the conversation (release 12a plan, step 15).
+  #limitEnding(reason: Reason): Ended {
+    return this.#joined ? { limit: reason } : { limit: reason, unsent: true };
+  }
+
+  // One of the lead's calls in flight, or a typed skill's run (release 12a plan, step 15; A14): `waiting` says it only
+  // waits for a subagent until the call it returns is made, and `end` that it is over. While every one in flight only
+  // waits, the controller is told the lead is only waiting; as soon as one does more, that it works again.
+  #flying(): { waiting: () => () => void; end: () => void } {
+    const item = { waits: 0 };
+    this.#flight.add(item);
+    this.#onlyWaits();
+    return {
+      waiting: () => {
+        item.waits++;
+        this.#onlyWaits();
+        let open = true;
+        return () => {
+          if (!open) return;
+          open = false;
+          item.waits--;
+          this.#onlyWaits();
+        };
+      },
+      end: () => {
+        this.#flight.delete(item);
+        this.#onlyWaits();
+      },
+    };
+  }
+
+  #onlyWaits(): void {
+    const all = this.#flight.size > 0 && [...this.#flight].every((i) => i.waits > 0);
+    if (all && !this.#onlyWaiting) this.#onlyWaiting = this.opts.budget?.waiting();
+    else if (!all && this.#onlyWaiting) {
+      const end = this.#onlyWaiting;
+      this.#onlyWaiting = undefined;
+      end();
     }
   }
 
@@ -1496,15 +1595,23 @@ export class Session {
       // A failure of the run's own, as an executor's at a broken box, is a skill that did not run, its error the line,
       // so the window gives the words back and -p ends its session as at any other (Codex's final review).
       let failure: string | undefined;
+      // The budget's refusal is taken first: the turn ends with the limit's ending, unsent, with no line that the skill
+      // did not run. Its run is offered the way to say it only waits for a subagent (release 12a plan, step 15).
+      let refusal: BudgetRefusal | undefined;
+      const flying = this.#flying();
       try {
-        r = await skill.run(signal);
+        r = await skill.run(signal, flying.waiting);
       } catch (err) {
-        if (!signal?.aborted) failure = visible(errorText(err));
+        if (err instanceof BudgetRefusal) refusal = err;
+        else if (!signal?.aborted) failure = visible(errorText(err));
+      } finally {
+        flying.end();
       }
       for (const line of r?.notes ?? []) bus.emit("note", line);
       if (!r || "refused" in r) {
         if (before) hooks!.restoreRuns(before);
         this.#recallDue = due;
+        if (refusal) throw refusal;
         if (failure !== undefined) return { unexpanded: failure };
         return r ? { unexpanded: r.refused, ...(r.declined && { declined: true as const }) } : { cancelled: true };
       }
@@ -1542,6 +1649,7 @@ export class Session {
     // The turn's request, kept for a shortening during the turn: after a first one it is no longer in the history.
     const asked: Message = { role: "user", parts };
     this.#push(asked, true, prompt);
+    this.#joined = true;
 
     // Where the turn is, for a shortening: at its start until its first round of calls, during it after (release 8a
     // design, "How shortening works", step 4). `shortened`: this request was shortened for once, so a "too long" answer to
@@ -2229,20 +2337,35 @@ export class Session {
   async #runTool(call: ToolCall, called: Called, round: Round): Promise<ToolResult> {
     const { bus } = this.opts;
     bus.emit("tool-start", { id: call.id, name: call.name, input: call.input });
-    const [res, outcome] = await this.#execute(call, called.entry, round, called);
+    // A call of the lead's is in flight until it ends, for working time (release 12a plan, step 15; A14).
+    const flying = this.opts.subagent ? undefined : this.#flying();
+    let res: ToolResult;
+    let outcome: ToolOutcome;
+    try {
+      [res, outcome] = await this.#execute(call, called.entry, round, called, false, flying?.waiting);
+    } finally {
+      flying?.end();
+    }
     called.outcome = outcome;
     bus.emit("tool-end", { id: call.id, outcome });
     return res;
   }
 
   // `again`: the call starting again with a PermissionRequest hook's rewrite, whose gate has that event's record already
-  // asked, with no decision, so it is not fired a second time (release 8e plan, step 9).
-  async #execute(call: ToolCall, entry: { name: string; input: unknown }, round: Round, called: Called, again = false):
-    Promise<[ToolResult, ToolOutcome]> {
+  // asked, with no decision, so it is not fired a second time (release 8e plan, step 9). `waiting`: the lead's call's way
+  // to say it only waits for a subagent (#flying), handed to the tool (release 12a plan, step 15).
+  async #execute(call: ToolCall, entry: { name: string; input: unknown }, round: Round, called: Called, again = false,
+    waiting?: () => () => void): Promise<[ToolResult, ToolOutcome]> {
     const { signal } = round;
     // A call a stop came before or during: the user's, or a hook's continue: false, in its own words (release 8b plan,
-    // Task 7).
-    const stopped = (byHook: string): [ToolResult, ToolOutcome] => [result(call, round.stopped ? byHook : "Cancelled by the user.", true), "cancelled"];
+    // Task 7); or the budget's, W28 before the call started and W29 part way (release 12a plan, step 15).
+    const stopped = (byHook: string): [ToolResult, ToolOutcome] => {
+      const limit = this.#limited;
+      const text = round.stopped ? byHook
+        : limit !== undefined ? (byHook === STOPPED ? stoppedPartWay(limit) : notRun(limit))
+        : "Cancelled by the user.";
+      return [result(call, text, true), "cancelled"];
+    };
     if (signal.aborted) return stopped(NOT_RUN);
     const fail = (message: string): [ToolResult, ToolOutcome] => {
       // Capped like the message: a failed write_file's input is the whole file. The input that ran, a hook's rewrite among
@@ -2284,14 +2407,19 @@ export class Session {
     let ms: number;
     let pictures: Image[] = []; // this call's in the round, which a hook's replaced output drops (release 8c plan, choice 20)
     const handed: { event: Event; text: string }[] = []; // this pass's PreToolUse text for the model, dropped on a restart
+    const { budget } = this.opts;
     try {
+      // The budget controller is asked before the call starts, and again as each permission for it is granted, since a
+      // question can stay open while the limits change; a refusal is taken in the catch below (release 12a plan, step 15).
+      budget?.admit("tool");
       // A stop while a PreToolUse hook runs kills it and rejects, so the call is cancelled below, as any stop (run.ts). The
       // call's own gate marks it asked when a question about it opens (Task 15); not once a stop came, as the window then
       // drops the question unshown (App.tsx, bindAsk). Its questions carry the tool's Claude Code name, for the window's
       // Notification (release 8e plan, step 17).
-      const noted = this.opts.ctx.gate.noting(() => {
+      const noting = this.opts.ctx.gate.noting(() => {
         if (!signal.aborted) this.#asked(call.id);
       }, toClaude(entry, this.#hookPaths()).tool_name);
+      const noted = budget ? noting.admitting(() => budget.admit("tool")) : noting;
       const own = again ? noted.deciding(null) : noted;
       const pre = hooks ? await this.#preToolUse(call, entry, hooks, own, round, handed) : { input: call.input, gate: own };
       if ("stop" in pre) {
@@ -2316,12 +2444,19 @@ export class Session {
         // A write inside the project or a command started (release 11 plan, step 15; Q10 (i)); a subagent's tells
         // nothing.
         mayHaveChanged: () => this.filesMayHaveChanged(),
+        ...(waiting && { waiting }),
       });
       const before = round.pictures.length; // #pictured adds this call's at once, so those after `before` are its own
       text = typeof ran === "string" ? truncate(ran) : this.#pictured(ran, round);
       pictures = round.pictures.slice(before);
       ms = Date.now() - started;
     } catch (err) {
+      // The budget's refusal first, before the generic failure: of the call's start, of a permission's grant, or thrown
+      // from a start inside the tool (a subagent's, a command's). W30 when it was a subagent's start, W28 otherwise;
+      // declined, and not logged (release 12a plan, step 15).
+      if (err instanceof BudgetRefusal) {
+        return [result(call, err.refused === "subagent" ? noSubagent(err.reason) : notRun(err.reason), true), "declined"];
+      }
       // A PermissionRequest hook's rewrite, from a PreToolUse hook's ask or the tool's own question, before anything ran:
       // not a failure nor a refusal, and no result. The call starts again from the beginning with the new input, the
       // record taking it first, saved before anything runs, as a PreToolUse rewrite's is; nothing of this pass is kept
@@ -2333,7 +2468,7 @@ export class Session {
         entry.input = err.input;
         this.#transcript?.write({ t: "rewritten", id: call.id, input: err.input });
         this.#saving();
-        return this.#execute({ ...call, input: err.input }, entry, round, called, true);
+        return this.#execute({ ...call, input: err.input }, entry, round, called, true, waiting);
       }
       // Ctrl-C at a question declines it and stops the turn: the call was cancelled, not declined.
       // Cut as a failure's is: a hook's question names the call with its whole input, a write's content included. The

@@ -14,7 +14,7 @@ import { characters } from "../../src/core/fit.js";
 import type { InstructionFile } from "../../src/core/instructions.js";
 import { type Ask, Declined, type Judge, PermissionGate } from "../../src/core/permissions.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
-import { type Conversation, Session, truncateLeaving, UNSAVED } from "../../src/core/session.js";
+import { type Conversation, Session, truncateLeaving, type TypedSkill, UNSAVED } from "../../src/core/session.js";
 import { CHECKPOINTS, copySession, INCOMPLETE, RESTORES } from "../../src/core/sessions.js";
 import { localDate, setupNote, type Told } from "../../src/core/setup.js";
 import { CANCELLED, INSTRUCTIONS, LATER_PART, STILL_TOO_BIG } from "../../src/core/shorten.js";
@@ -3567,8 +3567,13 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
 
     it("ends the turn with the limit ending when its shortening's summary request is refused, saying no shortening line", async () => {
       const sent = stubbed(huge);
-      const budget = new Budget({ limits: { requests: 1 } });
-      const { session, errors, summaries, inputs } = await setup(new OpenAIProvider("ollama", "m", budget), { budget }, stopHooks);
+      const budget = new Budget();
+      // The request limit is set to the one already used as the second turn looks up the lead's window, so that turn
+      // starts (step 15 asks the controller at a turn's start) and its summary request is the first thing refused.
+      const lead = new OpenAIProvider("ollama", "m", budget);
+      let looks = 0;
+      lead.contextWindow = async () => (++looks === 2 && budget.set("requests", 1), null);
+      const { session, errors, summaries, inputs } = await setup(lead, { budget }, stopHooks);
       await session.send(big);
       const fired = inputs().length; // the first turn's own Stop
       session.autoCompact = 1000;
@@ -10023,5 +10028,339 @@ describe("Session, files that may have changed (release 11 plan, step 15)", () =
     expect(heard.n).toBe(1);
     await session.end("other");
     expect(heard.n).toBe(2);
+  });
+});
+
+// Release 12a plan, step 15: the turn asks the budget controller first, carries its stop, and counts as work. The
+// controller is handed to the session directly (step 18 wires it into the lead's session). Every limit and duration
+// here is a fixture (A17). `ticking` is a stand-in clock and timer: `run(ms)` moves the clock on and fires the timer the
+// controller armed last, if any.
+describe("Session, the turn and the budget (release 12a plan, step 15)", { timeout: 15_000 }, () => {
+  function ticking() {
+    let now = 0;
+    let due: (() => void) | undefined;
+    return {
+      clock: { now: () => now, setTimer: (fn: () => void) => ((due = fn), 1), clearTimer: () => void (due = undefined) },
+      run(ms: number) {
+        now += ms;
+        const fn = due;
+        due = undefined;
+        fn?.();
+      },
+    };
+  }
+  const hitsOf = (budget: Budget) => {
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    return hits;
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  // What `p` settles with, waited for with vitest's own default wait, so a turn that never ends fails the test.
+  async function soon<T>(p: Promise<T>): Promise<T> {
+    let done: { value: T } | undefined;
+    void p.then((value) => (done = { value }));
+    await vi.waitFor(() => expect(done).toBeDefined());
+    return done!.value;
+  }
+  const calls = (...c: [string, string, unknown][]) => ({ parts: c.map(([id, name, input]) => ({ type: "tool_call" as const, id, name, input })), usage });
+  const outputs = (m: Message) => m.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []));
+  // A tool that only records that it ran.
+  const recorder = (name: string, ran: string[]) => defineTool(name, "Records that it ran", z.object({}), async () => (ran.push(name), "ran"));
+  // A lead that answers each request with the next of `answers`, run when the request comes.
+  const scripted = (...answers: (() => Turn)[]): Provider => ({ id: "fake:s", complete: async () => answers.shift()!() });
+  const fields = { expansion_type: "slash_command" as const, command_name: "look", command_args: "here", command_source: "user" };
+  const UNKNOWN = "a request's charge was not reported, and the cost limit cannot be counted on alone";
+
+  it("refuses a prompt sent while time is out, unsent, reporting it each time; a turn of background answers alone quietly", async () => {
+    const budget = new Budget({ limits: { time: 1000 }, counts: "wall", start: 0, now: () => 5000, setTimer: () => 0, clearTimer: () => {} });
+    const hits = hitsOf(budget);
+    const lead = new FakeProvider("a", [reply("never")]);
+    const box = ["t1 finished: x"];
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget, inbox: () => box.splice(0) });
+    expect(await session.send("hi")).toEqual({ limit: "time", unsent: true });
+    expect(await session.send("hi again")).toEqual({ limit: "time", unsent: true });
+    expect(hits).toEqual(["time", "time"]);
+    expect(await session.send("")).toEqual({ limit: "time", unsent: true });
+    expect([hits, lead.seen, session.messages, box]).toEqual([["time", "time"], [], [], ["t1 finished: x"]]);
+  });
+
+  it("aborts a held request when time runs out and ends the turn with the limit ending naming time, also when that " +
+    "request was the last one allowed", async () => {
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    const hits = hitsOf(budget);
+    const held: AbortSignal[] = [];
+    const lead: Provider = {
+      id: "fake:held",
+      complete: (req) => new Promise((_, reject) => (held.push(req.signal!), req.signal?.addEventListener("abort", () => reject(new Error("aborted"))))),
+    };
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    const sent = session.send("go");
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    t.run(1000);
+    expect(held.map((s) => s.aborted)).toEqual([true]);
+    expect(await soon(sent)).toEqual({ limit: "time" });
+    expect([hits, session.messages.map((m) => m.role)]).toEqual([["time"], ["user"]]);
+
+    // The last request allowed, through the request meter of an OpenAIProvider made after the global fetch is stubbed.
+    const fetched: AbortSignal[] = [];
+    vi.stubGlobal("fetch", (_url: string | URL, init?: RequestInit) => new Promise((_, reject) => {
+      fetched.push(init!.signal!);
+      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason));
+    }));
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const t2 = ticking();
+    const last = new Budget({ limits: { time: 1000, requests: 1 }, ...t2.clock });
+    const metered = new Session({ lead: new OpenAIProvider("ollama", "m", last), tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget: last });
+    const sent2 = metered.send("go");
+    await vi.waitFor(() => expect(fetched).toHaveLength(1));
+    t2.run(1000);
+    expect(await soon(sent2)).toEqual({ limit: "time" });
+    expect(fetched.map((s) => s.aborted)).toEqual([true]);
+  });
+
+  // answers.md item 31 (3): Anthropic's window lookup and the ChatGPT model list use the signal the turn gives them.
+  it("aborts the lead's window lookup when time runs out, ending the turn with the limit ending", async () => {
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    const looked: AbortSignal[] = [];
+    const lead: Provider = {
+      id: "fake:w",
+      complete: async () => reply("never"),
+      contextWindow: (signal) => new Promise((_, reject) => (looked.push(signal!), signal?.addEventListener("abort", () => reject(new Error("aborted"))))),
+    };
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    const sent = session.send("go");
+    await vi.waitFor(() => expect(looked).toHaveLength(1));
+    t.run(1000);
+    expect(looked.map((s) => s.aborted)).toEqual([true]);
+    expect(await soon(sent)).toEqual({ limit: "time" });
+  });
+
+  it("ends the turn with the limit ending, unsent, when time runs out while it waits for SessionStart's hooks", async () => {
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    const hooks = { fire: () => new Promise(() => {}) } as unknown as Hooks;
+    const lead = new FakeProvider("a", [reply("never")]);
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), hooks, budget });
+    session.start("startup");
+    const sent = session.send("hi");
+    await tick();
+    t.run(1000);
+    expect(await soon(sent)).toEqual({ limit: "time", unsent: true });
+    expect([lead.seen, session.messages]).toEqual([[], []]);
+  });
+
+  it("ends the turn with the limit ending when time runs out while a round's call runs: W29 for it, W28 for the next", async () => {
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    let started!: () => void;
+    const running = new Promise<void>((r) => (started = r));
+    const slow = defineTool("slow", "Runs until stopped", z.object({}), async (_, ctx) => {
+      started();
+      await new Promise((r) => ctx.signal?.addEventListener("abort", r));
+      throw new Error("stopped");
+    });
+    const ran: string[] = [];
+    const lead = new FakeProvider("a", [calls(["c1", "slow", {}], ["c2", "after", {}]), reply("never")]);
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const session = new Session({ lead, tools: [slow, recorder("after", ran)], system: "t", ctx: await tempContext(), bus, budget });
+    const sent = session.send("go");
+    await running;
+    t.run(1000);
+    expect(await soon(sent)).toEqual({ limit: "time" });
+    expect(outputs(session.messages[2]!)).toEqual(["Stopped: the time limit ran out.", "Not run: the time limit ran out."]);
+    expect([ran, errors, lead.seen.length]).toEqual([[], [], 1]);
+  });
+
+  it("gives a tool call asked for after money ran out W28, running nothing, and ends the turn with the limit ending", async () => {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits = hitsOf(budget);
+    const ran: string[] = [];
+    const lead = scripted(() => (budget.settle({ units: 100 }), calls(["c1", "after", {}])), () => reply("never"));
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const session = new Session({ lead, tools: [recorder("after", ran)], system: "t", ctx: await tempContext(), bus, budget });
+    expect(await session.send("go")).toEqual({ limit: "cost" });
+    expect(outputs(session.messages[2]!)).toEqual(["Not run: the cost limit ran out."]);
+    expect([ran, errors, hits]).toEqual([[], [], ["cost"]]);
+  });
+
+  it("gives a tool call asked for on the unknown path W28, declined, running nothing, and the turn goes on", async () => {
+    const budget = new Budget({ limits: { cost: 1_000_000 } });
+    const hits = hitsOf(budget);
+    const ran: string[] = [];
+    const lead = scripted(() => (budget.settle("unknown"), calls(["c1", "after", {}])), () => reply("done"));
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const ends: string[] = [];
+    bus.on("tool-end", (c) => ends.push(c.outcome));
+    const session = new Session({ lead, tools: [recorder("after", ran)], system: "t", ctx: await tempContext(), bus, budget });
+    expect(await session.send("go")).toBeUndefined();
+    expect(outputs(session.messages[2]!)).toEqual([`Not run: ${UNKNOWN}.`]);
+    expect([ran, errors, hits, ends]).toEqual([[], [], ["unknown"], ["declined"]]);
+  });
+
+  it("gives W28 to a call whose permission question was open when the run went onto the unknown path, once the user " +
+    "says yes, and runs nothing", async () => {
+    const budget = new Budget({ limits: { cost: 1_000_000 } });
+    const ran: string[] = [];
+    const act = defineTool("act", "Runs a command once allowed", z.object({}), async (_, ctx) => {
+      await ctx.gate.require({ kind: "shell", outside: false, summary: "run: x", command: "x" }, ctx.signal);
+      ran.push("act");
+      return "acted";
+    });
+    const asked: string[] = [];
+    const gate = new PermissionGate("ask", async (summary) => (asked.push(summary), budget.settle("unknown"), true));
+    const lead = new FakeProvider("a", [callTool("c1", "act", {}), reply("done")]);
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const session = new Session({ lead, tools: [act], system: "t", ctx: { ...(await tempContext()), gate }, bus, budget });
+    expect(await session.send("go")).toBeUndefined();
+    expect([outputs(session.messages[2]!), asked, ran, errors]).toEqual([[`Not run: ${UNKNOWN}.`], ["run: x"], [], []]);
+  });
+
+  it("gives W28 to a call a PreToolUse hook asked about when the run went onto the unknown path before the user said " +
+    "yes, and runs nothing", async () => {
+    const budget = new Budget({ limits: { cost: 1_000_000 } });
+    const ran: string[] = [];
+    const answer = (event: Event) =>
+      ({ context: [], messages: [], instructions: [], deferred: false, failures: [], ...(event === "PreToolUse" && { decision: "ask", reason: "" }) });
+    const hooks = { newPrompt: () => {}, has: () => false, fire: async (event: Event) => answer(event) } as unknown as Hooks;
+    const asked: string[] = [];
+    const gate = new PermissionGate("ask", async (summary) => (asked.push(summary), budget.settle("unknown"), true));
+    const lead = new FakeProvider("a", [callTool("c1", "after", {}), reply("done")]);
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const session = new Session({ lead, tools: [recorder("after", ran)], system: "t", ctx: { ...(await tempContext()), gate }, bus, hooks, budget });
+    expect(await session.send("go")).toBeUndefined();
+    expect([outputs(session.messages[2]!), asked, ran, errors]).toEqual([[`Not run: ${UNKNOWN}.`], ["after {}"], [], []]);
+  });
+
+  it("gives W28 to a call a PreToolUse hook allowed as the run went onto the unknown path, at its permission, and runs " +
+    "nothing", async () => {
+    const budget = new Budget({ limits: { cost: 1_000_000 } });
+    const ran: string[] = [];
+    const act = defineTool("act", "Runs a command once allowed", z.object({}), async (_, ctx) => {
+      await ctx.gate.require({ kind: "shell", outside: false, summary: "run: x", command: "x" }, ctx.signal);
+      ran.push("act");
+      return "acted";
+    });
+    const answer = (event: Event) => {
+      if (event === "PreToolUse") budget.settle("unknown");
+      return { context: [], messages: [], instructions: [], deferred: false, failures: [], ...(event === "PreToolUse" && { decision: "allow" }) };
+    };
+    const hooks = { newPrompt: () => {}, has: () => false, fire: async (event: Event) => answer(event) } as unknown as Hooks;
+    const asked: string[] = [];
+    const gate = new PermissionGate("ask", async (summary) => (asked.push(summary), true));
+    const lead = new FakeProvider("a", [callTool("c1", "act", {}), reply("done")]);
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const session = new Session({ lead, tools: [act], system: "t", ctx: { ...(await tempContext()), gate }, bus, hooks, budget });
+    expect(await session.send("go")).toBeUndefined();
+    expect([outputs(session.messages[2]!), asked, ran, errors]).toEqual([[`Not run: ${UNKNOWN}.`], [], [], []]);
+  });
+
+  it("gives a refusal thrown inside a tool W30 for a subagent's start and W28 otherwise, declined, with no tool error", async () => {
+    const starts = defineTool("starts", "Starts a subagent", z.object({}), async () => {
+      throw new BudgetRefusal("cost", "subagent");
+    });
+    const commands = defineTool("commands", "Starts a command", z.object({}), async () => {
+      throw new BudgetRefusal("cost", "command");
+    });
+    const lead = new FakeProvider("a", [calls(["c1", "starts", {}], ["c2", "commands", {}]), reply("done")]);
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const ends: string[] = [];
+    bus.on("tool-end", (c) => ends.push(c.outcome));
+    const session = new Session({ lead, tools: [starts, commands], system: "t", ctx: await tempContext(), bus });
+    expect(await session.send("go")).toBeUndefined();
+    expect(outputs(session.messages[2]!)).toEqual(["No subagent was started: the cost limit ran out.", "Not run: the cost limit ran out."]);
+    expect([ends, errors]).toEqual([["declined", "declined"], []]);
+  });
+
+  it("ends a turn whose typed skill's run throws the refusal with the limit ending, unsent, and no line that it did not run", async () => {
+    const bus = new Bus();
+    const notes: string[] = [];
+    bus.on("note", (line) => notes.push(line));
+    const lead = new FakeProvider("a", [reply("never")]);
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus });
+    const skill: TypedSkill = {
+      fields,
+      run: async () => {
+        throw new BudgetRefusal("requests", "subagent");
+      },
+    };
+    expect(await session.send("/look here", undefined, undefined, undefined, skill)).toEqual({ limit: "requests", unsent: true });
+    expect([notes, session.messages, lead.seen]).toEqual([[], [], []]);
+  });
+
+  // A14, and build-step-6.md's note for this step: the lead only waits while every call it has in flight only waits.
+  it("counts the lead as working while a subagent wait runs beside an ordinary call, and as only waiting once the " +
+    "wait is all it has in flight", async () => {
+    const t = ticking();
+    const budget = new Budget({ ...t.clock });
+    const used = () => budget.snapshot().time.used;
+    let answered!: () => void;
+    const answer = new Promise<void>((r) => (answered = r));
+    let finished!: () => void;
+    const finish = new Promise<void>((r) => (finished = r));
+    let started!: () => void;
+    const busyRuns = new Promise<void>((r) => (started = r));
+    const waits = {
+      ...defineTool("waits", "Waits for a subagent's answer", z.object({}), async (_, ctx) => {
+        const done = ctx.waiting!();
+        await answer;
+        done();
+        return "answered";
+      }),
+      parallel: true,
+    };
+    const busy = defineTool("busy", "Works until told to finish", z.object({}), async () => (started(), await finish, "worked"));
+    const lead = new FakeProvider("a", [calls(["c1", "waits", {}], ["c2", "busy", {}]), reply("done")]);
+    const session = new Session({ lead, tools: [waits, busy], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    const sent = session.send("go");
+    await busyRuns;
+    const counted: number[] = [];
+    let before = used();
+    t.run(100);
+    counted.push(used() - before);
+    finished();
+    await tick();
+    before = used();
+    t.run(100);
+    counted.push(used() - before);
+    answered();
+    await sent;
+    expect(counted).toEqual([100, 0]);
+    expect(outputs(session.messages[2]!)).toEqual(["answered", "worked"]);
+  });
+
+  it("offers a typed skill's run the way to say it only waits for a subagent, the lead's time not counted meanwhile", async () => {
+    const t = ticking();
+    const budget = new Budget({ ...t.clock });
+    const used = () => budget.snapshot().time.used;
+    const counted: number[] = [];
+    const step = () => {
+      const before = used();
+      t.run(100);
+      counted.push(used() - before);
+    };
+    const skill: TypedSkill = {
+      fields,
+      run: async (_signal, waiting) => {
+        step();
+        const done = waiting!();
+        step();
+        done();
+        step();
+        return { text: "the skill's text", taken: [], notes: [] };
+      },
+    };
+    const lead = new FakeProvider("a", [reply("done")]);
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    expect(await session.send("/look here", undefined, undefined, undefined, skill)).toBeUndefined();
+    expect(counted).toEqual([100, 0, 100]);
   });
 });

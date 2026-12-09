@@ -17,7 +17,14 @@ export function delegateTool(tasks: Tasks, opts: { headless: boolean }): Tool {
         return `Started ${id} in the background; its answer will come in a later message.`;
       }
       const t = tasks.start(task, { description, background: false, ...(ctx.signal ? { signal: ctx.signal } : {}) });
-      const r = await t.done;
+      // Only waiting for the subagent's answer, for working time (release 12a plan, step 15; A14).
+      const waited = ctx.waiting?.();
+      let r: Awaited<typeof t.done>;
+      try {
+        r = await t.done;
+      } finally {
+        waited?.();
+      }
       // A failure is the answer too, so the lead knows; the error itself is logged as the subagent's.
       const answer = r.state === "failed" ? `${t.id} failed: ${r.text}` : r.text;
       // A background start has no answer yet, so it reports nothing and hooks get its text (release 8b plan, choice 11).

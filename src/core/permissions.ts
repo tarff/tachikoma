@@ -213,6 +213,10 @@ export class PermissionGate {
   #owner: Owner | undefined;
   // A skill's command line's gate (fresh): its questions belong to no tool call (Ask, `uncalled`).
   #uncalled = false;
+  // Set on a gate for one call (admitting), and passed on to the call's copies (noting, withHook, deciding): the budget
+  // controller's admission of the call, asked again at the moment a permission is granted, since a question can stay open
+  // while the limits change; it throws the budget's refusal (release 12a plan, step 15).
+  #admit: (() => void) | undefined;
   // The ask before any one call's wrapper (noting): the session's own, or a subagent's (for), which a skill's command
   // lines are asked with (fresh; step 10's review).
   #base: Ask;
@@ -287,6 +291,7 @@ export class PermissionGate {
     gate.#hook = h;
     gate.#request = this.#request;
     gate.#base = this.#base;
+    gate.#admit = this.#admit;
     return gate;
   }
 
@@ -322,6 +327,21 @@ export class PermissionGate {
     gate.#hook = this.#hook;
     gate.#request = this.#request;
     gate.#base = this.#base;
+    gate.#admit = this.#admit;
+    return gate;
+  }
+
+  // A gate for one call that asks `admit`, the budget controller's admission of it, again each time a permission for it
+  // is granted (release 12a plan, step 15); otherwise this gate.
+  admitting(admit: () => void): PermissionGate {
+    const gate = new PermissionGate(this.#mode, this.ask, this.refusal, this.options);
+    gate.#parent = this.#parent ?? this;
+    if (this.#own) gate.#own = this.#own;
+    gate.#owner = this.#owner;
+    gate.#hook = this.#hook;
+    gate.#request = this.#request;
+    gate.#base = this.#base;
+    gate.#admit = admit;
     return gate;
   }
 
@@ -337,6 +357,7 @@ export class PermissionGate {
     gate.#owner = this.#owner;
     gate.#hook = this.#hook;
     gate.#base = this.#base;
+    gate.#admit = this.#admit;
     if (decide === null) gate.#request = { answer: Promise.resolve(undefined) };
     else {
       gate.#request = this.#request ?? {};
@@ -396,10 +417,12 @@ export class PermissionGate {
     const version = top.#version;
     const allowed = await this.#decided(signal);
     if (top.#version !== version) return this.putHookAsk(summary, reason, mcp, boxed, signal);
-    if (allowed) return undefined;
-    const cannot = this.hookCannotAsk(reason, mcp, boxed);
-    if (cannot !== undefined) return cannot;
-    await this.hookAsks(summary, reason);
+    if (!allowed) {
+      const cannot = this.hookCannotAsk(reason, mcp, boxed);
+      if (cannot !== undefined) return cannot;
+      await this.hookAsks(summary, reason);
+    }
+    this.#admit?.(); // granted: the budget is asked again (release 12a plan, step 15)
     return undefined;
   }
 
@@ -420,8 +443,14 @@ export class PermissionGate {
   // Release 7 plan, Task 8: a protected write asks in ask and project too (in release 6, project wrote one unasked), and
   // a dangerous command asks with its red lines; in `never` both are refused, as is a danger headless. Task 10: in auto, a
   // read and a write in the project that is not protected pass, a danger asks, and the judge decides the rest, under
-  // `signal`, the turn's; while auto mode is paused, the user does, with the pause's line.
+  // `signal`, the turn's; while auto mode is paused, the user does, with the pause's line. Once granted, the budget is
+  // asked again for a call's gate (admitting; release 12a plan, step 15).
   async require(action: Action, signal?: AbortSignal): Promise<void> {
+    await this.#required(action, signal);
+    this.#admit?.();
+  }
+
+  async #required(action: Action, signal?: AbortSignal): Promise<void> {
     const mode = this.mode;
     const context = action.shell ? { ...this.#context, shell: action.shell } : this.#context;
     const found = action.command === undefined ? [] : dangers(action.command, context, this.rules);
@@ -456,7 +485,7 @@ export class PermissionGate {
     // what is in force now, its answer kept for the call, so it is not asked again (Codex review of 8e, point 1).
     const version = top.#version;
     const allowed = await this.#decided(signal);
-    if (top.#version !== version) return this.require(action, signal);
+    if (top.#version !== version) return this.#required(action, signal);
     if (allowed) return;
     const oneRow = pause === null && action.kind === "mcp";
     const uncalled = this.#uncalled || undefined;
@@ -488,7 +517,7 @@ export class PermissionGate {
       throw signal.aborted ? new StoppedFirst() : err;
     });
     if (signal.aborted) throw new StoppedFirst();
-    if (top.#version !== version) return this.require(action, signal);
+    if (top.#version !== version) return this.#required(action, signal);
     if (verdict.allow) {
       top.#inRow = 0; // a yes ends the row
       return;
