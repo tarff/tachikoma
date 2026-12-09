@@ -101,6 +101,7 @@ function recorded(b: Budget) {
       b.settle(c);
     },
     snapshot: () => b.snapshot(),
+    stopRefusal: (optional) => b.stopRefusal(optional),
   };
   return { m, log };
 }
@@ -286,13 +287,14 @@ describe("Meter: settling", () => {
     }
   });
 
-  it("counts a reply's invalid reported cost as unknown", async () => {
-    for (const usd of [Number.NaN, -1, Number.POSITIVE_INFINITY]) {
+  // On a listed model, so a fall-back to pricing the usage would show as dollars (step 9 review, answers.md item 30).
+  it("counts a reply's invalid reported cost as unknown, not priced from its usage", async () => {
+    for (const usd of [Number.NaN, -1, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, "0.5"]) {
       const b = new Budget();
-      const f = fakeFetch({ [URL1]: [{ ...reply(), cost: usd }] });
-      const meter = new Meter(b, "openrouter:anthropic/claude-haiku-5.5", f.fetch);
+      const f = fakeFetch({ [URL1]: [reply()] });
+      const meter = new Meter(b, OPUS, f.fetch);
       // JSON has no NaN or infinity, so the stand-in hands the reply over itself.
-      await meter.run(req, sdk(meter.fetch, { read: async () => reply({ cost: usd }) }));
+      await meter.run(req, sdk(meter.fetch, { read: async () => reply({ cost: usd as number }) }));
       expect(b.snapshot(), String(usd)).toMatchObject({ cost: { used: 0 }, unknown: 1 });
     }
   });
@@ -351,6 +353,30 @@ describe("Meter: settling", () => {
     expect(err).toMatchObject({ reason: "cost", refused: "request" });
     expect(log).toEqual(["take", "work", 'settle "unknown"', "end"]);
     expect(b.snapshot().unknown).toBe(1);
+  });
+
+  // Step 9 review, answers.md item 30: the stop reported its limit, so the refusal of a call it cut off does not say it
+  // again; a later call the user asks for, refused by the stop still in force, is said again (A9).
+  it("says the limit once for a call the stop cut off, and again for a later call refused by the stop", async () => {
+    const b = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const hits: string[] = [];
+    b.onHit((r) => hits.push(r));
+    const f = fakeFetch({ [URL1]: [reply()] });
+    const meter = new Meter(b, OPUS, f.fetch);
+    const s = stalled(new Error("aborted by the SDK"));
+    const call = meter.run(req, sdk(meter.fetch, { read: s.read })).catch((e: unknown) => e);
+    await s.started;
+    b.settle({ usd: 2 }); // another reply settles the last dollars: a hard stop, reported once
+    const cut = await call;
+    expect(cut).toBeInstanceOf(BudgetRefusal);
+    expect(hits).toEqual(["cost"]);
+    b.userRefused(cut as BudgetRefusal);
+    expect(hits).toEqual(["cost"]);
+
+    const later = await meter.run(req, sdk(meter.fetch)).catch((e: unknown) => e);
+    expect(later).toMatchObject({ reason: "cost", refused: "request" });
+    b.userRefused(later as BudgetRefusal);
+    expect(hits).toEqual(["cost", "cost"]);
   });
 
   it("throws what the adapter threw and settles once when the caller aborts", async () => {

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { type Budget, BudgetRefusal, type Reason, usageUnits } from "../core/budget.js";
+import { type Budget, BudgetRefusal, usageUnits } from "../core/budget.js";
 import type { CompletionRequest, Turn, Usage } from "../core/types.js";
 import { ratesFor } from "./pricing.js";
 
@@ -16,7 +16,7 @@ import { ratesFor } from "./pricing.js";
 const FREE_STATUSES: Readonly<Record<string, readonly number[]>> = { anthropic: [], openrouter: [] };
 
 // What the meter asks of the budget; a test can hand in a controller that records what it is told.
-export type Meterable = Pick<Budget, "signal" | "takeRequest" | "work" | "settle" | "snapshot">;
+export type Meterable = Pick<Budget, "signal" | "takeRequest" | "work" | "settle" | "snapshot" | "stopRefusal">;
 
 type Charge = Parameters<Budget["settle"]>[0];
 
@@ -60,10 +60,14 @@ export class Meter {
     const call: Call = { abort: new AbortController(), optional: req.optional ?? false };
     // The stop signal is read afresh for each call; why it stopped is taken as it aborts, before anything can lift it.
     const stop = this.#budget.signal;
-    let stopped: Reason | undefined;
-    const onStop = () => (stopped = this.#budget.snapshot().blocked);
-    if (stop.aborted) onStop();
-    else stop.addEventListener("abort", onStop);
+    let stopped: BudgetRefusal | undefined;
+    const onStop = () => (stopped = this.#budget.stopRefusal(call.optional));
+    if (stop.aborted) {
+      // A stop already in force as the call starts did not cut it off: its refusal is said again, as any later one's is
+      // (A9; step 9 review, answers.md item 30).
+      const reason = this.#budget.snapshot().blocked;
+      stopped = reason === undefined ? undefined : new BudgetRefusal(reason, "request", call.optional);
+    } else stop.addEventListener("abort", onStop);
     const signal = AbortSignal.any([call.abort.signal, stop, ...(req.signal ? [req.signal] : [])]);
     try {
       let turn: Turn;
@@ -74,7 +78,7 @@ export class Meter {
         // reply that cannot be read) has no reply.
         if (call.open) this.#settleIn(call, call.open, this.#failed(false));
         this.#throwFailed(call);
-        if (stopped !== undefined) throw new BudgetRefusal(stopped, "request", call.optional);
+        if (stopped !== undefined) throw stopped;
         throw err;
       }
       if (call.open) this.#settleIn(call, call.open, this.#replied(turn));
@@ -127,14 +131,16 @@ export class Meter {
   }
 
   // What a reply settles as: each declined Anthropic fallback attempt in it is its own charge, priced by its own model
-  // and usage, or unknown where its price is unknown; the reply itself is the cost it reported if valid, else its usage
-  // priced by the model that served it, else unknown. Ollama and the ChatGPT plan as for no reply.
+  // and usage, or unknown where its price is unknown; the reply itself is the cost it reported (unknown if that is not
+  // valid), else, with none reported, its usage priced by the model that served it, else unknown. Ollama and the
+  // ChatGPT plan as for no reply.
   #replied(turn: Turn): Charge[] {
     if (this.#kind === "chatgpt") return [];
     if (this.#kind === "ollama") return [{ units: 0 }];
     const charges = (turn.declined ?? []).map((d) => (d.priceKnown ? priced(d.provider, d.usage) : ("unknown" as const)));
-    const c = turn.cost;
-    charges.push(typeof c === "number" && Number.isFinite(c) && c >= 0 ? { usd: c } : priced(turn.servedBy ?? this.provider, turn.usage));
+    // A reported cost that is not a finite number of zero or more is one unknown charge, which settle({ usd }) counts it
+    // as; it is not priced from the usage instead (step 9 review, answers.md item 30; the plan's section 7, point 10).
+    charges.push(turn.cost !== undefined ? { usd: turn.cost } : priced(turn.servedBy ?? this.provider, turn.usage));
     return charges;
   }
 

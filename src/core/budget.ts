@@ -248,6 +248,17 @@ export class Budget {
     this.#report(reason);
   }
 
+  // The refusal of a request the hard stop cut off while it ran, made as the stop aborts (the request meter, release 12a
+  // plan, step 9). When the stop reported its limit, the refusal counts as reported by it, so userRefused does not say it
+  // a second time (step 9 review, answers.md item 30). Undefined when nothing blocks.
+  stopRefusal(optional = false): BudgetRefusal | undefined {
+    const reason = this.snapshot().blocked;
+    if (reason === undefined) return undefined;
+    const refusal = new BudgetRefusal(reason, "request", optional);
+    if (this.#reported.has(reason)) this.#reportedBy.add(refusal);
+    return refusal;
+  }
+
   // A clock that throws does not break the display: time used is then the last good reading, and a time limit is
   // left out of what blocks (step 5 review, finding 4), unless a stop is in force with a time limit set, which then
   // still blocks for time (step 5's re-check, answers.md item 26).
