@@ -19,7 +19,7 @@ import { OpenAIProvider } from "../../src/providers/openai.js";
 import { BoxState } from "../../src/sandbox/executor.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { readFileTool } from "../../src/tools/files.js";
-import { Bus, FakeProvider, Held, callTool, collectErrors, fileTempDir, reply, tempContext, tempDir, texts } from "../helpers.js";
+import { Bus, FakeProvider, Held, callTool, collectErrors, fileTempDir, reply, tempContext, tempDir, texts, usage } from "../helpers.js";
 import { fakeServer, readLog } from "../mcp/fake.js";
 
 async function setup(
@@ -1203,6 +1203,30 @@ describe("Tasks and the budget (release 12a plan, step 16)", () => {
     worker.answer("x");
     expect(await next.done).toEqual({ state: "done", text: "x" });
     expect(await failed.done).toEqual({ state: "failed", text: "the clock could not be read" });
+  });
+
+  // The same catch (answers.md items 36 and 37) takes any error the subagent's session.send rethrows, here a code error
+  // from a reply it cannot read (a provider's own error is caught in the session, tested above).
+  it("ends a background subagent as failed with the error's message when its session throws on a reply it cannot " +
+    "read, freeing the place and leaving nothing unhandled", async () => {
+    const unhandled: unknown[] = [];
+    const heard = (reason: unknown) => void unhandled.push(reason);
+    process.on("unhandledRejection", heard);
+    onTestFinished(() => void process.off("unhandledRejection", heard));
+    const unreadable = { id: "fake:x", complete: async () => ({ parts: undefined, usage }) } as unknown as Provider;
+    const worker = new Held();
+    let first = true;
+    const { tasks } = await setup(() => (first ? ((first = false), unreadable) : worker), { max: 1 });
+    const t = tasks.start("a", { background: true }); // its `done` waited for by no one
+    await settle();
+    expect([t.state, t.answer, tasks.running, unhandled]).toEqual(["failed", "turn.parts is not iterable", 0, []]);
+    expect(tasks.wakes()).toBe(true);
+    expect(tasks.take()).toEqual(["Background task t1 (a) failed: turn.parts is not iterable"]);
+    const next = tasks.start("b", { background: true });
+    await settle();
+    expect([next.state, worker.asked.length]).toEqual(["running", 1]);
+    worker.answer("x");
+    expect(await next.done).toEqual({ state: "done", text: "x" });
   });
 
   // The same catch (answers.md item 36) takes a SubagentStart hook's own error, which before 12a rejected `done` too.
