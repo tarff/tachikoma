@@ -57,6 +57,15 @@ describe("createProvider", () => {
     await expect(createProvider("anthropic:claude-opus-5-5", { budget }).complete({ system: "s", messages: [], tools: [] })).rejects.toThrow("stop here");
     expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1 });
   });
+
+  // Release 12a plan, step 11 (answers.md item 31): the same for the OpenAI-format adapter.
+  it("hands a budget to the OpenAI-format adapter it makes, which counts its requests", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-key");
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: { message: "stop here" } }), { status: 400, headers: { "content-type": "application/json" } }));
+    const budget = new Budget({ limits: { requests: 5 } });
+    await expect(createProvider("openrouter:some/model", { budget }).complete({ system: "s", messages: [], tools: [] })).rejects.toThrow("stop here");
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1 });
+  });
 });
 
 describe("cost", () => {

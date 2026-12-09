@@ -60,11 +60,16 @@ describe("hasPrice", () => {
     expect(hasPrice("ollama:qwen3:8b")).toBe(true);
   });
 
+  // Release 12a plan, step 11: OpenRouter's replies carry their cost (the checks file, section 3b).
+  it("says yes for any OpenRouter model, whose replies report their cost", () => {
+    expect(hasPrice("openrouter:anthropic/claude-haiku-5.5")).toBe(true);
+    expect(hasPrice("openrouter:some/model")).toBe(true);
+  });
+
   it("says no for a ChatGPT-plan model, an Anthropic model not in the list, and every other provider's model", () => {
     expect(hasPrice("chatgpt:gpt-6.1-sol")).toBe(false);
     expect(hasPrice("anthropic:claude-haiku-4-5")).toBe(false);
     expect(hasPrice("openai:gpt-5.5")).toBe(false);
-    expect(hasPrice("openrouter:anthropic/claude-haiku-5.5")).toBe(false); // decided in step 11
     expect(hasPrice("kimi:kimi-k3")).toBe(false);
   });
 });

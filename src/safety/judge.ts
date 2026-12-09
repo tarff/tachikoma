@@ -118,7 +118,7 @@ export async function judge(provider: Provider, input: JudgeInput, signal: Abort
   // Billed even if the answer is then dropped, as the session reports its own (session.ts, #request). Marked as the
   // judge's, so the context bar stays the lead's (choice 9).
   for (const d of turn.declined ?? []) bus.emit("usage", { ...d, judge: true });
-  bus.emit("usage", { provider: turn.servedBy ?? provider.id, usage: turn.usage, judge: true });
+  bus.emit("usage", { provider: turn.servedBy ?? provider.id, usage: turn.usage, cost: turn.cost, judge: true });
   signal.throwIfAborted();
   // A reply cut off by a limit or a refusal is not the judge's whole answer, whatever its text says (Task 9 review).
   if (turn.cutOff) return { allow: false, reason: UNREADABLE, noVerdict: "unreadable" };

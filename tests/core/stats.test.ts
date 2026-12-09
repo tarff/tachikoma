@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Stats } from "../../src/core/stats.js";
 import type { Provider } from "../../src/core/types.js";
+import { OpenAIProvider } from "../../src/providers/openai.js";
 import { judge } from "../../src/safety/judge.js";
 import { Bus, reply } from "../helpers.js";
 
@@ -45,5 +46,51 @@ describe("Stats", () => {
     expect([stats.input, stats.output, stats.context]).toEqual([3000, 600, 2500]);
     // 4 and 20 USD a million input and output tokens (pricing.ts), as above.
     expect(stats.cost).toBeCloseTo((3000 * 4 + 600 * 20) / 1_000_000, 12);
+  });
+});
+
+// Release 12a plan, step 11 (A5): a reply's reported cost (OpenRouter's) is the dollars the status line shows, the same
+// figure the budget counts. The judge's request goes through the real OpenAI-format adapter, its fetch stubbed before
+// the provider is made; the reply is the one the checks file's section 3b records (29 and 5 tokens, usage.cost
+// 0.0000054 dollars).
+describe("Stats with a reported cost", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  const action = { kind: "read", outside: true, summary: "read /made/up/file" } as const;
+  const judged = async (cost: number) => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-key");
+    const body = {
+      id: "c1",
+      object: "chat.completion",
+      created: 0,
+      model: "anthropic/claude-haiku-5.5",
+      choices: [{ index: 0, finish_reason: "stop", logprobs: null, message: { role: "assistant", refusal: null, content: '{"allow": true}' } }],
+      usage: { prompt_tokens: 29, completion_tokens: 5, total_tokens: 34, cost },
+    };
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
+    const bus = new Bus();
+    const stats = new Stats(bus);
+    const j = new OpenAIProvider("openrouter", "anthropic/claude-haiku-5.5");
+    expect(await judge(j, { prompts: ["go"], calls: [], action, instructions: "" }, new AbortController().signal, bus)).toEqual({ allow: true });
+    return stats;
+  };
+
+  it("counts the judge's reported OpenRouter cost, and its reported zero, as known dollars", async () => {
+    const reported = await judged(0.0000054);
+    expect([reported.cost, reported.unpriced, reported.input, reported.output]).toEqual([0.0000054, 0, 29, 5]);
+    const zero = await judged(0);
+    expect([zero.cost, zero.unpriced]).toEqual([0, 0]);
+  });
+
+  it("counts a reported cost that is not a valid figure as unknown, as the budget does", () => {
+    const bus = new Bus();
+    const stats = new Stats(bus);
+    for (const cost of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      bus.emit("usage", { provider: "anthropic:claude-opus-5-5", usage: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0 }, cost });
+    }
+    expect([stats.cost, stats.unpriced]).toEqual([0, 3]);
   });
 });

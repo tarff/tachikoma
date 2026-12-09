@@ -1125,7 +1125,7 @@ export class Session {
         shrunk: this.#shrunk,
         ...(this.#refusedPictures.has(lead.id) ? { refusedBy: lead.id } : {}),
         ...(focus ? { focus } : {}),
-        onUsage: (u: { provider: string; usage: Usage; priceKnown?: boolean }) => bus.emit("usage", { ...u, summary: true }),
+        onUsage: (u: { provider: string; usage: Usage; priceKnown?: boolean; cost?: number }) => bus.emit("usage", { ...u, summary: true }),
       };
       const r = await summarizePart(asking, this.#kept(tools, { messages: part, under }), kept, side, n);
       if ("problem" in r) return { ...r, through };
@@ -1340,7 +1340,7 @@ export class Session {
     }
     const { bus } = this.opts;
     for (const d of turn.declined ?? []) bus.emit("usage", { ...d, summary: true });
-    bus.emit("usage", { provider: turn.servedBy ?? lead.id, usage: turn.usage, summary: true });
+    bus.emit("usage", { provider: turn.servedBy ?? lead.id, usage: turn.usage, cost: turn.cost, summary: true });
     return signal.aborted ? undefined : turn;
   }
 
@@ -1827,7 +1827,7 @@ export class Session {
       // By the model that answered, so a fallback's numbers never become the lead's ratio (choice 17).
       this.#sizes.learn(turn.servedBy ?? provider.id, chars, turn.usage);
       for (const d of turn.declined ?? []) bus.emit("usage", d);
-      bus.emit("usage", { provider: turn.servedBy ?? provider.id, usage: turn.usage }); // last: it sets the context size
+      bus.emit("usage", { provider: turn.servedBy ?? provider.id, usage: turn.usage, cost: turn.cost }); // last: it sets the context size
       return turn;
     } catch (err) {
       if (signal?.aborted) return undefined;

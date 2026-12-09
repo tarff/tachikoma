@@ -31,9 +31,10 @@ export type ToolOutcome = "ok" | "failed" | "declined" | "cancelled";
 export interface Events {
   message: [Message];
   // `task`: a subagent's, such as "t3"; `judge`: the judge's request (release 7 plan, choice 9); `summary`: a shortening's
-  // summary request (release 8a plan, Task 12); `lesson`: the lesson ask's request (8d plan, step 26)
+  // summary request (release 8a plan, Task 12); `lesson`: the lesson ask's request (8d plan, step 26); `cost`: the cost in
+  // dollars the reply reported (OpenRouter's), used in place of the list price (release 12a plan, step 11, A5)
   usage: [{ provider: string; usage: Usage; priceKnown?: boolean; task?: string; judge?: boolean; summary?: boolean;
-    lesson?: boolean }];
+    lesson?: boolean; cost?: number }];
   error: [ErrorEvent];
   lead: [string];
   // Each call the session takes up, as it runs; its result reaches the conversation with the others.

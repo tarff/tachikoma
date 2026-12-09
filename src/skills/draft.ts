@@ -142,7 +142,7 @@ export async function draftAfterOffer(s: Drafting, o: Offer, bus: Bus, signal: A
     return signal.aborted ? undefined : notDrafted(errorText(err));
   }
   for (const d of turn.declined ?? []) bus.emit("usage", { ...d, lesson: true });
-  bus.emit("usage", { provider: turn.servedBy ?? lead.id, usage: turn.usage, lesson: true });
+  bus.emit("usage", { provider: turn.servedBy ?? lead.id, usage: turn.usage, cost: turn.cost, lesson: true });
   return signal.aborted || !o.live() ? undefined : draftOf(turn);
 }
 

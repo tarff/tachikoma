@@ -85,7 +85,7 @@ export async function askLesson(lead: Provider, text: string, signal: AbortSigna
     return undefined;
   }
   for (const d of turn.declined ?? []) bus.emit("usage", { ...d, lesson: true });
-  bus.emit("usage", { provider: turn.servedBy ?? lead.id, usage: turn.usage, lesson: true });
+  bus.emit("usage", { provider: turn.servedBy ?? lead.id, usage: turn.usage, cost: turn.cost, lesson: true });
   if (signal.aborted) return undefined;
   return lessonIn(turn);
 }

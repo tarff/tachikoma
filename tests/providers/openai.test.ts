@@ -2,7 +2,8 @@ import OpenAI from "openai";
 import type { ChatCompletion } from "openai/resources/chat/completions";
 import { Completions } from "openai/resources/chat/completions";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Budget, BudgetRefusal, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { Session } from "../../src/core/session.js";
 import { readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message, Picture, Prepared, Turn } from "../../src/core/types.js";
@@ -114,6 +115,16 @@ describe("fromOpenAI", () => {
     expect(turn.parts).toEqual([{ type: "tool_call", id: "c1", name: "read_file", input: { path: "a" } }]);
     expect(turn.usage).toEqual({ input: 60, output: 20, cacheRead: 40, cacheWrite: 0 });
     expect(turn.native).toBeUndefined();
+  });
+
+  // Release 12a plan, step 11: OpenRouter's reply carries its cost in usage.cost without being asked (the checks file,
+  // section 3b, whose figures these are); it is the reply's reported cost, zero included. No other kind's is read.
+  it("reads OpenRouter's usage.cost as the reply's reported cost, zero included, and no other kind's", () => {
+    const usage = (cost?: number) => ({ prompt_tokens: 29, completion_tokens: 5, total_tokens: 34, ...(cost === undefined ? {} : { cost }) });
+    expect(fromOpenAI(completion({ content: "hello" }, "stop", usage(0.0000054)), "openrouter").cost).toBe(0.0000054);
+    expect(fromOpenAI(completion({ content: "hello" }, "stop", usage(0)), "openrouter").cost).toBe(0);
+    expect(fromOpenAI(completion({ content: "hello" }, "stop", usage()), "openrouter").cost).toBeUndefined();
+    expect(fromOpenAI(completion({ content: "hello" }, "stop", usage(0.0000054)), "openai").cost).toBeUndefined();
   });
 
   it("passes broken tool arguments on so the schema check rejects them", () => {
@@ -283,6 +294,155 @@ describe("OpenAIProvider", () => {
     await expect(p.complete({ system: "s", messages: [], tools: [] })).rejects.toThrow(
       "Could not reach http://localhost:11434/v1 (connect ECONNREFUSED ::1:11434)",
     );
+  });
+});
+
+// Release 12a plan, step 11: with a budget, each attempt the SDK makes for complete() goes through the request meter
+// (src/providers/metered.ts), and an OpenRouter reply's reported cost is its charge. The global fetch is stubbed before
+// each provider is made, as the SDK takes it then; no request leaves the machine.
+describe("OpenAIProvider with a budget", () => {
+  beforeEach(() => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-key");
+    vi.stubEnv("OPENAI_API_KEY", "test-key");
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  const req = { system: "s", messages: [] as Message[], tools: [] };
+  // The one reply the checks file's section 3b records: 29 prompt and 5 reply tokens, usage.cost 0.0000054 dollars.
+  const recorded = { prompt_tokens: 29, completion_tokens: 5, total_tokens: 34 };
+  const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+  const replied = (usage: Record<string, unknown> = { ...recorded, cost: 0.0000054 }) => () => json(completion({ content: "hello" }, "stop", usage));
+  // A retryable error status. The SDK waits as long as `retry-after-ms` says (node_modules/openai/client.js,
+  // retryRequest), so 1 ms makes its retry come at once, as the Anthropic adapter's tests do.
+  const overloaded = () => json({ error: { message: "Overloaded", code: 529 } }, 529, { "retry-after-ms": "1" });
+  // A success status whose body is cut short: part of the JSON, then the connection drops.
+  const cut = () =>
+    new Response(
+      new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('{"id":"c1","object":"chat.'));
+          c.error(new TypeError("terminated"));
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  const dropped = () => {
+    throw new TypeError("fetch failed");
+  };
+  // Dollars in the budget's units, as a budget of its own counts them.
+  const units = (usd: number) => {
+    const b = new Budget({ limits: { requests: 1 } });
+    b.settle({ usd });
+    return b.snapshot().cost.used;
+  };
+  // Answers each request with the next of `replies`, and counts the requests sent.
+  const stubFetch = (...replies: ((init?: RequestInit) => Response | Promise<Response>)[]) => {
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+      sent.push(`${init?.method ?? "GET"} ${new URL(String(url)).pathname}`);
+      const next = replies.shift();
+      if (!next) throw new Error("no more replies in this test");
+      return next(init);
+    });
+    return sent;
+  };
+
+  it("does not retry a retryable error status with one request allowed, and ends with the refusal", async () => {
+    const sent = stubFetch(overloaded, replied());
+    const budget = new Budget({ limits: { requests: 1 } });
+    const err = await new OpenAIProvider("openrouter", "m", budget).complete(req).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BudgetRefusal);
+    expect(err).toMatchObject({ reason: "requests", refused: "request" });
+    expect(sent).toEqual(["POST /api/v1/chat/completions"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1 });
+  });
+
+  it("makes the SDK's retry with three requests allowed, and counts two", async () => {
+    const sent = stubFetch(overloaded, replied());
+    const budget = new Budget({ limits: { requests: 3 } });
+    await new OpenAIProvider("openrouter", "m", budget).complete(req);
+    expect(sent).toHaveLength(2);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 2 }, unknown: 1, cost: { used: units(0.0000054) } });
+  });
+
+  it("does not retry a reply lost after the attempt was sent, in a run whose only limit is dollars", async () => {
+    const sent = stubFetch(dropped, replied());
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const err = await new OpenAIProvider("openrouter", "m", budget).complete(req).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BudgetRefusal);
+    expect(err).toMatchObject({ reason: "unknown", refused: "request" });
+    expect(sent).toHaveLength(1);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1 });
+  });
+
+  it("settles a reply whose body is cut short after a success status once, as unknown", async () => {
+    const sent = stubFetch(cut);
+    const budget = new Budget({ limits: { requests: 3 } });
+    const err = await new OpenAIProvider("openrouter", "m", budget).complete(req).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(BudgetRefusal);
+    expect(sent).toHaveLength(1);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1, cost: { used: 0 } });
+  });
+
+  it("settles an Ollama reply, error status, dropped connection and cancelled request each at $0, with no unknown", async () => {
+    stubFetch(replied(recorded));
+    const reply = new Budget({ limits: { requests: 1 } });
+    await new OpenAIProvider("ollama", "m", reply).complete(req);
+    expect(reply.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 0, cost: { used: 0 } });
+
+    stubFetch(() => json({ error: { message: "bad request" } }, 400));
+    const status = new Budget({ limits: { requests: 1 } });
+    await expect(new OpenAIProvider("ollama", "m", status).complete(req)).rejects.toThrow("bad request");
+    expect(status.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 0, cost: { used: 0 } });
+
+    // The SDK retries a dropped connection after its own wait; with one request allowed, that retry is refused.
+    stubFetch(dropped, replied(recorded));
+    const lost = new Budget({ limits: { requests: 1 } });
+    await expect(new OpenAIProvider("ollama", "m", lost).complete(req)).rejects.toBeInstanceOf(BudgetRefusal);
+    expect(lost.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 0, cost: { used: 0 } });
+
+    const stop = new AbortController();
+    stubFetch(
+      (init) =>
+        new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+          stop.abort();
+        }),
+    );
+    const cancelled = new Budget({ limits: { requests: 1 } });
+    await expect(new OpenAIProvider("ollama", "m", cancelled).complete({ ...req, signal: stop.signal })).rejects.toThrow();
+    expect(cancelled.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 0, cost: { used: 0 } });
+  });
+
+  it("counts an openai: reply, which has no price, as one unknown charge", async () => {
+    stubFetch(replied(recorded));
+    const budget = new Budget({ limits: { requests: 1 } });
+    await new OpenAIProvider("openai", "m", budget).complete(req);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1, cost: { used: 0 } });
+  });
+
+  it("counts an OpenRouter reply's reported cost as its charge, a cost of zero as $0, and a reply with no cost as unknown", async () => {
+    stubFetch(replied());
+    const reported = new Budget({ limits: { requests: 1 } });
+    await new OpenAIProvider("openrouter", "m", reported).complete(req);
+    expect(units(0.0000054)).toBeGreaterThan(0);
+    expect(reported.snapshot()).toMatchObject({ unknown: 0, cost: { used: units(0.0000054) } });
+
+    stubFetch(replied({ ...recorded, cost: 0 }));
+    const zero = new Budget({ limits: { requests: 1 } });
+    await new OpenAIProvider("openrouter", "m", zero).complete(req);
+    expect(zero.snapshot()).toMatchObject({ unknown: 0, cost: { used: 0 } });
+
+    stubFetch(replied(recorded));
+    const none = new Budget({ limits: { requests: 1 } });
+    await new OpenAIProvider("openrouter", "m", none).complete(req);
+    expect(none.snapshot()).toMatchObject({ unknown: 1, cost: { used: 0 } });
   });
 });
 

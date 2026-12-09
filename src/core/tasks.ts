@@ -5,7 +5,7 @@ import type { Hooks } from "../hooks/hooks.js";
 import type { Paths } from "../hooks/tools.js";
 import type { Servers } from "../mcp/servers.js";
 import { approveOf, mcpTools } from "../mcp/tools.js";
-import { cost } from "../providers/pricing.js";
+import { charged } from "../providers/pricing.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
 import { Bus, type ErrorEvent } from "./bus.js";
 import type { Owner, PermissionGate } from "./permissions.js";
@@ -376,7 +376,7 @@ export class Tasks {
     let failure: ErrorEvent | undefined;
     bus.on("usage", (u) => {
       t.output += u.usage.output;
-      const c = u.priceKnown === false ? null : cost(u.provider, u.usage);
+      const c = charged(u); // the reply's reported cost when it has one (release 12a plan, step 11, A5)
       if (c === null) t.costUnknown = true;
       else t.cost += c;
       this.opts.bus.emit("usage", { ...u, task: t.id });

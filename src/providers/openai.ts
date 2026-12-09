@@ -1,5 +1,11 @@
 import OpenAI from "openai";
-import type { ChatCompletion, ChatCompletionMessageParam, ChatCompletionTool } from "openai/resources/chat/completions";
+import type {
+  ChatCompletion,
+  ChatCompletionCreateParamsNonStreaming,
+  ChatCompletionMessageParam,
+  ChatCompletionTool,
+} from "openai/resources/chat/completions";
+import type { Budget } from "../core/budget.js";
 import {
   type CompletionRequest,
   connectReason,
@@ -11,6 +17,7 @@ import {
   type Provider,
   type Turn,
 } from "../core/types.js";
+import { Meter } from "./metered.js";
 import { fitted, LIMITS } from "./pictures.js";
 import { openaiWindow } from "./windows.js";
 
@@ -109,6 +116,10 @@ export function fromOpenAI(res: ChatCompletion, kind: string): Turn {
     parts,
     usage: { input: (res.usage?.prompt_tokens ?? 0) - cached, output: res.usage?.completion_tokens ?? 0, cacheRead: cached, cacheWrite: 0 },
   };
+  // OpenRouter reports each reply's cost in dollars as usage.cost, unasked (release 12a plan, step 11; the checks file,
+  // sections 3a and 3b). Not in the SDK's type, so read from the raw usage; zero is a cost too.
+  const reported: unknown = (res.usage as unknown as Record<string, unknown> | undefined)?.cost;
+  if (kind === "openrouter" && typeof reported === "number") turn.cost = reported;
   // Not in the SDK's type, so read from the raw message; null carries nothing to send back.
   const raw = choice.message as unknown as Record<string, unknown>;
   const reasoning = Object.fromEntries(REASONING_FIELDS.flatMap((f) => (raw[f] != null ? [[f, raw[f]]] : [])));
@@ -124,22 +135,30 @@ export function fromOpenAI(res: ChatCompletion, kind: string): Turn {
 export class OpenAIProvider implements Provider {
   readonly id: string;
   #client: OpenAI;
+  #meter?: Meter;
 
+  // With a budget (release 12a plan, step 11, as step 10 did for Anthropic), every attempt the SDK makes for complete()
+  // goes through the request meter: its client sends through the meter's fetch, with the SDK's own retries as
+  // installed. Without one, nothing is counted.
   constructor(
     readonly kind: string,
     readonly model: string,
+    budget?: Budget,
   ) {
     // hasOwn, so inherited names such as "constructor" are not taken for presets.
     const preset = Object.hasOwn(PRESETS, kind) ? PRESETS[kind] : undefined;
     if (!preset) throw new Error(`Unknown OpenAI-format provider "${kind}"`);
     const apiKey = preset.keyEnv ? process.env[preset.keyEnv] : "ollama"; // the SDK needs some key; Ollama ignores it
     if (!apiKey) throw new Error(`Set ${preset.keyEnv} to use ${kind}`);
-    this.#client = new OpenAI({ apiKey, baseURL: preset.baseURL });
+    if (budget) this.#meter = new Meter(budget, `${kind}:${model}`);
+    this.#client = new OpenAI({ apiKey, baseURL: preset.baseURL, ...(this.#meter ? { fetch: this.#meter.fetch } : {}) });
     this.id = `${kind}:${model}`;
   }
 
+  // The request is fitted before the meter's run, as Anthropic's is (release 12a plan, step 10), so only the sending is
+  // inside it.
   async complete(req: CompletionRequest): Promise<Turn> {
-    const { system, messages, tools, signal } = req;
+    const { system, messages, tools } = req;
     const specs: ChatCompletionTool[] = tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.inputSchema } }));
     const body = (prepared: Prepared) => ({
       model: this.model,
@@ -148,6 +167,11 @@ export class OpenAIProvider implements Provider {
     });
     // The constructor took only PRESETS' names, each of which has its limits (a test checks every one).
     const sent = await fitted(req, LIMITS[this.kind as keyof typeof LIMITS], body);
+    const send = (r: CompletionRequest) => this.#send(sent, r.signal);
+    return this.#meter ? this.#meter.run(req, send) : send(req);
+  }
+
+  async #send(sent: ChatCompletionCreateParamsNonStreaming, signal: AbortSignal | undefined): Promise<Turn> {
     try {
       const res = await this.#client.chat.completions.create(sent, { signal });
       return fromOpenAI(res, this.kind);

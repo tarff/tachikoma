@@ -40,9 +40,18 @@ export function ratesFor(provider: string, prompt: number): Rates | undefined {
 }
 
 // Whether the dollar limit can count this `provider:model` (release 12a plan, step 4, A1 and A2): a model in either
-// list, and any Ollama model ($0, local). A ChatGPT-plan model has none, though cost() gives it 0.
+// list, any Ollama model ($0, local), and any OpenRouter model, whose replies report their cost (step 11; the checks
+// file, section 3b). A ChatGPT-plan model has none, though cost() gives it 0.
 export function hasPrice(provider: string): boolean {
-  return provider.startsWith("ollama:") || ratesFor(provider, 0) !== undefined;
+  return provider.startsWith("ollama:") || provider.startsWith("openrouter:") || ratesFor(provider, 0) !== undefined;
+}
+
+// What a request cost in dollars for the status line and the task panel: the cost its reply reported when it has one
+// (OpenRouter's), unknown when that is not a finite figure of zero or more, as the budget counts it (release 12a plan,
+// step 11, A5); else its usage at list prices, unknown where its price is.
+export function charged(u: { provider: string; usage: Usage; priceKnown?: boolean; cost?: number }): number | null {
+  if (u.cost !== undefined) return Number.isFinite(u.cost) && u.cost >= 0 ? u.cost : null;
+  return u.priceKnown === false ? null : cost(u.provider, u.usage);
 }
 
 export function cost(provider: string, u: Usage): number | null {

@@ -63,7 +63,8 @@ export interface Shortening {
   // pictures is sent as the conversation's requests are (Task 12's notes from Task 11's reviews).
   shrunk?: Cache;
   refusedBy?: string;
-  onUsage: (u: { provider: string; usage: Usage; priceKnown?: boolean }) => void; // each summary request's usage, as soon as it ends
+  // each summary request's usage, as soon as it ends; `cost`: the cost the reply reported (release 12a plan, step 11)
+  onUsage: (u: { provider: string; usage: Usage; priceKnown?: boolean; cost?: number }) => void;
 }
 
 // What a summary's requests are made with: a shortening's, or a Summarize choice's, which has no new prompt, window or
@@ -207,7 +208,7 @@ async function ask(s: Asking, part: Message[]): Promise<string | undefined> {
     throw new Problem(errorText(err));
   }
   for (const d of turn.declined ?? []) s.onUsage(d);
-  s.onUsage({ provider: turn.servedBy ?? s.lead.id, usage: turn.usage });
+  s.onUsage({ provider: turn.servedBy ?? s.lead.id, usage: turn.usage, cost: turn.cost });
   if (s.signal?.aborted) throw new Problem(CANCELLED);
   if (turn.cutOff?.kind === "refusal") throw new Problem(turn.cutOff.detail);
   if (turn.cutOff) return undefined;

@@ -13,12 +13,13 @@ export function parseLead(spec: string): { kind: string; model: string } {
   return { kind: spec.slice(0, i), model: spec.slice(i + 1) };
 }
 
-// `budget`, when given, counts the requests of the provider made (release 12a plan, step 10).
+// `budget`, when given, counts the requests of the provider made: an Anthropic one (release 12a plan, step 10) or an
+// OpenAI-format one (step 11). A ChatGPT-plan one is not counted yet (step 12).
 export function createProvider(spec: string, opts: { effort?: Effort; budget?: Budget } = {}): Provider {
   const { kind, model } = parseLead(spec);
   if (kind === "anthropic") return new AnthropicProvider(model, opts.effort, opts.budget);
   // The plan, never an API key: `openai:` is the API key (release 2 design, "Choosing it").
   if (kind === "chatgpt") return new ChatGPTProvider(model, new ChatGPTAuth(new LoginStore(dataDir())));
-  if (Object.hasOwn(PRESETS, kind)) return new OpenAIProvider(kind, model); // `in` would accept "constructor"
+  if (Object.hasOwn(PRESETS, kind)) return new OpenAIProvider(kind, model, opts.budget); // `in` would accept "constructor"
   throw new Error(`Unknown provider "${kind}". Known: anthropic, chatgpt, ${Object.keys(PRESETS).join(", ")}`);
 }
