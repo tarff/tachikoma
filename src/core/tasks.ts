@@ -397,8 +397,16 @@ export class Tasks {
     const placed = await this.#place(signal);
     // Anything #work throws, its place and time report already ended (a controller that fails at the second ask, a
     // SubagentStart hook's error), ends it as failed with the error's message, as any failure does (answers.md item 36).
-    const failed = (err: unknown): Result => ({ state: "failed", text: errorText(err) });
-    const result = placed ? await this.#work(t, provider, fallback, signal, own, takenAway).catch(failed) : null;
+    // Awaited directly, not through .catch: its extra step put a failure's note to the lead before the tool result of the
+    // call that started it (step 18's review).
+    let result: (Result & { hook?: string }) | null = null;
+    if (placed) {
+      try {
+        result = await this.#work(t, provider, fallback, signal, own, takenAway);
+      } catch (err) {
+        result = { state: "failed", text: errorText(err) };
+      }
+    }
     const stopped = this.#stops.get(t.id)!;
     // A hook's stop comes with its own result and its stopReason (#work).
     // The words, said after "was stopped": a stop by stop_task says so (choice 27, the user's, 2026-11-13).

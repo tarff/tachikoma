@@ -318,17 +318,20 @@ export class Hooks {
       this.#shared.async.add(heard);
       void heard.then(() => this.#shared.async.delete(heard));
       const done = run(hook, end ? opts.signal : exiting).then((r) => {
-        add(r);
-        const c = combine(event, [r]);
-        const command = commandOf(hook);
-        const asked = c.stop !== undefined ? [`${command} asked to stop, but an "async" hook cannot stop`]
-          : decides(event, c) ? [`${command} asked to block, but an "async" hook cannot block`] : [];
-        // Its lines may be said after the turn, and a listener that throws then must not become an unhandled rejection,
-        // which would end Tachikoma. A bug before them still surfaces as one (Task 4's re-check).
         try {
-          this.#say(event, lead, [...c.failures, ...asked], []);
-        } catch {}
-        ended();
+          add(r);
+          const c = combine(event, [r]);
+          const command = commandOf(hook);
+          const asked = c.stop !== undefined ? [`${command} asked to stop, but an "async" hook cannot stop`]
+            : decides(event, c) ? [`${command} asked to block, but an "async" hook cannot block`] : [];
+          // Its lines may be said after the turn, and a listener that throws then must not become an unhandled rejection,
+          // which would end Tachikoma. A bug before them still surfaces as one (Task 4's re-check).
+          try {
+            this.#say(event, lead, [...c.failures, ...asked], []);
+          } catch {}
+        } finally {
+          ended(); // after its lines, and even when a bug throws before them (step 18's review)
+        }
       }, (err) => {
         ended();
         // The budget's stop is heard so too (release 12a plan, step 18).

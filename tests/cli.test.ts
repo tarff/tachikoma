@@ -1926,12 +1926,18 @@ setInterval(() => {}, 1000);`,
   // Release 12a plan, step 18: the launch gives its controller to the lead's session and to the hooks. A stand-in
   // speaking Anthropic's API, as the case above, whose replies were served by a model Anthropic's own fallback picked
   // that has no price (A3), so each is a charge not reported, and a run whose only limit is dollars is on the unknown
-  // path after the first. Each reply is streamed in turn; `asked` counts the requests.
-  async function unreported(...replies: ({ text: string } | { tool: string; input: object })[]) {
+  // path after the first. A reply marked `priced` is served by the model asked for, at its list price. Each reply is
+  // streamed in turn; `asked` counts the requests.
+  async function unreported(...replies: (({ text: string } | { tool: string; input: object }) & { priced?: true })[]) {
     const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
-    const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, iterations: [{ type: "fallback_message" }] };
+    const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
     const streamed = (r: (typeof replies)[number]) => [
-      event("message_start", { message: { id: "m", type: "message", role: "assistant", model: "claude-unlisted", content: [], stop_reason: null, usage } }),
+      event("message_start", {
+        message: {
+          id: "m", type: "message", role: "assistant", model: r.priced ? model : "claude-unlisted", content: [], stop_reason: null,
+          usage: r.priced ? usage : { ...usage, iterations: [{ type: "fallback_message" }] },
+        },
+      }),
       ...("text" in r
         ? [
             event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
@@ -1965,8 +1971,8 @@ setInterval(() => {}, 1000);`,
       server.closeAllConnections();
     });
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    const { proj, data } = place();
-    return { proj, asked: () => asked, env: { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url }, lead: `anthropic:${model}` };
+    const { proj, data, dir } = place();
+    return { proj, dir, asked: () => asked, env: { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url }, lead: `anthropic:${model}` };
   }
 
   it("gives the lead's session the controller: with --max-cost alone, a tool call after an unreported charge is not run", async () => {
@@ -1981,6 +1987,62 @@ setInterval(() => {}, 1000);`,
     const hooks = { Stop: [{ hooks: [{ type: "command", command: process.execPath, args: ["-e", `require("fs").writeFileSync(${JSON.stringify(ran)}, "ran")`] }] }] };
     const r = await tachiLater("--lead", s.lead, "--max-cost", "1", "-p", "hi", { ...s.env, ...homeWith(JSON.stringify({ hooks })) });
     expect([r.stdout, existsSync(ran), s.asked()]).toEqual(["done\n", false, 1]);
+  });
+
+  // Step 18's review: Tasks have the controller and the launch registers its stopper. In auto, the judge (the lead's model)
+  // allows the command; after the lead's answer -p waits for the background command, a Node program that starts a Node
+  // child that only sleeps, both writing their process ids. Only that command works then, so the time counts only if
+  // Tasks report it, and only the stopper ends it: both processes gone, and its ending recorded in the saved session,
+  // which -p's own close of a command never writes (choice 29). 1s is the smallest --max-time (parseTime); each wait is
+  // the 500 by 20 ms of the async-hook test above.
+  it("gives Tasks the controller and registers the stopper: when --max-time runs out, a background command's process " +
+    "tree is killed and its ending recorded", async () => {
+    const allow = { text: '{"allow": true}', priced: true } as const;
+    const s = await unreported({ tool: "shell", input: { command: "node parent.js", background: true }, priced: true }, allow, { text: "started", priced: true });
+    writeFileSync(path.join(s.proj, "parent.js"), [
+      `const child = require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });`,
+      `require("fs").writeFileSync("pids", process.pid + " " + child.pid);`,
+      `setTimeout(() => {}, 60000);`,
+    ].join("\n"));
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const pause = () => new Promise((r) => setTimeout(r, 20));
+    const running = tachiLater("--lead", s.lead, "--mode", "auto", "--max-time", "1s", "-p", "hi", s.env);
+    const pidFile = path.join(s.proj, "pids");
+    for (let i = 0; !existsSync(pidFile) || readFileSync(pidFile, "utf8").split(" ").length < 2; i++) {
+      if (i === 500) throw new Error("the command never started its child");
+      await pause();
+    }
+    const pids = readFileSync(pidFile, "utf8").split(" ").map(Number);
+    onTestFinished(async () => {
+      for (const pid of pids) if (alive(pid)) process.kill(pid);
+      for (let i = 0; pids.some(alive) && i < 500; i++) await pause();
+    });
+    await running;
+    for (let i = 0; pids.some(alive) && i < 500; i++) await pause();
+    expect(pids.map(alive)).toEqual([false, false]);
+    const [file] = readdirSync(s.dir).filter((n) => n.endsWith(".jsonl"));
+    const lines = readFileSync(path.join(s.dir, file!), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines.filter((l) => l.t === "command-ended")).toEqual([expect.objectContaining({ id: "t1", state: "stopped" })]);
+  });
+
+  // Step 18's review: the skill tool's commands have the controller. In auto, the judge (the lead's model) decides the
+  // skill's command, and its answer is a charge not reported, so with --max-cost alone the command may not start.
+  it("gives a skill's commands the controller: with --max-cost alone, a command after an unreported charge does not start", async () => {
+    const s = await unreported({ tool: "skill", input: { skill: "look", args: "here" }, priced: true }, { text: '{"allow": true}' });
+    writeFileSync(path.join(s.proj, "mark.js"), `require("fs").writeFileSync("marked", "")`);
+    const home = homeWith("{}");
+    const skills = path.join(home.HOME, ".tachikoma", "skills", "look");
+    mkdirSync(skills, { recursive: true });
+    writeFileSync(path.join(skills, "SKILL.md"), "---\nname: look\ndescription: Looks\n---\nLook $ARGUMENTS: !`node mark.js`\n");
+    await tachiLater("--lead", s.lead, "--mode", "auto", "--max-cost", "1", "-p", "hi", { ...s.env, ...home });
+    expect([existsSync(path.join(s.proj, "marked")), s.asked()]).toEqual([false, 2]);
   });
 
   // Release 9 plan, step 21 (the user's choice Q2 (c)): /rewind after /autocompact, as in the / menu, before /tasks.

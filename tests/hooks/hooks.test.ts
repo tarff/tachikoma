@@ -952,6 +952,24 @@ describe("Hooks and the budget (release 12a plan, step 18)", { timeout: 15_000 }
     await vi.waitFor(() => expect(ended).toBe(true));
     expect(hooks.runs).toHaveLength(2);
   });
+
+  // Step 18's review: an async hook whose ending throws (its run not taken, here) still ends for asyncEnded. At SessionEnd
+  // the fire waits for its async hooks, so the throw reaches the fire's caller and nothing is unhandled.
+  it("waits no longer for an async hook whose ending throws", async () => {
+    const p = await place();
+    const { hooks } = budgeted(p, [p.hook("e", { event: "SessionEnd", async: true })], new Budget());
+    Object.defineProperty(hooks.runs, "push", {
+      value(...runs: Run[]) {
+        if (runs.length) throw new Error("not taken");
+        return 0;
+      },
+    });
+    await expect(hooks.fire("SessionEnd", {})).rejects.toThrow("not taken");
+    let ended = false;
+    void hooks.asyncEnded().then(() => (ended = true));
+    await new Promise((r) => setImmediate(r));
+    expect(ended).toBe(true);
+  });
 });
 
 // Release 11 plan, step 15 (Q10 (iii)(a)): a hook's command may write files, so each one started is told, with its
