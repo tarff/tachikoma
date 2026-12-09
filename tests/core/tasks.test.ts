@@ -1173,9 +1173,15 @@ describe("Tasks and the budget (release 12a plan, step 16)", () => {
     expect(tasks.wakes()).toBe(false);
   });
 
-  // Review fix (answers.md item 35): a controller that fails at the second ask (not a refusal) lets its error out of
-  // `done`, and the place is freed for the next subagent.
-  it("lets an error other than a refusal out of the second ask, freeing the place", async () => {
+  // Review fixes (answers.md items 35 and 36): a controller that fails at the second ask (not a refusal), as a clock
+  // that cannot be read does, ends the subagent as failed with the error's message, as any failure does: it leaves the
+  // list of those running, frees its place for the next, and leaves no rejection unhandled though no one waits for it.
+  it("ends a subagent as failed with the error's message when the second ask fails otherwise than by a refusal, " +
+    "freeing the place and leaving nothing unhandled", async () => {
+    const unhandled: unknown[] = [];
+    const heard = (reason: unknown) => void unhandled.push(reason);
+    process.on("unhandledRejection", heard);
+    onTestFinished(() => void process.off("unhandledRejection", heard));
     const budget = new Budget();
     const admit = budget.admit.bind(budget);
     let asks = 0;
@@ -1185,13 +1191,30 @@ describe("Tasks and the budget (release 12a plan, step 16)", () => {
     };
     const worker = new Held();
     const { tasks } = await setup(worker, { budget, max: 1 });
-    await expect(tasks.start("a", { background: true }).done).rejects.toThrow("the clock could not be read");
-    expect(worker.asked).toHaveLength(0);
+    const failed = tasks.start("a", { background: true }); // its `done` waited for by no one
+    await settle();
+    expect([failed.state, failed.answer, worker.asked.length]).toEqual(["failed", "the clock could not be read", 0]);
+    expect([tasks.running, tasks.takingPart()]).toEqual([0, []]);
+    expect(unhandled).toEqual([]);
+    expect(tasks.take()).toEqual(["Background task t1 (a) failed: the clock could not be read"]);
     const next = tasks.start("b", { background: true });
     await settle();
     expect([next.state, worker.asked.length]).toEqual(["running", 1]);
     worker.answer("x");
     expect(await next.done).toEqual({ state: "done", text: "x" });
+    expect(await failed.done).toEqual({ state: "failed", text: "the clock could not be read" });
+  });
+
+  // The same catch (answers.md item 36) takes a SubagentStart hook's own error, which before 12a rejected `done` too.
+  it("ends a subagent as failed with the error's message when its SubagentStart hooks throw", async () => {
+    const worker = new Held();
+    const bus = new Bus();
+    const ctx = await tempContext();
+    const hooks = { for: () => ({ fire: async () => Promise.reject(new Error("the hooks broke")) }) } as unknown as Hooks;
+    const tasks = new Tasks({ bus, max: 1, worker: () => worker, system: "sub", tools: [], ctx, hooks });
+    const t = tasks.start("a", { background: true });
+    expect(await t.done).toEqual({ state: "failed", text: "the hooks broke" });
+    expect([t.state, tasks.running, worker.asked.length]).toEqual(["failed", 0, 0]);
   });
 
   it("leaves a waking entry for a background subagent whose own request a soft block refused, failed with W31", async () => {

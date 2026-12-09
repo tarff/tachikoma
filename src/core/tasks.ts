@@ -369,7 +369,10 @@ export class Tasks {
     const file = (l: Transcript) => path.join(pathsOf(l.file).subagents, `${t.id}.jsonl`);
     const own = lead && !lead.failed ? new Transcript(file(lead), pathsOf(file(lead)).pictures, { inherits: true }) : undefined;
     const placed = await this.#place(signal);
-    const result = placed ? await this.#work(t, provider, fallback, signal, own, takenAway) : null;
+    // Anything #work throws, its place and time report already ended (a controller that fails at the second ask, a
+    // SubagentStart hook's error), ends it as failed with the error's message, as any failure does (answers.md item 36).
+    const failed = (err: unknown): Result => ({ state: "failed", text: errorText(err) });
+    const result = placed ? await this.#work(t, provider, fallback, signal, own, takenAway).catch(failed) : null;
     const stopped = this.#stops.get(t.id)!;
     // A hook's stop comes with its own result and its stopReason (#work).
     // The words, said after "was stopped": a stop by stop_task says so (choice 27, the user's, 2026-11-13).
