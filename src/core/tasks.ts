@@ -8,7 +8,7 @@ import { approveOf, mcpTools } from "../mcp/tools.js";
 import { charged } from "../providers/pricing.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
-import { backgroundStopped, subagentNotStarted, subagentStopped } from "./budgetText.js";
+import { backgroundKillFailed, backgroundStopped, subagentNotStarted, subagentStopped } from "./budgetText.js";
 import { Bus, type ErrorEvent } from "./bus.js";
 import type { Owner, PermissionGate } from "./permissions.js";
 import { type Ended, Session, truncate } from "./session.js";
@@ -286,7 +286,9 @@ export class Tasks {
   // true (background commands plan, choice 29, the user's). Subagents stop as stop() stops them (release 8a).
   close(): void {
     for (const t of this.all) {
-      if (t.kind !== "command" || t.state !== "running") continue;
+      // The budget's stop still waiting for its box kill: its record, W32, comes when the kill settles (answers.md item
+      // 38). A user's or stop_task's ends here, unrecorded, as choice 29 has it.
+      if (t.kind !== "command" || t.state !== "running" || t.stopping === "budget") continue;
       t.run.stop();
       this.#ended(t, "stopped");
     }
@@ -297,14 +299,13 @@ export class Tasks {
   // stops as stop() stops it, and ends as failed with W31 (W31b while it waited for a place); every command running
   // stops as stop() stops it, and is recorded with W32, in the box once its kill has run there. No entry of theirs starts
   // a turn. Resolves once each one it stopped has really ended. One still ending after an earlier stop keeps that stop's
-  // words, as in stop().
+  // words, as in stop(); a command among them is waited for too (answers.md item 38).
   budgetStop(reason: Reason): Promise<void> {
     const ending: Promise<unknown>[] = [];
     for (const t of this.all) {
       if (t.state !== "running" && t.state !== "waiting") continue;
       if (t.kind === "command") {
-        if (t.stopping) continue;
-        this.#budgetStop(t, reason);
+        if (!t.stopping) this.#budgetStop(t, reason);
         ending.push(t.done);
         continue;
       }
@@ -558,10 +559,14 @@ export class Tasks {
   // Choice 23. The error is cut as a command is, so the head stays short and the output has room (As built, Task 1). A
   // box stop whose kill failed ends so too, and the model is told once (choice 7): a user's or stop_task's entry starts no
   // turn, as its stop's would not, and stop_task's reply, when it came, takes it (told); the -p limit's wakes the lead,
-  // saying it failed at the limit (user choices 36 and 39, PR #18 review and its second review).
+  // saying it failed at the limit (user choices 36 and 39, PR #18 review and its second review). The budget's names its
+  // limit in W32b, starting no turn (answers.md item 38).
   #failed(t: CommandTask, err: unknown): void {
     if (t.state !== "running") return;
     t.error = headCommand(errorText(err));
+    if (t.stopping === "budget") {
+      return this.#ended(t, "failed", { text: backgroundKillFailed(t.id, headCommand(t.command), t.ranOut!, t.error), wake: false });
+    }
     const head = `Background command ${t.id} (${headCommand(t.command)}) failed${t.stopping === "limit" ? " at its background time limit" : ""}: ${t.error}`;
     this.#ended(t, "failed", { text: () => deliver(head, t.run.log, t.id), wake: !t.stopping || t.stopping === "limit" });
   }

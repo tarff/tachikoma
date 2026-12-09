@@ -1320,15 +1320,61 @@ describe("Tasks and the budget (release 12a plan, step 16)", () => {
 // Release 12a plan, step 17 (answers.md item 35): the budget's stop takes background commands too, and each background
 // command counts as work.
 describe("Tasks, commands and the budget (release 12a plan, step 17)", () => {
-  // A command whose stop only starts its kill (`box`, as in the sandbox) or ends it at once; `end` settles its run.
+  // A command whose stop only starts its kill (`box`, as in the sandbox) or ends it at once; `kill` settles its run as a
+  // kill, and `fail` rejects it, as a box kill that failed does.
   function command(box: boolean) {
     let end!: (r: ExecResult) => void;
-    const done = new Promise<ExecResult>((r) => (end = r));
+    let reject!: (err: Error) => void;
+    const done = new Promise<ExecResult>((r, j) => ((end = r), (reject = j)));
     const kill = () => end({ code: null, signal: "SIGKILL", stdout: "", stderr: "" });
     const stop = vi.fn(box ? () => {} : kill);
     const run: Running = { log: new CommandLog(), done, stop, ...(box ? { stopsLater: true as const } : {}) };
-    return { run, stop, kill };
+    return { run, stop, kill, fail: (err: Error) => reject(err) };
   }
+
+  // Review fixes (answers.md item 38).
+  it("keeps W32 for a box command the budget stopped when the tasks are closed before its kill has settled, starting no " +
+    "turn", async () => {
+    const { tasks } = await setup(new Held());
+    const box = command(true);
+    const t = tasks.adopt(box.run, { command: "npm run dev" });
+    const stopping = tasks.budgetStop("cost");
+    tasks.close();
+    box.kill();
+    await stopping;
+    expect([t.state, t.stoppedBy, firstLine(t), tasks.wakes()]).toEqual([
+      "stopped", "budget", "Background command t1 (npm run dev) was stopped: the cost limit ran out.", false,
+    ]);
+    expect(tasks.take()).toEqual(["Background command t1 (npm run dev) was stopped: the cost limit ran out."]);
+  });
+
+  it("waits at the budget's stop for a box command whose earlier stop's kill is still on its way, keeping that stop's " +
+    "words", async () => {
+    const { tasks } = await setup(new Held());
+    const box = command(true);
+    const t = tasks.adopt(box.run, { command: "npm run dev" });
+    tasks.stop("t1");
+    let resolved = false;
+    const stopping = tasks.budgetStop("cost").then(() => (resolved = true));
+    await settle();
+    expect([resolved, t.state, box.stop.mock.calls.length]).toEqual([false, "running", 1]);
+    box.kill();
+    await stopping;
+    expect([t.state, firstLine(t), tasks.wakes()]).toEqual(["stopped", "t1 was stopped by the user.", false]);
+    expect(tasks.take()).toEqual(["Background command t1 (npm run dev) was stopped by the user."]);
+  });
+
+  it("records W32b for a box command the budget stopped whose kill failed, starting no turn, its wait resolving", async () => {
+    const { tasks } = await setup(new Held());
+    const box = command(true);
+    const t = tasks.adopt(box.run, { command: "npm run dev" });
+    const stopping = tasks.budgetStop("cost");
+    box.fail(new Error("Docker could not be reached"));
+    await stopping;
+    const w32b = "Background command t1 (npm run dev) was stopped: the cost limit ran out. Its kill failed: Docker could not be reached.";
+    expect([t.state, firstLine(t), tasks.wakes()]).toEqual(["failed", w32b, false]);
+    expect(tasks.take()).toEqual([w32b]);
+  });
 
   it("stops a running subagent and running commands at the budget's stop, the subagent with W31 and each command with " +
     "W32, starting no turn, its wait resolving only once all have ended, a box's kill included", async () => {

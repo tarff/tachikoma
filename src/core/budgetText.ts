@@ -179,6 +179,9 @@ export const subagentStopped = (id: string, reason: Reason) => `${id} was stoppe
 export const subagentNotStarted = (id: string, reason: Reason) => `${id} was not started: ${reasonText(reason)}.`;
 export const backgroundStopped = (id: string, head: string, reason: Reason) =>
   `Background command ${id} (${head}) was stopped: ${reasonText(reason)}.`;
+// W32b: one the budget stopped whose kill failed (approved by the user, answers.md item 38).
+export const backgroundKillFailed = (id: string, head: string, reason: Reason, error: string) =>
+  `${backgroundStopped(id, head, reason)} Its kill failed: ${error}.`;
 export const judgeNotAsked = (reason: Reason) => `the judge could not be asked: ${reasonText(reason)}`;
 
 // W34: --help's lines, after the --no-memory line.

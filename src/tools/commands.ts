@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { backgroundStopped } from "../core/budgetText.js";
+import { backgroundKillFailed, backgroundStopped } from "../core/budgetText.js";
 import type { CommandTask, Tasks } from "../core/tasks.js";
 import type { ExecResult, Running } from "../exec/executor.js";
 import { deliver, headCommand } from "../exec/log.js";
@@ -170,11 +170,12 @@ export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolea
 // shell_output's first line, by the command's state ("Lines this plan adds"). A failed run's line follows choice 23's
 // ending line (background commands plan, Task 6); a stop names who stopped it (choice 28, the user's). /tasks t4's record
 // says an ended command's end in it too (choice 31, the user's). The budget's stop is said in W32, the record the plan
-// gives it (release 12a plan, steps 17 and 20).
+// gives it (release 12a plan, steps 17 and 20), and W32b when its kill failed (answers.md item 38).
 export function firstLine(t: CommandTask): string {
   if (t.state === "running") return `${t.id} is still running.`;
   if (t.stoppedBy === "limit") return `${t.id} was stopped after reaching its background time limit.`;
   if (t.stoppedBy === "budget") return backgroundStopped(t.id, headCommand(t.command), t.ranOut!);
+  if (t.stopping === "budget" && t.error !== undefined) return backgroundKillFailed(t.id, headCommand(t.command), t.ranOut!, t.error);
   if (t.stoppedBy) return `${t.id} was stopped by ${t.stoppedBy === "user" ? "the user" : "stop_task"}.`;
   if (t.error !== undefined) return `${t.id} failed: ${t.error}`;
   return t.code !== null ? `${t.id} ended with exit code ${t.code}.` : `${t.id} was killed by ${t.signal}.`;
