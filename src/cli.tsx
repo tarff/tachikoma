@@ -60,8 +60,8 @@ import {
   waitForBackground,
   WindowSessions,
 } from "./clilib.js";
-import { Budget, UNITS_PER_DOLLAR } from "./core/budget.js";
-import { HELP_FLAGS, noPriceAtLaunch, stopFault } from "./core/budgetText.js";
+import { Budget, type Reason, UNITS_PER_DOLLAR } from "./core/budget.js";
+import { budgetLines, HELP_FLAGS, limitLine, noPriceAtLaunch, stopFault } from "./core/budgetText.js";
 import { Bus } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
@@ -1132,11 +1132,20 @@ if (parsed.print !== undefined) {
     const harmless = ["tool", "fallback", "judge", "saving", "hook", "mcp", "memory", "search"];
     if (!harmless.includes(e.kind) && !(e.kind === "shortening" && e.sent)) failed = true;
   });
+  // The first limit that stopped or refused the run's work (release 12a plan, step 19): its line (W5 to W8) said once
+  // on stderr, with --json too (A8), the totals (W9) at the run's end, and exit code 3 (A7).
+  let limited: Reason | undefined;
+  budget.onHit((reason) => {
+    if (limited !== undefined) return;
+    limited = reason;
+    console.error(limitLine(reason, budget.snapshot(), budget.counts, true));
+  });
   if (parsed.json) {
     // A hook's grey lines too, each a line of its own (release 8b plan, Task 8; the user's choice, 2026-11-09), and the MCP
     // ones (release 8c plan, choice 26).
     // The window's grey notes too, a skill's lines among them (release 10 plan, step 18).
-    for (const event of ["message", "usage", "error", "lead", "hook-note", "mcp-note", "note"] as const) {
+    // A limit's hit too, in the plan's section 3.10 form (release 12a plan, step 19).
+    for (const event of ["message", "usage", "error", "lead", "hook-note", "mcp-note", "note", "limit"] as const) {
       bus.on(event, (data: unknown) => console.log(jsonLine(event, data)));
     }
   } else {
@@ -1219,16 +1228,20 @@ if (parsed.print !== undefined) {
   printAnswer(before);
   // Then the wait while background commands run, a turn for each ending, unless the first turn ended the run; either way
   // what is left stops as the window's close stops it (background commands design, "With -p"; plan, choices 25 and 29).
-  // The waiting line only on a terminal, grey as the launch's lines.
+  // The waiting line only on a terminal, grey as the launch's lines. A limit changes the wait (release 12a plan, step
+  // 19): at a hard stop the budget's stop of the tasks is waited for before they are closed; at a soft block no turn
+  // starts once something was refused, and the commands running end by themselves.
   const waitingLine = process.stderr.isTTY ? { waitingLine: (line: string) => console.error(gray(line)) } : {};
-  const ended = await waitForBackground(first, session, tasks, stop.signal, { bus, failed: () => failed, answer: printAnswer, ...waitingLine });
+  const ended = await waitForBackground(first, session, tasks, stop.signal, {
+    bus, failed: () => failed, answer: printAnswer, ...waitingLine, budget, budgetStopped: () => budgetStopped,
+  });
   // Then memory closes (8d plan, step 27; Q16): the lesson requests still running are waited for, each storing its
   // lesson; then the saver's last chance; then the hub is left. The first Ctrl-C ends the wait and cancels them, and
   // the run is a stopped one; a second quits, as ever.
   if (saveLast) await memory.close({ lessons: "wait", save: saveLast, signal: stop.signal });
   // Read now: a Ctrl-C during SessionEnd or copy mode's step below comes after the run's work, so it does not mark the run
   // stopped (Task 10's code review).
-  const aborted = stop.signal.aborted;
+  let aborted = stop.signal.aborted;
   // The run's session ends here, after its answer, however its turn ended, a stop by Ctrl-C too (release 8b plan, Task 10).
   // Then the MCP servers stop, after SessionEnd, whose mcp_tool hooks call them (release 8c plan, Task 8's code review).
   await session.end("other");
@@ -1260,10 +1273,20 @@ if (parsed.print !== undefined) {
     }
     console.error(line ?? keptForReview(sessionId));
   }
+  // At a soft block (a limit stopped the run with no hard stop in force), the async hooks running now are running work
+  // too: they are waited for until they end by themselves, by their own time limit, or until Ctrl-C (release 12a plan,
+  // step 19). A Ctrl-C that ends this wait stopped running work, so the run is a stopped one (A7).
+  if (limited !== undefined && !budget.signal.aborted && !stop.signal.aborted) {
+    const ctrlC = new Promise((resolve) => stop.signal.addEventListener("abort", resolve, { once: true }));
+    await Promise.race([hooks.asyncEnded(), ctrlC]);
+    aborted ||= stop.signal.aborted;
+  }
   // The run's work is done, so an async hook still running is killed, or it would keep the run going up to its limit
   // (the user's choice, 2026-11-10; final review).
   hooks.stopAsync();
-  process.exitCode = headlessExit({ aborted, failed: failed || ended !== undefined, declined });
+  if (limited !== undefined) for (const line of budgetLines(budget.snapshot(), budget.counts)) console.error(line);
+  const limitedRun = limited !== undefined;
+  process.exitCode = headlessExit({ aborted, limited: limitedRun, failed: failed || ended !== undefined, declined });
 } else {
   // Ctrl-C reaches the interface as a key, as raw mode is on, so a SIGINT here came from outside (`kill -INT`), or from
   // Ctrl-C typed while the editor has the terminal, with raw mode off: that one is ignored, as Git ignores it, and the

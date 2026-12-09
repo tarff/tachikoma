@@ -5,7 +5,7 @@ import { constants } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { privateDir } from "./auth/private.js";
-import type { LimitKind } from "./core/budget.js";
+import type { Budget, LimitKind } from "./core/budget.js";
 import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts } from "./core/budgetText.js";
 import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
@@ -88,9 +88,11 @@ export function headlessDeclined(summary: string, owner?: string, warnings: stri
 }
 
 // Stopped wins: an aborted request reports no error, and the shell reads 128 + n as "stopped by signal n".
+// Then a spending limit that stopped the run before it finished, 3 (release 12a plan, step 19; A7).
 // A declined action fails the run, or a script would take a run that did nothing for success.
-export function headlessExit(run: { aborted: boolean; failed: boolean; declined: boolean }): number {
+export function headlessExit(run: { aborted: boolean; limited?: boolean; failed: boolean; declined: boolean }): number {
   if (run.aborted) return 128 + constants.signals.SIGINT;
+  if (run.limited) return 3;
   return run.failed || run.declined ? 1 : 0;
 }
 
@@ -325,15 +327,30 @@ const WAITING_LINE_MS = 5_000;
 // left stops as the window's close stops it, unrecorded, so a resume says it was not running (choice 29, the user's); its
 // time limit's timer goes with it, so nothing holds the process open. `waitingLine` is given only when stderr is a
 // terminal: the line is said once, after 5 s of waiting.
+// With a spending limit (release 12a plan, step 19), `budget` the launch's controller: at a hard stop (time or money
+// run out, its signal aborted) the wait ends, and `budgetStopped`, the budget's stop of the tasks, is waited for before
+// they are closed, so a kill in the box is not raced and its record stands. At a soft block, once something the run
+// needed was refused (a turn's limit ending, the first's included, or a turn for an ending the budget would refuse,
+// which is not started and is reported as a refusal of the run's own work, A9), no turn starts: the commands still
+// running are waited for until they end by themselves, their endings starting none, and the limit's ending returned.
 export async function waitForBackground(
   first: Ended | void,
   session: Session,
   tasks: Tasks,
   signal: AbortSignal,
-  opts: { bus: Bus; failed: () => boolean; answer: (before: Message | undefined) => void; waitingLine?: (line: string) => void },
+  opts: {
+    bus: Bus;
+    failed: () => boolean;
+    answer: (before: Message | undefined) => void;
+    waitingLine?: (line: string) => void;
+    budget?: Budget;
+    budgetStopped?: () => Promise<void> | undefined;
+  },
 ): Promise<Ended | void> {
   const running = () => tasks.all.filter((t): t is CommandTask => t.kind === "command" && t.state === "running");
-  const { waitingLine } = opts;
+  const { waitingLine, budget } = opts;
+  const hardStop = () => budget?.signal.aborted === true;
+  let limit = first && "limit" in first ? first : undefined;
   let said = false;
   // Until the list changes or Ctrl-C, the waiting line's timer and both listeners gone either way.
   const change = () =>
@@ -353,19 +370,29 @@ export async function waitForBackground(
       signal.addEventListener("abort", done);
     });
   try {
-    if (first) return first;
-    while (!signal.aborted && !opts.failed() && (tasks.wakes() || running().length)) {
-      if (!tasks.wakes()) {
+    if (first && !limit) return first;
+    while (!signal.aborted && !opts.failed() && !hardStop() && (running().length || (!limit && tasks.wakes()))) {
+      if (limit || !tasks.wakes()) {
         await change();
+        continue;
+      }
+      const refused = budget?.turnRefusal();
+      if (refused !== undefined) {
+        budget!.userRefused(refused);
+        limit = { limit: refused, unsent: true };
         continue;
       }
       const before = session.messages.at(-1);
       // Endings that came together, or during the turn, still get a turn each (user choice 37, PR #18 review).
       const ended = await tasks.oneEnding(() => session.send("", signal));
       opts.answer(before);
-      if (ended) return ended;
+      if (ended && "limit" in ended) limit = ended;
+      else if (ended) return ended;
     }
+    return limit;
   } finally {
+    // A failure of the budget's stop is the fault reporter's to say (W44); the close comes all the same.
+    await opts.budgetStopped?.()?.catch(() => {});
     tasks.close();
   }
 }

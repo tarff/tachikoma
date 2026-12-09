@@ -5,7 +5,7 @@ import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
 import { privateDir } from "../src/auth/private.js";
-import { UNITS_PER_DOLLAR } from "../src/core/budget.js";
+import { Budget, UNITS_PER_DOLLAR } from "../src/core/budget.js";
 import { Bus } from "../src/core/bus.js";
 import { Checkpoints } from "../src/core/checkpoints.js";
 import { projectFile } from "../src/core/datadir.js";
@@ -460,6 +460,13 @@ describe("headlessExit", () => {
   it("is 128 + SIGINT when stopped, whatever else happened", () => {
     expect(headlessExit({ aborted: true, failed: true, declined: true })).toBe(128 + constants.signals.SIGINT);
   });
+
+  // Release 12a plan, step 19 (A7): Ctrl-C first, then a spending limit, then a failure or a decline.
+  it("is 3 when a spending limit stopped the run, over a failure or a decline, and Ctrl-C still wins", () => {
+    expect(headlessExit({ ...run, limited: true })).toBe(3);
+    expect(headlessExit({ aborted: false, limited: true, failed: true, declined: true })).toBe(3);
+    expect(headlessExit({ aborted: true, limited: true, failed: true, declined: true })).toBe(128 + constants.signals.SIGINT);
+  });
 });
 
 // Background commands plan, Task 11 (design, "With -p", "How the wait ends"; choices 8, 21, 22, 25 and 29): after -p's
@@ -471,9 +478,12 @@ describe("waitForBackground", () => {
   const ok = (stdout: string): ExecResult => ({ code: 0, signal: null, stdout, stderr: "" });
   const limits = { started: HEADLESS_LIMIT, moved: HEADLESS_LIMIT, most: MOST_TIMEOUT };
 
+  // `budget`: the launch's controller, given to the session and the tasks, each of the lead's requests taken from it as
+  // the request meter takes it (release 12a plan, step 19); `box`: each command's stop only starts its kill, as in the
+  // sandbox, the test ending it.
   async function setup(
     turns: (Turn | Error)[],
-    more: { limits?: boolean; stopWhen?: (root: string) => string; commandEnded?: () => void } = {},
+    more: { limits?: boolean; stopWhen?: (root: string) => string; commandEnded?: () => void; budget?: Budget; box?: boolean } = {},
   ) {
     const ctx = await tempContext();
     const runs: { command: string; log: CommandLog; end: (r: ExecResult) => void; stopped: boolean }[] = [];
@@ -484,6 +494,7 @@ describe("waitForBackground", () => {
         const run = standInRun(new Promise((resolve) => (end = resolve)));
         const entry = { command, log: run.log, end, stopped: false };
         runs.push(entry);
+        if (more.box) return { ...run, stopsLater: true, stop: () => void (entry.stopped = true) };
         return { ...run, stop: () => ((entry.stopped = true), run.stop()) };
       },
     };
@@ -503,13 +514,17 @@ describe("waitForBackground", () => {
       hooks.hooks = new Hooks({ hooks: [hook], off: false, leftOut: [] }, { ...where, lead: () => "fake:lead" }, bus);
     }
     const lead = new FakeProvider("lead", turns);
+    const { budget } = more;
+    const metered: Provider = budget ? { id: lead.id, complete: async (req) => (budget.takeRequest(), lead.complete(req)) } : lead;
     const tasks = new Tasks({
       bus, max: 8, worker: () => new FakeProvider("w", []), system: "sub", tools: [], ctx: { ...ctx, executor }, ...(more.limits ? { limits } : {}),
-      ...(more.commandEnded && { commandEnded: more.commandEnded }),
+      ...(more.commandEnded && { commandEnded: more.commandEnded }), ...(budget && { budget }),
     });
     onTestFinished(() => tasks.close());
     const tools = shellTools(tasks, { shell: "PowerShell", headless: true });
-    const session = new Session({ lead, tools, system: "s", ctx: { ...ctx, executor }, bus, inbox: () => tasks.take(), tasks, ...hooks });
+    const session = new Session({
+      lead: metered, tools, system: "s", ctx: { ...ctx, executor }, bus, inbox: () => tasks.take(), tasks, ...hooks, ...(budget && { budget }),
+    });
     const answers: string[] = [];
     const answer = (before: Message | undefined) => {
       const text = turnAnswer(before, session.messages);
@@ -522,9 +537,18 @@ describe("waitForBackground", () => {
       answer(before);
       return ended;
     };
-    const wait = (ended: Ended | void, signal: AbortSignal, waitingLine?: (line: string) => void) =>
-      waitForBackground(ended, session, tasks, signal, { bus, failed: () => failed, answer, ...(waitingLine ? { waitingLine } : {}) });
-    const exit = (signal: AbortSignal, ended: unknown) => headlessExit({ aborted: signal.aborted, failed: failed || ended !== undefined, declined: false });
+    const wait = (
+      ended: Ended | void,
+      signal: AbortSignal,
+      waitingLine?: (line: string) => void,
+      budgetStopped?: () => Promise<void> | undefined,
+    ) =>
+      waitForBackground(ended, session, tasks, signal, {
+        bus, failed: () => failed, answer, ...(waitingLine ? { waitingLine } : {}), ...(budget && { budget }),
+        ...(budgetStopped && { budgetStopped }),
+      });
+    const exit = (signal: AbortSignal, ended: unknown, limited = false) =>
+      headlessExit({ aborted: signal.aborted, limited, failed: failed || ended !== undefined, declined: false });
     const sent = (n: number) => JSON.stringify(lead.seen[n]!.at(-1));
     return { ctx, runs, tasks, lead, bus, answers, first, wait, exit, sent };
   }
@@ -753,6 +777,110 @@ describe("waitForBackground", () => {
     expect(s.lead.seen).toHaveLength(3); // the stopped turn's own request, and none after it
     expect(s.answers).not.toContain("never asked");
     expect(s.exit(stop.signal, undefined)).toBe(128 + constants.signals.SIGINT);
+  });
+
+  // Release 12a plan, step 19: at a soft block (the requests used up), once something the run needed was refused, the
+  // commands already running end by themselves and are waited for, and their endings start no turn.
+  it("at a soft block after the first turn's limit ending, waits for a running command to end by itself, stopping " +
+    "nothing and starting no turn", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const hits: string[] = [];
+    budget.onHit((r) => void hits.push(r));
+    const s = await setup([started("c1", "npm run dev"), reply("never asked")], { budget });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    expect(first).toEqual({ limit: "requests" });
+    let resolved = false;
+    const waited = s.wait(first, stop.signal).then((e) => ((resolved = true), e));
+    await new Promise((r) => setTimeout(r, 50));
+    expect([resolved, s.runs[0]!.stopped, s.tasks.get("t1")!.state]).toEqual([false, false, "running"]);
+    s.runs[0]!.end(ok("done\n"));
+    expect(await waited).toEqual({ limit: "requests" });
+    expect([s.runs[0]!.stopped, s.tasks.get("t1")!.state, s.lead.seen.length, hits]).toEqual([false, "done", 1, ["requests"]]);
+    expect(s.exit(stop.signal, first, true)).toBe(3);
+  });
+
+  it("at a soft block reached by the first answer, starts no turn for an ending, says the limit once, and waits for " +
+    "the other command to end by itself", async () => {
+    const budget = new Budget({ limits: { requests: 2 } });
+    const hits: string[] = [];
+    budget.onHit((r) => void hits.push(r));
+    const s = await setup([both("node a.js", "npm run dev"), reply("Started both."), reply("never asked")], { budget });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    expect(first).toBeUndefined();
+    let resolved = false;
+    const waited = s.wait(first, stop.signal).then((e) => ((resolved = true), e));
+    s.runs[0]!.end(ok(""));
+    await vi.waitFor(() => expect(hits).toEqual(["requests"]));
+    expect([resolved, s.runs[1]!.stopped, s.tasks.get("t2")!.state]).toEqual([false, false, "running"]);
+    s.runs[1]!.end(ok(""));
+    expect(await waited).toEqual({ limit: "requests", unsent: true });
+    expect([s.runs[1]!.stopped, s.lead.seen.length, s.answers, hits]).toEqual([false, 2, ["Started both."], ["requests"]]);
+  });
+
+  it("at a soft block reached in a later turn, waits for the other command to end by itself, starting no turn", async () => {
+    const budget = new Budget({ limits: { requests: 3 } });
+    const s = await setup(
+      [both("node a.js", "npm run dev"), reply("Started both."), callTool("c3", "shell_output", { id: "t9" }), reply("never asked")],
+      { budget },
+    );
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    let resolved = false;
+    const waited = s.wait(first, stop.signal).then((e) => ((resolved = true), e));
+    s.runs[0]!.end(ok(""));
+    await vi.waitFor(() => expect(budget.snapshot().blocked).toBe("requests"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect([resolved, s.runs[1]!.stopped, s.tasks.get("t2")!.state, s.lead.seen.length]).toEqual([false, false, "running", 3]);
+    s.runs[1]!.end(ok(""));
+    expect(await waited).toEqual({ limit: "requests" });
+    expect([s.runs[1]!.stopped, s.lead.seen.length]).toEqual([false, 3]);
+  });
+
+  // At a hard stop the wait ends, and the budget's stop of the tasks is waited for before they are closed, so a kill in
+  // the box finishes and its record (W32) stands.
+  it.each([
+    ["during the first turn", true],
+    ["during the wait", false],
+  ])("at a hard stop %s, waits for the budget's stop of a command in the box before the tasks are closed", async (_, inTurn) => {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const s = await setup([started("c1", "npm run dev"), reply("Started it."), reply("never asked")], { budget, box: true });
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = s.tasks.budgetStop(budget.snapshot().blocked!)));
+    // In the turn: the money runs out once the call's result is in, before the turn's next request.
+    const results = (m: Message) => m.role === "user" && m.parts.some((p) => p.type === "tool_result");
+    if (inTurn) s.bus.on("message", (m) => void (results(m) && budget.settle({ units: 100 })));
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    expect(first).toEqual(inTurn ? { limit: "cost" } : undefined);
+    const close = vi.spyOn(s.tasks, "close");
+    let resolved = false;
+    const waited = s.wait(first, stop.signal, undefined, () => stopping).then((e) => ((resolved = true), e));
+    if (!inTurn) budget.settle({ units: 100 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect([resolved, close.mock.calls.length, s.runs[0]!.stopped, s.tasks.get("t1")!.state]).toEqual([false, 0, true, "running"]);
+    s.runs[0]!.end({ code: null, signal: "SIGKILL", stdout: "", stderr: "" });
+    expect(await waited).toEqual(inTurn ? { limit: "cost" } : undefined);
+    const t1 = s.tasks.get("t1")!;
+    expect([close.mock.calls.length, t1.state, t1.kind === "command" && t1.stoppedBy, s.lead.seen.length, s.tasks.wakes()]).toEqual([
+      1, "stopped", "budget", inTurn ? 1 : 2, false,
+    ]);
+  });
+
+  it("at a hard stop already in force, starts no turn for an ending waiting, saying the limit no more", async () => {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits: string[] = [];
+    budget.onHit((r) => void hits.push(r));
+    const s = await setup([started("c1", "node build.js"), reply("Started it."), reply("never asked")], { budget });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    s.runs[0]!.end(ok("done\n"));
+    await s.tasks.get("t1")!.done;
+    budget.settle({ units: 100 });
+    expect([s.tasks.wakes(), hits]).toEqual([true, ["cost"]]);
+    expect(await s.wait(first, stop.signal)).toBeUndefined();
+    expect([s.lead.seen.length, hits]).toEqual([2, ["cost"]]);
   });
 });
 

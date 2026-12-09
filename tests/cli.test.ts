@@ -1927,11 +1927,13 @@ setInterval(() => {}, 1000);`,
   // speaking Anthropic's API, as the case above, whose replies were served by a model Anthropic's own fallback picked
   // that has no price (A3), so each is a charge not reported, and a run whose only limit is dollars is on the unknown
   // path after the first. A reply marked `priced` is served by the model asked for, at its list price. Each reply is
-  // streamed in turn; `asked` counts the requests.
-  async function unreported(...replies: (({ text: string } | { tool: string; input: object }) & { priced?: true })[]) {
+  // streamed in turn; `asked` counts the requests. A `status` answers with that error status and body instead, and
+  // `hold` answers nothing (step 19).
+  type Streamed = ({ text: string } | { tool: string; input: object }) & { priced?: true };
+  async function unreported(...replies: (Streamed | { status: number; body: object } | { hold: true })[]) {
     const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
     const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
-    const streamed = (r: (typeof replies)[number]) => [
+    const streamed = (r: Streamed) => [
       event("message_start", {
         message: {
           id: "m", type: "message", role: "assistant", model: r.priced ? model : "claude-unlisted", content: [], stop_reason: null,
@@ -1962,6 +1964,8 @@ setInterval(() => {}, 1000);`,
         if (at.startsWith("/v1/messages/count_tokens")) return json({ input_tokens: 10 });
         const next = replies[asked++];
         if (!next) return res.writeHead(500).end();
+        if ("hold" in next) return;
+        if ("status" in next) return void res.writeHead(next.status, { "content-type": "application/json" }).end(JSON.stringify(next.body));
         res.writeHead(200, { "content-type": "text/event-stream" }).end(streamed(next));
       });
     });
@@ -2043,6 +2047,175 @@ setInterval(() => {}, 1000);`,
     writeFileSync(path.join(skills, "SKILL.md"), "---\nname: look\ndescription: Looks\n---\nLook $ARGUMENTS: !`node mark.js`\n");
     await tachiLater("--lead", s.lead, "--mode", "auto", "--max-cost", "1", "-p", "hi", { ...s.env, ...home });
     expect([existsSync(path.join(s.proj, "marked")), s.asked()]).toEqual([false, 2]);
+  });
+
+  // Release 12a plan, step 19: -p and the limits. The limit's line (W5 to W8) on stderr once, the totals (W9) at the
+  // run's end, exit code 3 when a limit stopped the run before it finished (A7), the `limit` event with --json (3.10).
+  const totals = (...lines: string[]) => `${lines.join("\n")}\n`;
+  // A reply that calls a tool, so the turn needs a second request.
+  const reads = { tool: "read_file", input: { path: "notes.txt" }, priced: true } as const;
+  const REQUESTS_OUT = totals(
+    "The request limit ran out: 1 of 1 requests.",
+    "Time: <1m, no limit (working time)",
+    "Requests: 1 of 1, 0 left",
+    "Cost: $0.00 confirmed, no limit",
+  );
+
+  it("with -p and a request limit, exits 0 when its one allowed request answers", async () => {
+    const s = await unreported({ text: "done", priced: true });
+    const r = await tachiLater("--lead", s.lead, "--max-requests", "1", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([0, "done\n", "", 1]);
+  });
+
+  it("with -p, exits 3 when the request limit refuses the request a tool call's result needs, saying the limit's line " +
+    "and the totals", async () => {
+    const s = await unreported(reads, { text: "never sent", priced: true });
+    writeFileSync(path.join(s.proj, "notes.txt"), "notes\n");
+    const r = await tachiLater("--lead", s.lead, "--max-requests", "1", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([3, "", REQUESTS_OUT, 1]);
+  });
+
+  it("with -p --json, prints the limit event when the request limit stops the run, the line and the totals still on " +
+    "stderr", async () => {
+    const s = await unreported(reads, { text: "never sent", priced: true });
+    writeFileSync(path.join(s.proj, "notes.txt"), "notes\n");
+    const r = await tachiLater("--lead", s.lead, "--max-requests", "1", "-p", "hi", "--json", s.env);
+    const events = r.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    expect(events.filter((e) => e.event === "limit")).toEqual([{ event: "limit", data: { limit: "requests", used: 1, max: 1 } }]);
+    expect([r.code, r.stderr, s.asked()]).toEqual([3, REQUESTS_OUT, 1]);
+  });
+
+  it("with -p, exits 3 naming time when the time limit runs out while the stand-in holds the reply", async () => {
+    const s = await unreported({ hold: true });
+    const r = await tachiLater("--lead", s.lead, "--max-time", "1s", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([
+      3, "", totals(
+        "The time limit ran out: 1s of 1s (working time).",
+        "Time: 1s of 1s, 0s left (working time)",
+        "Requests: 1, no limit",
+        "Cost: $0.00 confirmed, no limit, and 1 request whose charge was not reported",
+      ), 1,
+    ]);
+  });
+
+  // A retryable error (a 500, not on any free list: the checks file lists none) is a charge not reported.
+  const failing = { status: 500, body: { type: "error", error: { type: "api_error", message: "the stand-in failed" } } };
+
+  it("with -p and a cost limit alone, makes no second request after a retryable error and exits 3 with the limit's " +
+    "line for the unreported charge", async () => {
+    const s = await unreported(failing, { text: "never sent", priced: true });
+    const r = await tachiLater("--lead", s.lead, "--max-cost", "1", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([
+      3, "", totals(
+        "A request's charge was not reported, so the cost limit cannot be counted on alone: $0.00 of $1.00 confirmed, " +
+          "1 request unknown. Run again with --max-time or --max-requests as well.",
+        "Time: <1m, no limit (working time)",
+        "Requests: 1, no limit",
+        "Cost: $0.00 confirmed of $1.00, $1.00 left, and 1 request whose charge was not reported",
+      ), 1,
+    ]);
+  });
+
+  it("with -p and a cost limit and a request limit, retries after a retryable error and answers, exit 0", async () => {
+    const s = await unreported(failing, { text: "done", priced: true });
+    const r = await tachiLater("--lead", s.lead, "--max-cost", "1", "--max-requests", "5", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([0, "done\n", "", 2]);
+  });
+
+  it("with -p and a cost limit alone, a final error fails the run with exit 1 and the provider's line, no limit line", async () => {
+    const refused = { status: 400, body: { type: "error", error: { type: "invalid_request_error", message: "the stand-in refused" } } };
+    const s = await unreported(refused);
+    const r = await tachiLater("--lead", s.lead, "--max-cost", "1", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([1, "", `provider: 400 ${JSON.stringify(refused.body)}\n`, 1]);
+  });
+
+  // An async SessionStart hook, as in "kills an async hook still running once the run is done" above: it writes its
+  // process id, then ends by itself, writing `ended` first, once the test writes `go`.
+  function asyncHook(top: string) {
+    const [pidFile, go, ended, script] = ["pid", "go", "ended", "hook.cjs"].map((n) => path.join(top, n)) as [string, string, string, string];
+    writeFileSync(script, [
+      `const fs = require("fs");`,
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+      `const t = setInterval(() => {`,
+      `  if (!fs.existsSync(${JSON.stringify(go)})) return;`,
+      `  clearInterval(t);`,
+      `  fs.writeFileSync(${JSON.stringify(ended)}, "ended");`,
+      `}, 20);`,
+    ].join("\n"));
+    const alive = () => {
+      try {
+        process.kill(Number(readFileSync(pidFile, "utf8")), 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    onTestFinished(async () => {
+      if (existsSync(pidFile) && alive()) process.kill(Number(readFileSync(pidFile, "utf8")));
+      for (let i = 0; existsSync(pidFile) && alive() && i < 500; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const hooks = { SessionStart: [{ hooks: [{ type: "command", command: process.execPath, args: [script], async: true }] }] };
+    return { home: homeWith(JSON.stringify({ hooks })), pidFile, go, ended, alive };
+  }
+
+  it("with -p, waits at the request limit for an async hook still running to end by itself, and exits 3 only after it", async () => {
+    const s = await unreported(reads, { text: "never sent", priced: true });
+    writeFileSync(path.join(s.proj, "notes.txt"), "notes\n");
+    const h = asyncHook(path.dirname(s.proj));
+    let said = false;
+    let closed = false;
+    const running = tachiLater("--lead", s.lead, "--max-requests", "1", "-p", "hi", { ...s.env, ...h.home }, (err: string) => {
+      said ||= err.startsWith("The request limit ran out: 1 of 1 requests.\n");
+    }).then((r) => ((closed = true), r));
+    await vi.waitFor(() => expect(said && existsSync(h.pidFile)).toBe(true), { timeout: 10_000, interval: 20 });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect([closed, existsSync(h.ended), h.alive()]).toEqual([false, false, true]);
+    writeFileSync(h.go, "");
+    const r = await running;
+    expect([r.code, r.stdout, r.stderr, s.asked(), existsSync(h.ended)]).toEqual([3, "", REQUESTS_OUT, 1, true]);
+  });
+
+  // In auto, the judge (the lead's model, a request too) allows a background command that ends by itself once the test
+  // writes `go`, after the run's answer used the last request: its ending gets no turn, the run says the limit's line
+  // then, and exits 3, the command not stopped.
+  it("with -p, starts no turn for a background command's ending once the request limit is used up, and exits 3", async () => {
+    const s = await unreported(
+      { tool: "shell", input: { command: "node wait.js", background: true }, priced: true },
+      { text: '{"allow": true}', priced: true },
+      { text: "started", priced: true },
+      { text: "never sent", priced: true },
+    );
+    writeFileSync(path.join(s.proj, "wait.js"), [
+      `const fs = require("fs");`,
+      `const t = setInterval(() => {`,
+      `  if (!fs.existsSync("go")) return;`,
+      `  clearInterval(t);`,
+      `  fs.writeFileSync("ended", "");`,
+      `}, 20);`,
+    ].join("\n"));
+    onTestFinished(() => void (existsSync(s.proj) && writeFileSync(path.join(s.proj, "go"), ""))); // a failed case's command ends too
+    const running = tachiLater("--lead", s.lead, "--mode", "auto", "--max-requests", "3", "-p", "hi", s.env);
+    await vi.waitFor(() => expect(s.asked()).toBe(3), { timeout: 10_000, interval: 20 });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    writeFileSync(path.join(s.proj, "go"), "");
+    const r = await running;
+    expect([r.code, r.stdout, r.stderr, s.asked(), existsSync(path.join(s.proj, "ended"))]).toEqual([
+      3, "started\n", totals(
+        "The request limit ran out: 3 of 3 requests.",
+        "Time: <1m, no limit (working time)",
+        "Requests: 3 of 3, 0 left",
+        "Cost: $0.00 confirmed, no limit",
+      ), 3, true,
+    ]);
+  });
+
+  it("with -p and a request limit, still kills an async hook still running once the run is done", async () => {
+    const s = await unreported({ text: "done", priced: true });
+    const h = asyncHook(path.dirname(s.proj));
+    const r = await tachiLater("--lead", s.lead, "--max-requests", "5", "-p", "hi", { ...s.env, ...h.home });
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([0, "done\n", "", 1]);
+    for (let i = 0; h.alive() && i < 500; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect([h.alive(), existsSync(h.ended)]).toEqual([false, false]);
   });
 
   // Release 9 plan, step 21 (the user's choice Q2 (c)): /rewind after /autocompact, as in the / menu, before /tasks.
@@ -3770,6 +3943,53 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
     expect(await p.closed).toBe(128 + constants.signals.SIGINT);
     c.releaseLessons();
     expect(c.added("lessons")).toEqual([]);
+  });
+
+  // Release 12a plan, step 19 (A8, A10): the lesson question a limit refuses is skipped with W26, as notes go in each
+  // mode, and is no limit hit: the run, which finished on its last allowed request, exits 0.
+  const LESSON_SKIPPED = "Skipped the lesson question: the request limit ran out.";
+  it("with -p, skips the lesson question the request limit refuses with a note on stderr, exit code unchanged", async () => {
+    const c = await memoryCase({ ready: true, upFirst: "connected" });
+    const p = c.run(false, "-p", "please FUMBLE", "--max-requests", "3");
+    expect(await p.closed).toBe(0);
+    expect([p.stdout(), p.stderr(), c.sent.length, c.lessonAsks()]).toEqual(["done\n", `note: ${LESSON_SKIPPED}\n`, 3, 0]);
+  });
+
+  it("with -p --json, skips the lesson question the request limit refuses with a note event on stdout alone", async () => {
+    const c = await memoryCase({ ready: true, upFirst: "connected" });
+    const p = c.run(false, "-p", "please FUMBLE", "--max-requests", "3", "--json");
+    expect(await p.closed).toBe(0);
+    const events = p.stdout().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    expect(events.filter((e) => e.event === "note" || e.event === "limit")).toEqual([{ event: "note", data: LESSON_SKIPPED }]);
+    expect([p.stderr(), c.sent.length, c.lessonAsks()]).toEqual(["", 3, 0]);
+  });
+
+  // A Ctrl-C while a run the request limit stopped waits for an async hook to end by itself (memory's stand-in sends the
+  // signal once the file is made): the hook is stopped, and the run is a stopped one, 130 (A7).
+  it("with -p, ends the wait at the request limit for an async hook at Ctrl-C, killing it, exit 130", async () => {
+    const sigint = path.join(tmpdir(), `tachi-cli-limit-sigint-${process.pid}-${Date.now()}`);
+    onTestFinished(() => rmSync(sigint, { force: true }));
+    const top = realpathSync.native(tempDir("tachi-cli-limit-hook-"));
+    const [pidFile, script] = [path.join(top, "pid"), path.join(top, "hook.cjs")];
+    writeFileSync(script, `require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`);
+    const hooks = { SessionStart: [{ hooks: [{ type: "command", command: process.execPath, args: [script], async: true }] }] };
+    const c = await memoryCase({ settings: { hooks }, memory: { signal: { file: sigint, name: "SIGINT" } } });
+    const p = c.run(false, "-p", "please FUMBLE", "--max-requests", "1");
+    const pid = () => Number(readFileSync(pidFile, "utf8"));
+    onTestFinished(async () => {
+      if (existsSync(pidFile) && alive(pid())) process.kill(pid());
+      for (let i = 0; existsSync(pidFile) && alive(pid()) && i < 500; i++) await sleep(20);
+    });
+    await vi.waitFor(() => expect(p.stderr().startsWith("The request limit ran out: 1 of 1 requests.\n") && existsSync(pidFile)).toBe(true), WAIT);
+    await sleep(500);
+    expect([p.child.exitCode, alive(pid())]).toEqual([null, true]);
+    writeFileSync(sigint, "");
+    expect(await p.closed).toBe(128 + constants.signals.SIGINT);
+    for (let i = 0; alive(pid()) && i < 500; i++) await sleep(20);
+    expect([p.stdout(), p.stderr(), c.sent.length, alive(pid())]).toEqual([
+      "", "The request limit ran out: 1 of 1 requests.\nTime: <1m, no limit (working time)\nRequests: 1 of 1, 0 left\n" +
+        "Cost: $0.00 confirmed, no limit, and 1 request whose charge was not reported\n", 1, false,
+    ]);
   });
 
   it("leaves the window without waiting for a lesson request, storing none", async () => {
