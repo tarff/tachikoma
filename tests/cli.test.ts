@@ -22,7 +22,7 @@ import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { boxProtection, dropOnExit, keptForReview, type Network, sandboxReady, sandboxStart } from "../src/clilib.js";
-import { HELP_BUDGET, HELP_FLAGS } from "../src/core/budgetText.js";
+import { HELP_BUDGET, HELP_FLAGS, noPriceAtLaunch } from "../src/core/budgetText.js";
 import { projectFile } from "../src/core/datadir.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { openSession, sessionsDir } from "../src/core/sessions.js";
@@ -1839,6 +1839,79 @@ setInterval(() => {}, 1000);`,
       expect(r.code).toBe(1);
       expect(r.stderr).toContain(`--max-time must be a time such as 90s, 30m, 1h or 1h30m (got "${bad}")`);
     }
+  });
+
+  // Release 12a plan, step 13: --max-cost alone with a model that has no price taking part ends the launch with W20
+  // naming it and exit 1, before anything is sent: the lead, or an unpriced --worker, --fallback or --judge beside a
+  // priced lead (an ollama: one, $0). The openai: address is one nothing listens at.
+  it("refuses --max-cost alone when the lead, --worker, --fallback or --judge has no price", () => {
+    const env = { OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" };
+    for (const args of [
+      ["--lead", "openai:none"],
+      ["--lead", "ollama:none", "--worker", "openai:none"],
+      ["--lead", "ollama:none", "--fallback", "openai:none"],
+      ["--lead", "ollama:none", "--judge", "openai:none"],
+    ]) {
+      const r = tachi(...args, "--max-cost", "1", "-p", "hi", env);
+      expect([r.code, r.stdout, r.stderr]).toEqual([1, "", `${noPriceAtLaunch("openai:none")}\n`]);
+    }
+  });
+
+  // The lead in use is the one checked: a resumed session's saved lead, when no --lead is given.
+  it("refuses --max-cost alone when a resumed session's saved lead has no price", () => {
+    const { proj, data, dir } = place();
+    write(dir, "a1", [start("a1"), message("user", "first"), message("assistant", "one")]);
+    const env = { cwd: proj, TACHI_DATA_DIR: data, TACHI_LEAD: "ollama:none", OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" };
+    const r = tachi("--max-cost", "1", "-p", "hi", "-r", "a1", env);
+    expect([r.code, r.stdout, r.stderr]).toEqual([1, "", `${noPriceAtLaunch("openai:lead")}\n`]);
+  });
+
+  // A priced Anthropic lead with --max-cost alone goes ahead: a stand-in speaking Anthropic's API (as the -p -r case
+  // above has, its window and token counts answered too) streams "done", served by the lead's own model.
+  it("with --max-cost alone and a priced Anthropic lead, answers and exits 0", async () => {
+    const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+    const model = "claude-opus-5-5";
+    const streamed = [
+      event("message_start", { message: { id: "m", type: "message", role: "assistant", model, content: [], stop_reason: null, usage } }),
+      event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+      event("content_block_delta", { index: 0, delta: { type: "text_delta", text: "done" } }),
+      event("content_block_stop", { index: 0 }),
+      event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
+      event("message_stop", {}),
+    ].join("");
+    let asked = 0;
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        const json = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o));
+        const at = req.url ?? "";
+        if (at.startsWith("/v1/models/")) return json({ type: "model", id: model, max_input_tokens: 50_000 });
+        if (at.startsWith("/v1/messages/count_tokens")) return json({ input_tokens: 10 });
+        asked++;
+        res.writeHead(200, { "content-type": "text/event-stream" }).end(streamed);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const { proj, data } = place();
+    const env = { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url };
+    const r = await tachiLater("--lead", `anthropic:${model}`, "--max-cost", "1", "-p", "hi", env);
+    expect([r.code, r.stdout, r.stderr, asked]).toEqual([0, "done\n", "", 1]);
+  });
+
+  // An unpriced openai: lead goes ahead when --max-cost comes with --max-requests, through the local OpenAI-format
+  // stand-in above.
+  it("with --max-cost and --max-requests and an unpriced openai: lead, answers and exits 0", async () => {
+    const { url, sent } = await standIn();
+    const { proj, data } = place();
+    const env = { cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url };
+    const r = await tachiLater("--lead", "openai:lead", "--max-cost", "1", "--max-requests", "5", "-p", "hi", env);
+    expect([r.code, r.stdout, r.stderr, sent.length]).toEqual([0, "done\n", "", 1]);
   });
 
   // Release 9 plan, step 21 (the user's choice Q2 (c)): /rewind after /autocompact, as in the / menu, before /tasks.

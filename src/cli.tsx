@@ -60,7 +60,8 @@ import {
   waitForBackground,
   WindowSessions,
 } from "./clilib.js";
-import { HELP_FLAGS } from "./core/budgetText.js";
+import { Budget, UNITS_PER_DOLLAR } from "./core/budget.js";
+import { HELP_FLAGS, noPriceAtLaunch, stopFault } from "./core/budgetText.js";
 import { Bus } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
@@ -439,7 +440,20 @@ if (chosen !== undefined) {
   saved = got;
 }
 
-const makeProvider = (spec: string): Provider => createProvider(spec, { effort });
+// The launch's one budget controller (release 12a plan, step 13), made from the limits and how time counts before any
+// provider is, so every provider made here or later (by /lead, a live edit or a skill) is metered by it. Its hit reports
+// become the `limit` event, in the plan's section 3.10 form: seconds, a count, or US dollars, the unknown path as "cost"
+// with the confirmed dollars (a limit is only hit while it is set). Its fault reporter says W44 on stderr with -p; the
+// window's red line is step 20's.
+const budget = new Budget({ limits: options.limits, counts: options.timeCounts });
+budget.onHit((reason) => {
+  const s = budget.snapshot();
+  if (reason === "time") bus.emit("limit", { limit: "time", used: s.time.used / 1000, max: s.time.max! / 1000 });
+  else if (reason === "requests") bus.emit("limit", { limit: "requests", used: s.requests.used, max: s.requests.max! });
+  else bus.emit("limit", { limit: "cost", used: s.cost.used / UNITS_PER_DOLLAR, max: s.cost.max! / UNITS_PER_DOLLAR });
+});
+if (!interactive) budget.onFault((e) => console.error(visible(stopFault(errorText(e), true))));
+const makeProvider = (spec: string): Provider => createProvider(spec, { effort, budget });
 // A value came from the settings file when no flag gave it, nor a variable where it has one (an empty variable is unset).
 const fromFile = (flag: string | undefined, variable?: string) => flag === undefined && !variable;
 // A spec the settings file gave names its entry, as one from a flag or variable names the flag (the plan's choice 8). Each
@@ -485,6 +499,11 @@ try {
 } catch (err) {
   fail(visible(`${named("judge", fromFile(parsed.judge), "--judge: ")}${errorText(err)}`));
 }
+// A dollar limit that cannot hold ends the launch (release 12a plan, step 13; W20): a cost limit with neither a time nor
+// a request limit, and a model taking part that has no price: the lead in use (a resumed session's saved lead
+// included), the fallback, the worker or the judge.
+const noPrice = budget.unpriced([lead, fallback, worker, judgeProvider].flatMap((p) => (p ? [p.id] : [])));
+if (noPrice !== undefined) fail(visible(noPriceAtLaunch(noPrice)));
 
 // Before the instruction files are read, so nothing is asked with no terminal to answer.
 if (interactive && !process.stdin.isTTY) fail(NO_TERMINAL);
