@@ -19932,4 +19932,16 @@ describe("a limit refuses what the user asked for between turns", () => {
     await press(app, "y");
     await saidOnceMore(app, hits);
   });
+
+  // The review fix of step 14 (answers.md item 33): the rewind menu's Summarize from here is taken as /compact is.
+  it("limit refuses Summarize from here: the line once more, no red line, the conversation unchanged", async () => {
+    const { app, session, hits } = await spent(true);
+    const before = structuredClone(session.messages);
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\r", "\u001b[B", "\r"); // the newest prompt, then its second choice
+    await saidOnceMore(app, hits);
+    expect(app.lastFrame()).not.toContain("\u001b[31m");
+    expect(session.messages).toEqual(before);
+  });
 });
