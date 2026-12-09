@@ -296,6 +296,27 @@ describe("invoke, a fork skill", () => {
     f.fork.tasks.start = (task, opts) => (stop.abort(), start(task, opts));
     await expect(invoke({ ...s.i, fork: f.fork, signal: stop.signal })).rejects.toThrow("Cancelled");
   });
+
+  // Release 12a plan, step 16 (A14): a fork skill waits for its subagent itself, not through delegate, and says so
+  // round that wait through the way its caller hands it; one started in the background waits for nothing.
+  it("says it only waits for its subagent round the wait for a waited one's answer, and nothing for a background one",
+    async () => {
+      const s = setup(skillOf(front("background: false\n")));
+      const f = forking(s);
+      const start = f.fork.tasks.start;
+      f.fork.tasks.start = (task, opts) => {
+        const t = start(task, opts);
+        return { ...t, done: t.done.then((r) => (s.log.push("answered"), r)) } as SubagentTask;
+      };
+      const waiting = () => (s.log.push("waiting"), () => void s.log.push("waited"));
+      expect(await invoke({ ...s.i, fork: f.fork, waiting })).toMatchObject({ text: "found it" });
+      expect(s.log.slice(-4)).toEqual([`start ${TASK}`, "waiting", "answered", "waited"]);
+      const b = setup(skillOf(FORKED));
+      const bf = forking(b);
+      const none = () => (b.log.push("waiting"), () => void b.log.push("waited"));
+      expect(await invoke({ ...b.i, fork: bf.fork, waiting: none })).toMatchObject({ started: "t1" });
+      expect(b.log).not.toContain("waiting");
+    });
 });
 
 // Codex's second final review, the user's choice: ${CLAUDE_EFFORT} is the effort the skill's request really runs at:

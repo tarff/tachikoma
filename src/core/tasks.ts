@@ -7,6 +7,8 @@ import type { Servers } from "../mcp/servers.js";
 import { approveOf, mcpTools } from "../mcp/tools.js";
 import { charged } from "../providers/pricing.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
+import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
+import { subagentNotStarted, subagentStopped } from "./budgetText.js";
 import { Bus, type ErrorEvent } from "./bus.js";
 import type { Owner, PermissionGate } from "./permissions.js";
 import { type Ended, Session, truncate } from "./session.js";
@@ -99,6 +101,9 @@ export interface TasksOptions {
   // changed (release 11 plan, step 15; Q10 (i)(a)). Never waited for. A subagent's ending tells nothing: subagents
   // only read.
   commandEnded?: () => void;
+  // The run's budget controller (release 12a plan, step 16): asked before a subagent is made and again once it has its
+  // place, told each one's working time, and given to each subagent's session.
+  budget?: Budget;
 }
 
 // The task manager (release 4 design, "How it is built"): starts subagents, each its own Session,
@@ -118,8 +123,10 @@ export class Tasks {
   #worker: () => Provider;
   #fallback: Provider | undefined;
   #line: (() => void)[] = []; // subagents waiting for a free place, in order
-  // `by` is who stopped it through stop(), for its words (choice 27); none when the lead's turn stopped it.
-  #stops = new Map<string, { stop: AbortController; by?: "user" | "tool" }>();
+  // `by` is who stopped it through stop(), for its words (choice 27); none when the lead's turn stopped it. `limit`: the
+  // limit the budget's stop named, when that stopped it (release 12a plan, step 16).
+  #stops = new Map<string, { stop: AbortController; by?: "user" | "tool"; limit?: Reason }>();
+  #fallbacks = new Map<string, string>(); // each subagent's fallback, by its id, as it started with it (A18)
   #next = 1; // the next id's number: from(n) raises it past a loaded conversation's subagents (release 8a plan, choice 4)
 
   constructor(private readonly opts: TasksOptions) {
@@ -155,6 +162,16 @@ export class Tasks {
     return this.all.filter((t) => t.state === "running" || t.state === "waiting").length;
   }
 
+  // The model and the fallback of every subagent running or waiting, by their `provider:model` ids, those each started
+  // with, for the dollar limit's check (release 12a plan, step 16; A18).
+  takingPart(): string[] {
+    return this.all.flatMap((t) => {
+      if (t.kind !== "subagent" || (t.state !== "running" && t.state !== "waiting")) return [];
+      const fallback = this.#fallbacks.get(t.id);
+      return fallback === undefined ? [t.model] : [t.model, fallback];
+    });
+  }
+
   // The next id's number becomes at least `n`, never less, so a resumed session's next subagent never adds to a saved
   // one's file (release 8a plan, choice 4).
   from(n: number): void {
@@ -174,11 +191,14 @@ export class Tasks {
       takenAway?: readonly string[];
     },
   ): SubagentTask {
+    // The controller is asked before anything is made: refused, the refusal is thrown (release 12a plan, step 16).
+    this.opts.budget?.admit("subagent");
     const provider = opts.model ?? this.#worker();
     const id = `t${this.#next++}`;
     const stop = new AbortController();
     opts.signal?.addEventListener("abort", () => stop.abort(), { once: true });
     this.#stops.set(id, { stop });
+    if (this.#fallback) this.#fallbacks.set(id, this.#fallback.id);
     // `done` is set just below, before anything reads it.
     const made = {
       kind: "subagent", id, description: opts.description ?? task, task, model: provider.id, background: opts.background, state: "waiting",
@@ -254,6 +274,22 @@ export class Tasks {
       this.#ended(t, "stopped");
     }
     this.stop();
+  }
+
+  // The budget's stop (release 12a plan, step 16), with the limit it names: every subagent running or waiting stops as
+  // stop() stops it, and ends as failed with W31, its entry for the lead starting no turn. Resolves once each one it
+  // stopped has ended. One still ending after an earlier stop keeps that stop's words, as in stop().
+  budgetStop(reason: Reason): Promise<void> {
+    const ending: Promise<Result>[] = [];
+    for (const t of this.all) {
+      if (t.kind !== "subagent" || (t.state !== "running" && t.state !== "waiting")) continue;
+      const s = this.#stops.get(t.id)!;
+      if (s.stop.signal.aborted) continue;
+      s.limit = reason;
+      s.stop.abort();
+      ending.push(t.done);
+    }
+    return Promise.all(ending).then(() => {});
   }
 
   // Ctrl+B: the foreground command moves to the background (choice 9). False when none runs.
@@ -337,7 +373,11 @@ export class Tasks {
     // A hook's stop comes with its own result and its stopReason (#work).
     // The words, said after "was stopped": a stop by stop_task says so (choice 27, the user's, 2026-11-13).
     const byWhom = stopped.by ? ` by ${stopped.by === "user" ? "the user" : "stop_task"} before it finished` : "";
-    const { hook, ...r }: Result & { hook?: string } = result ?? { state: "stopped", text: `${t.id} was stopped${byWhom}.` };
+    // The budget's stop ends it as failed with W31, its entry starting no turn (release 12a plan, step 16).
+    const limit = result ? undefined : stopped.limit;
+    const { hook, ...r }: Result & { hook?: string } =
+      result ??
+      (limit ? { state: "failed", text: subagentStopped(t.id, limit) } : { state: "stopped", text: `${t.id} was stopped${byWhom}.` });
     // How it ended, when the lead was told it failed or was stopped, waiting or running, so a resumed session never
     // reports it lost (release 8a plan, choice 4). A finished one's answer, its last reply, says so already.
     if (r.state !== "done") own?.write({ t: "ended", state: r.state });
@@ -347,7 +387,7 @@ export class Tasks {
     const name = `Background task ${t.id} (${t.description})`;
     const { id, kind } = t;
     if (t.background && r.state === "done") this.#inbox.push({ id, kind, text: `${name} finished:\n${truncate(r.text)}`, wake: true });
-    if (t.background && r.state === "failed") this.#inbox.push({ id, kind, text: `${name} failed: ${r.text}`, wake: true });
+    if (t.background && r.state === "failed") this.#inbox.push({ id, kind, text: `${name} failed: ${r.text}`, wake: !limit });
     // Waking the lead, as a failure does; after an answer, the answer as a finished one's, then the stop's line (the user's
     // choices, 2026-11-09).
     if (t.background && hook !== undefined) {
@@ -372,6 +412,15 @@ export class Tasks {
     own: Transcript | undefined,
     takenAway: readonly string[] | undefined,
   ): Promise<(Result & { hook?: string }) | null> {
+    // With its place, the controller is asked again, as it may have waited: refused, it ends as failed with W31b, having
+    // sent nothing (release 12a plan, step 16).
+    try {
+      this.opts.budget?.admit("subagent");
+    } catch (err) {
+      this.#release();
+      if (err instanceof BudgetRefusal) return { state: "failed", text: subagentNotStarted(t.id, err.reason) };
+      throw err;
+    }
     const bus = new Bus();
     let failure: ErrorEvent | undefined;
     bus.on("usage", (u) => {
@@ -398,7 +447,7 @@ export class Tasks {
       t.lastTool = { name, input };
       this.#changed();
     });
-    const owner: Owner = { name: `${t.id} (${t.description})`, signal, stop: () => this.stop(t.id) };
+    const owner: Owner = { name: `${t.id} (${t.description})`, signal, stop: () => this.stop(t.id), id: t.id };
     const { ctx } = this.opts;
     const hooks = this.opts.hooks?.for({ id: t.id, ...(own ? { transcript: own.file } : {}) }, bus);
     // The judge sees the subagent's own calls after the lead's, and reports to its bus (release 7 plan, Task 10).
@@ -417,10 +466,13 @@ export class Tasks {
       // A reconnect's grey line goes to the lead's bus, which shows it, as the servers' own lines do.
       ...(this.opts.mcp ? { mcp: mcpTools(this.opts.mcp, this.opts.bus, approveOf(this.opts.mcp), { trustedOnly: true }) } : {}),
       ...(takenAway ? { takenAway } : {}),
+      ...(this.opts.budget ? { budget: this.opts.budget } : {}),
     });
     t.messages = session.messages;
     t.state = "running";
     this.#changed();
+    // Its working time, from its place until it ends (release 12a plan, step 16; A14).
+    const working = this.opts.budget?.subagent(t.id);
     let ended: Ended | void;
     try {
       // SubagentStart before its first request, matched on Claude Code's name for it (release 8b plan, Task 9), its text for
@@ -436,9 +488,13 @@ export class Tasks {
       if (signal.aborted) return null;
       ended = await session.send(t.task, signal);
     } finally {
+      working?.();
       this.#release();
     }
     if (signal.aborted) return null;
+    // Its own request refused, or its turn ended by the budget's stop before stop() reached it: failed with W31 (release
+    // 12a plan, step 16).
+    if (ended && "limit" in ended) return { state: "failed", text: subagentStopped(t.id, ended.limit) };
     const last = session.messages.at(-1);
     const text = last?.role === "assistant" ? last.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n") : "";
     // A hook's continue: false in its session, at any of its events, ends it as stopped, never the lead's turn (release 8b

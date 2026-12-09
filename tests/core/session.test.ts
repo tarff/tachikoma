@@ -10451,3 +10451,151 @@ describe("Session, the turn and the budget (release 12a plan, step 15)", { timeo
     expect(counted).toEqual([100, 0, 100]);
   });
 });
+
+// Release 12a plan, step 16: a fork skill's subagent through the real entry points, the skill tool the model calls and
+// a skill the user types, the subagents' `Tasks` given the controller as the session is. Every limit and duration here
+// is a fixture (A17). `ticking` is step 15's stand-in clock and timer.
+describe("Session, fork skills and the budget (release 12a plan, step 16)", { timeout: 15_000 }, () => {
+  function ticking() {
+    let now = 0;
+    let due: (() => void) | undefined;
+    return {
+      clock: { now: () => now, setTimer: (fn: () => void) => ((due = fn), 1), clearTimer: () => void (due = undefined) },
+      run(ms: number) {
+        now += ms;
+        const fn = due;
+        due = undefined;
+        fn?.();
+      },
+    };
+  }
+  const outputs = (m: Message) => m.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []));
+  // A fork skill named `look`, in the background unless `waited`, with one command.
+  const lookSkill = (waited: boolean) => {
+    const text = `---\nname: look\ndescription: Looks\ncontext: fork\n${waited ? "background: false\n" : ""}---\nLook $ARGUMENTS: !\`echo look\`\n`;
+    return skillFrom(text, "/skills/look", "userSettings").skill!;
+  };
+  // The skill tool as the launch makes it, in a window (`wait` false), its command ending at once after `o.ran`; the
+  // subagents run on `o.worker`, their questions asked through `o.ask`. `typed` sends `/look here` as the user's.
+  async function setup(o: { budget: Budget; waited: boolean; turns: Turn[]; worker: Provider; ran?: () => void; ask?: Ask }) {
+    const skill = lookSkill(o.waited);
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("not used")),
+      start: () => {
+        o.ran?.();
+        return standInRun(Promise.resolve<ExecResult>({ code: 0, signal: null, stdout: "out of echo look\n", stderr: "" }));
+      },
+    };
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const ctx = await tempContext();
+    const gate = new PermissionGate("project", o.ask ?? (async () => false));
+    const tasks = new Tasks({ bus, max: 8, worker: () => o.worker, system: "sub", tools: [readFileTool], ctx: { ...ctx, gate }, budget: o.budget });
+    let session!: Session;
+    const tool = skillTool({
+      registry: {
+        model: () => [skill],
+        lookup: (n) => (n === skill.name ? skill : undefined),
+        kept: { user: { refused: "not used" }, project: { refused: "not used" } },
+      },
+      uses: new Map(),
+      active: new Set(),
+      context: () => ({
+        sessionId: session.id,
+        projectDir: "/work",
+        effort: "",
+        gate: new PermissionGate("project", async () => true),
+        executor,
+        cwd: "/work",
+        where: "host",
+        timeout: DEFAULT_TIMEOUT,
+        platform: "linux",
+        gitBash: () => null,
+        onPath: () => "/usr/bin/bash",
+        fork: { tasks, wait: false },
+      }),
+      takeAway: (names) => session.takeAway(names),
+      note: (line) => bus.emit("note", line),
+    });
+    session = new Session({ lead: new FakeProvider("a", o.turns), tools: [tool], system: "t", ctx, bus, skills: tool, budget: o.budget });
+    const typed = () => session.send("/look here", undefined, undefined, undefined, tool.typed(skill, "here"));
+    return { session, tasks, errors, typed };
+  }
+  const called = callTool("c1", "skill", { skill: "look", args: "here" });
+
+  // The skill's command takes the last request, as another request could meanwhile, so its subagent may not start.
+  it("gives W30 and no tool error when the model starts a fork skill once no subagent may start", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const worker = new Held();
+    const s = await setup({ budget, waited: false, worker, turns: [called, reply("done")], ran: () => budget.takeRequest() });
+    expect(await s.session.send("go")).toBeUndefined();
+    expect(outputs(s.session.messages[2]!)).toEqual(["No subagent was started: the request limit ran out."]);
+    expect([s.errors, s.tasks.all, worker.asked]).toEqual([[], [], []]);
+  });
+
+  it("ends the turn with the limit ending, unsent, when the user types a fork skill once no subagent may start", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const worker = new Held();
+    const s = await setup({ budget, waited: false, worker, turns: [reply("never")], ran: () => budget.takeRequest() });
+    expect(await s.typed()).toEqual({ limit: "requests", unsent: true });
+    expect([s.session.messages, s.tasks.all, worker.asked, s.errors]).toEqual([[], [], [], []]);
+  });
+
+  // A14: the lead only waits for the fork's subagent, and the subagent, t1, has a question open (reported here as step
+  // 23 will report it), so nothing works; once it is answered the subagent works again.
+  it("counts no working time while a waited fork subagent has a question open and nothing else runs, and counts it " +
+    "again once the question is answered, however the skill was started", async () => {
+    for (const how of ["model", "user"] as const) {
+      const t = ticking();
+      const budget = new Budget({ ...t.clock });
+      const step = () => {
+        const before = budget.snapshot().time.used;
+        t.run(100);
+        return budget.snapshot().time.used - before;
+      };
+      let asking!: () => void;
+      const asked = new Promise<void>((r) => (asking = r));
+      let answer!: (yes: boolean) => void;
+      const ask: Ask = () => {
+        const end = budget.question("t1");
+        asking();
+        return new Promise((r) => (answer = (yes) => (end(), r(yes))));
+      };
+      // The subagent reads outside the project, which asks, then its answer is held until let go.
+      let again!: () => void;
+      const askedAgain = new Promise<void>((r) => (again = r));
+      let letGo!: () => void;
+      const held = new Promise<void>((r) => (letGo = r));
+      const replies = [
+        async () => callTool("c1", "read_file", { path: path.resolve("/elsewhere/notes.txt") }),
+        async () => (again(), await held, reply("found")),
+      ];
+      const worker: Provider = { id: "fake:w", complete: () => replies.shift()!() };
+      const turns = how === "model" ? [called, reply("done")] : [reply("done")];
+      const s = await setup({ budget, waited: true, worker, turns, ask });
+      const sent = how === "model" ? s.session.send("go") : s.typed();
+      await asked;
+      const during = step();
+      answer(true);
+      await askedAgain;
+      const after = step();
+      letGo();
+      expect(await sent).toBeUndefined();
+      expect([how, during, after]).toEqual([how, 0, 100]);
+    }
+  });
+
+  it("reports no wait for a fork skill started in the background, however it was started", async () => {
+    for (const how of ["model", "user"] as const) {
+      const budget = new Budget();
+      const waits = vi.spyOn(budget, "waiting");
+      const worker = new Held();
+      const turns = how === "model" ? [called, reply("done")] : [reply("done")];
+      const s = await setup({ budget, waited: false, worker, turns });
+      expect(await (how === "model" ? s.session.send("go") : s.typed())).toBeUndefined();
+      expect([how, s.tasks.all.map((t) => t.state)]).toEqual([how, ["running"]]);
+      expect(waits).not.toHaveBeenCalled();
+      s.tasks.stop();
+    }
+  });
+});

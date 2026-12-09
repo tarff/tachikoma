@@ -11,12 +11,15 @@ import { type Chosen, type Choosing, turnModel } from "./models.js";
 // 15) and -p (step 18). It fills the skill's text and runs its commands (commands.ts), and holds no window state: what
 // it needs comes from its caller, the session's own gate among it. `models`: what choosing a typed skill's model for
 // its turn needs (step 16; models.ts), none where no model is chosen; `ask`: the caller's way to ask the user, none
-// with -p. `fork`: what a fork skill's subagent needs (step 17).
+// with -p. `fork`: what a fork skill's subagent needs (step 17). `waiting`: the caller's way to say that, from now until
+// the call it returns is made, it only waits for a subagent, the tool call's when the model started the skill and the
+// turn's when the user typed it (release 12a plan, step 16; A14).
 export type Invoking = Omit<Expanding, "skill"> & {
   skill: Skill;
   models?: Choosing;
   ask?: (question: string) => Promise<boolean>;
   fork?: Forking;
+  waiting?: () => () => void;
 };
 
 // A fork skill's subagent (release 10 plan, step 17; Q10): started through the subagents' `tasks`, whose `worker` is
@@ -107,7 +110,14 @@ async function forked(i: Invoking): Promise<Invoked> {
     const text = `Started ${t.id} in the background; its answer will come in a later message.`; // delegate's words
     return { text, taken: [], notes: [...notes, ...said], started: t.id };
   }
-  const done = await t.done;
+  // Only waiting for the subagent's answer, for working time (release 12a plan, step 16; A14).
+  const waited = i.waiting?.();
+  let done: Result;
+  try {
+    done = await t.done;
+  } finally {
+    waited?.();
+  }
   if (i.signal?.aborted) throw new Error("Cancelled");
   return { text: answerOf(t.id, done), taken: [], notes };
 }

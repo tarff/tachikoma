@@ -127,6 +127,7 @@ export interface Owner {
   name: string;
   signal: AbortSignal;
   stop: () => void;
+  id?: string; // the subagent's, t1 and so on, so a question can be tied to it (release 12a plan, step 16)
 }
 
 // `plain`: the summary is a question of its own, not an action to allow, such as the session's "Send again without the
