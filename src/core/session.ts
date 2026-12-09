@@ -1611,7 +1611,12 @@ export class Session {
       if (!r || "refused" in r) {
         if (before) hooks!.restoreRuns(before);
         this.#recallDue = due;
-        if (refusal) throw refusal;
+        // Something the user asked for, so the limit's line is said again (A9); not twice when the refusal itself said
+        // it (review fix 1, answers.md item 34).
+        if (refusal) {
+          if (!this.opts.subagent) this.opts.budget?.userRefused(refusal);
+          throw refusal;
+        }
         if (failure !== undefined) return { unexpanded: failure };
         return r ? { unexpanded: r.refused, ...(r.declined && { declined: true as const }) } : { cancelled: true };
       }

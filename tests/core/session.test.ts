@@ -5,6 +5,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
+import type { ChatGPTAuth } from "../../src/auth/access.js";
 import { privateDir } from "../../src/auth/private.js";
 import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import type { ErrorEvent, Events } from "../../src/core/bus.js";
@@ -41,6 +42,7 @@ import { type Ran, runHook } from "../../src/hooks/run.js";
 import type { Offered } from "../../src/mcp/servers.js";
 import type { McpTools } from "../../src/mcp/tools.js";
 import type { Effort } from "../../src/providers/anthropic.js";
+import { ChatGPTProvider } from "../../src/providers/chatgpt.js";
 import { OpenAIProvider } from "../../src/providers/openai.js";
 import { fitted, LIMITS } from "../../src/providers/pictures.js";
 import { judgeOf } from "../../src/safety/judge.js";
@@ -3568,17 +3570,23 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
     it("ends the turn with the limit ending when its shortening's summary request is refused, saying no shortening line", async () => {
       const sent = stubbed(huge);
       const budget = new Budget();
-      // The request limit is set to the one already used as the second turn looks up the lead's window, so that turn
-      // starts (step 15 asks the controller at a turn's start) and its summary request is the first thing refused.
+      // The request limit is set to the one already used as the summary request is made, so the second turn starts
+      // (step 15 asks the controller at a turn's start) and its summary request is the first thing refused (step 15's
+      // review, fix 4).
       const lead = new OpenAIProvider("ollama", "m", budget);
-      let looks = 0;
-      lead.contextWindow = async () => (++looks === 2 && budget.set("requests", 1), null);
+      const complete = lead.complete.bind(lead);
+      let asked = 0;
+      lead.complete = (req) => {
+        if (isSummary(req)) (asked++, budget.set("requests", 1));
+        return complete(req);
+      };
       const { session, errors, summaries, inputs } = await setup(lead, { budget }, stopHooks);
       await session.send(big);
       const fired = inputs().length; // the first turn's own Stop
       session.autoCompact = 1000;
       expect(await session.send("now this")).toEqual({ limit: "requests" });
       expect([sent.length, errors, summaries, inputs().slice(fired)]).toEqual([1, [], [], []]);
+      expect(asked).toBe(1); // the summary request was made, and was what the limit refused
     });
 
     it("hands the refusal back from /compact's and /lead's shortening, saying nothing and changing nothing", async () => {
@@ -10137,6 +10145,28 @@ describe("Session, the turn and the budget (release 12a plan, step 15)", { timeo
     expect(await soon(sent)).toEqual({ limit: "time" });
   });
 
+  // Review fix 2 (answers.md items 31 (3) and 34): a ChatGPT lead's model list, fetched under the request's signal
+  // before its request is sent, is cut short too. The global fetch is stubbed before the provider is made; the list's
+  // fetch waits until it is stopped.
+  it("aborts a ChatGPT lead's model list when time runs out, ending the turn with the limit ending", async () => {
+    const fetched: { url: string; signal: AbortSignal }[] = [];
+    vi.stubGlobal("fetch", (url: string | URL, init?: RequestInit) => new Promise((_, reject) => {
+      fetched.push({ url: String(url), signal: init!.signal! });
+      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason));
+    }));
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    const auth = { check: () => {}, token: async () => ({ token: "tok-1", account: "a user" }) } as unknown as ChatGPTAuth;
+    const lead = new ChatGPTProvider("gpt-6.1-sol", auth, "http://chatgpt.invalid");
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    const sent = session.send("go");
+    await vi.waitFor(() => expect(fetched).toHaveLength(1));
+    t.run(1000);
+    expect(fetched.map((f) => [f.url, f.signal.aborted])).toEqual([["http://chatgpt.invalid/models", true]]);
+    expect(await soon(sent)).toEqual({ limit: "time" });
+  });
+
   it("ends the turn with the limit ending, unsent, when time runs out while it waits for SessionStart's hooks", async () => {
     const t = ticking();
     const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
@@ -10149,6 +10179,31 @@ describe("Session, the turn and the budget (release 12a plan, step 15)", { timeo
     t.run(1000);
     expect(await soon(sent)).toEqual({ limit: "time", unsent: true });
     expect([lead.seen, session.messages]).toEqual([[], []]);
+  });
+
+  // Review fix 3 (answers.md item 34): a hook's wait, before the prompt joins the conversation (UserPromptSubmit) and
+  // after (Stop). The stand-in hooks of `waitsAt` answer at once but at that event, whose run waits until it is stopped.
+  it("ends the turn with the limit ending when time runs out while a hook runs: unsent at UserPromptSubmit, not at Stop", async () => {
+    const answered = { context: [], messages: [], instructions: [], deferred: false, failures: [] };
+    async function stoppedAt(waitsAt: Event) {
+      const t = ticking();
+      const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+      const ran: AbortSignal[] = [];
+      const fire = (event: Event, _fields: unknown, o: { signal?: AbortSignal }) => {
+        if (event !== waitsAt) return Promise.resolve(answered);
+        ran.push(o.signal!);
+        return new Promise((_, reject) => o.signal?.addEventListener("abort", () => reject(new Error("killed"))));
+      };
+      const hooks = { newPrompt: () => {}, has: () => false, fire } as unknown as Hooks;
+      const lead = new FakeProvider("a", [reply("done")]);
+      const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), hooks, budget });
+      const sent = session.send("hi");
+      await vi.waitFor(() => expect(ran).toHaveLength(1));
+      t.run(1000);
+      return { ended: await soon(sent), stopped: ran.map((s) => s.aborted), roles: session.messages.map((m) => m.role) };
+    }
+    expect(await stoppedAt("UserPromptSubmit")).toEqual({ ended: { limit: "time", unsent: true }, stopped: [true], roles: [] });
+    expect(await stoppedAt("Stop")).toEqual({ ended: { limit: "time" }, stopped: [true], roles: ["user", "assistant"] });
   });
 
   it("ends the turn with the limit ending when time runs out while a round's call runs: W29 for it, W28 for the next", async () => {
@@ -10294,6 +10349,38 @@ describe("Session, the turn and the budget (release 12a plan, step 15)", { timeo
     };
     expect(await session.send("/look here", undefined, undefined, undefined, skill)).toEqual({ limit: "requests", unsent: true });
     expect([notes, session.messages, lead.seen]).toEqual([[], [], []]);
+  });
+
+  // Review fix 1 (answers.md item 34): A9 and the plan's table 3.13, a skill the user typed is something the user asked
+  // for, so its refusal says the limit's line again each time, once.
+  it("says the limit's line once more when a typed skill is refused after the line was said, and only once when its " +
+    "own refusal said it", async () => {
+    // The run goes onto the unknown path while the skill runs (`onto`), then the skill's subagent is refused.
+    const budget = new Budget({ limits: { cost: 1_000_000 }, setTimer: () => 0, clearTimer: () => {} });
+    const hits = hitsOf(budget);
+    const refusedAfter = (onto: () => void): TypedSkill => ({
+      fields,
+      run: async () => {
+        onto();
+        budget.admit("subagent");
+        return { text: "never", taken: [], notes: [] };
+      },
+    });
+    const lead = new FakeProvider("a", [reply("never")]);
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    // A request of something else's is refused first and says the line; the skill's refusal says it once more.
+    const elsewhere = () => {
+      budget.settle("unknown");
+      expect(() => budget.takeRequest()).toThrow(BudgetRefusal);
+    };
+    expect(await session.send("/look here", undefined, undefined, undefined, refusedAfter(elsewhere))).toEqual({ limit: "unknown", unsent: true });
+    expect(hits).toEqual(["unknown", "unknown"]);
+    // A time limit lifts the unknown path; removed while the skill runs, it brings it back, and the skill's own refusal
+    // is the first to say the line: it is not said twice.
+    budget.set("time", 3_600_000);
+    const back = () => budget.set("time", undefined);
+    expect(await session.send("/look here", undefined, undefined, undefined, refusedAfter(back))).toEqual({ limit: "unknown", unsent: true });
+    expect([hits, lead.seen]).toEqual([["unknown", "unknown", "unknown"], []]);
   });
 
   // A14, and build-step-6.md's note for this step: the lead only waits while every call it has in flight only waits.
