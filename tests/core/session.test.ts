@@ -1673,6 +1673,14 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     `The request is too long for ${lead}: about ${characters(session.system, sentAll(session.messages), [echo.spec]).toLocaleString("en-US")} tokens, ` +
     `against a window of ${window.toLocaleString("en-US")}.`;
 
+  // Release 12a plan, step 11 (A5), the step's review: the lead's reply's reported cost (OpenRouter's; the checks file,
+  // section 3b's 0.0000054 dollars) goes with its usage, so the status line shows what the budget counts.
+  it("reports the lead's reply's reported cost with its usage", async () => {
+    const { session, usages } = await setup(new FakeProvider("a", [{ ...reply("done"), cost: 0.0000054 }]));
+    await session.send("go");
+    expect(usages).toEqual([expect.objectContaining({ provider: "fake:a", cost: 0.0000054 })]);
+  });
+
   it("shortens before a request its estimate puts over the window, the request holding the new history and the prompt", async () => {
     const lead = new Lead("fake:a", [measured("noted"), summaryOf("The user sent many x."), reply("done")], 700);
     const { session, errors, summaries, usages, transcript } = await setup(lead);

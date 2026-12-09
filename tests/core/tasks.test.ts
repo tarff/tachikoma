@@ -185,6 +185,15 @@ describe("Tasks", () => {
     expect([(tasks.all[0] as SubagentTask).output, (tasks.all[0] as SubagentTask).costUnknown]).toEqual([5, true]); // a fake model has no price
   });
 
+  // Release 12a plan, step 11 (A5), the step's review: a subagent's reply's reported cost (OpenRouter's; the checks
+  // file, section 3b's 0.0000054 dollars) is its total in the task panel, though its model has no list price.
+  it("counts a subagent's reply's reported cost as its total", async () => {
+    const { tasks } = await setup(new FakeProvider("w", [{ ...reply("x"), cost: 0.0000054 }]));
+    await tasks.start("x", { background: false }).done;
+    const t = tasks.all[0] as SubagentTask;
+    expect([t.cost, t.costUnknown]).toEqual([0.0000054, false]);
+  });
+
   it("keeps each subagent's latest tool call for the panel", async () => {
     const { tasks } = await setup(new FakeProvider("w", [callTool("c1", "read_file", { path: "a.txt" }), reply("none")]));
     await tasks.start("x", { background: false }).done;
