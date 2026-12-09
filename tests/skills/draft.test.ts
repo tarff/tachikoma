@@ -1,11 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import { Bus, type Events } from "../../src/core/bus.js";
 import { PermissionGate } from "../../src/core/permissions.js";
 import { type Conversation, Session } from "../../src/core/session.js";
 import type { CompletionRequest, Provider, Turn } from "../../src/core/types.js";
 import type { Hit, Palace, Scope } from "../../src/memory/client.js";
 import { LESSONS } from "../../src/memory/paths.js";
+import { OpenAIProvider } from "../../src/providers/openai.js";
 import {
   AFTER_NEW_SKILL, AFTER_OFFER, checked, draftAfterCommand, draftAfterOffer, draftOf, draftRequest, NOTHING_TO_DRAFT,
   TOO_LONG_TO_DRAFT, TOOL_CALL_DRAFT,
@@ -359,6 +361,36 @@ describe("the draft after /new-skill", () => {
     session.load(empty);
     lead.held[0]!.answer(reply(GOOD));
     expect(await got).toBeUndefined();
+  });
+});
+
+// Release 12a plan, step 14: a draft whose request a limit refuses hands back the refusal, with no "could not be
+// drafted" line, after an offer and after /new-skill alike (the window reports it, src/tui/app/queue.ts). The metered
+// lead is an OpenAIProvider of kind ollama made after the global fetch is stubbed (the plan's Part D), the one request
+// already used.
+describe("a draft a limit refuses", () => {
+  const refusing = () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("nothing is sent in this test");
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const budget = new Budget({ limits: { requests: 1 } });
+    budget.takeRequest();
+    return new OpenAIProvider("ollama", "m", budget);
+  };
+
+  it("hands back the refusal after an offer, with no line", async () => {
+    const { session, bus } = sessionOf(refusing());
+    const got = await draftAfterOffer(session, offerOf(), bus, going());
+    expect(got).toBeInstanceOf(BudgetRefusal);
+    expect(got).toMatchObject({ reason: "requests", refused: "request" });
+  });
+
+  it("hands back the refusal after /new-skill, with no line", async () => {
+    const { session } = sessionOf(refusing());
+    const got = await draftAfterCommand(session, "deploys", going());
+    expect(got).toBeInstanceOf(BudgetRefusal);
+    expect(got).toMatchObject({ reason: "requests", refused: "request" });
   });
 });
 

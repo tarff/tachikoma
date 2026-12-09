@@ -1,3 +1,4 @@
+import { BudgetRefusal } from "../core/budget.js";
 import type { Bus } from "../core/bus.js";
 import { visible } from "../core/permissions.js";
 import { type Session, truncate } from "../core/session.js";
@@ -127,9 +128,10 @@ type Drafting = Pick<Session, "lead" | "skillLessons" | "newSkill" | "live">;
 // kept turn's lines its one message, no tools; its spend marked as the lesson ask's, so it adds to the cost and not to
 // the conversation's context. With memory on, one search of the lessons by the lead's reason, a lesson already attached
 // to the error left out before the closest is kept (the user's answer at step 23). Undefined when stopped, or when the
-// offer's conversation changed meanwhile (Q29 (a)).
+// offer's conversation changed meanwhile (Q29 (a)). A request the budget refuses gives the refusal, with no line, for
+// the window to report (release 12a plan, step 14).
 export async function draftAfterOffer(s: Drafting, o: Offer, bus: Bus, signal: AbortSignal):
-  Promise<Drafted | undefined> {
+  Promise<Drafted | BudgetRefusal | undefined> {
   const found = await s.skillLessons(o.reason, signal, o.kept.lessons);
   if (signal.aborted) return undefined;
   const text = offerDraft(o.kept, o.reason, found);
@@ -139,6 +141,7 @@ export async function draftAfterOffer(s: Drafting, o: Offer, bus: Bus, signal: A
     const messages: Message[] = [{ role: "user", parts: [{ type: "text", text }] }];
     turn = await lead.complete({ system: draftRequest(AFTER_OFFER), messages, tools: [], signal, cache: false });
   } catch (err) {
+    if (err instanceof BudgetRefusal) return err; // first (release 12a plan, step 14)
     return signal.aborted ? undefined : notDrafted(errorText(err));
   }
   for (const d of turn.declined ?? []) bus.emit("usage", { ...d, lesson: true });
@@ -148,8 +151,10 @@ export async function draftAfterOffer(s: Drafting, o: Offer, bus: Bus, signal: A
 
 // After `/new-skill [words]`: the request, a blank line and the words, as the user's, after the conversation
 // (Session.newSkill). With memory on and words typed, one search of the lessons by the words; none for a bare
-// `/new-skill`. Undefined when stopped, or when the conversation changed meanwhile (Q29 (a)).
-export async function draftAfterCommand(s: Drafting, words: string, signal: AbortSignal): Promise<Drafted | undefined> {
+// `/new-skill`. Undefined when stopped, or when the conversation changed meanwhile (Q29 (a)). The budget's refusal, as
+// Session.newSkill gives it, with no line (release 12a plan, step 14).
+export async function draftAfterCommand(s: Drafting, words: string, signal: AbortSignal):
+  Promise<Drafted | BudgetRefusal | undefined> {
   const live = s.live();
   const found = words ? await s.skillLessons(words, signal) : [];
   const more = commandDraft(words, found);
@@ -158,8 +163,10 @@ export async function draftAfterCommand(s: Drafting, words: string, signal: Abor
   try {
     turn = await s.newSkill(text, signal);
   } catch (err) {
+    if (err instanceof BudgetRefusal) return err; // first (release 12a plan, step 14)
     return signal.aborted ? undefined : notDrafted(errorText(err));
   }
+  if (turn instanceof BudgetRefusal) return turn;
   if (turn === undefined || signal.aborted || !live()) return undefined;
   return turn === "too long" ? { line: TOO_LONG_TO_DRAFT } : draftOf(turn);
 }

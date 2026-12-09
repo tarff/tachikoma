@@ -26,6 +26,7 @@ import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from ".
 import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
 import { cannot, Session, type SessionOptions } from "../../src/core/session.js";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { DOUBLE_PRESS_MS, NAMES } from "../../src/tui/app/constants.js";
@@ -289,6 +290,7 @@ async function mount(
     // for its project folder, with Tachikoma's data folder; SearchCode registered with the session, offered as the
     // service says. None when not given.
     search?: (bus: Bus, root: string) => { service: Search; data: string };
+    budget?: Budget; // the session's budget controller (release 12a plan, step 14); none when not given
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -401,6 +403,7 @@ async function mount(
     rewinding: windowSessions,
     ...(opts.offers ? { offers: true } : {}),
     ...(skill && opts.skills?.listed ? { skills: skill } : {}),
+    ...(opts.budget ? { budget: opts.budget } : {}),
   });
   // As cli.tsx hands them to the window, with what a save needs (step 25).
   const typing: AppProps["skills"] = registry && skill
@@ -19853,5 +19856,80 @@ describe("App's review of a draft", { timeout: 30_000 }, () => {
       await press(app, "\r");
       await coloured(RED, "The skill could not be saved (");
     });
+  });
+});
+
+// Release 12a plan, step 14: with the requests used up and the limit's line already said once, what the user asks for
+// between turns and the budget refuses says the line once more and nothing else: the budget reports one more hit, which
+// the launch turns into the `limit` event (the window's own line for it is step 20's), no red or grey line is said, the
+// lead stays as it was, and nothing becomes an unhandled rejection. The lead is an OpenAIProvider of kind ollama made
+// after the global fetch is stubbed (the plan's Part D).
+describe("a limit refuses what the user asked for between turns", () => {
+  // One reply whose usage makes the lead's ratio so large that the conversation fits no smaller window.
+  const noted = {
+    id: "c1",
+    object: "chat.completion",
+    created: 0,
+    model: "m",
+    choices: [{ index: 0, finish_reason: "stop", logprobs: null, message: { role: "assistant", refusal: null, content: "noted" } }],
+    usage: { prompt_tokens: 1_000_000, completion_tokens: 20, total_tokens: 1_000_020 },
+  };
+  // A window whose session's one request is used, after a conversation of one turn when `talk`, and whose limit's line
+  // was said once: a request asked for after it was refused. `hits` is every hit the budget reports.
+  async function spent(talk: boolean, more: Parameters<typeof mount>[1] = {}) {
+    const replies = talk ? [noted] : [];
+    vi.stubGlobal("fetch", async () => {
+      const next = replies.shift();
+      if (!next) throw new Error("nothing more is sent in this test");
+      return new Response(JSON.stringify(next), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const budget = new Budget({ limits: { requests: 1 } });
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    const m = await mount([], { lead: new OpenAIProvider("ollama", "m", budget), budget, save: true, ...more });
+    if (talk) await m.session.send("x".repeat(2000));
+    else budget.takeRequest();
+    expect(() => budget.takeRequest()).toThrow(BudgetRefusal);
+    expect(hits).toEqual(["requests"]);
+    return { ...m, budget, hits };
+  }
+  // Said once more, and nothing else on the screen: no line of the shortening's, the switch's or the draft's.
+  async function saidOnceMore(app: ReturnType<typeof render>, hits: string[]) {
+    await waitFor(() => hits.length === 2);
+    await tick();
+    expect(hits).toEqual(["requests", "requests"]);
+    const frame = app.lastFrame()!.replaceAll(/ *\n */g, " ");
+    for (const line of ["✗", "could not be", "was not made the lead", "lead is now", "budget:", "Skipped"]) expect(frame).not.toContain(line);
+  }
+
+  it("limit refuses /compact: the line once more, nothing else", async () => {
+    const { app, session, hits } = await spent(true);
+    const before = structuredClone(session.messages);
+    await type(app, "/compact");
+    await saidOnceMore(app, hits);
+    expect(session.messages).toEqual(before);
+  });
+
+  it("limit refuses /lead to a model that needs a shortening: the line once more, the lead unchanged", async () => {
+    const newLead: Provider = { id: "fake:b", complete: async () => reply("hi"), contextWindow: async () => 1000 };
+    const { app, session, hits } = await spent(true, { newLead });
+    await type(app, "/lead fake:b");
+    await saidOnceMore(app, hits);
+    expect(session.lead.id).toBe("ollama:m");
+  });
+
+  it("limit refuses /new-skill: the line once more, nothing else", async () => {
+    const { app, hits } = await spent(false);
+    await type(app, "/new-skill deploys");
+    await saidOnceMore(app, hits);
+  });
+
+  it("limit refuses a yes to a skill offer: the line once more, nothing else", async () => {
+    const { app, bus, hits } = await spent(false, { offers: true });
+    bus.emit("offer", { reason: "reading the right file", kept: { failed: { name: "read_file", input: {} }, error: "ENOENT", lessons: [] }, live: () => true });
+    await until(app, "This could be a skill: reading the right file. Draft it? [y/n]");
+    await press(app, "y");
+    await saidOnceMore(app, hits);
   });
 });

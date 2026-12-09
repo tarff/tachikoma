@@ -1,5 +1,6 @@
 import type { Workspace } from "../exec/workspace.js";
 import type { Cache } from "../providers/pictures.js";
+import { BudgetRefusal } from "./budget.js";
 import { callText } from "./exportText.js";
 import { characters, fits, type Sizes } from "./fit.js";
 import { REWIND_WORDS } from "./rewindWords.js";
@@ -117,6 +118,7 @@ export async function shorten(s: Shortening, when: When): Promise<{ messages: Me
     }
     return { problem: STILL_TOO_BIG };
   } catch (err) {
+    if (err instanceof BudgetRefusal) throw err; // passed on unchanged, never a problem (release 12a plan, step 14)
     if (err instanceof Problem) return { problem: err.message };
     if (s.signal?.aborted) return { problem: CANCELLED }; // fits() lets a stop through
     throw err;
@@ -203,6 +205,8 @@ async function ask(s: Asking, part: Message[]): Promise<string | undefined> {
   try {
     turn = await s.lead.complete({ ...pictures(s), system: s.system, messages: sentAll(messages), tools: s.tools, signal: s.signal });
   } catch (err) {
+    // The budget's refusal first, passed on unchanged for the caller (release 12a plan, step 14).
+    if (err instanceof BudgetRefusal) throw err;
     if (s.signal?.aborted) throw new Problem(CANCELLED);
     if (s.lead.tooLong?.(err)) return undefined;
     throw new Problem(errorText(err));

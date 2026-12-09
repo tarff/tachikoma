@@ -3,6 +3,7 @@ import path from "node:path";
 import type { Prompt } from "@modelcontextprotocol/client";
 import { withLock } from "../../auth/lock.js";
 import { leadGone, type Opened, tidyOpened } from "../../clilib.js";
+import { BudgetRefusal } from "../../core/budget.js";
 import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
@@ -736,6 +737,8 @@ export const queue = (ui: UI, fns: Fns) => {
       if (hooked && !(await switchAllowed(provider, source, spec, signal))) return null;
       return room ? ui.session.makeRoom(provider, signal) : undefined;
     });
+    // A shortening the budget refused: reported, the lead staying as it was (release 12a plan, step 14).
+    if (problem instanceof BudgetRefusal) return limitRefused(problem);
     if (signal.aborted || problem === null) return;
     if (problem === undefined) {
       // After a cut the status line's number is 0 until the next reply: the kept request's size instead, null with no
@@ -802,13 +805,19 @@ export const queue = (ui: UI, fns: Fns) => {
   const compact = async (focus: string) => {
     if (!ui.session.messages.length) return fns.say(gray(SHORTEN_WORDS.nothing));
     const { got: problem } = await between((signal) => ui.session.compact(focus, signal));
+    if (problem instanceof BudgetRefusal) return limitRefused(problem); // release 12a plan, step 14
     if (problem === CANCELLED) fns.say({ text: `✗ ${cannot(CANCELLED)}`, color: "error" });
   };
+  // Something the user asked for between turns that the budget refused, taken quietly: no line of its own, reported to
+  // the controller as the user's (A9), so the limit's line is said once more by the `limit` event (release 12a plan,
+  // step 14).
+  const limitRefused = (r: BudgetRefusal) => void ui.session.budget?.userRefused(r);
   // A draft of a skill (release 10 plan, step 23), asked for as /compact asks for its summary (between): what is typed
   // waits in the queue, and Esc or Ctrl-C stops it, saying nothing, an answer that comes after changing nothing. The
   // draft goes to the user's review (review.ts, step 25), which shows it whole.
-  const drafting = async (make: (signal: AbortSignal) => Promise<Drafted | undefined>) => {
+  const drafting = async (make: (signal: AbortSignal) => Promise<Drafted | BudgetRefusal | undefined>) => {
     const { got, signal } = await between(make);
+    if (got instanceof BudgetRefusal) return limitRefused(got); // release 12a plan, step 14
     if (signal.aborted || !got) return;
     // A failed request's line grey, as approved; too long and a tool call red (step 23's review).
     if ("line" in got) return fns.say(got.grey ? gray(got.line) : { text: got.line, color: "error" });

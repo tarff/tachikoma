@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import { callText } from "../../src/core/exportText.js";
 import { Sizes } from "../../src/core/fit.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
@@ -18,6 +19,7 @@ import {
 } from "../../src/core/shorten.js";
 import type { CompletionRequest, Message, Provider, ToolCall, ToolSpec, Turn, Usage } from "../../src/core/types.js";
 import type { Workspace } from "../../src/exec/workspace.js";
+import { OpenAIProvider } from "../../src/providers/openai.js";
 
 // Release 8a plan, Task 11 (design, "How shortening works"; choices 22-23).
 
@@ -400,6 +402,31 @@ describe("problems", () => {
   it("calls a reply with no text, only calls, empty", async () => {
     const calls: Turn = { parts: [call("c9", "a.txt")], usage };
     expect(await run(new Lead([calls]), [user("hi")], "between").result).toEqual({ problem: EMPTY_SUMMARY });
+  });
+
+  // Release 12a plan, step 14: the budget's refusal of the summary request passes through unchanged, never as a
+  // shortening problem, also when the caller's stop came with it. The metered lead is an OpenAIProvider of kind ollama,
+  // made after the global fetch is stubbed (the plan's Part D), with its one request already used.
+  it("lets the budget's refusal of a summary request through unchanged, not as a problem", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("nothing is sent in this test");
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const budget = new Budget({ limits: { requests: 1 } });
+    budget.takeRequest();
+    const metered = new OpenAIProvider("ollama", "m", budget) as unknown as Lead;
+    const refusal = await run(metered, [user("hi"), said("hello")], "between").result.catch((e: unknown) => e);
+    expect(refusal).toBeInstanceOf(BudgetRefusal);
+    expect(refusal).toMatchObject({ reason: "requests", refused: "request" });
+    const stop = new AbortController();
+    const given = new BudgetRefusal("time", "request");
+    const stopped = new Lead([
+      () => {
+        stop.abort();
+        throw given;
+      },
+    ]);
+    await expect(run(stopped, [user("hi"), said("hello")], "between", { signal: stop.signal }).result).rejects.toBe(given);
   });
 });
 

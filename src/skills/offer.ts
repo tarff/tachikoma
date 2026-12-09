@@ -1,3 +1,5 @@
+import { BudgetRefusal } from "../core/budget.js";
+import { skipped } from "../core/budgetText.js";
 import type { Bus } from "../core/bus.js";
 import { truncate } from "../core/session.js";
 import type { Message, Provider, Turn } from "../core/types.js";
@@ -76,8 +78,11 @@ export async function askOffer(lead: Provider, text: string, signal: AbortSignal
   let turn: Turn;
   try {
     const messages: Message[] = [{ role: "user", parts: [{ type: "text", text }] }];
-    turn = await lead.complete({ system: OFFER_REQUEST, messages, tools: [], signal, cache: false });
-  } catch {
+    // Optional, so a limit's refusal of it never counts as hitting the limit (release 12a plan, step 14; A10).
+    turn = await lead.complete({ system: OFFER_REQUEST, messages, tools: [], signal, cache: false, optional: true });
+  } catch (err) {
+    // Refused by a limit: W27 is said, and nothing is given (release 12a plan, step 14).
+    if (err instanceof BudgetRefusal) bus.emit("note", skipped("offer", err.reason));
     return undefined;
   }
   for (const d of turn.declined ?? []) bus.emit("usage", { ...d, lesson: true });

@@ -1,3 +1,5 @@
+import { BudgetRefusal } from "../core/budget.js";
+import { judgeNotAsked } from "../core/budgetText.js";
 import type { Bus } from "../core/bus.js";
 import type { Action, Judge } from "../core/permissions.js";
 import { errorText, type Message, type Provider, type Turn } from "../core/types.js";
@@ -109,6 +111,9 @@ export async function judge(provider: Provider, input: JudgeInput, signal: Abort
     const messages: Message[] = [{ role: "user", parts: [{ type: "text", text: request(input) }] }];
     turn = await provider.complete({ system: SYSTEM, messages, tools: [], signal, cache: false });
   } catch (err) {
+    // The budget's refusal first: the call is refused as an unreachable judge's is, with W33, and no judge error
+    // (release 12a plan, step 14).
+    if (err instanceof BudgetRefusal) return { allow: false, reason: judgeNotAsked(err.reason), noVerdict: "unreachable" };
     signal.throwIfAborted();
     const message = errorText(err);
     // `lead` is the model that made the failed request, as a subagent's errors carry its own model there (tasks.ts).

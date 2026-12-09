@@ -6,6 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import { privateDir } from "../../src/auth/private.js";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import type { ErrorEvent, Events } from "../../src/core/bus.js";
 import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
 import { callText } from "../../src/core/exportText.js";
@@ -40,6 +41,7 @@ import { type Ran, runHook } from "../../src/hooks/run.js";
 import type { Offered } from "../../src/mcp/servers.js";
 import type { McpTools } from "../../src/mcp/tools.js";
 import type { Effort } from "../../src/providers/anthropic.js";
+import { OpenAIProvider } from "../../src/providers/openai.js";
 import { fitted, LIMITS } from "../../src/providers/pictures.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
@@ -3503,6 +3505,94 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       expect(existsSync(transcript.file)).toBe(false);
     });
   });
+
+  // Release 12a plan, step 14: a request the budget refuses ends what asked for it, quietly: a turn ends with the limit
+  // ending, with no provider error, no StopFailure and no shortening line; /compact's and /lead's shortening hand the
+  // refusal back. A metered provider is an OpenAIProvider of kind ollama made after the global fetch is stubbed (the
+  // plan's Part D); the stub answers each request with the next of `replies`, whatever address is asked.
+  describe("a request the budget refuses (release 12a plan, step 14)", () => {
+    const chat = (message: Record<string, unknown>, finish = "stop", prompt = 100) => ({
+      id: "c1",
+      object: "chat.completion",
+      created: 0,
+      model: "m",
+      choices: [{ index: 0, finish_reason: finish, logprobs: null, message: { role: "assistant", refusal: null, content: null, ...message } }],
+      usage: { prompt_tokens: prompt, completion_tokens: 20, total_tokens: prompt + 20 },
+    });
+    const echoes = chat({ tool_calls: [{ id: "c1", type: "function", function: { name: "echo", arguments: '{"text":"ping"}' } }] }, "tool_calls");
+    // One reply whose usage makes the lead's ratio so large that any later request is past a small /autocompact size.
+    const huge = chat({ content: "noted" }, "stop", 1_000_000);
+    function stubbed(...replies: object[]) {
+      const sent: unknown[] = [];
+      vi.stubGlobal("fetch", async (_url: string | URL, init?: RequestInit) => {
+        sent.push(JSON.parse(String(init?.body)));
+        const next = replies.shift();
+        if (!next) throw new Error("no more replies in this test");
+        return new Response(JSON.stringify(next), { status: 200, headers: { "content-type": "application/json" } });
+      });
+      onTestFinished(() => void vi.unstubAllGlobals());
+      return sent;
+    }
+    const hitsOf = (budget: Budget) => {
+      const hits: string[] = [];
+      budget.onHit((r) => hits.push(r));
+      return hits;
+    };
+    const stopHooks: Said[] = [{ event: "StopFailure" }, { event: "Stop" }];
+
+    it("ends the turn with the limit ending when the request after a round of calls is refused, saying nothing else", async () => {
+      const sent = stubbed(echoes);
+      const budget = new Budget({ limits: { requests: 1 } });
+      const hits = hitsOf(budget);
+      const { session, errors, inputs } = await setup(new OpenAIProvider("ollama", "m", budget), { budget }, stopHooks);
+      expect(await session.send("go")).toEqual({ limit: "requests" });
+      expect(session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+      expect(session.messages[2]!.parts).toEqual([{ type: "tool_result", callId: "c1", output: "ping", isError: false }]);
+      expect([sent.length, errors, inputs(), hits]).toEqual([1, [], [], ["requests"]]);
+    });
+
+    it("counts the --fallback retry as a request, and ends the turn with the limit ending when none is left for it", async () => {
+      const refused = chat({ content: "" }, "content_filter");
+      const sent = stubbed(refused, chat({ content: "rescued" }), refused);
+      const two = new Budget({ limits: { requests: 2 } });
+      const rescued = await setup(new OpenAIProvider("ollama", "a", two), { budget: two, fallback: new OpenAIProvider("ollama", "b", two) });
+      expect(await rescued.session.send("go")).toBeUndefined();
+      expect([texts(rescued.session.messages.at(-1)!), two.snapshot().requests.used]).toEqual([["rescued"], 2]);
+      const one = new Budget({ limits: { requests: 1 } });
+      const hits = hitsOf(one);
+      const { session, errors, inputs } = await setup(new OpenAIProvider("ollama", "a", one), { budget: one, fallback: new OpenAIProvider("ollama", "b", one) }, stopHooks);
+      expect(await session.send("go")).toEqual({ limit: "requests" });
+      expect([sent.length, errors, inputs(), hits, session.messages.map((m) => m.role)]).toEqual([3, [], [], ["requests"], ["user"]]);
+    });
+
+    it("ends the turn with the limit ending when its shortening's summary request is refused, saying no shortening line", async () => {
+      const sent = stubbed(huge);
+      const budget = new Budget({ limits: { requests: 1 } });
+      const { session, errors, summaries, inputs } = await setup(new OpenAIProvider("ollama", "m", budget), { budget }, stopHooks);
+      await session.send(big);
+      const fired = inputs().length; // the first turn's own Stop
+      session.autoCompact = 1000;
+      expect(await session.send("now this")).toEqual({ limit: "requests" });
+      expect([sent.length, errors, summaries, inputs().slice(fired)]).toEqual([1, [], [], []]);
+    });
+
+    it("hands the refusal back from /compact's and /lead's shortening, saying nothing and changing nothing", async () => {
+      stubbed(huge);
+      const budget = new Budget({ limits: { requests: 1 } });
+      const hits = hitsOf(budget);
+      const { session, errors, summaries } = await setup(new OpenAIProvider("ollama", "m", budget), { budget });
+      await session.send(big);
+      const before = structuredClone(session.messages);
+      const compacted = await session.compact("");
+      expect(compacted).toBeInstanceOf(BudgetRefusal);
+      expect(compacted).toMatchObject({ reason: "requests" });
+      const smaller: Provider = { id: "fake:b", complete: async () => reply("hi"), contextWindow: async () => 1000 };
+      const made = await session.makeRoom(smaller);
+      expect(made).toBeInstanceOf(BudgetRefusal);
+      expect([errors, summaries, session.messages, session.lead.id, hits]).toEqual([[], [], before, "ollama:m", ["requests"]]);
+      expect(session.budget).toBe(budget);
+    });
+  });
 });
 
 // Release 8b plan, Task 6 (design, "Tool hooks"; choices 10, 15 and 16): PreToolUse before each call, its answer against
@@ -6798,7 +6888,7 @@ describe("Session, the lesson ask", { timeout: 15_000 }, () => {
     await s.done();
     const message = asked('shell {"command":"git push origin main"}', AUTH,
       'shell {"command":"git push --force-with-lease"}');
-    expect(s.asks()).toEqual([{ system: REQUEST, tools: [], cache: false,
+    expect(s.asks()).toEqual([{ system: REQUEST, tools: [], cache: false, optional: true, // release 12a plan, step 14
       messages: [{ role: "user", parts: [{ type: "text", text: message }] }] }]);
     expect(message.startsWith("Failed call: ")).toBe(true);
     // Every request the provider received but the turn's own three is the ask.
@@ -7118,7 +7208,7 @@ describe("Session, the offer of a skill (release 10 plan, step 22b)", { timeout:
     await s.session.send("go");
     const messages = structuredClone(s.session.messages);
     expect(s.lead.offers.map((o) => o.request)).toEqual([{ system: OFFER_REQUEST, tools: [], cache: false,
-      messages: [{ role: "user", parts: [{ type: "text", text: FIXED }] }] }]);
+      optional: true, messages: [{ role: "user", parts: [{ type: "text", text: FIXED }] }] }]); // release 12a plan, step 14
     s.lead.offers[0]!.answer("retrying a flaky tool once");
     await sleep(0);
     expect(s.said).toEqual([{ reason: "retrying a flaky tool once", live: expect.any(Function), kept: {

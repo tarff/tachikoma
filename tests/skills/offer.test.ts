@@ -1,7 +1,10 @@
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { Budget } from "../../src/core/budget.js";
+import { skipped } from "../../src/core/budgetText.js";
 import { Bus, type Events } from "../../src/core/bus.js";
 import type { CompletionRequest, Turn } from "../../src/core/types.js";
+import { OpenAIProvider } from "../../src/providers/openai.js";
 import { askOffer, keptOf, OFFER_REQUEST, offerQuestion, offerRequest } from "../../src/skills/offer.js";
 import { FakeProvider, reply, usage } from "../helpers.js";
 
@@ -97,7 +100,8 @@ describe("the request to the lead", () => {
     "the conversation", async () => {
     const s = await asked(reply("pushing to a protected branch"));
     expect(s.reason).toBe("pushing to a protected branch");
-    expect(s.lead.requests).toEqual([{ system: APPROVED, tools: [], cache: false,
+    // Marked optional (release 12a plan, step 14), so a limit's refusal of it never counts as hitting the limit (A10).
+    expect(s.lead.requests).toEqual([{ system: APPROVED, tools: [], cache: false, optional: true,
       messages: [{ role: "user", parts: [{ type: "text", text: "Failed call: x\nIts error: y" }] }] }]);
     expect(s.spent).toEqual([{ provider: "fake:a", usage, lesson: true }]);
   });
@@ -118,5 +122,25 @@ describe("the request to the lead", () => {
     stop.abort();
     const s = await asked(reply("a reason"), stop.signal);
     expect([s.reason, s.lead.requests]).toEqual([undefined, []]);
+  });
+
+  // Release 12a plan, step 14 (A10): refused by a limit, the offer says W27 on the note event and gives nothing; its
+  // request is optional, so the refusal reports no hit. The metered lead is an OpenAIProvider of kind ollama made after
+  // the global fetch is stubbed (the plan's Part D), the one request already used.
+  it("says the skipped line and gives nothing when a limit refuses its request, reporting no hit", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("nothing is sent in this test");
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const budget = new Budget({ limits: { requests: 1 } });
+    budget.takeRequest();
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    const bus = new Bus();
+    const notes: string[] = [];
+    bus.on("note", (line) => notes.push(line));
+    const reason = await askOffer(new OpenAIProvider("ollama", "m", budget), "Failed call: x\nIts error: y", new AbortController().signal, bus);
+    expect([reason, notes, hits]).toEqual([undefined, ["Skipped the skill offer: the request limit ran out."], []]);
+    expect(notes).toEqual([skipped("offer", "requests")]);
   });
 });

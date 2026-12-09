@@ -1,8 +1,10 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
+import { Budget } from "../../src/core/budget.js";
+import { skipped } from "../../src/core/budgetText.js";
 import { Bus, type ErrorEvent, type Events } from "../../src/core/bus.js";
 import { PermissionGate } from "../../src/core/permissions.js";
 import { type Conversation, Session } from "../../src/core/session.js";
@@ -11,6 +13,7 @@ import type { CompletionRequest, Provider, Turn } from "../../src/core/types.js"
 import { askLesson, LESSON_REQUEST, lessonRequest, pairOf, type Ran } from "../../src/memory/lessons.js";
 import { Memory } from "../../src/memory/memory.js";
 import { LESSONS, WING } from "../../src/memory/paths.js";
+import { OpenAIProvider } from "../../src/providers/openai.js";
 import { defineTool, type ToolContext } from "../../src/tools/tool.js";
 import { callTool, FakeProvider, Held, reply, tempDir, usage } from "../helpers.js";
 
@@ -123,9 +126,10 @@ describe("asking for a lesson", () => {
     return { line, provider, spent, errors };
   };
 
+  // Marked optional (release 12a plan, step 14), so a limit's refusal of it never counts as hitting the limit (A10).
   it("sends one request, the approved text its system prompt, no tools, its one message the three lines", async () => {
     const a = await ask([reply("Push failed on auth; a fresh token fixed it; look for 'Authentication failed'.")]);
-    expect(a.provider.requests).toEqual([{ system: LESSON_REQUEST, tools: [], cache: false,
+    expect(a.provider.requests).toEqual([{ system: LESSON_REQUEST, tools: [], cache: false, optional: true,
       messages: [{ role: "user", parts: [{ type: "text", text: TEXT }] }] }]);
     expect(a.line).toBe("Push failed on auth; a fresh token fixed it; look for 'Authentication failed'.");
   });
@@ -154,6 +158,28 @@ describe("asking for a lesson", () => {
     // 100,000 code points, 200,000 UTF-16 units: held, as MemPalace counts by code point.
     const emoji = "\u{1F600}".repeat(100_000);
     expect((await ask([reply(emoji)])).line).toBe(emoji);
+  });
+
+  // Release 12a plan, step 14 (A10): refused by a limit, the lesson question says W26 on the note event and gives
+  // nothing; its request is optional, so the refusal reports no hit. The metered lead is an OpenAIProvider of kind ollama
+  // made after the global fetch is stubbed (the plan's Part D), the one request already used.
+  it("says the skipped line and gives nothing when a limit refuses its request, reporting no hit", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("nothing is sent in this test");
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const budget = new Budget({ limits: { requests: 1 } });
+    budget.takeRequest();
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    const bus = new Bus();
+    const notes: string[] = [];
+    const errors: ErrorEvent[] = [];
+    bus.on("note", (line) => notes.push(line));
+    bus.on("error", (e) => errors.push(e));
+    const line = await askLesson(new OpenAIProvider("ollama", "m", budget), TEXT, new AbortController().signal, bus);
+    expect([line, notes, errors, hits]).toEqual([undefined, ["Skipped the lesson question: the request limit ran out."], [], []]);
+    expect(notes).toEqual([skipped("lesson", "requests")]);
   });
 
   it("reports its spend marked as the lesson ask's, the declined attempts' too", async () => {
