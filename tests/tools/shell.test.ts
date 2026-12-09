@@ -1,10 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { Budget } from "../../src/core/budget.js";
 import { type GateOptions, type Mode, PermissionGate } from "../../src/core/permissions.js";
-import { Tasks } from "../../src/core/tasks.js";
+import { Session } from "../../src/core/session.js";
+import { type CommandTask, Tasks } from "../../src/core/tasks.js";
+import type { ExecResult, Running } from "../../src/exec/executor.js";
 import { shellFor } from "../../src/exec/local.js";
+import { CommandLog } from "../../src/exec/log.js";
 import { shellTools } from "../../src/tools/commands.js";
 import type { ToolContext } from "../../src/tools/tool.js";
-import { Bus, FakeProvider, standInRun, tempContext } from "../helpers.js";
+import { Bus, callTool, FakeProvider, reply, standInRun, tempContext } from "../helpers.js";
 
 // The shell tool as cli.tsx makes it, over a task list of its own for each call (background commands plan, Task 5).
 const shellToolOf = (shell: string, ctx: ToolContext) =>
@@ -89,5 +93,56 @@ describe("shell tool and the dangerous-command check", () => {
     const { ctx, ran } = await withFake("project", false, "Not allowed in -p mode, where nobody can approve it", { headless: true });
     await expect(shellTool.run({ command: push }, ctx)).rejects.toThrow(`Not allowed: this command matches the dangerous-command check (${danger}: ${push}).`);
     expect(ran).toEqual([]);
+  });
+});
+
+// Release 12a plan, step 17: a command asks the budget controller just before it starts, after its permission, and one
+// handed to the task list while a hard stop is in force is stopped there at once. The executor is a stand-in, so no
+// command here runs.
+describe("shell tool and the budget (release 12a plan, step 17)", () => {
+  const ok: ExecResult = { code: 0, signal: null, stdout: "", stderr: "" };
+  const UNKNOWN = "a request's charge was not reported, and the cost limit cannot be counted on alone";
+  const tasksOf = (ctx: ToolContext, budget: Budget) =>
+    new Tasks({ bus: new Bus(), max: 8, worker: () => new FakeProvider("w", []), system: "sub", tools: [], ctx, budget });
+
+  // The session is given no controller of its own here, so its gate does not ask again at the yes (step 15): the shell
+  // tool's own ask is the one that refuses, and the session's catch makes it W28.
+  it.each([false, true])("starts nothing when the run went onto the unknown path while the permission question was " +
+    "open (background: %s), the call's result W28", async (background) => {
+    const budget = new Budget({ limits: { cost: 1_000_000 }, setTimer: () => 0, clearTimer: () => {} });
+    const ctx = await tempContext();
+    const started: string[] = [];
+    const executor = { ...ctx.executor, start: (command: string) => (started.push(command), standInRun(Promise.resolve(ok))) };
+    const gate = new PermissionGate("ask", async () => (budget.settle("unknown"), true));
+    const [shell] = shellTools(tasksOf(ctx, budget), { shell: "bash", headless: false });
+    const lead = new FakeProvider("a", [callTool("c1", "shell", { command: "npm test", background }), reply("done")]);
+    const session = new Session({ lead, tools: [shell!], system: "t", ctx: { ...ctx, gate, executor }, bus: new Bus() });
+    await session.send("go");
+    const outputs = session.messages[2]!.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []));
+    expect([outputs, started]).toEqual([[`Not run: ${UNKNOWN}.`], []]);
+  });
+
+  it("stops a foreground command moved to the background in the same moment a hard stop fires, recording W32 and " +
+    "starting no turn", async () => {
+    const budget = new Budget({ limits: { cost: 100 }, setTimer: () => 0, clearTimer: () => {} });
+    const ctx = await tempContext();
+    const tasks = tasksOf(ctx, budget);
+    budget.addStopper(() => tasks.budgetStop(budget.snapshot().blocked!));
+    let end!: (r: ExecResult) => void;
+    const done = new Promise<ExecResult>((r) => (end = r));
+    const stop = vi.fn(() => end({ code: null, signal: "SIGKILL", stdout: "", stderr: "" }));
+    const run: Running = { log: new CommandLog(), done, stop };
+    const executor = { ...ctx.executor, start: () => run };
+    const [shell] = shellTools(tasks, { shell: "bash", headless: false });
+    // The turn's signal carries the budget's stop, as the session's does (step 15).
+    const call = shell!.run({ command: "npm run dev" }, { ...ctx, executor, signal: budget.signal });
+    await vi.waitFor(() => expect(tasks.holding).toBeDefined());
+    tasks.moveForeground();
+    budget.settle({ units: 100 });
+    expect(await call).toBe("Moved to the background as t1 by the user.");
+    const t = tasks.get("t1") as CommandTask;
+    expect([stop.mock.calls.length, t.state, tasks.running, tasks.wakes()]).toEqual([1, "stopped", 0, false]);
+    await t.done;
+    expect(tasks.take()).toEqual(["Background command t1 (npm run dev) was stopped: the cost limit ran out."]);
   });
 });

@@ -17,6 +17,7 @@ import type { ServerConfig } from "../../src/mcp/config.js";
 import { Servers } from "../../src/mcp/servers.js";
 import { OpenAIProvider } from "../../src/providers/openai.js";
 import { BoxState } from "../../src/sandbox/executor.js";
+import { firstLine } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { readFileTool } from "../../src/tools/files.js";
 import { Bus, FakeProvider, Held, callTool, collectErrors, fileTempDir, reply, tempContext, tempDir, texts, usage } from "../helpers.js";
@@ -1313,5 +1314,87 @@ describe("Tasks and the budget (release 12a plan, step 16)", () => {
     second.answer("y");
     await b.done;
     expect(tasks.takingPart()).toEqual([]);
+  });
+});
+
+// Release 12a plan, step 17 (answers.md item 35): the budget's stop takes background commands too, and each background
+// command counts as work.
+describe("Tasks, commands and the budget (release 12a plan, step 17)", () => {
+  // A command whose stop only starts its kill (`box`, as in the sandbox) or ends it at once; `end` settles its run.
+  function command(box: boolean) {
+    let end!: (r: ExecResult) => void;
+    const done = new Promise<ExecResult>((r) => (end = r));
+    const kill = () => end({ code: null, signal: "SIGKILL", stdout: "", stderr: "" });
+    const stop = vi.fn(box ? () => {} : kill);
+    const run: Running = { log: new CommandLog(), done, stop, ...(box ? { stopsLater: true as const } : {}) };
+    return { run, stop, kill };
+  }
+
+  it("stops a running subagent and running commands at the budget's stop, the subagent with W31 and each command with " +
+    "W32, starting no turn, its wait resolving only once all have ended, a box's kill included", async () => {
+    // A worker whose request, once stopped, ends only when let go.
+    let letGo!: () => void;
+    const gone = new Promise<void>((r) => (letGo = r));
+    let asked = 0;
+    const worker: Provider = {
+      id: "fake:slow",
+      complete: (req) => new Promise((_, reject) => {
+        asked++;
+        req.signal?.addEventListener("abort", () => void gone.then(() => reject(new Error("aborted"))));
+      }),
+    };
+    const budget = new Budget({ limits: { cost: 100 } });
+    const { tasks } = await setup(worker, { budget });
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = tasks.budgetStop(budget.snapshot().blocked!)));
+    const sub = tasks.start("a", { background: true });
+    const [box, host] = [command(true), command(false)];
+    const inBox = tasks.adopt(box.run, { command: "npm run dev" });
+    const onHost = tasks.adopt(host.run, { command: "npm run watch" });
+    await vi.waitFor(() => expect(asked).toBe(1));
+    budget.settle({ units: 100 });
+    let resolved = false;
+    void stopping!.then(() => (resolved = true));
+    await settle();
+    // The box's command still runs until its kill has run there; the host's counts as stopped at once.
+    expect([box.stop.mock.calls.length, host.stop.mock.calls.length]).toEqual([1, 1]);
+    expect([resolved, sub.state, inBox.state, onHost.state]).toEqual([false, "running", "running", "stopped"]);
+    letGo();
+    await settle();
+    expect([resolved, sub.state, inBox.state]).toEqual([false, "failed", "running"]);
+    box.kill();
+    await stopping;
+    expect([sub.state, inBox.state, onHost.state, tasks.running]).toEqual(["failed", "stopped", "stopped", 0]);
+    expect([firstLine(inBox), firstLine(onHost)]).toEqual([
+      "Background command t2 (npm run dev) was stopped: the cost limit ran out.",
+      "Background command t3 (npm run watch) was stopped: the cost limit ran out.",
+    ]);
+    expect(tasks.wakes()).toBe(false);
+    tasks.close(); // finds nothing running, so it changes nothing
+    expect([inBox.state, inBox.stoppedBy, box.stop.mock.calls.length, host.stop.mock.calls.length]).toEqual(["stopped", "budget", 1, 1]);
+    expect(tasks.take()).toEqual([
+      "Background command t3 (npm run watch) was stopped: the cost limit ran out.",
+      "Background task t1 (a) failed: t1 was stopped: the cost limit ran out.",
+      "Background command t2 (npm run dev) was stopped: the cost limit ran out.",
+    ]);
+  });
+
+  it("counts a background command as work from its adoption to its end, while the lead has a question open too", async () => {
+    let now = 0;
+    const budget = new Budget({ now: () => now, setTimer: () => 0, clearTimer: () => {} });
+    const { tasks } = await setup(new Held(), { budget });
+    const endTurn = budget.turn();
+    const answered = budget.question();
+    now = 100;
+    const c = command(false);
+    const t = tasks.adopt(c.run, { command: "npm test" });
+    now = 200;
+    expect(budget.snapshot().time.used).toBe(100);
+    c.kill();
+    await t.done;
+    now = 300;
+    expect(budget.snapshot().time.used).toBe(100);
+    answered();
+    endTurn();
   });
 });

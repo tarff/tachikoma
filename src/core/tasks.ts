@@ -8,7 +8,7 @@ import { approveOf, mcpTools } from "../mcp/tools.js";
 import { charged } from "../providers/pricing.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
-import { subagentNotStarted, subagentStopped } from "./budgetText.js";
+import { backgroundStopped, subagentNotStarted, subagentStopped } from "./budgetText.js";
 import { Bus, type ErrorEvent } from "./bus.js";
 import type { Owner, PermissionGate } from "./permissions.js";
 import { type Ended, Session, truncate } from "./session.js";
@@ -62,10 +62,13 @@ export interface CommandTask {
   code?: number | null; // as it ended by itself
   signal?: NodeJS.Signals | null;
   // These two give shell_output's first line (background commands plan, Task 6).
-  stoppedBy?: "user" | "tool" | "limit"; // who stopped it, said in that line (choice 28, the user's), or the -p limit (choice 8)
+  // Who stopped it, said in that line (choice 28, the user's), the -p limit (choice 8), or the budget's stop (release 12a
+  // plan, step 17), whose limit is `ranOut`.
+  stoppedBy?: "user" | "tool" | "limit" | "budget";
+  ranOut?: Reason;
   error?: string; // a rejected run's error, cut as a command is (choices 23, 24)
   // A stop in the box waiting for its kill there, by whom: until then it is still running (user choice 36, PR #18 review).
-  stopping?: "user" | "tool" | "limit";
+  stopping?: "user" | "tool" | "limit" | "budget";
   run: Running;
   done: Promise<void>;
 }
@@ -127,6 +130,7 @@ export class Tasks {
   // limit the budget's stop named, when that stopped it (release 12a plan, step 16).
   #stops = new Map<string, { stop: AbortController; by?: "user" | "tool"; limit?: Reason }>();
   #fallbacks = new Map<string, string>(); // each subagent's fallback, by its id, as it started with it (A18)
+  #working = new Map<string, () => void>(); // each background command's working-time report, ended at its end (A14)
   #next = 1; // the next id's number: from(n) raises it past a loaded conversation's subagents (release 8a plan, choice 4)
 
   constructor(private readonly opts: TasksOptions) {
@@ -211,6 +215,12 @@ export class Tasks {
     return t;
   }
 
+  // A command may start now: the controller is asked just before it starts, after its permission; refused, the refusal
+  // is thrown (release 12a plan, step 17).
+  admitCommand(): void {
+    this.opts.budget?.admit("command");
+  }
+
   // A background command joins the list, started there or moved there from the foreground (background commands plan,
   // choice 6). Its line in the lead's transcript is written before this returns, as a subagent's is (#run), so the id the
   // shell tool hands the model is never handed out again. `limit` is the time limit the tool's timeout asks for under -p.
@@ -233,6 +243,13 @@ export class Tasks {
       (r) => this.#exited(t, r),
       (err: unknown) => this.#failed(t, err),
     );
+    // Its working time, from its adoption to its end (release 12a plan, step 17; A14).
+    const { budget } = this.opts;
+    if (budget) this.#working.set(id, budget.work());
+    // Handed over while a hard stop is in force (a move at the moment the stop fired): stopped at once, as the budget's
+    // stop stops one, so it never goes on untracked.
+    const ranOut = budget?.signal.aborted ? budget.snapshot().blocked : undefined;
+    if (ranOut !== undefined) this.#budgetStop(t, ranOut);
     this.#changed();
     return t;
   }
@@ -276,13 +293,21 @@ export class Tasks {
     this.stop();
   }
 
-  // The budget's stop (release 12a plan, step 16), with the limit it names: every subagent running or waiting stops as
-  // stop() stops it, and ends as failed with W31, its entry for the lead starting no turn. Resolves once each one it
-  // stopped has ended. One still ending after an earlier stop keeps that stop's words, as in stop().
+  // The budget's stop (release 12a plan, steps 16 and 17), with the limit it names: every subagent running or waiting
+  // stops as stop() stops it, and ends as failed with W31 (W31b while it waited for a place); every command running
+  // stops as stop() stops it, and is recorded with W32, in the box once its kill has run there. No entry of theirs starts
+  // a turn. Resolves once each one it stopped has really ended. One still ending after an earlier stop keeps that stop's
+  // words, as in stop().
   budgetStop(reason: Reason): Promise<void> {
-    const ending: Promise<Result>[] = [];
+    const ending: Promise<unknown>[] = [];
     for (const t of this.all) {
-      if (t.kind !== "subagent" || (t.state !== "running" && t.state !== "waiting")) continue;
+      if (t.state !== "running" && t.state !== "waiting") continue;
+      if (t.kind === "command") {
+        if (t.stopping) continue;
+        this.#budgetStop(t, reason);
+        ending.push(t.done);
+        continue;
+      }
       const s = this.#stops.get(t.id)!;
       if (s.stop.signal.aborted) continue;
       s.limit = reason;
@@ -541,6 +566,12 @@ export class Tasks {
     this.#ended(t, "failed", { text: () => deliver(head, t.run.log, t.id), wake: !t.stopping || t.stopping === "limit" });
   }
 
+  // The budget's stop of one command, with the limit that ran out (release 12a plan, step 17).
+  #budgetStop(t: CommandTask, reason: Reason): void {
+    t.ranOut = reason;
+    this.#stop(t, "budget");
+  }
+
   // The -p limit (choice 8). A stop already waiting for the box's kill stands (user choice 36, PR #18 review).
   #limit(t: CommandTask): void {
     if (!t.stopping) this.#stop(t, "limit");
@@ -548,7 +579,7 @@ export class Tasks {
 
   // On the host `done` has settled already, so the stop counts at once. In the box it counts once the kill has run there,
   // the command still running meanwhile: #exited or #failed ends it (user choice 36, PR #18 review).
-  #stop(t: CommandTask, by: "user" | "tool" | "limit"): void {
+  #stop(t: CommandTask, by: "user" | "tool" | "limit" | "budget"): void {
     t.run.stop();
     if (t.run.stopsLater) t.stopping = by;
     else this.#stopped(t, by);
@@ -556,14 +587,17 @@ export class Tasks {
 
   // The -p limit's entry is in the design's words ("With -p"), the output read from the log, as the box's `done` has none
   // for a stopped command (As built, Task 3). A stop by the user or stop_task is said at the next turn without starting
-  // one, as a stopped subagent's note is (choice 7).
-  #stopped(t: CommandTask, by: "user" | "tool" | "limit"): void {
+  // one, as a stopped subagent's note is (choice 7). The budget's stop is said in W32 the same way, starting no turn
+  // (release 12a plan, step 17).
+  #stopped(t: CommandTask, by: "user" | "tool" | "limit" | "budget"): void {
     t.stoppedBy = by;
     if (by === "limit") {
       const head = `Background command "${headCommand(t.command)}" was stopped after reaching its background time limit`;
       return this.#ended(t, "stopped", { text: () => deliver(head, t.run.log, t.id), wake: true });
     }
-    const text = `Background command ${t.id} (${headCommand(t.command)}) was stopped by ${by === "user" ? "the user" : "stop_task"}.`;
+    const text =
+      by === "budget" ? backgroundStopped(t.id, headCommand(t.command), t.ranOut!)
+      : `Background command ${t.id} (${headCommand(t.command)}) was stopped by ${by === "user" ? "the user" : "stop_task"}.`;
     this.#ended(t, "stopped", { text, wake: false });
   }
 
@@ -571,6 +605,8 @@ export class Tasks {
   #ended(t: CommandTask, state: "done" | "failed" | "stopped", said?: { text: string | (() => string); wake: boolean }): void {
     clearTimeout(this.#timers.get(t.id));
     this.#timers.delete(t.id);
+    this.#working.get(t.id)?.();
+    this.#working.delete(t.id);
     t.state = state;
     t.ended = Date.now();
     if (said) {
