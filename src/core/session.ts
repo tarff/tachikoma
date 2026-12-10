@@ -1764,7 +1764,8 @@ export class Session {
         // The refused reply is discarded, never stored, so the history stays append-only.
         const refused = { kind: "refusal", attempted: `response from ${lead.id}`, message: turn.cutOff.detail, lead: lead.id } as const;
         answeredBy = rescue;
-        const rescued = await this.#request(rescue, signal);
+        // A Sonnet 5.5 fallback in a window is sent its own copy, decided now (#forSonnet).
+        const rescued = await this.#request(rescue, signal, this.#forSonnet(rescue));
         // The rescue's "too long" answer is reported as it came: only the lead's request is shortened for.
         if (rescued && "tooLong" in rescued) this.#failed(rescue, rescued.tooLong);
         turn = rescued && !("tooLong" in rescued) && !("failed" in rescued) ? rescued : undefined;
@@ -1952,11 +1953,11 @@ export class Session {
   // One request. Its usage is reported even if the reply is then discarded, because it is billed. A "too long" answer is
   // handed back as it came, with nothing said, for the turn to shorten the history (release 8a plan, choice 20).
   // A failure is handed back as it was shown, for StopFailure, and undefined only for a stop, wherever it came (release
-  // 8e plan, step 10).
-  async #request(provider: Provider, signal?: AbortSignal): Promise<Turn | { tooLong: unknown } | { failed: ErrorEvent } | undefined> {
+  // 8e plan, step 10). `history`: the one a Sonnet 5.5 fallback is sent in place of the conversation's (#forSonnet).
+  async #request(provider: Provider, signal?: AbortSignal, history?: History): Promise<Turn | { tooLong: unknown } | { failed: ErrorEvent } | undefined> {
     const { bus } = this.opts;
     const refused = this.#refusedPictures.has(provider.id);
-    const req = this.#req(provider, signal);
+    const req = this.#req(provider, signal, history);
     // Its tools, when they are not the ones last saved, before its reply's line, so a resume reads what each reply was made
     // under (Task 6b's quality review), in 8a's tools line.
     const tools = madeUnder("", req.tools);
@@ -1998,7 +1999,7 @@ export class Session {
         if (again) {
           this.#refusedPictures.add(provider.id);
           bus.emit("note", `Pictures are left out for ${provider.id} from now on.`);
-          return this.#request(provider, signal);
+          return this.#request(provider, signal, history);
         }
       }
       return { failed };
@@ -3025,16 +3026,27 @@ export class Session {
   // go last in the message; none with no controller or no limit set, and none when a limit already blocks, as the next
   // request is then refused and the turn ends with the message unread (A19; answers.md item 46). In a window, when the
   // model the turn's next request goes to is Claude Sonnet 5.5, only the turn's first message gets it, as the
-  // claude-api guide advises; so too when the fallback is, as a refusal sends it the same messages (the review of
-  // 4584169, finding 2).
+  // claude-api guide advises. A Sonnet 5.5 fallback is sent a copy without them instead (#forSonnet).
   #limits(kind: "first" | "results" | "going"): Part[] {
     const budget = this.opts.budget;
     const now = budget?.snapshot();
     const text = budget && now && now.blocked === undefined && limitsText(now, budget.counts);
     if (!text) return [];
-    const sonnet = [this.#leading, this.#fallback].some((p) => p !== undefined && SONNET_5_5.includes(p.id));
-    if (kind !== "first" && this.opts.interactive && sonnet) return [];
+    if (kind !== "first" && this.opts.interactive && SONNET_5_5.includes(this.#leading.id)) return [];
     return [{ type: "text", text, from: "limits" }];
+  }
+
+  // The history a refusal's rescue sends a Claude Sonnet 5.5 fallback in a window, decided as it is sent: a copy whose
+  // tool results and keep-going messages hold none of the model's limits, as that model's own would not; the messages
+  // that start a turn, and a shortening's, keep theirs, and the conversation and its transcript keep every part (the
+  // review of ea0ee82; answers.md items 66 and 67). None, the history as it is, for another fallback or under -p.
+  #forSonnet(rescue: Provider): History | undefined {
+    if (!this.opts.interactive || !SONNET_5_5.includes(rescue.id)) return undefined;
+    const limits = (p: Part) => p.type === "text" && p.from === "limits";
+    const going = (p: Part | undefined) => p?.type === "text" && p.from === "hooks" && p.text.startsWith(`${FEEDBACK}\n`);
+    const after = (m: Message) => m.parts.some((p) => p.type === "tool_result") || going(m.parts[0]);
+    const messages = this.messages.map((m) => (after(m) && m.parts.some(limits) ? { ...m, parts: m.parts.filter((p) => !limits(p)) } : m));
+    return { messages, under: (m) => this.#under.get(m) };
   }
 
   // The line is written before the event, so every message is on disk before anything else sees it (release 8a plan,
@@ -3085,7 +3097,8 @@ const skipped = (s: Skipped): string =>
   s.why === "link" ? REWIND_WORDS.reasons.link : s.why === "other" ? REWIND_WORDS.reasons.notPlain : REWIND_WORDS.reasons.elsewhere;
 
 // Claude Sonnet 5.5, directly and through OpenRouter: on it, in a window, the model is told its limits at a turn's start
-// only, never after tool results (#limits; the release 12a checks file's section 4; answers.md items 22 and 23).
+// only, never after tool results (#limits, #forSonnet; the release 12a checks file's section 4; answers.md items 22 and
+// 23).
 const SONNET_5_5 = ["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"];
 
 // The approved line for a shortening that failed (release 8a plan, "Lines this plan adds"); /compact's stop says it too.

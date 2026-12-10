@@ -3130,10 +3130,11 @@ commands is under [Headless runs](#headless-runs).
 
 **What the model is told.** With a limit set, the model is told what is used and what is left of
 each limit as it works, and that Tachikoma stops the work itself at the limit, so it need not hurry
-or stop early. The lead and its subagents read the same figures. The line is left out of exports.
-One exception: in a window, a turn on Claude Sonnet 5.5 (anthropic:claude-sonnet-5-5 or
-openrouter:anthropic/claude-sonnet-5.5) is told at its start only, not after each tool result, as
-Anthropic's guidance for that model advises. With no limit set, the model is told nothing new.
+or stop early. The lead and its subagents read the same figures. The line is left out of exports and
+of --json output. One exception: in a window, a turn on Claude Sonnet 5.5
+(anthropic:claude-sonnet-5-5 or openrouter:anthropic/claude-sonnet-5.5), as the lead or as its
+fallback, is told at its start only, not after each tool result, as Anthropic's guidance for that
+model advises. With no limit set, the model is told nothing new.
 
 The rarer cases are under [Spending limits' limits](#spending-limits-limits).
 
