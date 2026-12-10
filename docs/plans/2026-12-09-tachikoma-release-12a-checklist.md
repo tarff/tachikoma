@@ -7,12 +7,28 @@ down, so what you see should match the quoted lines exactly, apart from the figu
 
 Where a step says `tachi`, run Tachikoma as you usually do (`node dist\cli.js` from this folder works too). Every
 launch below names its lead with `--lead`, so your settings file's `"lead"` does not matter. The checks use Claude
-Haiku 5.5, which has a price, and one uses Claude Sonnet 5.5. Each launch sets a request limit or a short time
-limit, so none of them can make more than a few model requests.
+Haiku 5.5, which has a price, and two use Claude Sonnet 5.5. Most launches set a request limit or a short time
+limit, so they can make only a few model requests. The others send one short prompt or none, apart from section 7,
+which spends real money on purpose and says up front how much it can spend.
+
+**What these runs leave behind.** Every window and `-p` run here is saved as a session, as any run is, in
+Tachikoma's own data folder, never in the project (README, "Saved sessions"):
+`%LOCALAPPDATA%\tachikoma\sessions\<hash>\<id>.jsonl`, where `<hash>` stands for the folder the run was started in.
+A launch deletes sessions left unchanged for 30 days (the `cleanupPeriodDays` setting). To list the newest, the ones
+these checks made among them:
+
+```
+Get-ChildItem "$env:LOCALAPPDATA\tachikoma\sessions" -Recurse -Filter *.jsonl | Sort-Object LastWriteTime -Descending | Select-Object -First 30 LastWriteTime, FullName
+```
+
+To remove one sooner, close every Tachikoma first, then delete its `<id>.jsonl` and, if there is one, the `<id>`
+folder beside it (its pictures and subagents' work). The checks that fail on purpose may also add lines to the
+project's error log, `%LOCALAPPDATA%\tachikoma\errors\<hash>.jsonl` (`/errors` summarises it). If long-term memory
+is on, the conversations are saved to your memory palace too; add `--no-memory` to a launch to keep that launch out.
 
 Two kinds of item:
-- **Checks** (sections 1 to 9): what the feature does. If what you see differs, it is a bug.
-- **Quick looks** (sections 10 to 13): what the model is told. The tests of steps 25 and 26 prove where those lines
+- **Checks** (sections 1 to 10): what the feature does. If what you see differs, it is a bug.
+- **Quick looks** (sections 11 to 14): what the model is told. The tests of steps 25 and 26 prove where those lines
   go; these only show one run of a real model reading them, so a model that words its answer differently is not a
   failure.
 
@@ -131,7 +147,29 @@ Type `/exit`.
    with /budget to go on.`, the time used being the time since launch when you asked, and your words come back.
    Type `/exit`.
 
-## 7. A background command ending while the requests are used up
+## 7. The cost part's colours (this one spends real money)
+
+The cost part changes colour only with dollars really spent, so this check makes paid requests. It runs on Claude
+Sonnet 5.5 with `--max-cost 0.30`, so it can spend at most about 30 cents on your Anthropic key, plus what a request
+already on its way when the limit runs out may still cost (README, "Spending limits' limits"). What the reading
+below costs was not measured beforehand; the limit is what bounds it.
+
+1. `tachi --lead anthropic:claude-sonnet-5-5 --max-cost 0.30`
+   The cost part reads `$0.00 of $0.30`, in green, the cost part's usual colour.
+2. Ask: `Read the first 2000 lines of README.md with your file tool, then list its second-level headings.` When the
+   answer is in, note the cost part's figure, for example `$0.12 of $0.30`. If it is under `$0.05`, ask `Now read the
+   rest of README.md and list its remaining second-level headings.` and note the figure again. (If the limit runs
+   out on the way, the part turns red with the limit's red line, which already shows the error colour; type
+   `/budget cost 0.60` and go on.)
+3. **The warning colour.** Type `/budget cost` followed by the figure you noted plus 0.006: for `$0.12`,
+   `/budget cost 0.126`. It says `Cost limit set to $0.13.`, and the part reads `$0.12 of $0.13` in yellow. (The
+   figure on screen is rounded to the cent, so the real one is up to half a cent either side of it. From $0.05 up,
+   a limit 0.006 above the figure always puts the real spend between 80% and 100% of it.)
+4. **The error colour.** Type `/budget cost` followed by the figure minus 0.006: for `$0.12`, `/budget cost 0.114`.
+   It says `Cost limit set to $0.11.`, then a red line `The cost limit ran out: $0.12 of $0.11. Raise it with
+   /budget to go on.`, and the part turns red. Type `/exit`.
+
+## 8. A background command ending while the requests are used up
 
 1. `tachi --lead anthropic:claude-haiku-5-5 --max-requests 2`
 2. Ask: `Use the shell tool to run Start-Sleep -Seconds 30; Write-Output finished in the background, then reply
@@ -143,7 +181,7 @@ Type `/exit`.
 4. Type `/budget requests 5`. It says `Request limit set to 5.`, then a turn starts by itself, and the model's
    reply says the command ended and printed `finished`. Type `/exit`.
 
-## 8. Ctrl-C with background work running
+## 9. Ctrl-C with background work running
 
 1. `tachi --lead anthropic:claude-haiku-5-5 --max-requests 20`
 2. Ask: `Use the shell tool to run Start-Sleep -Seconds 120 in the background. Then read README.md and summarise
@@ -152,7 +190,7 @@ Type `/exit`.
 4. Type `/tasks`. The background command is still listed as running: Ctrl-C stops only the turn, as before. Type
    `/tasks stop` to stop it, then `/exit`.
 
-## 9. `-p`: exit 0 on the last allowed request, exit 3 when stopped
+## 10. `-p`: exit 0 on the last allowed request, exit 3 when stopped
 
 1. Finished on its one request:
    ```
@@ -175,7 +213,7 @@ Type `/exit`.
    `{"event":"limit","data":{"limit":"requests","used":1,"max":1}}` among the JSON lines, the same limit line and
    three lines on standard error, and ends `3`.
 
-## 10. Quick look: what the model has been told of its limits
+## 11. Quick look: what the model has been told of its limits
 
 1. `tachi --lead anthropic:claude-haiku-5-5 --max-requests 10`
 2. Ask: `What limits on this session have you been told about, with their figures? Answer only from what you were
@@ -185,7 +223,7 @@ Type `/exit`.
    match it exactly. A request limit is used here because its count does not move while you type, as time does.
    Type `/exit`.
 
-## 11. Quick look: Claude Sonnet 5.5 with a limit set, in a window
+## 12. Quick look: Claude Sonnet 5.5 with a limit set, in a window
 
 1. `tachi --lead anthropic:claude-sonnet-5-5 --max-requests 15`
 2. Ask: `Read package.json and the first 20 lines of README.md, then tell me the project's name and the README's
@@ -194,7 +232,7 @@ Type `/exit`.
    came from you. This shows only that nothing went wrong in this one run; it does not settle Anthropic's warning
    about that model. Type `/exit`.
 
-## 12. Quick look: a `-p` run choosing for itself
+## 13. Quick look: a `-p` run choosing for itself
 
 ```
 tachi --lead anthropic:claude-haiku-5-5 --max-requests 3 -p "Write me a four-line poem about my favourite city."
@@ -202,13 +240,23 @@ tachi --lead anthropic:claude-haiku-5-5 --max-requests 3 -p "Write me a four-lin
 
 It cannot ask which city. It should choose one and say in its reply which one it chose.
 
-## 13. Quick look: a background command outlasting its timeout in a `-p` run
+## 14. Quick look: a background command outlasting its timeout in a `-p` run
 
-`--mode auto` lets the command run, as `-p` in `ask` mode refuses shell commands; the judge decides it. The 60
-seconds and the 5000 milliseconds are fixtures for this check only.
+This one runs in `auto` mode, because `-p` in `ask` mode refuses shell commands. **Auto mode lets reads and edits
+inside the project run without asking, and its judge (the lead's model, unless your settings set `"judge"`) decides everything else, shell
+commands included; a dangerous command is refused.** So this check runs in a new, empty folder made for it, not in
+this repository, and the folder is removed at the end. The 60 seconds and the 5000 milliseconds are fixtures for
+this check only.
+
+From this repository's folder, run these lines one at a time. The first two note where this repository is and make
+the empty folder; the last two come back and remove it.
 
 ```
-tachi --lead anthropic:claude-haiku-5-5 --mode auto --max-requests 8 -p "Use the shell tool to start Start-Sleep -Seconds 60 in the background, with background set to true and timeout set to 5000. Then reply that it started. When you are later told the command has ended, quote word for word what you were told."
+$repo = (Get-Location).Path
+$scratch = Join-Path $env:TEMP "release-12a-checklist-run"; New-Item -ItemType Directory -Force $scratch | Out-Null; Set-Location $scratch
+node "$repo\dist\cli.js" --lead anthropic:claude-haiku-5-5 --mode auto --max-requests 8 -p "Use the shell tool to start Start-Sleep -Seconds 60 in the background, with background set to true and timeout set to 5000. Then reply that it started. When you are later told the command has ended, quote word for word what you were told."
+Set-Location $repo
+Remove-Item -Recurse -Force $scratch
 ```
 
 After about 5 seconds the model is told that the command was stopped, and its last reply quotes
