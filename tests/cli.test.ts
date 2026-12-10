@@ -1696,6 +1696,42 @@ setInterval(() => {}, 1000);`,
     expect(same).toEqual({ code: 0, stdout: "done\n", stderr: `Resumed: first.\n${failed("SessionStart")}` });
   });
 
+  // Release 12a plan, step 26's review (answers.md item 48 (2)): a session a window saved, its prompt without W58,
+  // continued with -p -r under the same setup, gets the launch's prompt (A20), so InstructionsLoaded fires into it
+  // (Q26).
+  // The window is launched for real on the stand-in terminal (windowLater, memory off, as the -p run's is too, so the
+  // memory line differs on neither side), its prompt typed as the window's case below types one, and its reply waited
+  // for on disk. CLAUDE.md is written after it closes, so the window has nothing to ask. The -p run is held as the case
+  // above holds it. 60 s and a 15 s wait, as the window's other cases have.
+  it("with -p -r, fires InstructionsLoaded into a session a window saved under the same setup", { timeout: 60_000 },
+    async () => {
+      const { proj, data, dir } = place();
+      const { url: windowUrl } = await standIn();
+      const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+      const w = windowLater(where(proj, data, windowUrl));
+      await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain(`Tachikoma ${version}`),
+        { timeout: 15_000 });
+      w.write("first");
+      await sleep(200);
+      w.write("\r");
+      const reply = { role: "assistant", parts: [{ type: "text", text: "done" }] };
+      await vi.waitFor(() => expect(savedOne(dir).read.messages.at(-1)).toMatchObject(reply), { timeout: 15_000 });
+      expect(await w.exit()).toBe(0);
+      const { id, read } = savedOne(dir);
+      expect([read.print, read.system.includes(W58)]).toEqual([false, false]);
+      writeFileSync(path.join(proj, "CLAUDE.md"), "Be brief.\n");
+      const failed = (event: string) =>
+        `hook: ${event} hook failed: tachi-no-such-program could not start (not found on PATH)\n`;
+      let stderr = "";
+      const url = await answersWhen(() => stderr.includes(failed("SessionStart")));
+      const missing = [{ hooks: [{ type: "command", command: "tachi-no-such-program", args: [] }] }];
+      const hooks = homeWith(JSON.stringify({ hooks: { InstructionsLoaded: missing, SessionStart: missing } }));
+      const r = await tachiLater("-p", "next", "-r", id, { ...where(proj, data, url), ...hooks },
+        (so: string) => (stderr = so));
+      expect(r).toEqual({ code: 0, stdout: "done\n",
+        stderr: `Resumed: first.\n${failed("InstructionsLoaded")}${failed("SessionStart")}` });
+    });
+
   // Task 6's quality review: a window cannot start without a terminal, so it is refused before a held session is copied.
   // The lock is this test process's own, as above.
   it("refuses -c without a terminal before copying a session another window has open", () => {
