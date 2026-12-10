@@ -1,6 +1,6 @@
 import path from "node:path";
 import { Box, Static, Text, useInput, usePaste } from "ink";
-import { useEffect, useRef } from "react";
+import { useContext, useEffect, useRef } from "react";
 import { checkOffLine, type Given, type WindowSessions } from "../clilib.js";
 import type { Budget } from "../core/budget.js";
 import { limitLine, stopFault } from "../core/budgetText.js";
@@ -62,9 +62,10 @@ import { Prompt, promptWidth } from "./Prompt.js";
 import { PromptList } from "./PromptList.js";
 import { Review, type ReviewCopy } from "./Review.js";
 import { SessionList } from "./SessionList.js";
-import { type Segment, type StatusInfo, StatusLine } from "./StatusLine.js";
+import { type Segment, type StatusInfo, StatusLine, statusLines } from "./StatusLine.js";
 import { TaskPanel, taskRows } from "./TaskPanel.js";
 import type { Screen } from "./terminal.js";
+import { ThemeContext } from "./theme.js";
 import { TodoList, todoRows, unfinished } from "./TodoList.js";
 import { ToolLine } from "./ToolLine.js";
 import { edgeBroken, first as firstRow, FOLLOWING, textWidth, unseenBelow, wrap } from "./view.js";
@@ -272,6 +273,7 @@ export interface Fns {
 
 export function App(props: AppProps) {
   const ui = useAppState(props);
+  const theme = useContext(ThemeContext); // for the status line's rows (statusLines), as it reads the theme itself
   // Every area's functions, made again at each drawing, as App's own were: each reads this drawing's `ui` and calls
   // the others through this drawing's `fns`, so a function keeps the drawing it was made in (state.ts, fullNow).
   const fns = {} as Fns;
@@ -927,6 +929,26 @@ export function App(props: AppProps) {
   );
   const laid = layout(prompt.text, promptWidth(ui.columns));
   const offered = ui.full && ui.picker ? listRows(ui.picker, "") : [];
+  const statusInfo: StatusInfo = {
+    lead: ui.session.lead.id,
+    context: ui.stats.context,
+    contextWindow: ui.contextWindow,
+    input: ui.stats.input,
+    output: ui.stats.output,
+    cost: ui.stats.cost,
+    costUnknown: ui.stats.costUnknown,
+    mode: ui.perm.current,
+    errors: ui.stats.errors,
+    project: ui.project,
+    branch: ui.branch,
+    elapsed: ui.now - ui.started.current,
+    running: ui.tasks.running,
+    ...memoryMarker(ui.memory?.service.state),
+    ...indexProgress(ui.searchService?.state),
+    ...(ui.budget && { budget: ui.budget.controller.snapshot() }),
+  };
+  // The status line's rows, one or two as it wraps (StatusLine.tsx, statusLines), for the frame and the lists' rows.
+  const statusRows = statusLines(statusInfo, ui.shownSegments, ui.columns, theme).length;
   const movable = ui.full && ui.question && !picking && !ui.question.short; // a question that can still move into the conversation
   const f = frameOf({
     rows: ui.height,
@@ -940,6 +962,7 @@ export function App(props: AppProps) {
     toolLine: !picking && ui.shownSegments.includes("tools") && ui.calls.current.length > 0,
     detail: d !== null,
     hint: hintFor(1) !== null, // whether there is a hint does not depend on the rows left (usualHint)
+    statusRows,
     menu: menu ? menu.entries.length : null,
     taskRows: (rows) => taskRows(ui.tasks.all, rows, ui.now, ui.run.options.names, ui.workspace.root),
     todoRows: (rows) => (!ui.todos.current.hidden && unfinished(ui.todos.current.items) ? todoRows(ui.todos.current.items, rows) : []),
@@ -1110,7 +1133,7 @@ export function App(props: AppProps) {
             <Field key={ui.form.id} asked={ui.form} bindings={ui.table} keys={ui.pickerKey} rows={pickerRows + 1} columns={ui.columns} full pasted={ui.keyed} />
           </Box>
         ) : (
-          <Field key={ui.form.id} asked={ui.form} bindings={ui.table} keys={ui.pickerKey} rows={ui.height - 3} columns={ui.columns} full={false} pasted={ui.keyed} />
+          <Field key={ui.form.id} asked={ui.form} bindings={ui.table} keys={ui.pickerKey} rows={ui.height - 2 - statusRows} columns={ui.columns} full={false} pasted={ui.keyed} />
         )
       ) : ui.picker ? (
         ui.full ? (
@@ -1128,7 +1151,7 @@ export function App(props: AppProps) {
             />
           </Box>
         ) : (
-          <ModelPicker groups={ui.picker} current={ui.session.lead.id} onPick={fns.pick} onClose={fns.closePicker} keys={ui.pickerKey} bindings={ui.table} />
+          <ModelPicker groups={ui.picker} current={ui.session.lead.id} onPick={fns.pick} onClose={fns.closePicker} keys={ui.pickerKey} bindings={ui.table} statusRows={statusRows} />
         )
       ) : ui.sessions ? (
         // /resume's list (release 8a plan, choice 14), where the model list goes. In classic mode it takes the rows above
@@ -1138,7 +1161,7 @@ export function App(props: AppProps) {
             <SessionList {...ui.sessions} bindings={ui.table} onPick={pickSession} onClose={fns.closeSessions} keys={ui.pickerKey} maxRows={pickerRows} />
           </Box>
         ) : (
-          <SessionList {...ui.sessions} bindings={ui.table} onPick={pickSession} onClose={fns.closeSessions} keys={ui.pickerKey} maxRows={ui.height - 3} />
+          <SessionList {...ui.sessions} bindings={ui.table} onPick={pickSession} onClose={fns.closeSessions} keys={ui.pickerKey} maxRows={ui.height - 2 - statusRows} />
         )
       ) : ui.mcpList && ui.mcp ? (
         // /mcp's list (release 8c plan, Task 10), where /resume's goes, in the same rows.
@@ -1147,7 +1170,7 @@ export function App(props: AppProps) {
             <McpList servers={ui.mcp.servers} bindings={ui.table} onAction={fns.mcpAction} onClose={fns.closeMcp} keys={ui.pickerKey} maxRows={pickerRows} />
           </Box>
         ) : (
-          <McpList servers={ui.mcp.servers} bindings={ui.table} onAction={fns.mcpAction} onClose={fns.closeMcp} keys={ui.pickerKey} maxRows={ui.height - 3} />
+          <McpList servers={ui.mcp.servers} bindings={ui.table} onAction={fns.mcpAction} onClose={fns.closeMcp} keys={ui.pickerKey} maxRows={ui.height - 2 - statusRows} />
         )
       ) : ui.rewindList ? (
         // /rewind's list (release 9 plan, step 17), where /resume's goes, in the same rows.
@@ -1156,7 +1179,7 @@ export function App(props: AppProps) {
             <PromptList prompts={ui.rewindList.prompts} offer={fns.rewindOffer} bindings={ui.table} onPick={fns.rewindPick} onClose={fns.rewindEnd} keys={ui.pickerKey} maxRows={pickerRows} />
           </Box>
         ) : (
-          <PromptList prompts={ui.rewindList.prompts} offer={fns.rewindOffer} bindings={ui.table} onPick={fns.rewindPick} onClose={fns.rewindEnd} keys={ui.pickerKey} maxRows={ui.height - 3} />
+          <PromptList prompts={ui.rewindList.prompts} offer={fns.rewindOffer} bindings={ui.table} onPick={fns.rewindPick} onClose={fns.rewindEnd} keys={ui.pickerKey} maxRows={ui.height - 2 - statusRows} />
         )
       ) : ui.question ? (
         // A dangerous command's red lines above the question, one per danger (release 7 plan, Task 8); auto mode's pause, a
@@ -1246,28 +1269,7 @@ export function App(props: AppProps) {
           {hint}
         </Text>
       )}
-      <StatusLine
-        segments={ui.shownSegments}
-        columns={ui.columns}
-        info={{
-          lead: ui.session.lead.id,
-          context: ui.stats.context,
-          contextWindow: ui.contextWindow,
-          input: ui.stats.input,
-          output: ui.stats.output,
-          cost: ui.stats.cost,
-          costUnknown: ui.stats.costUnknown,
-          mode: ui.perm.current,
-          errors: ui.stats.errors,
-          project: ui.project,
-          branch: ui.branch,
-          elapsed: ui.now - ui.started.current,
-          running: ui.tasks.running,
-          ...memoryMarker(ui.memory?.service.state),
-          ...indexProgress(ui.searchService?.state),
-          ...(ui.budget && { budget: ui.budget.controller.snapshot() }),
-        }}
-      />
+      <StatusLine segments={ui.shownSegments} columns={ui.columns} info={statusInfo} />
       {tooled && <ToolLine calls={ui.calls.current} names={ui.run.options.names} />}
     </>
   );

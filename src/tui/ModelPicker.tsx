@@ -44,6 +44,7 @@ export function ModelPicker({
   bottom,
   keys,
   bindings,
+  statusRows = 1,
 }: {
   groups: ModelGroup[];
   current: string;
@@ -56,6 +57,7 @@ export function ModelPicker({
   bottom?: number;
   keys: { current: ((k: PickerKey) => void) | null }; // set at each drawing, for App to hand the list its keys
   bindings: Bindings; // for the help line's keys
+  statusRows?: number; // in classic mode, the status line's rows under the list, one or two (StatusLine.tsx, statusLines)
 }) {
   const { palette } = useContext(ThemeContext);
   // Each key reads and changes this at once: Ink can pass on several keys from one read of the
@@ -68,10 +70,10 @@ export function ModelPicker({
   const done = useRef(false);
   const { filter } = state.current;
   const { shown, models, at } = view(groups, filter, state.current.chosen);
-  // Fits the terminal: the help line, the status line and the line Ink ends with take three rows. In full screen the App
-  // gives the rows for the list and its "No models" line together (release 5 plan, choice 19).
+  // Fits the terminal: the help line, the status line's rows and the line Ink ends with. In full screen the App gives the
+  // rows for the list and its "No models" line together (release 5 plan, choice 19).
   const { stdout } = useStdout();
-  const height = maxRows === undefined ? Math.max(1, (stdout.rows || shown.length + 3) - 3) : models.length ? Math.max(1, maxRows) : Math.max(0, maxRows - 1);
+  const height = maxRows === undefined ? Math.max(1, (stdout.rows || shown.length + 2 + statusRows) - 2 - statusRows) : models.length ? Math.max(1, maxRows) : Math.max(0, maxRows - 1);
   const focus = shown.findIndex((r) => r.kind === "model" && r.spec === models[at]);
   const top = Math.min(Math.max(0, focus - Math.floor(height / 2)), Math.max(0, shown.length - height));
 

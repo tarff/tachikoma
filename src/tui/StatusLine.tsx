@@ -5,7 +5,7 @@ import type { BudgetSnapshot } from "../core/budget.js";
 import { costPart, requestsPart, timePart } from "../core/budgetText.js";
 import { type Mode, visible } from "../core/permissions.js";
 import { SEARCH_WORDS } from "../search/words.js";
-import { type Colour, type Look, type Palette, ThemeContext } from "./theme.js";
+import { type Colour, type Look, type Palette, type Theme, ThemeContext } from "./theme.js";
 
 // The status line's parts, and `tools`, the line under it (release 3 design, "On screen"); `tasks`,
 // how many subagents run (release 4 design, "On screen"); `memory`, long-term memory's marker (8d plan, Q14);
@@ -170,24 +170,38 @@ function zero(s: LineSegment, i: StatusInfo): boolean {
   return s === "cost" && i.cost === 0 && !i.costUnknown && !i.lead.startsWith("chatgpt:");
 }
 
-// One line, `columns` wide at most, instead of wrapping: too long, parts drop from the end of the list one at a time,
-// `lead` and `mode` last (TUI design pass, Task 10), and then each dropped part that fits again is put back, in the list's
-// order (the user's "Put back what fits", 2026-11-14); a last part still too long alone is cut at the end (Ink measures
-// it in columns). On the terminal's own background, its parts split by a grey ` | ` (release 5 design, "The status
-// line's colours").
-export function StatusLine({ info, segments, columns }: { info: StatusInfo; segments: Segment[]; columns: number }) {
-  const { look, palette } = useContext(ThemeContext);
+// One line, `columns` wide at most, or two when one is too short (the user's "Wrap to two lines", release 12a, answers.md
+// item 61): each line takes as many parts as fit, in the list's order, the rest going on to the second, broken only
+// between parts; a part too long even alone has a line of its own. Too long for two lines, parts drop from the end of
+// the list one at a time, `lead` and `mode` last (TUI design pass, Task 10), and then each dropped part that fits again is
+// put back, in the list's order (the user's "Put back what fits", 2026-11-14). The App counts the lines it is given
+// here as the status line's rows (layout.ts, frame); with no part to show, one line still, empty as before.
+export function statusLines(info: StatusInfo, segments: Segment[], columns: number, { look, palette }: Theme): LineSegment[][] {
   const listed = segments.filter((s): s is LineSegment => s !== "tools" && !zero(s, info));
   const on = listed.map(() => true);
-  // A part's columns: its bar's cells and the space after them, then its words; the line's, a space at each end and
+  // A part's columns: its bar's cells and the space after them, then its words; a line's, a space at each end and
   // ` | ` between parts.
   const width = (s: LineSegment) => (s === "context" && info.contextWindow ? BAR_CELLS + 1 : 0) + stringWidth(pieces(s, info, palette, look).map((p) => p.text).join(""));
-  const lineWidth = () => {
-    const parts = listed.filter((_, n) => on[n]);
-    return 2 + parts.reduce((sum, s) => sum + width(s), 0) + 3 * (parts.length - 1);
+  const lines = () => {
+    const out: LineSegment[][] = [[]];
+    let used = 0; // the last line's columns
+    listed.forEach((s, n) => {
+      if (!on[n]) return;
+      const line = out.at(-1)!;
+      if (line.length === 0) used = 2 + width(s);
+      else if (used + 3 + width(s) <= columns) used += 3 + width(s);
+      else {
+        out.push([s]);
+        used = 2 + width(s);
+        return;
+      }
+      line.push(s);
+    });
+    return out;
   };
+  const fits = () => lines().length <= 2;
   const keptLongest = (s: LineSegment) => s === "lead" || s === "mode"; // dropped only once no other part is left
-  while (on.filter(Boolean).length > 1 && lineWidth() > columns) {
+  while (on.filter(Boolean).length > 1 && !fits()) {
     const n = on.findLastIndex((o, m) => o && !keptLongest(listed[m]!));
     on[n === -1 ? on.lastIndexOf(true) : n] = false;
   }
@@ -196,31 +210,43 @@ export function StatusLine({ info, segments, columns }: { info: StatusInfo; segm
     for (let n = 0; n < listed.length; n++) {
       if (on[n]) continue;
       on[n] = true;
-      if (lineWidth() > columns) on[n] = false;
+      if (!fits()) on[n] = false;
     }
-  const shown = listed.filter((_, n) => on[n]);
+  return lines();
+}
+
+// The status line's one or two lines (statusLines, above), each with a space at each end, a last part still too long
+// alone cut at the end (Ink measures it in columns). On the terminal's own background, its parts split by a grey ` | `
+// (release 5 design, "The status line's colours").
+export function StatusLine({ info, segments, columns }: { info: StatusInfo; segments: Segment[]; columns: number }) {
+  const theme = useContext(ThemeContext);
+  const { look, palette } = theme;
   return (
-    <Text wrap="truncate-end">
-      {shown.map((s, n) => {
-        const bar = s === "context" && info.contextWindow ? contextBar(used(info)) : null;
-        return (
-          <Text key={n}>
-            {n === 0 ? " " : <Text dimColor> | </Text>}
-            {bar && (
-              <>
-                <Text color={look.color ? bar.color : undefined}>{"█".repeat(bar.filled)}</Text>
-                <Text dimColor>{"░".repeat(BAR_CELLS - bar.filled)}</Text>{" "}
-              </>
-            )}
-            {pieces(s, info, palette, look).map((p, j) => (
-              <Text key={j} color={p.color} dimColor={p.dim}>
-                {p.text}
+    <>
+      {statusLines(info, segments, columns, theme).map((shown, l) => (
+        <Text key={l} wrap="truncate-end">
+          {shown.map((s, n) => {
+            const bar = s === "context" && info.contextWindow ? contextBar(used(info)) : null;
+            return (
+              <Text key={n}>
+                {n === 0 ? " " : <Text dimColor> | </Text>}
+                {bar && (
+                  <>
+                    <Text color={look.color ? bar.color : undefined}>{"█".repeat(bar.filled)}</Text>
+                    <Text dimColor>{"░".repeat(BAR_CELLS - bar.filled)}</Text>{" "}
+                  </>
+                )}
+                {pieces(s, info, palette, look).map((p, j) => (
+                  <Text key={j} color={p.color} dimColor={p.dim}>
+                    {p.text}
+                  </Text>
+                ))}
+                {n === shown.length - 1 ? " " : ""}
               </Text>
-            ))}
-            {n === shown.length - 1 ? " " : ""}
-          </Text>
-        );
-      })}
-    </Text>
+            );
+          })}
+        </Text>
+      ))}
+    </>
   );
 }

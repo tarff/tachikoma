@@ -143,8 +143,9 @@ So far it has been tested on Windows 11 only; release 14 adds testing on Linux a
   background commands run, its context bar coloured as
   [claude-hud](https://github.com/jarrodwatts/claude-hud)'s is; a line under it counts the turn's
   tool calls. `--status` picks which parts to show. Subagents' tokens and cost count in the totals.
-  A part with nothing to say yet, such as no errors, is left out, and when the line is too long for
-  the screen, parts drop from the end of the `--status` list, the lead and the mode last.
+  A part with nothing to say yet, such as no errors, is left out. When the line is too long for the
+  screen, it goes on to a second line, breaking only between parts; past two lines, parts drop from
+  the end of the `--status` list, the lead and the mode last.
   With a limit set, cost reads "$0.42 of $2.00", time "⏱ 14m of 1h", and a requests part reads
   "12 of 50 requests"; each turns the warning colour from 80% used and the error colour once its
   limit has run out. A "status" list in the settings file must name requests to show it.

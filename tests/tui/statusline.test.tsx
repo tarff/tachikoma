@@ -274,49 +274,68 @@ describe("StatusLine's parts at zero", () => {
   });
 });
 
-// TUI design pass, Task 10: too long for the width, parts drop from the end of the list one at a time, `lead` and `mode`
-// last, instead of the line being cut with `…`.
+// TUI design pass, Task 10, and the user's "Wrap to two lines" (release 12a, answers.md item 61): too long for one line,
+// the parts go on to a second, in the list's order, broken only between parts; too long for two, parts drop from the end
+// of the list one at a time, `lead` and `mode` last, and those that fit again are put back, instead of a line being cut
+// with `…`.
 describe("StatusLine's fit", () => {
   const all = { ...info, running: 1 }; // every part shown: 152 columns
   const full = " lead anthropic:claude-opus-5-5 | █████░░░░░ 50% left | 12.3k in / 678 out | $0.42 | perm ask"; // 94 with its last space
+  const rest = " 2 errors | Agent Harness git:(main) | ⏱ 14m | 1 running"; // 57 with its last space
 
-  it.each([
-    [100, full],
-    [94, full],
-    [93, " lead anthropic:claude-opus-5-5 | █████░░░░░ 50% left | 12.3k in / 678 out | perm ask"],
-    [60, " lead anthropic:claude-opus-5-5 | $0.42 | perm ask | ⏱ 14m"], // the cost and the time put back
-    [40, " lead anthropic:claude-opus-5-5"], // nothing put back while `mode` is out
-  ])("drops parts from the end, putting back those that fit, at %d columns", (columns, shown) => {
-    const line = lineAt(columns, all, SEGMENTS);
-    expect(line).toBe(shown);
-    expect(line).not.toContain("…");
+  it("draws one line, as before, when every part fits on it", () => {
+    expect(lineAt(152, all, SEGMENTS)).toBe(`${full} |${rest}`);
+    expect(lineAt(200, all, SEGMENTS)).toBe(`${full} |${rest}`);
   });
 
-  it("drops the parts listed before `lead` and `mode` before them, then the later of the two", () => {
+  it.each([
+    [151, [`${full} | 2 errors | Agent Harness git:(main) | ⏱ 14m`, " 1 running"]], // as many as fit on the first
+    [100, [full, rest]],
+    [94, [full, rest]],
+    [93, [" lead anthropic:claude-opus-5-5 | █████░░░░░ 50% left | 12.3k in / 678 out | $0.42", " perm ask | 2 errors | Agent Harness git:(main) | ⏱ 14m | 1 running"]],
+  ])("goes on to a second line between two parts, in the list's order, at %d columns", (columns, shown) => {
+    const lines = lineAt(columns, all, SEGMENTS);
+    expect(lines.split("\n")).toEqual(shown);
+    expect(lines).not.toContain("…");
+  });
+
+  it.each([
+    // The tasks, the time and the project dropped from the end, then the time put back.
+    [60, [" lead anthropic:claude-opus-5-5 | █████░░░░░ 50% left", " 12.3k in / 678 out | $0.42 | perm ask | 2 errors | ⏱ 14m"]],
+    // Every part after the context but `mode` dropped, then the cost put back.
+    [40, [" lead anthropic:claude-opus-5-5", " █████░░░░░ 50% left | $0.42 | perm ask"]],
+  ])("drops parts from the end past two lines, putting back those that fit, at %d columns", (columns, shown) => {
+    const lines = lineAt(columns, all, SEGMENTS);
+    expect(lines.split("\n")).toEqual(shown);
+    expect(lines).not.toContain("…");
+  });
+
+  it("drops the parts listed before `lead` and `mode` before them", () => {
     const segments: Segment[] = ["time", "mode", "project", "lead", "errors"];
-    expect(lineAt(43, info, segments)).toBe(" perm ask | lead anthropic:claude-opus-5-5");
-    expect(lineAt(42, info, segments)).toBe(" perm ask");
+    expect(lineAt(34, info, segments)).toBe(" ⏱ 14m | perm ask\n lead anthropic:claude-opus-5-5");
+    expect(lineAt(17, info, segments)).toBe(" perm ask\n lead anthropic:…"); // the time too, each of the two then on a line of its own
   });
 
   // The user's "Put back what fits" (2026-11-14): a long part dropped does not take the short ones after it with it.
   const long = { ...info, errors: 0, project: "my-rather-long-project-folder-name", branch: "feature/status-line-fit" };
-  const kept = " lead anthropic:claude-opus-5-5 | █████░░░░░ 50% left | 12.3k in / 678 out | $0.42 | perm ask"; // 94
+  const first = " lead anthropic:claude-opus-5-5 | █████░░░░░ 50% left"; // 54
+  const second = " 12.3k in / 678 out | $0.42 | perm ask"; // 39
 
   it("puts back a part listed after a dropped one when it fits", () => {
-    expect(lineAt(120, long, SEGMENTS)).toBe(`${kept} | ⏱ 14m`); // the project dropped, the time back at 102
+    expect(lineAt(70, long, SEGMENTS)).toBe(`${first}\n${second} | ⏱ 14m`); // the project dropped, the time back at 47
   });
 
   it("puts back, in the list's order, only the dropped parts that still fit after those put back before them", () => {
     const busy = { ...long, running: 1 };
-    expect(lineAt(105, busy, SEGMENTS)).toBe(`${kept} | ⏱ 14m`); // the tasks part would make 114
-    expect(lineAt(114, busy, SEGMENTS)).toBe(`${kept} | ⏱ 14m | 1 running`);
+    expect(lineAt(58, busy, SEGMENTS)).toBe(`${first}\n${second} | ⏱ 14m`); // the tasks part would make 59
+    expect(lineAt(59, busy, SEGMENTS)).toBe(`${first}\n${second} | ⏱ 14m | 1 running`);
   });
 
-  it("counts a two-column character as two when it decides what drops", () => {
+  it("counts a two-column character as two when it decides where the line breaks", () => {
     const wide = { ...info, project: "日本語のフォルダ" }; // 8 characters, 16 columns
     const segments: Segment[] = ["mode", "project", "time"];
     expect(lineAt(48, wide, segments)).toBe(" perm ask | 日本語のフォルダ git:(main) | ⏱ 14m");
-    expect(lineAt(47, wide, segments)).toBe(" perm ask | 日本語のフォルダ git:(main)");
+    expect(lineAt(47, wide, segments)).toBe(" perm ask | 日本語のフォルダ git:(main)\n ⏱ 14m");
   });
 });
 
@@ -392,10 +411,11 @@ describe("StatusLine", () => {
     expect(formatSegment("cost", { ...info, cost: 0, costUnknown: true })).toBe("$0.00+");
   });
 
-  it("stays on one line of the terminal, cutting off the end of a part that is too long alone", () => {
-    const shown = frame({ ...info, lead: `anthropic:${"x".repeat(200)}` }, SEGMENTS)!;
-    expect(shown.split("\n")).toHaveLength(1);
-    expect(shown).toMatch(/^ lead anthropic:x+…$/); // every other part dropped first
+  it("stays on two lines of the terminal, cutting off the end of a part that is too long alone", () => {
+    const shown = frame({ ...info, lead: `anthropic:${"x".repeat(200)}` }, SEGMENTS)!.split("\n");
+    expect(shown).toHaveLength(2);
+    expect(shown[0]).toMatch(/^ lead anthropic:x+…$/); // on a line of its own
+    expect(shown[1]).toBe(" █████░░░░░ 50% left | 12.3k in / 678 out | $0.42 | perm ask | 2 errors | Agent Harness git:(main)"); // the time dropped
   });
 
   // Ink cuts the line by display width, colour codes and all, whatever pieces it is drawn from: now only a part too long

@@ -1970,6 +1970,19 @@ describe("App's space on screen", () => {
     expect(app.lastFrame()).toContain("  ↓ 2 rows below\n");
   });
 
+  // The user's "Wrap to two lines" (release 12a, answers.md item 61): a status line too long for the terminal's width
+  // takes a second row, which the prompt gives up.
+  it("keeps the live part a row shorter than the terminal with the status line on two rows", async () => {
+    const { app } = await mount([], { rows: 10 });
+    Object.defineProperty(app.stdout, "columns", { value: 30, configurable: true });
+    app.stdout.emit("resize");
+    await tick();
+    await press(app, `\u001b[200~${lines(20)}\u001b[201~`);
+    const rows = app.lastFrame()!.split("\n");
+    expect(rows).toHaveLength(9);
+    expect(rows.slice(-3)).toEqual(["? for shortcuts", " lead fake:a | ctx 0", " perm ask | proj | ⏱ <1m"]);
+  });
+
   it("gives the queue the rows the prompt leaves, the last saying how many more, or the hint line the count", async () => {
     const { app } = await mount([], { lead: hanging(), rows: 8 });
     await type(app, "one");
@@ -4790,6 +4803,20 @@ describe("App's working line and tool lines", () => {
     await until(app, "✓ read_file ×1");
   });
 
+  // The user's "Wrap to two lines" (release 12a, answers.md item 61): in classic mode the model list gives a status line
+  // on two rows its second row, so the live part stays a row shorter than the terminal.
+  it("gives a status line on two rows its second row from the model list in classic mode", async () => {
+    const { app } = await mount([], { rows: 8, models: [{ provider: "fake", models: ["a", "b", "c", "d", "e", "f"] }] });
+    Object.defineProperty(app.stdout, "columns", { value: 30, configurable: true });
+    app.stdout.emit("resize");
+    await tick();
+    await type(app, "/model");
+    await until(app, "fake:a");
+    const rows = app.lastFrame()!.split("\n");
+    expect(rows).toHaveLength(7);
+    expect(rows.slice(-2)).toEqual([" lead fake:a | ctx 0", " perm ask | proj | ⏱ <1m"]);
+  });
+
   it("drops the tool line first when the terminal is too short", async () => {
     for (const [rows, shown] of [[4, false], [5, true]] as const) {
       const { app, ctx } = await mount([callTool("c1", "read_file", { path: "a.txt" }), reply("done")], { rows });
@@ -4826,6 +4853,19 @@ describe("App in full screen", () => {
     // Your message's band rows after a gap, then the reply after its own (TUI design pass, Task 3).
     expect(rows.slice(0, 8)).toEqual(["Instructions left out: ~/x.md (not allowed)", "", "", "› hi", "", "", "● hello there", ""]);
     expect(rows.at(-1)).toContain("lead fake:a");
+  });
+
+  // The user's "Wrap to two lines" (release 12a, answers.md item 61): a status line too long for the terminal's width
+  // takes a second row, which the conversation gives up, the frame still a row short of the terminal.
+  it("gives a status line on two rows its second row from the conversation", async () => {
+    const { app } = await mount([], { full: true, rows: 12 });
+    expect(shown(app)).toHaveLength(11);
+    Object.defineProperty(app.stdout, "columns", { value: 30, configurable: true });
+    app.stdout.emit("resize");
+    await tick();
+    const rows = shown(app, 30);
+    expect(rows).toHaveLength(11);
+    expect(rows.slice(-2)).toEqual([" lead fake:a | ctx 0", " perm ask | proj | ⏱ <1m"]);
   });
 
   it("shows the newest lines, earlier ones on PgUp, holds the view while a reply arrives, and goes back to the newest on Ctrl+End", async () => {
@@ -6222,8 +6262,9 @@ describe("App's questions in full screen", () => {
     expect(rows[0]).toBe(`┌ run (${fits.length} characters)`);
     expect(rows[1]).toMatch(/^run: echo word/);
     // Two rows at the 36 columns inside the box, the space that does not fit the first ending it unseen, so the second
-    // starts under the text (Task 17's captures; the user, "Fix them too").
-    expect(app.lastFrame()!.split("\n").slice(18, 22)).toEqual([boxTop(40), boxed("Allow run (shown above)? [y/n] · Esc", 40), boxed("to decline", 40), boxFoot(40)]);
+    // starts under the text (Task 17's captures; the user, "Fix them too"). The box ends a row higher, as the status line
+    // takes two rows at 40 columns (release 12a, answers.md item 61).
+    expect(app.lastFrame()!.split("\n").slice(17, 21)).toEqual([boxTop(40), boxed("Allow run (shown above)? [y/n] · Esc", 40), boxed("to decline", 40), boxFoot(40)]);
     Object.defineProperty(app.stdout, "columns", { value: 100, configurable: true });
     app.stdout.emit("resize");
     await tick();
@@ -6310,18 +6351,19 @@ describe("App's question box", () => {
     const inner = columns - 4;
     const line = (k: number) => `Allow run: ${"x".repeat(k)}? [y/n] · Esc to decline`;
     const exactly = inner - line(0).length; // the x's that make the line exactly the inner width
+    const up = columns === 40 ? 1 : 0; // the status line takes two rows at 40 columns (release 12a, answers.md item 61)
     let { app, ask } = await mount([], { full: true, intro: said(60) });
     wide(app, columns);
     void ask(`run: ${"x".repeat(exactly)}`);
     await until(app, "[y/n]");
-    expect(rowsOf(app).slice(19, 22)).toEqual([boxTop(columns), boxed(line(exactly), columns), boxFoot(columns)]);
+    expect(rowsOf(app).slice(19 - up, 22 - up)).toEqual([boxTop(columns), boxed(line(exactly), columns), boxFoot(columns)]);
     ({ app, ask } = await mount([], { full: true, intro: said(60) }));
     wide(app, columns);
     const redLine = `Danger: ${"x".repeat(inner - "Danger: ".length)}`;
     void ask(`run: ${"x".repeat(exactly + 1)}`, undefined, undefined, false, [redLine, `${redLine}x`]);
     await until(app, "decline");
     // One column longer: the line's last word goes to a second row; the red line one column longer is cut with "…".
-    expect(rowsOf(app).slice(16, 22)).toEqual([
+    expect(rowsOf(app).slice(16 - up, 22 - up)).toEqual([
       boxTop(columns),
       boxed(redLine, columns),
       boxed(`${redLine.slice(0, -1)}…`, columns),
