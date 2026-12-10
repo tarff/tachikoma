@@ -20731,6 +20731,88 @@ describe("waiting for the user, and Ctrl-C", () => {
     await waitFor(() => open.length === 0);
   });
 
+  // Step 23's review (answers.md item 52): a hard stop cancels the lead's open question as it cancels a subagent's, so
+  // the turn ends; a soft block does not.
+  function reported(budget: Budget) {
+    const open: (string | undefined)[] = [];
+    let closed = 0;
+    const question = budget.question.bind(budget);
+    budget.question = (id) => {
+      const end = question(id);
+      open.push(id);
+      return () => {
+        open.splice(open.indexOf(id), 1);
+        closed++;
+        end();
+      };
+    };
+    return { open, closed: () => closed };
+  }
+  // The lead's turns, fresh for each mount, as FakeProvider uses them up.
+  const writes = () => [callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")];
+
+  it("a hard stop cancels the lead's open question: the time limit runs out, the question goes, the turn ends, and its " +
+    "count closes once", async () => {
+    let at = 0;
+    let fire = () => {};
+    const budget = new Budget({
+      limits: { time: 60_000 }, counts: "wall", start: 0, now: () => at, setTimer: (fn) => (fire = fn), clearTimer: () => {},
+    });
+    const r = reported(budget);
+    const { app, ctx } = await mount(writes(), { budget });
+    await type(app, "make a file");
+    await until(app, "Allow write");
+    expect(r.open).toEqual([undefined]);
+    at = 2 * 60_000;
+    fire();
+    await untilOnScreen(app, "The time limit ran out: 2m of 1m (wall-clock time). Raise it with /budget to go on.");
+    await gone(app, "Allow write");
+    await gone(app, "Esc to stop");
+    expect(app.lastFrame()).toContain("This was cancelled.");
+    expect([r.open, r.closed(), existsSync(path.join(ctx.root, "a.txt"))]).toEqual([[], 1, false]);
+    await press(app, "\u0003"); // a Ctrl-C after it closes nothing more
+    for (let i = 0; i < 2; i++) await tick();
+    expect(r.closed()).toBe(1);
+  });
+
+  it("a hard stop in force declines a lead's question asked after it at once, opening nothing", async () => {
+    let fire = () => {};
+    const budget = new Budget({ limits: { time: 60_000 }, counts: "wall", start: 0, now: () => 120_000, setTimer: (fn) => (fire = fn), clearTimer: () => {} });
+    const r = reported(budget);
+    const { app, ask } = await mount([], { budget });
+    fire(); // nothing runs: the stop is quiet (A9)
+    expect(budget.signal.aborted).toBe(true);
+    expect(await ask("read /a")).toBe(false);
+    await tick();
+    expect(app.lastFrame()).not.toContain("Allow read /a");
+    expect([r.open, r.closed()]).toEqual([[], 0]);
+  });
+
+  it("a soft block leaves the lead's open question open: the requests used up, or a charge not reported", async () => {
+    const used = new Budget({ limits: { requests: 1 } });
+    const r = reported(used);
+    const { app } = await mount(writes(), { budget: used });
+    await type(app, "make a file");
+    await until(app, "Allow write");
+    used.takeRequest();
+    expect(() => used.takeRequest()).toThrow(BudgetRefusal);
+    await untilOnScreen(app, "The request limit ran out: 1 of 1 requests.");
+    expect(app.lastFrame()).toContain("Allow write");
+    expect([r.open, r.closed(), used.signal.aborted]).toEqual([[undefined], 0, false]);
+    await press(app, "y");
+    await until(app, "written");
+    expect([r.open, r.closed()]).toEqual([[], 1]);
+    const unknown = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+    const u = reported(unknown);
+    const second = await mount(writes(), { budget: unknown });
+    await type(second.app, "make a file");
+    await until(second.app, "Allow write");
+    unknown.settle("unknown");
+    for (let i = 0; i < 4; i++) await tick();
+    expect(second.app.lastFrame()).toContain("Allow write");
+    expect([u.open, u.closed(), unknown.signal.aborted]).toEqual([[undefined], 0, false]);
+  });
+
   it("working time: with wall-clock counting, time runs while the lead's or a waited subagent's question is open", async () => {
     const c = clocked("wall");
     const { app } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")], { budget: c.budget });
