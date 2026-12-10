@@ -1840,6 +1840,131 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       });
     });
 
+    // Release 12a plan, step 26 (A20): the -p line, W58, present on one side only is a third cause of this launch's
+    // prompt, so a window never sends it and a -p run always does. For it alone the tools line is said only when a
+    // reply's thinking was left out and Tachikoma's own tools as saved differ from this launch's; no new words.
+    describe("and the -p line", () => {
+      const W58 =
+        "This run is unattended: nobody will read or answer a question before it ends, so make reasonable choices " +
+        "yourself and say in your reply what you chose.";
+      const unattended = `Saved prompt.\n${W58}`;
+      const PRINT = { setup: OFF, full: unattended }; // a -p launch's prompt
+      const WINDOW = { setup: OFF, full: "Window words." }; // a window's, worded otherwise than the saved one
+      const CHANGED =
+        "The tools have changed since this session was saved, so its earlier replies are sent without their thinking.";
+      const systems = (file: string) => lines(file).filter((l) => l.t === "system");
+      const texts = (o: Opened) => o.lines.map((l) => l.text);
+      // A -p run's session saved after this release, its prompt holding W58, its reply with thinking when `thought`.
+      const printed = (id: string, under = tools, thought = false) =>
+        saved(dir, id, [{ ...start(id, { print: true, tools: under }), system: unattended }, message(prompt("hi")),
+          message(thought ? said("Done.", native) : said("Done."))]);
+      // The tools each kind of launch offers, the shell tools the real ones: under -p the shell tool's description
+      // holds W59.
+      const launchTools = async (headless: boolean) => {
+        const ctx = await tempContext();
+        const tasks = new Tasks({ bus: new Bus(), max: 8, worker: () => new FakeProvider("w", []), system: "sub",
+          tools: [], ctx });
+        return [...tools, ...shellTools(tasks, { shell: "bash", headless }).map((t) => t.spec)];
+      };
+
+      it("opens a -p run's session in a window under the window's prompt, without W58, writing its system line", () => {
+        const file = printed("w58-to-window");
+        const o = open("w58-to-window", { prompt: WINDOW });
+        expect([o.built, o.conversation.system, texts(o)]).toEqual([true, "Window words.", ["Resumed: hi."]]);
+        expect(systems(file)).toEqual([expect.objectContaining({ system: "Window words.", box: false, setup: OFF })]);
+      });
+
+      it("continues a window's session under -p with this launch's prompt, holding W58, writing its system " +
+        "line", () => {
+        const file = saved(dir, "w58-to-print", chat(start("w58-to-print")));
+        const o = open("w58-to-print", { prompt: PRINT, interactive: false });
+        expect([o.built, o.conversation.system, texts(o)]).toEqual([true, unattended, ["Resumed: hi."]]);
+        expect(systems(file)).toEqual([expect.objectContaining({ system: unattended, box: false, setup: OFF })]);
+      });
+
+      it("gives a -p run's session saved before this release this launch's prompt under -p, and keeps its own in a " +
+        "window", () => {
+        saved(dir, "w58-old-print", chat(start("w58-old-print", { print: true })));
+        saved(dir, "w58-old-window", chat(start("w58-old-window", { print: true })));
+        const p = open("w58-old-print", { prompt: PRINT, interactive: false });
+        expect([p.built, p.conversation.system]).toEqual([true, unattended]);
+        const w = open("w58-old-window", { prompt: WINDOW });
+        expect([w.built, w.conversation.system, texts(w)]).toEqual([false, "Saved prompt.", ["Resumed: hi."]]);
+      });
+
+      it("keeps the saved prompt and the thinking, saying nothing new, for two launches of the same kind", () => {
+        const pFile = printed("w58-same-print", tools, true);
+        const wFile = saved(dir, "w58-same-window", [start("w58-same-window"), message(prompt("hi")),
+          message(said("Done.", native))]);
+        const p = open("w58-same-print", { prompt: { setup: OFF, full: `Other words.\n${W58}` }, interactive: false });
+        const w = open("w58-same-window", { prompt: WINDOW });
+        const kept = [prompt("hi"), said("Done.", native)];
+        expect([p.built, p.conversation.system, p.conversation.messages, texts(p)]).toEqual([false, unattended, kept,
+          ["Resumed: hi."]]);
+        expect([w.built, w.conversation.system, w.conversation.messages, texts(w)]).toEqual([false, "Saved prompt.",
+          kept, ["Resumed: hi."]]);
+        expect([systems(pFile), systems(wFile)]).toEqual([[], []]);
+      });
+
+      it("gives a rewind's two reads the window's prompt for a conversation saved under -p, and the saved one for a " +
+        "window's", () => {
+        const pFile = saved(dir, "w58-rw-print", [{ ...start("w58-rw-print", { print: true }), system: unattended },
+          { ...message(prompt("one")), n: 1 }, message(said("Done."))]);
+        const wFile = saved(dir, "w58-rw-window", [start("w58-rw-window"), { ...message(prompt("one")), n: 1 },
+          message(said("Done."))]);
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, WINDOW);
+        const t = (file: string, id: string) => new Transcript(file, sessionPaths(dir, id).pictures);
+        const reread = (file: string, id: string) => {
+          const c = w.reread(t(file, id));
+          if ("reason" in c) throw new Error(c.reason);
+          return c.system;
+        };
+        expect(w.rewindPrompt(t(pFile, "w58-rw-print"), 1)).toEqual({ system: "Window words.", setup: OFF });
+        expect(w.rewindPrompt(t(wFile, "w58-rw-window"), 1)).toBeUndefined();
+        expect([reread(pFile, "w58-rw-print"), reread(wFile, "w58-rw-window")]).toEqual(["Window words.",
+          "Saved prompt."]);
+      });
+
+      it("says the tools line moving between -p and a window, either way, when a reply's thinking was left out and " +
+        "the tools differ", async () => {
+        const [print, window] = [await launchTools(true), await launchTools(false)];
+        printed("w58-said-window", print, true);
+        saved(dir, "w58-said-print", [start("w58-said-print", { tools: window }), message(prompt("hi")),
+          message(said("Done.", native))]);
+        const toWindow = open("w58-said-window", { as: window });
+        const toPrint = open("w58-said-print", { prompt: PRINT, as: print, interactive: false });
+        // The tools saved and this launch's do differ, so the line is true.
+        expect([toWindow.conversation.tools, toPrint.conversation.tools]).toEqual([print, window]);
+        expect(print).not.toEqual(window);
+        for (const o of [toWindow, toPrint]) {
+          expect(o.conversation.messages).toEqual([prompt("hi"), said("Done.")]);
+          expect(texts(o)).toEqual(["Resumed: hi.", CHANGED]);
+        }
+      });
+
+      // A fixture: the prompts differ by W58 alone and the tool lists are made equal, which no real launch gives.
+      it("leaves the thinking out and says nothing when the prompts differ by W58 alone and the tools are the " +
+        "same", () => {
+        printed("w58-alone", tools, true);
+        const o = open("w58-alone", { prompt: WINDOW });
+        expect([o.conversation.system, o.conversation.messages, texts(o)]).toEqual(["Window words.",
+          [prompt("hi"), said("Done.")], ["Resumed: hi."]]);
+      });
+
+      it("says only the setup's own line when the setup changed too", () => {
+        printed("w58-box", tools, true);
+        const o = open("w58-box", { prompt: { setup: LIVE_OFF, full: "Box prompt." }, as: other });
+        expect([o.conversation.system, texts(o)]).toEqual(["Box prompt.",
+          ["Resumed: hi.", `${SANDBOX_CHANGED}, and its earlier replies are sent without their thinking.`]]);
+      });
+
+      it("says the tools line as memory alone does when the memory line changed too, the tools the same", () => {
+        printed("w58-memory", tools, true);
+        const o = open("w58-memory", { prompt: { setup: OFF, full: `Window words.\n\n${MEMORY_LINE}` } });
+        expect([o.conversation.messages, texts(o)]).toEqual([[prompt("hi"), said("Done.")], ["Resumed: hi.", CHANGED]]);
+      });
+    });
+
     // Release 8e plan, step 15 (Q26; Codex round 2, point 10): the opening hands out whether the session got this launch's
     // prompt, just built, so the launch fires InstructionsLoaded only then: never by comparing prompt texts or looking for
     // the rebuilt line, which a change of the memory line alone does not say.

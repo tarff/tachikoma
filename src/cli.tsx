@@ -797,7 +797,7 @@ const setupNow = () => setupOf(root, sandbox, options.network);
 const launchSetup = setupNow();
 const today = localDate();
 const leadPrompt = (date: string, setup: Setup, leadId: string) =>
-  systemPrompt({ root: where.root, date, setup, lead: leadId, sites, memory: memoryOn });
+  systemPrompt({ root: where.root, date, setup, lead: leadId, sites, memory: memoryOn, headless: !interactive });
 const first = leadPrompt(today, launchSetup, lead.id);
 const system = [first, instructions.text].filter(Boolean).join("\n\n");
 // The MCP servers, made once the sandbox has started, and started once the bus has its listeners (release 8c plan, Task

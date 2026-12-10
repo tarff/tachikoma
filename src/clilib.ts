@@ -11,7 +11,7 @@ import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
-import { MEMORY_LINE, subagentPrompt } from "./core/prompt.js";
+import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
 import { REWIND_WORDS } from "./core/rewindWords.js";
 import { type Conversation, type Ended, Session, type SessionOptions } from "./core/session.js";
 import { copySession, entryOf, findSession, listSessions, openSession, removeSession, type Row, sessionPaths, Unreadable } from "./core/sessions.js";
@@ -963,10 +963,10 @@ export function chooseSession(
 // cut to the screen's width; the lines for the model about subagents whose answers were lost and background commands
 // that had not ended, which go into its next request as waiting text does, with `reported` to call once they have been
 // handed out; and its lock's release. `built`: its system prompt is the one just built, a new session's always, a resumed
-// one's when the setup or the memory line changed, so the launch fires InstructionsLoaded only then (release 8e plan, step
-// 15; Q26). `interrupted`: the lines for the user about its interrupted restores, kept apart from `lines`, which /branch
-// never shows, with `shown` to call as soon as they are shown, without waiting for a prompt, which marks each said, so
-// it is said once (release 9 plan, step 15; Q17 (a)).
+// one's when the setup, the memory line or the -p line changed, so the launch fires InstructionsLoaded only then
+// (release 8e plan, step 15; Q26; release 12a plan, step 26). `interrupted`: the lines for the user about its
+// interrupted restores, kept apart from `lines`, which /branch never shows, with `shown` to call as soon as they are
+// shown, without waiting for a prompt, which marks each said, so it is said once (release 9 plan, step 15; Q17 (a)).
 export interface Opened {
   conversation: Conversation;
   lines: { text: string; oneLine?: boolean }[];
@@ -1072,16 +1072,19 @@ export function openSaved(dir: string, id: string, o: { fork: boolean; copy?: st
 
 // Whether a saved conversation's prompt gives way to this launch's (resumed): its setup differs from the launch's,
 // `rebuilt`; or, the second cause, kept apart from the setup (8d plan, step 27; Q21), memory is on at this launch, its
-// prompt holding the memory line, and the saved prompt does not hold it, or the other way round, `remembered`. The saved
-// setup's format is unchanged, so a session saved before 8d counts as one without the line. A rewind's check of the
+// prompt holding the memory line, and the saved prompt does not hold it, or the other way round, `remembered`; or, the
+// third, the -p line in one of the two prompts only, so a window never sends it and a -p run always does,
+// `unattended` (release 12a plan, step 26; A20). The saved setup's format is unchanged, so a session saved before 8d
+// counts as one without the memory line, and one saved before 12a as one without the -p line. A rewind's check of the
 // conversation it leaves uses the same rule (release 9 plan, step 5).
 function promptChange(
   saved: { setup: Known; system: string },
   prompt: { setup: Setup; full: string },
-): { rebuilt: boolean; remembered: boolean } {
+): { rebuilt: boolean; remembered: boolean; unattended: boolean } {
   const rebuilt = !sameSetup(saved.setup, prompt.setup);
   const remembered = saved.system.includes(MEMORY_LINE) !== prompt.full.includes(MEMORY_LINE);
-  return { rebuilt, remembered };
+  const unattended = saved.system.includes(UNATTENDED_LINE) !== prompt.full.includes(UNATTENDED_LINE);
+  return { rebuilt, remembered, unattended };
 }
 
 // The conversation a saved session's lines give under `system`, as a resume and a rewind's read back take it (release 9
@@ -1141,13 +1144,14 @@ export function resumed(
   const { read, transcript } = s;
   if (o.name) transcript.write({ t: "name", name: o.name });
   if (o.lead !== read.lead) transcript.write({ t: "lead", lead: o.lead });
-  const { rebuilt, remembered } = promptChange(read, o.prompt);
-  if (rebuilt || remembered) {
+  const { rebuilt, remembered, unattended } = promptChange(read, o.prompt);
+  const built = rebuilt || remembered || unattended;
+  if (built) {
     const box = o.prompt.setup.sandbox !== "off";
     transcript.write({ t: "system", system: o.prompt.full, box, setup: o.prompt.setup });
   }
   if (o.interactive && read.print) transcript.write({ t: "interactive" });
-  const system = rebuilt || remembered ? o.prompt.full : read.system;
+  const system = built ? o.prompt.full : read.system;
   // Each in the subagents folder, as tasks.ts names a subagent's file, made inside the private sessions folder; an id
   // from the file is used only when it is one Tasks gives, so no line can lead the write elsewhere.
   // A command's ending goes into the session's own transcript, a fork's or a branch's copy included, as its command line
@@ -1171,7 +1175,8 @@ export function resumed(
   const { conversation, dropped } = conversationOf(s.id, read, transcript, system);
   const { messages } = conversation;
   const own = (tools: ToolSpec[]) => madeUnder("", tools.filter((t) => t.name !== SEARCH && !t.name.startsWith("mcp__")));
-  const otherTools = own(read.tools) !== own(o.tools) && messages.some((m) => m.native?.provider === "anthropic");
+  const ownChanged = own(read.tools) !== own(o.tools);
+  const otherTools = ownChanged && messages.some((m) => m.native?.provider === "anthropic");
   // Which words say why the prompt was rebuilt (system prompt plan, choice 2): the sandbox went on or off; the box's
   // mode or network changed; or a session saved before the setup was recorded, whose earlier mode and network are not
   // known, opened in the sandbox.
@@ -1188,11 +1193,13 @@ export function resumed(
     // Said at the resume that changed the setting, its thinking part only when a reply had the provider's own content to
     // leave out; a later resume leaves out the same replies' thinking without a word (user, 2026-11-07: "Only at the
     // change").
-    // Memory alone: the tools line, when the rebuild left thinking out (`dropped`), as the history has already lost the
-    // content the tools' check looks for (Q21).
+    // Memory, alone or with the -p line: the tools line, when the rebuild left thinking out (`dropped`), as the history
+    // has already lost the content the tools' check looks for (Q21). The -p line alone: the same line only when
+    // thinking was left out and Tachikoma's own tools as saved differ from this launch's, which W59 makes true of a
+    // move between -p and a window; nothing otherwise, rather than something untrue (release 12a plan, step 26; A20).
     ...(rebuilt
       ? [{ text: why + (dropped ? ", and its earlier replies are sent without their thinking." : ".") }]
-      : (remembered ? dropped : otherTools)
+      : (remembered ? dropped : unattended ? dropped && ownChanged : otherTools)
         ? [{ text: "The tools have changed since this session was saved, so its earlier replies are sent without their thinking." }]
         : []),
   ];
@@ -1216,7 +1223,7 @@ export function resumed(
       for (const { id } of read.interrupted) transcript.write({ t: "restore-reported", id });
     },
     release: s.release,
-    built: rebuilt || remembered,
+    built,
   };
 }
 
@@ -1294,8 +1301,8 @@ export class WindowSessions {
     const read = readTranscript(t.file, t.pictures);
     const was = "problem" in read ? undefined : read.inForce(n);
     if (!was) return undefined;
-    const { rebuilt, remembered } = promptChange(was, this.prompt);
-    return rebuilt || remembered ? { system: this.prompt.full, setup: this.prompt.setup } : undefined;
+    const { rebuilt, remembered, unattended } = promptChange(was, this.prompt);
+    return rebuilt || remembered || unattended ? { system: this.prompt.full, setup: this.prompt.setup } : undefined;
   }
 
   // After it: the file read again, its conversation as a resume builds one (resumed), under the transcript `t` itself, and
@@ -1304,8 +1311,8 @@ export class WindowSessions {
   reread(t: Transcript): Conversation | { reason: string } {
     const read = readTranscript(t.file, t.pictures);
     if ("problem" in read) return { reason: unreadReason(read.problem) };
-    const { rebuilt, remembered } = promptChange(read, this.prompt);
-    const system = rebuilt || remembered ? this.prompt.full : read.system;
+    const { rebuilt, remembered, unattended } = promptChange(read, this.prompt);
+    const system = rebuilt || remembered || unattended ? this.prompt.full : read.system;
     return conversationOf(path.basename(t.file, ".jsonl"), read, t, system).conversation;
   }
 

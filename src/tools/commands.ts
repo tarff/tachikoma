@@ -30,14 +30,19 @@ type Way = { end: ExecResult } | "cancelled" | "timeout" | "moved";
 // The shell tool for the shell its commands run in: the host's (shellFor), or bash in the box (release 7 plan, Task 16).
 // A foreground command runs until its end, Esc, its timeout or Ctrl+B; a background one joins the task list at once
 // (background commands design, "What the model gets", "A command that runs long"; plan, choices 10-13). shell_output
-// and stop_task come with it (Task 6).
+// and stop_task come with it (Task 6). Under -p the shell tool's description ends with W59, its figures the limits
+// cli.tsx gives the task list under -p (release 12a plan, section 3.16 and step 26).
 export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolean }): Tool[] {
   const shell = defineTool(
     "shell",
     `Run a command with ${opts.shell} in the project root and return its output. ` +
       'A command still running after "timeout" milliseconds (120000 when not given, at most 600000) moves to the background, unless it starts with sleep. ' +
       'With "background": true it starts in the background at once, for a dev server, a watch build or a long test run; ' +
-      "read its output with shell_output and stop it with stop_task. You are told when a background command ends.",
+      "read its output with shell_output and stop it with stop_task. You are told when a background command ends." +
+      (opts.headless
+        ? ` In this run a command in the background is stopped ${HEADLESS_LIMIT} milliseconds after it went there, ` +
+          `or, if it was started with "background": true and a "timeout", after that timeout (up to ${MOST_TIMEOUT}).`
+        : ""),
     z.object({ command: z.string().min(1), background: z.boolean().optional(), timeout: z.number().int().min(1).max(MOST_TIMEOUT).optional() }),
     async ({ command, background = false, timeout }, ctx) => {
       if (!background) return foreground(command, Math.min(timeout ?? DEFAULT_TIMEOUT, MOST_FOREGROUND), ctx);

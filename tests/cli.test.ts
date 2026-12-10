@@ -1083,6 +1083,18 @@ process.stdin.resume().on("end", () => {
 // test on the loopback address, as above, answering "done" to each request (or `status` with an error) and keeping what
 // each was sent. Each case has its own project and data folder, two levels inside a fresh temporary folder; its sessions
 // are saved by a launch or written by hand as a Transcript writes them.
+// Release 12a plan, section 3.16 (answers.md item 21): W58 and W59 word for word, the figures in W59 HEADLESS_LIMIT and
+// MOST_TIMEOUT as they are today; and the refusal rule's line, which W58 follows in the lead's prompt.
+const W58 =
+  "This run is unattended: nobody will read or answer a question before it ends, so make reasonable choices " +
+  "yourself and say in your reply what you chose.";
+const W59 =
+  'In this run a command in the background is stopped 600000 milliseconds after it went there, or, if it was ' +
+  'started with "background": true and a "timeout", after that timeout (up to 7200000).';
+const REFUSAL_RULE =
+  "Use tools without asking first. Tachikoma decides whether a risky action may run, asking the user when it can, " +
+  "and the tool result says when one was not allowed; then do not reach the same result another way.";
+
 describe("tachi's saved sessions", { timeout: 15_000 }, () => {
   type Sent = { messages: { role: string; content?: unknown }[] };
   async function standIn(status = 200) {
@@ -1334,15 +1346,19 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     expect(stripVTControlCharacters(w.stderr())).toBe(""); // Ink shows the cursor again there
   });
 
+  // A -p run's session saved after release 12a, its prompt holding W58, so this -p launch keeps it (release 12a plan,
+  // step 26; A20).
   it("opens a session by its name, sending its history", async () => {
     const { url, sent } = await standIn();
     const { proj, data, dir } = place();
-    write(dir, "a1", [start("a1"), message("user", "first"), message("assistant", "one"), { t: "name", at, name: "the fix" }]);
+    const printed = { ...start("a1"), print: true, system: `Saved prompt.\n${W58}` };
+    write(dir, "a1", [printed, message("user", "first"), message("assistant", "one"),
+      { t: "name", at, name: "the fix" }]);
     write(dir, "b2", [start("b2"), message("user", "second"), message("assistant", "two")]);
     const r = await tachiLater("-p", "next", "-r", "the fix", where(proj, data, url));
     expect(r).toMatchObject({ code: 0, stderr: "Resumed: the fix.\n" });
     expect(sent[0]!.messages).toEqual([
-      { role: "system", content: "Saved prompt." },
+      { role: "system", content: `Saved prompt.\n${W58}` },
       { role: "user", content: "first" },
       { role: "assistant", content: "one" },
       { role: "user", content: "next" },
@@ -1654,11 +1670,14 @@ setInterval(() => {}, 1000);`,
   // The launch fires InstructionsLoaded before SessionStart, both through the same steps of Hooks.fire, so an
   // InstructionsLoaded line is always written before SessionStart's (step 15's review: the user's choice, no timed wait).
   // The stand-in model holds its answer until the run's error output, read as it comes, holds SessionStart's line, so
-  // neither run can end before then, and whether InstructionsLoaded's line is there is known.
+  // neither run can end before then, and whether InstructionsLoaded's line is there is known. The session saved under
+  // the same setup is a -p run's saved after release 12a, its prompt holding W58, as a -p launch's does (release 12a
+  // plan, step 26; A20).
   it("with -p -r, fires InstructionsLoaded into a session saved under another setup, and not into one saved under the same", { timeout: 30_000 }, async () => {
     const { proj, data, dir } = place();
     writeFileSync(path.join(proj, "CLAUDE.md"), "Be brief.\n");
-    write(dir, "same", [start("same"), message("user", "first"), message("assistant", "one")]);
+    const printed = { ...start("same"), print: true, system: `Saved prompt.\n${W58}` };
+    write(dir, "same", [printed, message("user", "first"), message("assistant", "one")]);
     write(dir, "boxed", [{ ...start("boxed"), box: true, setup: { sandbox: "live", network: "off", git: "none" } }, message("user", "first"), message("assistant", "one")]);
     const failed = (event: string) => `hook: ${event} hook failed: tachi-no-such-program could not start (not found on PATH)\n`;
     let stderr = "";
@@ -1928,7 +1947,7 @@ setInterval(() => {}, 1000);`,
   // that has no price (A3), so each is a charge not reported, and a run whose only limit is dollars is on the unknown
   // path after the first. A reply marked `priced` is served by the model asked for, at its list price. Each reply is
   // streamed in turn; `asked` counts the requests. A `status` answers with that error status and body instead, and
-  // `hold` answers nothing (step 19).
+  // `hold` answers nothing (step 19). `sent` keeps each request's body as it came (step 26).
   type Streamed = ({ text: string } | { tool: string; input: object }) & { priced?: true };
   async function unreported(...replies: (Streamed | { status: number; body: object } | { hold: true })[]) {
     const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
@@ -1955,13 +1974,17 @@ setInterval(() => {}, 1000);`,
     ].join("");
     const model = "claude-opus-5-5";
     let asked = 0;
+    const sent: { system: string; tools: { name: string; description: string }[] }[] = [];
     const server = http.createServer((req, res) => {
-      req.resume();
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
       req.on("end", () => {
         const json = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o));
         const at = req.url ?? "";
         if (at.startsWith("/v1/models/")) return json({ type: "model", id: model, max_input_tokens: 50_000 });
         if (at.startsWith("/v1/messages/count_tokens")) return json({ input_tokens: 10 });
+        sent.push(JSON.parse(body));
         const next = replies[asked++];
         if (!next) return res.writeHead(500).end();
         if ("hold" in next) return;
@@ -1976,8 +1999,23 @@ setInterval(() => {}, 1000);`,
     });
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const { proj, data, dir } = place();
-    return { proj, dir, asked: () => asked, env: { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url }, lead: `anthropic:${model}` };
+    const env = { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url };
+    return { proj, dir, asked: () => asked, sent, env, lead: `anthropic:${model}` };
   }
+
+  // Release 12a plan, step 26: a -p run's lead is told the run is unattended, W58 straight after the refusal rule's
+  // line in its system prompt, and when its background commands stop, W59 at the end of the shell tool's description.
+  it("with -p, tells the lead the run is unattended and when its background commands stop (W58, W59)", async () => {
+    const s = await unreported({ text: "done", priced: true });
+    const r = await tachiLater("--lead", s.lead, "-p", "hi", s.env);
+    expect([r.code, r.stdout, s.sent.length]).toEqual([0, "done\n", 1]);
+    const { system, tools } = s.sent[0]!;
+    expect(system).toContain(`\n${REFUSAL_RULE}\n${W58}\n`);
+    expect(system.split(W58)).toHaveLength(2);
+    const shell = tools.find((t) => t.name === "shell")!;
+    expect(shell.description).toMatch(new RegExp(`^Run a command with ${shellFor().name} in the project root `));
+    expect(shell.description.endsWith(`. ${W59}`)).toBe(true);
+  });
 
   it("gives the lead's session the controller: with --max-cost alone, a tool call after an unreported charge is not run", async () => {
     const s = await unreported({ tool: "write_file", input: { path: "made.txt", content: "x" } }, { text: "done" });
@@ -3176,6 +3214,20 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     // The plan's test: `tachi review` lists the copy kept.
     expect(tachi("review", { TACHI_DATA_DIR: path.dirname(r.copies) }).stdout).toContain(`  ${session}  ${r.proj}  `);
   });
+
+  // Release 12a plan, step 26: the same as a run on the host is told (W58, W59), in the box, whose shell tool is
+  // bash's.
+  it("with -p, tells the lead in the box the run is unattended and when its background commands stop (W58, W59)",
+    async () => {
+      const r = await copyRun("ok");
+      expect(r.code).toBe(0);
+      const system = r.sent[0]!.messages.find((m) => m.role === "system")!.content;
+      expect(system).toContain(`\n${REFUSAL_RULE}\n${W58}\n`);
+      expect(system.split(W58)).toHaveLength(2);
+      const shell = r.sent[0]!.tools.find((t) => t.function.name === "shell")!.function;
+      expect(shell.description).toMatch(/^Run a command with bash in the project root /);
+      expect(shell.description.endsWith(`. ${W59}`)).toBe(true);
+    });
 
   // Cleanup plan, step 14d: the start runs this run's build, and the build's Docker module is the stand-in, which takes
   // the module's other exports from that same build.
