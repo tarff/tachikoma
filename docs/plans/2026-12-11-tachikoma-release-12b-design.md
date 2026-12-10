@@ -12,8 +12,9 @@ The first version of this design (21f0caf) had seven sections, each approved as 
 reviews of it the same day, one by the user and one checked line by line against the code, found
 that several of its statements did not hold and that it left cases open. The design was revised:
 choices 12 to 21 below are the user's answers to the points that needed a choice, and choice 9 was
-replaced by choice 15. The points that did not need a choice are settled by keeping existing rules,
-each named where it applies; "Settled from the reviews" lists them.
+replaced by choice 15. A second review by the user, of the revised version (4189f1d), led to choices
+22 and 23. The points that did not need a choice are settled by keeping existing rules, each named
+where it applies; "Settled from the reviews" lists them.
 
 ## The choices
 
@@ -55,6 +56,10 @@ each named where it applies; "Settled from the reviews" lists them.
     lead's").
 21. **Trust given to an MCP server:** carries over to its copy in a writer's container (option
     chosen: "Carry over").
+22. **A nested writer's kept changes, once its parent's copy is gone:** they apply to the folder the
+    parent merged into (option chosen: "Parent's destination").
+23. **A rewind while a writer runs:** writers started at or after the restore point are stopped
+    first, their copies kept (option chosen: "Stop it, keep copy").
 
 Section 4's one open point in the first version, an `agent` name Tachikoma does not know, was shown
 as "runs as a reader" and approved as shown.
@@ -176,10 +181,20 @@ When a writer has finished, and its own subagents have ended (choice 19), its co
 how it began (src/sandbox/changes.ts). If nothing changed there is nothing to merge. Otherwise the
 merge goes through four steps, each a state the writer shows in `/tasks`:
 
-1. **Approval.** In ask mode (choice 3), one question names the subagent and lists the files it
-   changed, with a key that opens the changes screen copy mode's review uses, protected files
-   marked (choice 14). A no merges nothing. With `-p` the question is refused, as the lead's own
-   writes are there. In auto and never there is no question.
+1. **Decisions,** all made before the lock is taken (step 2), so nothing waiting for the user or the
+   judge holds up the lead. They follow how the lead's own writes are decided in each mode (choices
+   3 and 14; src/core/permissions.ts):
+
+   | Mode | Files in the project | Protected files |
+   |---|---|---|
+   | ask | one question names the subagent and lists every file, with a key that opens copy mode's changes screen; a no merges nothing | marked in that question |
+   | project | merged unasked, as the lead's edits run unasked there | one question lists them; a no leaves them out |
+   | auto | merged unasked | the judge decides each; a paused auto (after refusals) asks the user instead |
+   | never | merged unasked into the session's copy | left out and listed |
+
+   With `-p` no one can be asked: in ask mode the question is refused and nothing merges; a
+   protected file that would be asked is left out. A protected file the judge or the user refuses
+   is left out and listed; the rest merges.
 2. **Waiting its turn.** One merge into a folder at a time, and the lead's own `write_file` and
    `edit_file` calls into that folder wait for a merge too, as does `tachi review` applying to it
    from another terminal. The lock is a file in Tachikoma's data folder, named for the target
@@ -193,9 +208,7 @@ merge goes through four steps, each a state the writer shows in `/tasks`:
      PATH, every two-sided change are conflicts, as in src/sandbox/apply.ts;
    - git-ignored files, links and type changes: left out (choice 13), as copy mode's review shows
      them without applying them;
-   - protected files (choice 14), as the lead's own writes are: in ask mode the answer to the
-     merge question covers them; in auto the judge decides each one; in never they are left out.
-     A protected file refused by the judge, or with `-p`, is left out.
+   - protected files: as decided in step 1;
    If anything is a conflict, nothing is written (choice 4), and the conflict markers stay in the
    writer's copy folder (with the sandbox on, they also go to the lead in the result).
 4. **Writing.** The changes are written in one go: deletes first, as the window's review does for
@@ -209,15 +222,32 @@ merge goes through four steps, each a state the writer shows in `/tasks`:
      folder, never inside its `work/`, whose box hides nothing; a `.tachikoma` left in `work/`
      would also show in the session's review as never applied.
 
-   Each step is written to the writer's applied log before it is made. If a write fails, the steps
-   already made are undone in reverse order from the log: a replaced file restored from its backup
-   with its executable bit, an added file removed, a deleted file put back. If Tachikoma stops part
-   way, the next launch, or `tachi review`, finds the log and undoes it the same way. If an undo
-   itself fails, nothing more is tried: the user is told which files and which backups, and the
-   README says how to put them back by hand.
+   **The log.** Each file's step is written to the writer's applied log, and flushed to disk,
+   before it is made, with the file's fingerprint before the merge and the one it will have after,
+   as copy mode's apply log does today (src/sandbox/apply.ts, `logRow` and `appliedSoFar`). Once
+   every file is written, a last row marks the merge done, and only then is the copy removed.
 
-Each merged file's text from before the merge is recorded for Restore code, as the lead's own edits
-are (choice 20), so rewinding past the prompt that started the writer puts merged files back too.
+   **Undoing.** If a write fails, the steps already begun are undone in reverse order. Each file is
+   judged by its fingerprint now: one with the merge's "after" fingerprint is put back (a replaced
+   file from its backup with its executable bit, an added file removed, a deleted file restored);
+   one with the "before" fingerprint was never written; one with any other fingerprint was changed
+   by someone since, and is left alone and reported, never overwritten. The undo's own steps are
+   logged the same way, so an undo cut short is finished the next time.
+
+   **After a crash.** The next launch, or `tachi review`, reads the log: with the done row, the
+   merge finished and only removing the copy is left; without it, the merge is undone as above. If
+   an undo itself fails, nothing more is tried: the user is told which files and which backups, and
+   the README says how to put them back by hand.
+
+**Restore code** (choice 20). Each merged file's text from before the merge is recorded for Restore
+code as the lead's own edits are, under the prompt during which the merge is written, not the one
+that started the writer: Restore code takes each file's earliest record from the restore point on
+(src/core/checkpoints.ts), so recording a late merge under an early prompt would put back the wrong
+text when the lead edited the file in between. Restore code takes the same lock as merges. So
+rewinding to before any prompt puts files back as they were then, merged or not. A rewind first
+stops writers started at or after the restore point, keeping their copies for `tachi review`
+(choice 23); writers started earlier go on, and their later merges pass the conflict check against
+the rewound folder.
 
 **Afterwards** the lead's search index and file-change hooks see the change (today a subagent's
 `filesMayHaveChanged` is ignored, src/core/session.ts), and the copy is removed.
@@ -238,7 +268,7 @@ write and edit tools and for `tachi review`.
 
 ### When a merge can no longer be stopped
 
-- **Approval and waiting its turn:** Esc in a turn that waits for the writer, stopping the writer,
+- **Decisions and waiting its turn:** Esc in a turn that waits for the writer, stopping the writer,
   or closing the window cancels the merge; the copy is kept for `tachi review`. A spending limit's
   stop does not cancel it, since merging spends no model money; in ask mode its question is still
   asked.
@@ -250,11 +280,21 @@ write and edit tools and for `tachi review`.
 
 **Each writer's container** comes from the same image as the lead's box, with the same network
 setting (off, on or the allowed sites) and the same `sandboxLimits`, and mounts only the writer's
-copy at `/work`. With the sites network, it joins the lead's network and proxy; there is one proxy
-per launch. In live mode it never sees the real folder: separate containers on one shared live
+copy at `/work`. In live mode it never sees the real folder: separate containers on one shared live
 mount are not allowed (main design, section 2). It is labelled with the session and the subagent's
 id, so the sweep of leftover containers finds it and `tachi review` can tell one writer's container
 from another's (today `boxCheck` picks containers by session alone, src/sandbox/copies.ts).
+
+**No box reaches another.** A file mount of its own does not keep a writer from reaching a service
+another box runs, such as a dev server in the lead's live box, which works on the real folder. So
+no box can reach the lead's box or another writer's over the network:
+- with the network on, today's boxes share Docker's default `bridge` (src/sandbox/executor.ts),
+  where containers reach each other; each writer's box gets a network of its own instead, as the
+  sites network makes one (`--internal` aside);
+- with the allowed sites, each writer's box gets its own internal network, and the launch's one
+  proxy is joined to each, so every box reaches the proxy and nothing else (today the lead's box and
+  the proxy share one network, src/sandbox/sitesNet.ts);
+- with the network off, a box has none.
 
 **When containers can start** (choice 15). A box's default memory ceiling never goes below 4 GiB
 (src/sandbox/executor.ts, `boxLimits`): on an 8 GiB Docker the lead's box takes 4 GiB, leaving room
@@ -359,7 +399,9 @@ never applies a copy a writer is still editing. `tachi review` (src/sandbox/copi
 beside copy mode's copies, by session and subagent (`t2 (fix the parser)`), to see the changes,
 apply them to the folder they came from with the same merge steps (section 2), or discard them. A
 nested writer's leftover is listed under its parent's, and applies into its parent's copy while
-that copy is kept.
+that copy is kept; once the parent has merged and its copy is gone, it applies to the folder the
+parent merged into, with the same conflict check (choice 22), so a child never holds back its
+parent's merge.
 
 In copy mode a writer's folder is the session's private copy. Closing the window keeps waiting
 leftovers and starts the session's own review as today; the exit line says how many writer copies
@@ -421,6 +463,10 @@ their data).
 - The sessions record no token counts, so dollar figures were priced at one token per character, an
   upper bound; the real figure is lower by the real ratio, not yet measured. At that bound one check
   on Opus 5.5 costs a median $0.031, and all 35 checks $1.13.
+- These are estimates from replaying saved sessions, not measured reuse: they hold only if the
+  marked part is long enough to be cached and the cache is hit. The test below shows the marked part
+  stays byte for byte the same; after release, the provider's own counts of cache reads show the
+  real reuse.
 - With one mark after the instruction files, reused only within a session: about 32% of the
   judge's input cost saved overall; 31% in sessions with 2 checks; 52% with 3 or 4; and about 23%
   more on a session's only check, since a cache write costs 1.25 times the input price and nothing
@@ -450,12 +496,19 @@ After release, real token counts from 12b sessions can confirm the per-check cos
   - two writers finishing together and merging one after the other; a second writer merging a file
     the first already merged (backups keyed by writer);
   - the lead's edit, and `tachi review` from another process, waiting for a merge;
-  - protected files in ask, auto (judged), auto with `-p`, and never;
+  - ordinary and protected files in ask, project, auto (judged, and a paused auto asking) and never,
+    in a window and with `-p`; every decision made before the lock is taken;
   - the ask-mode question answered yes, no, and refused with `-p`; the lead's writes not held up
     while it waits;
-  - a stop at each state (approval, waiting its turn, checking, writing) by Esc, by the writer's
+  - a stop at each state (decisions, waiting its turn, checking, writing) by Esc, by the writer's
     stop, by a spending stop and by closing;
-  - Restore code putting merged files back.
+  - crashes just before and just after a file's swap, after the done row but before the copy is
+    removed, and halfway through an undo; a file someone changed after the crash left alone;
+  - Restore code putting merged files back; a writer started at prompt 1 merging after the lead
+    edited the same file at prompt 2, then a rewind to before prompt 1 and to before prompt 2; a
+    rewind while a writer runs stopping it and keeping its copy;
+  - a nested writer kept after a conflict, then its parent merging (with and without changes of
+    its own), then the child applied by `tachi review` to the parent's destination.
 - **Held to the copy:** with the sandbox off, reads and writes outside the copy refused in every
   mode, auto included; the rest of the data folder refused; the lead reading, not writing, a kept
   copy; links kept, not followed.
@@ -464,7 +517,8 @@ After release, real token counts from 12b sessions can confirm the per-check cos
   host's own reads and writes; a writer's own box stopped before its copy is read.
 - **Containers,** with the Docker stand-in the tests use today: the first writer always starting;
   the fit count for 8, 16 and 31 GiB; no limits applied; the labels, per writer; removal at the end
-  and at exit.
+  and at exit; each writer's box on a network of its own with the network on and with the allowed
+  sites, the one proxy joined to each, and the allowed sites still reached.
 - **Nesting:** a writer starts a writer that merges into its copy; one level down nothing can start
   more; `--max-tasks 1` with a parent waiting for its child; a full set of parents each waiting for
   a child; the judge seeing the chain's calls; auto's counts shared with the lead.
@@ -507,7 +561,10 @@ applies:
 - writers counted for working time as 12a counts every subagent (section 6);
 - one cache mark after the instruction files (the re-measured judge cost; section 6);
 - the disk checked before copying (section 2);
-- per-writer container labels, and one sites proxy per launch (section 3);
+- per-writer container labels, one sites proxy per launch, and no box reaching another (section
+  3);
+- the merge log's done row and undo by fingerprint (copy mode's apply log; section 2);
+- every merge decision made before the lock, by mode, as the lead's writes are decided (section 2);
 - writers' hooks named `general-purpose` on every event (section 1).
 
 ## README
