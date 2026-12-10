@@ -26,7 +26,7 @@ import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from ".
 import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
 import { cannot, Session, type SessionOptions } from "../../src/core/session.js";
-import { Budget, BudgetRefusal } from "../../src/core/budget.js";
+import { Budget, BudgetRefusal, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { DOUBLE_PRESS_MS, NAMES } from "../../src/tui/app/constants.js";
@@ -49,7 +49,7 @@ import { LESSONS } from "../../src/memory/paths.js";
 import { Saver } from "../../src/memory/saver.js";
 import { lessonLabel } from "../../src/tools/memory.js";
 import { Tasks } from "../../src/core/tasks.js";
-import { DEFAULT_TIMEOUT, shellTools } from "../../src/tools/commands.js";
+import { DEFAULT_TIMEOUT, firstLine, shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS } from "../../src/tools/index.js";
@@ -290,7 +290,9 @@ async function mount(
     // for its project folder, with Tachikoma's data folder; SearchCode registered with the session, offered as the
     // service says. None when not given.
     search?: (bus: Bus, root: string) => { service: Search; data: string };
-    budget?: Budget; // the session's budget controller (release 12a plan, step 14); none when not given
+    // The launch's budget controller, as cli.tsx gives it to the session (release 12a plan, step 14), the hooks (step 18),
+    // the tasks and the window (step 20); none when not given.
+    budget?: Budget;
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -336,6 +338,25 @@ async function mount(
     ctx: { ...ctx, gate },
     transcript: () => session.transcript, // as cli.tsx gives it
     ...(hooks ? { hooks } : {}),
+    ...(opts.budget ? { budget: opts.budget } : {}),
+  });
+  // The launch's controller as cli.tsx wires it (release 12a plan, step 20): its hits become the `limit` event, in the
+  // plan's section 3.10 form, and its stopper stops the tasks, the stop kept until it settles for the window's close.
+  let budgetStopping: Promise<void> | undefined;
+  const budget = opts.budget;
+  budget?.onHit((reason) => {
+    const s = budget.snapshot();
+    if (reason === "time") bus.emit("limit", { limit: "time", used: s.time.used / 1000, max: s.time.max! / 1000 });
+    else if (reason === "requests") bus.emit("limit", { limit: "requests", used: s.requests.used, max: s.requests.max! });
+    else bus.emit("limit", { limit: "cost", used: s.cost.used / UNITS_PER_DOLLAR, max: s.cost.max! / UNITS_PER_DOLLAR });
+  });
+  budget?.addStopper(() => {
+    const stopped = (budgetStopping = tasks.budgetStop(budget.snapshot().blocked!));
+    const settled = () => {
+      if (budgetStopping === stopped) budgetStopping = undefined;
+    };
+    stopped.then(settled, settled);
+    return stopped;
   });
   // As cli.tsx makes them: one Pictures for the session and the App (leadSession), the window's sessions, and the inbox,
   // the lost subagents' lines first.
@@ -488,6 +509,7 @@ async function mount(
       searchData={searching?.data}
       skills={typing}
       editorRun={opts.editorRun ?? (async () => Promise.reject(new Error("no editor in this test")))}
+      budget={budget && { controller: budget, judge: opts.judge?.id, stopping: () => budgetStopping }}
     />
   );
   const app = render(themed(tree, opts.theme));
@@ -20056,5 +20078,336 @@ describe("a limit refuses a hook", { timeout: 60_000 }, () => {
     hand(JSON.stringify({ autoCompactWindow: 200000 }));
     await sees(app, "autoCompactWindow is now 200,000 (from settings.json)");
     expect([session.autoCompact, runs.length, hits]).toEqual([200000, 1, []]);
+  });
+});
+
+// Release 12a plan, step 20: /budget, the limit's line in the window, a prompt refused unsent, background answers that
+// wait while a turn would be refused, and a close that waits for the budget's stop. The mount wires the controller as
+// cli.tsx does. Every limit is a fixture (A17). A model counts as priced by its id, `ollama:` among them, so the
+// stand-ins named so send nothing; `fake:` ones have no price.
+describe("budget in the window", () => {
+  const flat = (app: ReturnType<typeof render>) => stripVTControlCharacters(app.lastFrame()!).replaceAll(/ *\n */g, " ");
+  // How many times the conversation says `text`.
+  const times = (app: ReturnType<typeof render>, text: string) => flat(app).split(text).length - 1;
+  // A controller counting wall-clock time on a clock the test moves, whose timer the test fires.
+  function clocked(limits: NonNullable<ConstructorParameters<typeof Budget>[0]>["limits"]) {
+    let at = 0;
+    let fire = () => {};
+    const budget = new Budget({
+      limits, counts: "wall", start: 0, now: () => at, setTimer: (fn) => (fire = fn), clearTimer: () => {},
+    });
+    return { budget, move: (ms: number) => void (at = ms), fire: () => fire() };
+  }
+  const W18 = "Usage: /budget, /budget time <time|off>, /budget requests <n|off>, /budget cost <dollars|off>";
+
+  it("budget: /budget alone says the three lines with no limit, some limits and all limits set", async () => {
+    const none = await mount([], { budget: new Budget() });
+    await type(none.app, "/budget");
+    await untilOnScreen(none.app, "Time: <1m, no limit (working time)\nRequests: 0, no limit\nCost: $0.00 confirmed, no limit");
+    const some = clocked({ time: 3_600_000, requests: 50 });
+    some.move(14 * 60_000);
+    for (let i = 0; i < 12; i++) some.budget.takeRequest();
+    const second = await mount([], { budget: some.budget });
+    await type(second.app, "/budget");
+    await untilOnScreen(second.app, "Time: 14m of 1h, 46m left (wall-clock time)\nRequests: 12 of 50, 38 left\nCost: $0.00 confirmed, no limit");
+    const all = new Budget({ limits: { time: 90_000, requests: 50, cost: 2 * UNITS_PER_DOLLAR } });
+    for (let i = 0; i < 12; i++) all.takeRequest();
+    all.settle({ units: (42 * UNITS_PER_DOLLAR) / 100 });
+    all.settle("unknown");
+    all.settle("unknown");
+    const third = await mount([], { budget: all });
+    await type(third.app, "/budget");
+    await untilOnScreen(
+      third.app,
+      "Time: <1s of 1m30s, 1m30s left (working time)\nRequests: 12 of 50, 38 left\n" +
+        "Cost: $0.42 confirmed of $2.00, $1.58 left, and 2 requests whose charge was not reported",
+    );
+  });
+
+  it("budget: /budget sets, changes and removes each limit, saying each change", async () => {
+    const budget = new Budget();
+    const { app } = await mount([], { budget, lead: new Held("ollama:a"), worker: new Held("ollama:w") });
+    const max = () => [budget.snapshot().time.max, budget.snapshot().requests.max, budget.snapshot().cost.max];
+    const change = async (typed: string, line: string, now: (number | undefined)[]) => {
+      await type(app, typed);
+      await untilOnScreen(app, line);
+      expect(max()).toEqual(now);
+    };
+    const U = UNITS_PER_DOLLAR;
+    await change("/budget time 45m", "Time limit set to 45m (working time).", [2_700_000, undefined, undefined]);
+    await change("/budget time 1h30m", "Time limit set to 1h30m (working time).", [5_400_000, undefined, undefined]);
+    await change("/budget requests 100", "Request limit set to 100.", [5_400_000, 100, undefined]);
+    await change("/budget requests 50", "Request limit set to 50.", [5_400_000, 50, undefined]);
+    await change("/budget cost 3", "Cost limit set to $3.00.", [5_400_000, 50, 3 * U]);
+    await change("/budget cost .5", "Cost limit set to $0.50.", [5_400_000, 50, U / 2]);
+    await change("/BUDGET Time OFF", "Time limit removed.", [undefined, 50, U / 2]);
+    await change("/budget requests off", "Request limit removed.", [undefined, undefined, U / 2]);
+    await change("/budget cost off", "Cost limit removed.", [undefined, undefined, undefined]);
+  });
+
+  it("budget: a bad value says W19 and anything else W18, changing nothing", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const lead = new Held("fake:a");
+    const { app } = await mount([], { budget, lead });
+    await type(app, "/budget time 90");
+    await untilOnScreen(app, '/budget time must be a time such as 90s, 30m, 1h or 1h30m (got "90")');
+    await type(app, "/budget requests 0");
+    await untilOnScreen(app, '/budget requests must be a whole number from 1 (got "0")');
+    await type(app, "/budget cost x");
+    await untilOnScreen(app, '/budget cost must be a number of US dollars above 0, such as 2 or 0.50 (got "x")');
+    for (const typed of ["/budget money 3", "/budget time", "/budget time 1h now"]) await type(app, typed);
+    await waitFor(() => times(app, W18) === 3);
+    expect([budget.snapshot().time.max, budget.snapshot().requests.max, budget.snapshot().cost.max]).toEqual([undefined, 9, undefined]);
+    expect(lead.asked).toEqual([]);
+  });
+
+  it("budget: lowering a limit below what is used says its set line, then the limit's line at once", async () => {
+    const budget = new Budget();
+    for (let i = 0; i < 3; i++) budget.takeRequest();
+    const { app } = await mount([], { budget });
+    await type(app, "/budget requests 2");
+    const requests = "The request limit ran out: 3 of 2 requests. Raise it with /budget to go on.";
+    await waitFor(() => flat(app).includes(requests));
+    expect(flat(app).indexOf("Request limit set to 2.")).toBeGreaterThan(-1);
+    expect(flat(app).indexOf("Request limit set to 2.")).toBeLessThan(flat(app).indexOf(requests));
+    const c = clocked({});
+    c.move(5 * 60_000);
+    const second = await mount([], { budget: c.budget });
+    await type(second.app, "/budget time 2m");
+    const time = "The time limit ran out: 5m of 2m (wall-clock time). Raise it with /budget to go on.";
+    await waitFor(() => flat(second.app).includes(time));
+    expect(flat(second.app).indexOf("Time limit set to 2m (wall-clock time).")).toBeGreaterThan(-1);
+    expect(flat(second.app).indexOf("Time limit set to 2m (wall-clock time).")).toBeLessThan(flat(second.app).indexOf(time));
+  });
+
+  // The event names the unknown path "cost" (cli.tsx), so the window tells the two apart by the dollars.
+  it("budget: says the cost limit's line when the dollars ran out, and the unknown charge's line when they did not", async () => {
+    const budget = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+    const { app } = await mount([], { budget });
+    budget.settle("unknown");
+    await type(app, "hello");
+    await untilOnScreen(
+      app,
+      "A request's charge was not reported, so the cost limit cannot be counted on alone: $0.00 of $2.00 confirmed, 1 " +
+        "request unknown. Add a time or request limit with /budget to go on.",
+    );
+    const spent = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+    const second = await mount([], { budget: spent });
+    spent.settle({ units: (203 * UNITS_PER_DOLLAR) / 100 });
+    await untilOnScreen(second.app, "The cost limit ran out: $2.03 of $2.00. Raise it with /budget to go on.");
+  });
+
+  // A18: the check counts each running or waiting subagent's own model, not only the worker a new one would get.
+  it("budget: removing the time limit while a running subagent's model has no price and the cost limit stands is refused " +
+    "with W22 naming that model", async () => {
+    const budget = new Budget({ limits: { time: 3_600_000, cost: 2 * UNITS_PER_DOLLAR } });
+    const { app, tasks } = await mount([], { budget, lead: new Held("ollama:a"), worker: new Held("ollama:w") });
+    tasks.start("find x", { background: true, model: new Held("fake:sub") });
+    await waitFor(() => tasks.all[0]?.state === "running");
+    await type(app, "/budget time off");
+    await untilOnScreen(
+      app,
+      "The time limit was not removed: fake:sub has no price, so the cost limit needs a time or request limit as well.",
+    );
+    expect(budget.snapshot().time.max).toBe(3_600_000);
+    tasks.stop("t1");
+    await waitFor(() => tasks.all[0]!.state === "stopped");
+    await type(app, "/budget time off");
+    await untilOnScreen(app, "Time limit removed.");
+    expect(budget.snapshot().time.max).toBeUndefined();
+  });
+
+  it("budget: a cost limit alone is refused with W21 while the lead or the judge has no price, and removing the other " +
+    "limit then with W22", async () => {
+    const budget = new Budget();
+    const { app } = await mount([], { budget });
+    await type(app, "/budget cost 2");
+    await untilOnScreen(
+      app,
+      "The cost limit was not set: fake:a has no price, so a cost limit needs a time or request limit as well. Set one " +
+        "first with /budget time or /budget requests.",
+    );
+    expect(budget.snapshot().cost.max).toBeUndefined();
+    await type(app, "/budget requests 10");
+    await type(app, "/budget cost 2");
+    await untilOnScreen(app, "Cost limit set to $2.00.");
+    await type(app, "/budget requests off");
+    await untilOnScreen(
+      app,
+      "The request limit was not removed: fake:a has no price, so the cost limit needs a time or request limit as well.",
+    );
+    expect(budget.snapshot().requests.max).toBe(10);
+    const judged = new Budget();
+    const second = await mount([], { budget: judged, lead: new Held("ollama:a"), worker: new Held("ollama:w"), judge: new Held("fake:judge") });
+    await type(second.app, "/budget cost 2");
+    await untilOnScreen(second.app, "The cost limit was not set: fake:judge has no price");
+    expect(judged.snapshot().cost.max).toBeUndefined();
+  });
+
+  it("budget: a prompt typed while time is out is refused with the limit's line, comes back into the prompt box, and is " +
+    "sent once /budget time raises the limit", async () => {
+    const c = clocked({ time: 60_000 });
+    const lead = new FakeProvider("a", [reply("hi there")]);
+    const { app } = await mount([], { budget: c.budget, lead });
+    c.move(2 * 60_000);
+    c.fire(); // nothing runs: the stop is quiet (A9)
+    await type(app, "hello");
+    await untilOnScreen(app, "The time limit ran out: 2m of 1m (wall-clock time). Raise it with /budget to go on.");
+    await untilOnScreen(app, "Your words are back in the prompt box.");
+    expect(app.lastFrame()).toContain("› hello");
+    expect(lead.seen).toEqual([]);
+    await press(app, "\u0013"); // Ctrl+S puts the words aside
+    await type(app, "/budget time 1h");
+    await untilOnScreen(app, "Time limit set to 1h (wall-clock time).");
+    await press(app, "\u0013", "\r"); // and back, then sent
+    await until(app, "hi there");
+    expect(lead.seen[0]!.at(-1)).toEqual({ role: "user", parts: [{ type: "text", text: "hello" }] });
+  });
+
+  it("budget: with the requests used up, a background command's ending starts no turn and repeats no line; /budget " +
+    "requests then delivers it in one turn", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    budget.takeRequest();
+    const lead = new Held("fake:a");
+    const { app, tasks } = await mount([], { budget, lead });
+    let end = (_r: ExecResult) => {};
+    tasks.adopt(standInRun(new Promise<ExecResult>((r) => (end = r))), { command: "npm run dev" });
+    await type(app, "hello");
+    const line = "The request limit ran out: 1 of 1 requests. Raise it with /budget to go on.";
+    await untilOnScreen(app, line);
+    await press(app, "\u0013"); // the words aside
+    end({ code: 0, signal: null, stdout: "", stderr: "" });
+    await waitFor(() => tasks.all[0]!.state === "done");
+    for (let i = 0; i < 4; i++) await tick();
+    expect([lead.asked.length, times(app, line), times(app, "Your words are back in the prompt box."), tasks.wakes()])
+      .toEqual([0, 1, 1, true]);
+    await type(app, "/budget requests 5");
+    await untilOnScreen(app, "Request limit set to 5.");
+    await waitFor(() => lead.asked.length === 1);
+    expect(JSON.stringify(lead.asked[0]!.messages.at(-1))).toContain("t1 (npm run dev)");
+    lead.answer("read it");
+    await until(app, "read it");
+    for (let i = 0; i < 4; i++) await tick();
+    expect([lead.asked.length, times(app, line), tasks.wakes()]).toEqual([1, 1, false]);
+  });
+
+  it("budget: a /budget requests queued behind a turn runs while a background command's ending waits, which then comes in " +
+    "one turn", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    const lead = new Held("fake:a");
+    const { app, tasks } = await mount([], { budget, lead });
+    let end = (_r: ExecResult) => {};
+    tasks.adopt(standInRun(new Promise<ExecResult>((r) => (end = r))), { command: "npm run dev" });
+    await type(app, "go");
+    await waitFor(() => lead.asked.length === 1);
+    budget.takeRequest(); // the turn's one request
+    end({ code: 0, signal: null, stdout: "", stderr: "" });
+    await waitFor(() => tasks.all[0]!.state === "done");
+    await type(app, "/budget requests 5"); // into the queue: the turn still runs
+    lead.answer("done");
+    await untilOnScreen(app, "Request limit set to 5.");
+    await waitFor(() => lead.asked.length === 2);
+    expect(JSON.stringify(lead.asked[1]!.messages.at(-1))).toContain("t1 (npm run dev)");
+    lead.answer("read it");
+    await until(app, "read it");
+    for (let i = 0; i < 4; i++) await tick();
+    expect([lead.asked.length, hits, tasks.wakes()]).toEqual([2, [], false]);
+  });
+
+  // NAMES: queued beside a prompt, it goes alone, not joined to the prompt as words.
+  it("budget: /budget with words is a command, not a prompt, and the commands list names it", async () => {
+    const budget = new Budget();
+    const lead = new Held("fake:a");
+    const { app } = await mount([], { budget, lead });
+    await type(app, "go");
+    await waitFor(() => lead.asked.length === 1);
+    await type(app, "hello");
+    await type(app, "/budget requests 9");
+    lead.answer("one");
+    await waitFor(() => lead.asked.length === 2);
+    expect(lead.asked[1]!.messages.at(-1)).toEqual({ role: "user", parts: [{ type: "text", text: "hello" }] });
+    lead.answer("two");
+    await untilOnScreen(app, "Request limit set to 9.");
+    expect(budget.snapshot().requests.max).toBe(9);
+    for (let i = 0; i < 2; i++) await tick();
+    expect(lead.asked).toHaveLength(2);
+    await type(app, "/nope");
+    await untilOnScreen(app, "/rewind, /tasks, /budget [time|requests|cost <value|off>], /hooks, /mcp,");
+  });
+
+  it("budget: says the changes and the lines grey, and the usage, a bad value, a refusal and the limit's line red", async () => {
+    await inColour(1, async () => {
+      const GREY = "\u001b[90m";
+      const RED = "\u001b[31m";
+      const coloured = (code: string, line: string) => waitFor(() => app.lastFrame()!.includes(`${code}${line}`));
+      const budget = new Budget();
+      budget.takeRequest();
+      const { app } = await mount([], { budget });
+      await type(app, "/budget");
+      await coloured(GREY, "Time: <1m, no limit (working time)");
+      await type(app, "/budget requests 1");
+      await coloured(GREY, "Request limit set to 1.");
+      await coloured(RED, "The request limit ran out: 1 of 1 requests.");
+      await type(app, "/budget requests off");
+      await coloured(GREY, "Request limit removed.");
+      await type(app, "/budget time 9");
+      await coloured(RED, "/budget time must be a time");
+      await type(app, "/budget now");
+      await coloured(RED, "Usage: /budget,");
+      await type(app, "/budget cost 1");
+      await coloured(RED, "The cost limit was not set:");
+    });
+  });
+
+  it("budget: a stop that goes wrong is said in red (W44)", async () => {
+    await inColour(1, async () => {
+      const c = clocked({});
+      c.move(5 * 60_000);
+      c.budget.addStopper(() => Promise.reject(new Error("Docker could not be reached")));
+      const { app } = await mount([], { budget: c.budget });
+      await type(app, "/budget time 1m");
+      await untilOnScreen(
+        app,
+        "Something went wrong while a spending limit was stopping the work (Docker could not be reached). Nothing new will " +
+          "start; check /tasks for anything still running.",
+      );
+      expect(app.lastFrame()).toContain("\u001b[31mSomething went wrong while a spending limit");
+    });
+  });
+
+  // The kill in the box still on its way: the window's close waits for it before the tasks are closed and the copy's
+  // review stops the box. The command's stop only starts its kill, as in the box (`stopsLater`); `kill` settles it.
+  it("budget: closing the window while the budget's kill is on its way waits for it before the tasks close and the copy's " +
+    "box stops", async () => {
+    const c = clocked({ time: 60_000 });
+    const copyStop = vi.fn(async () => false);
+    const copy: NonNullable<AppProps["copy"]> = {
+      copy: { session: "s1", folder: path.join(tmpdir(), "tachi-no-copy"), manifest: {} as never },
+      stop: copyStop,
+      protection: async () => ({ hooks: [], files: [] }),
+      ended: () => {},
+    };
+    const { app, tasks } = await mount([], { budget: c.budget, copy });
+    let kill = () => {};
+    const done = new Promise<ExecResult>((r) => (kill = () => r({ code: null, signal: "SIGKILL", stdout: "", stderr: "" })));
+    const stop = vi.fn();
+    const t = tasks.adopt({ ...standInRun(done), stop, stopsLater: true }, { command: "npm run dev" });
+    const close = vi.spyOn(tasks, "close");
+    c.move(2 * 60_000);
+    c.fire(); // the time runs out while the command runs: the budget's stop starts its kill
+    expect(stop).toHaveBeenCalledTimes(1);
+    await type(app, "/exit");
+    for (let i = 0; i < 4; i++) await tick();
+    expect([close.mock.calls.length, copyStop.mock.calls.length, t.state]).toEqual([0, 0, "running"]);
+    kill();
+    await waitFor(() => copyStop.mock.calls.length === 1);
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(copyStop.mock.invocationCallOrder[0]!);
+    expect([t.state, t.stoppedBy, firstLine(t)]).toEqual([
+      "stopped", "budget", "Background command t1 (npm run dev) was stopped: the time limit ran out.",
+    ]);
+    for (let i = 0; i < 4; i++) await tick();
+    expect(copyStop).toHaveBeenCalledTimes(1);
   });
 });

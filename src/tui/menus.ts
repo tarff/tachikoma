@@ -1,6 +1,7 @@
 import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Prompt } from "@modelcontextprotocol/client";
+import { BUDGET_MENU } from "../core/budgetText.js";
 import { visible } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
 import type { Servers } from "../mcp/servers.js";
@@ -45,6 +46,7 @@ const COMMANDS: { label: string; run: string; note: string }[] = [
   { label: "/rewind", run: "/rewind", note: REWIND_WORDS.note },
   // Background commands plan, "Lines this plan adds".
   { label: "/tasks", run: "/tasks", note: "List subagents and background commands; /tasks t1 shows one, /tasks stop stops them" },
+  { ...BUDGET_MENU, run: "/budget" }, // release 12a plan, step 20 (W37, approved by the user 2026-12-09)
   { label: "/hooks", run: "/hooks", note: "List the hooks in force" }, // the user's words, 2026-11-10 (release 8b plan, Task 12)
   { label: "/mcp", run: "/mcp", note: "List the MCP servers" }, // release 8c plan, "Lines this plan adds"
   { label: "/memory", run: "/memory", note: MEMORY_WORDS.memoryNote }, // 8d plan, step 28

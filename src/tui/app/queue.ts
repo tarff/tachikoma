@@ -4,6 +4,10 @@ import type { Prompt } from "@modelcontextprotocol/client";
 import { withLock } from "../../auth/lock.js";
 import { leadGone, type Opened, tidyOpened } from "../../clilib.js";
 import { BudgetRefusal } from "../../core/budget.js";
+import {
+  BUDGET_NAMES, BUDGET_USAGE, budgetLines, costNotSet, limitRemoved, limitSet, notRemoved, parseCost, parseRequests,
+  parseTime,
+} from "../../core/budgetText.js";
 import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
@@ -116,7 +120,9 @@ export const queue = (ui: UI, fns: Fns) => {
         return;
       }
     }
-    if (ui.tasks.wakes()) return void fns.submit({ text: "", spans: [] }, true);
+    // Not while a new turn would be refused (release 12a plan, step 20): the answers wait, nothing said, and the queue
+    // goes on, so a /budget queued can lift the limit; the pass after it delivers them in one turn.
+    if (ui.tasks.wakes() && ui.budget?.controller.turnRefusal() === undefined) return void fns.submit({ text: "", spans: [] }, true);
     const q = ui.queue.current;
     const command = q.findIndex((d) => isCommand(d.text, (first) => typable(first) !== undefined));
     if (!h.queued) return;
@@ -208,6 +214,7 @@ export const queue = (ui: UI, fns: Fns) => {
         const t = fns.recordToOpen(text);
         return t ? fns.openDetail(fns.recordOf(t), recordPrinted(t)) : fns.say(...fns.tasksCommand(words));
       }
+      if (command === "/budget" && ui.budget) return budgetCommand(ui.budget, words);
       if (command === "/lead" && !listing) return await leadTo(words.join(" "));
       // The window's saved sessions (release 8a plan, Task 7). A name is the rest of the first line as typed, and so is
       // /export's file, so none holds a line break.
@@ -849,6 +856,31 @@ export const queue = (ui: UI, fns: Fns) => {
     ui.session.autoCompact = word === "off" ? null : n;
     fns.say(gray(word === "off" ? SHORTEN_WORDS.off : SHORTEN_WORDS.passes(n)));
   };
+  // /budget (release 12a plan, step 20): alone, the three lines (W10 to W13), grey; `time`, `requests` or `cost` with a
+  // value or `off` (in any letter case, as the command's name; the value as typed, as the flags take it), the change,
+  // after the dollar-limit check with everyone taking part now (A18: the lead, its fallback, the worker, the launch's
+  // judge, and each running or waiting subagent's model and fallback), which refuses it with W21 or W22, red, nothing
+  // changed. The change's line (W14 to W17) is said grey before the change is made, so a limit set at or below what is
+  // used says its limit's line after it (App.tsx, onLimit; the plan's 3.4). A bad value says W19, anything else W18.
+  const budgetCommand = (b: NonNullable<UI["budget"]>, words: string[]) => {
+    const { controller } = b;
+    if (!words.length) return fns.say(...budgetLines(controller.snapshot(), controller.counts).map(gray));
+    const [kind = "", value = "", ...more] = [words[0]!.toLowerCase(), ...words.slice(1)];
+    if (more.length || !value || (kind !== "time" && kind !== "requests" && kind !== "cost")) return fns.say({ text: BUDGET_USAGE, color: "error" });
+    let limit: number | undefined;
+    if (value.toLowerCase() !== "off") {
+      try {
+        limit = (kind === "time" ? parseTime : kind === "requests" ? parseRequests : parseCost)(value, BUDGET_NAMES[kind]);
+      } catch (err) {
+        return fns.say({ text: errorText(err), color: "error" });
+      }
+    }
+    const ids = [ui.session.lead.id, ui.session.fallback?.id, ui.tasks.worker.id, b.judge, ...ui.tasks.takingPart()];
+    const model = controller.unpriced(ids.flatMap((id) => (id === undefined ? [] : [id])), { kind, value: limit });
+    if (model !== undefined) return fns.say({ text: kind === "cost" ? costNotSet(model) : notRemoved(kind, model), color: "error" });
+    fns.say(gray(limit === undefined ? limitRemoved(kind) : limitSet(kind, limit, controller.counts)));
+    controller.set(kind, limit);
+  };
   // Long-term memory in the window (8d plan, step 28), in the user's words (constants.ts, MEMORY_WORDS); with none
   // given, as with --no-memory. Why memory is off, as /memory's brackets and /lesson's line say it: the user's choice
   // by its name (--no-memory wins, as at the launch); not set up; or the reason of this run, memory's own line
@@ -1009,11 +1041,21 @@ export const queue = (ui: UI, fns: Fns) => {
   // 11 plan, step 17). Then long-term memory closes, its lesson requests cancelled, the saver's last chance given and
   // the hub left (8d plan, step 27; Q16); a failure there ends nothing more. Then search closes, its process stopped
   // (the design, "Quitting"), in every mode.
+  // The budget's stop of the tasks not yet settled, a kill in the box among them, is waited for before all of it, the
+  // window already leaving so its keys are off, and nothing said (release 12a plan, step 20): only then are the tasks
+  // closed and the box stopped, so the stop's records stand and no kill races the box's removal. A stop that went wrong
+  // has said so (W44, App.tsx), and the close goes on.
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;
     clearTimeout(ui.idleWait.current); // the window is closing: no idle_prompt (idle, above)
     ui.settingsStop.current?.(); // nor a settings change a ConfigChange hook decides, under way or later (liveEdits.ts)
+    const stopping = ui.budget?.stopping();
+    if (!stopping) return closeAll();
+    ui.rerender((n) => n + 1);
+    void stopping.catch(() => {}).then(closeAll);
+  };
+  const closeAll = () => {
     ui.tasks.close(); // commands too, unrecorded, so a resume reports them (background commands plan, choice 29, the user's)
     ui.rerender((n) => n + 1);
     const c = ui.copy;
