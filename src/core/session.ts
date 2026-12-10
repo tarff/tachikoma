@@ -3025,13 +3025,15 @@ export class Session {
   // go last in the message; none with no controller or no limit set, and none when a limit already blocks, as the next
   // request is then refused and the turn ends with the message unread (A19; answers.md item 46). In a window, when the
   // model the turn's next request goes to is Claude Sonnet 5.5, only the turn's first message gets it, as the
-  // claude-api guide advises.
+  // claude-api guide advises; so too when the fallback is, as a refusal sends it the same messages (the review of
+  // 4584169, finding 2).
   #limits(kind: "first" | "results" | "going"): Part[] {
     const budget = this.opts.budget;
     const now = budget?.snapshot();
     const text = budget && now && now.blocked === undefined && limitsText(now, budget.counts);
     if (!text) return [];
-    if (kind !== "first" && this.opts.interactive && SONNET_5_5.includes(this.#leading.id)) return [];
+    const sonnet = [this.#leading, this.#fallback].some((p) => p !== undefined && SONNET_5_5.includes(p.id));
+    if (kind !== "first" && this.opts.interactive && sonnet) return [];
     return [{ type: "text", text, from: "limits" }];
   }
 

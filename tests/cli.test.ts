@@ -2352,6 +2352,29 @@ setInterval(() => {}, 1000);`,
     expect([r.code, r.stderr, s.asked()]).toEqual([3, REQUESTS_OUT, 1]);
   });
 
+  // The model's limits note (W55, W56) is the model's alone: the stand-in is sent it with the prompt and after the tool's
+  // result, and no line --json prints carries it, while the user messages it was part of are still printed (the
+  // review of 4584169, finding 1; answers.md item 64).
+  it("with -p --json and a limit, sends the model its limits note but prints none of it", async () => {
+    const s = await unreported(reads, { text: "done", priced: true });
+    writeFileSync(path.join(s.proj, "notes.txt"), "notes\n");
+    const r = await tachiLater("--lead", s.lead, "--max-requests", "5", "-p", "hi", "--json", s.env);
+    expect([r.code, r.stderr, s.asked()]).toEqual([0, "", 2]);
+    const W55 = "Tachikoma's note, not the user's words.";
+    const W56 = "Tachikoma stops the work itself";
+    const sent = s.sent as unknown as { messages: { role: string; content: { type: string; text?: string }[] }[] }[];
+    for (const body of sent) {
+      const last = body.messages.at(-1)!;
+      expect([last.role, last.content.at(-1)?.text?.startsWith(W55)]).toEqual(["user", true]);
+    }
+    // The prompt's message, sent again with the second request after it was printed, still holds its note.
+    expect(sent[1]!.messages[0]!.content.at(-1)?.text?.startsWith(W55)).toBe(true);
+    const lines = r.stdout.split("\n").filter(Boolean);
+    expect(lines.filter((l) => l.includes(W55) || l.includes(W56))).toEqual([]);
+    const users = lines.map((l) => JSON.parse(l)).filter((e) => e.event === "message" && e.data.role === "user");
+    expect(users.map((e) => e.data.parts.at(0).type)).toEqual(["text", "tool_result"]);
+  });
+
   it("with -p, exits 3 naming time when the time limit runs out while the stand-in holds the reply", async () => {
     const s = await unreported({ hold: true });
     const r = await tachiLater("--lead", s.lead, "--max-time", "1s", "-p", "hi", s.env);

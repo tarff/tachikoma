@@ -1162,8 +1162,11 @@ if (parsed.print !== undefined) {
     // ones (release 8c plan, choice 26).
     // The window's grey notes too, a skill's lines among them (release 10 plan, step 18).
     // A limit's hit too, in the plan's section 3.10 form (release 12a plan, step 19).
+    // A message without the model's limits note (W55, W56), the model's alone: the session and its transcript keep it
+    // (the review of 4584169, finding 1).
+    const shown = (m: Message): Message => ({ ...m, parts: m.parts.filter((p) => !(p.type === "text" && p.from === "limits")) });
     for (const event of ["message", "usage", "error", "lead", "hook-note", "mcp-note", "note", "limit"] as const) {
-      bus.on(event, (data: unknown) => console.log(jsonLine(event, data)));
+      bus.on(event, (data: unknown) => console.log(jsonLine(event, event === "message" ? shown(data as Message) : data)));
     }
   } else {
     bus.on("error", (e) => {

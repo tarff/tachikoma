@@ -11302,6 +11302,18 @@ describe("Session, the model told its limits (release 12a plan, step 25)", { tim
       await session.send("/look here", undefined, undefined, undefined, skill);
       expect(model.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
     });
+
+    // The review of 4584169, finding 2 (answers.md item 64): the fallback is sent the lead's messages as they are, so a
+    // Sonnet 5.5 fallback in a window means no part after tool results for the lead either.
+    it("as the fallback in a window, rescuing a lead that refused after a tool round, is sent no part after the results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(sonnet, [reply("rescued")], budget);
+      const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+      const { lead, session } = await lim({ turns: [callTool("c1", "echo", { text: "ping" }), refused], budget, interactive: true, fallback: rescue });
+      await session.send("hi");
+      expect(rescue.seen[0]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+      expect(rescue.seen[0]).toEqual(lead.seen[1]);
+    });
   });
 
   it("in a window, tells another model's tool results", async () => {
