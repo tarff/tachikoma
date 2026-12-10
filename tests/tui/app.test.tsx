@@ -10058,8 +10058,6 @@ describe("App's live settings", () => {
     await vi.waitFor(() => expect(tasks.all.map((t) => t.state)).toEqual(["running", "running", "running"]));
   });
 
-  // Choice 26, the user's: a missing file is skipped, as an empty one is, so an editor that saves by renaming a new
-  // file over the old one changes nothing while there is none.
   // Answers.md item 63: a status line with no part to show still draws the rows the frame counts for it, one, or two while
   // they are held (the user's "Stay two rows", item 62), each a blank row, so the prompt is where the frame says.
   describe("an empty status line", () => {
@@ -10100,6 +10098,8 @@ describe("App's live settings", () => {
     });
   });
 
+  // Choice 26, the user's: a missing file is skipped, as an empty one is, so an editor that saves by renaming a new
+  // file over the old one changes nothing while there is none.
   it("shows the status parts the file names at once, and keeps them while the file is missing and once it is back", async () => {
     const { app, write, remove, where } = await watching([], {});
     write({ status: ["lead"] });
