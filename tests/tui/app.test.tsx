@@ -20817,6 +20817,83 @@ describe("waiting for the user, and Ctrl-C", () => {
     expect([u.open, u.closed(), unknown.signal.aborted]).toEqual([[undefined], 0, false]);
   });
 
+  // Codex's review (answers.md item 56): a server's form field open for the user is a question too, the lead's with no
+  // subagent behind it, a subagent's by its id. The servers have none of their own: the form is put to the window
+  // directly, as a server's request gives it (servers.ts, onForm).
+  const formsOnly = (bus: Bus) => ({
+    servers: new Servers([], { root: tmpdir(), env: process.env, bus, answers: launchAnswers, network: "none", lead: () => "fake:a", openBrowser: () => {} }),
+  });
+  const aboutYou = { mode: "form" as const, message: "About you", requestedSchema: { type: "object" as const, properties: { name: { type: "string" as const, title: "Name" } } } };
+
+  it("working time: stands while the lead's MCP form field is open and nothing else runs, runs again once it is " +
+    "answered, and its count closes once", async () => {
+    const c = clocked();
+    const r = reported(c.budget);
+    const { app, mcp } = await mount([], { budget: c.budget, mcp: formsOnly });
+    const turn = c.budget.turn(); // the lead's turn, its MCP call running
+    const answer = mcp!.servers.forms.answer("s", aboutYou, { signal: new AbortController().signal });
+    await until(app, "Name (optional):");
+    expect(r.open).toEqual([undefined]);
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at);
+    await press(app, "Bob\r");
+    expect(await answer).toEqual({ action: "accept", content: { name: "Bob" } });
+    expect([r.open, r.closed()]).toEqual([[], 1]);
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    turn();
+  });
+
+  it("working time: a subagent's MCP form field stands for its subagent, and its count closes once when the subagent " +
+    "stops, or the server withdraws it", async () => {
+    const c = clocked();
+    const r = reported(c.budget);
+    const { app, mcp } = await mount([], { budget: c.budget, mcp: formsOnly });
+    const left = c.budget.subagent("t1");
+    const stop = new AbortController();
+    const owner: Owner = { id: "t1", name: "t1 (look around)", signal: stop.signal, stop: () => stop.abort() };
+    const answer = mcp!.servers.forms.answer("s", aboutYou, { owner, signal: new AbortController().signal });
+    await until(app, "Name (optional):");
+    expect(r.open).toEqual(["t1"]);
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at);
+    stop.abort();
+    expect(await answer).toEqual({ action: "cancel" });
+    expect([r.open, r.closed()]).toEqual([[], 1]);
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    left();
+    const server = new AbortController();
+    const withdrawn = mcp!.servers.forms.answer("s", aboutYou, { signal: server.signal });
+    await waitFor(() => r.open.length === 1);
+    expect(r.open).toEqual([undefined]);
+    server.abort();
+    expect(await withdrawn).toEqual({ action: "cancel" });
+    expect([r.open, r.closed()]).toEqual([[], 2]);
+  });
+
+  it("a hard stop cancels the lead's open MCP form field: the field goes, the server gets a cancel, nothing says it " +
+    "was declined, and its count closes once", async () => {
+    let at = 0;
+    let fire = () => {};
+    const budget = new Budget({
+      limits: { time: 60_000 }, counts: "wall", start: 0, now: () => at, setTimer: (fn) => (fire = fn), clearTimer: () => {},
+    });
+    const r = reported(budget);
+    const { app, mcp } = await mount([], { budget, mcp: formsOnly });
+    const answer = mcp!.servers.forms.answer("s", aboutYou, { signal: new AbortController().signal });
+    await until(app, "Name (optional):");
+    expect(r.open).toEqual([undefined]);
+    at = 2 * 60_000;
+    fire();
+    expect(await answer).toEqual({ action: "cancel" });
+    await gone(app, "Name (optional):");
+    expect(app.lastFrame()).not.toContain("You declined");
+    expect([r.open, r.closed()]).toEqual([[], 1]);
+  });
+
   it("working time: with wall-clock counting, time runs while the lead's or a waited subagent's question is open", async () => {
     const c = clocked("wall");
     const { app } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")], { budget: c.budget });

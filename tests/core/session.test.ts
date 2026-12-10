@@ -3608,6 +3608,62 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       expect([errors, summaries, session.messages, session.lead.id, hits]).toEqual([[], [], before, "ollama:m", ["requests"]]);
       expect(session.budget).toBe(budget);
     });
+
+    // Codex's review (answers.md item 56): the summary's own charge can bring a hard stop after its reply came back, as
+    // a request's meter settles it (Meter.run). Here its request sets a time limit already passed on the wall clock as
+    // it answers. Then the shortening replaces nothing and writes no line: it is the stop's refusal, its hit already
+    // reported, so the window's report of it says nothing more.
+    const stoppedBy = (budget: Budget) => () => {
+      budget.set("time", 60_000);
+      return reply("S.");
+    };
+    const pastAMinute = () => new Budget({ counts: "wall", start: 0, now: () => 120_000 });
+
+    it("replaces nothing on /compact when its summary's charge brings a hard stop, handing back the stop's refusal", async () => {
+      const budget = pastAMinute();
+      const hits = hitsOf(budget);
+      const lead = new Lead("fake:a", [measured("noted"), stoppedBy(budget)], 1_000_000);
+      const { session, errors, summaries, transcript } = await setup(lead, { budget });
+      await session.send(big);
+      const before = structuredClone(session.messages);
+      const compacted = await session.compact("");
+      expect(compacted).toBeInstanceOf(BudgetRefusal);
+      expect(compacted).toMatchObject({ reason: "time" });
+      expect([errors, summaries, session.messages, hits]).toEqual([[], [], before, ["time"]]);
+      expect(savedLines(transcript).some((l) => l.t === "shortened")).toBe(false);
+      budget.userRefused(compacted as BudgetRefusal); // as the window reports it (queue.ts, limitRefused)
+      expect(hits).toEqual(["time"]);
+    });
+
+    // Inside a turn, whose signal carries the budget's stop, a stop by the summary's charge is already caught as the
+    // reply comes back (shorten.ts, ask); one that comes after it, before the line is written, was not. Here the time
+    // limit is set as the shortening reads the using-superpowers text, its last step before the line.
+    it("replaces nothing when a hard stop comes during the turn's own shortening, after its summary, ending with the limit", async () => {
+      const budget = pastAMinute();
+      let armed = false;
+      const superpowers = () => (armed && budget.set("time", 60_000), undefined);
+      const lead = new Lead("fake:a", [measured("noted"), summaryOf("S."), reply("after")], 1_000_000);
+      const { session, errors, summaries, transcript } = await setup(lead, { budget, superpowers });
+      session.autoCompact = 700;
+      await session.send(big);
+      const before = structuredClone(session.messages);
+      armed = true;
+      expect(await session.send("now this")).toMatchObject({ limit: "time" });
+      expect([errors, summaries, session.messages.slice(0, before.length), lead.seen.length]).toEqual([[], [], before, 2]);
+      expect(savedLines(transcript).some((l) => l.t === "shortened")).toBe(false);
+    });
+
+    it("replaces nothing when the turn's own shortening's summary charge brings a hard stop, ending with the limit", async () => {
+      const budget = pastAMinute();
+      const lead = new Lead("fake:a", [measured("noted"), stoppedBy(budget), reply("after")], 1_000_000);
+      const { session, errors, summaries, transcript } = await setup(lead, { budget });
+      session.autoCompact = 700;
+      await session.send(big);
+      const before = structuredClone(session.messages);
+      expect(await session.send("now this")).toMatchObject({ limit: "time" });
+      expect([errors, summaries, session.messages.slice(0, before.length), lead.seen.length]).toEqual([[], [], before, 2]);
+      expect(savedLines(transcript).some((l) => l.t === "shortened")).toBe(false);
+    });
   });
 
   // Release 12a plan, step 25 (A19): a shortening inside a turn leaves the one new message with one part of the model's

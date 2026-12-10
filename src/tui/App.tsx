@@ -593,22 +593,28 @@ export function App(props: AppProps) {
     // closing draws again, as a page's question stays up after it, of no notifying kind (release 8e plan, step 17).
     let fieldId = 0;
     const unbindForms = ui.mcp?.servers.forms.bind({
-      field: (field, given, signal) =>
+      field: (field, given, signal, owner) =>
         new Promise((resolve) => {
           if (signal.aborted) return resolve(null);
           const id = ++fieldId;
           let open = true;
+          let unasked: (() => void) | undefined; // the controller told it is no longer open (below)
           const done = (answer: string | string[] | null) => {
             if (!open) return;
             open = false;
             signal.removeEventListener("abort", stop);
             ui.setForm((f) => (f?.id === id ? null : f));
+            unasked?.();
             resolve(answer);
           };
           const stop = () => done(null);
           signal.addEventListener("abort", stop, { once: true });
           latest.current.closeDetail();
           ui.setForm({ id, field, ...(given !== undefined && { given }), done });
+          // Open for the user, it is waiting, not working, as ask's question is (release 12a, Codex's review,
+          // answers.md item 56): the lead's with no owner, a subagent's by its id. An answer, Esc and every stop end
+          // in `done`.
+          unasked = ui.budget?.controller.question(owner?.id);
           void latest.current.comeBack();
         }),
       visit: (question, owner, signal) => {
@@ -625,6 +631,8 @@ export function App(props: AppProps) {
           ui.rerender((n) => n + 1);
         };
       },
+      // A form no subagent's goes at a hard stop, as ask's question with no owner does (step 23's review).
+      stop: () => ui.budget?.controller.signal,
     });
     // The launch printed the settings file's warnings to stderr, which full screen hides until the user quits, so
     // they show here too (release 6 plan, Task 9, "The launch's warnings show in the session too"); in classic mode

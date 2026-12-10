@@ -2296,6 +2296,11 @@ export class Session {
     // setup, so the shortening is saved whole or not at all (choices 3 and 4; system prompt plan, Task 9). A line that
     // cannot be written changes nothing, though the hooks above have run (a known limit, Task 13).
     const built = fresh.setup ? { date: fresh.date, setup: fresh.setup } : {};
+    // A hard stop that came while it ran, by the summary's own charge too, which its meter settles after the reply (the
+    // stop's refusal, Meter.run), replaces nothing and writes nothing: it is that refusal, for the caller to take as a
+    // refused summary request's (release 12a, Codex's review, answers.md item 56).
+    const budget = this.opts.budget;
+    if (budget?.signal.aborted) throw budget.stopRefusal();
     t.write({ t: "shortened", system: fresh.system, message, ...built });
     if (t.failed !== null) {
       this.#saving();
