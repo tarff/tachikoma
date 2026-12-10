@@ -351,6 +351,7 @@ export function App(props: AppProps) {
       }
       return new Promise((resolve) => {
         let open = true; // answered once: two keys arriving together would otherwise both be logged
+        let unasked: (() => void) | undefined; // the controller told it is no longer open (below)
         // When its owner stops (Esc or Ctrl-C for the lead's turn, /tasks stop, a failure), the
         // question goes from the line, on screen or not, answered as cancelled.
         const cancel = () => q.answer(false, plain ? "cancelled" : "This was cancelled.");
@@ -381,6 +382,7 @@ export function App(props: AppProps) {
             withdrawn?.removeEventListener("abort", withdraw);
             const typedAt = ui.questions.current[0] === q && ui.asked.current;
             ui.questions.current = ui.questions.current.filter((x) => x !== q);
+            unasked?.();
             // As at the opening (below): a chord half typed at the question on screen, which one cancelled can leave,
             // never runs on into the next question's keys nor the live ones (choice 32 and its code review). A chord
             // waiting was typed there exactly when it is the first in the line and the last key was read at a
@@ -418,6 +420,10 @@ export function App(props: AppProps) {
         // question's keys, the launch's (release 6 plan, choices 30 and 32; found at the combined review).
         if (!ui.questions.current.length) latest.current.dropChord();
         ui.questions.current.push(q);
+        // Open for the user, it is waiting, not working (release 12a plan, step 23; A14): the lead's with no owner, a
+        // subagent's by its owner's id. Every way it leaves the line, an answer, a cancel or a withdrawal, ends in
+        // `answer`, which tells the controller it closed.
+        unasked = ui.budget?.controller.question(owner?.id);
         ui.rerender((n) => n + 1);
         // Printed out, the view comes back at once, as on q, and the question shows (release 5 plan, Task 13).
         void latest.current.comeBack();

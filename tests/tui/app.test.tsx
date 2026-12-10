@@ -20636,3 +20636,136 @@ describe("status line limit", () => {
     }
   });
 });
+
+// Release 12a plan, step 23: a question open for the user is waiting, not working (A14). The window tells the controller
+// when each question opens and closes, the lead's when it has no owner and a subagent's by its owner's id. Ctrl-C is as
+// it was: it stops the turn and leaves the background work running.
+describe("waiting for the user, and Ctrl-C", () => {
+  // A controller on a clock the test moves, with no limit, so nothing fires.
+  function clocked(counts: "working" | "wall" = "working") {
+    let at = 0;
+    const budget = new Budget({ counts, start: 0, now: () => at });
+    return { budget, used: () => budget.snapshot().time.used, move: (ms: number) => void (at += ms) };
+  }
+  // A file outside the project, which a subagent's read asks about.
+  const outside = path.join(tmpdir(), "tachi-elsewhere.txt");
+  const waited = (id: string, task: string) => callTool(id, "delegate", { description: task, task });
+
+  it("working time: stands while the lead's permission question is open and nothing else runs, and runs while a " +
+    "background command runs under the same question", async () => {
+    const c = clocked();
+    const { app, tasks } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")], { budget: c.budget });
+    await type(app, "make a file");
+    await until(app, "Allow write");
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at);
+    tasks.adopt(standInRun(new Promise<ExecResult>(() => {})), { command: "npm run dev" });
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    await press(app, "y");
+    await until(app, "written");
+  });
+
+  it("working time: stands while a waited subagent's question is open and nothing else runs, and runs while a second " +
+    "waited subagent works", async () => {
+    const c = clocked();
+    const worker = new Held("fake:w");
+    const { app } = await mount([waited("c1", "a"), reply("done")], { budget: c.budget, worker });
+    await type(app, "go");
+    await waitFor(() => worker.asked.length === 1);
+    worker.answer(callTool("w1", "read_file", { path: outside }));
+    await until(app, "Allow t1 (a) to read");
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at);
+    const d = clocked();
+    const second = new Held("fake:w");
+    const two = await mount([{ parts: [...waited("c1", "a").parts, ...waited("c2", "b").parts], usage }, reply("done")], {
+      budget: d.budget, worker: second,
+    });
+    await type(two.app, "go");
+    await waitFor(() => second.asked.length === 2);
+    second.answer(callTool("w1", "read_file", { path: outside })); // the other's request still out
+    await until(two.app, ") to read");
+    const from = d.used();
+    d.move(100);
+    expect(d.used()).toBe(from + 100);
+  });
+
+  it("working time: a question closed by Ctrl-C and one dropped by a stop both count as closed", async () => {
+    const c = clocked();
+    // The controller's own question reports, each counted while it is open.
+    const open: (string | undefined)[] = [];
+    const question = c.budget.question.bind(c.budget);
+    c.budget.question = (id) => {
+      const end = question(id);
+      open.push(id);
+      return () => {
+        open.splice(open.indexOf(id), 1);
+        end();
+      };
+    };
+    const lead = new Held("fake:a");
+    const worker = new Held("fake:w");
+    const { app, tasks } = await mount([], { budget: c.budget, lead, worker });
+    await type(app, "make a file");
+    await waitFor(() => lead.asked.length === 1);
+    lead.answer(callTool("c1", "write_file", { path: "a.txt", content: "x" }));
+    await until(app, "Allow write");
+    expect(open).toEqual([undefined]);
+    await press(app, "\u0003");
+    await waitFor(() => open.length === 0);
+    // The lead's next turn counts again: no question of its own is left open.
+    await type(app, "again");
+    await waitFor(() => lead.asked.length === 2);
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    tasks.start("find x", { description: "find x", background: true });
+    await waitFor(() => worker.asked.length === 1);
+    worker.answer(callTool("w1", "read_file", { path: outside }));
+    await until(app, "Allow t1 (find x) to read");
+    expect(open).toEqual(["t1"]);
+    tasks.stop("t1");
+    await waitFor(() => open.length === 0);
+  });
+
+  it("working time: with wall-clock counting, time runs while the lead's or a waited subagent's question is open", async () => {
+    const c = clocked("wall");
+    const { app } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")], { budget: c.budget });
+    await type(app, "make a file");
+    await until(app, "Allow write");
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    const d = clocked("wall");
+    const worker = new Held("fake:w");
+    const second = await mount([waited("c1", "a"), reply("done")], { budget: d.budget, worker });
+    await type(second.app, "go");
+    await waitFor(() => worker.asked.length === 1);
+    worker.answer(callTool("w1", "read_file", { path: outside }));
+    await until(second.app, "Allow t1 (a) to read");
+    const from = d.used();
+    d.move(100);
+    expect(d.used()).toBe(from + 100);
+  });
+
+  it("Ctrl-C: during a turn with a background command and a background subagent running stops the turn and leaves both " +
+    "running, with a controller present", async () => {
+    const budget = new Budget();
+    const lead = new Held("fake:a");
+    const worker = new Held("fake:w");
+    const { app, tasks } = await mount([], { budget, lead, worker });
+    tasks.adopt(standInRun(new Promise<ExecResult>(() => {})), { command: "npm run dev" });
+    tasks.start("find x", { description: "find x", background: true });
+    await waitFor(() => worker.asked.length === 1);
+    await type(app, "go");
+    await waitFor(() => lead.asked.length === 1);
+    await until(app, "Esc to stop");
+    await press(app, "\u0003");
+    await gone(app, "Esc to stop");
+    expect(tasks.all.map((t) => [t.id, t.state])).toEqual([["t1", "running"], ["t2", "running"]]);
+    expect(budget.signal.aborted).toBe(false);
+  });
+});
