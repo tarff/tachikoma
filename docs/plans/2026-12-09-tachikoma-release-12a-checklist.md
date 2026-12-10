@@ -248,16 +248,27 @@ commands included; a dangerous command is refused.** So this check runs in a new
 this repository, and the folder is removed at the end. The 60 seconds and the 5000 milliseconds are fixtures for
 this check only.
 
-From this repository's folder, run these lines one at a time. The first two note where this repository is and make
-the empty folder; the last two come back and remove it. If the second line fails because the folder already exists,
-stop: look inside it and remove it yourself before going on, as the last line would delete whatever it holds.
+From this repository's folder, paste the whole block below at once. It notes where this repository is, then makes
+the empty folder, runs the check there, comes back and removes the folder. It runs nothing if the folder already
+exists or cannot be made: it says so instead, and then you look inside that folder and remove it yourself before
+pasting the block again.
 
 ```
 $repo = (Get-Location).Path
-$scratch = Join-Path $env:TEMP "release-12a-checklist-run"; New-Item -ItemType Directory -ErrorAction Stop $scratch | Out-Null; Set-Location $scratch
-node "$repo\dist\cli.js" --lead anthropic:claude-haiku-5-5 --mode auto --max-requests 8 -p "Use the shell tool to start Start-Sleep -Seconds 60 in the background, with background set to true and timeout set to 5000. Then reply that it started. When you are later told the command has ended, quote word for word what you were told."
-Set-Location $repo
-Remove-Item -Recurse -Force $scratch
+$scratch = Join-Path $env:TEMP "release-12a-checklist-run"
+if (Test-Path -LiteralPath $scratch) {
+  "$scratch already exists: look inside it and remove it yourself first. Nothing was run."
+} else {
+  $made = New-Item -ItemType Directory -Path $scratch -ErrorAction SilentlyContinue
+  if (-not $made) {
+    "$scratch could not be made. Nothing was run."
+  } else {
+    Set-Location -LiteralPath $scratch
+    node "$repo\dist\cli.js" --lead anthropic:claude-haiku-5-5 --mode auto --max-requests 8 -p "Use the shell tool to start Start-Sleep -Seconds 60 in the background, with background set to true and timeout set to 5000. Then reply that it started. When you are later told the command has ended, quote word for word what you were told."
+    Set-Location -LiteralPath $repo
+    Remove-Item -LiteralPath $scratch -Recurse -Force
+  }
+}
 ```
 
 After about 5 seconds the model is told that the command was stopped, and its last reply quotes
