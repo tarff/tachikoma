@@ -123,9 +123,11 @@ its manifest.
 The file tools refuse every path in the data folder, where the saved login lives
 (src/tools/files.ts, "is in Tachikoma's data folder, which the file tools never touch"). The
 exception is narrow (choice 12): a writer's file tools, and those of a reader it starts, may use
-that writer's own `work/` folder and nothing else there. After a conflict, the lead's file tools may
-read, never write, the files of a kept writer copy, to redo the work; every other path in the data
-folder stays refused for everyone.
+that writer's own `work/` folder and nothing else there. After a conflict with the sandbox off, the
+lead's file tools may read, never write, the files of a kept writer copy, to redo the work. With the
+sandbox on, the lead's file tools work through its box, which sees only its own `/work`, so the
+conflict result itself carries each conflicting file's markers instead (section 2, "What the lead
+gets"). Every other path in the data folder stays refused for everyone.
 
 ### Taking the copy
 
@@ -143,8 +145,15 @@ between a check and an open (release 7 design, "the host never opens"). So:
 
 - when the folder a writer copies from is one a box is running over (the lead's box in live and
   copy mode, the parent writer's box for a nested writer), the copy is read through that box's
-  helper, with release 9's exact-byte jobs (`look`, `copyOut`; src/sandbox/boxWorkspace.ts);
-- a merge into such a folder is written through that box's helper the same way (`swapIn`);
+  helper. Release 9's exact-byte jobs work on one known file at a time (`look`, `copyOut`;
+  src/sandbox/boxWorkspace.ts), and the helper has no job that walks a tree (its `find` matches
+  files by name, src/sandbox/helper.ts). So the helper gains one: a walk of the folder that follows
+  no link, giving each entry's kind, each file's size and executable bit, and each link's target
+  as written. The host then sorts what the walk gives as snapshot.ts does (ignored or not, links
+  kept or left out) and takes each file out with `copyOut`'s checks, and makes links and folders
+  in the copy itself, which no box runs over yet;
+- a merge into such a folder is written through that box's helper with `swapIn`, and its deletes
+  the same way;
 - a writer's own container, its background commands and its MCP servers are stopped before its
   copy is read for the merge (choice 19), as copy mode's review waits for the box to stop
   (src/sandbox/changes.ts, src/sandbox/apply.ts).
@@ -173,8 +182,9 @@ merge goes through four steps, each a state the writer shows in `/tasks`:
    writes are there. In auto and never there is no question.
 2. **Waiting its turn.** One merge into a folder at a time, and the lead's own `write_file` and
    `edit_file` calls into that folder wait for a merge too, as does `tachi review` applying to it
-   from another terminal (a lock file in the folder's `.tachikoma/`). The lock is taken after the
-   answer, so a question waiting for the user never holds up the lead.
+   from another terminal. The lock is a file in Tachikoma's data folder, named for the target
+   folder, never a file inside the target, which a box may be running over. The lock is taken after
+   the answer, so a question waiting for the user never holds up the lead.
 3. **Checking, with nothing written.** Every change is sorted against the folder as it is now:
    - a file unchanged in the folder since the copy was taken: to be replaced;
    - a file changed on both sides: git's three-way merge is run into a scratch file in the
@@ -187,17 +197,24 @@ merge goes through four steps, each a state the writer shows in `/tasks`:
      merge question covers them; in auto the judge decides each one; in never they are left out.
      A protected file refused by the judge, or with `-p`, is left out.
    If anything is a conflict, nothing is written (choice 4), and the conflict markers stay in the
-   writer's copy folder for the lead to read.
+   writer's copy folder (with the sandbox on, they also go to the lead in the result).
 4. **Writing.** The changes are written in one go: deletes first, as the window's review does for
    case-only renames on Windows and macOS (src/tui/Review.tsx), then the rest. Each file is backed
-   up first in `.tachikoma/backups/<session>/<tN>/`, keyed by writer as well as session, so a second
-   writer's merge of a file the first already merged is not refused (today the key is the session
-   alone, src/sandbox/apply.ts). Each step is written to the writer's applied log before it is
-   made. If a write fails, the steps already made are undone in reverse order from the log: a
-   replaced file restored from its backup with its executable bit, an added file removed, a deleted
-   file put back. If Tachikoma stops part way, the next launch, or `tachi review`, finds the log and
-   undoes it the same way. If an undo itself fails, nothing more is tried: the user is told which
-   files and which backups, and the README says how to put them back by hand.
+   up first, keyed by writer as well as session, so a second writer's merge of a file the first
+   already merged is not refused (today the key is the session alone, src/sandbox/apply.ts). Where
+   the backups go depends on the target, so the host never writes inside a folder a box runs over:
+   - into the real project (sandbox off or live): in its `.tachikoma/backups/<session>/<tN>/`, as
+     copy mode's review keeps them; live mode's box cannot see `.tachikoma` (src/sandbox/mounts.ts);
+   - into a copy (copy mode's session copy, or a parent writer's copy): beside that copy in the data
+     folder, never inside its `work/`, whose box hides nothing; a `.tachikoma` left in `work/`
+     would also show in the session's review as never applied.
+
+   Each step is written to the writer's applied log before it is made. If a write fails, the steps
+   already made are undone in reverse order from the log: a replaced file restored from its backup
+   with its executable bit, an added file removed, a deleted file put back. If Tachikoma stops part
+   way, the next launch, or `tachi review`, finds the log and undoes it the same way. If an undo
+   itself fails, nothing more is tried: the user is told which files and which backups, and the
+   README says how to put them back by hand.
 
 Each merged file's text from before the merge is recorded for Restore code, as the lead's own edits
 are (choice 20), so rewinding past the prompt that started the writer puts merged files back too.
@@ -206,8 +223,11 @@ are (choice 20), so rewinding past the prompt that started the writer puts merge
 `filesMayHaveChanged` is ignored, src/core/session.ts), and the copy is removed.
 
 **What the lead gets** is the subagent's answer and one of: the files merged, with any left out and
-why; the conflicting files and where to read the writer's versions and the markers; or a note that
-nothing merged (stopped, failed or refused).
+why; the conflicting files, with where to read the writer's versions (sandbox off) or, with the
+sandbox on, each text conflict's markers as `read_file` would show them, within the same output
+limit (`MAX_TOOL_OUTPUT`, src/tools/files.ts), and a binary or delete conflict named only; or a
+note that nothing merged (stopped, failed or refused). A conflicting writer's copy is kept for
+`tachi review`.
 
 **In never mode** (copy mode) writers merge into the session's private copy with no question; the
 user's final review covers their changes with the lead's.
@@ -334,7 +354,7 @@ are being written is undone from the log (section 2).
 
 **Leftovers** (choice 10). When the session ends, a writer copy with no changes is removed, and one
 with unmerged changes stays. A writer's copy can be listed only once the writer has ended (its
-manifest is renamed then, as snapshot.ts does for copy mode), so `tachi review` in another terminal
+manifest is renamed then, as copy mode's is in src/clilib.ts), so `tachi review` in another terminal
 never applies a copy a writer is still editing. `tachi review` (src/sandbox/copies.ts) lists them
 beside copy mode's copies, by session and subagent (`t2 (fix the parser)`), to see the changes,
 apply them to the folder they came from with the same merge steps (section 2), or discard them. A
