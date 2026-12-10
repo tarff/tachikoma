@@ -1,3 +1,4 @@
+import { noPriceStays } from "../core/budgetText.js";
 import { visible } from "../core/permissions.js";
 import { errorText, type Provider } from "../core/types.js";
 import type { Hooks } from "../hooks/hooks.js";
@@ -37,13 +38,16 @@ export function specOf(model: string, lead: string): string | undefined {
 // What choosing needs from the launch: the session's lead now, how a provider is made (cli.tsx's makeProvider, which
 // says when one is not set up), and the lead's last reply and the status line's context number, for PreModelSwitch's
 // prompt_cache_warm, context_tokens and estimated_cache_write_usd, as /lead sends them (step 16's review).
-// `effortNow`: the effort set live in the window since the launch, if it was (Session.effortNow).
+// `effortNow`: the effort set live in the window since the launch, if it was (Session.effortNow). `unpriced`: the
+// launch's dollar-limit check with `spec` taking part beside everyone taking part now, the model with no price when a
+// dollar limit would stand alone (release 12a plan, step 21; A18); none, no check.
 export interface Choosing {
   lead: Provider;
   make: (spec: string) => Provider;
   lastReply?: LastReply;
   contextTokens?: number;
   effortNow?: () => { effort: Effort | undefined } | undefined;
+  unpriced?: (spec: string) => string | undefined;
 }
 
 // `ask`: the caller's way to ask the user, a yes or no; none with -p. `fork`: the model is a fork skill's subagent's
@@ -95,6 +99,10 @@ export async function turnModel(i: TurnModelInput): Promise<Chosen | undefined> 
     effort = undefined;
   }
   if (spec === lead.id && effort === undefined) return { notes };
+  // A model a dollar limit standing alone could not count, before it is made or asked about: W25 (release 12a plan,
+  // step 21).
+  const unpriced = i.unpriced?.(spec);
+  if (unpriced !== undefined) return stays(noPriceStays(visible(unpriced)));
   let model: Provider;
   try {
     model = i.make(spec);

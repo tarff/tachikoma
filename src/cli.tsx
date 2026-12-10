@@ -448,7 +448,7 @@ if (chosen !== undefined) {
 // provider is, so every provider made here or later (by /lead, a live edit or a skill) is metered by it. Its hit reports
 // become the `limit` event, in the plan's section 3.10 form: seconds, a count, or US dollars, the unknown path as "cost"
 // with the confirmed dollars (a limit is only hit while it is set). Its fault reporter says W44 on stderr with -p; the
-// window's red line is step 20's.
+// window says it red itself (App.tsx; step 20).
 const budget = new Budget({ limits: options.limits, counts: options.timeCounts, start: launched });
 budget.onHit((reason) => {
   const s = budget.snapshot();
@@ -917,10 +917,19 @@ const tasks = new Tasks({
 // The launch's stopper (release 12a plan, step 18): at a hard stop the budget stops every subagent and background
 // command through Tasks, each recorded with the limit (W31, W32). The promise of that stop is kept here, undefined until
 // the first hard stop, and settles once each of them has really ended, a kill in the box included: -p's end and the
-// window's close wait for it before they close the tasks or take the copy-mode box down (steps 19 and 20). Nothing here
-// stops the sandbox's box or the MCP servers.
+// window's close wait for it before they close the tasks or take the copy-mode box down (steps 19 and 20); the window
+// is handed `budgetStopping`, the same promise until it settles, so a close with no stop under way waits for nothing.
+// Nothing here stops the sandbox's box or the MCP servers.
 let budgetStopped: Promise<void> | undefined;
-budget.addStopper(() => (budgetStopped = tasks.budgetStop(budget.snapshot().blocked!)));
+let budgetStopping: Promise<void> | undefined;
+budget.addStopper(() => {
+  const stopped = (budgetStopped = budgetStopping = tasks.budgetStop(budget.snapshot().blocked!));
+  const settled = () => {
+    if (budgetStopping === stopped) budgetStopping = undefined;
+  };
+  stopped.then(settled, settled);
+  return stopped; // its rejection goes to the fault reporters
+});
 // A SessionEnd hook's command in -p is told at its start, before it has written anything: the run asks for the refresh
 // once the session has ended instead, so it sees what the hook wrote (release 11 plan, step 16; below).
 let endHookRan = false;
@@ -955,10 +964,16 @@ const skill = skillTool({
     where: box ? "box" : "host",
     timeout: DEFAULT_TIMEOUT,
     // A typed skill's model for its turn (release 10 plan, step 16): the lead now, made as /lead makes one, and the
-    // status line's context number for PreModelSwitch, as /lead sends it (step 16's review).
+    // status line's context number for PreModelSwitch, as /lead sends it (step 16's review); and the dollar-limit check
+    // with the skill's model and everyone taking part now (release 12a plan, step 21; A18): the lead, its fallback, the
+    // worker, the judge, and each running or waiting subagent's model and fallback.
     models: {
       lead: session.lead, lastReply: session.lastReply, make: makeProvider, contextTokens: stats.context,
       effortNow: () => session.effortNow,
+      unpriced: (spec: string) => {
+        const now = [session.lead, session.fallback, tasks.worker, judgeProvider].flatMap((p) => (p ? [p.id] : []));
+        return budget.unpriced([spec, ...now, ...tasks.takingPart()]);
+      },
     },
     // A fork skill's subagent, always waited for with -p (step 17), and the window's question before its model of
     // another provider when the model calls it; none with -p, where nobody can answer.
@@ -1470,6 +1485,9 @@ if (parsed.print !== undefined) {
         setUp: setUpMemory,
         clearDontAsk: () => clearDontAsk(memoryAt),
       },
+      // The launch's budget controller (release 12a plan, step 20): /budget, the limit's line, W44, the waiting answers'
+      // check and the close's wait; with the judge, which the dollar-limit check counts (A18).
+      budget: { controller: budget, judge: judgeProvider?.id, stopping: () => budgetStopping },
     },
     // The kitty keyboard protocol, where the terminal has it, tells Shift+Enter from Enter. 60 frames a second, not Ink's
     // 30: at 30 the wheel felt jumpy beside Claude Code, at 60 as smooth, in the user's terminal check (2026-10-28; drawing

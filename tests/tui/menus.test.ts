@@ -17,21 +17,21 @@ describe("commandMenu", () => {
       ...["/lead <provider:model>", "/model", "/login chatgpt", "/logout chatgpt"],
       ...["/clear", "/resume", "/branch [name]", "/rename <name>", "/export [file]", "/compact [words]", "/autocompact <tokens>"],
       "/rewind",
-      ...["/tasks", "/hooks", "/mcp", "/memory", "/lesson <text>", "/index", "/new-skill [words]", "/errors"],
+      ...["/tasks", "/budget", "/hooks", "/mcp", "/memory", "/lesson <text>", "/index", "/new-skill [words]", "/errors"],
       ...["/screen", "/settings", "/keybindings", "/vim", "/exit"],
     ]);
     expect(m!.entries[0]).toMatchObject({ note: "Switch the lead model; alone, pick it from a list", fill: "/lead ", run: "/lead" });
-    expect(m!.entries[21]).toMatchObject({
+    expect(m!.entries[22]).toMatchObject({
       note: "Open the settings file in your editor", fill: "/settings ", run: "/settings",
     });
-    expect(m!.entries[22]).toMatchObject({
+    expect(m!.entries[23]).toMatchObject({
       note: "Open the keys file in your editor", fill: "/keybindings ", run: "/keybindings",
     });
   });
 
   // 8d plan, step 28: the notes approved by the user on 2026-11-20 (constants.ts, MEMORY_WORDS).
   it("lists /memory and /lesson before /errors, each saying what it does", () => {
-    expect(commandMenu("/", 1)!.entries.slice(15, 17)).toEqual([
+    expect(commandMenu("/", 1)!.entries.slice(16, 18)).toEqual([
       { label: "/memory", note: "Show long-term memory's state", fill: "/memory ", run: "/memory" },
       { label: "/lesson <text>", note: "Record a lesson for next time", fill: "/lesson ", run: "/lesson" },
     ]);
@@ -39,7 +39,7 @@ describe("commandMenu", () => {
 
   // Release 11 plan, step 19: /index after /lesson, in the note the user approved (the answer to W1).
   it("lists /index after /lesson, saying what it does", () => {
-    expect(commandMenu("/", 1)!.entries[17]).toEqual({
+    expect(commandMenu("/", 1)!.entries[18]).toEqual({
       label: "/index", note: "Build or refresh this project's search index", fill: "/index ", run: "/index",
     });
     expect(labels(commandMenu("/in", 3))).toEqual(["/index"]);
@@ -47,7 +47,7 @@ describe("commandMenu", () => {
 
   // Release 10 plan, step 23: /new-skill after /lesson.
   it("lists /new-skill after /lesson, saying what it does", () => {
-    expect(commandMenu("/", 1)!.entries[18]).toEqual({
+    expect(commandMenu("/", 1)!.entries[19]).toEqual({
       label: "/new-skill [words]",
       note: "Draft a skill from this conversation, or from what you say it should cover",
       fill: "/new-skill ",
@@ -104,14 +104,35 @@ describe("commandMenu", () => {
     });
   });
 
-  // Release 8b plan, Task 12; the note in the user's words, 2026-11-10.
-  it("lists /hooks after /tasks, saying what it does", () => {
-    expect(commandMenu("/", 1)!.entries[13]).toEqual({ label: "/hooks", note: "List the hooks in force", fill: "/hooks ", run: "/hooks" });
+  // Release 12a plan, step 20: /budget after /tasks, as the commands list has it (W36), with W37's label and note,
+  // approved by the user 2026-12-09.
+  it("lists /budget after /tasks, saying what it does", () => {
+    expect(commandMenu("/", 1)!.entries.slice(12, 14)).toEqual([
+      {
+        label: "/tasks",
+        note: "List subagents and background commands; /tasks t1 shows one, /tasks stop stops them",
+        fill: "/tasks ",
+        run: "/tasks",
+      },
+      {
+        label: "/budget",
+        note: "Show the limits and what is used; /budget cost 3 sets one, /budget cost off removes it",
+        fill: "/budget ",
+        run: "/budget",
+      },
+    ]);
+    expect(labels(commandMenu("/bu", 3))).toEqual(["/budget"]);
+  });
+
+  // Release 8b plan, Task 12; the note in the user's words, 2026-11-10. /budget comes between it and /tasks (release
+  // 12a plan, step 20).
+  it("lists /hooks after /budget, saying what it does", () => {
+    expect(commandMenu("/", 1)!.entries[14]).toEqual({ label: "/hooks", note: "List the hooks in force", fill: "/hooks ", run: "/hooks" });
   });
 
   // Release 8c plan, Task 10 ("Lines this plan adds": the / menu's note).
   it("lists /mcp after /hooks, saying what it does", () => {
-    expect(commandMenu("/", 1)!.entries[14]).toEqual({ label: "/mcp", note: "List the MCP servers", fill: "/mcp ", run: "/mcp" });
+    expect(commandMenu("/", 1)!.entries[15]).toEqual({ label: "/mcp", note: "List the MCP servers", fill: "/mcp ", run: "/mcp" });
   });
 
   it("narrows as the command is typed, in any case", () => {

@@ -1912,6 +1912,34 @@ setInterval(() => {}, 1000);`,
     }
   });
 
+  // Release 12a plan, step 20's review (answers.md item 45): the launch hands the window its budget controller and the
+  // judge, as the window launched for real on the stand-in terminal (windowLater) shows: /budget reads the launch's
+  // limits, and with the request limit removed the judge, which has no price, keeps the time limit while the cost limit
+  // would stand alone (W22). The lead is an ollama: one, priced at $0; the openai: address is one nothing listens at, and
+  // nothing is sent. 60 s and a 15 s wait, as the window's other cases have.
+  it("hands the window the launch's budget and judge: /budget shows the limits, and W22 names the judge", { timeout: 60_000 }, async () => {
+    const env = { OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" };
+    const limits = ["--max-time", "1h", "--max-requests", "3", "--max-cost", "2"];
+    const w = windowLater("--lead", "ollama:none", "--judge", "openai:none", ...limits, env);
+    const shown = () => stripVTControlCharacters(w.stdout()).replace(/\s+/g, " ");
+    const WAIT = { timeout: 15_000 };
+    // A line typed, then Enter as a key of its own, 200 ms after, as windowLater's exit() types /exit.
+    const typed = async (line: string) => {
+      w.write(line);
+      await sleep(200);
+      w.write("\r");
+    };
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    await vi.waitFor(() => expect(shown()).toContain(`Tachikoma ${version}`), WAIT);
+    await typed("/budget");
+    await vi.waitFor(() => expect(shown()).toContain("Requests: 0 of 3, 3 left"), WAIT);
+    await typed("/budget requests off");
+    await vi.waitFor(() => expect(shown()).toContain("Request limit removed."), WAIT);
+    await typed("/budget time off");
+    await vi.waitFor(() => expect(shown()).toContain("The time limit was not removed: openai:none has no price"), WAIT);
+    expect(await w.exit()).toBe(0);
+  });
+
   // The lead in use is the one checked: a resumed session's saved lead, when no --lead is given.
   it("refuses --max-cost alone when a resumed session's saved lead has no price", () => {
     const { proj, data, dir } = place();
@@ -2121,6 +2149,39 @@ setInterval(() => {}, 1000);`,
     writeFileSync(path.join(skills, "SKILL.md"), "---\nname: look\ndescription: Looks\n---\nLook $ARGUMENTS: !`node mark.js`\n");
     await tachiLater("--lead", s.lead, "--mode", "auto", "--max-cost", "1", "-p", "hi", { ...s.env, ...home });
     expect([existsSync(path.join(s.proj, "marked")), s.asked()]).toEqual([false, 2]);
+  });
+
+  // Release 12a plan, step 21's review (answers.md item 49): the launch hands the skill tool's `models` the
+  // dollar-limit check, as the window launched for real on the stand-in terminal (windowLater) shows. With --max-cost
+  // alone and a priced lead (the stand-in above), a typed skill whose `model` line names a model with no price stays on
+  // the lead with W25; the check comes before that model is made, and the turn's one request reaches the lead's
+  // stand-in. The openai: address is one nothing listens at, so nothing is sent anywhere else. 60 s and a 15 s wait, as
+  // the window's other cases have.
+  it("hands a typed skill's model the launch's dollar-limit check: with --max-cost alone, W25 and the turn on the " +
+    "lead", { timeout: 60_000 }, async () => {
+    const s = await unreported({ text: "looked", priced: true });
+    const home = homeWith("{}");
+    const skills = path.join(home.HOME, ".tachikoma", "skills", "look");
+    mkdirSync(skills, { recursive: true });
+    const text = "---\nname: look\ndescription: Looks\nmodel: openai:gpt-5.5\n---\nLook $ARGUMENTS\n";
+    writeFileSync(path.join(skills, "SKILL.md"), text);
+    const env = { ...s.env, ...home, OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" };
+    const w = windowLater("--lead", s.lead, "--max-cost", "1", env);
+    // Run together, as the window wraps a long line.
+    const said = () => stripVTControlCharacters(w.stdout()).replace(/\s+/g, "");
+    const WAIT = { timeout: 15_000 };
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    await vi.waitFor(() => expect(said()).toContain(`Tachikoma${version}`), WAIT);
+    // The line typed, then Enter as a key of its own, 200 ms after, as windowLater's exit() types /exit.
+    w.write("/look here");
+    await sleep(200);
+    w.write("\r");
+    const W25 = "/look stays on the lead: openai:gpt-5.5 has no price, so the cost limit needs a time or request " +
+      "limit as well.";
+    await vi.waitFor(() => expect(said()).toContain(W25.replace(/\s+/g, "")), WAIT);
+    await vi.waitFor(() => expect(said()).toContain("looked"), WAIT);
+    expect(s.asked()).toBe(1);
+    expect(await w.exit()).toBe(0);
   });
 
   // Release 12a plan, step 19: -p and the limits. The limit's line (W5 to W8) on stderr once, the totals (W9) at the

@@ -2,6 +2,8 @@ import path from "node:path";
 import { Box, Static, Text, useInput, usePaste } from "ink";
 import { useEffect, useRef } from "react";
 import { checkOffLine, type Given, type WindowSessions } from "../clilib.js";
+import type { Budget } from "../core/budget.js";
+import { limitLine, stopFault } from "../core/budgetText.js";
 import type { Bus, ErrorEvent, Events } from "../core/bus.js";
 import { type Ask, type Mode, type Owner, type Protection, visible } from "../core/permissions.js";
 import type { Session } from "../core/session.js";
@@ -208,6 +210,11 @@ export interface AppProps {
   // The editor's start for a draft's edit (external.ts, Runner; release 10 plan, step 25): a test's stand-in, so none
   // starts a real editor; the system's when not given.
   editorRun?: Runner;
+  // The launch's budget controller (cli.tsx; release 12a plan, step 20), for /budget, the limit's line, W44 and the
+  // check before waiting answers start a turn; the judge's id, which the dollar-limit check counts (A18), the judge
+  // being the launch's; and the budget's stop of the tasks while it has not settled, which the window's close waits
+  // for (queue.ts, leave). Without it, as in most tests, there are no limits and no /budget.
+  budget?: { controller: Budget; judge: string | undefined; stopping: () => Promise<void> | undefined };
 }
 
 type OutputArea = ReturnType<typeof output>;
@@ -549,6 +556,23 @@ export function App(props: AppProps) {
       latest.current.next();
     };
     ui.bus.on("offer", onOffer);
+    // A limit that stopped or refused work (release 12a plan, step 20): its line (W1 to W4), red, from the controller's
+    // figures. The event names the unknown path "cost" (cli.tsx), so a "cost" whose dollars have not run out is it.
+    const onLimit = ({ limit }: Events["limit"][0]) => {
+      const b = ui.budget;
+      if (!b) return;
+      const s = b.controller.snapshot();
+      const reason = limit === "cost" && !(s.cost.max !== undefined && s.cost.used >= s.cost.max) ? "unknown" : limit;
+      latest.current.endRun();
+      latest.current.say({ text: limitLine(reason, s, b.controller.counts), color: "error", block: true });
+    };
+    ui.bus.on("limit", onLimit);
+    // What went wrong while a limit stopped the work, red (W44), escaped whole, as it carries what Docker or the system
+    // said.
+    const unFault = ui.budget?.controller.onFault((e) => {
+      latest.current.endRun();
+      latest.current.say({ text: visible(stopFault(errorText(e)), { tabs: true }), color: "error", block: true });
+    });
     // A server's forms (release 8c plan, Task 12; choice 29): each field asked in the prompt's place, as the detail view
     // closes and a printed-out view comes back for a question; a stop of the form's signal takes it away. A visit request
     // is the window's own yes or no. The form open, its server's and its kind, is kept for Notification's wait, and its
@@ -660,11 +684,17 @@ export function App(props: AppProps) {
       ui.bus.off("memory", onMemory);
       ui.bus.off("search", onSearch);
       ui.bus.off("offer", onOffer);
+      ui.bus.off("limit", onLimit);
+      unFault?.();
       unbindForms?.();
       // However the screen closes, /exit or Ctrl-C or Ctrl-D twice, no subagent goes on spending; nor does a turn, which
       // Ink ending on a drawing error would leave with nothing on screen. Commands stop unrecorded, so a resume reports
-      // them (background commands plan, choice 29, the user's).
-      ui.tasks.close();
+      // them (background commands plan, choice 29, the user's). A budget's stop of the tasks still under way is waited for
+      // first, as the close waits for it (queue.ts, leave), so the tasks' close does not race its kill (release 12a plan,
+      // step 20's review, answers.md item 45).
+      const stopping = ui.budget?.stopping();
+      if (stopping) void stopping.catch(() => {}).then(() => ui.tasks.close());
+      else ui.tasks.close();
       ui.abort.current?.abort();
       ui.saved.release(); // the window leaves its session (release 8a plan, choice 8)
     };
