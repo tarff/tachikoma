@@ -1256,6 +1256,15 @@ if (parsed.print !== undefined) {
   if (waits) console.error(gray(SEARCH_WORDS.exitWait));
   await settling;
   await search.close();
+  // At a soft block (a limit stopped the run with no hard stop in force), the async hooks running now are running work
+  // too: they are waited for until they end by themselves, by their own time limit, or until Ctrl-C (release 12a plan,
+  // step 19), before the MCP servers stop, so an mcp_tool hook among them still reaches its server (step 19's review
+  // fixes, answers.md item 42). A Ctrl-C that ends this wait stopped running work, so the run is a stopped one (A7).
+  if (limited !== undefined && !budget.signal.aborted && !stop.signal.aborted) {
+    const ctrlC = new Promise((resolve) => stop.signal.addEventListener("abort", resolve, { once: true }));
+    await Promise.race([hooks.asyncEnded(), ctrlC]);
+    aborted ||= stop.signal.aborted;
+  }
   await servers.stopAll();
   // Nobody can review here, so the copy is kept (choice 29), unless it has nothing to review: then, as at the session's
   // end in the interface (queue.ts, leave), once the box is gone and under the copy's lock, it is removed (choice 121).
@@ -1273,19 +1282,13 @@ if (parsed.print !== undefined) {
     }
     console.error(line ?? keptForReview(sessionId));
   }
-  // At a soft block (a limit stopped the run with no hard stop in force), the async hooks running now are running work
-  // too: they are waited for until they end by themselves, by their own time limit, or until Ctrl-C (release 12a plan,
-  // step 19). A Ctrl-C that ends this wait stopped running work, so the run is a stopped one (A7).
-  if (limited !== undefined && !budget.signal.aborted && !stop.signal.aborted) {
-    const ctrlC = new Promise((resolve) => stop.signal.addEventListener("abort", resolve, { once: true }));
-    await Promise.race([hooks.asyncEnded(), ctrlC]);
-    aborted ||= stop.signal.aborted;
-  }
   // The run's work is done, so an async hook still running is killed, or it would keep the run going up to its limit
   // (the user's choice, 2026-11-10; final review).
   hooks.stopAsync();
   if (limited !== undefined) for (const line of budgetLines(budget.snapshot(), budget.counts)) console.error(line);
-  const limitedRun = limited !== undefined;
+  // A run that ended with the limit's ending was stopped by a limit too when no hit was reported, as at a hard stop a
+  // quiet ask carried out: no line then (answers.md items 40 and 42).
+  const limitedRun = limited !== undefined || (!!ended && "limit" in ended);
   process.exitCode = headlessExit({ aborted, limited: limitedRun, failed: failed || ended !== undefined, declined });
 } else {
   // Ctrl-C reaches the interface as a key, as raw mode is on, so a SIGINT here came from outside (`kill -INT`), or from

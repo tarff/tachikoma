@@ -2209,6 +2209,26 @@ setInterval(() => {}, 1000);`,
     ]);
   });
 
+  // Review fixes (answers.md item 42 (c)): a hard stop carried out by a quiet ask reports no hit, so no line is said (item
+  // 40), and the run still exits 3. A module given to the run with --import moves its clock on two hours once the tool
+  // has written `flag`; the PostToolUse hook's ask after the call, a quiet one, is the first to read the clock then.
+  it("with -p, exits 3 with no limit line when a quiet ask carried out the hard stop", async () => {
+    const s = await unreported({ tool: "write_file", input: { path: "flag", content: "x" }, priced: true }, { text: "never sent", priced: true });
+    const hooks = { PostToolUse: [{ hooks: [{ type: "command", command: process.execPath, args: ["-e", ""] }] }] };
+    const later = `import { existsSync } from "node:fs"; const real = Date.now; Date.now = () => real() + (existsSync("flag") ? 7200000 : 0);`;
+    const env = { ...s.env, ...homeWith(JSON.stringify({ hooks })) };
+    const { argv, options } = launch(["--lead", s.lead, "--mode", "project", "--max-time", "1h", "-p", "hi", env]);
+    argv.splice(0, 0, "--import", `data:text/javascript,${encodeURIComponent(later)}`);
+    const child = spawn(process.execPath, argv, options);
+    stopAtEnd(child);
+    let [stdout, stderr] = ["", ""];
+    child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+    child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+    child.stdin.end();
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    expect([code, stdout, stderr, s.asked(), existsSync(path.join(s.proj, "flag"))]).toEqual([3, "", "", 1, true]);
+  });
+
   it("with -p and a request limit, still kills an async hook still running once the run is done", async () => {
     const s = await unreported({ text: "done", priced: true });
     const h = asyncHook(path.dirname(s.proj));
@@ -2482,6 +2502,54 @@ describe("tachi's MCP servers", { timeout: 60_000 }, () => {
     expect(search.function.description).not.toContain("mcp__new__");
     expect(readLog(yes.log).filter((m) => m.method === "tools/call").map((m) => m.params)).toEqual([{ name: "echo", arguments: { text: "bye" } }]);
     expect(readLog(unanswered.log)).toEqual([]);
+    expect(alive(yes.pid())).toBe(false);
+  });
+
+  // Release 12a plan, step 19's review fixes (answers.md item 42 (d)): at the request limit, an async mcp_tool hook still
+  // running is waited for before the servers stop, so its call reaches its server and is answered. The hook calls the
+  // fake's wait tool, answered once `gate` exists; the lead's first reply reads a file, so the turn needs a second
+  // request, which --max-requests 1 refuses.
+  it("with -p, at the request limit, lets an async mcp_tool hook still running reach its server before the servers stop", async () => {
+    const p = await project();
+    const gate = path.join(path.dirname(p.proj), "gate");
+    const yes = await p.fake({ gate });
+    p.mcpJson({ yes: yes.entry });
+    p.answers().set("yes", p.written("yes"), true);
+    writeFileSync(path.join(p.proj, "notes.txt"), "notes\n");
+    const lead = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        const fn = { name: "read_file", arguments: JSON.stringify({ path: "notes.txt" }) };
+        const message = { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: fn }] };
+        const choice = { index: 0, finish_reason: "tool_calls", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const body = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+      });
+    });
+    await new Promise<void>((resolve) => lead.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      lead.close();
+      lead.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(lead.address() as AddressInfo).port}/v1`;
+    const hooks = { UserPromptSubmit: [{ hooks: [{ type: "mcp_tool", server: "yes", tool: "wait", input: {}, async: true }] }] };
+    const W6 = "The request limit ran out: 1 of 1 requests.\n";
+    let [said, closed] = [false, false];
+    const env = { ...p.env, OPENAI_BASE_URL: url, ...homeWith(JSON.stringify({ hooks })) };
+    const running = tachiLater("--lead", "openai:lead", "--max-requests", "1", "-p", "hi", env, (err: string) => {
+      said ||= err.startsWith(W6);
+    }).then((r) => ((closed = true), r));
+    await vi.waitFor(() => expect(said && readLog(yes.log).some((m) => m.method === "tools/call")).toBe(true), WAIT);
+    await sleep(500);
+    expect(closed).toBe(false);
+    writeFileSync(gate, "");
+    const r = await running;
+    expect(r).toEqual({
+      code: 3, stdout: "", stderr: `${W6}Time: <1m, no limit (working time)\nRequests: 1 of 1, 0 left\n` +
+        "Cost: $0.00 confirmed, no limit, and 1 request whose charge was not reported\n",
+    });
+    expect(JSON.stringify(readLog(yes.log).filter((m) => m.sent))).toContain('"text":"waited"');
     expect(alive(yes.pid())).toBe(false);
   });
 
