@@ -142,6 +142,9 @@ So far it has been tested on Windows 11 only; release 14 adds testing on Linux a
   tool calls. `--status` picks which parts to show. Subagents' tokens and cost count in the totals.
   A part with nothing to say yet, such as no errors, is left out, and when the line is too long for
   the screen, parts drop from the end of the `--status` list, the lead and the mode last.
+  With a limit set, cost reads "$0.42 of $2.00", time "⏱ 14m of 1h", and a requests part reads
+  "12 of 50 requests"; each turns the warning colour from 80% used and the error colour once its
+  limit has run out. A "status" list in the settings file must name requests to show it.
 - **Headless runs:** `-p "<prompt>"` runs one prompt, prints the answer and exits. Add `--json` to
   get every event as one JSON line. Details below.
 - **An error log:** every failure, and every refusal another model answered, is written to a
@@ -211,11 +214,17 @@ tachi review [<name> [--discard]]                  list the copies kept for revi
 --worker <spec>   the model subagents run on (or set TACHI_WORKER); the lead's model unless set
 --max-tasks <n>   how many subagents run at once (default: 8)
 --status <list>   status line parts, comma-separated:
-                  lead,context,tokens,cost,mode,errors,memory,index,project,time,tasks,tools
+                  lead,context,tokens,cost,requests,mode,errors,memory,index,project,time,tasks,tools
 --classic         use the terminal's own scrollback, not the full screen (or set TACHI_CLASSIC=1)
 --scroll-speed <n>  lines a wheel notch scrolls in full screen, above 0 and up to 20
                     (default: 3; or set TACHI_SCROLL_SPEED)
 --no-memory       run this launch without long-term memory (to keep it off, set "memory": false)
+--max-time <time>     stop the work after this long, such as 90s, 30m, 1h or 1h30m (no limit unless set)
+--max-requests <n>    stop after this many model requests (no limit unless set)
+--max-cost <dollars>  stop once this many US dollars are spent, such as 2 or 0.50 (no limit unless set);
+                      with a model that has no price it needs --max-time or --max-requests too
+--time-counts <kind>  working | wall (default: working): whether --max-time counts only the time Tachikoma
+                      is working, or all the time since launch (to keep it, set "timeLimitCounts")
 -p, --print <prompt>  run without the interface
 --json            with -p, print every event as one JSON line
 --raw             with -p, print the answer exactly as written, control codes and all
@@ -237,7 +246,9 @@ models to pick from, `/login chatgpt` and `/logout chatgpt` sign in and out, `/c
 writes the conversation out, `/compact` and `/autocompact`
 [shorten it](#shortening-long-conversations), `/rewind` (or Esc Esc on an empty prompt)
 [goes back to an earlier prompt](#rewinding), `/tasks` lists the subagents and background
-commands, `/hooks` lists the [hooks](#hooks) in force, `/mcp` lists the
+commands, `/budget` shows the [limits](#spending-limits) and what is used (`/budget time 45m`,
+`/budget requests 100` and `/budget cost 3` set one; `/budget cost off` removes it), `/hooks` lists
+the [hooks](#hooks) in force, `/mcp` lists the
 [MCP servers](#mcp-servers), `/memory` shows [long-term memory](#long-term-memory)'s state
 (`/memory setup` sets it up), `/lesson <text>` records a lesson, `/new-skill [words]` drafts a
 [skill](#skills), `/errors` summarises the
@@ -1452,7 +1463,7 @@ It can also draft new ones from what a session taught it, and saves one only on 
 
 ### Not yet, for skills
 
-- **Planned for release 12,** with subagents that write: fork skills that make changes themselves.
+- **Planned for release 12b,** with subagents that write: fork skills that make changes themselves.
   The `delegating` skill grows then too.
 - **Planned for release 14,** with `tachi setup`: copying skills from Claude Code's folders, after
   checking each one's licence.
@@ -1654,6 +1665,7 @@ Every entry is optional; one left out keeps its default.
 | `fallback` | as `--fallback` | off | from the next refusal; a rescue under way finishes on the old one |
 | `worker` | as `--worker` | the lead's model | for subagents started after it; running ones keep theirs |
 | `maxTasks` | as `--max-tasks`, a number | 8 | for subagents started after it; lowering it stops none |
+| `timeLimitCounts` | `"working"` or `"wall"`: how `--max-time` counts | `working` | at the next launch |
 | `status` | the status line's parts, as `--status`, as a list: `["lead", "context"]` | all of them | at once |
 | `screen` | `"full"` or `"classic"`, as `--classic` | `"full"` | as `/screen`, waiting where `/screen` waits |
 | `scrollSpeed` | lines a wheel notch scrolls, as `--scroll-speed` | 3 | from the next notch |
@@ -2757,7 +2769,7 @@ project's .mcp.json.`
 
 ### Not yet, for MCP
 
-- **Planned for release 12,** with subagents that write: each worker's own servers. Until then
+- **Planned for release 12b,** with subagents that write: each worker's own servers. Until then
   subagents use the lead's servers, and only the tools you trust.
 - **Planned for release 14,** with `tachi setup`: importing the servers you set up for Claude Code.
 - **Not planned:** `ws` servers (MCP itself has no WebSocket transport), servers that need a client
@@ -2999,6 +3011,122 @@ a session with an OpenAI model, billed to the plan instead of an API key.
 - **Several Tachikomas at once** take turns to change the login, so one does not undo another's
   renewal, apart from the cases under [Known limits](#known-limits).
 
+## Spending limits
+
+A session can be given a limit on its time, on its model requests and on the US dollars it spends.
+None is set unless you set one, with a flag at launch or with `/budget` in the window. When a limit
+runs out the work stops: the window stays open, and a `-p` run ends with exit code 3.
+
+| Limit | Flag | Written as |
+|---|---|---|
+| Time | `--max-time` | `90s`, `30m`, `1h` or `1h30m` |
+| Model requests | `--max-requests` | a whole number from 1 |
+| Dollars | `--max-cost` | US dollars above 0, such as `2` or `0.50` |
+
+- **How time counts:** working time, unless you choose wall-clock time. Working time runs only
+  while Tachikoma is doing something: a turn, a subagent, a background command, a hook or a model
+  request. Waiting for you does not count, a permission question included, unless something else
+  runs meanwhile, such as a background command; when several things run at once, the time counts
+  once. Wall-clock time runs from launch, waiting included. `--time-counts wall` (or `working`)
+  chooses for one launch, and `"timeLimitCounts"` in the [settings file](#settings) keeps the
+  choice; it is read at launch only. With `-p`, where nothing waits for you, the two come out nearly
+  the same.
+- **Each launch counts from zero.** Reopening a session with `-c` or `-r` starts the counts again,
+  with that launch's flags.
+- **Every model request counts as one,** whoever makes it: the lead's turns, subagents, auto mode's
+  judge, a shortening's summary, the lesson question, and a skill offer and its draft. A retry on
+  the `--fallback` model is another request, and so is each retry the Anthropic and OpenAI-format
+  libraries make by themselves (up to 2 for a request; the ChatGPT plan makes none). Anthropic's own
+  fallback happens inside one request, so it counts as that one. Looking up a model's details and
+  counting tokens are not model requests.
+- **Dollars count only charges that were reported:** the tokens a reply reports, priced from
+  Tachikoma's price list (Anthropic's Fable 5.1, Fable 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5), or
+  the cost OpenRouter reports with each reply. Ollama counts as $0, as it runs locally. A ChatGPT
+  plan, OpenAI, Kimi and any Anthropic model not in the list have no price. A request whose charge
+  was not reported is never guessed: one cancelled or cut off part way, a dropped connection, an
+  error from the provider, a fallback attempt Anthropic leaves unpriced, or an OpenRouter reply that
+  carries no cost. In a run whose only limit is dollars, such a request puts the run on hold: what
+  is running finishes, nothing new starts, and the window says `A request's charge was not reported,
+  so the cost limit cannot be counted on alone: $0.42 of $2.00 confirmed, 1 request unknown. Add a
+  time or request limit with /budget to go on.` A run with a time or request limit as well goes on,
+  its dollar figure counting the reported charges only.
+- **A dollar limit needs every model taking part to have a price:** the lead, `--worker`,
+  `--fallback` and `--judge`, and the model of every subagent still running or waiting. If one has
+  none, a dollar limit needs a time or request limit as well, or the launch is refused: `--max-cost
+  needs --max-time or --max-requests as well: <provider:model> has no price, so what it spends
+  cannot be counted.` The same check runs at each `/lead` switch, `/budget` change, edit of the
+  settings file's `"lead"`, `"worker"` or `"fallback"`, and a skill's `model` line; a change that
+  fails it is refused, with a line naming the model, and the old one stays.
+
+**When the time or the money runs out,** everything stops at once: requests on their way are cut
+off, every command's whole process tree is killed (shell commands, background commands, hooks'
+commands and what they started), every subagent is stopped, and MCP calls under way are cancelled,
+the servers kept running. In the sandbox a command's processes are killed inside the box, and the
+box stays, so its tools work again once the limit is raised. Copy mode keeps the copy and its
+changes for review. **When the requests run out,** nothing already sent is stopped: no new request
+or subagent starts, but tool calls in replies already received still run, within the other limits.
+Anything that needs a request is refused, auto mode's judge included, and a tool call the judge
+cannot be asked about is refused, never run unjudged. Whichever limit stops the work first is the
+one named. A hook the limit refuses never lets its action through: at a prompt, a tool call, a
+skill's command, a model switch or a shortening, the action is refused as the limit's; a
+settings-file change is held, with `The change to settings.json was not applied: <reason>. Save the
+file again once the limit is raised.`; at any other moment it is as if no hook matched, so
+SessionEnd's hooks do not run after the time or the money ran out. **Ctrl-C does not change:** it stops the turn in front of you, and
+background commands and subagents go on until `/tasks stop`; only a spending limit stops everything
+at once.
+
+**In a window,** a red line says which limit ran out, with what was used against the limit:
+`The time limit ran out: 1h of 1h (working time). Raise it with /budget to go on.` The others read
+`The request limit ran out: 50 of 50 requests.` and `The cost limit ran out: $2.03 of $2.00.`, with
+the same ending. The session stays open: you can read, scroll, `/export`, `/rewind` and `/budget`.
+A prompt sent while a limit is out is refused with the same line, and your words come back into the
+prompt. `/compact`, `/lead`'s shortening, a summary from `/rewind` and `/new-skill` are refused with
+it too. Answers from background work that come in meanwhile wait, and reach the model in one turn
+once the limit is raised. The lesson question and the skill offer get a grey line instead, such as
+`Skipped the lesson question: the request limit ran out.` A wall-clock limit that runs out while
+nothing is running says nothing until you next ask for something, but the status line turns the
+error colour at once. Closing the window while a limit is still killing a command in the sandbox
+waits for that kill first.
+
+**`/budget`** alone shows three lines, such as:
+
+```
+Time: 14m of 1h, 46m left (working time)
+Requests: 12 of 50, 38 left
+Cost: $0.42 confirmed of $2.00, $1.58 left
+```
+
+A limit not set reads `Requests: 12, no limit`, and requests whose charge was not reported are added
+to the cost line. `/budget time 45m`, `/budget requests 100` and `/budget cost 3` set or change a
+limit, written as the flags take it, and `/budget time off`, `/budget requests off` and
+`/budget cost off` remove one. A limit set at or below what is already used runs out at once. A
+change the dollar limit's check refuses (above) says why in red, and nothing changes.
+
+**The status line** shows each limit set inside its part: cost `$0.42 of $2.00` (`$0.42+ of $2.00`
+once a charge was not reported, `ChatGPT plan + $0.00 of $2.00` on a ChatGPT lead), time `⏱ 14m of
+1h`, and a requests part, `12 of 50 requests`, shown only with a request limit. Each turns the
+warning colour from 80% used and the error colour once its limit has run out. With no limit set the
+status line is as before.
+
+**With `-p`,** a run that a limit stops before it finishes exits with code 3, and one that finishes
+on its last allowed request exits 0. Standard error gets the limit's line once, without its last
+sentence (for a charge not reported, that sentence reads `Run again with --max-time or
+--max-requests as well.` instead), and at the end the three lines `/budget` would show. With `--json`, standard output also gets an event such
+as `{"event":"limit","data":{"limit":"time","used":600.137,"max":600}}`: `limit` is `time`,
+`requests` or `cost`, and `used` and `max` are seconds, requests or US dollars. A lesson question or
+skill offer the limit refuses after the answer leaves the exit code as it is, with a `note:` line on
+standard error saying it was skipped (with `--json`, a `note` event). What happens to background
+commands is under [Headless runs](#headless-runs).
+
+**What the model is told.** With a limit set, the model is told what is used and what is left of
+each limit as it works, and that Tachikoma stops the work itself at the limit, so it need not hurry
+or stop early. The lead and its subagents read the same figures. The line is left out of exports.
+One exception: in a window, a turn on Claude Sonnet 5.5 (anthropic:claude-sonnet-5-5 or
+openrouter:anthropic/claude-sonnet-5.5) is told at its start only, not after each tool result, as
+Anthropic's guidance for that model advises. With no limit set, the model is told nothing new.
+
+The rarer cases are under [Spending limits' limits](#spending-limits-limits).
+
 ## Headless runs
 
 `tachi -p "<prompt>"` prints the answer and exits. Nobody is there to approve an action, so anything
@@ -3033,7 +3161,10 @@ subagent still runs in the foreground; after the answer, `-p` waits only for bac
   finish: <id> (<command>)`, several joined by commas. The numbers are Claude Code's, not measured
   for Tachikoma. Ctrl-C stops the wait and every background command, and the run exits 130; a second
   Ctrl-C ends it at once. A hook's `"continue": false` or a failed request, on any turn, stops them
-  too, no more turns start, and the run exits 1.
+  too, no more turns start, and the run exits 1. A spending limit changes this. When the time or the
+  money runs out, every background command is stopped and no more turns start. When the requests
+  run out, or a run whose only limit is dollars meets a charge that was not reported, the commands
+  already running are still waited for, but their endings give the model no more turns.
 - **Saved too:** a `-p` run is saved as a session, marked so, and left out of `tachi -c` and the
   `tachi -r` list until it is opened in the window. `tachi -c -p "<prompt>"` carries on the newest
   `-p` run, and `tachi -r <id or name> -p "<prompt>"` any saved session; the list itself needs the
@@ -3043,7 +3174,9 @@ subagent still runs in the foreground; after the answer, `-p` waits only for bac
   shortening for the `/autocompact` size failed and the request was sent as it was.
 - **Exit codes:** 0 when the run finished; 1 when a request failed, the model refused or hit a limit,
   or an action that needed your answer was refused (a refusal by the judge, or in `never`, which
-  nobody was asked about, leaves the code as it is); 130 when stopped with Ctrl-C; 143 on SIGTERM
+  nobody was asked about, leaves the code as it is); 3 when a spending limit stopped the run before
+  it finished (a run that finishes on its last allowed request exits 0); 130 when stopped with
+  Ctrl-C; 143 on SIGTERM
   and 129 on SIGHUP. A prompt a hook blocked, a `"continue": false` from one of the lead's hooks
   or a PostToolBatch hook's block, and a call a PreToolUse or PermissionRequest hook refused also
   give 1; a hook that fails does not (see [Hooks](#hooks)). If
@@ -3111,7 +3244,6 @@ Each is fixed in a later release, unless it says otherwise.
   and Ollama it ends the turn with their own error, unless the check ahead shortened first.
   OpenRouter's window is not known, so a request still too long after shortening ends with
   OpenRouter's own error, not the `too long for <model>` line (no release is set).
-- **No budget limit** (release 12). An interactive session runs until you stop it.
 - **The file tools check a path, then use it.** Another program that swaps a folder for a link in
   between could redirect a write, and a hard link inside the project to a file outside it looks like
   an ordinary file. Both need something already running on your machine. In the sandbox the file
@@ -3140,8 +3272,8 @@ Each is fixed in a later release, unless it says otherwise.
   and it says "Copied" before the system's tool has finished; a tool that then fails is reported.
   Where only the terminal copies, a terminal that ignores the copy leaves the clipboard unchanged,
   and Tachikoma cannot tell (no release is set).
-- **Subagents only read.** Ones that edit or run commands come with the budget controller (release
-  12), each with its own copy of the project.
+- **Subagents only read.** Ones that edit or run commands are planned for release 12b, each with its
+  own copy of the project.
 - **`find_files` patterns skip names that start with a dot** unless the pattern names the dot, as a
   shell's do: `**/*.yml` misses `.github/workflows/ci.yml`, and `.github/**/*.yml` finds it (not
   planned to change).
@@ -4116,7 +4248,7 @@ sessions](#saved-sessions)), leaves these open:
   one must be, and how many are kept) from the search for a failed call's lessons; none was measured
   for drafts. A draft from `/new-skill` can be given a lesson the conversation already holds.
 - **Superpowers' skills that fetch a page or search the web** have no tool for it.
-- **Fork skills only read** until release 12, and `allowed-tools`, `hooks` and `agent` are read but
+- **Fork skills only read** until release 12b, and `allowed-tools`, `hooks` and `agent` are read but
   not acted on ([what a skill can do](#what-a-skill-can-do)).
 - **In the sandbox, a skill's commands run in bash only, and cannot reach any skill's own folder,**
   the project's included, as the box sees only the project and hides its `.tachikoma`. A command
@@ -4199,6 +4331,38 @@ sessions](#saved-sessions)), leaves these open:
   and no effort** starts at the launch's effort, not one changed in the window since.
 - **On Windows, a program a skill's command started that outlives the command** is not stopped at
   the 2-minute limit, as for any command (above).
+
+### Spending limits' limits
+
+- **A dollar limit can be passed.** Requests already on their way when it runs out are cut off and
+  may still be billed, and a charge the provider did not report is not counted.
+- **A dollar limit alone stops at a charge that was not reported.** A dropped connection, a request
+  you stop with Esc, or a fallback attempt Anthropic leaves unpriced puts a run whose only limit is
+  dollars on hold: what is running finishes and nothing new starts until you add a time or request
+  limit with /budget. With -p such a run ends with exit code 3 once it needs something more.
+- **The 80% warning colour is a display choice,** not a measured figure.
+- **The limits cover only subagents that read** in this release; subagents that write are planned
+  for release 12b.
+- **Working time leaves out some local work.** Work outside a turn that is not a model request, a
+  command or a hook, such as /index or /export, is not counted.
+- **A dollar limit alone pauses at any Anthropic or OpenRouter error.** Neither documents any error
+  as not billed, so a rate limit, an overload, a server error or a dropped connection from either is
+  counted as a charge that was not reported, and a run whose only limit is dollars goes on hold.
+  Setting a time or request limit as well avoids it.
+- **The model's note can be out of date by one request.** The note on what is used and left is
+  written into a message just before its request is sent. If a limit runs out in between, for
+  example because a subagent took the last request at that moment, the message keeps a note saying
+  what was left, though no request read it.
+- **A second Ctrl-C while the window closes skips the wait for a limit's kill.** Closing the window
+  while a limit is still killing a command in the sandbox waits for that kill; Ctrl-C during the
+  wait closes at once, and the box is stopped without waiting for the kill to finish.
+- **A value that starts with a dash,** as in `--max-time --json`, gets Node's own message that the
+  value is ambiguous, as for every option that takes a value.
+- **A clock that cannot be read is handled only in part.** Tachikoma reads the time from Node's
+  clock, which is not known to fail. If reading it did fail, working time could go on running after
+  the work ended until the next good reading; a time limit's stop could wait for the next thing that
+  asks to start, after the red line `Something went wrong while a spending limit was stopping the
+  work (<error>)`; and a launch with a time limit would end with the error.
 
 ## What comes next
 
