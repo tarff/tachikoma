@@ -3550,9 +3550,9 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       const { session, errors, inputs } = await setup(new OpenAIProvider("ollama", "m", budget), { budget }, stopHooks);
       expect(await session.send("go")).toEqual({ limit: "requests" });
       expect(session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
-      // The turn went on to a request, so the results carry the model's limits (release 12a plan, step 25), none left.
-      const limits = { type: "text", text: limitsText(budget.snapshot(), "working"), from: "limits" };
-      expect(session.messages[2]!.parts).toEqual([{ type: "tool_result", callId: "c1", output: "ping", isError: false }, limits]);
+      // No part of the model's limits: the request after them was refused, so no request reads them (release 12a plan,
+      // step 25; A19; answers.md item 46).
+      expect(session.messages[2]!.parts).toEqual([{ type: "tool_result", callId: "c1", output: "ping", isError: false }]);
       expect([sent.length, errors, inputs(), hits]).toEqual([1, [], [], ["requests"]]);
     });
 
@@ -6111,6 +6111,20 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       const s = await setup({ mode: "never", says: [{ stdout: stops("Enough") }], turns: shellCall("echo hi"), budget: limited() });
       expect(await s.session.send("go")).toEqual({ stopped: "Enough" });
       expect(s.session.messages.map((m) => marked(m))).toEqual([[told], [], []]);
+    });
+
+    // A19 (answers.md item 46): a message after which the turn ends gets none, as no request reads it; the lead counts
+    // each request here, so the request after the keep-going message is refused.
+    it("adds no part to the keep-going message when the request after it is refused", async () => {
+      const budget = new Budget({ limits: { requests: 1 } });
+      const says: Says[] = [{ event: "Stop", stdout: "", seq: [block("run the tests")] }];
+      const s = await setup({ mode: "never", says, turns: [reply("done, I think"), reply("never")], budget });
+      const complete = s.lead.complete.bind(s.lead);
+      s.lead.complete = async (req) => (budget.takeRequest(), complete(req));
+      expect(await s.session.send("go")).toEqual({ limit: "requests" });
+      expect(s.lead.seen).toHaveLength(1);
+      expect(s.session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+      expect(s.session.messages[2]!.parts).toEqual([feedback("run the tests")]);
     });
 
     it("ends the message that keeps the turn going after a Stop hook with the part", async () => {

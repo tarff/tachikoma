@@ -1481,6 +1481,21 @@ describe("Tasks, the model told its limits (release 12a plan, step 25)", () => {
     expect([results[0]!.type, results.slice(1)]).toEqual(["tool_result", [told(3)]]);
   });
 
+  // A19 (answers.md item 46): results after which the subagent's next request is refused get none, as no request reads
+  // them.
+  it("adds no part to the subagent's tool results when its request after them is refused", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const worker = new Model("fake:w", look(), budget);
+    const { tasks } = await setup(worker, { budget });
+    const t = tasks.start("find x", { background: false });
+    await t.done;
+    expect(worker.seen).toHaveLength(1);
+    expect(t.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    const first = limitsText({ time: { used: 0, max: undefined }, requests: { used: 0, max: 1 }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working");
+    expect(t.messages[0]!.parts.at(-1)).toEqual({ type: "text", text: first, from: "limits" });
+    expect(t.messages[2]!.parts.map((p) => p.type)).toEqual(["tool_result"]);
+  });
+
   describe.each(["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"])("on Claude Sonnet 5.5 (%s)", (id) => {
     it("in a window, tells the subagent with its task and not after its tool results", async () => {
       const budget = new Budget({ limits: { requests: 9 } });

@@ -511,7 +511,8 @@ describe("transcript", { timeout: 15_000 }, () => {
   });
 
   // Release 12a plan, step 25: a session with limits set tells the model its limits in the prompt's message, never in a
-  // cut-off reply's results, so a resume still reads that reply as cut off.
+  // cut-off reply's results, so a resume still reads that reply as cut off. Those results are built on a path of their
+  // own with no limits code, so this guards against a later change adding the part there (answers.md item 46).
   it("reads a cut-off reply of a session with limits set as cut off, its results with no part of the model's limits", async () => {
     const p = place();
     const t = new Transcript(p.file, p.pictures);

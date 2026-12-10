@@ -3012,11 +3012,14 @@ export class Session {
 
   // The model's limits for a message the turn builds for its next request (release 12a plan, step 25; A19): the turn's
   // first, a message of tool results, or a keep-going one. One part, W55 and W56 with the controller's figures now, to
-  // go last in the message; none with no controller or no limit set. In a window, when the model the turn's next
-  // request goes to is Claude Sonnet 5.5, only the turn's first message gets it, as the claude-api guide advises.
+  // go last in the message; none with no controller or no limit set, and none when a limit already blocks, as the next
+  // request is then refused and the turn ends with the message unread (A19; answers.md item 46). In a window, when the
+  // model the turn's next request goes to is Claude Sonnet 5.5, only the turn's first message gets it, as the
+  // claude-api guide advises.
   #limits(kind: "first" | "results" | "going"): Part[] {
     const budget = this.opts.budget;
-    const text = budget && limitsText(budget.snapshot(), budget.counts);
+    const now = budget?.snapshot();
+    const text = budget && now && now.blocked === undefined && limitsText(now, budget.counts);
     if (!text) return [];
     if (kind !== "first" && this.opts.interactive && SONNET_5_5.includes(this.#leading.id)) return [];
     return [{ type: "text", text, from: "limits" }];
