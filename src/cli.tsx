@@ -1278,8 +1278,12 @@ if (parsed.print !== undefined) {
   // step 19), before the MCP servers stop, so an mcp_tool hook among them still reaches its server (step 19's review
   // fixes, answers.md item 42). A Ctrl-C that ends this wait stopped running work, so the run is a stopped one (A7).
   if (limited !== undefined && !budget.signal.aborted && !stop.signal.aborted) {
-    const ctrlC = new Promise((resolve) => stop.signal.addEventListener("abort", resolve, { once: true }));
+    // The Ctrl-C listener is taken off again when the hooks end first (final review, answers.md item 55).
+    let pressed!: () => void;
+    const ctrlC = new Promise<void>((r) => (pressed = r));
+    stop.signal.addEventListener("abort", pressed, { once: true });
     await Promise.race([hooks.asyncEnded(), ctrlC]);
+    stop.signal.removeEventListener("abort", pressed);
     aborted ||= stop.signal.aborted;
   }
   await servers.stopAll();

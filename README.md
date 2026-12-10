@@ -3174,7 +3174,11 @@ subagent still runs in the foreground; after the answer, `-p` waits only for bac
   too, no more turns start, and the run exits 1. A spending limit changes this. When the time or the
   money runs out, every background command is stopped and no more turns start. When the requests
   run out, or a run whose only limit is dollars meets a charge that was not reported, the commands
-  already running are still waited for, but their endings give the model no more turns.
+  already running are still waited for, but their endings give the model no more turns. `async`
+  hooks still running are waited for then too, each until it ends by itself or reaches its
+  `timeout` (600 s by default, 30 s at UserPromptSubmit, PreModelSwitch and PostModelSwitch);
+  Ctrl-C ends that wait and stops them, and the run exits 130. A run that ends any other way still
+  stops its `async` hooks at once.
 - **Saved too:** a `-p` run is saved as a session, marked so, and left out of `tachi -c` and the
   `tachi -r` list until it is opened in the window. `tachi -c -p "<prompt>"` carries on the newest
   `-p` run, and `tachi -r <id or name> -p "<prompt>"` any saved session; the list itself needs the
@@ -4361,6 +4365,13 @@ sessions](#saved-sessions)), leaves these open:
   written into a message just before its request is sent. If a limit runs out in between, for
   example because a subagent took the last request at that moment, the message keeps a note saying
   what was left, though no request read it.
+- **A resumed session keeps the notes of earlier launches.** Each note is saved with its message,
+  so after `-c` or `-r` the model still reads the notes earlier launches wrote, each with that
+  launch's figures, counted from zero at that launch. The newest note, at the end of the newest
+  message, is the one with this launch's figures. The old notes are not removed, so the saved
+  conversation the provider has cached stays the same; they go only when the part of the
+  conversation holding them is replaced by a summary. A launch with no limit set writes no note,
+  so the last note the model read is then an earlier launch's.
 - **A second Ctrl-C while the window closes skips the wait for a limit's kill.** Closing the window
   while a limit is still killing a command in the sandbox waits for that kill; Ctrl-C during the
   wait closes at once, and the box is stopped without waiting for the kill to finish.
