@@ -89,10 +89,14 @@ export const keyRouting = (ui: UI, fns: Fns) => {
   // listeners away with the App's, which sets `ended` (App.tsx). It is checked all the same, as the first phase, which
   // hides the others. In copy mode's review the review reads every key itself (Review.tsx; release 7 plan, Task 21).
   // While leaving, Ctrl-C, reserved, does one thing: it cuts the wait for search's refresh, if there is one (queue.ts,
-  // refreshed; release 11 plan, step 17).
+  // refreshed; release 11 plan, step 17), or, earlier, the close's wait for the budget's stop of the tasks, as a second
+  // close (queue.ts, leave; release 12a plan, step 20's review).
   const onInput = (ch: string, key: Key) => {
     const h = ui.happening(() => fns.menuFor(ui.editor.current) !== null);
-    if (h.phase.kind === "review" && key.ctrl && ch === "c") ui.refreshWait.current?.abort();
+    if (h.phase.kind === "review" && key.ctrl && ch === "c") {
+      ui.refreshWait.current?.abort();
+      ui.budgetWait.current?.();
+    }
     if (h.phase.kind === "ended" || h.phase.kind === "review" || h.phase.kind === "printed") return; // printed out: a key read with the `[` that printed the view out
     ui.clearCopied();
     ui.keyed(); // a key starts Notification's wait again (state.ts; release 8e plan, step 17)

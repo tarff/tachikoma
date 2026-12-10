@@ -1044,7 +1044,9 @@ export const queue = (ui: UI, fns: Fns) => {
   // The budget's stop of the tasks not yet settled, a kill in the box among them, is waited for before all of it, the
   // window already leaving so its keys are off, and nothing said (release 12a plan, step 20): only then are the tasks
   // closed and the box stopped, so the stop's records stand and no kill races the box's removal. A stop that went wrong
-  // has said so (W44, App.tsx), and the close goes on.
+  // has said so (W44, App.tsx), and the close goes on. A second close meanwhile, Ctrl-C, the one key read while the
+  // window is leaving, closes without waiting, saying nothing more, so a kill that never settles cannot hold the window
+  // open (step 20's review, answers.md item 45; keyRouting.ts, onInput).
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;
@@ -1053,7 +1055,11 @@ export const queue = (ui: UI, fns: Fns) => {
     const stopping = ui.budget?.stopping();
     if (!stopping) return closeAll();
     ui.rerender((n) => n + 1);
-    void stopping.catch(() => {}).then(closeAll);
+    const cut = new Promise<void>((resolve) => (ui.budgetWait.current = resolve));
+    void Promise.race([stopping.catch(() => {}), cut]).then(() => {
+      ui.budgetWait.current = null;
+      closeAll();
+    });
   };
   const closeAll = () => {
     ui.tasks.close(); // commands too, unrecorded, so a resume reports them (background commands plan, choice 29, the user's)

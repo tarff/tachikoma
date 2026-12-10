@@ -20378,9 +20378,9 @@ describe("budget in the window", () => {
   });
 
   // The kill in the box still on its way: the window's close waits for it before the tasks are closed and the copy's
-  // review stops the box. The command's stop only starts its kill, as in the box (`stopsLater`); `kill` settles it.
-  it("budget: closing the window while the budget's kill is on its way waits for it before the tasks close and the copy's " +
-    "box stops", async () => {
+  // review stops the box. The command's stop only starts its kill, as in the box (`stopsLater`); `kill` settles it. The
+  // time runs out while the command runs, so the budget's stop has started its kill by the time this returns.
+  async function killOnItsWay() {
     const c = clocked({ time: 60_000 });
     const copyStop = vi.fn(async () => false);
     const copy: NonNullable<AppProps["copy"]> = {
@@ -20396,8 +20396,14 @@ describe("budget in the window", () => {
     const t = tasks.adopt({ ...standInRun(done), stop, stopsLater: true }, { command: "npm run dev" });
     const close = vi.spyOn(tasks, "close");
     c.move(2 * 60_000);
-    c.fire(); // the time runs out while the command runs: the budget's stop starts its kill
+    c.fire();
     expect(stop).toHaveBeenCalledTimes(1);
+    return { app, t, kill, close, copyStop };
+  }
+
+  it("budget: closing the window while the budget's kill is on its way waits for it before the tasks close and the copy's " +
+    "box stops", async () => {
+    const { app, t, kill, close, copyStop } = await killOnItsWay();
     await type(app, "/exit");
     for (let i = 0; i < 4; i++) await tick();
     expect([close.mock.calls.length, copyStop.mock.calls.length, t.state]).toEqual([0, 0, "running"]);
@@ -20409,5 +20415,31 @@ describe("budget in the window", () => {
     ]);
     for (let i = 0; i < 4; i++) await tick();
     expect(copyStop).toHaveBeenCalledTimes(1);
+  });
+
+  // Step 20's review (answers.md item 45): a kill that never settles does not hold the window open for good. While the
+  // close waits, a second close, Ctrl-C (the one key read while the window is leaving), closes it without waiting.
+  it("budget: a close during a budget kill that never settles stays open until a second close, Ctrl-C, closes it", async () => {
+    const { app, t, close, copyStop } = await killOnItsWay();
+    await type(app, "/exit");
+    for (let i = 0; i < 4; i++) await tick();
+    expect([close.mock.calls.length, copyStop.mock.calls.length]).toEqual([0, 0]);
+    await press(app, "\u0003");
+    await waitFor(() => copyStop.mock.calls.length === 1);
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(copyStop.mock.invocationCallOrder[0]!);
+    expect(t.state).toBe("running"); // its kill still on its way
+    for (let i = 0; i < 4; i++) await tick();
+    expect([close.mock.calls.length, copyStop.mock.calls.length]).toEqual([1, 1]);
+  });
+
+  // Step 20's review (answers.md item 45): the window torn down another way, as by a screen failure during the close's
+  // wait, closes the tasks only once the budget's kill has settled, as the close does.
+  it("budget: the window torn down while a budget kill is on its way closes the tasks only once the kill settles", async () => {
+    const { app, kill, close } = await killOnItsWay();
+    app.unmount();
+    for (let i = 0; i < 4; i++) await tick();
+    expect(close).not.toHaveBeenCalled();
+    kill();
+    await waitFor(() => close.mock.calls.length === 1);
   });
 });

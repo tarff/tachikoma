@@ -689,8 +689,12 @@ export function App(props: AppProps) {
       unbindForms?.();
       // However the screen closes, /exit or Ctrl-C or Ctrl-D twice, no subagent goes on spending; nor does a turn, which
       // Ink ending on a drawing error would leave with nothing on screen. Commands stop unrecorded, so a resume reports
-      // them (background commands plan, choice 29, the user's).
-      ui.tasks.close();
+      // them (background commands plan, choice 29, the user's). A budget's stop of the tasks still under way is waited for
+      // first, as the close waits for it (queue.ts, leave), so the tasks' close does not race its kill (release 12a plan,
+      // step 20's review, answers.md item 45).
+      const stopping = ui.budget?.stopping();
+      if (stopping) void stopping.catch(() => {}).then(() => ui.tasks.close());
+      else ui.tasks.close();
       ui.abort.current?.abort();
       ui.saved.release(); // the window leaves its session (release 8a plan, choice 8)
     };

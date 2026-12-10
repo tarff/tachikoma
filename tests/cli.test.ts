@@ -1857,6 +1857,34 @@ setInterval(() => {}, 1000);`,
     }
   });
 
+  // Release 12a plan, step 20's review (answers.md item 45): the launch hands the window its budget controller and the
+  // judge, as the window launched for real on the stand-in terminal (windowLater) shows: /budget reads the launch's
+  // limits, and with the request limit removed the judge, which has no price, keeps the time limit while the cost limit
+  // would stand alone (W22). The lead is an ollama: one, priced at $0; the openai: address is one nothing listens at, and
+  // nothing is sent. 60 s and a 15 s wait, as the window's other cases have.
+  it("hands the window the launch's budget and judge: /budget shows the limits, and W22 names the judge", { timeout: 60_000 }, async () => {
+    const env = { OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" };
+    const limits = ["--max-time", "1h", "--max-requests", "3", "--max-cost", "2"];
+    const w = windowLater("--lead", "ollama:none", "--judge", "openai:none", ...limits, env);
+    const shown = () => stripVTControlCharacters(w.stdout()).replace(/\s+/g, " ");
+    const WAIT = { timeout: 15_000 };
+    // A line typed, then Enter as a key of its own, 200 ms after, as windowLater's exit() types /exit.
+    const typed = async (line: string) => {
+      w.write(line);
+      await sleep(200);
+      w.write("\r");
+    };
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    await vi.waitFor(() => expect(shown()).toContain(`Tachikoma ${version}`), WAIT);
+    await typed("/budget");
+    await vi.waitFor(() => expect(shown()).toContain("Requests: 0 of 3, 3 left"), WAIT);
+    await typed("/budget requests off");
+    await vi.waitFor(() => expect(shown()).toContain("Request limit removed."), WAIT);
+    await typed("/budget time off");
+    await vi.waitFor(() => expect(shown()).toContain("The time limit was not removed: openai:none has no price"), WAIT);
+    expect(await w.exit()).toBe(0);
+  });
+
   // The lead in use is the one checked: a resumed session's saved lead, when no --lead is given.
   it("refuses --max-cost alone when a resumed session's saved lead has no price", () => {
     const { proj, data, dir } = place();
