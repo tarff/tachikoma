@@ -411,7 +411,7 @@ describe("the shell tool's word that files may have changed", () => {
     expect(await call({ command: "npm run dev", background: true })).toBe("Started t1 in the background.");
     expect(heard).toBe(1);
     const out = call({ command: "echo hi" });
-    await reached();
+    await vi.waitFor(() => expect(heard).toBe(2));
     expect(heard).toBe(2); // once started, before it ends
     started[1]!.run.end({ stdout: "hi\n" });
     await out;

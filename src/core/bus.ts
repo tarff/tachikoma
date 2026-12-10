@@ -3,6 +3,7 @@ import type { MemoryState } from "../memory/memory.js";
 import type { SearchState } from "../search/search.js";
 import type { Offer } from "../skills/offer.js";
 import type { TodoItem } from "../tools/todo.js";
+import type { LimitKind } from "./budget.js";
 import type { Message, Usage } from "./types.js";
 
 export interface ErrorEvent {
@@ -31,9 +32,10 @@ export type ToolOutcome = "ok" | "failed" | "declined" | "cancelled";
 export interface Events {
   message: [Message];
   // `task`: a subagent's, such as "t3"; `judge`: the judge's request (release 7 plan, choice 9); `summary`: a shortening's
-  // summary request (release 8a plan, Task 12); `lesson`: the lesson ask's request (8d plan, step 26)
+  // summary request (release 8a plan, Task 12); `lesson`: the lesson ask's request (8d plan, step 26); `cost`: the cost in
+  // dollars the reply reported (OpenRouter's), used in place of the list price (release 12a plan, step 11, A5)
   usage: [{ provider: string; usage: Usage; priceKnown?: boolean; task?: string; judge?: boolean; summary?: boolean;
-    lesson?: boolean }];
+    lesson?: boolean; cost?: number }];
   error: [ErrorEvent];
   lead: [string];
   // Each call the session takes up, as it runs; its result reaches the conversation with the others.
@@ -56,6 +58,9 @@ export interface Events {
   search: [SearchState];
   // An offer of a skill, for the window to ask once it is free (release 10 plan, step 22b).
   offer: [Offer];
+  // A spending limit stopped or refused work (release 12a plan, step 13; the form of the plan's section 3.10): `used` and
+  // `max` are seconds, a count, or US dollars. The unknown path is reported as "cost", with the confirmed dollars.
+  limit: [{ limit: LimitKind; used: number; max: number }];
 }
 
 // The session emits; the interface, status line, headless output and error log listen.

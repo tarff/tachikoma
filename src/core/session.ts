@@ -24,6 +24,8 @@ import { askOffer, keptOf, offerRequest, type Tried } from "../skills/offer.js";
 import { fromRoot } from "../skills/paths.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
 import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
+import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
+import { limitsText, noSubagent, notRun, stoppedPartWay } from "./budgetText.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
 import { type Checkpoints, type Kept, LIST } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
@@ -190,7 +192,11 @@ export type Ended =
   | { stopped: string; unsent?: true }
   | { unsupplied: true }
   | { unexpanded: string; declined?: true }
-  | { cancelled: true };
+  | { cancelled: true }
+  // A request of the turn's the budget refused: the lead's, the --fallback retry, the retry without pictures or a
+  // shortening's summary. The turn ends with no provider error, no StopFailure and no pictures question (release 12a
+  // plan, step 14).
+  | { limit: Reason; unsent?: true };
 
 // UserPromptExpansion's fields for a typed command that becomes a prompt, but `prompt`, which the session gives as the
 // line typed (release 10 plan, step 15; A2 and the checks' answer 3).
@@ -214,7 +220,9 @@ export type Supply = (signal?: AbortSignal, expanding?: Expanding) => Promise<Pa
 // shared path (skills/invoke.ts), started once UserPromptSubmit and UserPromptExpansion have let it through.
 export interface TypedSkill {
   fields: Expansion;
-  run(signal?: AbortSignal): Promise<Invoked>;
+  // `waiting`: from now until the call it returns is made, the run only waits for a subagent (release 12a plan, step 15;
+  // A14), as a tool call's ToolContext says it.
+  run(signal?: AbortSignal, waiting?: () => () => void): Promise<Invoked>;
 }
 
 // One reply's calls (release 8b plan, Task 7): they run under `signal`, the reply's own, joined to the turn's; `stop` is a
@@ -379,6 +387,12 @@ export interface SessionOptions {
   // started; at once for such a word outside a turn (filesMayHaveChanged). Never waited for. Never from a subagent's
   // session.
   filesChanged?: () => void;
+  // The run's budget controller (release 12a plan, step 14): what the window reports a refusal of something the user
+  // asked for to (A9). The session's requests are metered by its providers, not here. None: no limit is set.
+  budget?: Budget;
+  // Whether the launch is a window, not -p (release 12a plan, step 25): the lead's from the launch, a subagent's from
+  // Tasks; on Claude Sonnet 5.5 in a window the model is told its limits at a turn's start only (#limits).
+  interactive?: boolean;
 }
 
 // A call of the turn as the lesson ask sees it (step 26): the call's place in the record of calls, which a hook's
@@ -449,6 +463,15 @@ export class Session {
   #effortNow: { effort: Effort | undefined } | undefined;
   #fallback: Provider | undefined;
   #running = false;
+  // The turn's end by the budget's stop (release 12a plan, step 15): the limit that stopped the work, when the
+  // controller's stop came before the caller's own; and whether the turn's prompt has joined the conversation, a limit
+  // ending before then being unsent, so the window gives the words back.
+  #limited: Reason | undefined;
+  #joined = false;
+  // The lead's calls in flight, and a typed skill's run at its turn's start, each with how many of its waits for a
+  // subagent are open, and the controller's report that the lead only waits, held while every one of them waits (A14).
+  #flight = new Set<{ waits: number }>();
+  #onlyWaiting: (() => void) | undefined;
   // Shrunk copies of the conversation's pictures, kept for the session; each request, to the lead or the fallback,
   // still builds its own set from them (release 6 design, "What is sent, request by request").
   readonly #shrunk: Cache = new Map();
@@ -595,6 +618,11 @@ export class Session {
 
   get lead(): Provider {
     return this.#lead;
+  }
+
+  // The run's budget controller, if one was given (release 12a plan, step 14).
+  get budget(): Budget | undefined {
+    return this.opts.budget;
   }
 
   // The model leading now: a typed skill's for its turn (step 16), the lead's otherwise. Error rows written during the
@@ -855,8 +883,9 @@ export class Session {
   // window is shortened between turns by the lead leading now, estimated with that lead's ratio, as `next` has none yet
   // (plan, Task 12). The reason it could not be, for /lead's refusal; undefined when it fits, when that cannot be told, and
   // when it was shortened.
-  // A stop gives CANCELLED, so the switch is not made.
-  async makeRoom(next: Provider, signal?: AbortSignal): Promise<string | undefined> {
+  // A stop gives CANCELLED, so the switch is not made. A summary request the budget refuses gives the refusal, said
+  // nothing about here, for the window to report (release 12a plan, step 14).
+  async makeRoom(next: Provider, signal?: AbortSignal): Promise<string | BudgetRefusal | undefined> {
     // A turn running would go on with the history shortened under it, and one sent meanwhile likewise.
     if (this.#running) throw new Error("A turn is already running");
     this.#running = true;
@@ -876,7 +905,8 @@ export class Session {
       // 5's review, the user's choice), so the switch is not made, as when a shortening cannot be made.
       if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
       // SessionStart compact's model is `next`, the lead that reads its text once the switch is made (Task 11's code review).
-      const r = await this.#shorten(lead, "between", then, signal, undefined, undefined, next.id);
+      const r = await this.#shorten(lead, "between", then, signal, undefined, undefined, next.id).catch(refused);
+      if (r instanceof BudgetRefusal) return r;
       // The kept request's size as its fit check worked it out (fit.ts, fits): the same request, the new prompt, the one
       // kept message and this offer's tools, by the same lead's tokens per character (release 8e plan, step 14's review).
       if (r === "done") this.#keptSize = this.#sizes.estimate(lead.id, characters(this.system, this.messages, this.#specs()));
@@ -889,7 +919,9 @@ export class Session {
   // /compact [words] (release 8a plan, Task 13): the whole history shortened between turns by the lead, the words as the
   // summary's focus. The reason it could not be, for its red line, said here on the bus as a turn's is, except a stop,
   // which gives CANCELLED for the caller to say, as a user's stop is no failure to log or count; undefined when shortened.
-  async compact(focus: string, signal?: AbortSignal): Promise<string | undefined> {
+  // A summary request the budget refuses gives the refusal, with no red line, for the window to report (release 12a
+  // plan, step 14).
+  async compact(focus: string, signal?: AbortSignal): Promise<string | BudgetRefusal | undefined> {
     // As makeRoom: a turn running would go on with the history shortened under it.
     if (this.#running) throw new Error("A turn is already running");
     // After a rewind's saved line that could not be read back, the history here is not the file's (Q14 (a); release 9
@@ -900,7 +932,8 @@ export class Session {
       const lead = this.#lead;
       const window = await this.#window(lead, signal);
       this.#offer(window ?? null); // the skill tool's list for the lead's window (release 10 plan, step 12)
-      const r = window === undefined ? { problem: CANCELLED } : await this.#shorten(lead, "between", window, signal, undefined, focus);
+      const r = window === undefined ? { problem: CANCELLED } : await this.#shorten(lead, "between", window, signal, undefined, focus).catch(refused);
+      if (r instanceof BudgetRefusal) return r;
       const problem = r === "done" ? undefined : r === "unsaved" ? UNSAVED : r.problem;
       if (problem !== undefined && problem !== CANCELLED) this.#say(lead, cannot(problem));
       return problem;
@@ -1125,7 +1158,7 @@ export class Session {
         shrunk: this.#shrunk,
         ...(this.#refusedPictures.has(lead.id) ? { refusedBy: lead.id } : {}),
         ...(focus ? { focus } : {}),
-        onUsage: (u: { provider: string; usage: Usage; priceKnown?: boolean }) => bus.emit("usage", { ...u, summary: true }),
+        onUsage: (u: { provider: string; usage: Usage; priceKnown?: boolean; cost?: number }) => bus.emit("usage", { ...u, summary: true }),
       };
       const r = await summarizePart(asking, this.#kept(tools, { messages: part, under }), kept, side, n);
       if ("problem" in r) return { ...r, through };
@@ -1140,6 +1173,9 @@ export class Session {
       if (hooks && !(await this.#aroundShortening(hooks, "PostCompact", { trigger: "manual", compact_summary: r.summary }, "manual", signal))) {
         return { problem: CANCELLED, through };
       }
+      // A hard stop that came while it ran saves nothing, as a shortening's (#shorten; answers.md items 33, 57 and 59).
+      const stopped = this.opts.budget?.signal.aborted ? this.opts.budget.stopRefusal() : undefined;
+      if (stopped) throw stopped;
       t.write({ t: "summarized", side, n, message: r.message });
       // Saved only when the write returns with saving still going, as a rewound line (Q21 (a)).
       if (t.failed !== null) {
@@ -1199,15 +1235,41 @@ export class Session {
     if (this.#running) throw new Error("A turn is already running");
     // A rewind's saved line that could not be read back (Q14 (a)).
     if (this.#unreadable !== undefined) throw new Error(this.#unreadable);
+    const typed: Part[] = typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text;
+    // The budget controller is asked before anything else (release 12a plan, step 15): a turn it would refuse ends with
+    // the limit's ending, unsent, and a prompt of the user's is reported as a refusal of something the user asked for, so
+    // the limit's line is said each time (A9). A turn of background answers alone reports nothing: its caller checks
+    // first (steps 19 and 20).
+    const budget = this.opts.budget;
+    const refused = budget?.turnRefusal();
+    if (refused !== undefined) {
+      if (typed.length && !this.opts.subagent) budget!.userRefused(refused);
+      return { limit: refused, unsent: true };
+    }
     this.#running = true;
     this.#called = (this.opts.lessonAsk || this.opts.offers) && !this.opts.subagent ? [] : undefined;
     this.#mayHaveChanged = false;
     const prompts = this.numbers.length; // a prompt typed in this turn is numbered after them (step 22b)
     this.#dropTakenAway();
+    this.#limited = undefined;
+    this.#joined = false;
+    const stoppable = budget && this.#stoppable(budget, signal);
+    let endTurn: (() => void) | undefined;
     try {
-      const typed: Part[] = typeof text === "string" ? (text ? [{ type: "text", text }] : []) : text;
-      return await this.#turn(typed, signal, supply, sent, skill);
+      // The lead's turn is working time (A14); a subagent's is counted as its subagent (step 16).
+      if (budget && !this.opts.subagent) endTurn = budget.turn();
+      const ended = await this.#turn(typed, stoppable ? stoppable.signal : signal, supply, sent, skill);
+      // A turn the budget's stop ended gives the limit's ending, whichever path returned (release 12a plan, step 15).
+      return this.#limited !== undefined ? this.#limitEnding(this.#limited) : ended;
+    } catch (err) {
+      // A request of the turn's the budget refused ends it with the limit's ending, said nothing about here (release 12a
+      // plan, step 14): the controller reported the hit when it refused, so no userRefused for a turn's own request. So
+      // does a typed skill's refusal (step 15).
+      if (err instanceof BudgetRefusal) return this.#limitEnding(err.reason);
+      throw err;
     } finally {
+      stoppable?.done();
+      endTurn?.();
       // Read and cleared first, the turn over and its end written, and then acted on, before the steps below, so no
       // throw there or from the option can leave it set, lose the turn's call, its line or its hand-off, or leave the
       // session running (the step 15 review's fixes).
@@ -1222,6 +1284,72 @@ export class Session {
       const calls = this.#turnCalls();
       this.#askLesson(calls);
       this.#askOffer(calls, this.numbers.length > prompts ? this.numbers.at(-1) : undefined);
+    }
+  }
+
+  // The turn's signal (release 12a plan, step 15): it aborts when the caller's does, or when the budget's stop signal,
+  // read at the turn's start, does, so everything a turn stops on its signal stops for the budget too. A stop of the
+  // budget's that comes first is kept as the limit that stopped the work (#limited). `done` lets go of both.
+  #stoppable(budget: Budget, caller?: AbortSignal): { signal: AbortSignal; done: () => void } {
+    const turn = new AbortController();
+    const stop = budget.signal;
+    const byCaller = () => turn.abort(caller!.reason);
+    const byBudget = () => {
+      if (turn.signal.aborted) return;
+      this.#limited = budget.snapshot().blocked;
+      turn.abort();
+    };
+    if (caller?.aborted) byCaller();
+    else caller?.addEventListener("abort", byCaller, { once: true });
+    if (stop.aborted) byBudget();
+    else stop.addEventListener("abort", byBudget, { once: true });
+    return {
+      signal: turn.signal,
+      done: () => {
+        caller?.removeEventListener("abort", byCaller);
+        stop.removeEventListener("abort", byBudget);
+      },
+    };
+  }
+
+  // The limit's ending, unsent while the turn's prompt had not joined the conversation (release 12a plan, step 15).
+  #limitEnding(reason: Reason): Ended {
+    return this.#joined ? { limit: reason } : { limit: reason, unsent: true };
+  }
+
+  // One of the lead's calls in flight, or a typed skill's run (release 12a plan, step 15; A14): `waiting` says it only
+  // waits for a subagent until the call it returns is made, and `end` that it is over. While every one in flight only
+  // waits, the controller is told the lead is only waiting; as soon as one does more, that it works again.
+  #flying(): { waiting: () => () => void; end: () => void } {
+    const item = { waits: 0 };
+    this.#flight.add(item);
+    this.#onlyWaits();
+    return {
+      waiting: () => {
+        item.waits++;
+        this.#onlyWaits();
+        let open = true;
+        return () => {
+          if (!open) return;
+          open = false;
+          item.waits--;
+          this.#onlyWaits();
+        };
+      },
+      end: () => {
+        this.#flight.delete(item);
+        this.#onlyWaits();
+      },
+    };
+  }
+
+  #onlyWaits(): void {
+    const all = this.#flight.size > 0 && [...this.#flight].every((i) => i.waits > 0);
+    if (all && !this.#onlyWaiting) this.#onlyWaiting = this.opts.budget?.waiting();
+    else if (!all && this.#onlyWaiting) {
+      const end = this.#onlyWaiting;
+      this.#onlyWaiting = undefined;
+      end();
     }
   }
 
@@ -1321,8 +1449,8 @@ export class Session {
   // `text` as the user's, joined to the last message when that is the user's (sentAll). Its usage counted as a
   // summary's, apart from the conversation's context. "too long" when it would not fit the lead's window, by the turn's
   // own check (fits), or the lead says so; it is never split. Undefined when stopped. Not a turn: the conversation is
-  // unchanged.
-  async newSkill(text: string, signal: AbortSignal): Promise<Turn | "too long" | undefined> {
+  // unchanged. A request the budget refuses gives the refusal, for the window to report (release 12a plan, step 14).
+  async newSkill(text: string, signal: AbortSignal): Promise<Turn | "too long" | BudgetRefusal | undefined> {
     const lead = this.#lead;
     const window = await this.#window(lead, signal);
     if (window === undefined) return undefined;
@@ -1334,13 +1462,14 @@ export class Session {
       if (window !== null && (await fits(lead, req, this.#sizes, window)) === false) return "too long";
       turn = await lead.complete(req);
     } catch (err) {
+      if (err instanceof BudgetRefusal) return err; // first (release 12a plan, step 14)
       if (signal.aborted) return undefined; // fits() lets a stop through
       if (lead.tooLong?.(err)) return "too long";
       throw err;
     }
     const { bus } = this.opts;
     for (const d of turn.declined ?? []) bus.emit("usage", { ...d, summary: true });
-    bus.emit("usage", { provider: turn.servedBy ?? lead.id, usage: turn.usage, summary: true });
+    bus.emit("usage", { provider: turn.servedBy ?? lead.id, usage: turn.usage, cost: turn.cost, summary: true });
     return signal.aborted ? undefined : turn;
   }
 
@@ -1472,15 +1601,28 @@ export class Session {
       // A failure of the run's own, as an executor's at a broken box, is a skill that did not run, its error the line,
       // so the window gives the words back and -p ends its session as at any other (Codex's final review).
       let failure: string | undefined;
+      // The budget's refusal is taken first: the turn ends with the limit's ending, unsent, with no line that the skill
+      // did not run. Its run is offered the way to say it only waits for a subagent (release 12a plan, step 15).
+      let refusal: BudgetRefusal | undefined;
+      const flying = this.#flying();
       try {
-        r = await skill.run(signal);
+        r = await skill.run(signal, flying.waiting);
       } catch (err) {
-        if (!signal?.aborted) failure = visible(errorText(err));
+        if (err instanceof BudgetRefusal) refusal = err;
+        else if (!signal?.aborted) failure = visible(errorText(err));
+      } finally {
+        flying.end();
       }
       for (const line of r?.notes ?? []) bus.emit("note", line);
       if (!r || "refused" in r) {
         if (before) hooks!.restoreRuns(before);
         this.#recallDue = due;
+        // Something the user asked for, so the limit's line is said again (A9); not twice when the refusal itself said
+        // it (review fix 1, answers.md item 34).
+        if (refusal) {
+          if (!this.opts.subagent) this.opts.budget?.userRefused(refusal);
+          throw refusal;
+        }
         if (failure !== undefined) return { unexpanded: failure };
         return r ? { unexpanded: r.refused, ...(r.declined && { declined: true as const }) } : { cancelled: true };
       }
@@ -1506,7 +1648,8 @@ export class Session {
     if (!own.length) return;
     // The text waiting for the next request goes first (Task 8), taken so it goes into exactly one message, a switch's
     // after it (release 8e plan, step 14); the note from long-term memory goes in front of the prompt (8d plan, step 24).
-    // Before them all, the using-superpowers text when it is due (release 10 plan, step 20; the user's answer).
+    // Before them all, the using-superpowers text when it is due (release 10 plan, step 20; the user's answer). After
+    // them all, the model's limits (release 12a plan, step 25).
     const parts: Part[] = [
       ...this.#superpowersParts(),
       ...this.#hookParts(this.#nextText),
@@ -1514,10 +1657,12 @@ export class Session {
       ...recalled,
       ...own,
       ...this.#notes(),
+      ...this.#limits("first"),
     ];
     // The turn's request, kept for a shortening during the turn: after a first one it is no longer in the history.
     const asked: Message = { role: "user", parts };
     this.#push(asked, true, prompt);
+    this.#joined = true;
 
     // Where the turn is, for a shortening: at its start until its first round of calls, during it after (release 8a
     // design, "How shortening works", step 4). `shortened`: this request was shortened for once, so a "too long" answer to
@@ -1619,7 +1764,8 @@ export class Session {
         // The refused reply is discarded, never stored, so the history stays append-only.
         const refused = { kind: "refusal", attempted: `response from ${lead.id}`, message: turn.cutOff.detail, lead: lead.id } as const;
         answeredBy = rescue;
-        const rescued = await this.#request(rescue, signal);
+        // In a window, the history its own model would have, decided now (#forRescue).
+        const rescued = await this.#request(rescue, signal, this.#forRescue(lead, rescue));
         // The rescue's "too long" answer is reported as it came: only the lead's request is shortened for.
         if (rescued && "tooLong" in rescued) this.#failed(rescue, rescued.tooLong);
         turn = rescued && !("tooLong" in rescued) && !("failed" in rescued) ? rescued : undefined;
@@ -1692,7 +1838,7 @@ export class Session {
         kept = true;
         bus.emit("hook-note", keptGoing(id, c.block ?? ""), true);
         const said: Part[] = given.map((text) => ({ type: "text", text: `${FEEDBACK}\n${text}`, from: "hooks" }));
-        this.#push({ role: "user", parts: [...said, ...this.#switchParts(), ...this.#waiting(), ...this.#notes()] });
+        this.#push({ role: "user", parts: [...said, ...this.#switchParts(), ...this.#waiting(), ...this.#notes(), ...this.#limits("going")] });
         when = "during";
         shortened = false;
         continue;
@@ -1770,7 +1916,10 @@ export class Session {
       // A batch that ends the turn leaves what waits for the lead waiting, so a background answer that came meanwhile
       // still starts a turn of its own (Codex review 5 of 8e, point 1).
       const ends = batch !== undefined && (batch.stop ?? batch.block) !== undefined;
-      const rest = [...this.#hookParts(), ...this.#switchParts(), ...(ends ? [] : this.#waiting()), ...this.#notes()];
+      // The model's limits last, only when the turn goes on to a request: not after a round the user or a hook stopped,
+      // nor a batch that ends the turn (release 12a plan, step 25; A19).
+      const goesOn = !round.stopped && !signal?.aborted && !ends;
+      const rest = [...this.#hookParts(), ...this.#switchParts(), ...(ends ? [] : this.#waiting()), ...this.#notes(), ...(goesOn ? this.#limits("results") : [])];
       if (!hooked) {
         this.#push({ ...message, parts: [...message.parts, ...rest] });
         grown();
@@ -1804,11 +1953,11 @@ export class Session {
   // One request. Its usage is reported even if the reply is then discarded, because it is billed. A "too long" answer is
   // handed back as it came, with nothing said, for the turn to shorten the history (release 8a plan, choice 20).
   // A failure is handed back as it was shown, for StopFailure, and undefined only for a stop, wherever it came (release
-  // 8e plan, step 10).
-  async #request(provider: Provider, signal?: AbortSignal): Promise<Turn | { tooLong: unknown } | { failed: ErrorEvent } | undefined> {
+  // 8e plan, step 10). `history`: the one a rescue's fallback is sent in place of the conversation's (#forRescue).
+  async #request(provider: Provider, signal?: AbortSignal, history?: History): Promise<Turn | { tooLong: unknown } | { failed: ErrorEvent } | undefined> {
     const { bus } = this.opts;
     const refused = this.#refusedPictures.has(provider.id);
-    const req = this.#req(provider, signal);
+    const req = this.#req(provider, signal, history);
     // Its tools, when they are not the ones last saved, before its reply's line, so a resume reads what each reply was made
     // under (Task 6b's quality review), in 8a's tools line.
     const tools = madeUnder("", req.tools);
@@ -1827,9 +1976,12 @@ export class Session {
       // By the model that answered, so a fallback's numbers never become the lead's ratio (choice 17).
       this.#sizes.learn(turn.servedBy ?? provider.id, chars, turn.usage);
       for (const d of turn.declined ?? []) bus.emit("usage", d);
-      bus.emit("usage", { provider: turn.servedBy ?? provider.id, usage: turn.usage }); // last: it sets the context size
+      bus.emit("usage", { provider: turn.servedBy ?? provider.id, usage: turn.usage, cost: turn.cost }); // last: it sets the context size
       return turn;
     } catch (err) {
+      // The budget's refusal first: it ends the turn (send), with no provider error, no StopFailure and no pictures
+      // question (release 12a plan, step 14).
+      if (err instanceof BudgetRefusal) throw err;
       if (signal?.aborted) return undefined;
       // Before the pictures question, so a too-long 400 never asks it (choice 20).
       if (provider.tooLong?.(err)) return { tooLong: err };
@@ -1847,7 +1999,7 @@ export class Session {
         if (again) {
           this.#refusedPictures.add(provider.id);
           bus.emit("note", `Pictures are left out for ${provider.id} from now on.`);
-          return this.#request(provider, signal);
+          return this.#request(provider, signal, history);
         }
       }
       return { failed };
@@ -2089,6 +2241,9 @@ export class Session {
       ...(this.#refusedPictures.has(lead.id) ? { refusedBy: lead.id } : {}),
       // Counted as the judge's is, apart from the conversation's context (stats.ts).
       onUsage: (u) => bus.emit("usage", { ...u, summary: true }),
+      // Inside a turn, the model's limits for the one new message, as the turn's first before its first round of calls
+      // and as tool results after; between turns none, as the next prompt brings its own (release 12a plan, step 25).
+      ...(when !== "between" && { limits: () => this.#limits(when === "start" ? "first" : "results") }),
     };
     const r = await shorten(s, when);
     if ("problem" in r) return r;
@@ -2145,6 +2300,13 @@ export class Session {
     // setup, so the shortening is saved whole or not at all (choices 3 and 4; system prompt plan, Task 9). A line that
     // cannot be written changes nothing, though the hooks above have run (a known limit, Task 13).
     const built = fresh.setup ? { date: fresh.date, setup: fresh.setup } : {};
+    // A hard stop that came while it ran, by the summary's own charge too, which its meter settles after the reply (the
+    // stop's refusal, Meter.run), replaces nothing and writes nothing: it is that refusal, for the caller to take as a
+    // refused summary request's (release 12a, Codex's review, answers.md item 56). A stop whose limit no longer blocks
+    // (the clock stepped back) has no refusal, and is no limit's, as the meter and #stoppable take it (answers.md item
+    // 59).
+    const stopped = this.opts.budget?.signal.aborted ? this.opts.budget.stopRefusal() : undefined;
+    if (stopped) throw stopped;
     t.write({ t: "shortened", system: fresh.system, message, ...built });
     if (t.failed !== null) {
       this.#saving();
@@ -2202,20 +2364,35 @@ export class Session {
   async #runTool(call: ToolCall, called: Called, round: Round): Promise<ToolResult> {
     const { bus } = this.opts;
     bus.emit("tool-start", { id: call.id, name: call.name, input: call.input });
-    const [res, outcome] = await this.#execute(call, called.entry, round, called);
+    // A call of the lead's is in flight until it ends, for working time (release 12a plan, step 15; A14).
+    const flying = this.opts.subagent ? undefined : this.#flying();
+    let res: ToolResult;
+    let outcome: ToolOutcome;
+    try {
+      [res, outcome] = await this.#execute(call, called.entry, round, called, false, flying?.waiting);
+    } finally {
+      flying?.end();
+    }
     called.outcome = outcome;
     bus.emit("tool-end", { id: call.id, outcome });
     return res;
   }
 
   // `again`: the call starting again with a PermissionRequest hook's rewrite, whose gate has that event's record already
-  // asked, with no decision, so it is not fired a second time (release 8e plan, step 9).
-  async #execute(call: ToolCall, entry: { name: string; input: unknown }, round: Round, called: Called, again = false):
-    Promise<[ToolResult, ToolOutcome]> {
+  // asked, with no decision, so it is not fired a second time (release 8e plan, step 9). `waiting`: the lead's call's way
+  // to say it only waits for a subagent (#flying), handed to the tool (release 12a plan, step 15).
+  async #execute(call: ToolCall, entry: { name: string; input: unknown }, round: Round, called: Called, again = false,
+    waiting?: () => () => void): Promise<[ToolResult, ToolOutcome]> {
     const { signal } = round;
     // A call a stop came before or during: the user's, or a hook's continue: false, in its own words (release 8b plan,
-    // Task 7).
-    const stopped = (byHook: string): [ToolResult, ToolOutcome] => [result(call, round.stopped ? byHook : "Cancelled by the user.", true), "cancelled"];
+    // Task 7); or the budget's, W28 before the call started and W29 part way (release 12a plan, step 15).
+    const stopped = (byHook: string): [ToolResult, ToolOutcome] => {
+      const limit = this.#limited;
+      const text = round.stopped ? byHook
+        : limit !== undefined ? (byHook === STOPPED ? stoppedPartWay(limit) : notRun(limit))
+        : "Cancelled by the user.";
+      return [result(call, text, true), "cancelled"];
+    };
     if (signal.aborted) return stopped(NOT_RUN);
     const fail = (message: string): [ToolResult, ToolOutcome] => {
       // Capped like the message: a failed write_file's input is the whole file. The input that ran, a hook's rewrite among
@@ -2257,14 +2434,19 @@ export class Session {
     let ms: number;
     let pictures: Image[] = []; // this call's in the round, which a hook's replaced output drops (release 8c plan, choice 20)
     const handed: { event: Event; text: string }[] = []; // this pass's PreToolUse text for the model, dropped on a restart
+    const { budget } = this.opts;
     try {
+      // The budget controller is asked before the call starts, and again as each permission for it is granted, since a
+      // question can stay open while the limits change; a refusal is taken in the catch below (release 12a plan, step 15).
+      budget?.admit("tool");
       // A stop while a PreToolUse hook runs kills it and rejects, so the call is cancelled below, as any stop (run.ts). The
       // call's own gate marks it asked when a question about it opens (Task 15); not once a stop came, as the window then
       // drops the question unshown (App.tsx, bindAsk). Its questions carry the tool's Claude Code name, for the window's
       // Notification (release 8e plan, step 17).
-      const noted = this.opts.ctx.gate.noting(() => {
+      const noting = this.opts.ctx.gate.noting(() => {
         if (!signal.aborted) this.#asked(call.id);
       }, toClaude(entry, this.#hookPaths()).tool_name);
+      const noted = budget ? noting.admitting(() => budget.admit("tool")) : noting;
       const own = again ? noted.deciding(null) : noted;
       const pre = hooks ? await this.#preToolUse(call, entry, hooks, own, round, handed) : { input: call.input, gate: own };
       if ("stop" in pre) {
@@ -2289,12 +2471,19 @@ export class Session {
         // A write inside the project or a command started (release 11 plan, step 15; Q10 (i)); a subagent's tells
         // nothing.
         mayHaveChanged: () => this.filesMayHaveChanged(),
+        ...(waiting && { waiting }),
       });
       const before = round.pictures.length; // #pictured adds this call's at once, so those after `before` are its own
       text = typeof ran === "string" ? truncate(ran) : this.#pictured(ran, round);
       pictures = round.pictures.slice(before);
       ms = Date.now() - started;
     } catch (err) {
+      // The budget's refusal first, before the generic failure: of the call's start, of a permission's grant, or thrown
+      // from a start inside the tool (a subagent's, a command's). W30 when it was a subagent's start, W28 otherwise;
+      // declined, and not logged (release 12a plan, step 15).
+      if (err instanceof BudgetRefusal) {
+        return [result(call, err.refused === "subagent" ? noSubagent(err.reason) : notRun(err.reason), true), "declined"];
+      }
       // A PermissionRequest hook's rewrite, from a PreToolUse hook's ask or the tool's own question, before anything ran:
       // not a failure nor a refusal, and no result. The call starts again from the beginning with the new input, the
       // record taking it first, saved before anything runs, as a PreToolUse rewrite's is; nothing of this pass is kept
@@ -2306,7 +2495,7 @@ export class Session {
         entry.input = err.input;
         this.#transcript?.write({ t: "rewritten", id: call.id, input: err.input });
         this.#saving();
-        return this.#execute({ ...call, input: err.input }, entry, round, called, true);
+        return this.#execute({ ...call, input: err.input }, entry, round, called, true, waiting);
       }
       // Ctrl-C at a question declines it and stops the turn: the call was cancelled, not declined.
       // Cut as a failure's is: a hook's question names the call with its whole input, a write's content included. The
@@ -2832,6 +3021,47 @@ export class Session {
     }
   }
 
+  // The model's limits for a message the turn builds for its next request (release 12a plan, step 25; A19): the turn's
+  // first, a message of tool results, or a keep-going one: #limitsNow's part, to go last in the message. In a window,
+  // when the model the turn's next request goes to is Claude Sonnet 5.5, only the turn's first message gets it, as the
+  // claude-api guide advises. A rescue's fallback is sent the history its own model would have (#forRescue).
+  #limits(kind: "first" | "results" | "going"): Part[] {
+    if (kind !== "first" && this.opts.interactive && SONNET_5_5.includes(this.#leading.id)) return [];
+    return this.#limitsNow();
+  }
+
+  // One part, W55 and W56 with the controller's figures now; none with no controller or no limit set, and none when a
+  // limit already blocks, as the next request is then refused and the turn ends with the message unread (A19;
+  // answers.md item 46).
+  #limitsNow(): Part[] {
+    const budget = this.opts.budget;
+    const now = budget?.snapshot();
+    const text = budget && now && now.blocked === undefined && limitsText(now, budget.counts);
+    return text ? [{ type: "text", text, from: "limits" }] : [];
+  }
+
+  // The history a refusal's rescue sends its fallback in a window, decided as it is sent, by the model it goes to, as
+  // `lead`'s messages were built for `lead`; a copy, the conversation and its transcript keeping every part as it is.
+  // To Claude Sonnet 5.5: tool results and keep-going messages hold none of the model's limits, as that model's own
+  // would not; the messages that start a turn, and a shortening's, keep theirs (the review of ea0ee82; answers.md
+  // items 66 and 67). From a Sonnet 5.5 lead to another model: the newest message, when it holds none, ends with
+  // #limitsNow's part, as that model's would (item 68). None, the history as it is, otherwise or under -p.
+  #forRescue(lead: Provider, rescue: Provider): History | undefined {
+    if (!this.opts.interactive) return undefined;
+    const limits = (p: Part) => p.type === "text" && p.from === "limits";
+    const under = (m: Message) => this.#under.get(m);
+    if (SONNET_5_5.includes(rescue.id)) {
+      const going = (p: Part | undefined) => p?.type === "text" && p.from === "hooks" && p.text.startsWith(`${FEEDBACK}\n`);
+      const after = (m: Message) => m.parts.some((p) => p.type === "tool_result") || going(m.parts[0]);
+      const messages = this.messages.map((m) => (after(m) && m.parts.some(limits) ? { ...m, parts: m.parts.filter((p) => !limits(p)) } : m));
+      return { messages, under };
+    }
+    const last = this.messages.at(-1);
+    if (!SONNET_5_5.includes(lead.id) || !last || last.parts.some(limits)) return undefined;
+    const part = this.#limitsNow();
+    return part.length ? { messages: [...this.messages.slice(0, -1), { ...last, parts: [...last.parts, ...part] }], under } : undefined;
+  }
+
   // The line is written before the event, so every message is on disk before anything else sees it (release 8a plan,
   // choice 4). A failed write stops saving and never the turn (transcript.ts).
   // `tell`: false when the caller tells of it once the parts joined to it are in (the PostToolBatch round). `prompt`: a
@@ -2879,8 +3109,19 @@ export class Session {
 const skipped = (s: Skipped): string =>
   s.why === "link" ? REWIND_WORDS.reasons.link : s.why === "other" ? REWIND_WORDS.reasons.notPlain : REWIND_WORDS.reasons.elsewhere;
 
+// Claude Sonnet 5.5, directly and through OpenRouter: on it, in a window, the model is told its limits at a turn's start
+// only, never after tool results (#limits, #forRescue; the release 12a checks file's section 4; answers.md items 22 and
+// 23).
+const SONNET_5_5 = ["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"];
+
 // The approved line for a shortening that failed (release 8a plan, "Lines this plan adds"); /compact's stop says it too.
 export const cannot = (reason: string) => `The conversation could not be shortened (${reason}); it is unchanged.`;
+
+// A budget's refusal given back as the value, anything else thrown on (release 12a plan, step 14).
+function refused(err: unknown): BudgetRefusal {
+  if (err instanceof BudgetRefusal) return err;
+  throw err;
+}
 
 function result(call: ToolCall, output: string, isError: boolean): ToolResult {
   return { type: "tool_result", callId: call.id, output, isError };

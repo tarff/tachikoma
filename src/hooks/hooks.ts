@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { type Budget, BudgetRefusal } from "../core/budget.js";
 import type { Bus } from "../core/bus.js";
 import type { Mode } from "../core/permissions.js";
 import type { Servers } from "../mcp/servers.js";
@@ -42,6 +43,14 @@ const END_MOST = 60;
 export const limitOf = (hook: Hook): number =>
   hook.event === "SessionEnd" ? Math.min(END_MOST, hook.timeout ?? END_LIMIT) : (hook.timeout ?? (SHORT.includes(hook.event) ? PROMPT_LIMIT : LIMIT));
 
+// The events whose hooks' block keeps something from going ahead (release 12a plan, step 18; A16): a fire there that the
+// budget controller refuses throws its refusal, for the caller to take as the budget's and never as a hook's. At every
+// other event a refusal is as if no hook matched. ConfigChange asks quietly, as the events that cannot refuse do, since
+// its line carries the reason and the limit's line is not said for it (W54; answers.md item 39).
+const REFUSING: readonly Event[] = [
+  "UserPromptSubmit", "UserPromptExpansion", "PreToolUse", "PreCompact", "PreSkillShellCommand", "PreModelSwitch", "ConfigChange"];
+const quiet = (event: Event) => event === "ConfigChange" || !REFUSING.includes(event);
+
 // What a fire matches its hooks against, whether all of them run, and whether it is outside a turn (Hooks.fire).
 interface FireOptions {
   match?: string;
@@ -61,7 +70,9 @@ const runsFor = (hook: Hook, event: Event, match?: string, every = false) =>
 // Held by the lead's Hooks and every subagent's, so a live edit reaches them all, and a subagent, which has no prompt of
 // its own, sends the lead's prompt id. `left` stops the async hooks still running as Tachikoma exits, a subagent's
 // among them (stopAsync). `servers`: the MCP servers mcp_tool hooks call (useServers). `launched`: the window's first
-// SessionStart, the launch's, has fired. `started`: told of each hook's command started (onCommand).
+// SessionStart, the launch's, has fired. `started`: told of each hook's command started (onCommand). `budget`: the
+// launch's controller, asked before any hook runs (release 12a plan, step 18); `async`: the async hooks running now, each
+// until it has ended and been heard (asyncEnded).
 interface Shared {
   config: HooksConfig;
   promptId?: string;
@@ -69,6 +80,8 @@ interface Shared {
   servers?: Servers;
   launched?: boolean;
   started?: (event: Event) => void;
+  budget?: Budget;
+  async: Set<Promise<void>>;
 }
 
 // The runs of fires outside a turn, for the next lead turn to begin its list with (release 8e plan, step 4): `runs` those
@@ -89,8 +102,8 @@ export class Hooks {
   #next: Next = { runs: [] };
   #began?: Next; // the outside runs the list now shown began with, at beginTurn
 
-  constructor(config: HooksConfig, where: Where, bus: Bus) {
-    this.#shared = { config, left: new AbortController() };
+  constructor(config: HooksConfig, where: Where, bus: Bus, budget?: Budget) {
+    this.#shared = { config, left: new AbortController(), async: new Set(), ...(budget && { budget }) };
     this.#where = where;
     this.#bus = bus;
   }
@@ -203,6 +216,12 @@ export class Hooks {
     this.#shared.left.abort();
   }
 
+  // Answers once every async hook running now, a subagent's too, has ended by itself (or been stopped) and been heard; at
+  // once when none runs (release 12a plan, step 18, for -p's soft block in step 19). Those started later are not waited for.
+  asyncEnded(): Promise<void> {
+    return Promise.all([...this.#shared.async]).then(() => {});
+  }
+
   // Whether a fire of `event` with `match` would run any hook, without running one: the session gives a tool ctx.report
   // only when a hook after the call matches it (release 8b plan, Task 7).
   has(event: Event, match: string): boolean {
@@ -231,7 +250,19 @@ export class Hooks {
       return true;
     });
     if (!picked.length) return combine(event, []);
+    // The budget controller first, before any hook runs (release 12a plan, step 18): refused, the refusal at an event whose
+    // hooks refuse an action, else as if none matched. Anything else it throws stops the hooks too.
+    const { budget } = this.#shared;
+    try {
+      budget?.admit("hook", { optional: quiet(event) });
+    } catch (err) {
+      if (err instanceof BudgetRefusal && !REFUSING.includes(event)) return combine(event, []);
+      throw err;
+    }
     if (opts.signal?.aborted) throw new Error("Cancelled");
+    // The controller's stop in force now, which every run below carries, as a stop of the turn: at a hard stop each
+    // hook's command is killed with all it started, async hooks and those outside a turn too.
+    const stop = budget?.signal;
     const input = this.#input(event, fields);
     const runs = this.#runs;
     const add = opts.outside ? this.#outside() : (...rs: Run[]) => void runs.push(...rs);
@@ -241,7 +272,8 @@ export class Hooks {
     // One limit for all of SessionEnd's hooks, which run at once, so it is the time they share (release 8b plan, Task 10); a
     // hook's own shorter timeout still ends it sooner (Task 10's code review).
     const shared = event === "SessionEnd" ? Math.min(END_MOST, Math.max(END_LIMIT, ...picked.map((h) => h.timeout ?? 0))) : undefined;
-    const run = async (hook: Hook, signal?: AbortSignal): Promise<Run> => {
+    const run = async (hook: Hook, given?: AbortSignal): Promise<Run> => {
+      const signal = stop && given ? AbortSignal.any([given, stop]) : (stop ?? given);
       const limit = shared !== undefined ? Math.min(hook.timeout ?? shared, shared) : limitOf(hook);
       // The waiting line shows a statusMessage while its hook runs (release 8b design, "What the user sees"); an async hook
       // is not waited for, so it has none there.
@@ -249,6 +281,7 @@ export class Hooks {
       if (status !== undefined) this.#bus.emit("hook-status", status, true);
       if (!hook.mcp && !this.#where.agent) this.#shared.started?.(event);
       let ran: Ran;
+      const working = budget?.work(); // working time while it runs (A14)
       try {
         // runHook adds commandEnv and CLAUDE_PROJECT_DIR; the folder is the project's root (release 8b plan, choice 3). An
         // mcp_tool hook calls its server under the same limit (release 8c plan, Task 8), waiting for one still starting only
@@ -257,6 +290,7 @@ export class Hooks {
           ? await callHook(hook.mcp, input, { servers: this.#shared.servers, limit, signal, wait: canBlock(event) })
           : await runHook(hook, input, { cwd: this.#where.root, env: process.env, limit, signal });
       } finally {
+        working?.();
         if (status !== undefined) this.#bus.emit("hook-status", status, false);
       }
       // An async hook blocks nothing, so its failure stays a failure, to be said: onFailure "continue" turns off both ways
@@ -277,26 +311,48 @@ export class Hooks {
     const exiting = this.#shared.left.signal;
     const left: Promise<void>[] = [];
     for (const hook of picked.filter((h) => h.async)) {
+      // Held until it has ended and been heard, for asyncEnded. `done` itself is left without a handler, so a rejection
+      // rethrown below still surfaces as an unhandled one.
+      let ended!: () => void;
+      const heard = new Promise<void>((r) => (ended = r));
+      this.#shared.async.add(heard);
+      void heard.then(() => this.#shared.async.delete(heard));
       const done = run(hook, end ? opts.signal : exiting).then((r) => {
-        add(r);
-        const c = combine(event, [r]);
-        const command = commandOf(hook);
-        const asked = c.stop !== undefined ? [`${command} asked to stop, but an "async" hook cannot stop`]
-          : decides(event, c) ? [`${command} asked to block, but an "async" hook cannot block`] : [];
-        // Its lines may be said after the turn, and a listener that throws then must not become an unhandled rejection,
-        // which would end Tachikoma. A bug before them still surfaces as one (Task 4's re-check).
         try {
-          this.#say(event, lead, [...c.failures, ...asked], []);
-        } catch {}
+          add(r);
+          const c = combine(event, [r]);
+          const command = commandOf(hook);
+          const asked = c.stop !== undefined ? [`${command} asked to stop, but an "async" hook cannot stop`]
+            : decides(event, c) ? [`${command} asked to block, but an "async" hook cannot block`] : [];
+          // Its lines may be said after the turn, and a listener that throws then must not become an unhandled rejection,
+          // which would end Tachikoma. A bug before them still surfaces as one (Task 4's re-check).
+          try {
+            this.#say(event, lead, [...c.failures, ...asked], []);
+          } catch {}
+        } finally {
+          ended(); // after its lines, and even when a bug throws before them (step 18's review)
+        }
       }, (err) => {
-        if (end || !exiting.aborted) throw err;
+        ended();
+        // The budget's stop is heard so too (release 12a plan, step 18).
+        if (end || !(exiting.aborted || stop?.aborted)) throw err;
       });
       left.push(done);
     }
     // A stop ends every hook given the signal and rejects with Cancelled, as a command does (run.ts). At SessionEnd one wait
     // takes both kinds, so a stop's Cancelled from either is heard, never an unhandled rejection.
     const sync = Promise.all(picked.filter((h) => !h.async).map((h) => run(h, opts.signal)));
-    const [results] = await Promise.all([sync, end ? Promise.all(left) : undefined]);
+    let results: Run[];
+    try {
+      [results] = await Promise.all([sync, end ? Promise.all(left) : undefined]);
+    } catch (err) {
+      // Ended by the budget's stop and not the caller's: as a refusal of this fire, which names the limit that stopped the
+      // work (release 12a plan, step 18).
+      const reason = stop?.aborted && !opts.signal?.aborted ? budget!.snapshot().blocked : undefined;
+      if (reason === undefined) throw err;
+      if (!REFUSING.includes(event)) return combine(event, []);
+      throw new BudgetRefusal(reason, "hook", quiet(event));
+    }
     add(...results);
     const combined = combine(event, results);
     this.#say(event, lead, combined.failures, combined.messages);

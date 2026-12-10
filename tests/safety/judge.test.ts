@@ -1,13 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
+import { judgeNotAsked } from "../../src/core/budgetText.js";
 import type { Action } from "../../src/core/permissions.js";
 import { PermissionGate } from "../../src/core/permissions.js";
 import { Session } from "../../src/core/session.js";
 import type { CompletionRequest, Part, Turn } from "../../src/core/types.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
-import { judge, type JudgeInput, SYSTEM } from "../../src/safety/judge.js";
+import { OpenAIProvider } from "../../src/providers/openai.js";
+import { judge, judgeOf, type JudgeInput, SYSTEM } from "../../src/safety/judge.js";
+import { writeFileTool } from "../../src/tools/files.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
-import { Bus, FakeProvider, Held, callTool, collectErrors, reply, texts, usage } from "../helpers.js";
+import { Bus, FakeProvider, Held, callTool, collectErrors, reply, tempDir, texts, usage } from "../helpers.js";
 
 // A FakeProvider that also keeps each request's system prompt, tools and cache choice, to check the judge's own.
 class Judge extends FakeProvider {
@@ -198,6 +204,27 @@ describe("judge", () => {
     });
   });
 
+  // Release 12a plan, step 14: a request the budget refuses is refused as an unreachable judge's is, with W33 as the
+  // reason and no judge error; also when the turn's stop came with it. The metered judge is an OpenAIProvider of kind
+  // ollama made after the global fetch is stubbed (the plan's Part D), its one request already used.
+  it("refuses with the budget's line when the budget refuses its request, reporting no error", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("nothing is sent in this test");
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const budget = new Budget({ limits: { requests: 1 } });
+    budget.takeRequest();
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const verdict = await judge(new OpenAIProvider("ollama", "m", budget), input, new AbortController().signal, bus);
+    expect(verdict).toStrictEqual({ allow: false, reason: judgeNotAsked("requests"), noVerdict: "unreachable" });
+    expect(verdict.allow === false && verdict.reason).toBe("the judge could not be asked: the request limit ran out");
+    const stop = new AbortController();
+    const stopped = { id: "fake:late", complete: async () => (stop.abort(), Promise.reject(new BudgetRefusal("time", "request"))) };
+    expect(await judge(stopped, input, stop.signal, bus)).toStrictEqual({ allow: false, reason: judgeNotAsked("time"), noVerdict: "unreachable" });
+    expect(errors).toEqual([]);
+  });
+
   it("rejects with the abort, giving no verdict and reporting no error, when the signal stops the request", async () => {
     const bus = new Bus();
     const errors = collectErrors(bus);
@@ -234,6 +261,18 @@ describe("judge", () => {
       { ...declined, judge: true },
       { provider: "fake:served", usage, judge: true },
     ]);
+  });
+
+  // Release 12a plan, step 11 (A5): the reply's reported cost (OpenRouter's), zero included, goes with its usage.
+  it("reports its reply's reported cost with its usage, zero included", async () => {
+    for (const cost of [0.0000054, 0]) {
+      const bus = new Bus();
+      const seen: unknown[] = [];
+      bus.on("usage", (u) => seen.push(u));
+      const j = new FakeProvider("judge", [{ ...reply('{"allow": true}'), cost }]);
+      await judge(j, input, new AbortController().signal, bus);
+      expect(seen).toEqual([{ provider: j.id, usage, judge: true, cost }]);
+    }
   });
 
   it("keeps each block's text inside it, so nothing in it can pass for a label", async () => {
@@ -310,6 +349,50 @@ describe("what the session keeps for the judge", () => {
       { name: "peek", input: { at: "a.txt" } },
       { name: "together", input: {} },
     ]);
+  });
+
+  // Release 12a plan, step 14: in auto mode, a write outside the project goes to the judge; with the judge's request
+  // refused by the budget, the call is refused with W33 as the reason, and nothing is written. The user would say yes
+  // if asked, so a call run without the judge would show.
+  it("refuses a call whose judge the budget refuses, with the budget's line, and never runs it unjudged", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("nothing is sent in this test");
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const budget = new Budget({ limits: { requests: 1 } });
+    budget.takeRequest();
+    const project = tempDir("tachi-judge-");
+    const target = path.join(tempDir("tachi-judge-"), "notes.txt");
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const lead = new FakeProvider("lead", [callTool("c1", "write_file", { path: target, content: "new" }), reply("done")]);
+    let session: Session | undefined;
+    const judging = judgeOf(new OpenAIProvider("ollama", "j", budget), () => session!, "", bus);
+    const gate = new PermissionGate("auto", async () => true, undefined, { root: project, judge: judging });
+    const own = { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate };
+    session = new Session({ lead, tools: [writeFileTool], system: "test", ctx: own, bus });
+    await session.send("write the notes");
+    expect(session.messages[2]!.parts).toMatchObject([{ type: "tool_result", callId: "c1", output: `The judge refused: ${judgeNotAsked("requests")}` }]);
+    expect([existsSync(target), errors]).toEqual([false, []]);
+  });
+
+  // Release 12a plan, step 25 (A19): the judge's request gets no part of the model's limits, with limits set, though the
+  // lead's requests had them.
+  it("adds none of the model's limits to the judge's request, with limits set", async () => {
+    const project = tempDir("tachi-judge-");
+    const target = path.join(tempDir("tachi-judge-"), "notes.txt");
+    const bus = new Bus();
+    const lead = new FakeProvider("lead", [callTool("c1", "write_file", { path: target, content: "new" }), reply("done")]);
+    const j = new FakeProvider("judge", [reply('{"allow": true}')]);
+    let session: Session | undefined;
+    const gate = new PermissionGate("auto", async () => true, undefined, { root: project, judge: judgeOf(j, () => session!, "", bus) });
+    const own = { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate };
+    session = new Session({ lead, tools: [writeFileTool], system: "test", ctx: own, bus, budget: new Budget({ limits: { requests: 9 } }) });
+    await session.send("write the notes");
+    expect(JSON.stringify(lead.seen)).toContain("Tachikoma's note, not the user's words.");
+    expect(j.seen).toHaveLength(1);
+    expect(j.seen[0]!.flatMap((m) => m.parts.filter((p) => p.type === "text" && p.from === "limits"))).toEqual([]);
+    expect(JSON.stringify(j.seen)).not.toContain("Tachikoma's note, not the user's words.");
   });
 
   it("keeps no prompt for a subagent, whose brief the lead wrote, but keeps its calls", async () => {

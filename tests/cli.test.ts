@@ -22,6 +22,7 @@ import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { boxProtection, dropOnExit, keptForReview, type Network, sandboxReady, sandboxStart } from "../src/clilib.js";
+import { HELP_BUDGET, HELP_FLAGS, noPriceAtLaunch } from "../src/core/budgetText.js";
 import { projectFile } from "../src/core/datadir.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { openSession, sessionsDir } from "../src/core/sessions.js";
@@ -1082,6 +1083,18 @@ process.stdin.resume().on("end", () => {
 // test on the loopback address, as above, answering "done" to each request (or `status` with an error) and keeping what
 // each was sent. Each case has its own project and data folder, two levels inside a fresh temporary folder; its sessions
 // are saved by a launch or written by hand as a Transcript writes them.
+// Release 12a plan, section 3.16 (answers.md item 21): W58 and W59 word for word, the figures in W59 HEADLESS_LIMIT and
+// MOST_TIMEOUT as they are today; and the refusal rule's line, which W58 follows in the lead's prompt.
+const W58 =
+  "This run is unattended: nobody will read or answer a question before it ends, so make reasonable choices " +
+  "yourself and say in your reply what you chose.";
+const W59 =
+  'In this run a command in the background is stopped 600000 milliseconds after it went there, or, if it was ' +
+  'started with "background": true and a "timeout", after that timeout (up to 7200000).';
+const REFUSAL_RULE =
+  "Use tools without asking first. Tachikoma decides whether a risky action may run, asking the user when it can, " +
+  "and the tool result says when one was not allowed; then do not reach the same result another way.";
+
 describe("tachi's saved sessions", { timeout: 15_000 }, () => {
   type Sent = { messages: { role: string; content?: unknown }[] };
   async function standIn(status = 200) {
@@ -1333,15 +1346,19 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     expect(stripVTControlCharacters(w.stderr())).toBe(""); // Ink shows the cursor again there
   });
 
+  // A -p run's session saved after release 12a, its prompt holding W58, so this -p launch keeps it (release 12a plan,
+  // step 26; A20).
   it("opens a session by its name, sending its history", async () => {
     const { url, sent } = await standIn();
     const { proj, data, dir } = place();
-    write(dir, "a1", [start("a1"), message("user", "first"), message("assistant", "one"), { t: "name", at, name: "the fix" }]);
+    const printed = { ...start("a1"), print: true, system: `Saved prompt.\n${W58}` };
+    write(dir, "a1", [printed, message("user", "first"), message("assistant", "one"),
+      { t: "name", at, name: "the fix" }]);
     write(dir, "b2", [start("b2"), message("user", "second"), message("assistant", "two")]);
     const r = await tachiLater("-p", "next", "-r", "the fix", where(proj, data, url));
     expect(r).toMatchObject({ code: 0, stderr: "Resumed: the fix.\n" });
     expect(sent[0]!.messages).toEqual([
-      { role: "system", content: "Saved prompt." },
+      { role: "system", content: `Saved prompt.\n${W58}` },
       { role: "user", content: "first" },
       { role: "assistant", content: "one" },
       { role: "user", content: "next" },
@@ -1653,11 +1670,14 @@ setInterval(() => {}, 1000);`,
   // The launch fires InstructionsLoaded before SessionStart, both through the same steps of Hooks.fire, so an
   // InstructionsLoaded line is always written before SessionStart's (step 15's review: the user's choice, no timed wait).
   // The stand-in model holds its answer until the run's error output, read as it comes, holds SessionStart's line, so
-  // neither run can end before then, and whether InstructionsLoaded's line is there is known.
+  // neither run can end before then, and whether InstructionsLoaded's line is there is known. The session saved under
+  // the same setup is a -p run's saved after release 12a, its prompt holding W58, as a -p launch's does (release 12a
+  // plan, step 26; A20).
   it("with -p -r, fires InstructionsLoaded into a session saved under another setup, and not into one saved under the same", { timeout: 30_000 }, async () => {
     const { proj, data, dir } = place();
     writeFileSync(path.join(proj, "CLAUDE.md"), "Be brief.\n");
-    write(dir, "same", [start("same"), message("user", "first"), message("assistant", "one")]);
+    const printed = { ...start("same"), print: true, system: `Saved prompt.\n${W58}` };
+    write(dir, "same", [printed, message("user", "first"), message("assistant", "one")]);
     write(dir, "boxed", [{ ...start("boxed"), box: true, setup: { sandbox: "live", network: "off", git: "none" } }, message("user", "first"), message("assistant", "one")]);
     const failed = (event: string) => `hook: ${event} hook failed: tachi-no-such-program could not start (not found on PATH)\n`;
     let stderr = "";
@@ -1675,6 +1695,42 @@ setInterval(() => {}, 1000);`,
     const same = await run("same");
     expect(same).toEqual({ code: 0, stdout: "done\n", stderr: `Resumed: first.\n${failed("SessionStart")}` });
   });
+
+  // Release 12a plan, step 26's review (answers.md item 48 (2)): a session a window saved, its prompt without W58,
+  // continued with -p -r under the same setup, gets the launch's prompt (A20), so InstructionsLoaded fires into it
+  // (Q26).
+  // The window is launched for real on the stand-in terminal (windowLater, memory off, as the -p run's is too, so the
+  // memory line differs on neither side), its prompt typed as the window's case below types one, and its reply waited
+  // for on disk. CLAUDE.md is written after it closes, so the window has nothing to ask. The -p run is held as the case
+  // above holds it. 60 s and a 15 s wait, as the window's other cases have.
+  it("with -p -r, fires InstructionsLoaded into a session a window saved under the same setup", { timeout: 60_000 },
+    async () => {
+      const { proj, data, dir } = place();
+      const { url: windowUrl } = await standIn();
+      const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+      const w = windowLater(where(proj, data, windowUrl));
+      await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain(`Tachikoma ${version}`),
+        { timeout: 15_000 });
+      w.write("first");
+      await sleep(200);
+      w.write("\r");
+      const reply = { role: "assistant", parts: [{ type: "text", text: "done" }] };
+      await vi.waitFor(() => expect(savedOne(dir).read.messages.at(-1)).toMatchObject(reply), { timeout: 15_000 });
+      expect(await w.exit()).toBe(0);
+      const { id, read } = savedOne(dir);
+      expect([read.print, read.system.includes(W58)]).toEqual([false, false]);
+      writeFileSync(path.join(proj, "CLAUDE.md"), "Be brief.\n");
+      const failed = (event: string) =>
+        `hook: ${event} hook failed: tachi-no-such-program could not start (not found on PATH)\n`;
+      let stderr = "";
+      const url = await answersWhen(() => stderr.includes(failed("SessionStart")));
+      const missing = [{ hooks: [{ type: "command", command: "tachi-no-such-program", args: [] }] }];
+      const hooks = homeWith(JSON.stringify({ hooks: { InstructionsLoaded: missing, SessionStart: missing } }));
+      const r = await tachiLater("-p", "next", "-r", id, { ...where(proj, data, url), ...hooks },
+        (so: string) => (stderr = so));
+      expect(r).toEqual({ code: 0, stdout: "done\n",
+        stderr: `Resumed: first.\n${failed("InstructionsLoaded")}${failed("SessionStart")}` });
+    });
 
   // Task 6's quality review: a window cannot start without a terminal, so it is refused before a held session is copied.
   // The lock is this test process's own, as above.
@@ -1809,11 +1865,667 @@ setInterval(() => {}, 1000);`,
   // Release 8b plan, Task 12: /hooks among the commands, in the user's words (2026-11-10), after the /tasks part.
   // Release 8c plan, Task 10: /mcp after the /hooks part, in the plan's words.
   // Background commands plan, Task 9: /tasks lists both kinds, in the plan's words.
+  // Release 12a plan, step 8: /budget now sits between the /tasks part and /hooks (W35).
   it("lists /hooks in the help, after /tasks, and /mcp after it", () => {
     expect(tachi("--help").stdout).toContain(
-      "/tasks lists\nsubagents and background commands (/tasks t1 shows one, /tasks stop stops them), /hooks lists\n" +
+      "/tasks lists\nsubagents and background commands (/tasks t1 shows one, /tasks stop stops them), /budget shows\n" +
+        "the limits and what is used (/budget time 45m, /budget requests 100 and /budget cost 3 set one;\n" +
+        "/budget cost off removes it), /hooks lists\n" +
         "the hooks in force, /mcp lists the MCP servers, /memory",
     );
+  });
+
+  // Release 12a plan, step 8: W35 in the "In a session" paragraph, after the /tasks part, word for word as approved.
+  it("lists /budget in the help, after /tasks", () => {
+    const help = tachi("--help").stdout.replace(/\s+/g, " ");
+    expect(help).toContain(`/tasks stop stops them), ${HELP_BUDGET} /hooks lists`);
+  });
+
+  // Release 12a plan, step 8: W34, after the --no-memory line, as approved.
+  it("lists --max-time, --max-requests, --max-cost and --time-counts in the help, after --no-memory", () => {
+    const line = '  --no-memory       run this launch without long-term memory (to keep it off, set "memory": false)';
+    expect(tachi("--help").stdout).toContain(`\n${line}\n${HELP_FLAGS}\n  -p, --print <prompt>`);
+  });
+
+  // Release 12a plan, step 8: a bad limit flag ends the launch with exit 1 and its line (W38).
+  it("stops the launch on a bad --max-time with exit 1 and its line", () => {
+    for (const bad of ["90", "1.5h"]) {
+      const r = tachi("--lead", "ollama:none", "--max-time", bad, "-p", "hi");
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain(`--max-time must be a time such as 90s, 30m, 1h or 1h30m (got "${bad}")`);
+    }
+  });
+
+  // Release 12a plan, step 13: --max-cost alone with a model that has no price taking part ends the launch with W20
+  // naming it and exit 1, before anything is sent: the lead, or an unpriced --worker, --fallback or --judge beside a
+  // priced lead (an ollama: one, $0). The openai: address is one nothing listens at.
+  it("refuses --max-cost alone when the lead, --worker, --fallback or --judge has no price", () => {
+    const env = { OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" };
+    for (const args of [
+      ["--lead", "openai:none"],
+      ["--lead", "ollama:none", "--worker", "openai:none"],
+      ["--lead", "ollama:none", "--fallback", "openai:none"],
+      ["--lead", "ollama:none", "--judge", "openai:none"],
+    ]) {
+      const r = tachi(...args, "--max-cost", "1", "-p", "hi", env);
+      expect([r.code, r.stdout, r.stderr]).toEqual([1, "", `${noPriceAtLaunch("openai:none")}\n`]);
+    }
+  });
+
+  // Release 12a plan, step 20's review (answers.md item 45): the launch hands the window its budget controller and the
+  // judge, as the window launched for real on the stand-in terminal (windowLater) shows: /budget reads the launch's
+  // limits, and with the request limit removed the judge, which has no price, keeps the time limit while the cost limit
+  // would stand alone (W22). The lead is an ollama: one, priced at $0; the openai: address is one nothing listens at, and
+  // nothing is sent. 60 s and a 15 s wait, as the window's other cases have.
+  it("hands the window the launch's budget and judge: /budget shows the limits, and W22 names the judge", { timeout: 60_000 }, async () => {
+    const env = { OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" };
+    const limits = ["--max-time", "1h", "--max-requests", "3", "--max-cost", "2"];
+    const w = windowLater("--lead", "ollama:none", "--judge", "openai:none", ...limits, env);
+    const shown = () => stripVTControlCharacters(w.stdout()).replace(/\s+/g, " ");
+    const WAIT = { timeout: 15_000 };
+    // A line typed, then Enter as a key of its own, 200 ms after, as windowLater's exit() types /exit.
+    const typed = async (line: string) => {
+      w.write(line);
+      await sleep(200);
+      w.write("\r");
+    };
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    await vi.waitFor(() => expect(shown()).toContain(`Tachikoma ${version}`), WAIT);
+    await typed("/budget");
+    await vi.waitFor(() => expect(shown()).toContain("Requests: 0 of 3, 3 left"), WAIT);
+    await typed("/budget requests off");
+    await vi.waitFor(() => expect(shown()).toContain("Request limit removed."), WAIT);
+    await typed("/budget time off");
+    await vi.waitFor(() => expect(shown()).toContain("The time limit was not removed: openai:none has no price"), WAIT);
+    expect(await w.exit()).toBe(0);
+  });
+
+  // Release 12a plan, step 20's re-check (answers.md items 47 (1) and 51): the launch hands the window the budget's stop
+  // while it is under way, so a close waits for it. The window is launched for real on the stand-in terminal, in copy
+  // mode with the stand-in Docker in its "held-kill" form (tests/standin/docker.mjs): a box command `sleep ...` runs until
+  // it is stopped, and the stop's kill in the box is held until the case writes its release file. In never mode the
+  // lead's stand-in starts `sleep 600` in the background, then answers; the time limit runs out while that command works,
+  // and the budget's stop sends the kill. /exit comes while the kill is held, the release HELD ms after: the box is
+  // removed (Docker's `rm -f b0x`) only once the kill was let go, and the window closes with exit 0. A pass does not
+  // hang on HELD; only catching a close that does not wait does: measured 2026-12-10, such a close removed the box 54 ms
+  // after /exit, and with the wait no removal came in 10 s. --max-time 3s leaves the turn room to start the command on a
+  // busy machine (a turn the limit stops first starts none, and the wait for the kill fails): measured, the command
+  // reached the box 102-114 ms after Enter. 60 s and a 15 s wait, as the window's other cases have.
+  it("hands the window the budget's stop under way: a close waits for its kill in the box before removing the box",
+    { timeout: 60_000 }, async () => {
+      const HELD = 2000;
+      const WAIT = { timeout: 15_000 };
+      const { proj, data } = place();
+      const log = path.join(path.dirname(proj), "docker.log");
+      const release = path.join(path.dirname(proj), "release");
+      let asked = 0;
+      const server = http.createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          const args = JSON.stringify({ command: "sleep 600", background: true });
+          const call = { id: "c1", type: "function", function: { name: "shell", arguments: args } };
+          const first = asked++ === 0;
+          const message = first ? { role: "assistant", content: null, tool_calls: [call] } : { role: "assistant", content: "started" };
+          const choice = { index: 0, finish_reason: first ? "tool_calls" : "stop", message };
+          const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+          const reply = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply));
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      onTestFinished(() => {
+        server.close();
+        server.closeAllConnections();
+      });
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+      const env = {
+        cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, TACHI_TEST_STANDIN_DOCKER: "held-kill",
+        TACHI_TEST_STANDIN_LOG: log, TACHI_TEST_STANDIN_RELEASE: release,
+      };
+      const flags = ["--lead", "openai:lead", "--sandbox", "copy", "--mode", "never", "--max-time", "3s", "--no-memory"];
+      const w = screenLater([...flags, env], ["tests/standin/register.mjs"], true);
+      // Each Docker command the launch ran, its arguments joined by spaces.
+      const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => (JSON.parse(l) as string[]).join(" ")) : []);
+      // A line typed, then Enter as a key of its own, 200 ms after, as windowLater's exit() types /exit.
+      const typed = async (line: string) => {
+        w.write(line);
+        await sleep(200);
+        w.write("\r");
+      };
+      const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+      await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain(`Tachikoma ${version}`), WAIT);
+      await typed("start it");
+      await vi.waitFor(() => expect(calls().some((c) => c.startsWith("exec b0x bash -c touch "))).toBe(true), WAIT);
+      await typed("/exit");
+      await sleep(HELD);
+      writeFileSync(release, "");
+      expect(await w.closed()).toBe(0);
+      const done = calls();
+      expect(done).toContain("released");
+      expect(done.indexOf("rm -f b0x")).toBeGreaterThan(done.indexOf("released"));
+    });
+
+  // Release 12a plan, step 25's review and step 20's re-check (answers.md items 46 (2), 47 (2) and 51): the launch tells
+  // the lead's session it is in a window, so a lead on Claude Sonnet 5.5 is told its limits at the turn's start only,
+  // never after a tool's result (A19; items 22 and 23). The window is launched for real on the stand-in terminal, its
+  // lead a stand-in speaking Anthropic's API as claude-sonnet-5-5, with --max-requests 5: its first reply reads
+  // notes.txt, which no mode asks about, and its second answers. The first request's newest message, the typed prompt,
+  // ends with the limits part (W55); the second's, the tool's result, has none. 60 s and a 15 s wait, as the window's
+  // other cases have.
+  it("tells a Sonnet 5.5 lead in the window its limits at the turn's start only, not after a tool's result",
+    { timeout: 60_000 }, async () => {
+      const WAIT = { timeout: 15_000 };
+      const model = "claude-sonnet-5-5";
+      const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+      const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+      const streamed = (block: object, delta: object, stop: string) => [
+        event("message_start", { message: { id: "m", type: "message", role: "assistant", model, content: [], stop_reason: null, usage } }),
+        event("content_block_start", { index: 0, content_block: block }),
+        event("content_block_delta", { index: 0, delta }),
+        event("content_block_stop", { index: 0 }),
+        event("message_delta", { delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 1 } }),
+        event("message_stop", {}),
+      ].join("");
+      const replies = [
+        streamed({ type: "tool_use", id: "c1", name: "read_file", input: {} },
+          { type: "input_json_delta", partial_json: JSON.stringify({ path: "notes.txt" }) }, "tool_use"),
+        streamed({ type: "text", text: "" }, { type: "text_delta", text: "done" }, "end_turn"),
+      ];
+      const sent: { messages: unknown[] }[] = [];
+      const server = http.createServer((req, res) => {
+        let body = "";
+        req.setEncoding("utf8");
+        req.on("data", (d: string) => (body += d));
+        req.on("end", () => {
+          const json = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o));
+          const at = req.url ?? "";
+          if (at.startsWith("/v1/models/")) return json({ type: "model", id: model, max_input_tokens: 50_000 });
+          if (at.startsWith("/v1/messages/count_tokens")) return json({ input_tokens: 10 });
+          sent.push(JSON.parse(body));
+          const next = replies[sent.length - 1];
+          if (!next) return res.writeHead(500).end();
+          res.writeHead(200, { "content-type": "text/event-stream" }).end(next);
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      onTestFinished(() => {
+        server.close();
+        server.closeAllConnections();
+      });
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const { proj, data, dir } = place();
+      writeFileSync(path.join(proj, "notes.txt"), "notes\n");
+      const env = { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url };
+      const w = windowLater("--lead", `anthropic:${model}`, "--max-requests", "5", env);
+      const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+      await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain(`Tachikoma ${version}`), WAIT);
+      w.write("read the notes");
+      await sleep(200);
+      w.write("\r");
+      const reply = { role: "assistant", parts: [{ type: "text", text: "done" }] };
+      await vi.waitFor(() => expect(savedOne(dir).read.messages.at(-1)).toMatchObject(reply), WAIT);
+      expect(await w.exit()).toBe(0);
+      const NOTE = "Tachikoma's note, not the user's words.";
+      const newest = sent.map((s) => JSON.stringify(s.messages.at(-1)));
+      expect(newest).toHaveLength(2);
+      expect([newest[0]!.includes("read the notes"), newest[0]!.includes(NOTE)]).toEqual([true, true]);
+      expect([newest[1]!.includes('"tool_result"'), newest[1]!.includes(NOTE)]).toEqual([true, false]);
+    });
+
+  // The lead in use is the one checked: a resumed session's saved lead, when no --lead is given.
+  it("refuses --max-cost alone when a resumed session's saved lead has no price", () => {
+    const { proj, data, dir } = place();
+    write(dir, "a1", [start("a1"), message("user", "first"), message("assistant", "one")]);
+    const env = { cwd: proj, TACHI_DATA_DIR: data, TACHI_LEAD: "ollama:none", OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" };
+    const r = tachi("--max-cost", "1", "-p", "hi", "-r", "a1", env);
+    expect([r.code, r.stdout, r.stderr]).toEqual([1, "", `${noPriceAtLaunch("openai:lead")}\n`]);
+  });
+
+  // A priced Anthropic lead with --max-cost alone goes ahead: a stand-in speaking Anthropic's API (as the -p -r case
+  // above has, its window and token counts answered too) streams "done", served by the lead's own model.
+  it("with --max-cost alone and a priced Anthropic lead, answers and exits 0", async () => {
+    const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+    const model = "claude-opus-5-5";
+    const streamed = [
+      event("message_start", { message: { id: "m", type: "message", role: "assistant", model, content: [], stop_reason: null, usage } }),
+      event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+      event("content_block_delta", { index: 0, delta: { type: "text_delta", text: "done" } }),
+      event("content_block_stop", { index: 0 }),
+      event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
+      event("message_stop", {}),
+    ].join("");
+    let asked = 0;
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        const json = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o));
+        const at = req.url ?? "";
+        if (at.startsWith("/v1/models/")) return json({ type: "model", id: model, max_input_tokens: 50_000 });
+        if (at.startsWith("/v1/messages/count_tokens")) return json({ input_tokens: 10 });
+        asked++;
+        res.writeHead(200, { "content-type": "text/event-stream" }).end(streamed);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const { proj, data } = place();
+    const env = { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url };
+    const r = await tachiLater("--lead", `anthropic:${model}`, "--max-cost", "1", "-p", "hi", env);
+    expect([r.code, r.stdout, r.stderr, asked]).toEqual([0, "done\n", "", 1]);
+  });
+
+  // An unpriced openai: lead goes ahead when --max-cost comes with --max-requests, through the local OpenAI-format
+  // stand-in above.
+  it("with --max-cost and --max-requests and an unpriced openai: lead, answers and exits 0", async () => {
+    const { url, sent } = await standIn();
+    const { proj, data } = place();
+    const env = { cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url };
+    const r = await tachiLater("--lead", "openai:lead", "--max-cost", "1", "--max-requests", "5", "-p", "hi", env);
+    expect([r.code, r.stdout, r.stderr, sent.length]).toEqual([0, "done\n", "", 1]);
+  });
+
+  // The same with --max-time in place of --max-requests (step 13's review, answers.md item 32).
+  it("with --max-cost and --max-time and an unpriced openai: lead, answers and exits 0", async () => {
+    const { url, sent } = await standIn();
+    const { proj, data } = place();
+    const env = { cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url };
+    const r = await tachiLater("--lead", "openai:lead", "--max-cost", "1", "--max-time", "1h", "-p", "hi", env);
+    expect([r.code, r.stdout, r.stderr, sent.length]).toEqual([0, "done\n", "", 1]);
+  });
+
+  // Release 12a plan, step 18: the launch gives its controller to the lead's session and to the hooks. A stand-in
+  // speaking Anthropic's API, as the case above, whose replies were served by a model Anthropic's own fallback picked
+  // that has no price (A3), so each is a charge not reported, and a run whose only limit is dollars is on the unknown
+  // path after the first. A reply marked `priced` is served by the model asked for, at its list price. Each reply is
+  // streamed in turn; `asked` counts the requests. A `status` answers with that error status and body instead, and
+  // `hold` answers nothing (step 19). `sent` keeps each request's body as it came (step 26).
+  type Streamed = ({ text: string } | { tool: string; input: object }) & { priced?: true };
+  async function unreported(...replies: (Streamed | { status: number; body: object } | { hold: true })[]) {
+    const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+    const streamed = (r: Streamed) => [
+      event("message_start", {
+        message: {
+          id: "m", type: "message", role: "assistant", model: r.priced ? model : "claude-unlisted", content: [], stop_reason: null,
+          usage: r.priced ? usage : { ...usage, iterations: [{ type: "fallback_message" }] },
+        },
+      }),
+      ...("text" in r
+        ? [
+            event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+            event("content_block_delta", { index: 0, delta: { type: "text_delta", text: r.text } }),
+          ]
+        : [
+            event("content_block_start", { index: 0, content_block: { type: "tool_use", id: "c1", name: r.tool, input: {} } }),
+            event("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(r.input) } }),
+          ]),
+      event("content_block_stop", { index: 0 }),
+      event("message_delta", { delta: { stop_reason: "text" in r ? "end_turn" : "tool_use", stop_sequence: null }, usage: { output_tokens: 1 } }),
+      event("message_stop", {}),
+    ].join("");
+    const model = "claude-opus-5-5";
+    let asked = 0;
+    const sent: { system: string; tools: { name: string; description: string }[] }[] = [];
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        const json = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o));
+        const at = req.url ?? "";
+        if (at.startsWith("/v1/models/")) return json({ type: "model", id: model, max_input_tokens: 50_000 });
+        if (at.startsWith("/v1/messages/count_tokens")) return json({ input_tokens: 10 });
+        sent.push(JSON.parse(body));
+        const next = replies[asked++];
+        if (!next) return res.writeHead(500).end();
+        if ("hold" in next) return;
+        if ("status" in next) return void res.writeHead(next.status, { "content-type": "application/json" }).end(JSON.stringify(next.body));
+        res.writeHead(200, { "content-type": "text/event-stream" }).end(streamed(next));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const { proj, data, dir } = place();
+    const env = { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url };
+    return { proj, dir, asked: () => asked, sent, env, lead: `anthropic:${model}` };
+  }
+
+  // Release 12a plan, step 26: a -p run's lead is told the run is unattended, W58 straight after the refusal rule's
+  // line in its system prompt, and when its background commands stop, W59 at the end of the shell tool's description.
+  it("with -p, tells the lead the run is unattended and when its background commands stop (W58, W59)", async () => {
+    const s = await unreported({ text: "done", priced: true });
+    const r = await tachiLater("--lead", s.lead, "-p", "hi", s.env);
+    expect([r.code, r.stdout, s.sent.length]).toEqual([0, "done\n", 1]);
+    const { system, tools } = s.sent[0]!;
+    expect(system).toContain(`\n${REFUSAL_RULE}\n${W58}\n`);
+    expect(system.split(W58)).toHaveLength(2);
+    const shell = tools.find((t) => t.name === "shell")!;
+    expect(shell.description).toMatch(new RegExp(`^Run a command with ${shellFor().name} in the project root `));
+    expect(shell.description.endsWith(`. ${W59}`)).toBe(true);
+  });
+
+  it("gives the lead's session the controller: with --max-cost alone, a tool call after an unreported charge is not run", async () => {
+    const s = await unreported({ tool: "write_file", input: { path: "made.txt", content: "x" } }, { text: "done" });
+    await tachiLater("--lead", s.lead, "--mode", "project", "--max-cost", "1", "-p", "hi", s.env);
+    expect([existsSync(path.join(s.proj, "made.txt")), s.asked()]).toEqual([false, 1]);
+  });
+
+  it("gives the hooks the controller: with --max-cost alone, a Stop hook after an unreported charge is not run", async () => {
+    const s = await unreported({ text: "done" });
+    const ran = path.join(path.dirname(s.proj), "stop.ran");
+    const hooks = { Stop: [{ hooks: [{ type: "command", command: process.execPath, args: ["-e", `require("fs").writeFileSync(${JSON.stringify(ran)}, "ran")`] }] }] };
+    const r = await tachiLater("--lead", s.lead, "--max-cost", "1", "-p", "hi", { ...s.env, ...homeWith(JSON.stringify({ hooks })) });
+    expect([r.stdout, existsSync(ran), s.asked()]).toEqual(["done\n", false, 1]);
+  });
+
+  // Step 18's review: Tasks have the controller and the launch registers its stopper. In auto, the judge (the lead's model)
+  // allows the command; after the lead's answer -p waits for the background command, a Node program that starts a Node
+  // child that only sleeps, both writing their process ids. Only that command works then, so the time counts only if
+  // Tasks report it, and only the stopper ends it: both processes gone, and its ending recorded in the saved session,
+  // which -p's own close of a command never writes (choice 29). 1s is the smallest --max-time (parseTime); each wait is
+  // the 500 by 20 ms of the async-hook test above.
+  it("gives Tasks the controller and registers the stopper: when --max-time runs out, a background command's process " +
+    "tree is killed and its ending recorded", async () => {
+    const allow = { text: '{"allow": true}', priced: true } as const;
+    const s = await unreported({ tool: "shell", input: { command: "node parent.js", background: true }, priced: true }, allow, { text: "started", priced: true });
+    writeFileSync(path.join(s.proj, "parent.js"), [
+      `const child = require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });`,
+      `require("fs").writeFileSync("pids", process.pid + " " + child.pid);`,
+      `setTimeout(() => {}, 60000);`,
+    ].join("\n"));
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const pause = () => new Promise((r) => setTimeout(r, 20));
+    const running = tachiLater("--lead", s.lead, "--mode", "auto", "--max-time", "1s", "-p", "hi", s.env);
+    const pidFile = path.join(s.proj, "pids");
+    for (let i = 0; !existsSync(pidFile) || readFileSync(pidFile, "utf8").split(" ").length < 2; i++) {
+      if (i === 500) throw new Error("the command never started its child");
+      await pause();
+    }
+    const pids = readFileSync(pidFile, "utf8").split(" ").map(Number);
+    onTestFinished(async () => {
+      for (const pid of pids) if (alive(pid)) process.kill(pid);
+      for (let i = 0; pids.some(alive) && i < 500; i++) await pause();
+    });
+    await running;
+    for (let i = 0; pids.some(alive) && i < 500; i++) await pause();
+    expect(pids.map(alive)).toEqual([false, false]);
+    const [file] = readdirSync(s.dir).filter((n) => n.endsWith(".jsonl"));
+    const lines = readFileSync(path.join(s.dir, file!), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines.filter((l) => l.t === "command-ended")).toEqual([expect.objectContaining({ id: "t1", state: "stopped" })]);
+  });
+
+  // Step 18's review: the skill tool's commands have the controller. In auto, the judge (the lead's model) decides the
+  // skill's command, and its answer is a charge not reported, so with --max-cost alone the command may not start.
+  it("gives a skill's commands the controller: with --max-cost alone, a command after an unreported charge does not start", async () => {
+    const s = await unreported({ tool: "skill", input: { skill: "look", args: "here" }, priced: true }, { text: '{"allow": true}' });
+    writeFileSync(path.join(s.proj, "mark.js"), `require("fs").writeFileSync("marked", "")`);
+    const home = homeWith("{}");
+    const skills = path.join(home.HOME, ".tachikoma", "skills", "look");
+    mkdirSync(skills, { recursive: true });
+    writeFileSync(path.join(skills, "SKILL.md"), "---\nname: look\ndescription: Looks\n---\nLook $ARGUMENTS: !`node mark.js`\n");
+    await tachiLater("--lead", s.lead, "--mode", "auto", "--max-cost", "1", "-p", "hi", { ...s.env, ...home });
+    expect([existsSync(path.join(s.proj, "marked")), s.asked()]).toEqual([false, 2]);
+  });
+
+  // Release 12a plan, step 21's review (answers.md item 49): the launch hands the skill tool's `models` the
+  // dollar-limit check, as the window launched for real on the stand-in terminal (windowLater) shows. With --max-cost
+  // alone and a priced lead (the stand-in above), a typed skill whose `model` line names a model with no price stays on
+  // the lead with W25; the check comes before that model is made, and the turn's one request reaches the lead's
+  // stand-in. The openai: address is one nothing listens at, so nothing is sent anywhere else. 60 s and a 15 s wait, as
+  // the window's other cases have.
+  it("hands a typed skill's model the launch's dollar-limit check: with --max-cost alone, W25 and the turn on the " +
+    "lead", { timeout: 60_000 }, async () => {
+    const s = await unreported({ text: "looked", priced: true });
+    const home = homeWith("{}");
+    const skills = path.join(home.HOME, ".tachikoma", "skills", "look");
+    mkdirSync(skills, { recursive: true });
+    const text = "---\nname: look\ndescription: Looks\nmodel: openai:gpt-5.5\n---\nLook $ARGUMENTS\n";
+    writeFileSync(path.join(skills, "SKILL.md"), text);
+    const env = { ...s.env, ...home, OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" };
+    const w = windowLater("--lead", s.lead, "--max-cost", "1", env);
+    // Run together, as the window wraps a long line.
+    const said = () => stripVTControlCharacters(w.stdout()).replace(/\s+/g, "");
+    const WAIT = { timeout: 15_000 };
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    await vi.waitFor(() => expect(said()).toContain(`Tachikoma${version}`), WAIT);
+    // The line typed, then Enter as a key of its own, 200 ms after, as windowLater's exit() types /exit.
+    w.write("/look here");
+    await sleep(200);
+    w.write("\r");
+    const W25 = "/look stays on the lead: openai:gpt-5.5 has no price, so the cost limit needs a time or request " +
+      "limit as well.";
+    await vi.waitFor(() => expect(said()).toContain(W25.replace(/\s+/g, "")), WAIT);
+    await vi.waitFor(() => expect(said()).toContain("looked"), WAIT);
+    expect(s.asked()).toBe(1);
+    expect(await w.exit()).toBe(0);
+  });
+
+  // Release 12a plan, step 19: -p and the limits. The limit's line (W5 to W8) on stderr once, the totals (W9) at the
+  // run's end, exit code 3 when a limit stopped the run before it finished (A7), the `limit` event with --json (3.10).
+  const totals = (...lines: string[]) => `${lines.join("\n")}\n`;
+  // A reply that calls a tool, so the turn needs a second request.
+  const reads = { tool: "read_file", input: { path: "notes.txt" }, priced: true } as const;
+  const REQUESTS_OUT = totals(
+    "The request limit ran out: 1 of 1 requests.",
+    "Time: <1m, no limit (working time)",
+    "Requests: 1 of 1, 0 left",
+    "Cost: $0.00 confirmed, no limit",
+  );
+
+  it("with -p and a request limit, exits 0 when its one allowed request answers", async () => {
+    const s = await unreported({ text: "done", priced: true });
+    const r = await tachiLater("--lead", s.lead, "--max-requests", "1", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([0, "done\n", "", 1]);
+  });
+
+  it("with -p, exits 3 when the request limit refuses the request a tool call's result needs, saying the limit's line " +
+    "and the totals", async () => {
+    const s = await unreported(reads, { text: "never sent", priced: true });
+    writeFileSync(path.join(s.proj, "notes.txt"), "notes\n");
+    const r = await tachiLater("--lead", s.lead, "--max-requests", "1", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([3, "", REQUESTS_OUT, 1]);
+  });
+
+  it("with -p --json, prints the limit event when the request limit stops the run, the line and the totals still on " +
+    "stderr", async () => {
+    const s = await unreported(reads, { text: "never sent", priced: true });
+    writeFileSync(path.join(s.proj, "notes.txt"), "notes\n");
+    const r = await tachiLater("--lead", s.lead, "--max-requests", "1", "-p", "hi", "--json", s.env);
+    const events = r.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    expect(events.filter((e) => e.event === "limit")).toEqual([{ event: "limit", data: { limit: "requests", used: 1, max: 1 } }]);
+    expect([r.code, r.stderr, s.asked()]).toEqual([3, REQUESTS_OUT, 1]);
+  });
+
+  // The model's limits note (W55, W56) is the model's alone: the stand-in is sent it with the prompt and after the tool's
+  // result, and no line --json prints carries it, while the user messages it was part of are still printed (the
+  // review of 4584169, finding 1; answers.md item 64).
+  it("with -p --json and a limit, sends the model its limits note but prints none of it", async () => {
+    const s = await unreported(reads, { text: "done", priced: true });
+    writeFileSync(path.join(s.proj, "notes.txt"), "notes\n");
+    const r = await tachiLater("--lead", s.lead, "--max-requests", "5", "-p", "hi", "--json", s.env);
+    expect([r.code, r.stderr, s.asked()]).toEqual([0, "", 2]);
+    const W55 = "Tachikoma's note, not the user's words.";
+    const W56 = "Tachikoma stops the work itself";
+    const sent = s.sent as unknown as { messages: { role: string; content: { type: string; text?: string }[] }[] }[];
+    for (const body of sent) {
+      const last = body.messages.at(-1)!;
+      expect([last.role, last.content.at(-1)?.text?.startsWith(W55)]).toEqual(["user", true]);
+    }
+    // The prompt's message, sent again with the second request after it was printed, still holds its note.
+    expect(sent[1]!.messages[0]!.content.at(-1)?.text?.startsWith(W55)).toBe(true);
+    const lines = r.stdout.split("\n").filter(Boolean);
+    expect(lines.filter((l) => l.includes(W55) || l.includes(W56))).toEqual([]);
+    const users = lines.map((l) => JSON.parse(l)).filter((e) => e.event === "message" && e.data.role === "user");
+    expect(users.map((e) => e.data.parts.at(0).type)).toEqual(["text", "tool_result"]);
+  });
+
+  it("with -p, exits 3 naming time when the time limit runs out while the stand-in holds the reply", async () => {
+    const s = await unreported({ hold: true });
+    const r = await tachiLater("--lead", s.lead, "--max-time", "1s", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([
+      3, "", totals(
+        "The time limit ran out: 1s of 1s (working time).",
+        "Time: 1s of 1s, 0s left (working time)",
+        "Requests: 1, no limit",
+        "Cost: $0.00 confirmed, no limit, and 1 request whose charge was not reported",
+      ), 1,
+    ]);
+  });
+
+  // A retryable error (a 500, not on any free list: the checks file lists none) is a charge not reported.
+  const failing = { status: 500, body: { type: "error", error: { type: "api_error", message: "the stand-in failed" } } };
+
+  it("with -p and a cost limit alone, makes no second request after a retryable error and exits 3 with the limit's " +
+    "line for the unreported charge", async () => {
+    const s = await unreported(failing, { text: "never sent", priced: true });
+    const r = await tachiLater("--lead", s.lead, "--max-cost", "1", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([
+      3, "", totals(
+        "A request's charge was not reported, so the cost limit cannot be counted on alone: $0.00 of $1.00 confirmed, " +
+          "1 request unknown. Run again with --max-time or --max-requests as well.",
+        "Time: <1m, no limit (working time)",
+        "Requests: 1, no limit",
+        "Cost: $0.00 confirmed of $1.00, $1.00 left, and 1 request whose charge was not reported",
+      ), 1,
+    ]);
+  });
+
+  it("with -p and a cost limit and a request limit, retries after a retryable error and answers, exit 0", async () => {
+    const s = await unreported(failing, { text: "done", priced: true });
+    const r = await tachiLater("--lead", s.lead, "--max-cost", "1", "--max-requests", "5", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([0, "done\n", "", 2]);
+  });
+
+  it("with -p and a cost limit alone, a final error fails the run with exit 1 and the provider's line, no limit line", async () => {
+    const refused = { status: 400, body: { type: "error", error: { type: "invalid_request_error", message: "the stand-in refused" } } };
+    const s = await unreported(refused);
+    const r = await tachiLater("--lead", s.lead, "--max-cost", "1", "-p", "hi", s.env);
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([1, "", `provider: 400 ${JSON.stringify(refused.body)}\n`, 1]);
+  });
+
+  // An async SessionStart hook, as in "kills an async hook still running once the run is done" above: it writes its
+  // process id, then ends by itself, writing `ended` first, once the test writes `go`.
+  function asyncHook(top: string) {
+    const [pidFile, go, ended, script] = ["pid", "go", "ended", "hook.cjs"].map((n) => path.join(top, n)) as [string, string, string, string];
+    writeFileSync(script, [
+      `const fs = require("fs");`,
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+      `const t = setInterval(() => {`,
+      `  if (!fs.existsSync(${JSON.stringify(go)})) return;`,
+      `  clearInterval(t);`,
+      `  fs.writeFileSync(${JSON.stringify(ended)}, "ended");`,
+      `}, 20);`,
+    ].join("\n"));
+    const alive = () => {
+      try {
+        process.kill(Number(readFileSync(pidFile, "utf8")), 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    onTestFinished(async () => {
+      if (existsSync(pidFile) && alive()) process.kill(Number(readFileSync(pidFile, "utf8")));
+      for (let i = 0; existsSync(pidFile) && alive() && i < 500; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const hooks = { SessionStart: [{ hooks: [{ type: "command", command: process.execPath, args: [script], async: true }] }] };
+    return { home: homeWith(JSON.stringify({ hooks })), pidFile, go, ended, alive };
+  }
+
+  it("with -p, waits at the request limit for an async hook still running to end by itself, and exits 3 only after it", async () => {
+    const s = await unreported(reads, { text: "never sent", priced: true });
+    writeFileSync(path.join(s.proj, "notes.txt"), "notes\n");
+    const h = asyncHook(path.dirname(s.proj));
+    let said = false;
+    let closed = false;
+    const running = tachiLater("--lead", s.lead, "--max-requests", "1", "-p", "hi", { ...s.env, ...h.home }, (err: string) => {
+      said ||= err.startsWith("The request limit ran out: 1 of 1 requests.\n");
+    }).then((r) => ((closed = true), r));
+    await vi.waitFor(() => expect(said && existsSync(h.pidFile)).toBe(true), { timeout: 10_000, interval: 20 });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect([closed, existsSync(h.ended), h.alive()]).toEqual([false, false, true]);
+    writeFileSync(h.go, "");
+    const r = await running;
+    expect([r.code, r.stdout, r.stderr, s.asked(), existsSync(h.ended)]).toEqual([3, "", REQUESTS_OUT, 1, true]);
+  });
+
+  // In auto, the judge (the lead's model, a request too) allows a background command that ends by itself once the test
+  // writes `go`, after the run's answer used the last request: its ending gets no turn, the run says the limit's line
+  // then, and exits 3, the command not stopped.
+  it("with -p, starts no turn for a background command's ending once the request limit is used up, and exits 3", async () => {
+    const s = await unreported(
+      { tool: "shell", input: { command: "node wait.js", background: true }, priced: true },
+      { text: '{"allow": true}', priced: true },
+      { text: "started", priced: true },
+      { text: "never sent", priced: true },
+    );
+    writeFileSync(path.join(s.proj, "wait.js"), [
+      `const fs = require("fs");`,
+      `const t = setInterval(() => {`,
+      `  if (!fs.existsSync("go")) return;`,
+      `  clearInterval(t);`,
+      `  fs.writeFileSync("ended", "");`,
+      `}, 20);`,
+    ].join("\n"));
+    onTestFinished(() => void (existsSync(s.proj) && writeFileSync(path.join(s.proj, "go"), ""))); // a failed case's command ends too
+    const running = tachiLater("--lead", s.lead, "--mode", "auto", "--max-requests", "3", "-p", "hi", s.env);
+    await vi.waitFor(() => expect(s.asked()).toBe(3), { timeout: 10_000, interval: 20 });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    writeFileSync(path.join(s.proj, "go"), "");
+    const r = await running;
+    expect([r.code, r.stdout, r.stderr, s.asked(), existsSync(path.join(s.proj, "ended"))]).toEqual([
+      3, "started\n", totals(
+        "The request limit ran out: 3 of 3 requests.",
+        "Time: <1m, no limit (working time)",
+        "Requests: 3 of 3, 0 left",
+        "Cost: $0.00 confirmed, no limit",
+      ), 3, true,
+    ]);
+  });
+
+  // Review fixes (answers.md item 42 (c)): a hard stop carried out by a quiet ask reports no hit, so no line is said (item
+  // 40), and the run still exits 3. A module given to the run with --import moves its clock on two hours once the tool
+  // has written `flag`; the PostToolUse hook's ask after the call, a quiet one, is the first to read the clock then.
+  it("with -p, exits 3 with no limit line when a quiet ask carried out the hard stop", async () => {
+    const s = await unreported({ tool: "write_file", input: { path: "flag", content: "x" }, priced: true }, { text: "never sent", priced: true });
+    const hooks = { PostToolUse: [{ hooks: [{ type: "command", command: process.execPath, args: ["-e", ""] }] }] };
+    const later = `import { existsSync } from "node:fs"; const real = Date.now; Date.now = () => real() + (existsSync("flag") ? 7200000 : 0);`;
+    const env = { ...s.env, ...homeWith(JSON.stringify({ hooks })) };
+    const { argv, options } = launch(["--lead", s.lead, "--mode", "project", "--max-time", "1h", "-p", "hi", env]);
+    argv.splice(0, 0, "--import", `data:text/javascript,${encodeURIComponent(later)}`);
+    const child = spawn(process.execPath, argv, options);
+    stopAtEnd(child);
+    let [stdout, stderr] = ["", ""];
+    child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+    child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+    child.stdin.end();
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    expect([code, stdout, stderr, s.asked(), existsSync(path.join(s.proj, "flag"))]).toEqual([3, "", "", 1, true]);
+  });
+
+  it("with -p and a request limit, still kills an async hook still running once the run is done", async () => {
+    const s = await unreported({ text: "done", priced: true });
+    const h = asyncHook(path.dirname(s.proj));
+    const r = await tachiLater("--lead", s.lead, "--max-requests", "5", "-p", "hi", { ...s.env, ...h.home });
+    expect([r.code, r.stdout, r.stderr, s.asked()]).toEqual([0, "done\n", "", 1]);
+    for (let i = 0; h.alive() && i < 500; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect([h.alive(), existsSync(h.ended)]).toEqual([false, false]);
   });
 
   // Release 9 plan, step 21 (the user's choice Q2 (c)): /rewind after /autocompact, as in the / menu, before /tasks.
@@ -2080,6 +2792,54 @@ describe("tachi's MCP servers", { timeout: 60_000 }, () => {
     expect(search.function.description).not.toContain("mcp__new__");
     expect(readLog(yes.log).filter((m) => m.method === "tools/call").map((m) => m.params)).toEqual([{ name: "echo", arguments: { text: "bye" } }]);
     expect(readLog(unanswered.log)).toEqual([]);
+    expect(alive(yes.pid())).toBe(false);
+  });
+
+  // Release 12a plan, step 19's review fixes (answers.md item 42 (d)): at the request limit, an async mcp_tool hook still
+  // running is waited for before the servers stop, so its call reaches its server and is answered. The hook calls the
+  // fake's wait tool, answered once `gate` exists; the lead's first reply reads a file, so the turn needs a second
+  // request, which --max-requests 1 refuses.
+  it("with -p, at the request limit, lets an async mcp_tool hook still running reach its server before the servers stop", async () => {
+    const p = await project();
+    const gate = path.join(path.dirname(p.proj), "gate");
+    const yes = await p.fake({ gate });
+    p.mcpJson({ yes: yes.entry });
+    p.answers().set("yes", p.written("yes"), true);
+    writeFileSync(path.join(p.proj, "notes.txt"), "notes\n");
+    const lead = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        const fn = { name: "read_file", arguments: JSON.stringify({ path: "notes.txt" }) };
+        const message = { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: fn }] };
+        const choice = { index: 0, finish_reason: "tool_calls", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const body = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+      });
+    });
+    await new Promise<void>((resolve) => lead.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      lead.close();
+      lead.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(lead.address() as AddressInfo).port}/v1`;
+    const hooks = { UserPromptSubmit: [{ hooks: [{ type: "mcp_tool", server: "yes", tool: "wait", input: {}, async: true }] }] };
+    const W6 = "The request limit ran out: 1 of 1 requests.\n";
+    let [said, closed] = [false, false];
+    const env = { ...p.env, OPENAI_BASE_URL: url, ...homeWith(JSON.stringify({ hooks })) };
+    const running = tachiLater("--lead", "openai:lead", "--max-requests", "1", "-p", "hi", env, (err: string) => {
+      said ||= err.startsWith(W6);
+    }).then((r) => ((closed = true), r));
+    await vi.waitFor(() => expect(said && readLog(yes.log).some((m) => m.method === "tools/call")).toBe(true), WAIT);
+    await sleep(500);
+    expect(closed).toBe(false);
+    writeFileSync(gate, "");
+    const r = await running;
+    expect(r).toEqual({
+      code: 3, stdout: "", stderr: `${W6}Time: <1m, no limit (working time)\nRequests: 1 of 1, 0 left\n` +
+        "Cost: $0.00 confirmed, no limit, and 1 request whose charge was not reported\n",
+    });
+    expect(JSON.stringify(readLog(yes.log).filter((m) => m.sent))).toContain('"text":"waited"');
     expect(alive(yes.pid())).toBe(false);
   });
 
@@ -2620,11 +3380,15 @@ describe("dropOnExit", () => {
 describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000 }, () => {
   // `change`: the lead's stand-in writes a file into the copy's work/ before it answers, as the box would.
   // `more`: the run's own variables besides, such as a pretend home folder's. `flags`: the run's own flags besides.
+  // `later`: the run's clock moves on two hours once the lead's stand-in has made its change, before it answers (a
+  // module given to the run with --import, as step 19's quiet-stop test has it), so the reply's charge is the first ask
+  // to read the clock then, however fast the machine.
   async function copyRun(
     standin: "ok" | "start-fails" | "stuck" | "sites-leak",
     change = false,
     more: Record<string, string> = {},
     flags: string[] = [],
+    later = false,
   ) {
     const top = realpathSync.native(tempDir("tachi-cli-e2e-"));
     const proj = path.join(top, "proj");
@@ -2646,6 +3410,7 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
       req.on("end", () => {
         sent.push(JSON.parse(asked));
         if (change) for (const session of readdirSync(path.join(data, "copies"))) writeFileSync(path.join(data, "copies", session, "work", "new.txt"), "made-up\n");
+        if (later) writeFileSync(path.join(top, "later"), "");
         const message = { role: "assistant", content: "done" };
         const body = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [{ index: 0, finish_reason: "stop", message }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } };
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -2663,6 +3428,12 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     const copyFlags = ["--lead", "openai:lead", "--sandbox", "copy", "--no-memory", ...flags];
     const { argv, options } = launch([...copyFlags, "-p", "hi", env]);
     argv.splice(0, 0, "--import", pathToFileURL(path.resolve("tests/standin/register.mjs")).href); // before the program
+    if (later) {
+      const moved = JSON.stringify(path.join(top, "later"));
+      const clock = `import { existsSync } from "node:fs"; const real = Date.now; let on = false; ` +
+        `Date.now = () => real() + ((on ||= existsSync(${moved})) ? 7200000 : 0);`;
+      argv.splice(0, 0, "--import", `data:text/javascript,${encodeURIComponent(clock)}`);
+    }
     const child = spawn(process.execPath, argv, options);
     stopAtEnd(child);
     let stdout = "";
@@ -2696,6 +3467,20 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     expect(tachi("review", { TACHI_DATA_DIR: path.dirname(r.copies) }).stdout).toContain(`  ${session}  ${r.proj}  `);
   });
 
+  // Release 12a plan, step 26: the same as a run on the host is told (W58, W59), in the box, whose shell tool is
+  // bash's.
+  it("with -p, tells the lead in the box the run is unattended and when its background commands stop (W58, W59)",
+    async () => {
+      const r = await copyRun("ok");
+      expect(r.code).toBe(0);
+      const system = r.sent[0]!.messages.find((m) => m.role === "system")!.content;
+      expect(system).toContain(`\n${REFUSAL_RULE}\n${W58}\n`);
+      expect(system.split(W58)).toHaveLength(2);
+      const shell = r.sent[0]!.tools.find((t) => t.function.name === "shell")!.function;
+      expect(shell.description).toMatch(/^Run a command with bash in the project root /);
+      expect(shell.description.endsWith(`. ${W59}`)).toBe(true);
+    });
+
   // Cleanup plan, step 14d: the start runs this run's build, and the build's Docker module is the stand-in, which takes
   // the module's other exports from that same build.
   it("runs the build, with the stand-in in place of the build's Docker", async () => {
@@ -2716,6 +3501,21 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     expect(lines.slice(-2)).toEqual(["Removing the copy (1 file)...", "Nothing changed in the copy, so it was removed."]);
     expect(readdirSync(r.copies)).toEqual([]);
     expect(readdirSync(r.proj)).toEqual(["notes.txt"]);
+  });
+
+  // Release 12a plan, step 24: a limit's stop keeps the copy. In never mode, the lead's stand-in changes a file in the
+  // copy, then the run's clock moves on two hours (`later`), so the reply's charge runs the hour's time limit out: the
+  // run exits 3, names the copy kept for review (before the totals, which come last), and the changed file is still in
+  // the copy. The used time is shown to the minute, so it reads 2h while the run's own working time is under a minute.
+  it("with -p in never mode, at a limit's stop exits 3, names the copy kept for review and keeps the file changed in " +
+    "it", async () => {
+    const r = await copyRun("ok", true, {}, ["--mode", "never", "--max-time", "1h"], true);
+    expect(r.code).toBe(3);
+    const lines = r.stderr.trimEnd().split("\n");
+    const [session] = readdirSync(r.copies);
+    expect(lines).toContain("The time limit ran out: 2h of 1h (working time).");
+    expect(lines).toContain(`Changes kept for review: tachi review ${session}`);
+    expect(readFileSync(path.join(r.copies, session!, "work", "new.txt"), "utf8")).toBe("made-up\n");
   });
 
   // As leave() says it in the interface (queue.ts): a box Docker still lists keeps the copy, which is not looked at.
@@ -3193,10 +3993,12 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
       }, 1_000);
     }, 50);
     onTestFinished(() => clearInterval(poll));
+    // The typed prompt, not the newest user entry: with a limit set, the model's limits after tool results come as a
+    // user entry of their own (release 12a plan, step 25), so the results are counted after the prompt.
     const reply = (asked: { messages: { role: string; content: unknown }[] }, res: http.ServerResponse) => {
-      const at = asked.messages.findLastIndex((m) => m.role === "user");
+      const at = asked.messages.findLastIndex((m) => m.role === "user" && JSON.stringify(m.content ?? "").includes("FUMBLE"));
       const results = asked.messages.slice(at + 1).filter((m) => m.role === "tool").length;
-      const fumble = JSON.stringify(asked.messages[at]?.content ?? "").includes("FUMBLE");
+      const fumble = at >= 0;
       if (fumble && results === 0) answer(res, call("c1", "missing.txt"));
       else if (fumble && results === 1) answer(res, call("c2", "notes.txt"));
       else answer(res, { content: "done" });
@@ -3541,6 +4343,53 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
     expect(await p.closed).toBe(128 + constants.signals.SIGINT);
     c.releaseLessons();
     expect(c.added("lessons")).toEqual([]);
+  });
+
+  // Release 12a plan, step 19 (A8, A10): the lesson question a limit refuses is skipped with W26, as notes go in each
+  // mode, and is no limit hit: the run, which finished on its last allowed request, exits 0.
+  const LESSON_SKIPPED = "Skipped the lesson question: the request limit ran out.";
+  it("with -p, skips the lesson question the request limit refuses with a note on stderr, exit code unchanged", async () => {
+    const c = await memoryCase({ ready: true, upFirst: "connected" });
+    const p = c.run(false, "-p", "please FUMBLE", "--max-requests", "3");
+    expect(await p.closed).toBe(0);
+    expect([p.stdout(), p.stderr(), c.sent.length, c.lessonAsks()]).toEqual(["done\n", `note: ${LESSON_SKIPPED}\n`, 3, 0]);
+  });
+
+  it("with -p --json, skips the lesson question the request limit refuses with a note event on stdout alone", async () => {
+    const c = await memoryCase({ ready: true, upFirst: "connected" });
+    const p = c.run(false, "-p", "please FUMBLE", "--max-requests", "3", "--json");
+    expect(await p.closed).toBe(0);
+    const events = p.stdout().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    expect(events.filter((e) => e.event === "note" || e.event === "limit")).toEqual([{ event: "note", data: LESSON_SKIPPED }]);
+    expect([p.stderr(), c.sent.length, c.lessonAsks()]).toEqual(["", 3, 0]);
+  });
+
+  // A Ctrl-C while a run the request limit stopped waits for an async hook to end by itself (memory's stand-in sends the
+  // signal once the file is made): the hook is stopped, and the run is a stopped one, 130 (A7).
+  it("with -p, ends the wait at the request limit for an async hook at Ctrl-C, killing it, exit 130", async () => {
+    const sigint = path.join(tmpdir(), `tachi-cli-limit-sigint-${process.pid}-${Date.now()}`);
+    onTestFinished(() => rmSync(sigint, { force: true }));
+    const top = realpathSync.native(tempDir("tachi-cli-limit-hook-"));
+    const [pidFile, script] = [path.join(top, "pid"), path.join(top, "hook.cjs")];
+    writeFileSync(script, `require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`);
+    const hooks = { SessionStart: [{ hooks: [{ type: "command", command: process.execPath, args: [script], async: true }] }] };
+    const c = await memoryCase({ settings: { hooks }, memory: { signal: { file: sigint, name: "SIGINT" } } });
+    const p = c.run(false, "-p", "please FUMBLE", "--max-requests", "1");
+    const pid = () => Number(readFileSync(pidFile, "utf8"));
+    onTestFinished(async () => {
+      if (existsSync(pidFile) && alive(pid())) process.kill(pid());
+      for (let i = 0; existsSync(pidFile) && alive(pid()) && i < 500; i++) await sleep(20);
+    });
+    await vi.waitFor(() => expect(p.stderr().startsWith("The request limit ran out: 1 of 1 requests.\n") && existsSync(pidFile)).toBe(true), WAIT);
+    await sleep(500);
+    expect([p.child.exitCode, alive(pid())]).toEqual([null, true]);
+    writeFileSync(sigint, "");
+    expect(await p.closed).toBe(128 + constants.signals.SIGINT);
+    for (let i = 0; alive(pid()) && i < 500; i++) await sleep(20);
+    expect([p.stdout(), p.stderr(), c.sent.length, alive(pid())]).toEqual([
+      "", "The request limit ran out: 1 of 1 requests.\nTime: <1m, no limit (working time)\nRequests: 1 of 1, 0 left\n" +
+        "Cost: $0.00 confirmed, no limit, and 1 request whose charge was not reported\n", 1, false,
+    ]);
   });
 
   it("leaves the window without waiting for a lesson request, storing none", async () => {

@@ -6,9 +6,11 @@ import sharp from "sharp";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { z } from "zod";
 import type { ChatGPTAuth } from "../../src/auth/access.js";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
+import { limitsText } from "../../src/core/budgetText.js";
 import { Session } from "../../src/core/session.js";
 import { readTranscript, Transcript } from "../../src/core/transcript.js";
-import { type Message, type Picture, type Prepared, ProviderError, type ToolSpec, type Turn } from "../../src/core/types.js";
+import { type CompletionRequest, type Message, type Picture, type Prepared, type Provider, ProviderError, sentAll, type ToolSpec, type Turn } from "../../src/core/types.js";
 import { ChatGPTProvider, fromStream, toolsFor, toResponses, USAGE_LIMIT } from "../../src/providers/chatgpt.js";
 import { defineTool } from "../../src/tools/tool.js";
 import { Bus, callTool, collectErrors, FakeProvider, reply, tempContext, tempDir, twoFrameGif } from "../helpers.js";
@@ -500,6 +502,67 @@ describe("ChatGPTProvider", () => {
   });
 });
 
+// Release 12a plan, step 12: with a budget, the request complete() sends goes through the request meter
+// (src/providers/metered.ts) and takes one request; a ChatGPT-plan request adds no dollars and no unknown charge, whatever
+// its outcome (A1). The model-list lookup is not counted. Every request goes to the local stand-in above.
+describe("ChatGPTProvider with a budget", () => {
+  const none = { requests: { used: 1 }, unknown: 0, cost: { used: 0 } };
+
+  it("counts one request for each complete(), and none for the model-list lookup", async () => {
+    const api = await fakeApi((_, res) => sse(res, [done(text), completed]));
+    const budget = new Budget({ limits: { requests: 3 } });
+    const provider = new ChatGPTProvider("gpt-6.1-sol", auth, api.base, budget);
+    await provider.complete(request);
+    expect(api.lists()).toBe(1);
+    expect(budget.snapshot()).toMatchObject(none);
+    await provider.complete(request);
+    expect(api.seen).toHaveLength(2);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 2 }, unknown: 0, cost: { used: 0 } });
+  });
+
+  it("is refused with nothing sent when no request is left", async () => {
+    const api = await fakeApi((_, res) => sse(res, [done(text), completed]));
+    const budget = new Budget({ limits: { requests: 1 } });
+    const provider = new ChatGPTProvider("gpt-6.1-sol", auth, api.base, budget);
+    await provider.complete(request);
+    const err = await provider.complete(request).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BudgetRefusal);
+    expect(err).toMatchObject({ reason: "requests", refused: "request" });
+    expect(api.seen).toHaveLength(1);
+    expect(budget.snapshot()).toMatchObject(none);
+  });
+
+  it("adds no dollars and no unknown charge for a reply, an error status, a cancelled request or a stream that ends without usage", async () => {
+    const replied = await fakeApi((_, res) => sse(res, [done(text), completed]));
+    const reply = new Budget({ limits: { requests: 1 } });
+    await new ChatGPTProvider("gpt-6.1-sol", auth, replied.base, reply).complete(request);
+    expect(reply.snapshot()).toMatchObject(none);
+
+    const limited = await fakeApi((_, res) => json(res, 429, { error: { code: "subscription_sharing_usage_limit_exceeded", message: "limit", type: "x", param: null } }));
+    const status = new Budget({ limits: { requests: 1 } });
+    await expect(new ChatGPTProvider("gpt-6.1-sol", auth, limited.base, status).complete(request)).rejects.toBeInstanceOf(ProviderError);
+    expect(status.snapshot()).toMatchObject(none);
+
+    let arrived!: () => void;
+    const asked = new Promise<void>((r) => (arrived = r));
+    const silent = await fakeApi(() => arrived()); // never answered
+    const stop = new AbortController();
+    const cancelled = new Budget({ limits: { requests: 1 } });
+    const turn = new ChatGPTProvider("gpt-6.1-sol", auth, silent.base, cancelled).complete({ ...request, signal: stop.signal });
+    await asked;
+    stop.abort();
+    const err = await turn.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(BudgetRefusal);
+    expect(cancelled.snapshot()).toMatchObject(none);
+
+    const short = await fakeApi((_, res) => sse(res, [done(text)])); // no response.completed, so no usage
+    const unfinished = new Budget({ limits: { requests: 1 } });
+    await expect(new ChatGPTProvider("gpt-6.1-sol", auth, short.base, unfinished).complete(request)).rejects.toThrow("OpenAI's reply stopped before it finished.");
+    expect(unfinished.snapshot()).toMatchObject(none);
+  });
+});
+
 // Release 9 plan, step 7 (Q16 (a); assumption 17): replies kept after a Summarize choice that no longer follow what they
 // were made after go to ChatGPT rebuilt from their text and calls, without the items it gave back. A stand-in leads, so
 // no request leaves the machine; the items are what toResponses makes of what the session sends.
@@ -550,5 +613,135 @@ describe("after a Summarize choice", () => {
     expect(await session.summarize(2, "from")).toEqual({ summary: "Summary." });
     await session.send("next");
     expect(replies(lead.seen.at(-1)!)).toEqual([{ role: "assistant", content: "One." }]);
+  });
+});
+
+// Release 12a plan, step 25 (A19): what reaches ChatGPT of the model's limits. The requests are ones a session with
+// limits set built, recorded by a stand-in lead that counts each request with the budget (so each part's figures
+// differ), then sent through the real adapter, made after the stand-in for the network is in place, each body kept as
+// the bytes sent. None of these tests claims a cache hit.
+describe("the model's limits in the request body (release 12a plan, step 25)", () => {
+  class TooLong extends Error {
+    status = 400;
+  }
+  class Refused extends Error {
+    status = 400;
+  }
+  type Sent = Omit<CompletionRequest, "signal" | "shrunk" | "leftOut">;
+  class Recorder implements Provider {
+    readonly id = "fake:a";
+    readonly seen: Sent[] = [];
+    constructor(private readonly turns: (Turn | Error)[], private readonly budget: Budget) {}
+    async complete(req: CompletionRequest): Promise<Turn> {
+      this.budget.takeRequest();
+      const { signal: _signal, shrunk: _shrunk, leftOut: _leftOut, ...rest } = req;
+      this.seen.push(structuredClone(rest));
+      const next = this.turns.shift()!;
+      if (next instanceof Error) throw next;
+      return next;
+    }
+    tooLong(err: unknown): boolean {
+      return err instanceof TooLong;
+    }
+  }
+  const echo = defineTool("echo", "Echo text back", z.object({ text: z.string() }), async ({ text }) => text);
+  // The requests a session with a request limit of 99 sent its lead while `go` ran, and the session.
+  async function recorded(turns: (Turn | Error)[], go: (s: Session) => Promise<unknown>, transcript?: Transcript) {
+    const budget = new Budget({ limits: { requests: 99 } });
+    const lead = new Recorder(turns, budget);
+    const session = new Session({
+      lead, tools: [echo], system: "s", ctx: await tempContext(), bus: new Bus(), budget, ask: async () => true, ...(transcript && { transcript }),
+    });
+    await go(session);
+    return { seen: lead.seen, session };
+  }
+  // The part's text with `used` of the 99 requests used, as budgetText words it.
+  const told = (used: number) =>
+    limitsText({ time: { used: 0, max: undefined }, requests: { used, max: 99 }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working")!;
+  const W55 = "Tachikoma's note, not the user's words.";
+  const occurrences = (body: unknown) => JSON.stringify(body).split(W55).length - 1;
+  const round = () => recorded([callTool("c1", "echo", { text: "ping" }), reply("done")], (s) => s.send("hi"));
+  // A prompt after a request that failed: the failed prompt's message stays, so the next request has two user
+  // messages in a row, which sentAll joins.
+  const afterFailure = () =>
+    recorded([new Error("the network went away"), reply("ok")], async (s) => {
+      await s.send("one");
+      await s.send("two");
+    });
+  // A picture the lead refuses with a 400; the session's question is answered yes, so it asks again without it.
+  const picture = { type: "image", id: 1, mediaType: "image/png", data: Buffer.from("png") } as const;
+  const refusedPicture = () => recorded([new Refused("Could not process image"), reply("ok")], (s) => s.send([{ type: "text", text: "see " }, picture]));
+  // A session's file, its start line written; a session only shortens what it saves.
+  function saved() {
+    const dir = tempDir("tachi-limits-");
+    const t = new Transcript(path.join(dir, "s.jsonl"), path.join(dir, "s", "pictures"), { inherits: true });
+    t.write({ t: "start", v: 1, id: "s", project: dir, lead: "fake:a", version: "0.12.0", print: false, system: "s", tools: [echo.spec] });
+    return t;
+  }
+  // A shortening inside the second turn, after its round of calls.
+  const shortened = () =>
+    recorded([reply("noted"), callTool("c1", "echo", { text: "ping" }), new TooLong("prompt is too long"), reply("S."), reply("done")], async (s) => {
+      await s.send("first");
+      await s.send("do it");
+    }, saved());
+  // A session saved to its file and read back.
+  async function savedAndRead() {
+    const t = saved();
+    const { session } = await recorded([callTool("c1", "echo", { text: "ping" }), reply("done")], (s) => s.send("hi"), t);
+    const r = readTranscript(t.file, t.pictures);
+    if ("problem" in r) throw new Error(r.problem);
+    return { live: session.messages, read: r.messages };
+  }
+
+  type Item = { role?: string; content?: unknown; type?: string };
+  // The body the adapter sends for `req`, as the stand-in API took it in; a request the lead's pictures were refused by
+  // is refused by this one.
+  async function body(req: Sent): Promise<{ input: Item[] }> {
+    const api = await fakeApi((_, res) => sse(res, [done(text), completed]));
+    const provider = new ChatGPTProvider("gpt-6.1-sol", auth, api.base);
+    await provider.complete({ ...req, ...(req.refusedBy !== undefined && { refusedBy: provider.id }) });
+    return api.seen[0]!.body as { input: Item[] };
+  }
+  const said = (content: string) => ({ role: "user", content });
+
+  it("sends the part as an item of its own after the results' items, the earlier items unchanged", async () => {
+    const { seen } = await round();
+    const first = await body(seen[0]!);
+    const second = await body(seen[1]!);
+    expect(first.input).toEqual([said("hi"), said(told(0))]);
+    expect(second.input.slice(0, 2)).toEqual(first.input);
+    expect(second.input.slice(2).map((i) => i.type ?? i.role)).toEqual(["function_call", "function_call_output", "user"]);
+    expect(second.input.at(-1)).toEqual(said(told(1)));
+  });
+
+  it("sends a prompt after a failed request as sentAll joins it, each text its own item, no earlier item changed", async () => {
+    const { seen } = await afterFailure();
+    const first = await body(seen[0]!);
+    const second = await body(seen[1]!);
+    expect(first.input).toEqual([said("one"), said(told(0))]);
+    // Unchanged: each text of the joined message is its own item, so the first request's items lead the second's.
+    expect(second.input).toEqual([said("one"), said(told(0)), said("two"), said(told(1))]);
+  });
+
+  it("keeps the part last and its text unchanged in the request sent again without the pictures", async () => {
+    const { seen } = await refusedPicture();
+    expect(seen[1]!.refusedBy).toBe("fake:a");
+    const again = await body(seen[1]!);
+    expect(JSON.stringify(again.input)).not.toContain("input_image");
+    expect(again.input.at(-1)).toEqual(said(told(0)));
+    expect(seen[0]!.messages[0]!.parts.at(-1)).toMatchObject({ text: told(0), from: "limits" });
+  });
+
+  it("sends exactly one part in the one message after a shortening inside a turn", async () => {
+    const { seen } = await shortened();
+    const after = await body(seen.at(-1)!);
+    expect(occurrences(after)).toBe(1);
+    expect((after.input.at(-1)!.content as string).startsWith(W55)).toBe(true);
+  });
+
+  it("sends the same body for a conversation saved and read back as for the live one", async () => {
+    const { live, read } = await savedAndRead();
+    expect(occurrences(live)).toBe(2);
+    expect(await body({ system: "s", messages: sentAll(read), tools: [] })).toEqual(await body({ system: "s", messages: sentAll(live), tools: [] }));
   });
 });

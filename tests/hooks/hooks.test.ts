@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import type { ErrorEvent } from "../../src/core/bus.js";
 import type { Mode } from "../../src/core/permissions.js";
 import { gitBash } from "../../src/exec/env.js";
@@ -782,6 +783,192 @@ describe("Hooks", { timeout: 15_000 }, () => {
     stop.abort();
     await expect(stopped).rejects.toThrow("Cancelled");
     expect(said.slice(2)).toEqual([["Waiting", true], ["Waiting", false]]);
+  });
+});
+
+// Release 12a plan, step 18: the hooks ask the budget controller before any of them runs, the ordinary ask at the six
+// events whose block keeps something from going ahead and the quiet one (answers.md item 39) at ConfigChange and at
+// every event that cannot refuse anything, where a refusal is as if no hook matched; each run carries the controller's
+// stop and counts as work. Every limit and duration is a fixture (the plan's A17); `ticking` is step 15's stand-in clock
+// and timer (tests/core/session.test.ts), and each wait for a process to end is the 500 by 20 ms the stopAsync test
+// above allows.
+describe("Hooks and the budget (release 12a plan, step 18)", { timeout: 15_000 }, () => {
+  function ticking() {
+    let now = 0;
+    let due: (() => void) | undefined;
+    return {
+      clock: { now: () => now, setTimer: (fn: () => void) => ((due = fn), 1), clearTimer: () => void (due = undefined) },
+      run(ms: number) {
+        now += ms;
+        const fn = due;
+        due = undefined;
+        fn?.();
+      },
+    };
+  }
+  function budgeted(p: Place, list: Hook[], budget: Budget) {
+    const bus = new Bus();
+    const notes: string[] = [];
+    bus.on("hook-note", (line) => notes.push(line));
+    const where: Where = {
+      sessionId: () => "session-1", transcript: () => undefined, root: p.root, mode: () => "ask", effort: () => undefined, lead: () => "fake:lead",
+    };
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    return { hooks: new Hooks(config(list), where, bus, budget), errors: collectErrors(bus), notes, hits };
+  }
+  // What a fire threw, or "answered" with what it answered.
+  const outcome = (p: Promise<unknown>) => p.then((c) => ({ answered: c }), (err: unknown) => err);
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // A hook that writes its process id to `<name>.pid` and never ends; its id once written, killed at the test's end if
+  // it is still running (as the stopAsync test above does).
+  const forever = (p: Place, name: string, fields: Partial<Hook> = {}): Hook => {
+    const pidFile = path.join(p.root, `${name}.pid`);
+    return p.hook(name, { args: ["-e", `require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`], ...fields });
+  };
+  async function pidOf(p: Place, name: string): Promise<number> {
+    const pidFile = path.join(p.root, `${name}.pid`);
+    for (let i = 0; !existsSync(pidFile) || !readFileSync(pidFile, "utf8"); i++) {
+      if (i === 500) throw new Error("the hook never started");
+      await pause(20);
+    }
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    onTestFinished(async () => {
+      if (alive(pid)) process.kill(pid);
+      for (let i = 0; alive(pid) && i < 500; i++) await pause(20);
+    });
+    return pid;
+  }
+  const gone = async (pid: number) => {
+    for (let i = 0; alive(pid) && i < 500; i++) await pause(20);
+    return !alive(pid);
+  };
+
+  it("runs no hook at a hard stop, the budget's refusal at an event that refuses and none matched at Stop and " +
+    "SessionEnd, and runs them while only the requests are out", async () => {
+    const p = await place();
+    const budget = new Budget({ limits: { requests: 1, cost: 100 } });
+    const { hooks, errors } = budgeted(p, [p.hook("pre"), p.hook("stop", { event: "Stop" }), p.hook("end", { event: "SessionEnd" })], budget);
+    budget.takeRequest();
+    expect(() => budget.takeRequest()).toThrow(BudgetRefusal);
+    await hooks.fire("PreToolUse", {});
+    await hooks.fire("Stop", {});
+    expect([p.inputs("pre").length, p.inputs("stop").length]).toEqual([1, 1]);
+    budget.settle({ units: 100 });
+    expect(budget.signal.aborted).toBe(true);
+    expect(await outcome(hooks.fire("PreToolUse", {}))).toMatchObject({ reason: "cost", refused: "hook", optional: false });
+    expect(await outcome(hooks.fire("Stop", {}))).toEqual({ answered: empty("Stop") });
+    expect(await outcome(hooks.fire("SessionEnd", {}))).toEqual({ answered: empty("SessionEnd") });
+    expect([p.inputs("pre").length, p.inputs("stop").length, p.inputs("end").length, errors]).toEqual([1, 1, 0, []]);
+  });
+
+  it("asks quietly at ConfigChange and at the events that cannot refuse, and says the limit at the others, on the " +
+    "unknown path", async () => {
+    const p = await place();
+    const budget = new Budget({ limits: { cost: 100 } });
+    const events: Event[] = ["Stop", "PostToolBatch", "ConfigChange", "PreCompact"];
+    const { hooks, hits } = budgeted(p, events.map((event) => p.hook(event, { event })), budget);
+    budget.settle("unknown");
+    expect(await outcome(hooks.fire("Stop", {}))).toEqual({ answered: empty("Stop") });
+    expect(await outcome(hooks.fire("PostToolBatch", {}))).toEqual({ answered: empty("PostToolBatch") });
+    const held = await outcome(hooks.fire("ConfigChange", {}));
+    expect([held instanceof BudgetRefusal, held, hits]).toEqual([true, expect.objectContaining({ reason: "unknown", optional: true }), []]);
+    const refused = await outcome(hooks.fire("PreCompact", {}));
+    expect([refused instanceof BudgetRefusal, refused, hits]).toEqual([true, expect.objectContaining({ reason: "unknown", optional: false }), ["unknown"]]);
+    expect(events.map((e) => p.inputs(e).length)).toEqual([0, 0, 0, 0]);
+  });
+
+  it("kills a hook's command running when time runs out, ending its fire as the budget's refusal, or as none matched " +
+    "at an event that cannot refuse", async () => {
+    for (const [event, ended] of [["PreToolUse", "refused"], ["Notification", "none"]] as const) {
+      const p = await place();
+      const t = ticking();
+      const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+      const { hooks, errors, notes } = budgeted(p, [forever(p, "h", { event })], budget);
+      const fired = outcome(hooks.fire(event, {}));
+      const pid = await pidOf(p, "h");
+      t.run(1000);
+      const got = await fired;
+      if (ended === "refused") expect([got instanceof BudgetRefusal, got]).toEqual([true, expect.objectContaining({ reason: "time", refused: "hook" })]);
+      else expect(got).toEqual({ answered: empty(event) });
+      expect([await gone(pid), errors, notes]).toEqual([true, [], []]);
+    }
+  });
+
+  it("kills an async hook running when time runs out, with no failure line and nothing unhandled", async () => {
+    const p = await place();
+    const unhandled: unknown[] = [];
+    const listen = (err: unknown) => void unhandled.push(err);
+    process.on("unhandledRejection", listen);
+    onTestFinished(() => void process.off("unhandledRejection", listen));
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    const { hooks, errors, notes } = budgeted(p, [forever(p, "later", { async: true })], budget);
+    await hooks.fire("PreToolUse", {});
+    const pid = await pidOf(p, "later");
+    t.run(1000);
+    expect(await gone(pid)).toBe(true);
+    await pause(50);
+    expect([errors, notes, unhandled]).toEqual([[], [], []]);
+  });
+
+  it("counts a hook's run as work while it runs, and not after", async () => {
+    const p = await place();
+    const t = ticking();
+    const budget = new Budget({ ...t.clock });
+    const go = path.join(p.root, "go");
+    const { hooks } = budgeted(p, [p.hook("h", {}, { go })], budget);
+    const fired = hooks.fire("PreToolUse", {});
+    while (p.inputs("h").length < 1) await pause(20);
+    t.run(100);
+    writeFileSync(go, "");
+    await fired;
+    t.run(100);
+    expect(budget.snapshot().time.used).toBe(100);
+  });
+
+  it("waits for the async hooks running now until the last ends by itself, and not at all when none runs", async () => {
+    const p = await place();
+    const go = path.join(p.root, "go");
+    const { hooks } = budgeted(p, [p.hook("a", { async: true }, { go }), p.hook("b", { async: true }, { go })], new Budget());
+    let none = false;
+    void hooks.asyncEnded().then(() => (none = true));
+    await pause(0);
+    expect(none).toBe(true);
+    await hooks.fire("PreToolUse", {});
+    let ended = false;
+    void hooks.asyncEnded().then(() => (ended = true));
+    while (p.inputs("a").length + p.inputs("b").length < 2) await pause(20);
+    await pause(50);
+    expect(ended).toBe(false);
+    writeFileSync(go, "");
+    await vi.waitFor(() => expect(ended).toBe(true));
+    expect(hooks.runs).toHaveLength(2);
+  });
+
+  // Step 18's review: an async hook whose ending throws (its run not taken, here) still ends for asyncEnded. At SessionEnd
+  // the fire waits for its async hooks, so the throw reaches the fire's caller and nothing is unhandled.
+  it("waits no longer for an async hook whose ending throws", async () => {
+    const p = await place();
+    const { hooks } = budgeted(p, [p.hook("e", { event: "SessionEnd", async: true })], new Budget());
+    Object.defineProperty(hooks.runs, "push", {
+      value(...runs: Run[]) {
+        if (runs.length) throw new Error("not taken");
+        return 0;
+      },
+    });
+    await expect(hooks.fire("SessionEnd", {})).rejects.toThrow("not taken");
+    let ended = false;
+    void hooks.asyncEnded().then(() => (ended = true));
+    await new Promise((r) => setImmediate(r));
+    expect(ended).toBe(true);
   });
 });
 

@@ -22,10 +22,13 @@ export type Part =
   // in front of a conversation's first message, not the user's words, never drawn and left out of /export (8d plan,
   // step 24; Q10). `from: "skill"`: a typed skill's text, sent after the typed `/name args` and never part of it, as a
   // prompt command's (release 10 plan, step 15; Q32 (a)); and the using-superpowers text at session start (step 20).
+  // `from: "limits"`: the model's limits line (W55, W56) the session put last in a message a request of the turn then
+  // reads, with the figures of that moment, saved with its message, never edited after, never drawn and left out of
+  // /export (release 12a plan, step 25; A19).
   | {
       type: "text";
       text: string;
-      from?: "tasks" | "hooks" | "server" | "note" | "memory" | "skill";
+      from?: "tasks" | "hooks" | "server" | "note" | "memory" | "skill" | "limits";
       note?: { date: string } | { setup: Setup };
     }
   | { type: "tool_call"; id: string; name: string; input: unknown }
@@ -133,6 +136,9 @@ export interface Turn {
   // Attempts by models that declined before this reply, each with its own usage; `usage` above covers
   // only the attempt that answered. `priceKnown` is false when whether it was billed is not known.
   declined?: { provider: string; usage: Usage; priceKnown: boolean }[];
+  // The charge the provider reported for this reply, in US dollars (OpenRouter's), which the budget counts in place of
+  // the list price (release 12a plan, step 9).
+  cost?: number;
 }
 
 export interface CompletionRequest {
@@ -151,6 +157,9 @@ export interface CompletionRequest {
   // False for the judge's request (release 7 plan, Task 9): its one message is different every time, so a cache of it
   // would never be read, and Anthropic's prompt cache is not asked for, which would only add its write price.
   cache?: boolean;
+  // An optional request (the lesson question, the skill offer): the budget's refusal of it is not reported as hitting
+  // the limit (release 12a plan, step 9; A10).
+  optional?: boolean;
 }
 
 export interface Provider {

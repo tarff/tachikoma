@@ -2,22 +2,26 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { privateDir } from "../../src/auth/private.js";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
+import { limitsText } from "../../src/core/budgetText.js";
 import { type Ask, type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { Session } from "../../src/core/session.js";
 import { Stats } from "../../src/core/stats.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
-import type { CompletionRequest, Provider, Turn } from "../../src/core/types.js";
+import type { CompletionRequest, Message, Part, Provider, Turn } from "../../src/core/types.js";
 import { type ExecResult, MAX_TOOL_OUTPUT, type Running } from "../../src/exec/executor.js";
 import { CommandLog, deliver } from "../../src/exec/log.js";
 import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import type { ServerConfig } from "../../src/mcp/config.js";
 import { Servers } from "../../src/mcp/servers.js";
+import { OpenAIProvider } from "../../src/providers/openai.js";
 import { BoxState } from "../../src/sandbox/executor.js";
+import { firstLine } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { readFileTool } from "../../src/tools/files.js";
-import { Bus, FakeProvider, Held, callTool, collectErrors, fileTempDir, reply, tempContext, tempDir, texts } from "../helpers.js";
+import { Bus, FakeProvider, Held, callTool, collectErrors, fileTempDir, reply, tempContext, tempDir, texts, usage } from "../helpers.js";
 import { fakeServer, readLog } from "../mcp/fake.js";
 
 async function setup(
@@ -26,6 +30,7 @@ async function setup(
     max?: number; ask?: Ask; transcript?: () => Transcript | undefined;
     limits?: { started: number; moved: number; most: number };
     commandEnded?: () => void;
+    budget?: Budget; fallback?: Provider; interactive?: boolean;
   } = {},
 ) {
   const bus = new Bus();
@@ -41,6 +46,9 @@ async function setup(
     ...(opts.transcript ? { transcript: opts.transcript } : {}),
     ...(opts.limits ? { limits: opts.limits } : {}),
     ...(opts.commandEnded && { commandEnded: opts.commandEnded }),
+    ...(opts.budget && { budget: opts.budget }),
+    ...(opts.fallback && { fallback: opts.fallback }),
+    ...(opts.interactive !== undefined && { interactive: opts.interactive }),
   });
   return { bus, tasks, ctx, errors: collectErrors(bus) };
 }
@@ -183,6 +191,15 @@ describe("Tasks", () => {
     expect(marked).toEqual(["t1"]);
     expect([stats.input, stats.output, stats.context]).toEqual([110, 15, 110]);
     expect([(tasks.all[0] as SubagentTask).output, (tasks.all[0] as SubagentTask).costUnknown]).toEqual([5, true]); // a fake model has no price
+  });
+
+  // Release 12a plan, step 11 (A5), the step's review: a subagent's reply's reported cost (OpenRouter's; the checks
+  // file, section 3b's 0.0000054 dollars) is its total in the task panel, though its model has no list price.
+  it("counts a subagent's reply's reported cost as its total", async () => {
+    const { tasks } = await setup(new FakeProvider("w", [{ ...reply("x"), cost: 0.0000054 }]));
+    await tasks.start("x", { background: false }).done;
+    const t = tasks.all[0] as SubagentTask;
+    expect([t.cost, t.costUnknown]).toEqual([0.0000054, false]);
   });
 
   it("keeps each subagent's latest tool call for the panel", async () => {
@@ -1032,4 +1049,468 @@ describe("Tasks, background commands", () => {
       await td.done;
       expect([td.state, heard]).toEqual(["stopped", 4]);
     });
+});
+
+// Release 12a plan, step 16: subagents and the budget controller. Every limit here is a fixture (A17). A metered worker
+// is an OpenAIProvider of kind ollama made after the global fetch is stubbed (as session.test.ts's step 14 tests); the
+// stub answers each request it is sent with the next of `replies`, and `sent` holds what reached it.
+describe("Tasks and the budget (release 12a plan, step 16)", () => {
+  const chat = (message: Record<string, unknown>, finish = "stop") => ({
+    id: "c1",
+    object: "chat.completion",
+    created: 0,
+    model: "m",
+    choices: [{ index: 0, finish_reason: finish, logprobs: null, message: { role: "assistant", refusal: null, content: null, ...message } }],
+    usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+  });
+  const answer = (content: string) => chat({ content });
+  function stubbed(...replies: object[]) {
+    const sent: unknown[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body)));
+      const next = replies.shift();
+      if (!next) throw new Error("no more replies in this test");
+      return new Response(JSON.stringify(next), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    return sent;
+  }
+  const REQUESTS = "the request limit ran out";
+
+  it("sends exactly as many requests as are left when several subagents start at once, the others failing with W31", async () => {
+    const sent = stubbed(answer("a"), answer("b"));
+    const budget = new Budget({ limits: { requests: 2 } });
+    const { tasks } = await setup(new OpenAIProvider("ollama", "m", budget), { budget });
+    const started = ["a", "b", "c"].map((task) => tasks.start(task, { background: true }));
+    await Promise.all(started.map((t) => t.done));
+    expect(sent).toHaveLength(2);
+    expect(started.filter((t) => t.state === "done")).toHaveLength(2);
+    const failed = started.filter((t) => t.state === "failed");
+    expect(failed.map((t) => t.answer)).toEqual([`${failed[0]!.id} was stopped: ${REQUESTS}.`]);
+  });
+
+  it("starts no subagent once the requests are used up, throwing the refusal and making nothing", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    budget.takeRequest();
+    const worker = new Held();
+    const { tasks } = await setup(worker, { budget });
+    let refusal: unknown;
+    try {
+      tasks.start("x", { background: true });
+    } catch (err) {
+      refusal = err;
+    }
+    expect(refusal).toBeInstanceOf(BudgetRefusal);
+    expect(refusal).toMatchObject({ reason: "requests", refused: "subagent" });
+    expect([tasks.all, worker.asked]).toEqual([[], []]);
+    budget.set("requests", 2);
+    expect(tasks.start("x", { background: true }).id).toBe("t1"); // no id was handed out
+    tasks.stop();
+  });
+
+  it("ends a subagent that waited for a place as failed with W31b when the requests ran out meanwhile, sending nothing " +
+    "for it", async () => {
+    const sent = stubbed(answer("first"));
+    const budget = new Budget({ limits: { requests: 1 } });
+    const { tasks } = await setup(new OpenAIProvider("ollama", "m", budget), { budget, max: 1 });
+    const first = tasks.start("a", { background: true });
+    const second = tasks.start("b", { background: true });
+    expect(second.state).toBe("waiting");
+    expect(await first.done).toEqual({ state: "done", text: "first" });
+    expect(await second.done).toEqual({ state: "failed", text: `t2 was not started: ${REQUESTS}.` });
+    expect(sent).toHaveLength(1);
+  });
+
+  it("ends a waited and a background subagent as failed with W31 at the budget's stop, starting no turn, its wait " +
+    "resolving only once both have ended", async () => {
+    // A worker whose requests, once stopped, end only when let go.
+    let letGo!: () => void;
+    const gone = new Promise<void>((r) => (letGo = r));
+    let asked = 0;
+    const worker: Provider = {
+      id: "fake:slow",
+      complete: (req) => new Promise((_, reject) => {
+        asked++;
+        req.signal?.addEventListener("abort", () => void gone.then(() => reject(new Error("aborted"))));
+      }),
+    };
+    const budget = new Budget({ limits: { cost: 100 } });
+    const { tasks } = await setup(worker, { budget });
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = tasks.budgetStop(budget.snapshot().blocked!)));
+    const waited = tasks.start("a", { background: false });
+    const background = tasks.start("b", { background: true });
+    await vi.waitFor(() => expect(asked).toBe(2));
+    budget.settle({ units: 100 });
+    let resolved = false;
+    void stopping!.then(() => (resolved = true));
+    await settle();
+    expect([resolved, waited.state, background.state]).toEqual([false, "running", "running"]);
+    letGo();
+    await stopping;
+    expect([waited.state, background.state]).toEqual(["failed", "failed"]);
+    expect(await waited.done).toEqual({ state: "failed", text: "t1 was stopped: the cost limit ran out." });
+    expect(await background.done).toEqual({ state: "failed", text: "t2 was stopped: the cost limit ran out." });
+    expect(tasks.wakes()).toBe(false);
+    expect(tasks.take()).toEqual(["Background task t2 (b) failed: t2 was stopped: the cost limit ran out."]);
+  });
+
+  // Review fix (answers.md item 35): one still waiting for a place was never started, so the user chose W31b for it.
+  it("ends a subagent still waiting for a place at the budget's stop as failed with W31b, sending nothing for it, and " +
+    "one running as failed with W31", async () => {
+    const worker = new Held();
+    const budget = new Budget({ limits: { cost: 100 } });
+    const { tasks } = await setup(worker, { budget, max: 1 });
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = tasks.budgetStop(budget.snapshot().blocked!)));
+    const running = tasks.start("a", { background: true });
+    const waiting = tasks.start("b", { background: true });
+    await settle();
+    expect([running.state, waiting.state]).toEqual(["running", "waiting"]);
+    budget.settle({ units: 100 });
+    await stopping;
+    expect([running.state, waiting.state]).toEqual(["failed", "failed"]);
+    expect(await running.done).toEqual({ state: "failed", text: "t1 was stopped: the cost limit ran out." });
+    expect(await waiting.done).toEqual({ state: "failed", text: "t2 was not started: the cost limit ran out." });
+    expect(worker.asked).toHaveLength(1);
+    expect(tasks.wakes()).toBe(false);
+  });
+
+  // Review fixes (answers.md items 35 and 36): a controller that fails at the second ask (not a refusal), as a clock
+  // that cannot be read does, ends the subagent as failed with the error's message, as any failure does: it leaves the
+  // list of those running, frees its place for the next, and leaves no rejection unhandled though no one waits for it.
+  it("ends a subagent as failed with the error's message when the second ask fails otherwise than by a refusal, " +
+    "freeing the place and leaving nothing unhandled", async () => {
+    const unhandled: unknown[] = [];
+    const heard = (reason: unknown) => void unhandled.push(reason);
+    process.on("unhandledRejection", heard);
+    onTestFinished(() => void process.off("unhandledRejection", heard));
+    const budget = new Budget();
+    const admit = budget.admit.bind(budget);
+    let asks = 0;
+    budget.admit = (what) => {
+      if (++asks === 2) throw new Error("the clock could not be read");
+      admit(what);
+    };
+    const worker = new Held();
+    const { tasks } = await setup(worker, { budget, max: 1 });
+    const failed = tasks.start("a", { background: true }); // its `done` waited for by no one
+    await settle();
+    expect([failed.state, failed.answer, worker.asked.length]).toEqual(["failed", "the clock could not be read", 0]);
+    expect([tasks.running, tasks.takingPart()]).toEqual([0, []]);
+    expect(unhandled).toEqual([]);
+    expect(tasks.take()).toEqual(["Background task t1 (a) failed: the clock could not be read"]);
+    const next = tasks.start("b", { background: true });
+    await settle();
+    expect([next.state, worker.asked.length]).toEqual(["running", 1]);
+    worker.answer("x");
+    expect(await next.done).toEqual({ state: "done", text: "x" });
+    expect(await failed.done).toEqual({ state: "failed", text: "the clock could not be read" });
+  });
+
+  // The same catch (answers.md items 36 and 37) takes any error the subagent's session.send rethrows, here a code error
+  // from a reply it cannot read (a provider's own error is caught in the session, tested above).
+  it("ends a background subagent as failed with the error's message when its session throws on a reply it cannot " +
+    "read, freeing the place and leaving nothing unhandled", async () => {
+    const unhandled: unknown[] = [];
+    const heard = (reason: unknown) => void unhandled.push(reason);
+    process.on("unhandledRejection", heard);
+    onTestFinished(() => void process.off("unhandledRejection", heard));
+    const unreadable = { id: "fake:x", complete: async () => ({ parts: undefined, usage }) } as unknown as Provider;
+    const worker = new Held();
+    let first = true;
+    const { tasks } = await setup(() => (first ? ((first = false), unreadable) : worker), { max: 1 });
+    const t = tasks.start("a", { background: true }); // its `done` waited for by no one
+    await settle();
+    expect([t.state, t.answer, tasks.running, unhandled]).toEqual(["failed", "turn.parts is not iterable", 0, []]);
+    expect(tasks.wakes()).toBe(true);
+    expect(tasks.take()).toEqual(["Background task t1 (a) failed: turn.parts is not iterable"]);
+    const next = tasks.start("b", { background: true });
+    await settle();
+    expect([next.state, worker.asked.length]).toEqual(["running", 1]);
+    worker.answer("x");
+    expect(await next.done).toEqual({ state: "done", text: "x" });
+  });
+
+  // The same catch (answers.md item 36) takes a SubagentStart hook's own error, which before 12a rejected `done` too.
+  it("ends a subagent as failed with the error's message when its SubagentStart hooks throw", async () => {
+    const worker = new Held();
+    const bus = new Bus();
+    const ctx = await tempContext();
+    const hooks = { for: () => ({ fire: async () => Promise.reject(new Error("the hooks broke")) }) } as unknown as Hooks;
+    const tasks = new Tasks({ bus, max: 1, worker: () => worker, system: "sub", tools: [], ctx, hooks });
+    const t = tasks.start("a", { background: true });
+    expect(await t.done).toEqual({ state: "failed", text: "the hooks broke" });
+    expect([t.state, tasks.running, worker.asked.length]).toEqual(["failed", 0, 0]);
+  });
+
+  it("leaves a waking entry for a background subagent whose own request a soft block refused, failed with W31", async () => {
+    const call = { id: "c1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } };
+    const sent = stubbed(chat({ tool_calls: [call] }, "tool_calls"));
+    const budget = new Budget({ limits: { requests: 1 } });
+    const { tasks } = await setup(new OpenAIProvider("ollama", "m", budget), { budget });
+    expect(await tasks.start("find x", { background: true }).done).toEqual({ state: "failed", text: `t1 was stopped: ${REQUESTS}.` });
+    expect([sent.length, tasks.wakes()]).toEqual([1, true]);
+    expect(tasks.take()).toEqual([`Background task t1 (find x) failed: t1 was stopped: ${REQUESTS}.`]);
+  });
+
+  it("gives each subagent's session the controller: a call it asks for on the unknown path is not run", async () => {
+    const budget = new Budget({ limits: { cost: 1_000_000 } });
+    const answers = [() => (budget.settle("unknown"), callTool("c1", "read_file", { path: "a.txt" })), () => reply("done")];
+    const worker: Provider = { id: "fake:s", complete: async () => answers.shift()!() };
+    const { tasks } = await setup(worker, { budget });
+    const t = tasks.start("x", { background: false });
+    expect(await t.done).toEqual({ state: "done", text: "done" });
+    const outputs = t.messages[2]!.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []));
+    expect(outputs).toEqual(["Not run: a request's charge was not reported, and the cost limit cannot be counted on alone."]);
+  });
+
+  it("reports each subagent's working time by its id from when it has a place until it ends", async () => {
+    const budget = new Budget();
+    const said: string[] = [];
+    const subagent = budget.subagent.bind(budget);
+    budget.subagent = (id) => {
+      said.push(`start ${id}`);
+      const end = subagent(id);
+      return () => (said.push(`end ${id}`), end());
+    };
+    const worker = new Held();
+    const { tasks } = await setup(worker, { budget, max: 1 });
+    const a = tasks.start("a", { background: true });
+    const b = tasks.start("b", { background: true });
+    await settle();
+    expect(said).toEqual(["start t1"]);
+    worker.answer("x");
+    await a.done;
+    await settle();
+    expect(said).toEqual(["start t1", "end t1", "start t2"]);
+    worker.answer("y");
+    await b.done;
+    expect(said).toEqual(["start t1", "end t1", "start t2", "end t2"]);
+  });
+
+  it("names the subagent's id in the owner its questions carry", async () => {
+    const owners: Owner[] = [];
+    const elsewhere = path.resolve("/elsewhere/notes.txt");
+    const { tasks } = await setup(new FakeProvider("w", [callTool("c1", "read_file", { path: elsewhere }), reply("x")]), {
+      ask: async (_summary, _detail, owner) => (owners.push(owner!), false),
+    });
+    await tasks.start("find the notes", { background: false }).done;
+    expect(owners.map((o) => [o.id, o.name])).toEqual([["t1", "t1 (find the notes)"]]);
+  });
+
+  it("lists the model and the fallback of each subagent running or waiting, those it started with", async () => {
+    const first = new Held("fake:a");
+    const { tasks } = await setup(first, { max: 1, fallback: new FakeProvider("f", []) });
+    const a = tasks.start("a", { background: true });
+    const second = new Held("fake:b");
+    tasks.setWorker(() => second);
+    tasks.setFallback(new FakeProvider("g", []));
+    const b = tasks.start("b", { background: true });
+    await settle();
+    expect(tasks.takingPart()).toEqual(["fake:a", "fake:f", "fake:b", "fake:g"]);
+    first.answer("x");
+    await a.done;
+    await settle();
+    expect(tasks.takingPart()).toEqual(["fake:b", "fake:g"]);
+    second.answer("y");
+    await b.done;
+    expect(tasks.takingPart()).toEqual([]);
+  });
+});
+
+// Release 12a plan, step 17 (answers.md item 35): the budget's stop takes background commands too, and each background
+// command counts as work.
+describe("Tasks, commands and the budget (release 12a plan, step 17)", () => {
+  // A command whose stop only starts its kill (`box`, as in the sandbox) or ends it at once; `kill` settles its run as a
+  // kill, and `fail` rejects it, as a box kill that failed does.
+  function command(box: boolean) {
+    let end!: (r: ExecResult) => void;
+    let reject!: (err: Error) => void;
+    const done = new Promise<ExecResult>((r, j) => ((end = r), (reject = j)));
+    const kill = () => end({ code: null, signal: "SIGKILL", stdout: "", stderr: "" });
+    const stop = vi.fn(box ? () => {} : kill);
+    const run: Running = { log: new CommandLog(), done, stop, ...(box ? { stopsLater: true as const } : {}) };
+    return { run, stop, kill, fail: (err: Error) => reject(err) };
+  }
+
+  // Review fixes (answers.md item 38).
+  it("keeps W32 for a box command the budget stopped when the tasks are closed before its kill has settled, starting no " +
+    "turn", async () => {
+    const { tasks } = await setup(new Held());
+    const box = command(true);
+    const t = tasks.adopt(box.run, { command: "npm run dev" });
+    const stopping = tasks.budgetStop("cost");
+    tasks.close();
+    box.kill();
+    await stopping;
+    expect([t.state, t.stoppedBy, firstLine(t), tasks.wakes()]).toEqual([
+      "stopped", "budget", "Background command t1 (npm run dev) was stopped: the cost limit ran out.", false,
+    ]);
+    expect(tasks.take()).toEqual(["Background command t1 (npm run dev) was stopped: the cost limit ran out."]);
+  });
+
+  it("waits at the budget's stop for a box command whose earlier stop's kill is still on its way, keeping that stop's " +
+    "words", async () => {
+    const { tasks } = await setup(new Held());
+    const box = command(true);
+    const t = tasks.adopt(box.run, { command: "npm run dev" });
+    tasks.stop("t1");
+    let resolved = false;
+    const stopping = tasks.budgetStop("cost").then(() => (resolved = true));
+    await settle();
+    expect([resolved, t.state, box.stop.mock.calls.length]).toEqual([false, "running", 1]);
+    box.kill();
+    await stopping;
+    expect([t.state, firstLine(t), tasks.wakes()]).toEqual(["stopped", "t1 was stopped by the user.", false]);
+    expect(tasks.take()).toEqual(["Background command t1 (npm run dev) was stopped by the user."]);
+  });
+
+  it("records W32b for a box command the budget stopped whose kill failed, starting no turn, its wait resolving", async () => {
+    const { tasks } = await setup(new Held());
+    const box = command(true);
+    const t = tasks.adopt(box.run, { command: "npm run dev" });
+    const stopping = tasks.budgetStop("cost");
+    box.fail(new Error("Docker could not be reached"));
+    await stopping;
+    const w32b = "Background command t1 (npm run dev) was stopped: the cost limit ran out. Its kill failed: Docker could not be reached.";
+    expect([t.state, firstLine(t), tasks.wakes()]).toEqual(["failed", w32b, false]);
+    expect(tasks.take()).toEqual([w32b]);
+  });
+
+  it("stops a running subagent and running commands at the budget's stop, the subagent with W31 and each command with " +
+    "W32, starting no turn, its wait resolving only once all have ended, a box's kill included", async () => {
+    // A worker whose request, once stopped, ends only when let go.
+    let letGo!: () => void;
+    const gone = new Promise<void>((r) => (letGo = r));
+    let asked = 0;
+    const worker: Provider = {
+      id: "fake:slow",
+      complete: (req) => new Promise((_, reject) => {
+        asked++;
+        req.signal?.addEventListener("abort", () => void gone.then(() => reject(new Error("aborted"))));
+      }),
+    };
+    const budget = new Budget({ limits: { cost: 100 } });
+    const { tasks } = await setup(worker, { budget });
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = tasks.budgetStop(budget.snapshot().blocked!)));
+    const sub = tasks.start("a", { background: true });
+    const [box, host] = [command(true), command(false)];
+    const inBox = tasks.adopt(box.run, { command: "npm run dev" });
+    const onHost = tasks.adopt(host.run, { command: "npm run watch" });
+    await vi.waitFor(() => expect(asked).toBe(1));
+    budget.settle({ units: 100 });
+    let resolved = false;
+    void stopping!.then(() => (resolved = true));
+    await settle();
+    // The box's command still runs until its kill has run there; the host's counts as stopped at once.
+    expect([box.stop.mock.calls.length, host.stop.mock.calls.length]).toEqual([1, 1]);
+    expect([resolved, sub.state, inBox.state, onHost.state]).toEqual([false, "running", "running", "stopped"]);
+    letGo();
+    await settle();
+    expect([resolved, sub.state, inBox.state]).toEqual([false, "failed", "running"]);
+    box.kill();
+    await stopping;
+    expect([sub.state, inBox.state, onHost.state, tasks.running]).toEqual(["failed", "stopped", "stopped", 0]);
+    expect([firstLine(inBox), firstLine(onHost)]).toEqual([
+      "Background command t2 (npm run dev) was stopped: the cost limit ran out.",
+      "Background command t3 (npm run watch) was stopped: the cost limit ran out.",
+    ]);
+    expect(tasks.wakes()).toBe(false);
+    tasks.close(); // finds nothing running, so it changes nothing
+    expect([inBox.state, inBox.stoppedBy, box.stop.mock.calls.length, host.stop.mock.calls.length]).toEqual(["stopped", "budget", 1, 1]);
+    expect(tasks.take()).toEqual([
+      "Background command t3 (npm run watch) was stopped: the cost limit ran out.",
+      "Background task t1 (a) failed: t1 was stopped: the cost limit ran out.",
+      "Background command t2 (npm run dev) was stopped: the cost limit ran out.",
+    ]);
+  });
+
+  it("counts a background command as work from its adoption to its end, while the lead has a question open too", async () => {
+    let now = 0;
+    const budget = new Budget({ now: () => now, setTimer: () => 0, clearTimer: () => {} });
+    const { tasks } = await setup(new Held(), { budget });
+    const endTurn = budget.turn();
+    const answered = budget.question();
+    now = 100;
+    const c = command(false);
+    const t = tasks.adopt(c.run, { command: "npm test" });
+    now = 200;
+    expect(budget.snapshot().time.used).toBe(100);
+    c.kill();
+    await t.done;
+    now = 300;
+    expect(budget.snapshot().time.used).toBe(100);
+    answered();
+    endTurn();
+  });
+});
+
+// Release 12a plan, step 25 (A19): a subagent is told the run's limits as the lead is, through its own session, with the
+// controller's figures, the lead's requests among them; on Claude Sonnet 5.5 in a window, with its task only.
+describe("Tasks, the model told its limits (release 12a plan, step 25)", () => {
+  const told = (used: number): Part => ({
+    type: "text",
+    text: limitsText({ time: { used: 0, max: undefined }, requests: { used, max: 9 }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working")!,
+    from: "limits",
+  });
+  const marked = (m: Message) => m.parts.filter((p) => p.type === "text" && p.from === "limits");
+  // A stand-in model with the id given, each request counted with `budget`.
+  class Model extends FakeProvider {
+    constructor(id: string, turns: Turn[], private readonly budget: Budget) {
+      super("", turns);
+      (this as { id: string }).id = id;
+    }
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.budget.takeRequest();
+      return super.complete(req);
+    }
+  }
+  const look = () => [callTool("c1", "read_file", { path: "a.txt" }), reply("found it")];
+
+  it("ends the subagent's first request with the part, the lead's requests counted, and its results' with the later figures", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    budget.takeRequest();
+    budget.takeRequest(); // the lead's two
+    const worker = new Model("fake:w", look(), budget);
+    const { tasks } = await setup(worker, { budget });
+    await tasks.start("find x", { background: false }).done;
+    expect(worker.seen[0]!.at(-1)!.parts).toEqual([{ type: "text", text: "find x" }, told(2)]);
+    const results = worker.seen[1]!.at(-1)!.parts;
+    expect([results[0]!.type, results.slice(1)]).toEqual(["tool_result", [told(3)]]);
+  });
+
+  // A19 (answers.md item 46): results after which the subagent's next request is refused get none, as no request reads
+  // them.
+  it("adds no part to the subagent's tool results when its request after them is refused", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const worker = new Model("fake:w", look(), budget);
+    const { tasks } = await setup(worker, { budget });
+    const t = tasks.start("find x", { background: false });
+    await t.done;
+    expect(worker.seen).toHaveLength(1);
+    expect(t.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    const first = limitsText({ time: { used: 0, max: undefined }, requests: { used: 0, max: 1 }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working");
+    expect(t.messages[0]!.parts.at(-1)).toEqual({ type: "text", text: first, from: "limits" });
+    expect(t.messages[2]!.parts.map((p) => p.type)).toEqual(["tool_result"]);
+  });
+
+  describe.each(["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"])("on Claude Sonnet 5.5 (%s)", (id) => {
+    it("in a window, tells the subagent with its task and not after its tool results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const worker = new Model(id, look(), budget);
+      const { tasks } = await setup(worker, { budget, interactive: true });
+      await tasks.start("find x", { background: false }).done;
+      expect(worker.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+    });
+
+    it("in a -p launch, tells it after its tool results too", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const worker = new Model(id, look(), budget);
+      const { tasks } = await setup(worker, { budget, interactive: false });
+      await tasks.start("find x", { background: false }).done;
+      expect(worker.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], [told(1)]]);
+    });
+  });
 });

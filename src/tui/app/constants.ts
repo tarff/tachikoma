@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import type { Key } from "ink";
+import { BUDGET_COMMAND } from "../../core/budgetText.js";
 import type { Owner } from "../../core/permissions.js";
 import type { Task } from "../../core/tasks.js";
 import { SETTINGS } from "../../settings.js";
@@ -59,10 +60,11 @@ export const isFile = (file: string) => {
   }
 };
 
+// /budget's entry is W36 (release 12a plan, step 20), after /tasks.
 export const COMMANDS =
   "/lead <provider:model>, /model, /login chatgpt, /logout chatgpt, /clear, /resume, /branch [name], /rename <name>, " +
-  "/export [file], /compact [words], /autocompact <tokens>, /rewind, /tasks, /hooks, /mcp, /memory, /lesson <text>, " +
-  "/index, /new-skill [words], /errors, /screen, /settings, /keybindings, /vim, /exit";
+  `/export [file], /compact [words], /autocompact <tokens>, /rewind, /tasks, ${BUDGET_COMMAND}, /hooks, /mcp, /memory, ` +
+  "/lesson <text>, /index, /new-skill [words], /errors, /screen, /settings, /keybindings, /vim, /exit";
 // Release 8a plan, Task 7's words, approved by the user on 2026-11-06: the `/` menu's notes; /resume with no other
 // session saved; /branch before any prompt, or once saving has stopped (session.ts, "Saving fails"), and /rename then, as
 // nothing they wrote would be saved; and the in-window list's hint, whose Esc closes the list where `tachi -r`'s quits.
@@ -161,6 +163,7 @@ export const NAMES = [
   "/rewind", "/undo", "/checkpoint", // release 9 plan, step 17: so `/rewind now` is a command, never a paid prompt
   "/new-skill", // release 10 plan, step 23: so `/new-skill some words` is a command, and wins over a skill of that name
   "/index", // release 11 plan, step 19: so `/index some words` is a command, its usage said, never a paid prompt
+  "/budget", // release 12a plan, step 20: so `/budget cost 3` is a command, never a paid prompt
 ];
 export const isCommand = (text: string, skill: (first: string) => boolean = () => false) =>
   NAMES.includes(text.split(/\s+/)[0]!.toLowerCase()) || /^\/[a-z]+$/i.test(text) || /^\/[^\s/:]+:\S/.test(text) ||
@@ -177,11 +180,13 @@ export const isCommand = (text: string, skill: (first: string) => boolean = () =
 // question Q20). fileCheckpointingEnabled is release 9's, here for its line, as it waits for the next launch too
 // (release 9 plan, step 2 and question Q3). superpowers is release 10's, here for its line, as it waits for the next
 // launch too (release 10 plan, step 7 and question Q13). search is release 11's, here for its line, as it waits for
-// the next launch too (release 11 plan, step 16).
+// the next launch too (release 11 plan, step 16). timeLimitCounts is release 12a's, here for its line, as it waits for
+// the next launch too (release 12a plan, step 8; the plan's A11).
 export const LIVE = [
   "lead", "mode", "sandbox", "network", "allowedSites", "judge", "effort", "fallback", "worker", "maxTasks",
   "status", "screen", "scrollSpeed", "editorMode", "vimInsertModeRemaps", "editor", "dangerousCommands", "autoCompactWindow",
   "hooks", "disableAllHooks", "mcpServers", "theme", "memory", "fileCheckpointingEnabled", "superpowers", "search",
+  "timeLimitCounts",
 ] as const;
 export const FROM = ` (from ${SETTINGS})`;
 

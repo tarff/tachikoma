@@ -3,12 +3,17 @@ import { type BetaMessage, Messages } from "@anthropic-ai/sdk/resources/beta/mes
 import { Models } from "@anthropic-ai/sdk/resources/models";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { Budget, BudgetRefusal, UNITS_PER_DOLLAR, usageUnits } from "../../src/core/budget.js";
+import { limitsText } from "../../src/core/budgetText.js";
 import { Session } from "../../src/core/session.js";
 import { readTranscript, Transcript } from "../../src/core/transcript.js";
-import type { Message, Picture, Prepared, Turn } from "../../src/core/types.js";
+import { type CompletionRequest, type Message, type Picture, type Prepared, type Provider, sentAll, type Turn } from "../../src/core/types.js";
 import { AnthropicProvider, fromAnthropic, toAnthropic } from "../../src/providers/anthropic.js";
+import { PRICES } from "../../src/providers/pricing.js";
 import { judge } from "../../src/safety/judge.js";
-import { Bus, collectErrors, FakeProvider, reply, tempContext, tempDir } from "../helpers.js";
+import { defineTool } from "../../src/tools/tool.js";
+import { Bus, callTool, collectErrors, FakeProvider, reply, tempContext, tempDir } from "../helpers.js";
 
 // Shaped like a real response; only the fields the adapter reads are filled in.
 function message(fields: Partial<BetaMessage>): BetaMessage {
@@ -429,6 +434,145 @@ describe("AnthropicProvider", () => {
   });
 });
 
+// Release 12a plan, step 10: with a budget, each attempt the SDK makes for complete() goes through the request meter
+// (src/providers/metered.ts), and the model lookup and the token count stay outside it. The global fetch is stubbed
+// before each provider is made, as the SDK takes it then; no request leaves the machine.
+describe("AnthropicProvider with a budget", () => {
+  beforeEach(() => vi.stubEnv("ANTHROPIC_API_KEY", "test-key"));
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  const req = { system: "s", messages: [] as Message[], tools: [] };
+  const used = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 10 };
+  type Used = typeof used;
+  // A usage at a listed model's rates, in the budget's units.
+  const units = (model: string, u: Used = used) =>
+    usageUnits(PRICES[`anthropic:${model}`]!, { input: u.input_tokens, output: u.output_tokens, cacheRead: u.cache_read_input_tokens, cacheWrite: u.cache_creation_input_tokens })!;
+  const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+  // A retryable error status (529, overloaded). The SDK waits as long as `retry-after-ms` says when it is above zero
+  // (node_modules/@anthropic-ai/sdk/client.js, retryRequest), so 1 ms, the least it takes, makes its retry come at once.
+  const overloaded = () => json({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }, 529, { "retry-after-ms": "1" });
+  // A streamed reply as server-sent events: the whole message in message_start, then message_stop. `cut` ends the body
+  // before message_stop; `error` sends an error event in its place, as a stream that fails after it began does.
+  const streamed = (fields: Partial<BetaMessage> = {}, end: "stop" | "cut" | "error" = "stop") => {
+    const events: [string, unknown][] = [["message_start", { type: "message_start", message: message({ usage: used, ...fields } as Partial<BetaMessage>) }]];
+    if (end === "stop") events.push(["message_stop", { type: "message_stop" }]);
+    if (end === "error") events.push(["error", { type: "error", error: { type: "overloaded_error", message: "Overloaded" } }]);
+    const body = events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join("");
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  // Answers each request with the next of `replies`, and records each one's method and path.
+  const stubFetch = (...replies: (() => Response)[]) => {
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+      sent.push(`${init?.method ?? "GET"} ${new URL(String(url)).pathname}`);
+      const next = replies.shift();
+      if (!next) throw new Error("no more replies in this test");
+      return next();
+    });
+    return sent;
+  };
+  const fallback = (model: string, iterations: object[]) =>
+    ({ model, usage: { ...used, iterations: [...iterations, { type: "fallback_message", model, ...used, cache_creation: null }] } }) as unknown as Partial<BetaMessage>;
+
+  it("does not retry a retryable error status with one request allowed, and ends with the refusal", async () => {
+    const sent = stubFetch(overloaded, () => streamed());
+    const budget = new Budget({ limits: { requests: 1 } });
+    const err = await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete(req).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BudgetRefusal);
+    expect(err).toMatchObject({ reason: "requests", refused: "request" });
+    expect(sent).toEqual(["POST /v1/messages"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1 });
+  });
+
+  it("makes the SDK's retry with three requests allowed, and counts two", async () => {
+    const sent = stubFetch(overloaded, () => streamed());
+    const budget = new Budget({ limits: { requests: 3 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete(req);
+    expect(sent).toEqual(["POST /v1/messages", "POST /v1/messages"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 2 }, unknown: 1, cost: { used: units("claude-opus-5-5") } });
+  });
+
+  it("settles a full streamed reply's usage as confirmed dollars", async () => {
+    stubFetch(() => streamed());
+    const budget = new Budget({ limits: { requests: 1 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete(req);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 0, cost: { used: units("claude-opus-5-5") } });
+  });
+
+  it("prices a reply Anthropic's fallback served at the serving model's rates, and one served by a model not in the list as unknown", async () => {
+    expect(units("claude-sonnet-5-5")).not.toBe(units("claude-opus-5-5"));
+    stubFetch(() => streamed(fallback("claude-sonnet-5-5", [])));
+    const listed = new Budget({ limits: { requests: 1 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, listed).complete(req);
+    expect(listed.snapshot()).toMatchObject({ unknown: 0, cost: { used: units("claude-sonnet-5-5") } });
+
+    stubFetch(() => streamed(fallback("claude-not-in-the-list", [])));
+    const unlisted = new Budget({ limits: { requests: 1 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, unlisted).complete(req);
+    expect(unlisted.snapshot()).toMatchObject({ unknown: 1, cost: { used: 0 } });
+  });
+
+  it("prices a declined fallback attempt with output at its own model's rates, and one with none as unknown", async () => {
+    const declined = { input_tokens: 90, output_tokens: 30, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 };
+    const hop = (output_tokens: number) => ({ type: "message", model: "claude-opus-5-5", ...declined, output_tokens, cache_creation: null });
+    stubFetch(() => streamed(fallback("claude-sonnet-5-5", [hop(30)])));
+    const withOutput = new Budget({ limits: { requests: 1 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, withOutput).complete(req);
+    expect(withOutput.snapshot()).toMatchObject({ unknown: 0, cost: { used: units("claude-opus-5-5", declined) + units("claude-sonnet-5-5") } });
+
+    stubFetch(() => streamed(fallback("claude-sonnet-5-5", [hop(0)])));
+    const without = new Budget({ limits: { requests: 1 } });
+    await new AnthropicProvider("claude-opus-5-5", undefined, without).complete(req);
+    expect(without.snapshot()).toMatchObject({ unknown: 1, cost: { used: units("claude-sonnet-5-5") } });
+  });
+
+  it.each(["error", "cut"] as const)("settles a stream that began with a success status and then ended by %s once, as unknown", async (end) => {
+    const sent = stubFetch(() => streamed({}, end));
+    const budget = new Budget({ limits: { requests: 3 } });
+    const err = await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete(req).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(BudgetRefusal);
+    expect(sent).toHaveLength(1);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1, cost: { used: 0 } });
+  });
+
+  it("counts no request for a token count", async () => {
+    const sent = stubFetch(() => json({ input_tokens: 7 }));
+    const budget = new Budget({ limits: { requests: 1 } });
+    expect(await new AnthropicProvider("claude-opus-5-5", undefined, budget).countTokens(req)).toBe(7);
+    expect(sent).toEqual(["POST /v1/messages/count_tokens"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 0 }, unknown: 0 });
+  });
+
+  it("does not retry a reply lost after the attempt was sent, in a run whose only limit is dollars", async () => {
+    const sent = stubFetch(() => {
+      throw new TypeError("fetch failed");
+    }, () => streamed());
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const err = await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete(req).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BudgetRefusal);
+    expect(err).toMatchObject({ reason: "unknown", refused: "request" });
+    expect(sent).toEqual(["POST /v1/messages"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1 });
+  });
+
+  // Step 9's review (answers.md item 30 (1)): a request with over 100 pictures looks up the model's window first; that
+  // lookup is not a model request, so with one request allowed the reply is still asked for and settled from its usage.
+  it("counts no request for the window lookup of a request with over 100 pictures", async () => {
+    const sent = stubFetch(() => json({ type: "model", id: "claude-opus-5-5", max_input_tokens: 1_000_000 }), () => streamed());
+    const budget = new Budget({ limits: { requests: 1 } });
+    const pictures: Message["parts"] = Array.from({ length: 101 }, (_, i) => ({ type: "image", id: i + 1, mediaType: "image/png", data: Buffer.from([0x89, 0x50]) }));
+    await new AnthropicProvider("claude-opus-5-5", undefined, budget).complete({ ...req, messages: [{ role: "user", parts: pictures }] });
+    expect(sent).toEqual(["GET /v1/models/claude-opus-5-5", "POST /v1/messages"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 0, cost: { used: units("claude-opus-5-5") } });
+  });
+});
+
 // Release 9 plan, step 7 (Q16 (a); assumption 17): replies kept after a Summarize choice that no longer follow what they
 // were made after go to Anthropic without their thinking. A stand-in leads, so no request leaves the machine; the payload
 // is what toAnthropic makes of what the session sends.
@@ -477,5 +621,147 @@ describe("after a Summarize choice", () => {
     await session.send("next");
     expect(blocks(lead.seen.at(-1)!)).not.toContain("thinking");
     expect(replies(lead.seen.at(-1)!)).toEqual([[{ type: "text", text: "One." }]]);
+  });
+});
+
+// Release 12a plan, step 25 (A19): what reaches Anthropic of the model's limits. The requests are ones a session with
+// limits set built, recorded by a stand-in lead that counts each request with the budget (so each part's figures
+// differ), then sent through the real adapter, made after the stand-in for the network is in place, each body kept as
+// the bytes sent. None of these tests claims a cache hit.
+describe("the model's limits in the request body (release 12a plan, step 25)", () => {
+  class TooLong extends Error {
+    status = 400;
+  }
+  class Refused extends Error {
+    status = 400;
+  }
+  type Sent = Omit<CompletionRequest, "signal" | "shrunk" | "leftOut">;
+  class Recorder implements Provider {
+    readonly id = "fake:a";
+    readonly seen: Sent[] = [];
+    constructor(private readonly turns: (Turn | Error)[], private readonly budget: Budget) {}
+    async complete(req: CompletionRequest): Promise<Turn> {
+      this.budget.takeRequest();
+      const { signal: _signal, shrunk: _shrunk, leftOut: _leftOut, ...rest } = req;
+      this.seen.push(structuredClone(rest));
+      const next = this.turns.shift()!;
+      if (next instanceof Error) throw next;
+      return next;
+    }
+    tooLong(err: unknown): boolean {
+      return err instanceof TooLong;
+    }
+  }
+  const echo = defineTool("echo", "Echo text back", z.object({ text: z.string() }), async ({ text }) => text);
+  // The requests a session with a request limit of 99 sent its lead while `go` ran, and the session.
+  async function recorded(turns: (Turn | Error)[], go: (s: Session) => Promise<unknown>, transcript?: Transcript) {
+    const budget = new Budget({ limits: { requests: 99 } });
+    const lead = new Recorder(turns, budget);
+    const session = new Session({
+      lead, tools: [echo], system: "s", ctx: await tempContext(), bus: new Bus(), budget, ask: async () => true, ...(transcript && { transcript }),
+    });
+    await go(session);
+    return { seen: lead.seen, session };
+  }
+  // The part's text with `used` of the 99 requests used, as budgetText words it.
+  const told = (used: number) =>
+    limitsText({ time: { used: 0, max: undefined }, requests: { used, max: 99 }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working")!;
+  const W55 = "Tachikoma's note, not the user's words.";
+  const occurrences = (body: unknown) => JSON.stringify(body).split(W55).length - 1;
+  const round = () => recorded([callTool("c1", "echo", { text: "ping" }), reply("done")], (s) => s.send("hi"));
+  // A prompt after a request that failed: the failed prompt's message stays, so the next request has two user
+  // messages in a row, which sentAll joins.
+  const afterFailure = () =>
+    recorded([new Error("the network went away"), reply("ok")], async (s) => {
+      await s.send("one");
+      await s.send("two");
+    });
+  // A picture the lead refuses with a 400; the session's question is answered yes, so it asks again without it.
+  const picture = { type: "image", id: 1, mediaType: "image/png", data: Buffer.from("png") } as const;
+  const refusedPicture = () => recorded([new Refused("Could not process image"), reply("ok")], (s) => s.send([{ type: "text", text: "see " }, picture]));
+  // A session's file, its start line written; a session only shortens what it saves.
+  function saved() {
+    const dir = tempDir("tachi-limits-");
+    const t = new Transcript(path.join(dir, "s.jsonl"), path.join(dir, "s", "pictures"), { inherits: true });
+    t.write({ t: "start", v: 1, id: "s", project: dir, lead: "fake:a", version: "0.12.0", print: false, system: "s", tools: [echo.spec] });
+    return t;
+  }
+  // A shortening inside the second turn, after its round of calls.
+  const shortened = () =>
+    recorded([reply("noted"), callTool("c1", "echo", { text: "ping" }), new TooLong("prompt is too long"), reply("S."), reply("done")], async (s) => {
+      await s.send("first");
+      await s.send("do it");
+    }, saved());
+  // A session saved to its file and read back.
+  async function savedAndRead() {
+    const t = saved();
+    const { session } = await recorded([callTool("c1", "echo", { text: "ping" }), reply("done")], (s) => s.send("hi"), t);
+    const r = readTranscript(t.file, t.pictures);
+    if ("problem" in r) throw new Error(r.problem);
+    return { live: session.messages, read: r.messages };
+  }
+
+  beforeEach(() => vi.stubEnv("ANTHROPIC_API_KEY", "test-key"));
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+  // The body the adapter sends for `req`; a request the lead's pictures were refused by is refused by this one.
+  async function body(req: Sent): Promise<{ messages: { role: string; content: { type: string; text?: string }[] }[] }> {
+    const bodies: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      const start = { type: "message_start", message: message({ content: [{ type: "text", text: "ok", citations: null }] } as Partial<BetaMessage>) };
+      const events = [["message_start", start], ["message_stop", { type: "message_stop" }]];
+      const text = events.map(([event, data]) => `event: ${event as string}\ndata: ${JSON.stringify(data)}\n\n`).join("");
+      return new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    const provider = new AnthropicProvider("claude-opus-5-5");
+    await provider.complete({ ...req, ...(req.refusedBy !== undefined && { refusedBy: provider.id }) });
+    return JSON.parse(bodies[0]!);
+  }
+  const block = (text: string) => ({ type: "text", text });
+
+  it("sends the part as a text block of its own, last in its message, the earlier messages unchanged after a tool round", async () => {
+    const { seen } = await round();
+    const first = await body(seen[0]!);
+    const second = await body(seen[1]!);
+    expect(first.messages).toEqual([{ role: "user", content: [block("hi"), block(told(0))] }]);
+    expect(second.messages.slice(0, 1)).toEqual(first.messages);
+    const results = second.messages[2]!;
+    expect([results.role, results.content.map((b) => b.type), results.content.at(-1)]).toEqual(["user", ["tool_result", "text"], block(told(1))]);
+  });
+
+  it("joins a prompt after a failed request to it as sentAll does, the earlier user message the one entry changed", async () => {
+    const { seen } = await afterFailure();
+    const first = await body(seen[0]!);
+    const second = await body(seen[1]!);
+    expect(first.messages).toEqual([{ role: "user", content: [block("one"), block(told(0))] }]);
+    // Changed: the one user message grew by the new prompt and its part, both parts there in order.
+    expect(second.messages).toEqual([{ role: "user", content: [block("one"), block(told(0)), block("two"), block(told(1))] }]);
+  });
+
+  it("keeps the part last and its text unchanged in the request sent again without the pictures", async () => {
+    const { seen } = await refusedPicture();
+    expect(seen[1]!.refusedBy).toBe("fake:a");
+    const again = await body(seen[1]!);
+    const content = again.messages[0]!.content;
+    expect(content.map((b) => b.type)).toEqual(["text", "text", "text"]);
+    expect(content.at(-1)).toEqual(block(told(0)));
+    expect(seen[0]!.messages[0]!.parts.at(-1)).toMatchObject({ text: told(0), from: "limits" });
+  });
+
+  it("sends exactly one part in the one message after a shortening inside a turn", async () => {
+    const { seen } = await shortened();
+    const after = await body(seen.at(-1)!);
+    expect(after.messages).toHaveLength(1);
+    expect(occurrences(after)).toBe(1);
+    expect(after.messages[0]!.content.at(-1)!.text!.startsWith(W55)).toBe(true);
+  });
+
+  it("sends the same body for a conversation saved and read back as for the live one", async () => {
+    const { live, read } = await savedAndRead();
+    expect(occurrences(live)).toBe(2);
+    expect(await body({ system: "s", messages: sentAll(read), tools: [] })).toEqual(await body({ system: "s", messages: sentAll(live), tools: [] }));
   });
 });

@@ -5,15 +5,18 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
+import type { ChatGPTAuth } from "../../src/auth/access.js";
 import { privateDir } from "../../src/auth/private.js";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
+import { limitsText } from "../../src/core/budgetText.js";
 import type { ErrorEvent, Events } from "../../src/core/bus.js";
 import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
-import { callText } from "../../src/core/exportText.js";
+import { callText, exportText } from "../../src/core/exportText.js";
 import { characters } from "../../src/core/fit.js";
 import type { InstructionFile } from "../../src/core/instructions.js";
 import { type Ask, Declined, type Judge, PermissionGate } from "../../src/core/permissions.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
-import { type Conversation, Session, truncateLeaving, UNSAVED } from "../../src/core/session.js";
+import { type Conversation, Session, truncateLeaving, type TypedSkill, UNSAVED } from "../../src/core/session.js";
 import { CHECKPOINTS, copySession, INCOMPLETE, RESTORES } from "../../src/core/sessions.js";
 import { localDate, setupNote, type Told } from "../../src/core/setup.js";
 import { CANCELLED, INSTRUCTIONS, LATER_PART, STILL_TOO_BIG } from "../../src/core/shorten.js";
@@ -32,7 +35,7 @@ import {
   type Turn,
 } from "../../src/core/types.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
-import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
+import { LocalExecutor, LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Unknown } from "../../src/exec/workspace.js";
 import { type Event, type Hook, readHooks } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
@@ -40,6 +43,8 @@ import { type Ran, runHook } from "../../src/hooks/run.js";
 import type { Offered } from "../../src/mcp/servers.js";
 import type { McpTools } from "../../src/mcp/tools.js";
 import type { Effort } from "../../src/providers/anthropic.js";
+import { ChatGPTProvider } from "../../src/providers/chatgpt.js";
+import { OpenAIProvider } from "../../src/providers/openai.js";
 import { fitted, LIMITS } from "../../src/providers/pictures.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
@@ -1672,6 +1677,14 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
   const tooLongLine = (session: Session, lead: string, window: number) =>
     `The request is too long for ${lead}: about ${characters(session.system, sentAll(session.messages), [echo.spec]).toLocaleString("en-US")} tokens, ` +
     `against a window of ${window.toLocaleString("en-US")}.`;
+
+  // Release 12a plan, step 11 (A5), the step's review: the lead's reply's reported cost (OpenRouter's; the checks file,
+  // section 3b's 0.0000054 dollars) goes with its usage, so the status line shows what the budget counts.
+  it("reports the lead's reply's reported cost with its usage", async () => {
+    const { session, usages } = await setup(new FakeProvider("a", [{ ...reply("done"), cost: 0.0000054 }]));
+    await session.send("go");
+    expect(usages).toEqual([expect.objectContaining({ provider: "fake:a", cost: 0.0000054 })]);
+  });
 
   it("shortens before a request its estimate puts over the window, the request holding the new history and the prompt", async () => {
     const lead = new Lead("fake:a", [measured("noted"), summaryOf("The user sent many x."), reply("done")], 700);
@@ -3457,6 +3470,49 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       expect([errors.length, lead.seen.length]).toEqual([1, 4]);
     });
 
+    // Codex's review, carried to the rewind menu (answers.md item 57): the summary's own charge can bring a hard stop
+    // after its reply came back (Meter.run). Here its request sets a time limit already passed on the wall clock as it
+    // answers. Nothing is saved or changed: the stop's refusal is thrown, its hit already reported, so the window's
+    // report of it (rewind.ts, userRefused) says nothing more, as at /compact (item 33).
+    it("saves and changes nothing when its summary's charge brings a hard stop, throwing the stop's refusal", async () => {
+      const budget = new Budget({ counts: "wall", start: 0, now: () => 120_000 });
+      const hits: string[] = [];
+      budget.onHit((r) => hits.push(r));
+      const stopping = () => {
+        budget.set("time", 60_000);
+        return summaryOf("S");
+      };
+      const lead = new Lead("fake:a", [...three(), stopping], 1_000_000);
+      const { session, transcript, summaries, errors } = await started(lead, { budget });
+      await talk(session, "one", "two", "three");
+      const messages = structuredClone(session.messages);
+      const lines = savedLines(transcript).length;
+      const refused = await session.summarize(2, "up to").catch((err: unknown) => err);
+      expect(refused).toBeInstanceOf(BudgetRefusal);
+      expect(refused).toMatchObject({ reason: "time" });
+      expect([savedLines(transcript).length, session.messages, summaries, errors, hits]).toEqual([lines, messages, [], [], ["time"]]);
+      budget.userRefused(refused as BudgetRefusal); // as the window reports it (rewind.ts)
+      expect(hits).toEqual(["time"]);
+    });
+
+    // answers.md item 59: the clock stepped back after the hard stop, so the stop has no refusal to give: the summary
+    // is saved as normal, nothing thrown, as at /compact.
+    it("summarizes as normal when the clock steps back after its summary's hard stop", async () => {
+      let at = 120_000;
+      const budget = new Budget({ counts: "wall", start: 0, now: () => at });
+      const back = () => {
+        budget.set("time", 60_000);
+        at = 0;
+        return summaryOf("S");
+      };
+      const lead = new Lead("fake:a", [...three(), back], 1_000_000);
+      const { session, transcript, errors } = await started(lead, { budget });
+      await talk(session, "one", "two", "three");
+      expect(await session.summarize(2, "up to")).toEqual({ summary: "S" });
+      expect([budget.signal.aborted, budget.snapshot().blocked]).toEqual([true, undefined]);
+      expect([errors, savedLines(transcript).at(-1)?.t]).toEqual([[], "summarized"]);
+    });
+
     // Q14 (a): the line is saved, but the file cannot be read back.
     it("says Q14's line when its saved line cannot be read back, refusing every later prompt, rewind and summary with it", async () => {
       const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
@@ -3493,6 +3549,326 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       const { session, transcript } = await setup(new Lead("fake:a", []));
       await expect(session.summarize(1, "from")).rejects.toThrow(/^Session\.summarize needs the rewinding option$/);
       expect(existsSync(transcript.file)).toBe(false);
+    });
+  });
+
+  // Release 12a plan, step 14: a request the budget refuses ends what asked for it, quietly: a turn ends with the limit
+  // ending, with no provider error, no StopFailure and no shortening line; /compact's and /lead's shortening hand the
+  // refusal back. A metered provider is an OpenAIProvider of kind ollama made after the global fetch is stubbed (the
+  // plan's Part D); the stub answers each request with the next of `replies`, whatever address is asked.
+  describe("a request the budget refuses (release 12a plan, step 14)", () => {
+    const chat = (message: Record<string, unknown>, finish = "stop", prompt = 100) => ({
+      id: "c1",
+      object: "chat.completion",
+      created: 0,
+      model: "m",
+      choices: [{ index: 0, finish_reason: finish, logprobs: null, message: { role: "assistant", refusal: null, content: null, ...message } }],
+      usage: { prompt_tokens: prompt, completion_tokens: 20, total_tokens: prompt + 20 },
+    });
+    const echoes = chat({ tool_calls: [{ id: "c1", type: "function", function: { name: "echo", arguments: '{"text":"ping"}' } }] }, "tool_calls");
+    // One reply whose usage makes the lead's ratio so large that any later request is past a small /autocompact size.
+    const huge = chat({ content: "noted" }, "stop", 1_000_000);
+    function stubbed(...replies: object[]) {
+      const sent: unknown[] = [];
+      vi.stubGlobal("fetch", async (_url: string | URL, init?: RequestInit) => {
+        sent.push(JSON.parse(String(init?.body)));
+        const next = replies.shift();
+        if (!next) throw new Error("no more replies in this test");
+        return new Response(JSON.stringify(next), { status: 200, headers: { "content-type": "application/json" } });
+      });
+      onTestFinished(() => void vi.unstubAllGlobals());
+      return sent;
+    }
+    const hitsOf = (budget: Budget) => {
+      const hits: string[] = [];
+      budget.onHit((r) => hits.push(r));
+      return hits;
+    };
+    const stopHooks: Said[] = [{ event: "StopFailure" }, { event: "Stop" }];
+
+    it("ends the turn with the limit ending when the request after a round of calls is refused, saying nothing else", async () => {
+      const sent = stubbed(echoes);
+      const budget = new Budget({ limits: { requests: 1 } });
+      const hits = hitsOf(budget);
+      const { session, errors, inputs } = await setup(new OpenAIProvider("ollama", "m", budget), { budget }, stopHooks);
+      expect(await session.send("go")).toEqual({ limit: "requests" });
+      expect(session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+      // No part of the model's limits: the request after them was refused, so no request reads them (release 12a plan,
+      // step 25; A19; answers.md item 46).
+      expect(session.messages[2]!.parts).toEqual([{ type: "tool_result", callId: "c1", output: "ping", isError: false }]);
+      expect([sent.length, errors, inputs(), hits]).toEqual([1, [], [], ["requests"]]);
+    });
+
+    it("counts the --fallback retry as a request, and ends the turn with the limit ending when none is left for it", async () => {
+      const refused = chat({ content: "" }, "content_filter");
+      const sent = stubbed(refused, chat({ content: "rescued" }), refused);
+      const two = new Budget({ limits: { requests: 2 } });
+      const rescued = await setup(new OpenAIProvider("ollama", "a", two), { budget: two, fallback: new OpenAIProvider("ollama", "b", two) });
+      expect(await rescued.session.send("go")).toBeUndefined();
+      expect([texts(rescued.session.messages.at(-1)!), two.snapshot().requests.used]).toEqual([["rescued"], 2]);
+      const one = new Budget({ limits: { requests: 1 } });
+      const hits = hitsOf(one);
+      const { session, errors, inputs } = await setup(new OpenAIProvider("ollama", "a", one), { budget: one, fallback: new OpenAIProvider("ollama", "b", one) }, stopHooks);
+      expect(await session.send("go")).toEqual({ limit: "requests" });
+      expect([sent.length, errors, inputs(), hits, session.messages.map((m) => m.role)]).toEqual([3, [], [], ["requests"], ["user"]]);
+    });
+
+    it("ends the turn with the limit ending when its shortening's summary request is refused, saying no shortening line", async () => {
+      const sent = stubbed(huge);
+      const budget = new Budget();
+      // The request limit is set to the one already used as the summary request is made, so the second turn starts
+      // (step 15 asks the controller at a turn's start) and its summary request is the first thing refused (step 15's
+      // review, fix 4).
+      const lead = new OpenAIProvider("ollama", "m", budget);
+      const complete = lead.complete.bind(lead);
+      let asked = 0;
+      lead.complete = (req) => {
+        if (isSummary(req)) (asked++, budget.set("requests", 1));
+        return complete(req);
+      };
+      const { session, errors, summaries, inputs } = await setup(lead, { budget }, stopHooks);
+      await session.send(big);
+      const fired = inputs().length; // the first turn's own Stop
+      session.autoCompact = 1000;
+      expect(await session.send("now this")).toEqual({ limit: "requests" });
+      expect([sent.length, errors, summaries, inputs().slice(fired)]).toEqual([1, [], [], []]);
+      expect(asked).toBe(1); // the summary request was made, and was what the limit refused
+    });
+
+    it("hands the refusal back from /compact's and /lead's shortening, saying nothing and changing nothing", async () => {
+      stubbed(huge);
+      const budget = new Budget({ limits: { requests: 1 } });
+      const hits = hitsOf(budget);
+      const { session, errors, summaries } = await setup(new OpenAIProvider("ollama", "m", budget), { budget });
+      await session.send(big);
+      const before = structuredClone(session.messages);
+      const compacted = await session.compact("");
+      expect(compacted).toBeInstanceOf(BudgetRefusal);
+      expect(compacted).toMatchObject({ reason: "requests" });
+      const smaller: Provider = { id: "fake:b", complete: async () => reply("hi"), contextWindow: async () => 1000 };
+      const made = await session.makeRoom(smaller);
+      expect(made).toBeInstanceOf(BudgetRefusal);
+      expect([errors, summaries, session.messages, session.lead.id, hits]).toEqual([[], [], before, "ollama:m", ["requests"]]);
+      expect(session.budget).toBe(budget);
+    });
+
+    // Codex's review (answers.md item 56): the summary's own charge can bring a hard stop after its reply came back, as
+    // a request's meter settles it (Meter.run). Here its request sets a time limit already passed on the wall clock as
+    // it answers. Then the shortening replaces nothing and writes no line: it is the stop's refusal, its hit already
+    // reported, so the window's report of it says nothing more.
+    const stoppedBy = (budget: Budget) => () => {
+      budget.set("time", 60_000);
+      return reply("S.");
+    };
+    const pastAMinute = () => new Budget({ counts: "wall", start: 0, now: () => 120_000 });
+
+    it("replaces nothing on /compact when its summary's charge brings a hard stop, handing back the stop's refusal", async () => {
+      const budget = pastAMinute();
+      const hits = hitsOf(budget);
+      const lead = new Lead("fake:a", [measured("noted"), stoppedBy(budget)], 1_000_000);
+      const { session, errors, summaries, transcript } = await setup(lead, { budget });
+      await session.send(big);
+      const before = structuredClone(session.messages);
+      const compacted = await session.compact("");
+      expect(compacted).toBeInstanceOf(BudgetRefusal);
+      expect(compacted).toMatchObject({ reason: "time" });
+      expect([errors, summaries, session.messages, hits]).toEqual([[], [], before, ["time"]]);
+      expect(savedLines(transcript).some((l) => l.t === "shortened")).toBe(false);
+      budget.userRefused(compacted as BudgetRefusal); // as the window reports it (queue.ts, limitRefused)
+      expect(hits).toEqual(["time"]);
+    });
+
+    // answers.md item 59: a hard stop whose limit no longer blocks by the time the line is written (the clock stepped
+    // back, a known limit), so the stop has no refusal to give, is no limit's: the shortening is saved as normal, as
+    // the meter and #stoppable treat that state, and nothing is thrown.
+    it("shortens as normal on /compact when the clock steps back after its summary's hard stop", async () => {
+      let at = 120_000;
+      const budget = new Budget({ counts: "wall", start: 0, now: () => at });
+      const back = () => {
+        budget.set("time", 60_000);
+        at = 0;
+        return reply("S.");
+      };
+      const lead = new Lead("fake:a", [measured("noted"), back], 1_000_000);
+      const { session, errors, summaries, transcript } = await setup(lead, { budget });
+      await session.send(big);
+      expect(await session.compact("")).toBeUndefined();
+      expect([budget.signal.aborted, budget.snapshot().blocked]).toEqual([true, undefined]);
+      expect([errors, summaries, savedLines(transcript).filter((l) => l.t === "shortened").length]).toEqual([[], ["S."], 1]);
+    });
+
+    // Inside a turn, whose signal carries the budget's stop, a stop by the summary's charge is already caught as the
+    // reply comes back (shorten.ts, ask); one that comes after it, before the line is written, was not. Here the time
+    // limit is set as the shortening reads the using-superpowers text, its last step before the line.
+    it("replaces nothing when a hard stop comes during the turn's own shortening, after its summary, ending with the limit", async () => {
+      const budget = pastAMinute();
+      let armed = false;
+      const superpowers = () => (armed && budget.set("time", 60_000), undefined);
+      const lead = new Lead("fake:a", [measured("noted"), summaryOf("S."), reply("after")], 1_000_000);
+      const { session, errors, summaries, transcript } = await setup(lead, { budget, superpowers });
+      session.autoCompact = 700;
+      await session.send(big);
+      const before = structuredClone(session.messages);
+      armed = true;
+      expect(await session.send("now this")).toMatchObject({ limit: "time" });
+      expect([errors, summaries, session.messages.slice(0, before.length), lead.seen.length]).toEqual([[], [], before, 2]);
+      expect(savedLines(transcript).some((l) => l.t === "shortened")).toBe(false);
+    });
+
+    it("replaces nothing when the turn's own shortening's summary charge brings a hard stop, ending with the limit", async () => {
+      const budget = pastAMinute();
+      const lead = new Lead("fake:a", [measured("noted"), stoppedBy(budget), reply("after")], 1_000_000);
+      const { session, errors, summaries, transcript } = await setup(lead, { budget });
+      session.autoCompact = 700;
+      await session.send(big);
+      const before = structuredClone(session.messages);
+      expect(await session.send("now this")).toMatchObject({ limit: "time" });
+      expect([errors, summaries, session.messages.slice(0, before.length), lead.seen.length]).toEqual([[], [], before, 2]);
+      expect(savedLines(transcript).some((l) => l.t === "shortened")).toBe(false);
+    });
+  });
+
+  // Release 12a plan, step 25 (A19): a shortening inside a turn leaves the one new message with one part of the model's
+  // limits, last, with the figures when it is built; one between turns adds none.
+  describe("the model told its limits (release 12a plan, step 25)", () => {
+    // A lead that counts each request with the budget, as the real providers' meters do.
+    class Counted extends Lead {
+      constructor(id: string, turns: Script[], window: number | null, private readonly budget: Budget) {
+        super(id, turns, window);
+      }
+      override async complete(req: CompletionRequest): Promise<Turn> {
+        this.budget.takeRequest();
+        return super.complete(req);
+      }
+    }
+    const told = (used: number): Part => ({
+      type: "text",
+      text: limitsText({ time: { used: 0, max: undefined }, requests: { used, max: 99 }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working")!,
+      from: "limits",
+    });
+    const marked = (m: Message) => m.parts.filter((p) => p.type === "text" && p.from === "limits");
+    const limited = () => new Budget({ limits: { requests: 99 } });
+    const huge = "x".repeat(1500);
+    // The words of W55 and W56 that no export may print.
+    const words = ["Tachikoma's note, not the user's words", "Tachikoma stops the work itself"];
+    const round = callText({ type: "tool_call", id: "c1", name: "echo", input: { text: "one" } }, "one");
+    // At the start of the second turn, over the window of 2,000 at a ratio of 1.
+    const atStart = (id: string, budget: Budget) => new Counted(id, [measured("noted"), summaryOf("Many x."), reply("done")], 2000, budget);
+    // After the second turn's round of calls, too long for the lead.
+    const during = (id: string, budget: Budget) =>
+      new Counted(id, [measured("noted"), callTool("c1", "echo", { text: "one" }), new TooLong("prompt is too long"), summaryOf("S."), reply("done")], 1_000_000, budget);
+
+    it("before the turn's first reply, the new message holds the kept prompt without its old part and one part, last, after the summary's request", async () => {
+      const budget = limited();
+      const lead = atStart("fake:a", budget);
+      const { session, summaries } = await setup(lead, { budget });
+      await session.send(huge);
+      await session.send("now this");
+      expect(summaries).toEqual(["Many x."]);
+      // The summary request: the conversation's own parts, the instructions' message none.
+      expect(lead.seen[1]!.messages.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+      expect(lead.seen[2]!.messages).toEqual([{ role: "user", parts: [{ type: "text", text: shortened("Many x.", "now this") }, told(2)] }]);
+      expect(session.messages[0]).toEqual(lead.seen[2]!.messages[0]);
+      expect(exportText(session.messages, "fake:a")).not.toMatch(new RegExp(words.join("|")));
+    });
+
+    it("after a round of calls, the round's text holds none of the part, the kept prompt no old part, and the new message one part, last", async () => {
+      const budget = limited();
+      const lead = during("fake:a", budget);
+      const { session, summaries } = await setup(lead, { budget });
+      await session.send(big);
+      await session.send("do it");
+      expect(summaries).toEqual(["S."]);
+      const sent = lead.seen[4]!.messages;
+      expect(sent).toHaveLength(1);
+      const text = `${shortened("S.", "do it")}\n\nThe latest round of tool calls, and their results:\n${round}`;
+      expect(sent[0]!.parts).toEqual([{ type: "text", text }, told(4)]);
+      expect(exportText(session.messages, "fake:a")).not.toMatch(new RegExp(words.join("|")));
+    });
+
+    it.each(["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"])(
+      "on Claude Sonnet 5.5 (%s) in a window, gives the part to a shortening before the turn's first reply and none after a round",
+      async (id) => {
+        const first = limited();
+        const start = atStart(id, first);
+        const a = await setup(start, { budget: first, interactive: true });
+        await a.session.send(huge);
+        await a.session.send("now this");
+        expect(marked(start.seen[2]!.messages[0]!)).toEqual([told(2)]);
+        const second = limited();
+        const mid = during(id, second);
+        const b = await setup(mid, { budget: second, interactive: true });
+        await b.session.send(big);
+        await b.session.send("do it");
+        expect(mid.seen[4]!.messages.map((m) => marked(m))).toEqual([[]]);
+      },
+    );
+
+    // The review of ea0ee82 (answers.md items 66 and 67, "Keep it"): the copy a Sonnet 5.5 fallback is sent in a window
+    // leaves the part out of tool results and keep-going messages only, so the message a shortening after a round of
+    // calls made keeps its part.
+    it("in a window, a refusal after a shortening after a round sends a Sonnet 5.5 fallback the new message with its part", async () => {
+      const budget = limited();
+      const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+      const lead = new Counted("fake:a", [measured("noted"), callTool("c1", "echo", { text: "one" }), new TooLong("prompt is too long"), summaryOf("S."), refused], 1_000_000, budget);
+      const rescue = new Counted("anthropic:claude-sonnet-5-5", [reply("rescued")], null, budget);
+      const { session } = await setup(lead, { budget, interactive: true, fallback: rescue });
+      await session.send(big);
+      await session.send("do it");
+      expect(rescue.seen[0]!.messages).toEqual(lead.seen[4]!.messages);
+      expect(rescue.seen[0]!.messages.map((m) => marked(m))).toEqual([[told(4)]]);
+    });
+
+    // The same copy leaves the part out of a keep-going message (answers.md item 68): a Stop hook that blocks each time,
+    // so the turn goes on until its 8 blocks in a row; the lead's second request is refused and rescued.
+    it("in a window, a refusal after a Stop hook's block sends a Sonnet 5.5 fallback the keep-going message without its part", async () => {
+      const budget = limited();
+      const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+      const again = Array.from({ length: 7 }, () => reply("again"));
+      const lead = new Counted("anthropic:claude-opus-5-5", [reply("first"), refused, ...again], null, budget);
+      const rescue = new Counted("anthropic:claude-sonnet-5-5", [reply("rescued")], null, budget);
+      const stop = JSON.stringify({ decision: "block", reason: "go on" });
+      const { session } = await setup(lead, { budget, interactive: true, fallback: rescue }, [{ event: "Stop", stdout: stop }]);
+      await session.send("hi");
+      const going = { type: "text", text: "Stop hook feedback:\ngo on", from: "hooks" };
+      expect(rescue.seen[0]!.messages.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+      expect(rescue.seen[0]!.messages[2]!.parts).toEqual([going]);
+      expect(session.messages.slice(0, 3).map((m) => marked(m))).toEqual([[told(0)], [], [told(1)]]);
+      expect(session.messages[2]!.parts).toEqual([going, told(1)]);
+    });
+
+    // The pictures question's retry to that fallback is sent the same copy (answers.md item 68).
+    it("in a window, a Sonnet 5.5 fallback sent again without the pictures is sent the copy without the part again", async () => {
+      const budget = limited();
+      const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+      const lead = new Counted("anthropic:claude-opus-5-5", [callTool("c1", "echo", { text: "one" }), refused], null, budget);
+      const failed = Object.assign(new Error("failed with 400"), { status: 400 });
+      const rescue = new Counted("anthropic:claude-sonnet-5-5", [failed, reply("rescued")], null, budget);
+      const { session } = await setup(lead, { budget, interactive: true, fallback: rescue, ask: async () => true });
+      await session.send([{ type: "text", text: "see " }, { type: "image", id: 1, mediaType: "image/png", data: Buffer.from([0x89, 0x50, 0x4e, 0x47]) }]);
+      expect(rescue.seen.map((r) => r.refusedBy)).toEqual([undefined, "anthropic:claude-sonnet-5-5"]);
+      expect(rescue.seen.map((r) => r.messages.map((m) => marked(m)))).toEqual([[[told(0)], [], []], [[told(0)], [], []]]);
+      expect(marked(session.messages[2]!)).toEqual([told(1)]);
+    });
+
+    it("adds none on /compact between turns", async () => {
+      const budget = limited();
+      const lead = new Counted("fake:a", [measured("noted"), summaryOf("Compacted.")], 1_000_000, budget);
+      const { session } = await setup(lead, { budget });
+      await session.send(big);
+      expect(await session.compact("")).toBeUndefined();
+      expect(session.messages).toEqual([typed("This conversation was shortened. A summary of everything before this point:\n\nCompacted.")]);
+    });
+
+    it("measures the request before it is sent with the part in it", async () => {
+      const budget = limited();
+      const measuredAsked: Message[][] = [];
+      const lead = Object.assign(new Counted("fake:a", [reply("ok")], 1_000_000, budget), {
+        countTokens: async (req: CompletionRequest) => (measuredAsked.push(structuredClone(req.messages)), 10),
+      });
+      const { session } = await setup(lead, { budget });
+      await session.send("hi");
+      expect(measuredAsked[0]!.at(-1)!.parts).toEqual([{ type: "text", text: "hi" }, told(0)]);
     });
   });
 });
@@ -3559,10 +3935,12 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
   // `judge` is auto mode's, which says no at once unless given. With `worker`, the lead has delegate, its subagents running
   // on that model with the lead's hooks, and the session has their Tasks. With `commands`, a stand-in executor, the lead's
   // shell, shell_output and stop_task are the real ones (tools/commands.ts), their commands in those Tasks. `mcp`, the
-  // session's MCP tools.
+  // session's MCP tools. `budget`, `interactive` and `lead`, the session's controller, whether it is a window's, and its
+  // lead's id; `setup`, the lead's setup and date (release 12a plan, step 25).
   async function setup(o: {
     mode: Mode5; says: Says[]; turns: Turn[]; answers?: Answers; transcript?: Transcript; root?: string; tools?: Tool[]; judge?: Judge;
     inbox?: () => string[]; worker?: Provider; commands?: Executor; mcp?: McpTools;
+    budget?: Budget; interactive?: boolean; lead?: string; setup?: ConstructorParameters<typeof Session>[0]["setup"];
   }) {
     const root = o.root ?? (await folder());
     const { script, seq, out } = await hookFolder();
@@ -3615,6 +3993,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     const where: Where = { sessionId: () => "s1", transcript: () => undefined, root, mode: () => gate.mode, effort: () => undefined, lead: () => "fake:a" };
     const ctx = { root, executor: o.commands ?? new LocalExecutor(), workspace: new LocalWorkspace(root), gate };
     const lead = new FakeProvider("a", o.turns);
+    if (o.lead) (lead as { id: string }).id = o.lead;
     const given = new Hooks({ hooks, off: false, leftOut: [] }, where, bus); // a test may set others in their place
     const worker = o.worker;
     const tasks = worker || o.commands
@@ -3637,7 +4016,16 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       ...(o.transcript ? { transcript: o.transcript } : {}),
       ...(o.inbox ? { inbox: o.inbox } : {}),
       ...(o.mcp ? { mcp: o.mcp } : {}),
+      ...(o.budget ? { budget: o.budget } : {}),
+      ...(o.interactive !== undefined ? { interactive: o.interactive } : {}),
+      ...(o.setup ? { setup: o.setup } : {}),
     });
+    // With a setup, a conversation that says what was told: the date and setup it is given first (system prompt plan,
+    // Task 7).
+    if (o.setup) {
+      const told = { date: o.setup.today(), setup: o.setup.now() };
+      session.load({ id: "s1", messages: [], system: "t", prompts: [], calls: [], nextPicture: 1, nextTask: 1, told, ...(o.transcript ? { transcript: o.transcript } : {}) });
+    }
     // Whole lines only: the last piece is empty once the hook has written its line, or the part of it written so far.
     const inputs = () => (existsSync(out) ? readFileSync(out, "utf8").split("\n").slice(0, -1).map((l) => JSON.parse(l) as Record<string, unknown>) : []);
     const errors = collectErrors(bus);
@@ -5832,6 +6220,115 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect([s.results(), s.lead.seen.length]).toEqual([[{ output: "ran echo hi", isError: false }], 2]);
     expect(s.errors.map((e) => [e.kind, e.attempted, e.message])).toEqual([["hook", "PostToolBatch hook", "PostToolBatch hook failed: listener broke"]]);
   });
+
+  // Release 12a plan, step 25 (A19, "Which messages get it"): the model's limits after a hooked batch's text and the
+  // rest the message takes, saved in its joined line; none on a message after which the turn ends.
+  describe("the model told its limits (release 12a plan, step 25)", () => {
+    // The stand-in lead counts no requests, so the part says none used.
+    const told: Part = {
+      type: "text",
+      text: limitsText({ time: { used: 0, max: undefined }, requests: { used: 0, max: 9 }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working")!,
+      from: "limits",
+    };
+    const marked = (m: Message) => m.parts.filter((p) => p.type === "text" && p.from === "limits");
+    const limited = () => new Budget({ limits: { requests: 9 } });
+    const answered = "Background task t1 (look) finished:\nfound it";
+    const savedLines = (file: string) => readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Line);
+
+    it("puts the part after a PostToolBatch hook's text, a background answer and a setup note, once, saved in the joined line", async () => {
+      const OFF: Setup = { sandbox: "off", git: "repo" };
+      const LIVE: Setup = { sandbox: "live", network: "on", git: "repo" };
+      let now: Setup = OFF;
+      const flip = defineTool("flip", "Changes the setup", z.object({}), async () => ((now = LIVE), "flipped"));
+      let asks = 0; // the prompt's message takes the inbox first, the results' message second
+      const inbox = () => (asks++ === 1 ? [answered] : []);
+      const p = pathsOf(path.join(await folder(), "s1.jsonl"));
+      const transcript = new Transcript(p.file, p.pictures);
+      transcript.write({ t: "start", v: 1, id: "s1", project: "p", lead: "fake:a", version: "0.8.0", print: false, system: "t", tools: [] });
+      const s = await setup({
+        mode: "never", says: [batchSays(after("PostToolBatch", { additionalContext: "batch checked" }))], turns: oneCall("flip", {}),
+        tools: [flip], inbox, transcript, budget: limited(), setup: { now: () => now, today: () => "2026-11-17", root: "C:\\proj", platform: "win32" },
+      });
+      expect(await s.session.send("go")).toBeUndefined();
+      const parts = s.lead.seen[1]!.at(-1)!.parts;
+      expect(parts.slice(0, 3)).toEqual([
+        { type: "tool_result", callId: "c1", output: "flipped", isError: false },
+        hookText("PostToolBatch", "batch checked"),
+        { type: "text", text: answered, from: "tasks" },
+      ]);
+      expect(parts[3]).toMatchObject({ from: "note", note: { setup: LIVE } });
+      expect(parts.slice(4)).toEqual([told]);
+      const lines = savedLines(p.file).filter((l) => l.t === "message" || l.t === "joined");
+      expect(lines[2]).toMatchObject({ t: "message", message: { role: "user", parts: [parts[0]] } });
+      expect(lines[3]).toEqual({ t: "joined", at: expect.any(String), message: { role: "user", parts: parts.slice(1) } });
+      const r = readTranscript(p.file, p.pictures);
+      if ("problem" in r) throw new Error(r.problem);
+      expect(r.messages).toEqual(s.session.messages);
+    });
+
+    it("adds no part when the PostToolBatch hook ends the turn", async () => {
+      const s = await setup({ mode: "never", says: [batchSays(block("Lint first"))], turns: shellCall("echo hi"), budget: limited() });
+      expect(await s.session.send("go")).toEqual({ stopped: "Lint first" });
+      expect(s.session.messages.map((m) => marked(m))).toEqual([[told], [], []]);
+    });
+
+    it("adds no part when a PreToolUse hook's continue: false stops the round", async () => {
+      const s = await setup({ mode: "never", says: [{ stdout: stops("Enough") }], turns: shellCall("echo hi"), budget: limited() });
+      expect(await s.session.send("go")).toEqual({ stopped: "Enough" });
+      expect(s.session.messages.map((m) => marked(m))).toEqual([[told], [], []]);
+    });
+
+    // A19 (answers.md item 46): a message after which the turn ends gets none, as no request reads it; the lead counts
+    // each request here, so the request after the keep-going message is refused.
+    it("adds no part to the keep-going message when the request after it is refused", async () => {
+      const budget = new Budget({ limits: { requests: 1 } });
+      const says: Says[] = [{ event: "Stop", stdout: "", seq: [block("run the tests")] }];
+      const s = await setup({ mode: "never", says, turns: [reply("done, I think"), reply("never")], budget });
+      const complete = s.lead.complete.bind(s.lead);
+      s.lead.complete = async (req) => (budget.takeRequest(), complete(req));
+      expect(await s.session.send("go")).toEqual({ limit: "requests" });
+      expect(s.lead.seen).toHaveLength(1);
+      expect(s.session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+      expect(s.session.messages[2]!.parts).toEqual([feedback("run the tests")]);
+    });
+
+    it("ends the message that keeps the turn going after a Stop hook with the part", async () => {
+      const says: Says[] = [{ event: "Stop", stdout: "", seq: [block("run the tests")] }];
+      const s = await setup({ mode: "never", says, turns: [reply("done, I think"), reply("the tests pass")], budget: limited() });
+      expect(await s.session.send("go")).toBeUndefined();
+      expect(s.lead.seen[1]!.at(-1)!.parts).toEqual([feedback("run the tests"), told]);
+    });
+
+    describe.each(["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"])("on Claude Sonnet 5.5 (%s)", (lead) => {
+      it("in a window, adds none to the keep-going message or a hooked batch's message", async () => {
+        const going = await setup({
+          mode: "never", says: [{ event: "Stop", stdout: "", seq: [block("run the tests")] }], turns: [reply("done"), reply("again")],
+          budget: limited(), interactive: true, lead,
+        });
+        await going.session.send("go");
+        expect(going.lead.seen[1]!.map((m) => marked(m))).toEqual([[told], [], []]);
+        const batch = await setup({
+          mode: "never", says: [batchSays(after("PostToolBatch", { additionalContext: "batch checked" }))], turns: shellCall("echo hi"),
+          budget: limited(), interactive: true, lead,
+        });
+        await batch.session.send("go");
+        expect(batch.lead.seen[1]!.map((m) => marked(m))).toEqual([[told], [], []]);
+      });
+
+      it("in a -p launch, adds it to a hooked batch's message", async () => {
+        const batch = await setup({
+          mode: "never", says: [batchSays(after("PostToolBatch", { additionalContext: "batch checked" }))], turns: shellCall("echo hi"),
+          budget: limited(), interactive: false, lead,
+        });
+        await batch.session.send("go");
+        expect(batch.lead.seen[1]!.at(-1)!.parts).toEqual([
+          { type: "tool_result", callId: "c1", output: "ran echo hi", isError: false },
+          hookText("PostToolBatch", "batch checked"),
+          told,
+        ]);
+      });
+    });
+  });
 });
 
 // System prompt plan, Task 7 (decisions 6 and 7): a lead session given a setup tells the model of a new date or setup
@@ -6790,7 +7287,7 @@ describe("Session, the lesson ask", { timeout: 15_000 }, () => {
     await s.done();
     const message = asked('shell {"command":"git push origin main"}', AUTH,
       'shell {"command":"git push --force-with-lease"}');
-    expect(s.asks()).toEqual([{ system: REQUEST, tools: [], cache: false,
+    expect(s.asks()).toEqual([{ system: REQUEST, tools: [], cache: false, optional: true, // release 12a plan, step 14
       messages: [{ role: "user", parts: [{ type: "text", text: message }] }] }]);
     expect(message.startsWith("Failed call: ")).toBe(true);
     // Every request the provider received but the turn's own three is the ask.
@@ -7110,7 +7607,7 @@ describe("Session, the offer of a skill (release 10 plan, step 22b)", { timeout:
     await s.session.send("go");
     const messages = structuredClone(s.session.messages);
     expect(s.lead.offers.map((o) => o.request)).toEqual([{ system: OFFER_REQUEST, tools: [], cache: false,
-      messages: [{ role: "user", parts: [{ type: "text", text: FIXED }] }] }]);
+      optional: true, messages: [{ role: "user", parts: [{ type: "text", text: FIXED }] }] }]); // release 12a plan, step 14
     s.lead.offers[0]!.answer("retrying a flaky tool once");
     await sleep(0);
     expect(s.said).toEqual([{ reason: "retrying a flaky tool once", live: expect.any(Function), kept: {
@@ -9925,5 +10422,1070 @@ describe("Session, files that may have changed (release 11 plan, step 15)", () =
     expect(heard.n).toBe(1);
     await session.end("other");
     expect(heard.n).toBe(2);
+  });
+});
+
+// Release 12a plan, step 15: the turn asks the budget controller first, carries its stop, and counts as work. The
+// controller is handed to the session directly (step 18 wires it into the lead's session). Every limit and duration
+// here is a fixture (A17). `ticking` is a stand-in clock and timer: `run(ms)` moves the clock on and fires the timer the
+// controller armed last, if any.
+describe("Session, the turn and the budget (release 12a plan, step 15)", { timeout: 15_000 }, () => {
+  function ticking() {
+    let now = 0;
+    let due: (() => void) | undefined;
+    return {
+      clock: { now: () => now, setTimer: (fn: () => void) => ((due = fn), 1), clearTimer: () => void (due = undefined) },
+      run(ms: number) {
+        now += ms;
+        const fn = due;
+        due = undefined;
+        fn?.();
+      },
+    };
+  }
+  const hitsOf = (budget: Budget) => {
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    return hits;
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  // What `p` settles with, waited for with vitest's own default wait, so a turn that never ends fails the test.
+  async function soon<T>(p: Promise<T>): Promise<T> {
+    let done: { value: T } | undefined;
+    void p.then((value) => (done = { value }));
+    await vi.waitFor(() => expect(done).toBeDefined());
+    return done!.value;
+  }
+  const calls = (...c: [string, string, unknown][]) => ({ parts: c.map(([id, name, input]) => ({ type: "tool_call" as const, id, name, input })), usage });
+  const outputs = (m: Message) => m.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []));
+  // A tool that only records that it ran.
+  const recorder = (name: string, ran: string[]) => defineTool(name, "Records that it ran", z.object({}), async () => (ran.push(name), "ran"));
+  // A lead that answers each request with the next of `answers`, run when the request comes.
+  const scripted = (...answers: (() => Turn)[]): Provider => ({ id: "fake:s", complete: async () => answers.shift()!() });
+  const fields = { expansion_type: "slash_command" as const, command_name: "look", command_args: "here", command_source: "user" };
+  const UNKNOWN = "a request's charge was not reported, and the cost limit cannot be counted on alone";
+
+  it("refuses a prompt sent while time is out, unsent, reporting it each time; a turn of background answers alone quietly", async () => {
+    const budget = new Budget({ limits: { time: 1000 }, counts: "wall", start: 0, now: () => 5000, setTimer: () => 0, clearTimer: () => {} });
+    const hits = hitsOf(budget);
+    const lead = new FakeProvider("a", [reply("never")]);
+    const box = ["t1 finished: x"];
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget, inbox: () => box.splice(0) });
+    expect(await session.send("hi")).toEqual({ limit: "time", unsent: true });
+    expect(await session.send("hi again")).toEqual({ limit: "time", unsent: true });
+    expect(hits).toEqual(["time", "time"]);
+    expect(await session.send("")).toEqual({ limit: "time", unsent: true });
+    expect([hits, lead.seen, session.messages, box]).toEqual([["time", "time"], [], [], ["t1 finished: x"]]);
+  });
+
+  it("aborts a held request when time runs out and ends the turn with the limit ending naming time, also when that " +
+    "request was the last one allowed", async () => {
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    const hits = hitsOf(budget);
+    const held: AbortSignal[] = [];
+    const lead: Provider = {
+      id: "fake:held",
+      complete: (req) => new Promise((_, reject) => (held.push(req.signal!), req.signal?.addEventListener("abort", () => reject(new Error("aborted"))))),
+    };
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    const sent = session.send("go");
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    t.run(1000);
+    expect(held.map((s) => s.aborted)).toEqual([true]);
+    expect(await soon(sent)).toEqual({ limit: "time" });
+    expect([hits, session.messages.map((m) => m.role)]).toEqual([["time"], ["user"]]);
+
+    // The last request allowed, through the request meter of an OpenAIProvider made after the global fetch is stubbed.
+    const fetched: AbortSignal[] = [];
+    vi.stubGlobal("fetch", (_url: string | URL, init?: RequestInit) => new Promise((_, reject) => {
+      fetched.push(init!.signal!);
+      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason));
+    }));
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const t2 = ticking();
+    const last = new Budget({ limits: { time: 1000, requests: 1 }, ...t2.clock });
+    const metered = new Session({ lead: new OpenAIProvider("ollama", "m", last), tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget: last });
+    const sent2 = metered.send("go");
+    await vi.waitFor(() => expect(fetched).toHaveLength(1));
+    t2.run(1000);
+    expect(await soon(sent2)).toEqual({ limit: "time" });
+    expect(fetched.map((s) => s.aborted)).toEqual([true]);
+  });
+
+  // answers.md item 31 (3): Anthropic's window lookup and the ChatGPT model list use the signal the turn gives them.
+  it("aborts the lead's window lookup when time runs out, ending the turn with the limit ending", async () => {
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    const looked: AbortSignal[] = [];
+    const lead: Provider = {
+      id: "fake:w",
+      complete: async () => reply("never"),
+      contextWindow: (signal) => new Promise((_, reject) => (looked.push(signal!), signal?.addEventListener("abort", () => reject(new Error("aborted"))))),
+    };
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    const sent = session.send("go");
+    await vi.waitFor(() => expect(looked).toHaveLength(1));
+    t.run(1000);
+    expect(looked.map((s) => s.aborted)).toEqual([true]);
+    expect(await soon(sent)).toEqual({ limit: "time" });
+  });
+
+  // Review fix 2 (answers.md items 31 (3) and 34): a ChatGPT lead's model list, fetched under the request's signal
+  // before its request is sent, is cut short too. The global fetch is stubbed before the provider is made; the list's
+  // fetch waits until it is stopped.
+  it("aborts a ChatGPT lead's model list when time runs out, ending the turn with the limit ending", async () => {
+    const fetched: { url: string; signal: AbortSignal }[] = [];
+    vi.stubGlobal("fetch", (url: string | URL, init?: RequestInit) => new Promise((_, reject) => {
+      fetched.push({ url: String(url), signal: init!.signal! });
+      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason));
+    }));
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    const auth = { check: () => {}, token: async () => ({ token: "tok-1", account: "a user" }) } as unknown as ChatGPTAuth;
+    const lead = new ChatGPTProvider("gpt-6.1-sol", auth, "http://chatgpt.invalid");
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    const sent = session.send("go");
+    await vi.waitFor(() => expect(fetched).toHaveLength(1));
+    t.run(1000);
+    expect(fetched.map((f) => [f.url, f.signal.aborted])).toEqual([["http://chatgpt.invalid/models", true]]);
+    expect(await soon(sent)).toEqual({ limit: "time" });
+  });
+
+  it("ends the turn with the limit ending, unsent, when time runs out while it waits for SessionStart's hooks", async () => {
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    const hooks = { fire: () => new Promise(() => {}) } as unknown as Hooks;
+    const lead = new FakeProvider("a", [reply("never")]);
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), hooks, budget });
+    session.start("startup");
+    const sent = session.send("hi");
+    await tick();
+    t.run(1000);
+    expect(await soon(sent)).toEqual({ limit: "time", unsent: true });
+    expect([lead.seen, session.messages]).toEqual([[], []]);
+  });
+
+  // Review fix 3 (answers.md item 34): a hook's wait, before the prompt joins the conversation (UserPromptSubmit) and
+  // after (Stop). The stand-in hooks of `waitsAt` answer at once but at that event, whose run waits until it is stopped.
+  it("ends the turn with the limit ending when time runs out while a hook runs: unsent at UserPromptSubmit, not at Stop", async () => {
+    const answered = { context: [], messages: [], instructions: [], deferred: false, failures: [] };
+    async function stoppedAt(waitsAt: Event) {
+      const t = ticking();
+      const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+      const ran: AbortSignal[] = [];
+      const fire = (event: Event, _fields: unknown, o: { signal?: AbortSignal }) => {
+        if (event !== waitsAt) return Promise.resolve(answered);
+        ran.push(o.signal!);
+        return new Promise((_, reject) => o.signal?.addEventListener("abort", () => reject(new Error("killed"))));
+      };
+      const hooks = { newPrompt: () => {}, has: () => false, fire } as unknown as Hooks;
+      const lead = new FakeProvider("a", [reply("done")]);
+      const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), hooks, budget });
+      const sent = session.send("hi");
+      await vi.waitFor(() => expect(ran).toHaveLength(1));
+      t.run(1000);
+      return { ended: await soon(sent), stopped: ran.map((s) => s.aborted), roles: session.messages.map((m) => m.role) };
+    }
+    expect(await stoppedAt("UserPromptSubmit")).toEqual({ ended: { limit: "time", unsent: true }, stopped: [true], roles: [] });
+    expect(await stoppedAt("Stop")).toEqual({ ended: { limit: "time" }, stopped: [true], roles: ["user", "assistant"] });
+  });
+
+  it("ends the turn with the limit ending when time runs out while a round's call runs: W29 for it, W28 for the next", async () => {
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    let started!: () => void;
+    const running = new Promise<void>((r) => (started = r));
+    const slow = defineTool("slow", "Runs until stopped", z.object({}), async (_, ctx) => {
+      started();
+      await new Promise((r) => ctx.signal?.addEventListener("abort", r));
+      throw new Error("stopped");
+    });
+    const ran: string[] = [];
+    const lead = new FakeProvider("a", [calls(["c1", "slow", {}], ["c2", "after", {}]), reply("never")]);
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const session = new Session({ lead, tools: [slow, recorder("after", ran)], system: "t", ctx: await tempContext(), bus, budget });
+    const sent = session.send("go");
+    await running;
+    t.run(1000);
+    expect(await soon(sent)).toEqual({ limit: "time" });
+    expect(outputs(session.messages[2]!)).toEqual(["Stopped: the time limit ran out.", "Not run: the time limit ran out."]);
+    expect([ran, errors, lead.seen.length]).toEqual([[], [], 1]);
+  });
+
+  it("gives a tool call asked for after money ran out W28, running nothing, and ends the turn with the limit ending", async () => {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits = hitsOf(budget);
+    const ran: string[] = [];
+    const lead = scripted(() => (budget.settle({ units: 100 }), calls(["c1", "after", {}])), () => reply("never"));
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const session = new Session({ lead, tools: [recorder("after", ran)], system: "t", ctx: await tempContext(), bus, budget });
+    expect(await session.send("go")).toEqual({ limit: "cost" });
+    expect(outputs(session.messages[2]!)).toEqual(["Not run: the cost limit ran out."]);
+    expect([ran, errors, hits]).toEqual([[], [], ["cost"]]);
+  });
+
+  it("gives a tool call asked for on the unknown path W28, declined, running nothing, and the turn goes on", async () => {
+    const budget = new Budget({ limits: { cost: 1_000_000 } });
+    const hits = hitsOf(budget);
+    const ran: string[] = [];
+    const lead = scripted(() => (budget.settle("unknown"), calls(["c1", "after", {}])), () => reply("done"));
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const ends: string[] = [];
+    bus.on("tool-end", (c) => ends.push(c.outcome));
+    const session = new Session({ lead, tools: [recorder("after", ran)], system: "t", ctx: await tempContext(), bus, budget });
+    expect(await session.send("go")).toBeUndefined();
+    expect(outputs(session.messages[2]!)).toEqual([`Not run: ${UNKNOWN}.`]);
+    expect([ran, errors, hits, ends]).toEqual([[], [], ["unknown"], ["declined"]]);
+  });
+
+  it("gives W28 to a call whose permission question was open when the run went onto the unknown path, once the user " +
+    "says yes, and runs nothing", async () => {
+    const budget = new Budget({ limits: { cost: 1_000_000 } });
+    const ran: string[] = [];
+    const act = defineTool("act", "Runs a command once allowed", z.object({}), async (_, ctx) => {
+      await ctx.gate.require({ kind: "shell", outside: false, summary: "run: x", command: "x" }, ctx.signal);
+      ran.push("act");
+      return "acted";
+    });
+    const asked: string[] = [];
+    const gate = new PermissionGate("ask", async (summary) => (asked.push(summary), budget.settle("unknown"), true));
+    const lead = new FakeProvider("a", [callTool("c1", "act", {}), reply("done")]);
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const session = new Session({ lead, tools: [act], system: "t", ctx: { ...(await tempContext()), gate }, bus, budget });
+    expect(await session.send("go")).toBeUndefined();
+    expect([outputs(session.messages[2]!), asked, ran, errors]).toEqual([[`Not run: ${UNKNOWN}.`], ["run: x"], [], []]);
+  });
+
+  it("gives W28 to a call a PreToolUse hook asked about when the run went onto the unknown path before the user said " +
+    "yes, and runs nothing", async () => {
+    const budget = new Budget({ limits: { cost: 1_000_000 } });
+    const ran: string[] = [];
+    const answer = (event: Event) =>
+      ({ context: [], messages: [], instructions: [], deferred: false, failures: [], ...(event === "PreToolUse" && { decision: "ask", reason: "" }) });
+    const hooks = { newPrompt: () => {}, has: () => false, fire: async (event: Event) => answer(event) } as unknown as Hooks;
+    const asked: string[] = [];
+    const gate = new PermissionGate("ask", async (summary) => (asked.push(summary), budget.settle("unknown"), true));
+    const lead = new FakeProvider("a", [callTool("c1", "after", {}), reply("done")]);
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const session = new Session({ lead, tools: [recorder("after", ran)], system: "t", ctx: { ...(await tempContext()), gate }, bus, hooks, budget });
+    expect(await session.send("go")).toBeUndefined();
+    expect([outputs(session.messages[2]!), asked, ran, errors]).toEqual([[`Not run: ${UNKNOWN}.`], ["after {}"], [], []]);
+  });
+
+  it("gives W28 to a call a PreToolUse hook allowed as the run went onto the unknown path, at its permission, and runs " +
+    "nothing", async () => {
+    const budget = new Budget({ limits: { cost: 1_000_000 } });
+    const ran: string[] = [];
+    const act = defineTool("act", "Runs a command once allowed", z.object({}), async (_, ctx) => {
+      await ctx.gate.require({ kind: "shell", outside: false, summary: "run: x", command: "x" }, ctx.signal);
+      ran.push("act");
+      return "acted";
+    });
+    const answer = (event: Event) => {
+      if (event === "PreToolUse") budget.settle("unknown");
+      return { context: [], messages: [], instructions: [], deferred: false, failures: [], ...(event === "PreToolUse" && { decision: "allow" }) };
+    };
+    const hooks = { newPrompt: () => {}, has: () => false, fire: async (event: Event) => answer(event) } as unknown as Hooks;
+    const asked: string[] = [];
+    const gate = new PermissionGate("ask", async (summary) => (asked.push(summary), true));
+    const lead = new FakeProvider("a", [callTool("c1", "act", {}), reply("done")]);
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const session = new Session({ lead, tools: [act], system: "t", ctx: { ...(await tempContext()), gate }, bus, hooks, budget });
+    expect(await session.send("go")).toBeUndefined();
+    expect([outputs(session.messages[2]!), asked, ran, errors]).toEqual([[`Not run: ${UNKNOWN}.`], [], [], []]);
+  });
+
+  it("gives a refusal thrown inside a tool W30 for a subagent's start and W28 otherwise, declined, with no tool error", async () => {
+    const starts = defineTool("starts", "Starts a subagent", z.object({}), async () => {
+      throw new BudgetRefusal("cost", "subagent");
+    });
+    const commands = defineTool("commands", "Starts a command", z.object({}), async () => {
+      throw new BudgetRefusal("cost", "command");
+    });
+    const lead = new FakeProvider("a", [calls(["c1", "starts", {}], ["c2", "commands", {}]), reply("done")]);
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const ends: string[] = [];
+    bus.on("tool-end", (c) => ends.push(c.outcome));
+    const session = new Session({ lead, tools: [starts, commands], system: "t", ctx: await tempContext(), bus });
+    expect(await session.send("go")).toBeUndefined();
+    expect(outputs(session.messages[2]!)).toEqual(["No subagent was started: the cost limit ran out.", "Not run: the cost limit ran out."]);
+    expect([ends, errors]).toEqual([["declined", "declined"], []]);
+  });
+
+  it("ends a turn whose typed skill's run throws the refusal with the limit ending, unsent, and no line that it did not run", async () => {
+    const bus = new Bus();
+    const notes: string[] = [];
+    bus.on("note", (line) => notes.push(line));
+    const lead = new FakeProvider("a", [reply("never")]);
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus });
+    const skill: TypedSkill = {
+      fields,
+      run: async () => {
+        throw new BudgetRefusal("requests", "subagent");
+      },
+    };
+    expect(await session.send("/look here", undefined, undefined, undefined, skill)).toEqual({ limit: "requests", unsent: true });
+    expect([notes, session.messages, lead.seen]).toEqual([[], [], []]);
+  });
+
+  // Review fix 1 (answers.md item 34): A9 and the plan's table 3.13, a skill the user typed is something the user asked
+  // for, so its refusal says the limit's line again each time, once.
+  it("says the limit's line once more when a typed skill is refused after the line was said, and only once when its " +
+    "own refusal said it", async () => {
+    // The run goes onto the unknown path while the skill runs (`onto`), then the skill's subagent is refused.
+    const budget = new Budget({ limits: { cost: 1_000_000 }, setTimer: () => 0, clearTimer: () => {} });
+    const hits = hitsOf(budget);
+    const refusedAfter = (onto: () => void): TypedSkill => ({
+      fields,
+      run: async () => {
+        onto();
+        budget.admit("subagent");
+        return { text: "never", taken: [], notes: [] };
+      },
+    });
+    const lead = new FakeProvider("a", [reply("never")]);
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    // A request of something else's is refused first and says the line; the skill's refusal says it once more.
+    const elsewhere = () => {
+      budget.settle("unknown");
+      expect(() => budget.takeRequest()).toThrow(BudgetRefusal);
+    };
+    expect(await session.send("/look here", undefined, undefined, undefined, refusedAfter(elsewhere))).toEqual({ limit: "unknown", unsent: true });
+    expect(hits).toEqual(["unknown", "unknown"]);
+    // A time limit lifts the unknown path; removed while the skill runs, it brings it back, and the skill's own refusal
+    // is the first to say the line: it is not said twice.
+    budget.set("time", 3_600_000);
+    const back = () => budget.set("time", undefined);
+    expect(await session.send("/look here", undefined, undefined, undefined, refusedAfter(back))).toEqual({ limit: "unknown", unsent: true });
+    expect([hits, lead.seen]).toEqual([["unknown", "unknown", "unknown"], []]);
+  });
+
+  // A14, and build-step-6.md's note for this step: the lead only waits while every call it has in flight only waits.
+  it("counts the lead as working while a subagent wait runs beside an ordinary call, and as only waiting once the " +
+    "wait is all it has in flight", async () => {
+    const t = ticking();
+    const budget = new Budget({ ...t.clock });
+    const used = () => budget.snapshot().time.used;
+    let answered!: () => void;
+    const answer = new Promise<void>((r) => (answered = r));
+    let finished!: () => void;
+    const finish = new Promise<void>((r) => (finished = r));
+    let started!: () => void;
+    const busyRuns = new Promise<void>((r) => (started = r));
+    const waits = {
+      ...defineTool("waits", "Waits for a subagent's answer", z.object({}), async (_, ctx) => {
+        const done = ctx.waiting!();
+        await answer;
+        done();
+        return "answered";
+      }),
+      parallel: true,
+    };
+    const busy = defineTool("busy", "Works until told to finish", z.object({}), async () => (started(), await finish, "worked"));
+    const lead = new FakeProvider("a", [calls(["c1", "waits", {}], ["c2", "busy", {}]), reply("done")]);
+    const session = new Session({ lead, tools: [waits, busy], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    const sent = session.send("go");
+    await busyRuns;
+    const counted: number[] = [];
+    let before = used();
+    t.run(100);
+    counted.push(used() - before);
+    finished();
+    await tick();
+    before = used();
+    t.run(100);
+    counted.push(used() - before);
+    answered();
+    await sent;
+    expect(counted).toEqual([100, 0]);
+    expect(outputs(session.messages[2]!)).toEqual(["answered", "worked"]);
+  });
+
+  it("offers a typed skill's run the way to say it only waits for a subagent, the lead's time not counted meanwhile", async () => {
+    const t = ticking();
+    const budget = new Budget({ ...t.clock });
+    const used = () => budget.snapshot().time.used;
+    const counted: number[] = [];
+    const step = () => {
+      const before = used();
+      t.run(100);
+      counted.push(used() - before);
+    };
+    const skill: TypedSkill = {
+      fields,
+      run: async (_signal, waiting) => {
+        step();
+        const done = waiting!();
+        step();
+        done();
+        step();
+        return { text: "the skill's text", taken: [], notes: [] };
+      },
+    };
+    const lead = new FakeProvider("a", [reply("done")]);
+    const session = new Session({ lead, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget });
+    expect(await session.send("/look here", undefined, undefined, undefined, skill)).toBeUndefined();
+    expect(counted).toEqual([100, 0, 100]);
+  });
+});
+
+// Release 12a plan, step 16: a fork skill's subagent through the real entry points, the skill tool the model calls and
+// a skill the user types, the subagents' `Tasks` given the controller as the session is. Every limit and duration here
+// is a fixture (A17). `ticking` is step 15's stand-in clock and timer.
+describe("Session, fork skills and the budget (release 12a plan, step 16)", { timeout: 15_000 }, () => {
+  function ticking() {
+    let now = 0;
+    let due: (() => void) | undefined;
+    return {
+      clock: { now: () => now, setTimer: (fn: () => void) => ((due = fn), 1), clearTimer: () => void (due = undefined) },
+      run(ms: number) {
+        now += ms;
+        const fn = due;
+        due = undefined;
+        fn?.();
+      },
+    };
+  }
+  const outputs = (m: Message) => m.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []));
+  // A fork skill named `look`, in the background unless `waited`, with one command.
+  const lookSkill = (waited: boolean) => {
+    const text = `---\nname: look\ndescription: Looks\ncontext: fork\n${waited ? "background: false\n" : ""}---\nLook $ARGUMENTS: !\`echo look\`\n`;
+    return skillFrom(text, "/skills/look", "userSettings").skill!;
+  };
+  // The skill tool as the launch makes it, in a window (`wait` false), its command ending at once after `o.ran`; the
+  // subagents run on `o.worker`, their questions asked through `o.ask`. `typed` sends `/look here` as the user's.
+  async function setup(o: { budget: Budget; waited: boolean; turns: Turn[]; worker: Provider; ran?: () => void; ask?: Ask }) {
+    const skill = lookSkill(o.waited);
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("not used")),
+      start: () => {
+        o.ran?.();
+        return standInRun(Promise.resolve<ExecResult>({ code: 0, signal: null, stdout: "out of echo look\n", stderr: "" }));
+      },
+    };
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const ctx = await tempContext();
+    const gate = new PermissionGate("project", o.ask ?? (async () => false));
+    const tasks = new Tasks({ bus, max: 8, worker: () => o.worker, system: "sub", tools: [readFileTool], ctx: { ...ctx, gate }, budget: o.budget });
+    let session!: Session;
+    const tool = skillTool({
+      registry: {
+        model: () => [skill],
+        lookup: (n) => (n === skill.name ? skill : undefined),
+        kept: { user: { refused: "not used" }, project: { refused: "not used" } },
+      },
+      uses: new Map(),
+      active: new Set(),
+      context: () => ({
+        sessionId: session.id,
+        projectDir: "/work",
+        effort: "",
+        gate: new PermissionGate("project", async () => true),
+        executor,
+        cwd: "/work",
+        where: "host",
+        timeout: DEFAULT_TIMEOUT,
+        platform: "linux",
+        gitBash: () => null,
+        onPath: () => "/usr/bin/bash",
+        fork: { tasks, wait: false },
+      }),
+      takeAway: (names) => session.takeAway(names),
+      note: (line) => bus.emit("note", line),
+    });
+    session = new Session({ lead: new FakeProvider("a", o.turns), tools: [tool], system: "t", ctx, bus, skills: tool, budget: o.budget });
+    const typed = () => session.send("/look here", undefined, undefined, undefined, tool.typed(skill, "here"));
+    return { session, tasks, errors, typed };
+  }
+  const called = callTool("c1", "skill", { skill: "look", args: "here" });
+
+  // The skill's command takes the last request, as another request could meanwhile, so its subagent may not start.
+  it("gives W30 and no tool error when the model starts a fork skill once no subagent may start", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const worker = new Held();
+    const s = await setup({ budget, waited: false, worker, turns: [called, reply("done")], ran: () => budget.takeRequest() });
+    expect(await s.session.send("go")).toBeUndefined();
+    expect(outputs(s.session.messages[2]!)).toEqual(["No subagent was started: the request limit ran out."]);
+    expect([s.errors, s.tasks.all, worker.asked]).toEqual([[], [], []]);
+  });
+
+  it("ends the turn with the limit ending, unsent, when the user types a fork skill once no subagent may start", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const worker = new Held();
+    const s = await setup({ budget, waited: false, worker, turns: [reply("never")], ran: () => budget.takeRequest() });
+    expect(await s.typed()).toEqual({ limit: "requests", unsent: true });
+    expect([s.session.messages, s.tasks.all, worker.asked, s.errors]).toEqual([[], [], [], []]);
+  });
+
+  // A14: the lead only waits for the fork's subagent, and the subagent, t1, has a question open (reported here as step
+  // 23 will report it), so nothing works; once it is answered the subagent works again.
+  it("counts no working time while a waited fork subagent has a question open and nothing else runs, and counts it " +
+    "again once the question is answered, however the skill was started", async () => {
+    for (const how of ["model", "user"] as const) {
+      const t = ticking();
+      const budget = new Budget({ ...t.clock });
+      const step = () => {
+        const before = budget.snapshot().time.used;
+        t.run(100);
+        return budget.snapshot().time.used - before;
+      };
+      let asking!: () => void;
+      const asked = new Promise<void>((r) => (asking = r));
+      let answer!: (yes: boolean) => void;
+      const ask: Ask = () => {
+        const end = budget.question("t1");
+        asking();
+        return new Promise((r) => (answer = (yes) => (end(), r(yes))));
+      };
+      // The subagent reads outside the project, which asks, then its answer is held until let go.
+      let again!: () => void;
+      const askedAgain = new Promise<void>((r) => (again = r));
+      let letGo!: () => void;
+      const held = new Promise<void>((r) => (letGo = r));
+      const replies = [
+        async () => callTool("c1", "read_file", { path: path.resolve("/elsewhere/notes.txt") }),
+        async () => (again(), await held, reply("found")),
+      ];
+      const worker: Provider = { id: "fake:w", complete: () => replies.shift()!() };
+      const turns = how === "model" ? [called, reply("done")] : [reply("done")];
+      const s = await setup({ budget, waited: true, worker, turns, ask });
+      const sent = how === "model" ? s.session.send("go") : s.typed();
+      await asked;
+      const during = step();
+      answer(true);
+      await askedAgain;
+      const after = step();
+      letGo();
+      expect(await sent).toBeUndefined();
+      expect([how, during, after]).toEqual([how, 0, 100]);
+    }
+  });
+
+  it("reports no wait for a fork skill started in the background, however it was started", async () => {
+    for (const how of ["model", "user"] as const) {
+      const budget = new Budget();
+      const waits = vi.spyOn(budget, "waiting");
+      const worker = new Held();
+      const turns = how === "model" ? [called, reply("done")] : [reply("done")];
+      const s = await setup({ budget, waited: false, worker, turns });
+      expect(await (how === "model" ? s.session.send("go") : s.typed())).toBeUndefined();
+      expect([how, s.tasks.all.map((t) => t.state)]).toEqual([how, ["running"]]);
+      expect(waits).not.toHaveBeenCalled();
+      s.tasks.stop();
+    }
+  });
+
+  // Release 12a plan, step 25 (A19): the fork's subagent is told the run's limits with its task, as any subagent is.
+  it("starts a fork skill's subagent with the model's limits last in its first request, however the skill was started", async () => {
+    for (const how of ["model", "user"] as const) {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const worker = new Held();
+      const turns = how === "model" ? [called, reply("done")] : [reply("done")];
+      const s = await setup({ budget, waited: false, worker, turns });
+      expect(await (how === "model" ? s.session.send("go") : s.typed())).toBeUndefined();
+      await vi.waitFor(() => expect(worker.asked).toHaveLength(1));
+      const last = worker.asked[0]!.messages.at(-1)!.parts.at(-1);
+      expect([how, last]).toEqual([how, { type: "text", text: limitsText(budget.snapshot(), "working"), from: "limits" }]);
+      s.tasks.stop();
+    }
+  });
+});
+
+// Release 12a plan, step 18: hooks, a skill's commands and the budget's stop of a background command, through a real
+// Session. The Hooks are real, given the controller as the launch gives it (cli.tsx); where a test is about the hooks'
+// own refusal the Session is given none, so the hook's ask is the one that refuses (as step 17's shell test does for the
+// tool's). Every limit and duration is a fixture (A17); `ticking` is step 15's stand-in clock and timer, and each wait
+// for a process to end is the 500 by 20 ms tests/cli.test.ts's async-hook test allows.
+describe("Session, hooks and the budget (release 12a plan, step 18)", { timeout: 15_000 }, () => {
+  function ticking() {
+    let now = 0;
+    let due: (() => void) | undefined;
+    return {
+      clock: { now: () => now, setTimer: (fn: () => void) => ((due = fn), 1), clearTimer: () => void (due = undefined) },
+      run(ms: number) {
+        now += ms;
+        const fn = due;
+        due = undefined;
+        fn?.();
+      },
+    };
+  }
+  const outputs = (m: Message) => m.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []));
+  const recorder = (name: string, ran: string[]) => defineTool(name, "Records that it ran", z.object({}), async () => (ran.push(name), "ran"));
+  const UNKNOWN = "a request's charge was not reported, and the cost limit cannot be counted on alone";
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // Real Hooks at `events`, given `budget`: each hook notes in `<event>.ran` that it ran, then answers a block, which
+  // would refuse the call or the prompt, keep the turn going at Stop and end it at PostToolBatch.
+  function realHooks(root: string, events: Event[], budget: Budget, bus: Bus) {
+    const said = JSON.stringify({ decision: "block", reason: "a hook's own reason" });
+    const hooks: Hook[] = events.map((event) => ({
+      event,
+      matcher: { all: true },
+      command: process.execPath,
+      args: ["-e", `require("fs").appendFileSync(${JSON.stringify(path.join(root, `${event}.ran`))}, "ran\\n"); process.stdout.write(${JSON.stringify(said)});`],
+      async: false,
+      where: `"${event}"`,
+    }));
+    const where: Where = { sessionId: () => "s1", transcript: () => undefined, root, mode: () => "never", effort: () => undefined, lead: () => "fake:a" };
+    return {
+      hooks: new Hooks({ hooks, off: false, leftOut: [] }, where, bus, budget),
+      ran: () => events.filter((e) => existsSync(path.join(root, `${e}.ran`))),
+    };
+  }
+  async function hooked(events: Event[], turns: ConstructorParameters<typeof FakeProvider>[1], tools: Tool[] = []) {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    const bus = new Bus();
+    const errors = collectErrors(bus);
+    const notes: string[] = [];
+    bus.on("hook-note", (line) => notes.push(line));
+    const ctx = await tempContext();
+    const told = vi.spyOn(ctx.gate, "hookRefused");
+    const { hooks, ran } = realHooks(ctx.root, events, budget, bus);
+    const lead = new FakeProvider("a", turns);
+    const session = new Session({ lead, tools, system: "t", ctx, bus, hooks });
+    budget.settle("unknown");
+    return { session, lead, hits, errors, notes, told, ran };
+  }
+
+  it("ends a call whose PreToolUse hook the budget refuses with W28, running neither the hook nor the tool, with no " +
+    "hook note, and the gate not told a hook refused", async () => {
+    const done: string[] = [];
+    const s = await hooked(["PreToolUse"], [callTool("c1", "after", {}), reply("done")], [recorder("after", done)]);
+    expect(await s.session.send("go")).toBeUndefined();
+    expect(outputs(s.session.messages[2]!)).toEqual([`Not run: ${UNKNOWN}.`]);
+    expect([done, s.ran(), s.notes, s.errors, s.told.mock.calls.length, s.hits]).toEqual([[], [], [], [], 0, ["unknown"]]);
+  });
+
+  it("ends a prompt whose UserPromptSubmit hook the budget refuses with the limit ending, unsent, with no hook note", async () => {
+    const s = await hooked(["UserPromptSubmit"], [reply("never")]);
+    expect(await s.session.send("hi")).toEqual({ limit: "unknown", unsent: true });
+    expect([s.session.messages, s.lead.seen, s.ran(), s.notes, s.errors]).toEqual([[], [], [], [], []]);
+  });
+
+  it("changes nothing about how a turn ends when the budget refuses its Stop hook or its PostToolBatch hook", async () => {
+    const done: string[] = [];
+    const s = await hooked(["Stop", "PostToolBatch"], [callTool("c1", "after", {}), reply("done")], [recorder("after", done)]);
+    expect(await s.session.send("go")).toBeUndefined();
+    expect([s.lead.seen.length, done, s.session.messages.map((m) => m.role), s.ran(), s.notes, s.errors, s.hits])
+      .toEqual([2, ["after"], ["user", "assistant", "user", "assistant"], [], [], [], []]);
+  });
+
+  // The skill's one command is asked about, and the yes puts the run on the unknown path (a charge not reported, with
+  // dollars the only limit), so the command may not start; the Session has the controller, as the lead's does.
+  it("starts no skill command once the budget refuses it: W28 with no tool error when the model starts the skill, the " +
+    "limit ending, unsent, when the user types it", async () => {
+    const text = "---\nname: look\ndescription: Looks\n---\nLook $ARGUMENTS: !`echo look`\n";
+    const skill = skillFrom(text, "/skills/look", "userSettings").skill!;
+    for (const how of ["model", "user"] as const) {
+      const budget = new Budget({ limits: { cost: 100 } });
+      const started: string[] = [];
+      const executor: Executor = {
+        exec: () => Promise.reject(new Error("not used")),
+        start: (command) => (started.push(command), standInRun(Promise.resolve<ExecResult>({ code: 0, signal: null, stdout: "", stderr: "" }))),
+      };
+      const bus = new Bus();
+      const errors = collectErrors(bus);
+      const ctx = await tempContext();
+      let session!: Session;
+      const tool = skillTool({
+        registry: { model: () => [skill], lookup: (n) => (n === skill.name ? skill : undefined), kept: { user: { refused: "not used" }, project: { refused: "not used" } } },
+        uses: new Map(),
+        active: new Set(),
+        context: () => ({
+          sessionId: session.id, projectDir: "/work", effort: "",
+          gate: new PermissionGate("ask", async () => (budget.settle("unknown"), true)),
+          executor, cwd: "/work", where: "host", timeout: DEFAULT_TIMEOUT, platform: "linux", gitBash: () => null,
+          onPath: () => "/usr/bin/bash", budget,
+        }),
+        takeAway: (names) => session.takeAway(names),
+        note: (line) => bus.emit("note", line),
+      });
+      const turns = how === "model" ? [callTool("c1", "skill", { skill: "look", args: "here" }), reply("done")] : [reply("never")];
+      session = new Session({ lead: new FakeProvider("a", turns), tools: [tool], system: "t", ctx, bus, skills: tool, budget });
+      if (how === "model") {
+        expect(await session.send("go")).toBeUndefined();
+        expect(outputs(session.messages[2]!)).toEqual([`Not run: ${UNKNOWN}.`]);
+      } else {
+        expect(await session.send("/look here", undefined, undefined, undefined, tool.typed(skill, "here"))).toEqual({ limit: "unknown", unsent: true });
+        expect(session.messages).toEqual([]);
+      }
+      expect([how, started, errors]).toEqual([how, [], []]);
+    }
+  });
+
+  // A real background command under the real local executor, a Node program that starts a Node child that only
+  // sleeps, both writing their process ids; the budget's stop of the tasks is registered as the launch registers it
+  // (cli.tsx). When time runs out both processes are gone, and the command's record is the budget's (W32).
+  it("kills the whole process tree of a background command running when time runs out", async () => {
+    const t = ticking();
+    const budget = new Budget({ limits: { time: 1000 }, ...t.clock });
+    const bus = new Bus();
+    const ctx = await tempContext();
+    const tasks = new Tasks({ bus, max: 8, worker: () => new FakeProvider("w", []), system: "sub", tools: [readFileTool], ctx, budget });
+    onTestFinished(() => void tasks.stop());
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = tasks.budgetStop(budget.snapshot().blocked!)));
+    writeFileSync(path.join(ctx.root, "parent.js"), [
+      `const child = require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });`,
+      `require("fs").writeFileSync("pids", process.pid + " " + child.pid);`,
+      `setTimeout(() => {}, 60000);`,
+    ].join("\n"));
+    const lead = new FakeProvider("a", [callTool("c1", "shell", { command: "node parent.js", background: true }), reply("started")]);
+    const session = new Session({ lead, tools: shellTools(tasks, { shell: shellFor().name, headless: false }), system: "t", ctx, bus, tasks, budget });
+    expect(await session.send("go")).toBeUndefined();
+    const pidFile = path.join(ctx.root, "pids");
+    for (let i = 0; !existsSync(pidFile) || readFileSync(pidFile, "utf8").split(" ").length < 2; i++) {
+      if (i === 500) throw new Error("the command never started its child");
+      await pause(20);
+    }
+    const pids = readFileSync(pidFile, "utf8").split(" ").map(Number);
+    onTestFinished(async () => {
+      for (const pid of pids) if (alive(pid)) process.kill(pid);
+      for (let i = 0; pids.some(alive) && i < 500; i++) await pause(20);
+    });
+    expect(pids.map(alive)).toEqual([true, true]);
+    t.run(1000);
+    expect(stopping).toBeDefined();
+    await stopping;
+    for (let i = 0; pids.some(alive) && i < 500; i++) await pause(20);
+    expect(pids.map(alive)).toEqual([false, false]);
+    expect(tasks.all.map((x) => [x.state, x.kind === "command" && x.stoppedBy])).toEqual([["stopped", "budget"]]);
+  });
+});
+
+// Release 12a plan, step 25 (A19; answers.md items 17, 20, 22 and 23): the model is told its limits, W55 and W56 as
+// one part marked "limits", last in each message a request of the same turn then reads, with the controller's figures
+// as the message is built. A stand-in model counts each request with the budget, as the real providers' meters do.
+describe("Session, the model told its limits (release 12a plan, step 25)", { timeout: 15_000 }, () => {
+  const SONNETS = ["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"];
+  // The part for a request limit of `max` with `used` used, as budgetText words it (tests/core/budgetText.test.ts).
+  const told = (used: number, max = 9): Part => ({
+    type: "text",
+    text: limitsText({ time: { used: 0, max: undefined }, requests: { used, max }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working")!,
+    from: "limits",
+  });
+  const marked = (m: Message) => m.parts.filter((p) => p.type === "text" && p.from === "limits");
+  const hi: Part = { type: "text", text: "hi" };
+  const result = (id = "c1", output = "ping"): Part => ({ type: "tool_result", callId: id, output, isError: false });
+  // A stand-in model with the id given, each request counted with `budget` and its system prompt kept.
+  class Model extends FakeProvider {
+    readonly systems: string[] = [];
+    constructor(id: string, turns: (Turn | Error)[], private readonly budget?: Budget) {
+      super("", turns);
+      (this as { id: string }).id = id;
+    }
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.budget?.takeRequest();
+      this.systems.push(req.system);
+      return super.complete(req);
+    }
+  }
+  async function lim(o: {
+    turns: (Turn | Error)[]; budget?: Budget; id?: string; interactive?: boolean; inbox?: () => string[]; fallback?: Provider;
+  }) {
+    const lead = new Model(o.id ?? "fake:a", o.turns, o.budget);
+    const session = new Session({
+      lead, tools: [echo], system: "test", ctx: await tempContext(), bus: new Bus(),
+      ...(o.budget ? { budget: o.budget } : {}),
+      ...(o.interactive !== undefined ? { interactive: o.interactive } : {}),
+      ...(o.inbox ? { inbox: o.inbox } : {}),
+      ...(o.fallback ? { fallback: o.fallback } : {}),
+    });
+    return { lead, session };
+  }
+  const echoes = () => [callTool("c1", "echo", { text: "ping" }), reply("done")];
+
+  it("puts the part last in the turn's first message, the typed parts unchanged before it, with the figures before its request", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: [reply("ok")], budget });
+    await session.send("hi");
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([hi, told(0)]);
+    expect(lead.seen[0]!.flatMap(marked)).toHaveLength(1);
+    expect(session.messages[0]!.parts).toEqual([hi, told(0)]); // saved with its message
+  });
+
+  it("puts the part last after a tool call's results, one more request used, the first message's part unchanged", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: echoes(), budget });
+    await session.send("hi");
+    expect(lead.seen[1]!.at(-1)!.parts).toEqual([result(), told(1)]);
+    expect(lead.seen[1]![0]).toEqual(lead.seen[0]![0]);
+    expect(lead.seen[1]!.flatMap(marked)).toEqual([told(0), told(1)]);
+  });
+
+  it("sends the same system prompt with limits as without", async () => {
+    const limited = await lim({ turns: echoes(), budget: new Budget({ limits: { requests: 9 } }) });
+    const plain = await lim({ turns: echoes() });
+    await limited.session.send("hi");
+    await plain.session.send("hi");
+    expect(limited.lead.systems).toEqual(plain.lead.systems);
+    expect(limited.lead.systems).toEqual(["test", "test"]);
+  });
+
+  it("adds nothing with no limit set, every request what it is without a budget", async () => {
+    const none = await lim({ turns: echoes(), budget: new Budget() });
+    const plain = await lim({ turns: echoes() });
+    await none.session.send("hi");
+    await plain.session.send("hi");
+    expect(none.lead.seen).toEqual(plain.lead.seen);
+    expect(none.lead.seen.flat().flatMap(marked)).toEqual([]);
+  });
+
+  it("puts the part in the next turn's message once a limit is set between two turns, and in no earlier one", async () => {
+    const budget = new Budget();
+    const { lead, session } = await lim({ turns: [reply("one"), reply("two")], budget });
+    await session.send("hi");
+    budget.set("requests", 9);
+    await session.send("again");
+    expect(lead.seen[1]!.map((m) => marked(m))).toEqual([[], [], [told(1)]]);
+  });
+
+  it("puts the part last in the message of a turn a background answer starts alone", async () => {
+    const waiting = ["Background task t1 (look) finished:\nfound it"];
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: [reply("noted")], budget, inbox: () => waiting.splice(0) });
+    await session.send("");
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([{ type: "text", text: "Background task t1 (look) finished:\nfound it", from: "tasks" }, told(0)]);
+  });
+
+  it("sends the fallback the same message and the same part as the lead it rescues", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const rescue = new Model("fake:b", [reply("rescued")], budget);
+    const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+    const { lead, session } = await lim({ turns: [refused], budget, fallback: rescue });
+    await session.send("hi");
+    expect(rescue.seen[0]).toEqual(lead.seen[0]);
+    expect(rescue.seen[0]!.at(-1)!.parts).toEqual([hi, told(0)]);
+  });
+
+  it("keeps a prompt's picture and puts the part after it", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: [reply("ok")], budget });
+    const picture: Part = { type: "image", id: 1, mediaType: "image/png", data: Buffer.from("png") };
+    await session.send([{ type: "text", text: "see " }, picture]);
+    const parts = session.messages[0]!.parts;
+    expect(parts).toEqual([{ type: "text", text: "see " }, picture, told(0)]);
+    expect(lead.seen[0]!.at(-1)!.parts.map((p) => p.type)).toEqual(["text", "image", "text"]);
+  });
+
+  it("adds no part to the results of a cut-off reply, which end the turn", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const cut = { ...callTool("c1", "echo", { text: "ping" }), cutOff: { kind: "max_tokens" as const, detail: "the output limit" } };
+    const { session } = await lim({ turns: [cut], budget });
+    await session.send("hi");
+    expect(session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(marked(session.messages[2]!)).toEqual([]);
+  });
+
+  it("adds no part to the results of a round the user stopped", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const stop = new AbortController();
+    const halt = defineTool("halt", "Stops the turn", z.object({}), async () => (stop.abort(), "stopped"));
+    const lead = new Model("fake:a", [callTool("c1", "halt", {}), reply("never")], budget);
+    const session = new Session({ lead, tools: [halt], system: "test", ctx: await tempContext(), bus: new Bus(), budget });
+    await session.send("hi", stop.signal);
+    expect(session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(marked(session.messages[2]!)).toEqual([]);
+  });
+
+  describe.each(SONNETS)("on Claude Sonnet 5.5 (%s)", (sonnet) => {
+    it("in a window, tells the turn's first message alone, not its tool results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const { lead, session } = await lim({ turns: echoes(), budget, id: sonnet, interactive: true });
+      await session.send("hi");
+      expect(lead.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+    });
+
+    it("in a -p launch, tells its tool results too", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const { lead, session } = await lim({ turns: echoes(), budget, id: sonnet, interactive: false });
+      await session.send("hi");
+      expect(lead.seen[1]!.at(-1)!.parts).toEqual([result(), told(1)]);
+    });
+
+    it("switched to between two turns in a window, its later tool results get none, and switched away they get it again", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const other = await lim({ turns: echoes(), budget, interactive: true });
+      await other.session.send("hi");
+      expect(marked(other.session.messages[2]!)).toEqual([told(1)]);
+      const model = new Model(sonnet, echoes(), budget);
+      other.session.setLead(model);
+      await other.session.send("again");
+      const before = structuredClone(other.session.messages.slice(0, 4));
+      expect(other.session.messages.slice(4).map((m) => marked(m))).toEqual([[told(2)], [], [], []]);
+      const back = new Model("fake:c", echoes(), budget);
+      other.session.setLead(back);
+      await other.session.send("more");
+      expect(other.session.messages.slice(8).map((m) => marked(m))).toEqual([[told(4)], [], [told(5)], []]);
+      expect(other.session.messages.slice(0, 4)).toEqual(before);
+    });
+
+    it("as a typed skill's turn model in a window, on a lead that is not, that turn follows the Sonnet 5.5 rule", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const model = new Model(sonnet, echoes(), budget);
+      const { session } = await lim({ turns: [], budget, interactive: true });
+      const fields = { expansion_type: "slash_command" as const, command_name: "look", command_args: "here", command_source: "user" };
+      const skill: TypedSkill = { fields, run: async () => ({ text: "look here", taken: [], notes: [], model }) };
+      await session.send("/look here", undefined, undefined, undefined, skill);
+      expect(model.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+    });
+
+    // The review of 4584169, finding 2, and of ea0ee82 (answers.md items 64 and 66, "Strip at retry"): the lead is told
+    // by its own model, a Sonnet 5.5 fallback or not; a refusal rescued by a Sonnet 5.5 fallback in a window sends it a
+    // copy of the messages with the part only where a Sonnet 5.5 lead's own would have it, the history unchanged.
+    const opus = "anthropic:claude-opus-5-5";
+    const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+    const call = () => callTool("c1", "echo", { text: "ping" });
+
+    it("as the fallback in a window, leaves another lead its part after tool results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(sonnet, [], budget);
+      const { lead, session } = await lim({ turns: echoes(), budget, id: opus, interactive: true, fallback: rescue });
+      await session.send("hi");
+      expect(lead.seen[1]!.at(-1)!.parts).toEqual([result(), told(1)]);
+      expect(rescue.seen).toEqual([]);
+    });
+
+    it("as the fallback in a window, rescuing a lead that refused after a tool round, is sent no part after the results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(sonnet, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [call(), refused], budget, id: opus, interactive: true, fallback: rescue });
+      await session.send("hi");
+      expect(lead.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], [told(1)]]);
+      expect(rescue.seen[0]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+      expect(rescue.seen[0]!.at(-1)!.parts).toEqual([result()]);
+      expect(session.messages.map((m) => marked(m))).toEqual([[told(0)], [], [told(1)], []]);
+    });
+
+    it("made the fallback while the lead's request is out, then rescuing its refusal in a window, is sent no part after the results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(sonnet, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [call(), refused], budget, id: opus, interactive: true, fallback: new Model("fake:b", [], budget) });
+      const complete = lead.complete.bind(lead);
+      lead.complete = async (req) => {
+        if (lead.seen.length === 1) session.setFallback(rescue);
+        return complete(req);
+      };
+      await session.send("hi");
+      expect(lead.seen[1]!.at(-1)!.parts).toEqual([result(), told(1)]);
+      expect(rescue.seen[0]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+    });
+
+    it("as the fallback in a -p launch, rescuing a refusal after a tool round, is sent the part after the results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(sonnet, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [call(), refused], budget, id: opus, interactive: false, fallback: rescue });
+      await session.send("hi");
+      expect(rescue.seen[0]).toEqual(lead.seen[1]);
+      expect(rescue.seen[0]!.at(-1)!.parts).toEqual([result(), told(1)]);
+    });
+
+    // The mirror case (answers.md item 68, "Add the note"): a Sonnet 5.5 lead's tool results hold no part in a window, so
+    // a rescue by another model is sent a copy whose newest message ends with the part, its figures at the retry.
+    it("as the lead in a window, refusing after a tool round, has another fallback sent the part after the results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(opus, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [call(), refused], budget, id: sonnet, interactive: true, fallback: rescue });
+      await session.send("hi");
+      expect(lead.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+      expect(rescue.seen[0]!.at(-1)!.parts).toEqual([result(), told(2)]);
+      expect(rescue.seen[0]!.slice(0, -1)).toEqual(lead.seen[1]!.slice(0, -1));
+      expect(session.messages.map((m) => marked(m))).toEqual([[told(0)], [], [], []]);
+    });
+
+    it("as the lead in a window, refusing the turn's first request, has another fallback sent its part once", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(opus, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [refused], budget, id: sonnet, interactive: true, fallback: rescue });
+      await session.send("hi");
+      expect(rescue.seen[0]).toEqual(lead.seen[0]);
+      expect(rescue.seen[0]!.at(-1)!.parts).toEqual([hi, told(0)]);
+    });
+
+    it("as the lead in a -p launch, refusing after a tool round, has another fallback sent the lead's messages", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(opus, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [call(), refused], budget, id: sonnet, interactive: false, fallback: rescue });
+      await session.send("hi");
+      expect(rescue.seen[0]).toEqual(lead.seen[1]);
+      expect(rescue.seen[0]!.at(-1)!.parts).toEqual([result(), told(1)]);
+    });
+
+    it("as the lead in a window with no limit set, has another fallback sent no part", async () => {
+      const budget = new Budget();
+      const rescue = new Model(opus, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [call(), refused], budget, id: sonnet, interactive: true, fallback: rescue });
+      await session.send("hi");
+      expect(rescue.seen[0]).toEqual(lead.seen[1]);
+      expect(rescue.seen[0]!.flatMap(marked)).toEqual([]);
+    });
+
+    // Guards (the re-check of 9b8a5f1): a Sonnet 5.5 lead rescued by the other Sonnet 5.5 id.
+    it("as the lead in a window, refusing after a tool round, has the other Sonnet 5.5 id sent no part after the results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(SONNETS.find((s) => s !== sonnet)!, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [call(), refused], budget, id: sonnet, interactive: true, fallback: rescue });
+      await session.send("hi");
+      expect(rescue.seen[0]).toEqual(lead.seen[1]);
+      expect(rescue.seen[0]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+      expect(session.messages.map((m) => marked(m))).toEqual([[told(0)], [], [], []]);
+    });
+  });
+
+  it("in a window, tells another model's tool results", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: echoes(), budget, id: "anthropic:claude-opus-5-5", interactive: true });
+    await session.send("hi");
+    expect(lead.seen[1]!.at(-1)!.parts).toEqual([result(), told(1)]);
+  });
+
+  // A guard (the re-check of 9b8a5f1): neither model Sonnet 5.5, the fallback is sent the lead's messages as they are.
+  it("in a window, has another lead's fallback on another model sent the lead's messages, the part after the results", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const rescue = new Model("anthropic:claude-opus-5", [reply("rescued")], budget);
+    const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+    const turns = [callTool("c1", "echo", { text: "ping" }), refused];
+    const { lead, session } = await lim({ turns, budget, id: "anthropic:claude-opus-5-5", interactive: true, fallback: rescue });
+    await session.send("hi");
+    expect(rescue.seen[0]).toEqual(lead.seen[1]);
+    expect(rescue.seen[0]!.at(-1)!.parts).toEqual([result(), told(1)]);
+    expect(session.messages.map((m) => marked(m))).toEqual([[told(0)], [], [told(1)], []]);
+  });
+
+  // A19: the request /new-skill builds gets no part of its own; the conversation's parts go as they are.
+  it("sends /new-skill's request the conversation's two parts where they were and none with its asking message", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: [...echoes(), reply("a skill")], budget });
+    await session.send("hi");
+    const before = structuredClone(session.messages);
+    expect(before.flatMap(marked)).toEqual([told(0), told(1)]);
+    const turn = await session.newSkill("make a skill", new AbortController().signal);
+    expect(turn).toMatchObject({ parts: [{ type: "text", text: "a skill" }] });
+    const sent = lead.seen[2]!;
+    // Each marked part where it was (a request carries no message's `lead`, so the parts are compared).
+    expect(sent.slice(0, -1).map((m) => m.parts)).toEqual(before.map((m) => m.parts));
+    expect(sent.map((m) => marked(m))).toEqual([[told(0)], [], [told(1)], [], []]);
+    expect(sent.at(-1)).toEqual({ role: "user", parts: [{ type: "text", text: "make a skill" }] });
+    expect(session.messages).toEqual(before);
   });
 });

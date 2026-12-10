@@ -1,4 +1,4 @@
-import { PRICES } from "./pricing.js";
+import { ratesFor } from "./pricing.js";
 import { parseLead } from "./registry.js";
 
 // What a lead switch is described by, written once for PreModelSwitch and PostModelSwitch alike (release 8e plan, step
@@ -33,7 +33,9 @@ export function canonicalName(id: string): string | undefined {
 // after a cut for /lead with no tokens-per-character rate yet (release 8e plan, step 14's review). Warm when the lead
 // before is an `anthropic` model whose own last conversation request got its reply under 5 minutes ago (Q11). The cache
 // write is priced at the new model's cache-write price per million tokens, from the price list; null, with no
-// `pricing`, when the list has no price for it or there is no size to price.
+// `pricing`, when the list has no price for it or there is no size to price. For a model priced by prompt length
+// (Claude Haiku 5.5) the price is picked by the context number, which is a request plus its reply (src/core/stats.ts),
+// not a request's prompt size: an estimate (release 12a plan, step 4).
 export function switchFields(s: {
   from: string;
   to: string;
@@ -42,7 +44,7 @@ export function switchFields(s: {
   contextTokens: number | null;
   lastReply: LastReply | undefined;
 }) {
-  const rates = PRICES[s.to];
+  const rates = ratesFor(s.to, s.contextTokens ?? 0);
   const cost = rates && s.contextTokens !== null ? (s.contextTokens * rates.cacheWrite) / 1_000_000 : null;
   const last = s.lastReply;
   // How long ago the reply came: below 0 when the clock was set back since, which is never warm (step 12's review).

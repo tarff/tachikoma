@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { unreadReason } from "../../clilib.js";
+import { BudgetRefusal } from "../../core/budget.js";
 import type { Refusal } from "../../core/checkpoints.js";
 import type { Outcome, Restored } from "../../core/restore.js";
 import { type Both, cannot } from "../../core/session.js";
@@ -84,7 +85,10 @@ export const rewind = (ui: UI, fns: Fns) => {
         else if (choice === "Summarize from here") await summarized(n, "from");
         else if (choice === "Summarize up to here") await summarized(n, "up to");
       } catch (err) {
-        fns.say({ text: errorText(err), color: "error", block: true });
+        // A summary request the budget refused, taken as /compact's is: no line of its own, reported to the controller
+        // as the user's (A9), the conversation as it was (release 12a step 14's review fix; answers.md item 33).
+        if (err instanceof BudgetRefusal) ui.session.budget?.userRefused(err);
+        else fns.say({ text: errorText(err), color: "error", block: true });
       } finally {
         rewindEnd();
       }

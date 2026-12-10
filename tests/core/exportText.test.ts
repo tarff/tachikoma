@@ -220,4 +220,22 @@ describe("exportText", () => {
   it("is empty for a conversation with nothing in it", () => {
     expect(exportText([], "fake:a")).toBe("");
   });
+
+  // Release 12a plan, step 25: the model's limits are for the model, as a note from long-term memory is, so a prompt or
+  // results carrying them print as they would without them.
+  it("leaves the model's limits out, after a prompt and after results", () => {
+    const limits = { type: "text", text: "Tachikoma's note, not the user's words. Limits: some.\nTachikoma stops the work itself.", from: "limits" } as const;
+    const go = { type: "text", text: "go" } as const;
+    const call = { type: "tool_call", id: "c1", name: "echo", input: {} } as const;
+    const result = { type: "tool_result", callId: "c1", output: "ok", isError: false } as const;
+    const withLimits: Message[] = [
+      { role: "user", parts: [go, limits] },
+      { role: "assistant", parts: [call] },
+      { role: "user", parts: [result, limits] },
+      { role: "assistant", parts: [{ type: "text", text: "done" }] },
+    ];
+    const without = withLimits.map((m) => ({ ...m, parts: m.parts.filter((p) => p !== limits) }));
+    expect(exportText(withLimits, "fake:a")).toBe(exportText(without, "fake:a"));
+    expect(exportText(withLimits, "fake:a")).not.toMatch(/Tachikoma's note|Tachikoma stops/);
+  });
 });

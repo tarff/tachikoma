@@ -1,5 +1,7 @@
 import path from "node:path";
 import { resolve } from "../../clilib.js";
+import { BudgetRefusal } from "../../core/budget.js";
+import { settingsHeld, settingStays, TIME_COUNTS_LIVE } from "../../core/budgetText.js";
 import { visible } from "../../core/permissions.js";
 import { errorText, type Provider } from "../../core/types.js";
 import { KEYBINDINGS, type KeysLoaded } from "../../keybindings.js";
@@ -13,6 +15,7 @@ import type { Fns } from "../App.js";
 import { editorCommand } from "../external.js";
 import { start as vimStart } from "../vim.js";
 import { FROM, gray, LIVE, tokens } from "./constants.js";
+import { unpricedWith } from "./queue.js";
 import type { UI } from "./state.js";
 
 // Whether an entry's value is unchanged: a hook's matcher holds a RegExp, which JSON writes as {}, so it is compared by
@@ -38,7 +41,7 @@ const fixedBy = (ui: UI, key: (typeof LIVE)[number]) =>
 // The entries whose edit only says it takes effect at the next launch (applyEntry).
 const NEXT_LAUNCH: readonly (typeof LIVE)[number][] = [
   "mode", "sandbox", "network", "judge", "allowedSites", "memory", "fileCheckpointingEnabled", "superpowers", "search",
-  "theme"];
+  "theme", "timeLimitCounts"];
 
 // ConfigChange before a read of the settings file applies (release 8e plan, step 16; design, "Notification,
 // InstructionsLoaded, ConfigChange"), `fns` the latest drawing's (App.tsx). Its hooks in force decide, sent the source and
@@ -71,9 +74,17 @@ export const configChanges = (ui: UI, fns: () => Pick<Fns, "note" | "onSettings"
     LIVE.some((key) => !NEXT_LAUNCH.includes(key) && !fixedBy(ui, key) &&
       (key === "dangerousCommands" ? tightens(read.settings) : !same(compared(ui.fileNow.current, key), compared(read.settings, key))));
   const decide = async (read: Loaded) => {
-    const c = await ui.hooks!.fire("ConfigChange", { source: "user_settings", file_path: file }, { match: "user_settings", outside: true, signal: stopped.signal });
+    const c = await ui.hooks!
+      .fire("ConfigChange", { source: "user_settings", file_path: file }, { match: "user_settings", outside: true, signal: stopped.signal })
+      .catch((err: unknown) => {
+        if (err instanceof BudgetRefusal) return err;
+        throw err;
+      });
     if (stopped.signal.aborted) return;
     ui.newEdit.current = true; // its lines are its own edit's, as the watcher's begin makes them (App.tsx)
+    // Held by the budget (release 12a plan, step 18; answer 16): not applied, as when a hook blocks it, W54 said grey
+    // through the same note with the budget's reason, and nothing kept for later; the next save is decided afresh.
+    if (c instanceof BudgetRefusal) return fns().note(gray(settingsHeld(c.reason)));
     if (c.block === undefined) return fns().onSettings(read);
     // W7: none given, none said. A full stop after it unless it ends in one, as the switch's line (queue.ts).
     const reason = c.block ? `: ${c.block}${/[.!?]$/.test(c.block) ? "" : "."}` : ".";
@@ -161,9 +172,16 @@ export const liveEdits = (ui: UI, fns: Fns) => {
     ui.keysWarned.current = problems;
     ui.setTable(read.table);
   };
+  // A model the file names for `entry` that a dollar limit standing alone could not count (release 12a plan, step 21):
+  // W24, red as the line for one that cannot be made, `was` the one kept. True when it is refused.
+  const priceless = (entry: "lead" | "worker" | "fallback", p: Provider, was: string) => {
+    const unpriced = unpricedWith(ui, p.id);
+    if (unpriced !== undefined) fns.note({ text: settingStays(entry, unpriced, was), color: "error" });
+    return unpriced !== undefined;
+  };
   // One entry's new value, `s` the file's, `now` what applies (above) and `was` the file's before the edit, with its line.
   // A lead or a screen waits for next() (queue.ts). A model the file names that cannot be made is said, as at launch
-  // (cli.tsx), and the one before is kept.
+  // (cli.tsx), and the one before is kept; so is one a dollar limit standing alone could not count (priceless).
   const applyEntry = (key: (typeof LIVE)[number], s: Settings, now: ReturnType<typeof resolve>, was: Settings) => {
     const line = (value: string) => fns.note(gray(`${key} is now ${value}${FROM}`));
     const model = (spec: string | undefined) => {
@@ -196,6 +214,9 @@ export const liveEdits = (ui: UI, fns: Fns) => {
     } else if (key === "memory") {
       // Read at the launch only, with the same line (8d plan, step 15 and question Q20).
       fns.note(gray(`"memory" changes in ${SETTINGS} take effect at the next launch`));
+    } else if (key === "timeLimitCounts") {
+      // Read at the launch only, with W40 (release 12a plan, step 8; the plan's A11).
+      fns.note(gray(TIME_COUNTS_LIVE));
     } else if (key === "fileCheckpointingEnabled") {
       // Read at the launch only, with the same line (release 9 plan, step 2 and question Q3).
       fns.note(gray(`"fileCheckpointingEnabled" changes in ${SETTINGS} take effect at the next launch`));
@@ -219,13 +240,15 @@ export const liveEdits = (ui: UI, fns: Fns) => {
       line(now.effort ?? "the model's default");
     } else if (key === "fallback") {
       const p = model(now.fallback);
-      if (p === null) return;
+      if (p === null || (p && priceless("fallback", p, ui.session.fallback?.id ?? "off"))) return;
       ui.session.setFallback(p);
       ui.tasks.setFallback(p); // subagents get the lead's fallback, as at launch (cli.tsx)
       line(p?.id ?? "off");
     } else if (key === "worker") {
       const p = model(now.worker);
-      if (p === null) return;
+      // The worker kept, for W24: the model leading when none is set (below), said as its line says it.
+      const kept = ui.tasks.worker === ui.session.lead ? "the lead's model" : ui.tasks.worker.id;
+      if (p === null || (p && priceless("worker", p, kept))) return;
       ui.tasks.setWorker(() => p ?? ui.session.lead); // without one, a subagent uses the model leading when it starts (cli.tsx)
       line(p?.id ?? "the lead's model");
     } else if (key === "maxTasks") {
@@ -309,6 +332,7 @@ export const liveEdits = (ui: UI, fns: Fns) => {
       fns.note({ text: `${SETTINGS}: "lead": ${errorText(err)}`, color: "error" });
       return false;
     }
+    if (priceless("lead", provider, ui.session.lead.id)) return false; // before any hook, as /lead (queue.ts, leadTo)
     // With PostModelSwitch's fields, worked out as it is made, "command" and the file's value (release 8e plan, step 14),
     // none when the model named leads already (Q31, told by the ids as queue.ts's switched tells it), so nothing fires.
     const set = () => {
@@ -331,7 +355,9 @@ export const liveEdits = (ui: UI, fns: Fns) => {
       .between(async (signal) => {
         if ((await fns.switchAllowed(provider, "command", spec, signal, true)) && !signal.aborted && ui.fileNow.current.lead === spec) set();
       })
-      .catch((err) => fns.note({ text: errorText(err), color: "error" }))
+      // A hook the budget refused is taken as /lead's is: reported as the user's, the lead staying (release 12a plan,
+      // step 18).
+      .catch((err) => (err instanceof BudgetRefusal ? void ui.session.budget?.userRefused(err) : fns.note({ text: errorText(err), color: "error" })))
       .finally(fns.next);
     return true;
   };

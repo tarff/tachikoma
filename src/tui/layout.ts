@@ -100,6 +100,7 @@ export interface FrameIn {
   toolLine: boolean; // a tool line to draw, when there is room for it: never under the model list
   detail: boolean; // the detail view, which draws no prompt
   hint: boolean; // a line for the hint row; whether there is one does not depend on the rows left for the queue
+  statusRows: number; // the status line's rows, one or two (StatusLine.tsx, statusLines)
   menu: number | null; // an open menu's entries
   taskRows: (rows: number) => TaskRow[];
   todoRows: (rows: number) => TodoRow[];
@@ -221,7 +222,7 @@ function frameWithoutLines(i: FrameIn): FrameOut {
   // and a space of padding each side, and the box's top and foot count as two more of the question's own rows.
   const linesOf = (text: string | null) => (text === null ? [] : wrap(text, i.columns - 4, false).map((r) => r.text));
   const box = i.askedText === null ? 0 : 2;
-  const base = i.rows - 1 - 1 - (i.working && !i.question ? 1 : 0) - i.liveRows - (i.full ? 1 : 0);
+  const base = i.rows - 1 - i.statusRows - (i.working && !i.question ? 1 : 0) - i.liveRows - (i.full ? 1 : 0);
   // The rows kept below the tool line and the hint: the cursor's, while the prompt is drawn, or a question's least. In
   // classic mode, where the frame is given no question's line, that is the box's two rows and one of the question's; its
   // other rows, a long line's, its grey line and its red lines, are not counted (Task 9's code review).
@@ -244,12 +245,12 @@ function frameWithoutLines(i: FrameIn): FrameOut {
   const todoShown = i.todoRows(promptLeft);
   const left = promptLeft - todoShown.length;
   const queuedShown = i.queued <= left ? i.queued : Math.max(0, left);
-  // The frame's row short, the conversation's, the filter line and the status line.
-  const pickerRows = i.pickerNeeded === null ? 0 : Math.max(1, Math.min(i.pickerNeeded, i.rows - 1 - 1 - 1 - 1 - (hinted ? 1 : 0)));
+  // The frame's row short, the conversation's, the filter line and the status line's.
+  const pickerRows = i.pickerNeeded === null ? 0 : Math.max(1, Math.min(i.pickerNeeded, i.rows - 1 - 1 - 1 - i.statusRows - (hinted ? 1 : 0)));
   const abovePrompt = i.liveRows + (i.working ? 1 : 0) + todoShown.length + queuedShown; // the live area's rows drawn above the prompt
   const live = (askedRows: number) =>
     (i.pickerNeeded !== null ? pickerRows + 1 : i.question ? askedRows : i.detail ? (i.working ? 1 : 0) : abovePrompt + promptShown + menuRows + panel.length) +
-    (hinted ? 1 : 0) + 1 + (tooled ? 1 : 0);
+    (hinted ? 1 : 0) + i.statusRows + (tooled ? 1 : 0);
   const questionFits = i.askedText === null || i.rows - 1 - live(box + note + linesOf(i.askedText).length + Math.min(1, reds.length)) >= 1; // as viewHeight, below
   const line = questionFits || i.askedShort === null ? i.askedText : i.askedShort;
   const wrapped = line === null ? [] : wrap(line, i.columns - 4, false);

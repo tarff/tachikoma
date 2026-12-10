@@ -60,6 +60,8 @@ import {
   waitForBackground,
   WindowSessions,
 } from "./clilib.js";
+import { Budget, type Reason, UNITS_PER_DOLLAR } from "./core/budget.js";
+import { budgetLines, HELP_FLAGS, limitLine, noPriceAtLaunch, stopFault } from "./core/budgetText.js";
 import { Bus } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
@@ -127,6 +129,10 @@ import { SEGMENTS } from "./tui/segments.js";
 import { restoreOnExit, restoreWhenInkEnds, Screen, writeBestEffort } from "./tui/terminal.js";
 import { textWidth } from "./tui/view.js";
 
+// When the launch started, before anything is read or chosen (-r's list among them): wall-clock time runs from here
+// (the design: "Wall-clock time runs from launch"; release 12a plan, step 13's review, answers.md item 32).
+const launched = Date.now();
+
 const HELP = `tachi: a coding agent for your terminal
 
 Usage:
@@ -161,6 +167,7 @@ sites allows only the settings' "allowedSites"
   --scroll-speed <n>  lines a wheel notch scrolls in full screen, above 0 and up to 20
                       (default: 3; or set TACHI_SCROLL_SPEED)
   --no-memory       run this launch without long-term memory (to keep it off, set "memory": false)
+${HELP_FLAGS}
   -p, --print <prompt>  run without the interface
   --json            with -p, print every event as one JSON line
   --raw             with -p, print the answer exactly as written, control codes and all
@@ -178,7 +185,9 @@ In a session: /lead <provider:model> switches the lead model, /lead or /model pi
 it, /compact [words] shortens it into a summary now, /autocompact <tokens> shortens it once it
 passes that many tokens (/autocompact off: only when a request would not fit), /rewind goes back
 to an earlier prompt in the conversation, the files or both (Esc Esc does too), /tasks lists
-subagents and background commands (/tasks t1 shows one, /tasks stop stops them), /hooks lists
+subagents and background commands (/tasks t1 shows one, /tasks stop stops them), /budget shows
+the limits and what is used (/budget time 45m, /budget requests 100 and /budget cost 3 set one;
+/budget cost off removes it), /hooks lists
 the hooks in force, /mcp lists the MCP servers, /memory shows long-term memory's state
 (/memory setup sets it up), /lesson <text> records a lesson, /errors summarises the error log,
 /index builds or refreshes this project's index for search by meaning and offers to remove the
@@ -339,6 +348,11 @@ try {
       classic: { type: "boolean" },
       "scroll-speed": { type: "string" },
       "no-memory": { type: "boolean" }, // the one flag, not Node's allowNegative (release 8d plan, question Q13)
+      // The spending limits and how time counts, checked by resolve (release 12a plan, step 8).
+      "max-time": { type: "string" },
+      "max-requests": { type: "string" },
+      "max-cost": { type: "string" },
+      "time-counts": { type: "string" },
       print: { type: "string", short: "p" },
       json: { type: "boolean" },
       raw: { type: "boolean" },
@@ -430,7 +444,20 @@ if (chosen !== undefined) {
   saved = got;
 }
 
-const makeProvider = (spec: string): Provider => createProvider(spec, { effort });
+// The launch's one budget controller (release 12a plan, step 13), made from the limits and how time counts before any
+// provider is, so every provider made here or later (by /lead, a live edit or a skill) is metered by it. Its hit reports
+// become the `limit` event, in the plan's section 3.10 form: seconds, a count, or US dollars, the unknown path as "cost"
+// with the confirmed dollars (a limit is only hit while it is set). Its fault reporter says W44 on stderr with -p; the
+// window says it red itself (App.tsx; step 20).
+const budget = new Budget({ limits: options.limits, counts: options.timeCounts, start: launched });
+budget.onHit((reason) => {
+  const s = budget.snapshot();
+  if (reason === "time") bus.emit("limit", { limit: "time", used: s.time.used / 1000, max: s.time.max! / 1000 });
+  else if (reason === "requests") bus.emit("limit", { limit: "requests", used: s.requests.used, max: s.requests.max! });
+  else bus.emit("limit", { limit: "cost", used: s.cost.used / UNITS_PER_DOLLAR, max: s.cost.max! / UNITS_PER_DOLLAR });
+});
+if (!interactive) budget.onFault((e) => console.error(visible(stopFault(errorText(e), true))));
+const makeProvider = (spec: string): Provider => createProvider(spec, { effort, budget });
 // A value came from the settings file when no flag gave it, nor a variable where it has one (an empty variable is unset).
 const fromFile = (flag: string | undefined, variable?: string) => flag === undefined && !variable;
 // A spec the settings file gave names its entry, as one from a flag or variable names the flag (the plan's choice 8). Each
@@ -476,6 +503,11 @@ try {
 } catch (err) {
   fail(visible(`${named("judge", fromFile(parsed.judge), "--judge: ")}${errorText(err)}`));
 }
+// A dollar limit that cannot hold ends the launch (release 12a plan, step 13; W20): a cost limit with neither a time nor
+// a request limit, and a model taking part that has no price: the lead in use (a resumed session's saved lead
+// included), the fallback, the worker or the judge.
+const noPrice = budget.unpriced([lead, fallback, worker, judgeProvider].flatMap((p) => (p ? [p.id] : [])));
+if (noPrice !== undefined) fail(visible(noPriceAtLaunch(noPrice)));
 
 // Before the instruction files are read, so nothing is asked with no terminal to answer.
 if (interactive && !process.stdin.isTTY) fail(NO_TERMINAL);
@@ -765,7 +797,7 @@ const setupNow = () => setupOf(root, sandbox, options.network);
 const launchSetup = setupNow();
 const today = localDate();
 const leadPrompt = (date: string, setup: Setup, leadId: string) =>
-  systemPrompt({ root: where.root, date, setup, lead: leadId, sites, memory: memoryOn });
+  systemPrompt({ root: where.root, date, setup, lead: leadId, sites, memory: memoryOn, headless: !interactive });
 const first = leadPrompt(today, launchSetup, lead.id);
 const system = [first, instructions.text].filter(Boolean).join("\n\n");
 // The MCP servers, made once the sandbox has started, and started once the bus has its listeners (release 8c plan, Task
@@ -817,6 +849,7 @@ gate.protection = box?.protection ?? protection;
 // The user's hooks, one object for the window, handed to the lead's session and, through Tasks, each subagent's (release
 // 8b plan, "Architecture"; Task 6). They run in the project's real folder, and are sent its real paths, or the box's in
 // copy mode (design, "Tool hooks"). Its left-out rows, for /hooks, are the launch warnings' (Task 1; settings.ts, Loaded).
+// The budget controller is asked before any of them runs, and its stop ends them (release 12a plan, step 18).
 const hooks = new Hooks(
   hooksOf(loaded.settings, loaded.hooksLeftOut),
   {
@@ -828,6 +861,7 @@ const hooks = new Hooks(
     lead: () => session.lead.id,
   },
   bus,
+  budget,
 );
 // mcp_tool hooks reach the servers only through this, the subagents' Hooks too (release 8c plan, Task 8); a server's forms
 // fire the Elicitation hooks (Task 12).
@@ -877,6 +911,24 @@ const tasks = new Tasks({
       if (!closedTasks()) session.filesMayHaveChanged();
     },
   }),
+  budget, // asked before each subagent and command starts (release 12a plan, steps 16 and 17)
+  interactive, // how each subagent tells its model the limits (release 12a plan, step 25)
+});
+// The launch's stopper (release 12a plan, step 18): at a hard stop the budget stops every subagent and background
+// command through Tasks, each recorded with the limit (W31, W32). The promise of that stop is kept here, undefined until
+// the first hard stop, and settles once each of them has really ended, a kill in the box included: -p's end and the
+// window's close wait for it before they close the tasks or take the copy-mode box down (steps 19 and 20); the window
+// is handed `budgetStopping`, the same promise until it settles, so a close with no stop under way waits for nothing.
+// Nothing here stops the sandbox's box or the MCP servers.
+let budgetStopped: Promise<void> | undefined;
+let budgetStopping: Promise<void> | undefined;
+budget.addStopper(() => {
+  const stopped = (budgetStopped = budgetStopping = tasks.budgetStop(budget.snapshot().blocked!));
+  const settled = () => {
+    if (budgetStopping === stopped) budgetStopping = undefined;
+  };
+  stopped.then(settled, settled);
+  return stopped; // its rejection goes to the fault reporters
 });
 // A SessionEnd hook's command in -p is told at its start, before it has written anything: the run asks for the refresh
 // once the session has ended instead, so it sees what the hook wrote (release 11 plan, step 16; below).
@@ -912,16 +964,23 @@ const skill = skillTool({
     where: box ? "box" : "host",
     timeout: DEFAULT_TIMEOUT,
     // A typed skill's model for its turn (release 10 plan, step 16): the lead now, made as /lead makes one, and the
-    // status line's context number for PreModelSwitch, as /lead sends it (step 16's review).
+    // status line's context number for PreModelSwitch, as /lead sends it (step 16's review); and the dollar-limit check
+    // with the skill's model and everyone taking part now (release 12a plan, step 21; A18): the lead, its fallback, the
+    // worker, the judge, and each running or waiting subagent's model and fallback.
     models: {
       lead: session.lead, lastReply: session.lastReply, make: makeProvider, contextTokens: stats.context,
       effortNow: () => session.effortNow,
+      unpriced: (spec: string) => {
+        const now = [session.lead, session.fallback, tasks.worker, judgeProvider].flatMap((p) => (p ? [p.id] : []));
+        return budget.unpriced([spec, ...now, ...tasks.takingPart()]);
+      },
     },
     // A fork skill's subagent, always waited for with -p (step 17), and the window's question before its model of
     // another provider when the model calls it; none with -p, where nobody can answer.
     fork: { tasks, wait: !interactive },
     ...(interactive && { ask: (question: string) => ask(question, undefined, undefined, true) }),
     ...(!copyMode && { started: () => session.filesMayHaveChanged() }), // a skill's command started (above)
+    budget, // asked just before each of a skill's commands starts (release 12a plan, step 18)
   }),
   takeAway: (names) => session.takeAway(names),
   note: (line) => bus.emit("note", line),
@@ -1066,6 +1125,8 @@ const { session, pictures } = leadSession({
   // sent to its refresh, the lead's session alone.
   offeredNow,
   filesChanged,
+  budget, // the turn asks it first and carries its stop (release 12a plan, steps 14, 15 and 18)
+  interactive, // how the model is told its limits (release 12a plan, step 25)
 });
 // SessionStart's source, by how the launch opened the conversation (release 8b plan, Task 10): a copy opened as another
 // window holds the session is still a resume, as -c or -r asked for one.
@@ -1088,12 +1149,24 @@ if (parsed.print !== undefined) {
     const harmless = ["tool", "fallback", "judge", "saving", "hook", "mcp", "memory", "search"];
     if (!harmless.includes(e.kind) && !(e.kind === "shortening" && e.sent)) failed = true;
   });
+  // The first limit that stopped or refused the run's work (release 12a plan, step 19): its line (W5 to W8) said once
+  // on stderr, with --json too (A8), the totals (W9) at the run's end, and exit code 3 (A7).
+  let limited: Reason | undefined;
+  budget.onHit((reason) => {
+    if (limited !== undefined) return;
+    limited = reason;
+    console.error(limitLine(reason, budget.snapshot(), budget.counts, true));
+  });
   if (parsed.json) {
     // A hook's grey lines too, each a line of its own (release 8b plan, Task 8; the user's choice, 2026-11-09), and the MCP
     // ones (release 8c plan, choice 26).
     // The window's grey notes too, a skill's lines among them (release 10 plan, step 18).
-    for (const event of ["message", "usage", "error", "lead", "hook-note", "mcp-note", "note"] as const) {
-      bus.on(event, (data: unknown) => console.log(jsonLine(event, data)));
+    // A limit's hit too, in the plan's section 3.10 form (release 12a plan, step 19).
+    // A message without the model's limits note (W55, W56), the model's alone: the session and its transcript keep it
+    // (the review of 4584169, finding 1).
+    const shown = (m: Message): Message => ({ ...m, parts: m.parts.filter((p) => !(p.type === "text" && p.from === "limits")) });
+    for (const event of ["message", "usage", "error", "lead", "hook-note", "mcp-note", "note", "limit"] as const) {
+      bus.on(event, (data: unknown) => console.log(jsonLine(event, event === "message" ? shown(data as Message) : data)));
     }
   } else {
     bus.on("error", (e) => {
@@ -1175,16 +1248,20 @@ if (parsed.print !== undefined) {
   printAnswer(before);
   // Then the wait while background commands run, a turn for each ending, unless the first turn ended the run; either way
   // what is left stops as the window's close stops it (background commands design, "With -p"; plan, choices 25 and 29).
-  // The waiting line only on a terminal, grey as the launch's lines.
+  // The waiting line only on a terminal, grey as the launch's lines. A limit changes the wait (release 12a plan, step
+  // 19): at a hard stop the budget's stop of the tasks is waited for before they are closed; at a soft block no turn
+  // starts once something was refused, and the commands running end by themselves.
   const waitingLine = process.stderr.isTTY ? { waitingLine: (line: string) => console.error(gray(line)) } : {};
-  const ended = await waitForBackground(first, session, tasks, stop.signal, { bus, failed: () => failed, answer: printAnswer, ...waitingLine });
+  const ended = await waitForBackground(first, session, tasks, stop.signal, {
+    bus, failed: () => failed, answer: printAnswer, ...waitingLine, budget, budgetStopped: () => budgetStopped,
+  });
   // Then memory closes (8d plan, step 27; Q16): the lesson requests still running are waited for, each storing its
   // lesson; then the saver's last chance; then the hub is left. The first Ctrl-C ends the wait and cancels them, and
   // the run is a stopped one; a second quits, as ever.
   if (saveLast) await memory.close({ lessons: "wait", save: saveLast, signal: stop.signal });
   // Read now: a Ctrl-C during SessionEnd or copy mode's step below comes after the run's work, so it does not mark the run
   // stopped (Task 10's code review).
-  const aborted = stop.signal.aborted;
+  let aborted = stop.signal.aborted;
   // The run's session ends here, after its answer, however its turn ended, a stop by Ctrl-C too (release 8b plan, Task 10).
   // Then the MCP servers stop, after SessionEnd, whose mcp_tool hooks call them (release 8c plan, Task 8's code review).
   await session.end("other");
@@ -1199,6 +1276,19 @@ if (parsed.print !== undefined) {
   if (waits) console.error(gray(SEARCH_WORDS.exitWait));
   await settling;
   await search.close();
+  // At a soft block (a limit stopped the run with no hard stop in force), the async hooks running now are running work
+  // too: they are waited for until they end by themselves, by their own time limit, or until Ctrl-C (release 12a plan,
+  // step 19), before the MCP servers stop, so an mcp_tool hook among them still reaches its server (step 19's review
+  // fixes, answers.md item 42). A Ctrl-C that ends this wait stopped running work, so the run is a stopped one (A7).
+  if (limited !== undefined && !budget.signal.aborted && !stop.signal.aborted) {
+    // The Ctrl-C listener is taken off again when the hooks end first (final review, answers.md item 55).
+    let pressed!: () => void;
+    const ctrlC = new Promise<void>((r) => (pressed = r));
+    stop.signal.addEventListener("abort", pressed, { once: true });
+    await Promise.race([hooks.asyncEnded(), ctrlC]);
+    stop.signal.removeEventListener("abort", pressed);
+    aborted ||= stop.signal.aborted;
+  }
   await servers.stopAll();
   // Nobody can review here, so the copy is kept (choice 29), unless it has nothing to review: then, as at the session's
   // end in the interface (queue.ts, leave), once the box is gone and under the copy's lock, it is removed (choice 121).
@@ -1219,7 +1309,11 @@ if (parsed.print !== undefined) {
   // The run's work is done, so an async hook still running is killed, or it would keep the run going up to its limit
   // (the user's choice, 2026-11-10; final review).
   hooks.stopAsync();
-  process.exitCode = headlessExit({ aborted, failed: failed || ended !== undefined, declined });
+  if (limited !== undefined) for (const line of budgetLines(budget.snapshot(), budget.counts)) console.error(line);
+  // A run that ended with the limit's ending was stopped by a limit too when no hit was reported, as at a hard stop a
+  // quiet ask carried out: no line then (answers.md items 40 and 42).
+  const limitedRun = limited !== undefined || (!!ended && "limit" in ended);
+  process.exitCode = headlessExit({ aborted, limited: limitedRun, failed: failed || ended !== undefined, declined });
 } else {
   // Ctrl-C reaches the interface as a key, as raw mode is on, so a SIGINT here came from outside (`kill -INT`), or from
   // Ctrl-C typed while the editor has the terminal, with raw mode off: that one is ignored, as Git ignores it, and the
@@ -1398,6 +1492,9 @@ if (parsed.print !== undefined) {
         setUp: setUpMemory,
         clearDontAsk: () => clearDontAsk(memoryAt),
       },
+      // The launch's budget controller (release 12a plan, step 20): /budget, the limit's line, W44, the waiting answers'
+      // check and the close's wait; with the judge, which the dollar-limit check counts (A18).
+      budget: { controller: budget, judge: judgeProvider?.id, stopping: () => budgetStopping },
     },
     // The kitty keyboard protocol, where the terminal has it, tells Shift+Enter from Enter. 60 frames a second, not Ink's
     // 30: at 30 the wheel felt jumpy beside Claude Code, at 60 as smooth, in the user's terminal check (2026-10-28; drawing

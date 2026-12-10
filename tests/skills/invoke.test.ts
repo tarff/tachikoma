@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { Budget, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { PermissionGate } from "../../src/core/permissions.js";
 import type { Result, SubagentTask, Tasks } from "../../src/core/tasks.js";
 import type { Provider } from "../../src/core/types.js";
@@ -295,6 +296,51 @@ describe("invoke, a fork skill", () => {
     const start = f.fork.tasks.start;
     f.fork.tasks.start = (task, opts) => (stop.abort(), start(task, opts));
     await expect(invoke({ ...s.i, fork: f.fork, signal: stop.signal })).rejects.toThrow("Cancelled");
+  });
+
+  // Release 12a plan, step 16 (A14): a fork skill waits for its subagent itself, not through delegate, and says so
+  // round that wait through the way its caller hands it; one started in the background waits for nothing.
+  it("says it only waits for its subagent round the wait for a waited one's answer, and nothing for a background one",
+    async () => {
+      const s = setup(skillOf(front("background: false\n")));
+      const f = forking(s);
+      const start = f.fork.tasks.start;
+      f.fork.tasks.start = (task, opts) => {
+        const t = start(task, opts);
+        return { ...t, done: t.done.then((r) => (s.log.push("answered"), r)) } as SubagentTask;
+      };
+      const waiting = () => (s.log.push("waiting"), () => void s.log.push("waited"));
+      expect(await invoke({ ...s.i, fork: f.fork, waiting })).toMatchObject({ text: "found it" });
+      expect(s.log.slice(-4)).toEqual([`start ${TASK}`, "waiting", "answered", "waited"]);
+      const b = setup(skillOf(FORKED));
+      const bf = forking(b);
+      const none = () => (b.log.push("waiting"), () => void b.log.push("waited"));
+      expect(await invoke({ ...b.i, fork: bf.fork, waiting: none })).toMatchObject({ started: "t1" });
+      expect(b.log).not.toContain("waiting");
+    });
+
+  // Release 12a plan, step 21 (A18): the dollar-limit check the launch hands in with `models` reaches a fork skill's
+  // choice too, whose `models` are built afresh. Limits are fixtures (A17).
+  it("no price: runs its subagent on the model that would otherwise run it, with W25, under a dollar limit alone; on " +
+    "the skill's model with a request limit as well", async () => {
+    for (const limits of [{ cost: UNITS_PER_DOLLAR }, { cost: UNITS_PER_DOLLAR, requests: 10 }]) {
+      const budget = new Budget({ limits });
+      const s = setup(skillOf(front("model: other:x\n")));
+      const f = forking(s);
+      const { made, models: m, ...asking } = models(s, true);
+      const unpriced = (spec: string) => budget.unpriced([spec, f.fork.tasks.worker.id]);
+      const r = await invoke({ ...s.i, ...asking, models: { ...m, unpriced }, fork: f.fork });
+      if (limits.requests === undefined) {
+        const W25 = "/deploy's subagent stays on fake:w: other:x has no price, so the cost limit needs a time or " +
+          "request limit as well.";
+        expect(r).toEqual({ text: STARTED, taken: [], notes: [W25], started: "t1" });
+        expect(f.started[0]!.opts).not.toHaveProperty("model");
+        expect(s.log).toEqual(["ask run for /deploy: git status", "run git status", `start ${TASK}`]);
+      } else {
+        expect(r).toEqual({ text: STARTED, taken: [], notes: [], started: "t1" });
+        expect(f.started[0]!.opts.model).toBe(made);
+      }
+    }
   });
 });
 

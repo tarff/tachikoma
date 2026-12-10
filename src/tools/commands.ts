@@ -1,7 +1,8 @@
 import { z } from "zod";
+import { backgroundKillFailed, backgroundStopped } from "../core/budgetText.js";
 import type { CommandTask, Tasks } from "../core/tasks.js";
 import type { ExecResult, Running } from "../exec/executor.js";
-import { deliver } from "../exec/log.js";
+import { deliver, headCommand } from "../exec/log.js";
 import { shellText } from "./shell.js";
 import { defineTool, type Tool, type ToolContext } from "./tool.js";
 
@@ -29,14 +30,19 @@ type Way = { end: ExecResult } | "cancelled" | "timeout" | "moved";
 // The shell tool for the shell its commands run in: the host's (shellFor), or bash in the box (release 7 plan, Task 16).
 // A foreground command runs until its end, Esc, its timeout or Ctrl+B; a background one joins the task list at once
 // (background commands design, "What the model gets", "A command that runs long"; plan, choices 10-13). shell_output
-// and stop_task come with it (Task 6).
+// and stop_task come with it (Task 6). Under -p the shell tool's description ends with W59, its figures the limits
+// cli.tsx gives the task list under -p (release 12a plan, section 3.16 and step 26).
 export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolean }): Tool[] {
   const shell = defineTool(
     "shell",
     `Run a command with ${opts.shell} in the project root and return its output. ` +
       'A command still running after "timeout" milliseconds (120000 when not given, at most 600000) moves to the background, unless it starts with sleep. ' +
       'With "background": true it starts in the background at once, for a dev server, a watch build or a long test run; ' +
-      "read its output with shell_output and stop it with stop_task. You are told when a background command ends.",
+      "read its output with shell_output and stop it with stop_task. You are told when a background command ends." +
+      (opts.headless
+        ? ` In this run a command in the background is stopped ${HEADLESS_LIMIT} milliseconds after it went there, ` +
+          `or, if it was started with "background": true and a "timeout", after that timeout (up to ${MOST_TIMEOUT}).`
+        : ""),
     z.object({ command: z.string().min(1), background: z.boolean().optional(), timeout: z.number().int().min(1).max(MOST_TIMEOUT).optional() }),
     async ({ command, background = false, timeout }, ctx) => {
       if (!background) return foreground(command, Math.min(timeout ?? DEFAULT_TIMEOUT, MOST_FOREGROUND), ctx);
@@ -44,6 +50,7 @@ export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolea
       // the command as for any other (release 7 plan, Task 8).
       await ctx.gate.require({ kind: "shell", outside: false, summary: `run in the background: ${command}`, command }, ctx.signal);
       if (ctx.signal?.aborted) throw new Error("Cancelled");
+      tasks.admitCommand(); // after the permission, just before the start (release 12a plan, step 17)
       // A window's background command has no time limit; under -p its timeout is its limit (design, "What the model gets").
       const t = tasks.adopt(ctx.executor.start(command, ctx.root), { command, ...(opts.headless && timeout !== undefined ? { limit: timeout } : {}) });
       ctx.mayHaveChanged?.(); // a command started may write anything (release 11 plan, step 15; Q10 (i)(a))
@@ -56,6 +63,7 @@ export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolea
     // The command goes to the gate, whose dangerous-command check reads it (release 7 plan, Task 8).
     await ctx.gate.require({ kind: "shell", outside: false, summary: `run: ${command}`, command }, ctx.signal);
     if (ctx.signal?.aborted) throw new Error("Cancelled");
+    tasks.admitCommand(); // as a background start's
     const started = Date.now();
     const run = ctx.executor.start(command, ctx.root);
     ctx.mayHaveChanged?.(); // as a background start's
@@ -166,10 +174,13 @@ export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolea
 
 // shell_output's first line, by the command's state ("Lines this plan adds"). A failed run's line follows choice 23's
 // ending line (background commands plan, Task 6); a stop names who stopped it (choice 28, the user's). /tasks t4's record
-// says an ended command's end in it too (choice 31, the user's).
+// says an ended command's end in it too (choice 31, the user's). The budget's stop is said in W32, the record the plan
+// gives it (release 12a plan, steps 17 and 20), and W32b when its kill failed (answers.md item 38).
 export function firstLine(t: CommandTask): string {
   if (t.state === "running") return `${t.id} is still running.`;
   if (t.stoppedBy === "limit") return `${t.id} was stopped after reaching its background time limit.`;
+  if (t.stoppedBy === "budget") return backgroundStopped(t.id, headCommand(t.command), t.ranOut!);
+  if (t.stopping === "budget" && t.error !== undefined) return backgroundKillFailed(t.id, headCommand(t.command), t.ranOut!, t.error);
   if (t.stoppedBy) return `${t.id} was stopped by ${t.stoppedBy === "user" ? "the user" : "stop_task"}.`;
   if (t.error !== undefined) return `${t.id} failed: ${t.error}`;
   return t.code !== null ? `${t.id} ended with exit code ${t.code}.` : `${t.id} was killed by ${t.signal}.`;

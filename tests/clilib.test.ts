@@ -5,6 +5,7 @@ import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
 import { privateDir } from "../src/auth/private.js";
+import { Budget, UNITS_PER_DOLLAR } from "../src/core/budget.js";
 import { Bus } from "../src/core/bus.js";
 import { Checkpoints } from "../src/core/checkpoints.js";
 import { projectFile } from "../src/core/datadir.js";
@@ -459,6 +460,13 @@ describe("headlessExit", () => {
   it("is 128 + SIGINT when stopped, whatever else happened", () => {
     expect(headlessExit({ aborted: true, failed: true, declined: true })).toBe(128 + constants.signals.SIGINT);
   });
+
+  // Release 12a plan, step 19 (A7): Ctrl-C first, then a spending limit, then a failure or a decline.
+  it("is 3 when a spending limit stopped the run, over a failure or a decline, and Ctrl-C still wins", () => {
+    expect(headlessExit({ ...run, limited: true })).toBe(3);
+    expect(headlessExit({ aborted: false, limited: true, failed: true, declined: true })).toBe(3);
+    expect(headlessExit({ aborted: true, limited: true, failed: true, declined: true })).toBe(128 + constants.signals.SIGINT);
+  });
 });
 
 // Background commands plan, Task 11 (design, "With -p", "How the wait ends"; choices 8, 21, 22, 25 and 29): after -p's
@@ -470,9 +478,12 @@ describe("waitForBackground", () => {
   const ok = (stdout: string): ExecResult => ({ code: 0, signal: null, stdout, stderr: "" });
   const limits = { started: HEADLESS_LIMIT, moved: HEADLESS_LIMIT, most: MOST_TIMEOUT };
 
+  // `budget`: the launch's controller, given to the session and the tasks, each of the lead's requests taken from it as
+  // the request meter takes it (release 12a plan, step 19); `box`: each command's stop only starts its kill, as in the
+  // sandbox, the test ending it.
   async function setup(
     turns: (Turn | Error)[],
-    more: { limits?: boolean; stopWhen?: (root: string) => string; commandEnded?: () => void } = {},
+    more: { limits?: boolean; stopWhen?: (root: string) => string; commandEnded?: () => void; budget?: Budget; box?: boolean } = {},
   ) {
     const ctx = await tempContext();
     const runs: { command: string; log: CommandLog; end: (r: ExecResult) => void; stopped: boolean }[] = [];
@@ -483,6 +494,7 @@ describe("waitForBackground", () => {
         const run = standInRun(new Promise((resolve) => (end = resolve)));
         const entry = { command, log: run.log, end, stopped: false };
         runs.push(entry);
+        if (more.box) return { ...run, stopsLater: true, stop: () => void (entry.stopped = true) };
         return { ...run, stop: () => ((entry.stopped = true), run.stop()) };
       },
     };
@@ -502,13 +514,17 @@ describe("waitForBackground", () => {
       hooks.hooks = new Hooks({ hooks: [hook], off: false, leftOut: [] }, { ...where, lead: () => "fake:lead" }, bus);
     }
     const lead = new FakeProvider("lead", turns);
+    const { budget } = more;
+    const metered: Provider = budget ? { id: lead.id, complete: async (req) => (budget.takeRequest(), lead.complete(req)) } : lead;
     const tasks = new Tasks({
       bus, max: 8, worker: () => new FakeProvider("w", []), system: "sub", tools: [], ctx: { ...ctx, executor }, ...(more.limits ? { limits } : {}),
-      ...(more.commandEnded && { commandEnded: more.commandEnded }),
+      ...(more.commandEnded && { commandEnded: more.commandEnded }), ...(budget && { budget }),
     });
     onTestFinished(() => tasks.close());
     const tools = shellTools(tasks, { shell: "PowerShell", headless: true });
-    const session = new Session({ lead, tools, system: "s", ctx: { ...ctx, executor }, bus, inbox: () => tasks.take(), tasks, ...hooks });
+    const session = new Session({
+      lead: metered, tools, system: "s", ctx: { ...ctx, executor }, bus, inbox: () => tasks.take(), tasks, ...hooks, ...(budget && { budget }),
+    });
     const answers: string[] = [];
     const answer = (before: Message | undefined) => {
       const text = turnAnswer(before, session.messages);
@@ -521,9 +537,18 @@ describe("waitForBackground", () => {
       answer(before);
       return ended;
     };
-    const wait = (ended: Ended | void, signal: AbortSignal, waitingLine?: (line: string) => void) =>
-      waitForBackground(ended, session, tasks, signal, { bus, failed: () => failed, answer, ...(waitingLine ? { waitingLine } : {}) });
-    const exit = (signal: AbortSignal, ended: unknown) => headlessExit({ aborted: signal.aborted, failed: failed || ended !== undefined, declined: false });
+    const wait = (
+      ended: Ended | void,
+      signal: AbortSignal,
+      waitingLine?: (line: string) => void,
+      budgetStopped?: () => Promise<void> | undefined,
+    ) =>
+      waitForBackground(ended, session, tasks, signal, {
+        bus, failed: () => failed, answer, ...(waitingLine ? { waitingLine } : {}), ...(budget && { budget }),
+        ...(budgetStopped && { budgetStopped }),
+      });
+    const exit = (signal: AbortSignal, ended: unknown, limited = false) =>
+      headlessExit({ aborted: signal.aborted, limited, failed: failed || ended !== undefined, declined: false });
     const sent = (n: number) => JSON.stringify(lead.seen[n]!.at(-1));
     return { ctx, runs, tasks, lead, bus, answers, first, wait, exit, sent };
   }
@@ -753,6 +778,110 @@ describe("waitForBackground", () => {
     expect(s.answers).not.toContain("never asked");
     expect(s.exit(stop.signal, undefined)).toBe(128 + constants.signals.SIGINT);
   });
+
+  // Release 12a plan, step 19: at a soft block (the requests used up), once something the run needed was refused, the
+  // commands already running end by themselves and are waited for, and their endings start no turn.
+  it("at a soft block after the first turn's limit ending, waits for a running command to end by itself, stopping " +
+    "nothing and starting no turn", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const hits: string[] = [];
+    budget.onHit((r) => void hits.push(r));
+    const s = await setup([started("c1", "npm run dev"), reply("never asked")], { budget });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    expect(first).toEqual({ limit: "requests" });
+    let resolved = false;
+    const waited = s.wait(first, stop.signal).then((e) => ((resolved = true), e));
+    await new Promise((r) => setTimeout(r, 50));
+    expect([resolved, s.runs[0]!.stopped, s.tasks.get("t1")!.state]).toEqual([false, false, "running"]);
+    s.runs[0]!.end(ok("done\n"));
+    expect(await waited).toEqual({ limit: "requests" });
+    expect([s.runs[0]!.stopped, s.tasks.get("t1")!.state, s.lead.seen.length, hits]).toEqual([false, "done", 1, ["requests"]]);
+    expect(s.exit(stop.signal, first, true)).toBe(3);
+  });
+
+  it("at a soft block reached by the first answer, starts no turn for an ending, says the limit once, and waits for " +
+    "the other command to end by itself", async () => {
+    const budget = new Budget({ limits: { requests: 2 } });
+    const hits: string[] = [];
+    budget.onHit((r) => void hits.push(r));
+    const s = await setup([both("node a.js", "npm run dev"), reply("Started both."), reply("never asked")], { budget });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    expect(first).toBeUndefined();
+    let resolved = false;
+    const waited = s.wait(first, stop.signal).then((e) => ((resolved = true), e));
+    s.runs[0]!.end(ok(""));
+    await vi.waitFor(() => expect(hits).toEqual(["requests"]));
+    expect([resolved, s.runs[1]!.stopped, s.tasks.get("t2")!.state]).toEqual([false, false, "running"]);
+    s.runs[1]!.end(ok(""));
+    expect(await waited).toEqual({ limit: "requests", unsent: true });
+    expect([s.runs[1]!.stopped, s.lead.seen.length, s.answers, hits]).toEqual([false, 2, ["Started both."], ["requests"]]);
+  });
+
+  it("at a soft block reached in a later turn, waits for the other command to end by itself, starting no turn", async () => {
+    const budget = new Budget({ limits: { requests: 3 } });
+    const s = await setup(
+      [both("node a.js", "npm run dev"), reply("Started both."), callTool("c3", "shell_output", { id: "t9" }), reply("never asked")],
+      { budget },
+    );
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    let resolved = false;
+    const waited = s.wait(first, stop.signal).then((e) => ((resolved = true), e));
+    s.runs[0]!.end(ok(""));
+    await vi.waitFor(() => expect(budget.snapshot().blocked).toBe("requests"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect([resolved, s.runs[1]!.stopped, s.tasks.get("t2")!.state, s.lead.seen.length]).toEqual([false, false, "running", 3]);
+    s.runs[1]!.end(ok(""));
+    expect(await waited).toEqual({ limit: "requests" });
+    expect([s.runs[1]!.stopped, s.lead.seen.length]).toEqual([false, 3]);
+  });
+
+  // At a hard stop the wait ends, and the budget's stop of the tasks is waited for before they are closed, so a kill in
+  // the box finishes and its record (W32) stands.
+  it.each([
+    ["during the first turn", true],
+    ["during the wait", false],
+  ])("at a hard stop %s, waits for the budget's stop of a command in the box before the tasks are closed", async (_, inTurn) => {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const s = await setup([started("c1", "npm run dev"), reply("Started it."), reply("never asked")], { budget, box: true });
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = s.tasks.budgetStop(budget.snapshot().blocked!)));
+    // In the turn: the money runs out once the call's result is in, before the turn's next request.
+    const results = (m: Message) => m.role === "user" && m.parts.some((p) => p.type === "tool_result");
+    if (inTurn) s.bus.on("message", (m) => void (results(m) && budget.settle({ units: 100 })));
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    expect(first).toEqual(inTurn ? { limit: "cost" } : undefined);
+    const close = vi.spyOn(s.tasks, "close");
+    let resolved = false;
+    const waited = s.wait(first, stop.signal, undefined, () => stopping).then((e) => ((resolved = true), e));
+    if (!inTurn) budget.settle({ units: 100 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect([resolved, close.mock.calls.length, s.runs[0]!.stopped, s.tasks.get("t1")!.state]).toEqual([false, 0, true, "running"]);
+    s.runs[0]!.end({ code: null, signal: "SIGKILL", stdout: "", stderr: "" });
+    expect(await waited).toEqual(inTurn ? { limit: "cost" } : undefined);
+    const t1 = s.tasks.get("t1")!;
+    expect([close.mock.calls.length, t1.state, t1.kind === "command" && t1.stoppedBy, s.lead.seen.length, s.tasks.wakes()]).toEqual([
+      1, "stopped", "budget", inTurn ? 1 : 2, false,
+    ]);
+  });
+
+  it("at a hard stop already in force, starts no turn for an ending waiting, saying the limit no more", async () => {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits: string[] = [];
+    budget.onHit((r) => void hits.push(r));
+    const s = await setup([started("c1", "node build.js"), reply("Started it."), reply("never asked")], { budget });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    s.runs[0]!.end(ok("done\n"));
+    await s.tasks.get("t1")!.done;
+    budget.settle({ units: 100 });
+    expect([s.tasks.wakes(), hits]).toEqual([true, ["cost"]]);
+    expect(await s.wait(first, stop.signal)).toBeUndefined();
+    expect([s.lead.seen.length, hits]).toEqual([2, ["cost"]]);
+  });
 });
 
 describe("headless output", () => {
@@ -806,9 +935,14 @@ describe("statusSegments", () => {
     expect(statusSegments("memory,index")).toEqual(["memory", "index"]);
   });
 
+  // Release 12a plan, step 22: the request limit's part, after the cost (W43).
+  it("takes the requests part", () => {
+    expect(statusSegments("cost,requests")).toEqual(["cost", "requests"]);
+  });
+
   it("names --status when a segment is unknown", () => {
     expect(() => statusSegments("lead,nope")).toThrow(
-      "--status must be one of: lead, context, tokens, cost, mode, errors, memory, index, project, time, tasks, tools " +
+      "--status must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, project, time, tasks, tools " +
         '(got "nope")',
     );
   });
@@ -1228,10 +1362,49 @@ describe("resolve", () => {
     expect(() => resolve({ effort: "x" }, {}, {})).toThrow('--effort must be one of: low, medium, high, xhigh, max (got "x")');
     expect(() => resolve({ "max-tasks": "1e1" }, {}, { maxTasks: 2 })).toThrow('--max-tasks must be a whole number from 1 (got "1e1")');
     expect(() => resolve({ status: "nope" }, {}, { status: ["lead"] })).toThrow(
-      "--status must be one of: lead, context, tokens, cost, mode, errors, memory, index, project, time, tasks, tools " +
+      "--status must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, project, time, tasks, tools " +
         '(got "nope")',
     );
     expect(() => resolve({ "scroll-speed": "21" }, {}, { scrollSpeed: 2 })).toThrow('--scroll-speed must be a number above 0, up to 20 (got "21")');
+  });
+
+  // Release 12a plan, step 8: the three limits, each unset unless its flag is given, in the controller's units
+  // (milliseconds, a count, units of UNITS_PER_DOLLAR); there is no settings entry for them (the plan's A11).
+  it("takes the limits from --max-time, --max-requests and --max-cost, each unset unless given", () => {
+    expect(resolve({}, {}, {}).limits).toEqual({});
+    expect(resolve({ "max-time": "1h30m" }, {}, {}).limits).toEqual({ time: 5_400_000 });
+    expect(resolve({ "max-requests": "50" }, {}, {}).limits).toEqual({ requests: 50 });
+    expect(resolve({ "max-cost": "0.50" }, {}, {}).limits).toEqual({ cost: UNITS_PER_DOLLAR / 2 });
+    expect(resolve({ "max-time": "90s", "max-requests": "1", "max-cost": "2" }, {}, {}).limits).toEqual({
+      time: 90_000,
+      requests: 1,
+      cost: 2 * UNITS_PER_DOLLAR,
+    });
+  });
+
+  // W38, a value too large to hold exactly getting the same line as any other bad one.
+  it("refuses a bad --max-time, --max-requests or --max-cost in the flag's words, a too-large one too", () => {
+    for (const bad of ["90", "1.5h", "0", "", "9".repeat(20) + "h"]) {
+      expect(() => resolve({ "max-time": bad }, {}, {})).toThrow(`--max-time must be a time such as 90s, 30m, 1h or 1h30m (got "${bad}")`);
+    }
+    for (const bad of ["0", "1e1", "1.5", "9007199254740992", "9".repeat(30)]) {
+      expect(() => resolve({ "max-requests": bad }, {}, {})).toThrow(`--max-requests must be a whole number from 1 (got "${bad}")`);
+    }
+    for (const bad of ["0", "-1", "1e1", "$2", "9".repeat(30)]) {
+      expect(() => resolve({ "max-cost": bad }, {}, {})).toThrow(
+        `--max-cost must be a number of US dollars above 0, such as 2 or 0.50 (got "${bad}")`,
+      );
+    }
+  });
+
+  // How the time limit counts: the flag, else the settings entry, else working time (answers.md item 3).
+  it("takes how time counts from --time-counts, then the file's timeLimitCounts, then working", () => {
+    expect(resolve({}, {}, {}).timeCounts).toBe("working");
+    expect(resolve({}, {}, { timeLimitCounts: "wall" }).timeCounts).toBe("wall");
+    expect(resolve({ "time-counts": "wall" }, {}, {}).timeCounts).toBe("wall");
+    expect(resolve({ "time-counts": "working" }, {}, { timeLimitCounts: "wall" }).timeCounts).toBe("working");
+    expect(resolve({ "time-counts": "wall" }, {}, { timeLimitCounts: "working" }).timeCounts).toBe("wall");
+    expect(() => resolve({ "time-counts": "x" }, {}, { timeLimitCounts: "wall" })).toThrow('--time-counts must be one of: working, wall (got "x")');
   });
 });
 
@@ -1669,6 +1842,131 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
         expect(o.lines.map((l) => l.text)).toEqual(["Resumed: hi."]);
         o.release();
         expect(systems(file)).toEqual([]);
+      });
+    });
+
+    // Release 12a plan, step 26 (A20): the -p line, W58, present on one side only is a third cause of this launch's
+    // prompt, so a window never sends it and a -p run always does. For it alone the tools line is said only when a
+    // reply's thinking was left out and Tachikoma's own tools as saved differ from this launch's; no new words.
+    describe("and the -p line", () => {
+      const W58 =
+        "This run is unattended: nobody will read or answer a question before it ends, so make reasonable choices " +
+        "yourself and say in your reply what you chose.";
+      const unattended = `Saved prompt.\n${W58}`;
+      const PRINT = { setup: OFF, full: unattended }; // a -p launch's prompt
+      const WINDOW = { setup: OFF, full: "Window words." }; // a window's, worded otherwise than the saved one
+      const CHANGED =
+        "The tools have changed since this session was saved, so its earlier replies are sent without their thinking.";
+      const systems = (file: string) => lines(file).filter((l) => l.t === "system");
+      const texts = (o: Opened) => o.lines.map((l) => l.text);
+      // A -p run's session saved after this release, its prompt holding W58, its reply with thinking when `thought`.
+      const printed = (id: string, under = tools, thought = false) =>
+        saved(dir, id, [{ ...start(id, { print: true, tools: under }), system: unattended }, message(prompt("hi")),
+          message(thought ? said("Done.", native) : said("Done."))]);
+      // The tools each kind of launch offers, the shell tools the real ones: under -p the shell tool's description
+      // holds W59.
+      const launchTools = async (headless: boolean) => {
+        const ctx = await tempContext();
+        const tasks = new Tasks({ bus: new Bus(), max: 8, worker: () => new FakeProvider("w", []), system: "sub",
+          tools: [], ctx });
+        return [...tools, ...shellTools(tasks, { shell: "bash", headless }).map((t) => t.spec)];
+      };
+
+      it("opens a -p run's session in a window under the window's prompt, without W58, writing its system line", () => {
+        const file = printed("w58-to-window");
+        const o = open("w58-to-window", { prompt: WINDOW });
+        expect([o.built, o.conversation.system, texts(o)]).toEqual([true, "Window words.", ["Resumed: hi."]]);
+        expect(systems(file)).toEqual([expect.objectContaining({ system: "Window words.", box: false, setup: OFF })]);
+      });
+
+      it("continues a window's session under -p with this launch's prompt, holding W58, writing its system " +
+        "line", () => {
+        const file = saved(dir, "w58-to-print", chat(start("w58-to-print")));
+        const o = open("w58-to-print", { prompt: PRINT, interactive: false });
+        expect([o.built, o.conversation.system, texts(o)]).toEqual([true, unattended, ["Resumed: hi."]]);
+        expect(systems(file)).toEqual([expect.objectContaining({ system: unattended, box: false, setup: OFF })]);
+      });
+
+      it("gives a -p run's session saved before this release this launch's prompt under -p, and keeps its own in a " +
+        "window", () => {
+        saved(dir, "w58-old-print", chat(start("w58-old-print", { print: true })));
+        saved(dir, "w58-old-window", chat(start("w58-old-window", { print: true })));
+        const p = open("w58-old-print", { prompt: PRINT, interactive: false });
+        expect([p.built, p.conversation.system]).toEqual([true, unattended]);
+        const w = open("w58-old-window", { prompt: WINDOW });
+        expect([w.built, w.conversation.system, texts(w)]).toEqual([false, "Saved prompt.", ["Resumed: hi."]]);
+      });
+
+      it("keeps the saved prompt and the thinking, saying nothing new, for two launches of the same kind", () => {
+        const pFile = printed("w58-same-print", tools, true);
+        const wFile = saved(dir, "w58-same-window", [start("w58-same-window"), message(prompt("hi")),
+          message(said("Done.", native))]);
+        const p = open("w58-same-print", { prompt: { setup: OFF, full: `Other words.\n${W58}` }, interactive: false });
+        const w = open("w58-same-window", { prompt: WINDOW });
+        const kept = [prompt("hi"), said("Done.", native)];
+        expect([p.built, p.conversation.system, p.conversation.messages, texts(p)]).toEqual([false, unattended, kept,
+          ["Resumed: hi."]]);
+        expect([w.built, w.conversation.system, w.conversation.messages, texts(w)]).toEqual([false, "Saved prompt.",
+          kept, ["Resumed: hi."]]);
+        expect([systems(pFile), systems(wFile)]).toEqual([[], []]);
+      });
+
+      it("gives a rewind's two reads the window's prompt for a conversation saved under -p, and the saved one for a " +
+        "window's", () => {
+        const pFile = saved(dir, "w58-rw-print", [{ ...start("w58-rw-print", { print: true }), system: unattended },
+          { ...message(prompt("one")), n: 1 }, message(said("Done."))]);
+        const wFile = saved(dir, "w58-rw-window", [start("w58-rw-window"), { ...message(prompt("one")), n: 1 },
+          message(said("Done."))]);
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, WINDOW);
+        const t = (file: string, id: string) => new Transcript(file, sessionPaths(dir, id).pictures);
+        const reread = (file: string, id: string) => {
+          const c = w.reread(t(file, id));
+          if ("reason" in c) throw new Error(c.reason);
+          return c.system;
+        };
+        expect(w.rewindPrompt(t(pFile, "w58-rw-print"), 1)).toEqual({ system: "Window words.", setup: OFF });
+        expect(w.rewindPrompt(t(wFile, "w58-rw-window"), 1)).toBeUndefined();
+        expect([reread(pFile, "w58-rw-print"), reread(wFile, "w58-rw-window")]).toEqual(["Window words.",
+          "Saved prompt."]);
+      });
+
+      it("says the tools line moving between -p and a window, either way, when a reply's thinking was left out and " +
+        "the tools differ", async () => {
+        const [print, window] = [await launchTools(true), await launchTools(false)];
+        printed("w58-said-window", print, true);
+        saved(dir, "w58-said-print", [start("w58-said-print", { tools: window }), message(prompt("hi")),
+          message(said("Done.", native))]);
+        const toWindow = open("w58-said-window", { as: window });
+        const toPrint = open("w58-said-print", { prompt: PRINT, as: print, interactive: false });
+        // The tools saved and this launch's do differ, so the line is true.
+        expect([toWindow.conversation.tools, toPrint.conversation.tools]).toEqual([print, window]);
+        expect(print).not.toEqual(window);
+        for (const o of [toWindow, toPrint]) {
+          expect(o.conversation.messages).toEqual([prompt("hi"), said("Done.")]);
+          expect(texts(o)).toEqual(["Resumed: hi.", CHANGED]);
+        }
+      });
+
+      // A fixture: the prompts differ by W58 alone and the tool lists are made equal, which no real launch gives.
+      it("leaves the thinking out and says nothing when the prompts differ by W58 alone and the tools are the " +
+        "same", () => {
+        printed("w58-alone", tools, true);
+        const o = open("w58-alone", { prompt: WINDOW });
+        expect([o.conversation.system, o.conversation.messages, texts(o)]).toEqual(["Window words.",
+          [prompt("hi"), said("Done.")], ["Resumed: hi."]]);
+      });
+
+      it("says only the setup's own line when the setup changed too", () => {
+        printed("w58-box", tools, true);
+        const o = open("w58-box", { prompt: { setup: LIVE_OFF, full: "Box prompt." }, as: other });
+        expect([o.conversation.system, texts(o)]).toEqual(["Box prompt.",
+          ["Resumed: hi.", `${SANDBOX_CHANGED}, and its earlier replies are sent without their thinking.`]]);
+      });
+
+      it("says the tools line as memory alone does when the memory line changed too, the tools the same", () => {
+        printed("w58-memory", tools, true);
+        const o = open("w58-memory", { prompt: { setup: OFF, full: `Window words.\n\n${MEMORY_LINE}` } });
+        expect([o.conversation.messages, texts(o)]).toEqual([[prompt("hi"), said("Done.")], ["Resumed: hi.", CHANGED]]);
       });
     });
 

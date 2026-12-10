@@ -947,6 +947,13 @@ Each release works on its own and can be shown.
 11. Codebase search with EmbeddingGemma 2
 12. Budget controller, then CLI workers and delegation, with each CLI's permission mapping and the
     refusal rules. The controller comes first because workers have to be cancellable as a group.
+    In three parts, each with its own design and pull request (user, 2026-12-09):
+   - 12a: spending limits, the budget controller
+     ([release 12a design](2026-12-09-tachikoma-release-12a-design.md))
+   - 12b: subagents that write, each in its own copy merged back; fork skills that write; each
+     worker's own MCP servers
+   - 12c: Claude Code, Codex and Kimi as workers, after their measurements ("Still to measure"
+     items 8, 9 and 10)
 13. Loops: on a timer, and until done; then workflows, saved routes of steps joined by checks
 14. `tachi setup` / `tachi doctor`, with a first-run import from other tools, and the fresh-install
     CI

@@ -1,10 +1,15 @@
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { LoginStore } from "../../src/auth/store.js";
+import { Budget } from "../../src/core/budget.js";
 import { cost } from "../../src/providers/pricing.js";
 import { createProvider, parseLead } from "../../src/providers/registry.js";
 import { tempDir } from "../helpers.js";
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
 
 describe("parseLead", () => {
   it("splits at the first colon only", () => {
@@ -40,6 +45,50 @@ describe("createProvider", () => {
 
   it("needs no key for Ollama", () => {
     expect(createProvider("ollama:qwen3:8b").id).toBe("ollama:qwen3:8b");
+  });
+
+  // Release 12a plan, step 10: the budget given beside the effort reaches the Anthropic adapter, whose requests it then
+  // counts. The global fetch is stubbed before the provider is made, as the SDK takes it then.
+  it("hands a budget to the Anthropic adapter it makes, which counts its requests", async () => {
+    vi.stubEnv("ANTHROPIC_API_KEY", "test-key");
+    vi.stubGlobal("fetch", async () =>
+      new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "stop here" } }), { status: 400, headers: { "content-type": "application/json" } }),
+    );
+    const budget = new Budget({ limits: { requests: 5 } });
+    await expect(createProvider("anthropic:claude-opus-5-5", { budget }).complete({ system: "s", messages: [], tools: [] })).rejects.toThrow("stop here");
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1 });
+  });
+
+  // Release 12a plan, step 11 (answers.md item 31): the same for the OpenAI-format adapter.
+  it("hands a budget to the OpenAI-format adapter it makes, which counts its requests", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-key");
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: { message: "stop here" } }), { status: 400, headers: { "content-type": "application/json" } }));
+    const budget = new Budget({ limits: { requests: 5 } });
+    await expect(createProvider("openrouter:some/model", { budget }).complete({ system: "s", messages: [], tools: [] })).rejects.toThrow("stop here");
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 1 });
+  });
+
+  // Release 12a plan, step 12: the same for the ChatGPT adapter. The login is a stand-in saved in a data folder the test
+  // made, with a token an hour from expiry (a login lasts an hour, src/auth/access.ts), so no renewal is asked for; the
+  // model list and the request get the stubbed fetch's answers. A ChatGPT-plan request adds no unknown charge (A1).
+  it("hands a budget to the ChatGPT adapter it makes, which counts its requests", async () => {
+    const dir = path.join(tempDir("tachi-reg-"), "data");
+    vi.stubEnv("TACHI_DATA_DIR", dir);
+    await new LoginStore(dir, () => {}).update(async (login, save) => {
+      const tokens = { access: "tok-1", refresh: "ref-1", expiresAt: Date.now() + 60 * 60 * 1000, scopes: [] };
+      save({ ...login, active: { clientId: "client-1", sub: "user-1", planUse: true, tokens } });
+    });
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+      const where = new URL(String(url)).pathname;
+      sent.push(`${init?.method ?? "GET"} ${where}`);
+      if (where.endsWith("/models")) return new Response(JSON.stringify({ models: [{ slug: "gpt-6.1-sol", visibility: "list" }] }), { status: 200, headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify({ error: { message: "stop here", type: "x", code: null, param: null } }), { status: 400, headers: { "content-type": "application/json" } });
+    });
+    const budget = new Budget({ limits: { requests: 5 } });
+    await expect(createProvider("chatgpt:gpt-6.1-sol", { budget }).complete({ system: "s", messages: [], tools: [] })).rejects.toThrow("stop here");
+    expect(sent).toEqual(["GET /v1/models", "POST /v1/responses"]);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 1 }, unknown: 0 });
   });
 });
 

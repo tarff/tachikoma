@@ -2,6 +2,7 @@ import OpenAI from "openai";
 import type { ResponseInputImage, ResponseInputItem, ResponseOutputItem, ResponseStreamEvent, ResponseUsage, Tool } from "openai/resources/responses/responses";
 import type { Access, ChatGPTAuth } from "../auth/access.js";
 import { USAGE_URL } from "../auth/chatgpt.js";
+import type { Budget } from "../core/budget.js";
 import {
   type CompletionRequest,
   connectReason,
@@ -13,6 +14,7 @@ import {
   type ToolSpec,
   type Turn,
 } from "../core/types.js";
+import { Meter } from "./metered.js";
 import { dataUrl, inOrder, parseArgs } from "./openai.js";
 import { fitted, LIMITS } from "./pictures.js";
 
@@ -239,14 +241,21 @@ export async function planModels(token: string, base = API_BASE, signal?: AbortS
 export class ChatGPTProvider implements Provider {
   readonly id: string;
   #models?: { account: string; list: PlanModel[] }; // for one account: fetched again after a switch
+  #meter?: Meter;
 
+  // With a budget (release 12a plan, step 12, as steps 10 and 11 did for the other adapters), the request complete()
+  // sends goes through the request meter: the client made for it sends through the meter's fetch. A ChatGPT-plan
+  // request takes a request and adds no dollars and no unknown charge, whatever its outcome (A1). Without one, nothing
+  // is counted.
   constructor(
     readonly model: string,
     private readonly auth: ChatGPTAuth,
     private readonly base = API_BASE,
+    budget?: Budget,
   ) {
     auth.check(); // signed out: an error that names the command, before any request
     this.id = `chatgpt:${model}`;
+    if (budget) this.#meter = new Meter(budget, this.id);
   }
 
   // Looked up once per account. A model the account does not offer is an error that lists the ones it does.
@@ -260,6 +269,9 @@ export class ChatGPTProvider implements Provider {
     return found;
   }
 
+  // The login reads, the model-list lookup and the fitting come before the meter's run, as Anthropic's lookup does
+  // (release 12a plan, steps 10 and 12), so only the sending is inside it: the lookup is not counted, and each of them
+  // keeps the caller's signal.
   async complete(req: CompletionRequest): Promise<Turn> {
     const { system, messages, tools, signal } = req;
     // Read again after the model check, so a logout while the model list was fetched is seen, and a
@@ -274,7 +286,7 @@ export class ChatGPTProvider implements Provider {
     const { token } = login;
     // Made for each request with the token just read, so a renewed login is used at once. No retries:
     // retrying a usage limit only hits it again (errors and recovery page).
-    const client = new OpenAI({ apiKey: token, baseURL: this.base, maxRetries: 0 });
+    const client = new OpenAI({ apiKey: token, baseURL: this.base, maxRetries: 0, ...(this.#meter ? { fetch: this.#meter.fetch } : {}) });
     const toolList = toolsFor(tools);
     // Only fields the route accepts: no temperature, max_output_tokens or the like.
     const body = (prepared: Prepared) => ({
@@ -286,17 +298,20 @@ export class ChatGPTProvider implements Provider {
       store: false,
     });
     const sent = await fitted(req, LIMITS.chatgpt, body);
-    try {
-      const { data: stream, request_id } = await client.responses.create(sent, { signal }).withResponse();
-      return await fromStream(dropped(stream, request_id), tools, request_id);
-    } catch (err) {
-      if (signal?.aborted) throw err; // Ctrl-C, passed on as it is (the SDK's abort error is an APIError)
-      if (err instanceof OpenAI.APIConnectionTimeoutError) throw new Error(`${this.base} did not answer in time. Check your network.`, { cause: err });
-      if (err instanceof OpenAI.APIConnectionError) throw new Error(`Could not reach ${this.base} (${connectReason(err)}). Check your network.`, { cause: err });
-      // The SDK's own message repeats the status and quotes any body, so OpenAI's text is taken from the body.
-      if (err instanceof OpenAI.APIError) throw planError({ code: err.code, param: err.param, status: err.status, message: said(err.error), requestId: err.requestID });
-      throw err;
-    }
+    const send = async (r: CompletionRequest): Promise<Turn> => {
+      try {
+        const { data: stream, request_id } = await client.responses.create(sent, { signal: r.signal }).withResponse();
+        return await fromStream(dropped(stream, request_id), tools, request_id);
+      } catch (err) {
+        if (r.signal?.aborted) throw err; // Ctrl-C, passed on as it is (the SDK's abort error is an APIError)
+        if (err instanceof OpenAI.APIConnectionTimeoutError) throw new Error(`${this.base} did not answer in time. Check your network.`, { cause: err });
+        if (err instanceof OpenAI.APIConnectionError) throw new Error(`Could not reach ${this.base} (${connectReason(err)}). Check your network.`, { cause: err });
+        // The SDK's own message repeats the status and quotes any body, so OpenAI's text is taken from the body.
+        if (err instanceof OpenAI.APIError) throw planError({ code: err.code, param: err.param, status: err.status, message: said(err.error), requestId: err.requestID });
+        throw err;
+      }
+    };
+    return this.#meter ? this.#meter.run(req, send) : send(req);
   }
 
   // Codex's code for a request over the window, from its source (release 8a plan, choice 20; no live test, by the user's

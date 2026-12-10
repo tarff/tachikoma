@@ -34,10 +34,14 @@ export type Field = { name: string; question: string; note?: string; required: b
 // step 26).
 // `opened`: a form opens, its first question about to be put, with its server's name and its kind, a form to fill in or a
 // page to open; the function it gives is called once as the form closes (release 8e plan, step 17; Codex round 1, point 8).
+// `field` is told the subagent the form is for, `owner`, so the window can count its question as that subagent's;
+// `stop`, the window's stop for a form no subagent's, the budget's hard stop, which ends it as a subagent's stop ends
+// its own (release 12a, Codex's review, answers.md item 56).
 export interface FormUI {
-  field(field: Field, given: string | string[] | undefined, signal: AbortSignal): Promise<string | string[] | null>;
+  field(field: Field, given: string | string[] | undefined, signal: AbortSignal, owner?: Owner): Promise<string | string[] | null>;
   visit(question: string, owner: Owner | undefined, signal: AbortSignal): Promise<boolean>;
   opened?(server: string, kind: "form" | "page"): () => void;
+  stop?(): AbortSignal | undefined;
 }
 
 // "Lines this plan adds", Forms.
@@ -151,7 +155,8 @@ export class Forms {
   // A subagent's form's every line starts with its id, as its other lines do (choice 29). -p's note is said once the
   // ElicitationResult hooks have left its decline as the answer (Task 12's quality review).
   async answer(name: string, form: Form, opts: { owner?: Owner; signal: AbortSignal }): Promise<Answer> {
-    const signal = opts.owner ? AbortSignal.any([opts.signal, opts.owner.signal]) : opts.signal;
+    const own = opts.owner ? opts.owner.signal : this.#ui?.stop?.();
+    const signal = own ? AbortSignal.any([opts.signal, own]) : opts.signal;
     const tag = opts.owner ? `${visible(opts.owner.name.split(" ", 1)[0]!)}: ` : "";
     const say = (line: string) => this.#bus.emit("mcp-note", `${tag}${line}`);
     const fields = {
@@ -223,7 +228,7 @@ export class Forms {
       for (const field of fieldsOf(form.requestedSchema)) {
         let given: string | string[] | undefined;
         for (;;) {
-          const typed = await ui.field(field, given, signal);
+          const typed = await ui.field(field, given, signal, owner);
           if (typed === null) {
             if (signal.aborted) return { action: "cancel" };
             say(`You declined ${who}'s form.`);

@@ -1,16 +1,19 @@
 import { Text } from "ink";
 import { useContext } from "react";
 import stringWidth from "string-width";
+import type { BudgetSnapshot } from "../core/budget.js";
+import { costPart, requestsPart, timePart } from "../core/budgetText.js";
 import { type Mode, visible } from "../core/permissions.js";
 import { SEARCH_WORDS } from "../search/words.js";
-import { type Colour, type Look, type Palette, ThemeContext } from "./theme.js";
+import { type Colour, type Look, type Palette, type Theme, ThemeContext } from "./theme.js";
 
 // The status line's parts, and `tools`, the line under it (release 3 design, "On screen"); `tasks`,
 // how many subagents run (release 4 design, "On screen"); `memory`, long-term memory's marker (8d plan, Q14);
-// `index`, search's progress while it encodes pieces (release 11 plan, step 18).
+// `index`, search's progress while it encodes pieces (release 11 plan, step 18); `requests`, the request limit's
+// (release 12a plan, step 22).
 export type Segment =
-  | "lead" | "context" | "tokens" | "cost" | "mode" | "errors" | "memory" | "index" | "project" | "time" | "tasks"
-  | "tools";
+  | "lead" | "context" | "tokens" | "cost" | "requests" | "mode" | "errors" | "memory" | "index" | "project" | "time"
+  | "tasks" | "tools";
 export type LineSegment = Exclude<Segment, "tools">;
 
 export interface StatusInfo {
@@ -33,6 +36,9 @@ export interface StatusInfo {
   // Search's progress while a build or refresh encodes pieces (release 11 plan, 2b item 18): the pieces done and in
   // all, and the seconds left once one piece has been encoded in this run; none at any other time.
   index?: { done: number; total: number; secondsLeft?: number };
+  // The budget controller's snapshot (release 12a plan, step 22): a part whose limit is set says what is used of it;
+  // with no limit set, every part is as without it.
+  budget?: BudgetSnapshot;
 }
 
 // The unit is picked after rounding, so 999,999 shows as 1.0M, not 1000.0k.
@@ -79,6 +85,15 @@ export interface Piece {
   dim?: boolean;
 }
 
+// A limit's part (release 12a plan, step 22): the palette's warning colour from 80% used and its error colour once the
+// limit has run out, worked from the real figures, never a rounded one (the plan's A13); `today`, its own, otherwise.
+function limitColour(limit: { used: number; max: number | undefined }, p: Palette, today?: Colour): Pick<Piece, "color" | "dim"> {
+  const max = limit.max!;
+  if (limit.used >= max) return { color: p.error };
+  if (limit.used * 5 >= max * 4) return { color: p.warning };
+  return today ? { color: today } : {};
+}
+
 // The mode by risk, as claude-hud has no such part (release 5 design, "The status line's colours"). Auto takes magenta,
 // which no other mode uses, so it stands apart (release 7 plan, Task 7). These and the context bar's keep their own colours,
 // as they mean risk and fullness, but only with colour (look.color): chalk does not read NO_COLOR, so a name handed to
@@ -103,7 +118,11 @@ export function pieces(s: LineSegment, i: StatusInfo, p: Palette, look: Look): P
     case "tokens":
       return [{ text: `${k(i.input)} ` }, { text: "in", color: p.muted }, { text: ` / ${k(i.output)} ` }, { text: "out", color: p.muted }];
     case "cost":
+      // With a dollar limit, the controller's confirmed dollars and unknown count (W41).
+      if (i.budget?.cost.max !== undefined) return [{ text: costPart(i.lead, i.budget), ...limitColour(i.budget.cost, p, p.success) }];
       return [{ text: costText(i.lead, i.cost, i.costUnknown), color: p.success }];
+    case "requests": // shown only with a request limit (zero, below); no colour of its own below 80% (W43)
+      return [{ text: requestsPart(i.budget!), ...limitColour(i.budget!.requests, p) }];
     case "mode":
       return [{ text: "perm", color: p.muted }, { text: " " }, { text: i.mode, color: look.color ? MODE_COLOR[i.mode] : undefined }];
     case "errors": // shown only once there is one (zero, below)
@@ -122,17 +141,27 @@ export function pieces(s: LineSegment, i: StatusInfo, p: Palette, look: Look): P
       if (i.branch === null) return [folder];
       return [folder, { text: " " }, { text: "git:(", color: p.muted }, { text: visible(i.branch), color: p.accent }, { text: ")", color: p.muted }];
     }
-    case "time":
+    case "time": {
+      // With a time limit, its time, counted as the limit counts (W42); grey below 80%, as without one.
+      const t = i.budget?.time;
+      if (t?.max !== undefined) {
+        const c = limitColour(t, p);
+        return [{ text: timePart(i.budget!), ...(c.color ? c : { dim: true }) }];
+      }
       return [{ text: `⏱ ${duration(i.elapsed)}`, dim: true }];
+    }
     case "tasks":
       return [{ text: `${i.running} running`, color: p.warning }];
   }
 }
 
 // A part with nothing to say yet (TUI design pass, Task 10): no errors, no tokens either way, a cost of 0 that is known.
-// The ChatGPT plan's cost part still says the plan is in use (costText). `tasks` shows only while a subagent runs,
-// `memory` only with a marker, `index` only while pieces are encoded.
+// The ChatGPT plan's cost part still says the plan is in use (costText), and a dollar limit's says $0.00 of it (release
+// 12a plan, step 22). `tasks` shows only while a subagent runs, `memory` only with a marker, `index` only while
+// pieces are encoded, `requests` only with a request limit.
 function zero(s: LineSegment, i: StatusInfo): boolean {
+  if (s === "requests") return i.budget?.requests.max === undefined;
+  if (s === "cost" && i.budget?.cost.max !== undefined) return false;
   if (s === "tasks") return i.running === 0;
   if (s === "memory") return i.memory === undefined;
   if (s === "index") return i.index === undefined;
@@ -141,24 +170,38 @@ function zero(s: LineSegment, i: StatusInfo): boolean {
   return s === "cost" && i.cost === 0 && !i.costUnknown && !i.lead.startsWith("chatgpt:");
 }
 
-// One line, `columns` wide at most, instead of wrapping: too long, parts drop from the end of the list one at a time,
-// `lead` and `mode` last (TUI design pass, Task 10), and then each dropped part that fits again is put back, in the list's
-// order (the user's "Put back what fits", 2026-11-14); a last part still too long alone is cut at the end (Ink measures
-// it in columns). On the terminal's own background, its parts split by a grey ` | ` (release 5 design, "The status
-// line's colours").
-export function StatusLine({ info, segments, columns }: { info: StatusInfo; segments: Segment[]; columns: number }) {
-  const { look, palette } = useContext(ThemeContext);
+// One line, `columns` wide at most, or two when one is too short (the user's "Wrap to two lines", release 12a, answers.md
+// item 61): each line takes as many parts as fit, in the list's order, the rest going on to the second, broken only
+// between parts; a part too long even alone has a line of its own. Too long for two lines, parts drop from the end of
+// the list one at a time, `lead` and `mode` last (TUI design pass, Task 10), and then each dropped part that fits again is
+// put back, in the list's order (the user's "Put back what fits", 2026-11-14). The App counts the lines it is given
+// here as the status line's rows (layout.ts, frame); with no part to show, one line still, empty as before.
+export function statusLines(info: StatusInfo, segments: Segment[], columns: number, { look, palette }: Theme): LineSegment[][] {
   const listed = segments.filter((s): s is LineSegment => s !== "tools" && !zero(s, info));
   const on = listed.map(() => true);
-  // A part's columns: its bar's cells and the space after them, then its words; the line's, a space at each end and
+  // A part's columns: its bar's cells and the space after them, then its words; a line's, a space at each end and
   // ` | ` between parts.
   const width = (s: LineSegment) => (s === "context" && info.contextWindow ? BAR_CELLS + 1 : 0) + stringWidth(pieces(s, info, palette, look).map((p) => p.text).join(""));
-  const lineWidth = () => {
-    const parts = listed.filter((_, n) => on[n]);
-    return 2 + parts.reduce((sum, s) => sum + width(s), 0) + 3 * (parts.length - 1);
+  const lines = () => {
+    const out: LineSegment[][] = [[]];
+    let used = 0; // the last line's columns
+    listed.forEach((s, n) => {
+      if (!on[n]) return;
+      const line = out.at(-1)!;
+      if (line.length === 0) used = 2 + width(s);
+      else if (used + 3 + width(s) <= columns) used += 3 + width(s);
+      else {
+        out.push([s]);
+        used = 2 + width(s);
+        return;
+      }
+      line.push(s);
+    });
+    return out;
   };
+  const fits = () => lines().length <= 2;
   const keptLongest = (s: LineSegment) => s === "lead" || s === "mode"; // dropped only once no other part is left
-  while (on.filter(Boolean).length > 1 && lineWidth() > columns) {
+  while (on.filter(Boolean).length > 1 && !fits()) {
     const n = on.findLastIndex((o, m) => o && !keptLongest(listed[m]!));
     on[n === -1 ? on.lastIndexOf(true) : n] = false;
   }
@@ -167,31 +210,49 @@ export function StatusLine({ info, segments, columns }: { info: StatusInfo; segm
     for (let n = 0; n < listed.length; n++) {
       if (on[n]) continue;
       on[n] = true;
-      if (lineWidth() > columns) on[n] = false;
+      if (!fits()) on[n] = false;
     }
-  const shown = listed.filter((_, n) => on[n]);
+  return lines();
+}
+
+// The status line's one or two lines (statusLines, above), each with a space at each end, a last part still too long
+// alone cut at the end (Ink measures it in columns). On the terminal's own background, its parts split by a grey ` | `
+// (release 5 design, "The status line's colours"). Given two `rows` while its parts fit on one line, the second is a
+// blank row: the App keeps the row once it was needed, until the width changes (the user's "Stay two rows", release 12a,
+// answers.md item 62). With no part to show, its line is a blank row too, so it always draws the rows the App counts
+// (item 63).
+export function StatusLine({ info, segments, columns, rows = 1 }: { info: StatusInfo; segments: Segment[]; columns: number; rows?: number }) {
+  const theme = useContext(ThemeContext);
+  const { look, palette } = theme;
+  const lines = statusLines(info, segments, columns, theme);
   return (
-    <Text wrap="truncate-end">
-      {shown.map((s, n) => {
-        const bar = s === "context" && info.contextWindow ? contextBar(used(info)) : null;
-        return (
-          <Text key={n}>
-            {n === 0 ? " " : <Text dimColor> | </Text>}
-            {bar && (
-              <>
-                <Text color={look.color ? bar.color : undefined}>{"█".repeat(bar.filled)}</Text>
-                <Text dimColor>{"░".repeat(BAR_CELLS - bar.filled)}</Text>{" "}
-              </>
-            )}
-            {pieces(s, info, palette, look).map((p, j) => (
-              <Text key={j} color={p.color} dimColor={p.dim}>
-                {p.text}
+    <>
+      {lines.map((shown, l) => (
+        <Text key={l} wrap="truncate-end">
+          {shown.length === 0 && " " /* an empty Text takes no row */}
+          {shown.map((s, n) => {
+            const bar = s === "context" && info.contextWindow ? contextBar(used(info)) : null;
+            return (
+              <Text key={n}>
+                {n === 0 ? " " : <Text dimColor> | </Text>}
+                {bar && (
+                  <>
+                    <Text color={look.color ? bar.color : undefined}>{"█".repeat(bar.filled)}</Text>
+                    <Text dimColor>{"░".repeat(BAR_CELLS - bar.filled)}</Text>{" "}
+                  </>
+                )}
+                {pieces(s, info, palette, look).map((p, j) => (
+                  <Text key={j} color={p.color} dimColor={p.dim}>
+                    {p.text}
+                  </Text>
+                ))}
+                {n === shown.length - 1 ? " " : ""}
               </Text>
-            ))}
-            {n === shown.length - 1 ? " " : ""}
-          </Text>
-        );
-      })}
-    </Text>
+            );
+          })}
+        </Text>
+      ))}
+      {lines.length < rows && <Text> </Text> /* an empty Text takes no row */}
+    </>
   );
 }

@@ -257,6 +257,8 @@ export function describe(m: Message, palette: Palette, width: number, answered?:
     // A typed skill's text, which follows its typed `/name args`: for the model, as a prompt command's messages are
     // (release 10 plan, step 15).
     if (p.type === "text" && p.from === "skill") continue;
+    // The model's limits, last in a message: for the model too (release 12a plan, step 25).
+    if (p.type === "text" && p.from === "limits") continue;
     // Shown, text and pictures end the open run: its row comes first, so nothing it counts is said under them (Task 15).
     if (p.type === "text" || p.type === "image") lines.push(...(run?.end() ?? []));
     // A tool's pictures, which follow the results, are the server's, never the user's prompt (release 8c plan, choice 34):

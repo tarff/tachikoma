@@ -26,6 +26,7 @@ import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from ".
 import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
 import { cannot, Session, type SessionOptions } from "../../src/core/session.js";
+import { Budget, BudgetRefusal, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { DOUBLE_PRESS_MS, NAMES } from "../../src/tui/app/constants.js";
@@ -48,7 +49,7 @@ import { LESSONS } from "../../src/memory/paths.js";
 import { Saver } from "../../src/memory/saver.js";
 import { lessonLabel } from "../../src/tools/memory.js";
 import { Tasks } from "../../src/core/tasks.js";
-import { DEFAULT_TIMEOUT, shellTools } from "../../src/tools/commands.js";
+import { DEFAULT_TIMEOUT, firstLine, shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS } from "../../src/tools/index.js";
@@ -289,6 +290,9 @@ async function mount(
     // for its project folder, with Tachikoma's data folder; SearchCode registered with the session, offered as the
     // service says. None when not given.
     search?: (bus: Bus, root: string) => { service: Search; data: string };
+    // The launch's budget controller, as cli.tsx gives it to the session (release 12a plan, step 14), the hooks (step 18),
+    // the tasks and the window (step 20); none when not given.
+    budget?: Budget;
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -323,6 +327,7 @@ async function mount(
         lead: () => session.lead.id,
       },
       bus,
+      opts.budget, // as cli.tsx gives the launch's (release 12a plan, step 18)
     );
   const tasks = new Tasks({
     bus,
@@ -333,6 +338,25 @@ async function mount(
     ctx: { ...ctx, gate },
     transcript: () => session.transcript, // as cli.tsx gives it
     ...(hooks ? { hooks } : {}),
+    ...(opts.budget ? { budget: opts.budget } : {}),
+  });
+  // The launch's controller as cli.tsx wires it (release 12a plan, step 20): its hits become the `limit` event, in the
+  // plan's section 3.10 form, and its stopper stops the tasks, the stop kept until it settles for the window's close.
+  let budgetStopping: Promise<void> | undefined;
+  const budget = opts.budget;
+  budget?.onHit((reason) => {
+    const s = budget.snapshot();
+    if (reason === "time") bus.emit("limit", { limit: "time", used: s.time.used / 1000, max: s.time.max! / 1000 });
+    else if (reason === "requests") bus.emit("limit", { limit: "requests", used: s.requests.used, max: s.requests.max! });
+    else bus.emit("limit", { limit: "cost", used: s.cost.used / UNITS_PER_DOLLAR, max: s.cost.max! / UNITS_PER_DOLLAR });
+  });
+  budget?.addStopper(() => {
+    const stopped = (budgetStopping = tasks.budgetStop(budget.snapshot().blocked!));
+    const settled = () => {
+      if (budgetStopping === stopped) budgetStopping = undefined;
+    };
+    stopped.then(settled, settled);
+    return stopped;
   });
   // As cli.tsx makes them: one Pictures for the session and the App (leadSession), the window's sessions, and the inbox,
   // the lost subagents' lines first.
@@ -401,6 +425,7 @@ async function mount(
     rewinding: windowSessions,
     ...(opts.offers ? { offers: true } : {}),
     ...(skill && opts.skills?.listed ? { skills: skill } : {}),
+    ...(opts.budget ? { budget: opts.budget } : {}),
   });
   // As cli.tsx hands them to the window, with what a save needs (step 25).
   const typing: AppProps["skills"] = registry && skill
@@ -484,6 +509,7 @@ async function mount(
       searchData={searching?.data}
       skills={typing}
       editorRun={opts.editorRun ?? (async () => Promise.reject(new Error("no editor in this test")))}
+      budget={budget && { controller: budget, judge: opts.judge?.id, stopping: () => budgetStopping }}
     />
   );
   const app = render(themed(tree, opts.theme));
@@ -1942,6 +1968,19 @@ describe("App's space on screen", () => {
     expect(app.lastFrame()!.split("\n")).toHaveLength(9);
     expect(app.lastFrame()).toContain("› ↑ 13 rows above\n  l13\n");
     expect(app.lastFrame()).toContain("  ↓ 2 rows below\n");
+  });
+
+  // The user's "Wrap to two lines" (release 12a, answers.md item 61): a status line too long for the terminal's width
+  // takes a second row, which the prompt gives up.
+  it("keeps the live part a row shorter than the terminal with the status line on two rows", async () => {
+    const { app } = await mount([], { rows: 10 });
+    Object.defineProperty(app.stdout, "columns", { value: 30, configurable: true });
+    app.stdout.emit("resize");
+    await tick();
+    await press(app, `\u001b[200~${lines(20)}\u001b[201~`);
+    const rows = app.lastFrame()!.split("\n");
+    expect(rows).toHaveLength(9);
+    expect(rows.slice(-3)).toEqual(["? for shortcuts", " lead fake:a | ctx 0", " perm ask | proj | ⏱ <1m"]);
   });
 
   it("gives the queue the rows the prompt leaves, the last saying how many more, or the hint line the count", async () => {
@@ -4764,6 +4803,20 @@ describe("App's working line and tool lines", () => {
     await until(app, "✓ read_file ×1");
   });
 
+  // The user's "Wrap to two lines" (release 12a, answers.md item 61): in classic mode the model list gives a status line
+  // on two rows its second row, so the live part stays a row shorter than the terminal.
+  it("gives a status line on two rows its second row from the model list in classic mode", async () => {
+    const { app } = await mount([], { rows: 8, models: [{ provider: "fake", models: ["a", "b", "c", "d", "e", "f"] }] });
+    Object.defineProperty(app.stdout, "columns", { value: 30, configurable: true });
+    app.stdout.emit("resize");
+    await tick();
+    await type(app, "/model");
+    await until(app, "fake:a");
+    const rows = app.lastFrame()!.split("\n");
+    expect(rows).toHaveLength(7);
+    expect(rows.slice(-2)).toEqual([" lead fake:a | ctx 0", " perm ask | proj | ⏱ <1m"]);
+  });
+
   it("drops the tool line first when the terminal is too short", async () => {
     for (const [rows, shown] of [[4, false], [5, true]] as const) {
       const { app, ctx } = await mount([callTool("c1", "read_file", { path: "a.txt" }), reply("done")], { rows });
@@ -4789,6 +4842,16 @@ const said = (n: number, text = (i: number) => `said ${i}.`) => Array.from({ len
 // Each row of the frame, without the scroll bar's column (the last of ink-testing-library's 100) and the spaces before it.
 const shown = (app: ReturnType<typeof render>, columns = 100) => app.lastFrame()!.split("\n").map((r) => r.slice(0, columns - 1).trimEnd());
 const SHOWN_RULE = RULE.slice(0, 99); // the prompt's lines as shown() cuts them, the scroll bar's column left out
+// Eight lead parts, 111 columns on one line, so the status line takes two rows at the test screen's 100 columns: seven
+// parts, then one (release 12a, answers.md item 61).
+const TWO_ROWS: Segment[] = Array<Segment>(8).fill("lead");
+const TWO_ROWS_SHOWN = [` ${Array<string>(7).fill("lead fake:a").join(" | ")}`, " lead fake:a"];
+// The rows from the line `top` starts to the frame's foot: a list's in classic mode, which should take all but the
+// terminal's last row, the status line's two included, and no more.
+const fromRow = (app: ReturnType<typeof render>, top: string) => {
+  const rows = app.lastFrame()!.split("\n").map((r) => r.trimEnd());
+  return rows.slice(rows.findIndex((r) => r.startsWith(top)));
+};
 
 describe("App in full screen", () => {
   it("draws the conversation at the top and the status line at the bottom, in a frame a row shorter than the terminal", async () => {
@@ -4800,6 +4863,95 @@ describe("App in full screen", () => {
     // Your message's band rows after a gap, then the reply after its own (TUI design pass, Task 3).
     expect(rows.slice(0, 8)).toEqual(["Instructions left out: ~/x.md (not allowed)", "", "", "› hi", "", "", "● hello there", ""]);
     expect(rows.at(-1)).toContain("lead fake:a");
+  });
+
+  // The user's "Wrap to two lines" (release 12a, answers.md item 61): a status line too long for the terminal's width
+  // takes a second row, which the conversation gives up, the frame still a row short of the terminal.
+  it("gives a status line on two rows its second row from the conversation", async () => {
+    const { app } = await mount([], { full: true, rows: 12 });
+    expect(shown(app)).toHaveLength(11);
+    Object.defineProperty(app.stdout, "columns", { value: 30, configurable: true });
+    app.stdout.emit("resize");
+    await tick();
+    const rows = shown(app, 30);
+    expect(rows).toHaveLength(11);
+    expect(rows.slice(-2)).toEqual([" lead fake:a | ctx 0", " perm ask | proj | ⏱ <1m"]);
+  });
+
+  // The user's "Stay two rows" (release 12a, answers.md item 62): once the status line has needed two rows it keeps
+  // them, the second blank when one would do, until the width changes, so a part growing or shrinking does not move
+  // the screen by a row. " lead fake:a | perm ask" is 24 columns, with "perm project" 28, with "perm auto" 25.
+  describe("the status line's second row", () => {
+    const resize = async (app: ReturnType<typeof render>, columns: number) => {
+      Object.defineProperty(app.stdout, "columns", { value: columns, configurable: true });
+      app.stdout.emit("resize");
+      await tick();
+    };
+    const SHIFT_TAB = "\u001b[Z";
+    // The frame's rows, and how far from its foot the prompt's row is.
+    const drawn = (app: ReturnType<typeof render>) => {
+      const rows = shown(app);
+      return { rows, prompt: rows.length - rows.findIndex((r) => r.startsWith("› a")) };
+    };
+
+    it.each([
+      { screen: "classic", full: false },
+      { screen: "full screen", full: true },
+    ])("is kept while one row would do at the same width, in $screen", async ({ full }) => {
+      const { app } = await mount([], { full, rows: 12, segments: ["lead", "mode"] });
+      await resize(app, 26);
+      await press(app, "a");
+      expect(drawn(app).rows.at(-1)).toBe(" lead fake:a | perm ask");
+      await press(app, SHIFT_TAB); // project: two rows
+      await until(app, "perm project");
+      const two = drawn(app);
+      expect(two.rows.slice(-2)).toEqual([" lead fake:a", " perm project"]);
+      await press(app, SHIFT_TAB); // auto: one row would do
+      await until(app, "perm auto");
+      const auto = drawn(app);
+      expect(auto.rows.slice(-2)).toEqual([" lead fake:a | perm auto", ""]);
+      if (full) expect(auto.rows).toHaveLength(two.rows.length); // in classic the frame holds the lines said too
+      expect(auto.prompt).toBe(two.prompt); // the screen has not moved
+      await press(app, SHIFT_TAB); // ask
+      await until(app, "perm ask");
+      expect(drawn(app).rows.slice(-2)).toEqual([" lead fake:a | perm ask", ""]);
+      expect(drawn(app).prompt).toBe(two.prompt);
+    });
+
+    it.each([
+      { screen: "classic", full: false },
+      { screen: "full screen", full: true },
+    ])("is worked out afresh when the width changes, in $screen", async ({ full }) => {
+      const { app } = await mount([], { full, rows: 12, segments: ["lead", "mode"] });
+      await resize(app, 26);
+      await press(app, "a", SHIFT_TAB, SHIFT_TAB); // project, then auto: two rows kept
+      await until(app, "perm auto");
+      const held = drawn(app);
+      expect(held.rows.slice(-2)).toEqual([" lead fake:a | perm auto", ""]);
+      await resize(app, 27);
+      const after = drawn(app);
+      expect(after.rows.at(-1)).toBe(" lead fake:a | perm auto");
+      expect(after.rows.at(-2)).not.toBe("");
+      expect(after.prompt).toBe(held.prompt - 1); // the prompt a row nearer the foot
+      await resize(app, 26); // back to the first width: worked out afresh again, so one row
+      expect(drawn(app).rows.at(-1)).toBe(" lead fake:a | perm auto");
+      expect(drawn(app).prompt).toBe(after.prompt);
+    });
+
+    it("is never drawn in a window wide enough for one line", async () => {
+      const { app } = await mount([], { full: true, rows: 12, segments: ["lead", "mode"] });
+      await press(app, "a");
+      const first = drawn(app);
+      expect(first.rows.at(-1)).toBe(" lead fake:a | perm ask");
+      for (const mode of ["project", "auto", "ask"]) {
+        await press(app, SHIFT_TAB);
+        await until(app, `perm ${mode}`);
+        const now = drawn(app);
+        expect(now.rows.at(-1)).toBe(` lead fake:a | perm ${mode}`);
+        expect(now.rows).toHaveLength(first.rows.length);
+        expect(now.prompt).toBe(first.prompt);
+      }
+    });
   });
 
   it("shows the newest lines, earlier ones on PgUp, holds the view while a reply arrives, and goes back to the newest on Ctrl+End", async () => {
@@ -6196,8 +6348,9 @@ describe("App's questions in full screen", () => {
     expect(rows[0]).toBe(`┌ run (${fits.length} characters)`);
     expect(rows[1]).toMatch(/^run: echo word/);
     // Two rows at the 36 columns inside the box, the space that does not fit the first ending it unseen, so the second
-    // starts under the text (Task 17's captures; the user, "Fix them too").
-    expect(app.lastFrame()!.split("\n").slice(18, 22)).toEqual([boxTop(40), boxed("Allow run (shown above)? [y/n] · Esc", 40), boxed("to decline", 40), boxFoot(40)]);
+    // starts under the text (Task 17's captures; the user, "Fix them too"). The box ends a row higher, as the status line
+    // takes two rows at 40 columns (release 12a, answers.md item 61).
+    expect(app.lastFrame()!.split("\n").slice(17, 21)).toEqual([boxTop(40), boxed("Allow run (shown above)? [y/n] · Esc", 40), boxed("to decline", 40), boxFoot(40)]);
     Object.defineProperty(app.stdout, "columns", { value: 100, configurable: true });
     app.stdout.emit("resize");
     await tick();
@@ -6284,18 +6437,19 @@ describe("App's question box", () => {
     const inner = columns - 4;
     const line = (k: number) => `Allow run: ${"x".repeat(k)}? [y/n] · Esc to decline`;
     const exactly = inner - line(0).length; // the x's that make the line exactly the inner width
+    const up = columns === 40 ? 1 : 0; // the status line takes two rows at 40 columns (release 12a, answers.md item 61)
     let { app, ask } = await mount([], { full: true, intro: said(60) });
     wide(app, columns);
     void ask(`run: ${"x".repeat(exactly)}`);
     await until(app, "[y/n]");
-    expect(rowsOf(app).slice(19, 22)).toEqual([boxTop(columns), boxed(line(exactly), columns), boxFoot(columns)]);
+    expect(rowsOf(app).slice(19 - up, 22 - up)).toEqual([boxTop(columns), boxed(line(exactly), columns), boxFoot(columns)]);
     ({ app, ask } = await mount([], { full: true, intro: said(60) }));
     wide(app, columns);
     const redLine = `Danger: ${"x".repeat(inner - "Danger: ".length)}`;
     void ask(`run: ${"x".repeat(exactly + 1)}`, undefined, undefined, false, [redLine, `${redLine}x`]);
     await until(app, "decline");
     // One column longer: the line's last word goes to a second row; the red line one column longer is cut with "…".
-    expect(rowsOf(app).slice(16, 22)).toEqual([
+    expect(rowsOf(app).slice(16 - up, 22 - up)).toEqual([
       boxTop(columns),
       boxed(redLine, columns),
       boxed(`${redLine.slice(0, -1)}…`, columns),
@@ -9429,6 +9583,38 @@ describe("App's live settings", () => {
     expect(session.lead.id).toBe("fake:a");
   });
 
+  // Release 12a plan, step 21 (A18): a lead, fallback or worker the file names that a dollar limit standing alone
+  // cannot count is not taken, W24 saying so for each, red as the line for one that cannot be made; with a request
+  // limit as well each is taken. The limits are fixtures (A17).
+  it("no price: keeps the lead, fallback and worker under a dollar limit alone when the file names a model with no " +
+    "price, saying W24 for each; with a request limit as well each is taken", async () => {
+    const W24 = (entry: string, was: string) =>
+      `settings.json: "${entry}": fake:b has no price, so the cost limit needs a time or request limit as well; it ` +
+      `stays ${was}.`;
+    const models = () => ({ worker: new Held("ollama:w"), newLead: new FakeProvider("b", []) });
+    await inColour(1, async () => {
+      const lead = new Held("ollama:a");
+      const alone = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+      const { app, session, tasks, write } = await watching([], {}, { ...models(), lead, budget: alone });
+      const plain = () => stripVTControlCharacters(app.lastFrame()!).replaceAll(/ *\n */g, " ");
+      write({ lead: "fake:b", fallback: "fake:b", worker: "fake:b" });
+      for (const [entry, was] of [["lead", "ollama:a"], ["fallback", "off"], ["worker", "ollama:w"]]) {
+        await vi.waitFor(() => expect(plain()).toContain(W24(entry!, was!)), WATCHED);
+        expect(app.lastFrame()).toContain(`\u001b[31msettings.json: "${entry}": fake:b has no price`);
+      }
+      expect([session.lead, session.fallback, tasks.worker.id]).toEqual([lead, undefined, "ollama:w"]);
+      for (const line of ["lead is now", "fallback is now", "worker is now"]) expect(plain()).not.toContain(line);
+    });
+    const both = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR, requests: 10 } });
+    const second = await watching([], {}, { ...models(), lead: new Held("ollama:a"), budget: both });
+    second.write({ lead: "fake:b", fallback: "fake:b", worker: "fake:b" });
+    await sees(second.app, `lead is now fake:b ${FROM}`);
+    await sees(second.app, `fallback is now fake:b ${FROM}`);
+    await sees(second.app, `worker is now fake:b ${FROM}`);
+    const ids = [second.session.lead.id, second.session.fallback?.id, second.tasks.worker.id];
+    expect(ids).toEqual(["fake:b", "fake:b", "fake:b"]);
+  });
+
   // Release 6 plan, choice 32 (the outside review of PR #5): a shell command the user allowed could rewrite the file to
   // put the session in project mode, so a live edit of "mode" never changes it; Shift+Tab still does.
   it("keeps the mode as at launch on a live edit of it, says so, and still switches it on Shift+Tab", async () => {
@@ -9509,6 +9695,19 @@ describe("App's live settings", () => {
     const a = await watching([], {});
     a.write({ memory: false });
     await sees(a.app, '"memory" changes in settings.json take effect at the next launch');
+  });
+
+  // Release 12a plan, step 8's review: timeLimitCounts is read at the launch only, so a live edit says W40, and cannot
+  // fall through to scrollSpeed's branch, which would set the speed and say "timeLimitCounts is now 3".
+  it("says an edit to timeLimitCounts waits for the next launch, and leaves the scroll speed as it is", async () => {
+    const { app, mouse, write } = await watching([], {}, { full: true, intro: said(80), scrollSpeed: 1 }, { scrollSpeed: "--scroll-speed" });
+    const top = () => Number(/^said (\d+)\.$/.exec(shown(app)[0]!)![1]);
+    write({ timeLimitCounts: "wall" });
+    await sees(app, '"timeLimitCounts" changes in settings.json take effect at the next launch');
+    expect(flat(app)).not.toContain("timeLimitCounts is now");
+    const from = top();
+    await wheel(mouse, "up");
+    expect(top()).toBe(from - 1);
   });
 
   // Release 9 plan, step 2 and question Q3 (a): file copies for rewinding are read at the launch only, so a live edit says so.
@@ -9857,6 +10056,46 @@ describe("App's live settings", () => {
     write({});
     await sees(app, `maxTasks is now 8 ${FROM}`);
     await vi.waitFor(() => expect(tasks.all.map((t) => t.state)).toEqual(["running", "running", "running"]));
+  });
+
+  // Answers.md item 63: a status line with no part to show still draws the rows the frame counts for it, one, or two while
+  // they are held (the user's "Stay two rows", item 62), each a blank row, so the prompt is where the frame says.
+  describe("an empty status line", () => {
+    // How far from the frame's foot the prompt's row is, and the frame's rows.
+    const drawn = (app: ReturnType<typeof render>) => {
+      const rows = shown(app);
+      return { rows, prompt: rows.length - rows.findIndex((r) => r.startsWith("› a")) };
+    };
+
+    it.each([
+      { screen: "classic", full: false },
+      { screen: "full screen", full: true },
+    ])("draws its one row blank, in $screen", async ({ full }) => {
+      const one = await mount([], { full, rows: 12, segments: ["mode"] });
+      await press(one.app, "a");
+      const { app } = await mount([], { full, rows: 12, segments: ["errors", "cost"] }); // no errors, no spend: no part
+      await press(app, "a");
+      const empty = drawn(app);
+      expect(empty.rows.slice(-2)).toEqual(["? for shortcuts", ""]);
+      expect(empty.rows).toHaveLength(drawn(one.app).rows.length);
+      expect(empty.prompt).toBe(drawn(one.app).prompt);
+    });
+
+    it.each([
+      { screen: "classic", full: false },
+      { screen: "full screen", full: true },
+    ])("draws two blank rows while two are held, in $screen", async ({ full }) => {
+      const { app, write } = await watching([], {}, { full, rows: 12, segments: TWO_ROWS });
+      await press(app, "a");
+      const two = drawn(app);
+      expect(two.rows.slice(-2)).toEqual(TWO_ROWS_SHOWN);
+      write({ status: ["errors", "cost"] }); // at the same width: no part, the two rows held
+      await sees(app, `status is now errors, cost ${FROM}`);
+      const empty = drawn(app);
+      expect(empty.rows.slice(-2)).toEqual(["", ""]);
+      if (full) expect(empty.rows).toHaveLength(two.rows.length); // in classic the frame holds the lines said too
+      expect(empty.prompt).toBe(two.prompt);
+    });
   });
 
   // Choice 26, the user's: a missing file is skipped, as an empty one is, so an editor that saves by renaming a new
@@ -11779,6 +12018,35 @@ describe("App's sessions", () => {
     expect(rowOf(first.session.id)?.lead).toBe("fake:b"); // written into it, as tachi -r writes it
   });
 
+  // Release 12a plan, step 21 (A18): a saved lead a dollar limit standing alone cannot count is left out as one that
+  // cannot be made is, with W23 in its place; with a request limit as well it leads. The limits are fixtures (A17).
+  it("no price: keeps the window's lead when a resumed session's saved lead has no price under a dollar limit alone, " +
+    "saying W23; with a request limit as well it leads", async () => {
+    const W23 = "fake:a was not made the lead: it has no price, so the cost limit needs a time or request limit as " +
+      "well (/budget time or /budget requests).";
+    const first = await earlier("lead a's session, its price unknown");
+    const lead = new Held("ollama:b");
+    const alone = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+    const models = () => ({ worker: new Held("ollama:w"), newLead: new FakeProvider("a", []) });
+    const refused = await saved([], { ...models(), budget: alone, lead });
+    await type(refused.app, "/resume");
+    await until(refused.app, "lead a's session, its price unknown");
+    await press(refused.app, "\r");
+    await until(refused.app, "Resumed: lead a's session, its price unknown.");
+    expect(bare(refused.app.lastFrame()!)).toContain(bare(W23));
+    expect(refused.session.lead).toBe(lead);
+    expect(rowOf(first.session.id)?.lead).toBe("ollama:b"); // written into it, as for a lead that cannot be made
+    refused.app.unmount();
+    await earlier("lead a's session, with a request limit");
+    const both = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR, requests: 10 } });
+    const allowed = await saved([], { ...models(), budget: both, lead: new Held("ollama:b") });
+    await type(allowed.app, "/resume");
+    await until(allowed.app, "lead a's session, with a request limit");
+    await press(allowed.app, "\r");
+    await until(allowed.app, "lead is now fake:a");
+    expect(allowed.session.lead.id).toBe("fake:a");
+  });
+
   // Release 8a plan, Task 7: the error log follows the open session, as cli.tsx attaches it.
   it("logs an error after /clear under the new session's id", async () => {
     const errors = path.join(path.dirname(dir), "errors", "log.jsonl"); // two levels inside the folder made for the sessions
@@ -11853,6 +12121,18 @@ describe("App's sessions", () => {
     await until(app, "the older one");
     await press(app, "j", "o");
     await until(app, "Resumed: the older one.");
+  });
+
+  // Answers.md item 62, "Add tests": in classic mode the list takes the rows over a status line of two rows, none past
+  // the frame's foot, a row short of the terminal.
+  it("fits /resume's list over a status line of two rows in classic mode", async () => {
+    for (const p of ["one", "two", "three", "four", "five"]) await earlier(p);
+    const { app } = await saved([], { rows: 8, segments: TWO_ROWS });
+    await type(app, "/resume");
+    await until(app, "Saved sessions in this folder, newest first:");
+    const rows = fromRow(app, "Saved sessions in this folder");
+    expect(rows).toHaveLength(7);
+    expect(rows.slice(-2)).toEqual(TWO_ROWS_SHOWN);
   });
 
   it("closes /resume's list on Esc, the window staying in its session", async () => {
@@ -12204,6 +12484,21 @@ describe("App's /rewind", () => {
     await press(app, "\u001b");
     await gone(app, REWIND_WORDS.heading);
     emptyPrompt(app);
+  });
+
+  // Answers.md item 62, "Add tests": in classic mode the list takes the rows over a status line of two rows, none past
+  // the frame's foot, a row short of the terminal.
+  it("fits the list over a status line of two rows in classic mode", async () => {
+    const { app } = await saved([1, 2, 3, 4, 5].map((n) => reply(`answer ${n}`)), { rows: 8, segments: TWO_ROWS });
+    for (const n of [1, 2, 3, 4, 5]) {
+      await type(app, `prompt ${n}`);
+      await until(app, `answer ${n}`);
+    }
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    const rows = fromRow(app, REWIND_WORDS.heading);
+    expect(rows).toHaveLength(7);
+    expect(rows.slice(-2)).toEqual(TWO_ROWS_SHOWN);
   });
 
   it.each(["/rewind", "/undo", "/checkpoint"])("says %s takes nothing after it", async (command) => {
@@ -14848,6 +15143,21 @@ describe("App's MCP", () => {
 
   // Reconnect stops the server and starts it again, its connection number raised (design, finding 4), and the list shows
   // it as it starts and once it is ready.
+  // Answers.md item 62, "Add tests": in classic mode the list takes the rows over a status line of two rows, none past
+  // the frame's foot, a row short of the terminal.
+  it("fits /mcp's list over a status line of two rows in classic mode", async () => {
+    const { config, servers } = await mcpSetup();
+    const names = ["s1", "s2", "s3", "s4", "s5"];
+    const configs = await Promise.all(names.map((n) => config(n)));
+    const { app, mcp } = await mount([], { rows: 8, segments: TWO_ROWS, mcp: servers(configs) });
+    await soon(() => expect(states(mcp!.servers)).toEqual(names.map((n) => `${n} ready`)));
+    await type(app, "/mcp");
+    await shows(app, "MCP servers, from");
+    const rows = fromRow(app, "MCP servers, from");
+    expect(rows).toHaveLength(7);
+    expect(rows.slice(-2)).toEqual(TWO_ROWS_SHOWN);
+  });
+
   it("reconnects a stopped server from /mcp, its connection number raised, and goes back to the list", async () => {
     const { config, servers } = await mcpSetup();
     const { app, mcp } = await mount([], { mcp: servers([await config("ends", { tools: [tool("one")] })]) });
@@ -15242,6 +15552,21 @@ describe("App's MCP", () => {
     await shows(app, "You declined s's form.");
     await shows(app, "answered");
     expect(answerOf(session)).toEqual({ action: "decline" });
+  });
+
+  // Answers.md item 62, "Add tests": in classic mode a form's field takes the rows over a status line of two rows, none
+  // past the frame's foot, a row short of the terminal.
+  it("fits a form's pick over a status line of two rows in classic mode", async () => {
+    const { config, servers } = await mcpSetup();
+    const items = { anyOf: ["a", "b", "c", "d", "e", "f"].map((c) => ({ const: c, title: `Pick ${c}` })) };
+    const schema = { type: "object", properties: { tops: { type: "array", title: "Tops", items } } };
+    const { app, mcp } = await mount(asking(formOf(schema)), { rows: 8, segments: TWO_ROWS, mcp: servers([await config("s", {}, trusted)]) });
+    await soon(() => expect(states(mcp!.servers)).toEqual(["s ready"]));
+    await type(app, "go");
+    await shows(app, "Tops (optional):");
+    // The field draws the rows it is given: the terminal's less the one Ink ends on, its hint's and the status line's two.
+    const rows = fromRow(app, "Tops (optional):");
+    expect(rows).toEqual(["Tops (optional):", "  Pick a", "  Pick b", "↑↓ move · Space mark · Enter answer · Esc decline", ...TWO_ROWS_SHOWN]);
   });
 
   it("draws a form's pick in full screen above the status line, the picks of several marked with Space", async () => {
@@ -16785,6 +17110,45 @@ describe("App's PreModelSwitch hooks (release 8e plan, step 13)", { timeout: 60_
     await type(app, "/lead nothing:x");
     await until(app, "no such model");
     expect([runs, session.lead.id]).toEqual([[], "fake:a"]);
+  });
+
+  // Release 12a plan, step 21 (A18): a dollar limit standing alone cannot count a model with no price, so /lead and a
+  // pick refuse one with W23, red, before any hook or shortening, the lead staying; with a time limit as well the
+  // switch goes ahead (step 21's review), and with a request limit as well. The limits are fixtures (A17).
+  it("no price: refuses /lead and a pick of a model with no price under a dollar limit alone with W23, before any " +
+    "hook; with a time limit or a request limit as well it switches", async () => {
+    const W23 = "fake:b was not made the lead: it has no price, so the cost limit needs a time or request limit as " +
+      "well (/budget time or /budget requests).";
+    const runs = switchRuns();
+    const budget = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+    const lead = named("ollama:a");
+    const listed: ModelGroup[] = [{ provider: "ollama", models: ["a"] }, { provider: "fake", models: ["b"] }];
+    const [b, c] = [new FakeProvider("b", []), new FakeProvider("c", [])];
+    const makeLead = (spec: string) => (spec === "fake:c" ? c : b);
+    const opts = { budget, lead, worker: named("ollama:w"), models: listed, makeLead };
+    await inColour(1, async () => {
+      const { app, session } = await mount([], { ...opts, hooks: [switchHook()] });
+      const plain = () => stripVTControlCharacters(app.lastFrame()!).replaceAll(/ *\n */g, " ");
+      await type(app, "/lead fake:b");
+      await vi.waitFor(() => expect(plain()).toContain(W23), WATCHED);
+      expect(app.lastFrame()).toContain("\u001b[31mfake:b was not made the lead: it has no price");
+      await type(app, "/model");
+      await vi.waitFor(() => expect(plain()).toContain("● ollama:a"), WATCHED);
+      await tick(); // the picker starts reading keys just after it first appears
+      await press(app, "\u001b[B");
+      await press(app, "\r");
+      await vi.waitFor(() => expect(plain().split(W23)).toHaveLength(3), WATCHED);
+      expect([session.lead, runs]).toEqual([lead, []]);
+      budget.set("time", 3_600_000);
+      await type(app, "/lead fake:b");
+      await vi.waitFor(() => expect(plain()).toContain("lead is now fake:b"), WATCHED);
+      expect([session.lead.id, preRuns(runs).length]).toEqual(["fake:b", 1]);
+      budget.set("requests", 10);
+      budget.set("time", undefined);
+      await type(app, "/lead fake:c");
+      await vi.waitFor(() => expect(plain()).toContain("lead is now fake:c"), WATCHED);
+      expect([session.lead.id, preRuns(runs).length]).toEqual(["fake:c", 2]);
+    });
   });
 
   it("sends a real hook a /lead switch's fields, matched on the new model's canonical name, then switches, and the next prompt goes to the new lead", async () => {
@@ -19840,5 +20204,1004 @@ describe("App's review of a draft", { timeout: 30_000 }, () => {
       await press(app, "\r");
       await coloured(RED, "The skill could not be saved (");
     });
+  });
+});
+
+// Release 12a plan, step 14: with the requests used up and the limit's line already said once, what the user asks for
+// between turns and the budget refuses says the line once more and nothing else: the budget reports one more hit, which
+// the launch turns into the `limit` event (the window's own line for it is step 20's), no red or grey line is said, the
+// lead stays as it was, and nothing becomes an unhandled rejection. The lead is an OpenAIProvider of kind ollama made
+// after the global fetch is stubbed (the plan's Part D).
+describe("a limit refuses what the user asked for between turns", () => {
+  // One reply whose usage makes the lead's ratio so large that the conversation fits no smaller window.
+  const noted = {
+    id: "c1",
+    object: "chat.completion",
+    created: 0,
+    model: "m",
+    choices: [{ index: 0, finish_reason: "stop", logprobs: null, message: { role: "assistant", refusal: null, content: "noted" } }],
+    usage: { prompt_tokens: 1_000_000, completion_tokens: 20, total_tokens: 1_000_020 },
+  };
+  // A window whose session's one request is used, after a conversation of one turn when `talk`, and whose limit's line
+  // was said once: a request asked for after it was refused. `hits` is every hit the budget reports.
+  async function spent(talk: boolean, more: Parameters<typeof mount>[1] = {}) {
+    const replies = talk ? [noted] : [];
+    vi.stubGlobal("fetch", async () => {
+      const next = replies.shift();
+      if (!next) throw new Error("nothing more is sent in this test");
+      return new Response(JSON.stringify(next), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const budget = new Budget({ limits: { requests: 1 } });
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    const m = await mount([], { lead: new OpenAIProvider("ollama", "m", budget), budget, save: true, ...more });
+    if (talk) await m.session.send("x".repeat(2000));
+    else budget.takeRequest();
+    expect(() => budget.takeRequest()).toThrow(BudgetRefusal);
+    expect(hits).toEqual(["requests"]);
+    return { ...m, budget, hits };
+  }
+  // Said once more, and nothing else on the screen: no line of the shortening's, the switch's or the draft's.
+  async function saidOnceMore(app: ReturnType<typeof render>, hits: string[]) {
+    await waitFor(() => hits.length === 2);
+    await tick();
+    expect(hits).toEqual(["requests", "requests"]);
+    const frame = app.lastFrame()!.replaceAll(/ *\n */g, " ");
+    for (const line of ["✗", "could not be", "was not made the lead", "lead is now", "budget:", "Skipped"]) expect(frame).not.toContain(line);
+  }
+
+  it("limit refuses /compact: the line once more, nothing else", async () => {
+    const { app, session, hits } = await spent(true);
+    const before = structuredClone(session.messages);
+    await type(app, "/compact");
+    await saidOnceMore(app, hits);
+    expect(session.messages).toEqual(before);
+  });
+
+  it("limit refuses /lead to a model that needs a shortening: the line once more, the lead unchanged", async () => {
+    const newLead: Provider = { id: "fake:b", complete: async () => reply("hi"), contextWindow: async () => 1000 };
+    const { app, session, hits } = await spent(true, { newLead });
+    await type(app, "/lead fake:b");
+    await saidOnceMore(app, hits);
+    expect(session.lead.id).toBe("ollama:m");
+  });
+
+  it("limit refuses /new-skill: the line once more, nothing else", async () => {
+    const { app, hits } = await spent(false);
+    await type(app, "/new-skill deploys");
+    await saidOnceMore(app, hits);
+  });
+
+  it("limit refuses a yes to a skill offer: the line once more, nothing else", async () => {
+    const { app, bus, hits } = await spent(false, { offers: true });
+    bus.emit("offer", { reason: "reading the right file", kept: { failed: { name: "read_file", input: {} }, error: "ENOENT", lessons: [] }, live: () => true });
+    await until(app, "This could be a skill: reading the right file. Draft it? [y/n]");
+    await press(app, "y");
+    await saidOnceMore(app, hits);
+  });
+
+  // The review fix of step 14 (answers.md item 33): the rewind menu's Summarize from here is taken as /compact is.
+  it("limit refuses Summarize from here: the line once more, no red line, the conversation unchanged", async () => {
+    const { app, session, hits } = await spent(true);
+    const before = structuredClone(session.messages);
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\r", "\u001b[B", "\r"); // the newest prompt, then its second choice
+    await saidOnceMore(app, hits);
+    expect(app.lastFrame()).not.toContain("\u001b[31m");
+    expect(session.messages).toEqual(before);
+  });
+
+  // The reviewer's re-check (answers.md item 58): Summarize from here whose summary's own charge brings a hard stop,
+  // its request setting a time limit already passed on the wall clock as it answers (as a meter settles after the
+  // reply). The limit's line is said once, when it ran out, and nothing else; nothing is summarised.
+  it("a hard stop by Summarize from here's own summary: the limit's line once, nothing else, the conversation unchanged", async () => {
+    const budget = new Budget({ counts: "wall", start: 0, now: () => 120_000 });
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    const answers = [() => reply("noted"), () => (budget.set("time", 60_000), reply("S."))];
+    const lead: Provider = { id: "fake:a", complete: async () => answers.shift()!(), contextWindow: async () => 1_000_000 };
+    const { app, session } = await mount([], { lead, budget, save: true });
+    await type(app, "hi");
+    await until(app, "noted");
+    const before = structuredClone(session.messages);
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\r", "\u001b[B", "\r"); // the newest prompt, then its second choice
+    const line = "The time limit ran out: 2m of 1m (wall-clock time). Raise it with /budget to go on.";
+    await untilOnScreen(app, line);
+    await gone(app, "Esc to stop");
+    for (let i = 0; i < 4; i++) await tick();
+    const frame = app.lastFrame()!.replaceAll(/ *\n */g, " ");
+    expect(frame.split(line).length - 1).toBe(1);
+    for (const other of ["✗", "could not be", "budget:", REWIND_WORDS.summarizedFrom(1)]) expect(frame).not.toContain(other);
+    expect([hits, session.messages, answers.length]).toEqual([["time"], before, 0]);
+  });
+});
+
+// Release 12a plan, step 18: a hook the budget refuses at something the user asked for between turns, as table 3.13
+// says. The window's Hooks are given the controller as cli.tsx gives them. /compact and /lead report the refusal (the
+// limit's line, through the budget's hit); a settings-file change is held with W54 and no limit line. The limits are
+// fixtures (A17); the runs of the switch and ConfigChange hooks are stood in (switchRuns, configRuns).
+describe("a limit refuses a hook", { timeout: 60_000 }, () => {
+  const flat = (app: ReturnType<typeof render>) => app.lastFrame()!.replaceAll(/ *\n */g, " ");
+  const sees = (app: ReturnType<typeof render>, text: string) => vi.waitFor(() => expect(flat(app)).toContain(text), WATCHED);
+  const unhandled = () => {
+    const got: unknown[] = [];
+    const listen = (err: unknown) => void got.push(err);
+    process.on("unhandledRejection", listen);
+    onTestFinished(() => void process.off("unhandledRejection", listen));
+    return got;
+  };
+  const watched = (budget: Budget) => {
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    return hits;
+  };
+  // Models with a price (`ollama:` ones), so a switch under a dollar limit alone gets past the dollar-limit check to
+  // its hook (step 21).
+  const priced = () => ({ lead: new Held("ollama:a"), worker: new Held("ollama:w"), newLead: new Held("ollama:b") });
+  // A window watching a settings file of `{}` whose reads are handed to it straight, as the ConfigChange tests' launch does.
+  async function launched(more: Parameters<typeof mount>[1]) {
+    const home = tempDir("tachi-home-");
+    mkdirSync(settingsDir(home), { recursive: true });
+    writeFileSync(path.join(settingsDir(home), "settings.json"), "{}");
+    const loaded = readSettings("{}");
+    if ("problem" in loaded) throw new Error(loaded.problem);
+    const m = await mount([], { ...more, home, live: { loaded, given: {} } });
+    const hand = (t: string) => {
+      const w = watchers.get(home)!;
+      w.begin?.();
+      w.on(readSettings(t));
+    };
+    return { ...m, hand };
+  }
+
+  it("limit refuses a hook at /compact: the limit's line, no PreCompact line, the conversation unchanged", async () => {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits = watched(budget);
+    const preCompact: Hook = { event: "PreCompact", matcher: { all: true }, command: "check-compact", async: false, where: "" };
+    const { app, session } = await mount([reply("one")], { budget, save: true, hooks: [preCompact] });
+    await type(app, "first");
+    await until(app, "one");
+    budget.settle("unknown");
+    const before = structuredClone(session.messages);
+    await type(app, "/compact");
+    await waitFor(() => hits.length === 1);
+    await tick();
+    expect(hits).toEqual(["unknown"]);
+    for (const line of ["PreCompact", "blocked it", "budget:", "✗"]) expect(flat(app)).not.toContain(line);
+    expect(session.messages).toEqual(before);
+  });
+
+  it("limit refuses a hook at /lead: the lead stays, the limit's line, no line that a hook stopped it", async () => {
+    const runs = switchRuns();
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits = watched(budget);
+    const got = unhandled();
+    const { app, session } = await mount([], { budget, ...priced(), hooks: [switchHook()] });
+    budget.settle("unknown");
+    await type(app, "/lead ollama:b");
+    await waitFor(() => hits.length === 1);
+    await tick();
+    expect([hits, session.lead.id, runs, got]).toEqual([["unknown"], "ollama:a", [], []]);
+    for (const line of ["stopped by a hook", "lead is now", "budget:"]) expect(flat(app)).not.toContain(line);
+  });
+
+  it("limit refuses a hook at the settings file's lead: the lead stays, the limit's line, nothing unhandled", async () => {
+    const runs = switchRuns();
+    const budget = new Budget({ limits: { cost: 100 } });
+    const hits = watched(budget);
+    const got = unhandled();
+    const { app, session, hand } = await launched({ budget, ...priced(), hooks: [switchHook()] });
+    budget.settle("unknown");
+    hand(JSON.stringify({ lead: "ollama:b" }));
+    await waitFor(() => hits.length === 1);
+    await tick();
+    expect([hits, session.lead.id, runs, got]).toEqual([["unknown"], "ollama:a", [], []]);
+    for (const line of ["stopped by a hook", "lead is now", "budget:"]) expect(flat(app)).not.toContain(line);
+  });
+
+  // Answer 16: the change is held, W54 said with the reason; saved again once the limit is raised, it is decided afresh.
+  it.each([
+    ["on the unknown path", () => {
+      const budget = new Budget({ limits: { cost: 100 } });
+      budget.settle("unknown");
+      return { budget, reason: "a request's charge was not reported, and the cost limit cannot be counted on alone", raise: () => budget.set("time", 3_600_000) };
+    }],
+    ["with time run out", () => {
+      let now = 0;
+      const budget = new Budget({ limits: { time: 1000 }, counts: "wall", now: () => now, setTimer: () => 0, clearTimer: () => {} });
+      now = 1000;
+      return { budget, reason: "the time limit ran out", raise: () => budget.set("time", 3_600_000) };
+    }],
+  ])("limit refuses a hook at a settings-file change %s: not applied, W54, no hook line and no limit line", async (_how, made) => {
+    const { budget, reason, raise } = made();
+    const hits = watched(budget);
+    const got = unhandled();
+    const runs = configRuns();
+    const hook: Hook = { event: "ConfigChange", matcher: { all: true }, command: "check-config", async: false, where: "" };
+    const { app, session, hand } = await launched({ budget, hooks: [hook] });
+    hand(JSON.stringify({ autoCompactWindow: 200000 }));
+    await sees(app, `The change to settings.json was not applied: ${reason}. Save the file again once the limit is raised.`);
+    await tick();
+    expect([session.autoCompact, runs, hits, got]).toEqual([null, [], [], []]);
+    for (const line of ["A ConfigChange hook stopped", "budget:", "autoCompactWindow is now"]) expect(flat(app)).not.toContain(line);
+    raise();
+    hand(JSON.stringify({ autoCompactWindow: 200000 }));
+    await sees(app, "autoCompactWindow is now 200,000 (from settings.json)");
+    expect([session.autoCompact, runs.length, hits]).toEqual([200000, 1, []]);
+  });
+});
+
+// Release 12a plan, step 20: /budget, the limit's line in the window, a prompt refused unsent, background answers that
+// wait while a turn would be refused, and a close that waits for the budget's stop. The mount wires the controller as
+// cli.tsx does. Every limit is a fixture (A17). A model counts as priced by its id, `ollama:` among them, so the
+// stand-ins named so send nothing; `fake:` ones have no price.
+describe("budget in the window", () => {
+  const flat = (app: ReturnType<typeof render>) => stripVTControlCharacters(app.lastFrame()!).replaceAll(/ *\n */g, " ");
+  // How many times the conversation says `text`.
+  const times = (app: ReturnType<typeof render>, text: string) => flat(app).split(text).length - 1;
+  // A controller counting wall-clock time on a clock the test moves, whose timer the test fires.
+  function clocked(limits: NonNullable<ConstructorParameters<typeof Budget>[0]>["limits"]) {
+    let at = 0;
+    let fire = () => {};
+    const budget = new Budget({
+      limits, counts: "wall", start: 0, now: () => at, setTimer: (fn) => (fire = fn), clearTimer: () => {},
+    });
+    return { budget, move: (ms: number) => void (at = ms), fire: () => fire() };
+  }
+  const W18 = "Usage: /budget, /budget time <time|off>, /budget requests <n|off>, /budget cost <dollars|off>";
+
+  it("budget: /budget alone says the three lines with no limit, some limits and all limits set", async () => {
+    const none = await mount([], { budget: new Budget() });
+    await type(none.app, "/budget");
+    await untilOnScreen(none.app, "Time: <1m, no limit (working time)\nRequests: 0, no limit\nCost: $0.00 confirmed, no limit");
+    const some = clocked({ time: 3_600_000, requests: 50 });
+    some.move(14 * 60_000);
+    for (let i = 0; i < 12; i++) some.budget.takeRequest();
+    const second = await mount([], { budget: some.budget });
+    await type(second.app, "/budget");
+    await untilOnScreen(second.app, "Time: 14m of 1h, 46m left (wall-clock time)\nRequests: 12 of 50, 38 left\nCost: $0.00 confirmed, no limit");
+    const all = new Budget({ limits: { time: 90_000, requests: 50, cost: 2 * UNITS_PER_DOLLAR } });
+    for (let i = 0; i < 12; i++) all.takeRequest();
+    all.settle({ units: (42 * UNITS_PER_DOLLAR) / 100 });
+    all.settle("unknown");
+    all.settle("unknown");
+    const third = await mount([], { budget: all });
+    await type(third.app, "/budget");
+    await untilOnScreen(
+      third.app,
+      "Time: <1s of 1m30s, 1m30s left (working time)\nRequests: 12 of 50, 38 left\n" +
+        "Cost: $0.42 confirmed of $2.00, $1.58 left, and 2 requests whose charge was not reported",
+    );
+  });
+
+  it("budget: /budget sets, changes and removes each limit, saying each change", async () => {
+    const budget = new Budget();
+    const { app } = await mount([], { budget, lead: new Held("ollama:a"), worker: new Held("ollama:w") });
+    const max = () => [budget.snapshot().time.max, budget.snapshot().requests.max, budget.snapshot().cost.max];
+    const change = async (typed: string, line: string, now: (number | undefined)[]) => {
+      await type(app, typed);
+      await untilOnScreen(app, line);
+      expect(max()).toEqual(now);
+    };
+    const U = UNITS_PER_DOLLAR;
+    await change("/budget time 45m", "Time limit set to 45m (working time).", [2_700_000, undefined, undefined]);
+    await change("/budget time 1h30m", "Time limit set to 1h30m (working time).", [5_400_000, undefined, undefined]);
+    await change("/budget requests 100", "Request limit set to 100.", [5_400_000, 100, undefined]);
+    await change("/budget requests 50", "Request limit set to 50.", [5_400_000, 50, undefined]);
+    await change("/budget cost 3", "Cost limit set to $3.00.", [5_400_000, 50, 3 * U]);
+    await change("/budget cost .5", "Cost limit set to $0.50.", [5_400_000, 50, U / 2]);
+    await change("/BUDGET Time OFF", "Time limit removed.", [undefined, 50, U / 2]);
+    await change("/budget requests off", "Request limit removed.", [undefined, undefined, U / 2]);
+    await change("/budget cost off", "Cost limit removed.", [undefined, undefined, undefined]);
+  });
+
+  it("budget: a bad value says W19 and anything else W18, changing nothing", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const lead = new Held("fake:a");
+    const { app } = await mount([], { budget, lead });
+    await type(app, "/budget time 90");
+    await untilOnScreen(app, '/budget time must be a time such as 90s, 30m, 1h or 1h30m (got "90")');
+    await type(app, "/budget requests 0");
+    await untilOnScreen(app, '/budget requests must be a whole number from 1 (got "0")');
+    await type(app, "/budget cost x");
+    await untilOnScreen(app, '/budget cost must be a number of US dollars above 0, such as 2 or 0.50 (got "x")');
+    for (const typed of ["/budget money 3", "/budget time", "/budget time 1h now"]) await type(app, typed);
+    await waitFor(() => times(app, W18) === 3);
+    expect([budget.snapshot().time.max, budget.snapshot().requests.max, budget.snapshot().cost.max]).toEqual([undefined, 9, undefined]);
+    expect(lead.asked).toEqual([]);
+  });
+
+  it("budget: lowering a limit below what is used says its set line, then the limit's line at once", async () => {
+    const budget = new Budget();
+    for (let i = 0; i < 3; i++) budget.takeRequest();
+    const { app } = await mount([], { budget });
+    await type(app, "/budget requests 2");
+    const requests = "The request limit ran out: 3 of 2 requests. Raise it with /budget to go on.";
+    await waitFor(() => flat(app).includes(requests));
+    expect(flat(app).indexOf("Request limit set to 2.")).toBeGreaterThan(-1);
+    expect(flat(app).indexOf("Request limit set to 2.")).toBeLessThan(flat(app).indexOf(requests));
+    const c = clocked({});
+    c.move(5 * 60_000);
+    const second = await mount([], { budget: c.budget });
+    await type(second.app, "/budget time 2m");
+    const time = "The time limit ran out: 5m of 2m (wall-clock time). Raise it with /budget to go on.";
+    await waitFor(() => flat(second.app).includes(time));
+    expect(flat(second.app).indexOf("Time limit set to 2m (wall-clock time).")).toBeGreaterThan(-1);
+    expect(flat(second.app).indexOf("Time limit set to 2m (wall-clock time).")).toBeLessThan(flat(second.app).indexOf(time));
+  });
+
+  // The event names the unknown path "cost" (cli.tsx), so the window tells the two apart by the dollars.
+  it("budget: says the cost limit's line when the dollars ran out, and the unknown charge's line when they did not", async () => {
+    const budget = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+    const { app } = await mount([], { budget });
+    budget.settle("unknown");
+    await type(app, "hello");
+    await untilOnScreen(
+      app,
+      "A request's charge was not reported, so the cost limit cannot be counted on alone: $0.00 of $2.00 confirmed, 1 " +
+        "request unknown. Add a time or request limit with /budget to go on.",
+    );
+    const spent = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+    const second = await mount([], { budget: spent });
+    spent.settle({ units: (203 * UNITS_PER_DOLLAR) / 100 });
+    await untilOnScreen(second.app, "The cost limit ran out: $2.03 of $2.00. Raise it with /budget to go on.");
+  });
+
+  // A18: the check counts each running or waiting subagent's own model, not only the worker a new one would get.
+  it("budget: removing the time limit while a running subagent's model has no price and the cost limit stands is refused " +
+    "with W22 naming that model", async () => {
+    const budget = new Budget({ limits: { time: 3_600_000, cost: 2 * UNITS_PER_DOLLAR } });
+    const { app, tasks } = await mount([], { budget, lead: new Held("ollama:a"), worker: new Held("ollama:w") });
+    tasks.start("find x", { background: true, model: new Held("fake:sub") });
+    await waitFor(() => tasks.all[0]?.state === "running");
+    await type(app, "/budget time off");
+    await untilOnScreen(
+      app,
+      "The time limit was not removed: fake:sub has no price, so the cost limit needs a time or request limit as well.",
+    );
+    expect(budget.snapshot().time.max).toBe(3_600_000);
+    tasks.stop("t1");
+    await waitFor(() => tasks.all[0]!.state === "stopped");
+    await type(app, "/budget time off");
+    await untilOnScreen(app, "Time limit removed.");
+    expect(budget.snapshot().time.max).toBeUndefined();
+  });
+
+  it("budget: a cost limit alone is refused with W21 while the lead or the judge has no price, and removing the other " +
+    "limit then with W22", async () => {
+    const budget = new Budget();
+    const { app } = await mount([], { budget });
+    await type(app, "/budget cost 2");
+    await untilOnScreen(
+      app,
+      "The cost limit was not set: fake:a has no price, so a cost limit needs a time or request limit as well. Set one " +
+        "first with /budget time or /budget requests.",
+    );
+    expect(budget.snapshot().cost.max).toBeUndefined();
+    await type(app, "/budget requests 10");
+    await type(app, "/budget cost 2");
+    await untilOnScreen(app, "Cost limit set to $2.00.");
+    await type(app, "/budget requests off");
+    await untilOnScreen(
+      app,
+      "The request limit was not removed: fake:a has no price, so the cost limit needs a time or request limit as well.",
+    );
+    expect(budget.snapshot().requests.max).toBe(10);
+    const judged = new Budget();
+    const second = await mount([], { budget: judged, lead: new Held("ollama:a"), worker: new Held("ollama:w"), judge: new Held("fake:judge") });
+    await type(second.app, "/budget cost 2");
+    await untilOnScreen(second.app, "The cost limit was not set: fake:judge has no price");
+    expect(judged.snapshot().cost.max).toBeUndefined();
+  });
+
+  it("budget: a prompt typed while time is out is refused with the limit's line, comes back into the prompt box, and is " +
+    "sent once /budget time raises the limit", async () => {
+    const c = clocked({ time: 60_000 });
+    const lead = new FakeProvider("a", [reply("hi there")]);
+    const { app } = await mount([], { budget: c.budget, lead });
+    c.move(2 * 60_000);
+    c.fire(); // nothing runs: the stop is quiet (A9)
+    await type(app, "hello");
+    await untilOnScreen(app, "The time limit ran out: 2m of 1m (wall-clock time). Raise it with /budget to go on.");
+    await untilOnScreen(app, "Your words are back in the prompt box.");
+    expect(app.lastFrame()).toContain("› hello");
+    expect(lead.seen).toEqual([]);
+    await press(app, "\u0013"); // Ctrl+S puts the words aside
+    await type(app, "/budget time 1h");
+    await untilOnScreen(app, "Time limit set to 1h (wall-clock time).");
+    await press(app, "\u0013", "\r"); // and back, then sent
+    await until(app, "hi there");
+    // The typed words, then the model's limits part (release 12a plan, step 25; A19), its text step 25's to test.
+    expect(lead.seen[0]!.at(-1)).toEqual({
+      role: "user",
+      parts: [{ type: "text", text: "hello" }, expect.objectContaining({ type: "text", from: "limits" })],
+    });
+  });
+
+  it("budget: with the requests used up, a background command's ending starts no turn and repeats no line; /budget " +
+    "requests then delivers it in one turn", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    budget.takeRequest();
+    const lead = new Held("fake:a");
+    const { app, tasks } = await mount([], { budget, lead });
+    let end = (_r: ExecResult) => {};
+    tasks.adopt(standInRun(new Promise<ExecResult>((r) => (end = r))), { command: "npm run dev" });
+    await type(app, "hello");
+    const line = "The request limit ran out: 1 of 1 requests. Raise it with /budget to go on.";
+    await untilOnScreen(app, line);
+    await press(app, "\u0013"); // the words aside
+    end({ code: 0, signal: null, stdout: "", stderr: "" });
+    await waitFor(() => tasks.all[0]!.state === "done");
+    for (let i = 0; i < 4; i++) await tick();
+    expect([lead.asked.length, times(app, line), times(app, "Your words are back in the prompt box."), tasks.wakes()])
+      .toEqual([0, 1, 1, true]);
+    await type(app, "/budget requests 5");
+    await untilOnScreen(app, "Request limit set to 5.");
+    await waitFor(() => lead.asked.length === 1);
+    expect(JSON.stringify(lead.asked[0]!.messages.at(-1))).toContain("t1 (npm run dev)");
+    lead.answer("read it");
+    await until(app, "read it");
+    for (let i = 0; i < 4; i++) await tick();
+    expect([lead.asked.length, times(app, line), tasks.wakes()]).toEqual([1, 1, false]);
+  });
+
+  it("budget: a /budget requests queued behind a turn runs while a background command's ending waits, which then comes in " +
+    "one turn", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    const lead = new Held("fake:a");
+    const { app, tasks } = await mount([], { budget, lead });
+    let end = (_r: ExecResult) => {};
+    tasks.adopt(standInRun(new Promise<ExecResult>((r) => (end = r))), { command: "npm run dev" });
+    await type(app, "go");
+    await waitFor(() => lead.asked.length === 1);
+    budget.takeRequest(); // the turn's one request
+    end({ code: 0, signal: null, stdout: "", stderr: "" });
+    await waitFor(() => tasks.all[0]!.state === "done");
+    await type(app, "/budget requests 5"); // into the queue: the turn still runs
+    lead.answer("done");
+    await untilOnScreen(app, "Request limit set to 5.");
+    await waitFor(() => lead.asked.length === 2);
+    expect(JSON.stringify(lead.asked[1]!.messages.at(-1))).toContain("t1 (npm run dev)");
+    lead.answer("read it");
+    await until(app, "read it");
+    for (let i = 0; i < 4; i++) await tick();
+    expect([lead.asked.length, hits, tasks.wakes()]).toEqual([2, [], false]);
+  });
+
+  // NAMES: queued beside a prompt, it goes alone, not joined to the prompt as words.
+  it("budget: /budget with words is a command, not a prompt, and the commands list names it", async () => {
+    const budget = new Budget();
+    const lead = new Held("fake:a");
+    const { app } = await mount([], { budget, lead });
+    await type(app, "go");
+    await waitFor(() => lead.asked.length === 1);
+    await type(app, "hello");
+    await type(app, "/budget requests 9");
+    lead.answer("one");
+    await waitFor(() => lead.asked.length === 2);
+    expect(lead.asked[1]!.messages.at(-1)).toEqual({ role: "user", parts: [{ type: "text", text: "hello" }] });
+    lead.answer("two");
+    await untilOnScreen(app, "Request limit set to 9.");
+    expect(budget.snapshot().requests.max).toBe(9);
+    for (let i = 0; i < 2; i++) await tick();
+    expect(lead.asked).toHaveLength(2);
+    await type(app, "/nope");
+    await untilOnScreen(app, "/rewind, /tasks, /budget [time|requests|cost <value|off>], /hooks, /mcp,");
+  });
+
+  it("budget: says the changes and the lines grey, and the usage, a bad value, a refusal and the limit's line red", async () => {
+    await inColour(1, async () => {
+      const GREY = "\u001b[90m";
+      const RED = "\u001b[31m";
+      const coloured = (code: string, line: string) => waitFor(() => app.lastFrame()!.includes(`${code}${line}`));
+      const budget = new Budget();
+      budget.takeRequest();
+      const { app } = await mount([], { budget });
+      await type(app, "/budget");
+      await coloured(GREY, "Time: <1m, no limit (working time)");
+      await type(app, "/budget requests 1");
+      await coloured(GREY, "Request limit set to 1.");
+      await coloured(RED, "The request limit ran out: 1 of 1 requests.");
+      await type(app, "/budget requests off");
+      await coloured(GREY, "Request limit removed.");
+      await type(app, "/budget time 9");
+      await coloured(RED, "/budget time must be a time");
+      await type(app, "/budget now");
+      await coloured(RED, "Usage: /budget,");
+      await type(app, "/budget cost 1");
+      await coloured(RED, "The cost limit was not set:");
+    });
+  });
+
+  it("budget: a stop that goes wrong is said in red (W44)", async () => {
+    await inColour(1, async () => {
+      const c = clocked({});
+      c.move(5 * 60_000);
+      c.budget.addStopper(() => Promise.reject(new Error("Docker could not be reached")));
+      const { app } = await mount([], { budget: c.budget });
+      await type(app, "/budget time 1m");
+      await untilOnScreen(
+        app,
+        "Something went wrong while a spending limit was stopping the work (Docker could not be reached). Nothing new will " +
+          "start; check /tasks for anything still running.",
+      );
+      expect(app.lastFrame()).toContain("\u001b[31mSomething went wrong while a spending limit");
+    });
+  });
+
+  // The kill in the box still on its way: the window's close waits for it before the tasks are closed and the copy's
+  // review stops the box. The command's stop only starts its kill, as in the box (`stopsLater`); `kill` settles it. The
+  // time runs out while the command runs, so the budget's stop has started its kill by the time this returns.
+  async function killOnItsWay() {
+    const c = clocked({ time: 60_000 });
+    const copyStop = vi.fn(async () => false);
+    const copy: NonNullable<AppProps["copy"]> = {
+      copy: { session: "s1", folder: path.join(tmpdir(), "tachi-no-copy"), manifest: {} as never },
+      stop: copyStop,
+      protection: async () => ({ hooks: [], files: [] }),
+      ended: () => {},
+    };
+    const { app, tasks } = await mount([], { budget: c.budget, copy });
+    let kill = () => {};
+    const done = new Promise<ExecResult>((r) => (kill = () => r({ code: null, signal: "SIGKILL", stdout: "", stderr: "" })));
+    const stop = vi.fn();
+    const t = tasks.adopt({ ...standInRun(done), stop, stopsLater: true }, { command: "npm run dev" });
+    const close = vi.spyOn(tasks, "close");
+    c.move(2 * 60_000);
+    c.fire();
+    expect(stop).toHaveBeenCalledTimes(1);
+    return { app, t, kill, close, copyStop };
+  }
+
+  it("budget: closing the window while the budget's kill is on its way waits for it before the tasks close and the copy's " +
+    "box stops", async () => {
+    const { app, t, kill, close, copyStop } = await killOnItsWay();
+    await type(app, "/exit");
+    for (let i = 0; i < 4; i++) await tick();
+    expect([close.mock.calls.length, copyStop.mock.calls.length, t.state]).toEqual([0, 0, "running"]);
+    kill();
+    await waitFor(() => copyStop.mock.calls.length === 1);
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(copyStop.mock.invocationCallOrder[0]!);
+    expect([t.state, t.stoppedBy, firstLine(t)]).toEqual([
+      "stopped", "budget", "Background command t1 (npm run dev) was stopped: the time limit ran out.",
+    ]);
+    for (let i = 0; i < 4; i++) await tick();
+    expect(copyStop).toHaveBeenCalledTimes(1);
+  });
+
+  // Step 20's review (answers.md item 45): a kill that never settles does not hold the window open for good. While the
+  // close waits, a second close, Ctrl-C (the one key read while the window is leaving), closes it without waiting.
+  it("budget: a close during a budget kill that never settles stays open until a second close, Ctrl-C, closes it", async () => {
+    const { app, t, close, copyStop } = await killOnItsWay();
+    await type(app, "/exit");
+    for (let i = 0; i < 4; i++) await tick();
+    expect([close.mock.calls.length, copyStop.mock.calls.length]).toEqual([0, 0]);
+    await press(app, "\u0003");
+    await waitFor(() => copyStop.mock.calls.length === 1);
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(copyStop.mock.invocationCallOrder[0]!);
+    expect(t.state).toBe("running"); // its kill still on its way
+    for (let i = 0; i < 4; i++) await tick();
+    expect([close.mock.calls.length, copyStop.mock.calls.length]).toEqual([1, 1]);
+  });
+
+  // Step 20's review (answers.md item 45): the window torn down another way, as by a screen failure during the close's
+  // wait, closes the tasks only once the budget's kill has settled, as the close does.
+  it("budget: the window torn down while a budget kill is on its way closes the tasks only once the kill settles", async () => {
+    const { app, kill, close } = await killOnItsWay();
+    app.unmount();
+    for (let i = 0; i < 4; i++) await tick();
+    expect(close).not.toHaveBeenCalled();
+    kill();
+    await waitFor(() => close.mock.calls.length === 1);
+  });
+});
+
+// Release 12a plan, step 22: the status line's limit parts redraw on their own. The window redraws when the
+// controller's change listener fires (a limit run out while idle), and ticks once a second while a time limit shown to
+// the second is set and its clock runs (answers.md item 50), whether or not a turn or task runs.
+describe("status line limit", () => {
+  // The budget's timer on the faked setInterval, as tick() needs the real setTimeout.
+  const onInterval = {
+    setTimer: (fn: () => void, ms: number) => {
+      const t = setInterval(() => {
+        clearInterval(t);
+        fn();
+      }, ms);
+      return t;
+    },
+    clearTimer: (t: unknown) => clearInterval(t as ReturnType<typeof setInterval>),
+  };
+
+  it("status line limit: a wall-clock limit running out while nothing runs turns the time part red without a key press", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    try {
+      await inColour(1, async () => {
+        // 1m30s of a 2m limit used at the start, so it runs out 30 s on, before the window's minute tick.
+        const budget = new Budget({ counts: "wall", start: Date.now() - 90_000, limits: { time: 120_000 }, ...onInterval });
+        const { app } = await mount([], { budget, segments: ["time"] });
+        expect(app.lastFrame()).toContain("⏱ 1m of 2m");
+        expect(app.lastFrame()).not.toContain("\u001b[31m⏱");
+        vi.advanceTimersByTime(30_000);
+        await tick();
+        expect(app.lastFrame()).toContain("\u001b[31m⏱ 2m of 2m");
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("status line limit: a limit in seconds counts each second while idle with wall-clock counting", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    try {
+      const budget = new Budget({ counts: "wall", limits: { time: 90_000 }, ...onInterval });
+      const { app } = await mount([], { budget, segments: ["time"] });
+      expect(app.lastFrame()).toContain("⏱ <1s of 1m30s");
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 1s of 1m30s");
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 2s of 1m30s");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("status line limit: working time shown advances each second while only a hook outside a turn runs", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    try {
+      // A ConfigChange hook deciding a save of the settings file: no turn, no working line, nothing in the panel (a
+      // switch's hook would not do, as /lead runs it under the working line, which redraws on its own).
+      let done: (() => void) | undefined;
+      configRuns(() => new Promise<Ran>((resolve) => (done = () => resolve(ran()))));
+      const budget = new Budget({ limits: { time: 90_000 }, ...onInterval });
+      const home = tempDir("tachi-home-");
+      mkdirSync(settingsDir(home), { recursive: true });
+      writeFileSync(path.join(settingsDir(home), "settings.json"), "{}");
+      const loaded = readSettings("{}");
+      if ("problem" in loaded) throw new Error(loaded.problem);
+      const { app } = await mount([], { budget, segments: ["time"], home, live: { loaded, given: {} }, hooks: [configHook()] });
+      expect(app.lastFrame()).toContain("⏱ <1s of 1m30s");
+      // Idle, the working-time clock stands, so the window does not tick each second; while the hook runs, the clock's
+      // timer and the window's tick are armed, and both go once it ends.
+      const idle = vi.getTimerCount();
+      const w = watchers.get(home)!;
+      w.begin?.();
+      w.on(readSettings('{ "scrollSpeed": 3 }'));
+      await waitFor(() => done !== undefined);
+      await tick(); // the redraw the clock's start asked for
+      expect(vi.getTimerCount()).toBe(idle + 2);
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 1s of 1m30s");
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 2s of 1m30s");
+      done!();
+      await until(app, "scrollSpeed is now 3");
+      expect(vi.getTimerCount()).toBe(idle);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// Release 12a plan, step 23: a question open for the user is waiting, not working (A14). The window tells the controller
+// when each question opens and closes, the lead's when it has no owner and a subagent's by its owner's id. Ctrl-C is as
+// it was: it stops the turn and leaves the background work running.
+describe("waiting for the user, and Ctrl-C", () => {
+  // A controller on a clock the test moves, with no limit, so nothing fires.
+  function clocked(counts: "working" | "wall" = "working") {
+    let at = 0;
+    const budget = new Budget({ counts, start: 0, now: () => at });
+    return { budget, used: () => budget.snapshot().time.used, move: (ms: number) => void (at += ms) };
+  }
+  // A file outside the project, which a subagent's read asks about.
+  const outside = path.join(tmpdir(), "tachi-elsewhere.txt");
+  const waited = (id: string, task: string) => callTool(id, "delegate", { description: task, task });
+
+  it("working time: stands while the lead's permission question is open and nothing else runs, and runs while a " +
+    "background command runs under the same question", async () => {
+    const c = clocked();
+    const { app, tasks } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")], { budget: c.budget });
+    await type(app, "make a file");
+    await until(app, "Allow write");
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at);
+    tasks.adopt(standInRun(new Promise<ExecResult>(() => {})), { command: "npm run dev" });
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    await press(app, "y");
+    await until(app, "written");
+  });
+
+  it("working time: stands while a waited subagent's question is open and nothing else runs, and runs while a second " +
+    "waited subagent works", async () => {
+    const c = clocked();
+    const worker = new Held("fake:w");
+    const { app } = await mount([waited("c1", "a"), reply("done")], { budget: c.budget, worker });
+    await type(app, "go");
+    await waitFor(() => worker.asked.length === 1);
+    worker.answer(callTool("w1", "read_file", { path: outside }));
+    await until(app, "Allow t1 (a) to read");
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at);
+    const d = clocked();
+    const second = new Held("fake:w");
+    const two = await mount([{ parts: [...waited("c1", "a").parts, ...waited("c2", "b").parts], usage }, reply("done")], {
+      budget: d.budget, worker: second,
+    });
+    await type(two.app, "go");
+    await waitFor(() => second.asked.length === 2);
+    second.answer(callTool("w1", "read_file", { path: outside })); // the other's request still out
+    await until(two.app, ") to read");
+    const from = d.used();
+    d.move(100);
+    expect(d.used()).toBe(from + 100);
+  });
+
+  it("working time: a question closed by Ctrl-C and one dropped by a stop both count as closed", async () => {
+    const c = clocked();
+    // The controller's own question reports, each counted while it is open.
+    const open: (string | undefined)[] = [];
+    const question = c.budget.question.bind(c.budget);
+    c.budget.question = (id) => {
+      const end = question(id);
+      open.push(id);
+      return () => {
+        open.splice(open.indexOf(id), 1);
+        end();
+      };
+    };
+    const lead = new Held("fake:a");
+    const worker = new Held("fake:w");
+    const { app, tasks } = await mount([], { budget: c.budget, lead, worker });
+    await type(app, "make a file");
+    await waitFor(() => lead.asked.length === 1);
+    lead.answer(callTool("c1", "write_file", { path: "a.txt", content: "x" }));
+    await until(app, "Allow write");
+    expect(open).toEqual([undefined]);
+    await press(app, "\u0003");
+    await waitFor(() => open.length === 0);
+    // The lead's next turn counts again: no question of its own is left open.
+    await type(app, "again");
+    await waitFor(() => lead.asked.length === 2);
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    tasks.start("find x", { description: "find x", background: true });
+    await waitFor(() => worker.asked.length === 1);
+    worker.answer(callTool("w1", "read_file", { path: outside }));
+    await until(app, "Allow t1 (find x) to read");
+    expect(open).toEqual(["t1"]);
+    tasks.stop("t1");
+    await waitFor(() => open.length === 0);
+  });
+
+  // Step 23's review (answers.md item 52): a hard stop cancels the lead's open question as it cancels a subagent's, so
+  // the turn ends; a soft block does not.
+  function reported(budget: Budget) {
+    const open: (string | undefined)[] = [];
+    let closed = 0;
+    const question = budget.question.bind(budget);
+    budget.question = (id) => {
+      const end = question(id);
+      open.push(id);
+      return () => {
+        open.splice(open.indexOf(id), 1);
+        closed++;
+        end();
+      };
+    };
+    return { open, closed: () => closed };
+  }
+  // The lead's turns, fresh for each mount, as FakeProvider uses them up.
+  const writes = () => [callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")];
+
+  it("a hard stop cancels the lead's open question: the time limit runs out, the question goes, the turn ends, and its " +
+    "count closes once", async () => {
+    let at = 0;
+    let fire = () => {};
+    const budget = new Budget({
+      limits: { time: 60_000 }, counts: "wall", start: 0, now: () => at, setTimer: (fn) => (fire = fn), clearTimer: () => {},
+    });
+    const r = reported(budget);
+    const { app, ctx } = await mount(writes(), { budget });
+    await type(app, "make a file");
+    await until(app, "Allow write");
+    expect(r.open).toEqual([undefined]);
+    at = 2 * 60_000;
+    fire();
+    await untilOnScreen(app, "The time limit ran out: 2m of 1m (wall-clock time). Raise it with /budget to go on.");
+    await gone(app, "Allow write");
+    await gone(app, "Esc to stop");
+    expect(app.lastFrame()).toContain("This was cancelled.");
+    expect([r.open, r.closed(), existsSync(path.join(ctx.root, "a.txt"))]).toEqual([[], 1, false]);
+    await press(app, "\u0003"); // a Ctrl-C after it closes nothing more
+    for (let i = 0; i < 2; i++) await tick();
+    expect(r.closed()).toBe(1);
+  });
+
+  it("a hard stop in force declines a lead's question asked after it at once, opening nothing", async () => {
+    let fire = () => {};
+    const budget = new Budget({ limits: { time: 60_000 }, counts: "wall", start: 0, now: () => 120_000, setTimer: (fn) => (fire = fn), clearTimer: () => {} });
+    const r = reported(budget);
+    const { app, ask } = await mount([], { budget });
+    fire(); // nothing runs: the stop is quiet (A9)
+    expect(budget.signal.aborted).toBe(true);
+    expect(await ask("read /a")).toBe(false);
+    await tick();
+    expect(app.lastFrame()).not.toContain("Allow read /a");
+    expect([r.open, r.closed()]).toEqual([[], 0]);
+  });
+
+  it("a soft block leaves the lead's open question open: the requests used up, or a charge not reported", async () => {
+    const used = new Budget({ limits: { requests: 1 } });
+    const r = reported(used);
+    const { app } = await mount(writes(), { budget: used });
+    await type(app, "make a file");
+    await until(app, "Allow write");
+    used.takeRequest();
+    expect(() => used.takeRequest()).toThrow(BudgetRefusal);
+    await untilOnScreen(app, "The request limit ran out: 1 of 1 requests.");
+    expect(app.lastFrame()).toContain("Allow write");
+    expect([r.open, r.closed(), used.signal.aborted]).toEqual([[undefined], 0, false]);
+    await press(app, "y");
+    await until(app, "written");
+    expect([r.open, r.closed()]).toEqual([[], 1]);
+    const unknown = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+    const u = reported(unknown);
+    const second = await mount(writes(), { budget: unknown });
+    await type(second.app, "make a file");
+    await until(second.app, "Allow write");
+    unknown.settle("unknown");
+    for (let i = 0; i < 4; i++) await tick();
+    expect(second.app.lastFrame()).toContain("Allow write");
+    expect([u.open, u.closed(), unknown.signal.aborted]).toEqual([[undefined], 0, false]);
+  });
+
+  // Codex's review (answers.md item 56): a server's form field open for the user is a question too, the lead's with no
+  // subagent behind it, a subagent's by its id. The servers have none of their own: the form is put to the window
+  // directly, as a server's request gives it (servers.ts, onForm).
+  const formsOnly = (bus: Bus) => ({
+    servers: new Servers([], { root: tmpdir(), env: process.env, bus, answers: launchAnswers, network: "none", lead: () => "fake:a", openBrowser: () => {} }),
+  });
+  const aboutYou = { mode: "form" as const, message: "About you", requestedSchema: { type: "object" as const, properties: { name: { type: "string" as const, title: "Name" } } } };
+
+  it("working time: stands while the lead's MCP form field is open and nothing else runs, runs again once it is " +
+    "answered, and its count closes once", async () => {
+    const c = clocked();
+    const r = reported(c.budget);
+    const { app, mcp } = await mount([], { budget: c.budget, mcp: formsOnly });
+    const turn = c.budget.turn(); // the lead's turn, its MCP call running
+    const answer = mcp!.servers.forms.answer("s", aboutYou, { signal: new AbortController().signal });
+    await until(app, "Name (optional):");
+    expect(r.open).toEqual([undefined]);
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at);
+    await press(app, "Bob\r");
+    expect(await answer).toEqual({ action: "accept", content: { name: "Bob" } });
+    expect([r.open, r.closed()]).toEqual([[], 1]);
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    turn();
+  });
+
+  it("working time: a subagent's MCP form field stands for its subagent, and its count closes once when the subagent " +
+    "stops, or the server withdraws it", async () => {
+    const c = clocked();
+    const r = reported(c.budget);
+    const { app, mcp } = await mount([], { budget: c.budget, mcp: formsOnly });
+    const left = c.budget.subagent("t1");
+    const stop = new AbortController();
+    const owner: Owner = { id: "t1", name: "t1 (look around)", signal: stop.signal, stop: () => stop.abort() };
+    const answer = mcp!.servers.forms.answer("s", aboutYou, { owner, signal: new AbortController().signal });
+    await until(app, "Name (optional):");
+    expect(r.open).toEqual(["t1"]);
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at);
+    stop.abort();
+    expect(await answer).toEqual({ action: "cancel" });
+    expect([r.open, r.closed()]).toEqual([[], 1]);
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    left();
+    const server = new AbortController();
+    const withdrawn = mcp!.servers.forms.answer("s", aboutYou, { signal: server.signal });
+    await waitFor(() => r.open.length === 1);
+    expect(r.open).toEqual([undefined]);
+    server.abort();
+    expect(await withdrawn).toEqual({ action: "cancel" });
+    expect([r.open, r.closed()]).toEqual([[], 2]);
+  });
+
+  it("a hard stop cancels the lead's open MCP form field: the field goes, the server gets a cancel, nothing says it " +
+    "was declined, and its count closes once", async () => {
+    let at = 0;
+    let fire = () => {};
+    const budget = new Budget({
+      limits: { time: 60_000 }, counts: "wall", start: 0, now: () => at, setTimer: (fn) => (fire = fn), clearTimer: () => {},
+    });
+    const r = reported(budget);
+    const { app, mcp } = await mount([], { budget, mcp: formsOnly });
+    const answer = mcp!.servers.forms.answer("s", aboutYou, { signal: new AbortController().signal });
+    await until(app, "Name (optional):");
+    expect(r.open).toEqual([undefined]);
+    at = 2 * 60_000;
+    fire();
+    expect(await answer).toEqual({ action: "cancel" });
+    await gone(app, "Name (optional):");
+    expect(app.lastFrame()).not.toContain("You declined");
+    expect([r.open, r.closed()]).toEqual([[], 1]);
+  });
+
+  // The reviewer's re-check (answers.md item 58): a page request no subagent owns, open at a hard stop, is cancelled as
+  // a form field is: the server gets a cancel, not a decline, and the question says its own "cancelled". A guard: it
+  // held already with e688485 (forms.ts joins the budget's stop into an ownerless form's signal).
+  it("a hard stop cancels the lead's open MCP page request: the server gets a cancel, and its count closes once", async () => {
+    let at = 0;
+    let fire = () => {};
+    const budget = new Budget({
+      limits: { time: 60_000 }, counts: "wall", start: 0, now: () => at, setTimer: (fn) => (fire = fn), clearTimer: () => {},
+    });
+    const r = reported(budget);
+    const { app, mcp } = await mount([], { budget, mcp: formsOnly });
+    const page = { mode: "url" as const, message: "Sign there", elicitationId: "e1", url: "https://example.com/x" };
+    const answer = mcp!.servers.forms.answer("s", page, { signal: new AbortController().signal });
+    await until(app, "Open it? [y/n]");
+    expect(r.open).toEqual([undefined]);
+    at = 2 * 60_000;
+    fire();
+    expect(await answer).toEqual({ action: "cancel" });
+    await until(app, "Open it: cancelled");
+    expect([r.open, r.closed()]).toEqual([[], 1]);
+  });
+
+  it("working time: with wall-clock counting, time runs while the lead's or a waited subagent's question is open", async () => {
+    const c = clocked("wall");
+    const { app } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")], { budget: c.budget });
+    await type(app, "make a file");
+    await until(app, "Allow write");
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    const d = clocked("wall");
+    const worker = new Held("fake:w");
+    const second = await mount([waited("c1", "a"), reply("done")], { budget: d.budget, worker });
+    await type(second.app, "go");
+    await waitFor(() => worker.asked.length === 1);
+    worker.answer(callTool("w1", "read_file", { path: outside }));
+    await until(second.app, "Allow t1 (a) to read");
+    const from = d.used();
+    d.move(100);
+    expect(d.used()).toBe(from + 100);
+  });
+
+  it("Ctrl-C: during a turn with a background command and a background subagent running stops the turn and leaves both " +
+    "running, with a controller present", async () => {
+    const budget = new Budget();
+    const lead = new Held("fake:a");
+    const worker = new Held("fake:w");
+    const { app, tasks } = await mount([], { budget, lead, worker });
+    tasks.adopt(standInRun(new Promise<ExecResult>(() => {})), { command: "npm run dev" });
+    tasks.start("find x", { description: "find x", background: true });
+    await waitFor(() => worker.asked.length === 1);
+    await type(app, "go");
+    await waitFor(() => lead.asked.length === 1);
+    await until(app, "Esc to stop");
+    await press(app, "\u0003");
+    await gone(app, "Esc to stop");
+    expect(tasks.all.map((t) => [t.id, t.state])).toEqual([["t1", "running"], ["t2", "running"]]);
+    expect(budget.signal.aborted).toBe(false);
   });
 });

@@ -11,7 +11,10 @@
 // "host-box" runs the box's file calls (the helper's loader, the raw-byte program) with this machine's Node, through
 // the runner's own pipes, on the host folder the box was started with at /work, which the helper is given as its root,
 // as tests/sandbox/boxBytes.test.ts's stand-in does (release 11 plan, the step 17 review).
-import { appendFileSync } from "node:fs";
+// "held-kill" (release 12a plan, step 20's re-check; answers.md items 47 and 51): a box command `sleep ...` runs until
+// it is stopped, its docker exec then rejecting as the real runner's does (sandbox/docker.ts), and the stop's kill in
+// the box (killInBox) is held until the file TACHI_TEST_STANDIN_RELEASE names is there, when ["released"] is logged.
+import { appendFileSync, existsSync } from "node:fs";
 
 export const { dockerState, HostFileError, lineSplitter, launch } =
   await import(new URL("sandbox/docker.js", process.env.TACHI_TEST_BUILD).href);
@@ -99,6 +102,21 @@ export const docker = async (args, opts = {}) => {
   }
   if (verb === "exec" && args.includes("/sys/fs/cgroup/memory.events")) return ok("oom_kill 0\n");
   if (verb === "exec" && args[4] === "git") return ok();
+  if (verb === "exec" && process.env.TACHI_TEST_STANDIN_DOCKER === "held-kill") {
+    if (args[1] === "-w" && args.at(-1).startsWith("sleep ")) {
+      return new Promise((_, reject) => opts.signal?.addEventListener("abort", () => reject(new Error("docker was stopped")), { once: true }));
+    }
+    if (args[2] === "bash" && args[4]?.startsWith("touch ")) {
+      return new Promise((resolve) => {
+        const look = () => {
+          if (!existsSync(process.env.TACHI_TEST_STANDIN_RELEASE)) return void setTimeout(look, 20);
+          if (log) appendFileSync(log, `${JSON.stringify(["released"])}\n`);
+          resolve(ok());
+        };
+        look();
+      });
+    }
+  }
   if (verb === "exec" && args[1] === "-w") return ok("v24.22.2 function"); // the node check
   if (verb === "exec" && args[1] === "-i" && process.env.TACHI_TEST_STANDIN_DOCKER === "host-box") {
     const sent = opts.input && JSON.parse(opts.input.toString("utf8"));

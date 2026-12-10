@@ -1,7 +1,9 @@
 import path from "node:path";
 import { Box, Static, Text, useInput, usePaste } from "ink";
-import { useEffect, useRef } from "react";
+import { useContext, useEffect, useRef } from "react";
 import { checkOffLine, type Given, type WindowSessions } from "../clilib.js";
+import type { Budget } from "../core/budget.js";
+import { limitLine, stopFault } from "../core/budgetText.js";
 import type { Bus, ErrorEvent, Events } from "../core/bus.js";
 import { type Ask, type Mode, type Owner, type Protection, visible } from "../core/permissions.js";
 import type { Session } from "../core/session.js";
@@ -60,9 +62,10 @@ import { Prompt, promptWidth } from "./Prompt.js";
 import { PromptList } from "./PromptList.js";
 import { Review, type ReviewCopy } from "./Review.js";
 import { SessionList } from "./SessionList.js";
-import { type Segment, type StatusInfo, StatusLine } from "./StatusLine.js";
+import { type Segment, type StatusInfo, StatusLine, statusLines } from "./StatusLine.js";
 import { TaskPanel, taskRows } from "./TaskPanel.js";
 import type { Screen } from "./terminal.js";
+import { ThemeContext } from "./theme.js";
 import { TodoList, todoRows, unfinished } from "./TodoList.js";
 import { ToolLine } from "./ToolLine.js";
 import { edgeBroken, first as firstRow, FOLLOWING, textWidth, unseenBelow, wrap } from "./view.js";
@@ -208,6 +211,11 @@ export interface AppProps {
   // The editor's start for a draft's edit (external.ts, Runner; release 10 plan, step 25): a test's stand-in, so none
   // starts a real editor; the system's when not given.
   editorRun?: Runner;
+  // The launch's budget controller (cli.tsx; release 12a plan, step 20), for /budget, the limit's line, W44 and the
+  // check before waiting answers start a turn; the judge's id, which the dollar-limit check counts (A18), the judge
+  // being the launch's; and the budget's stop of the tasks while it has not settled, which the window's close waits
+  // for (queue.ts, leave). Without it, as in most tests, there are no limits and no /budget.
+  budget?: { controller: Budget; judge: string | undefined; stopping: () => Promise<void> | undefined };
 }
 
 type OutputArea = ReturnType<typeof output>;
@@ -265,6 +273,8 @@ export interface Fns {
 
 export function App(props: AppProps) {
   const ui = useAppState(props);
+  const theme = useContext(ThemeContext); // for the status line's rows (statusLines), as it reads the theme itself
+  const statusHeld = useRef<number | null>(null); // the width the status line last needed two rows at (statusRows)
   // Every area's functions, made again at each drawing, as App's own were: each reads this drawing's `ui` and calls
   // the others through this drawing's `fns`, so a function keeps the drawing it was made in (state.ts, fullNow).
   const fns = {} as Fns;
@@ -304,7 +314,10 @@ export function App(props: AppProps) {
       // A tool still finishing after Ctrl-C must not ask about a turn the user has stopped, nor a
       // stopped subagent about anything.
       const signal = owner ? owner.signal : ui.abort.current?.signal;
-      if (signal?.aborted || withdrawn?.aborted) return Promise.resolve(false);
+      // The lead's goes at a hard stop too (time or money run out), as the budget's stop of the tasks stops a subagent
+      // and so its questions; a soft block leaves it open (release 12a plan, step 23's review, answers.md item 52).
+      const stop = owner ? undefined : ui.budget?.controller.signal;
+      if (signal?.aborted || stop?.aborted || withdrawn?.aborted) return Promise.resolve(false);
       // The lead's own question comes from its call running now, the last to start: delegate's calls, which ask only
       // through their subagents, start before the rest (session.ts; release 7 plan, choice 66). A skill's command
       // line's belongs to no call (`uncalled`; Codex's fourth final review, the user's choice).
@@ -344,7 +357,8 @@ export function App(props: AppProps) {
       }
       return new Promise((resolve) => {
         let open = true; // answered once: two keys arriving together would otherwise both be logged
-        // When its owner stops (Esc or Ctrl-C for the lead's turn, /tasks stop, a failure), the
+        let unasked: (() => void) | undefined; // the controller told it is no longer open (below)
+        // When its owner stops (Esc or Ctrl-C for the lead's turn, /tasks stop, a failure, a hard stop), the
         // question goes from the line, on screen or not, answered as cancelled.
         const cancel = () => q.answer(false, plain ? "cancelled" : "This was cancelled.");
         // A server's page request it withdraws goes the same way, saying nothing here: the forms code says so.
@@ -371,9 +385,11 @@ export function App(props: AppProps) {
             if (!open) return;
             open = false;
             signal?.removeEventListener("abort", cancel);
+            stop?.removeEventListener("abort", cancel);
             withdrawn?.removeEventListener("abort", withdraw);
             const typedAt = ui.questions.current[0] === q && ui.asked.current;
             ui.questions.current = ui.questions.current.filter((x) => x !== q);
+            unasked?.();
             // As at the opening (below): a chord half typed at the question on screen, which one cancelled can leave,
             // never runs on into the next question's keys nor the live ones (choice 32 and its code review). A chord
             // waiting was typed there exactly when it is the first in the line and the last key was read at a
@@ -402,6 +418,7 @@ export function App(props: AppProps) {
           },
         };
         signal?.addEventListener("abort", cancel, { once: true });
+        stop?.addEventListener("abort", cancel, { once: true });
         withdrawn?.addEventListener("abort", withdraw, { once: true });
         // A question closes the detail view: y and n answer it, and n is "next match" there (release 5 design, "The detail
         // view"). Closed here, before it is drawn, so its first drawing places the conversation's view (release 5 plan,
@@ -411,6 +428,10 @@ export function App(props: AppProps) {
         // question's keys, the launch's (release 6 plan, choices 30 and 32; found at the combined review).
         if (!ui.questions.current.length) latest.current.dropChord();
         ui.questions.current.push(q);
+        // Open for the user, it is waiting, not working (release 12a plan, step 23; A14): the lead's with no owner, a
+        // subagent's by its owner's id. Every way it leaves the line, an answer, a cancel or a withdrawal, ends in
+        // `answer`, which tells the controller it closed.
+        unasked = ui.budget?.controller.question(owner?.id);
         ui.rerender((n) => n + 1);
         // Printed out, the view comes back at once, as on q, and the question shows (release 5 plan, Task 13).
         void latest.current.comeBack();
@@ -549,28 +570,54 @@ export function App(props: AppProps) {
       latest.current.next();
     };
     ui.bus.on("offer", onOffer);
+    // A limit that stopped or refused work (release 12a plan, step 20): its line (W1 to W4), red, from the controller's
+    // figures. The event names the unknown path "cost" (cli.tsx), so a "cost" whose dollars have not run out is it.
+    const onLimit = ({ limit }: Events["limit"][0]) => {
+      const b = ui.budget;
+      if (!b) return;
+      const s = b.controller.snapshot();
+      const reason = limit === "cost" && !(s.cost.max !== undefined && s.cost.used >= s.cost.max) ? "unknown" : limit;
+      latest.current.endRun();
+      latest.current.say({ text: limitLine(reason, s, b.controller.counts), color: "error", block: true });
+    };
+    ui.bus.on("limit", onLimit);
+    // What went wrong while a limit stopped the work, red (W44), escaped whole, as it carries what Docker or the system
+    // said.
+    const unFault = ui.budget?.controller.onFault((e) => {
+      latest.current.endRun();
+      latest.current.say({ text: visible(stopFault(errorText(e)), { tabs: true }), color: "error", block: true });
+    });
+    // The controller's changes redraw the status line's limit parts (release 12a plan, step 22): a limit run out while
+    // nothing runs, a limit set or removed, its clock starting or stopping (answers.md item 50).
+    const unChange = ui.budget?.controller.onChange(() => ui.rerender((n) => n + 1));
     // A server's forms (release 8c plan, Task 12; choice 29): each field asked in the prompt's place, as the detail view
     // closes and a printed-out view comes back for a question; a stop of the form's signal takes it away. A visit request
     // is the window's own yes or no. The form open, its server's and its kind, is kept for Notification's wait, and its
     // closing draws again, as a page's question stays up after it, of no notifying kind (release 8e plan, step 17).
     let fieldId = 0;
     const unbindForms = ui.mcp?.servers.forms.bind({
-      field: (field, given, signal) =>
+      field: (field, given, signal, owner) =>
         new Promise((resolve) => {
           if (signal.aborted) return resolve(null);
           const id = ++fieldId;
           let open = true;
+          let unasked: (() => void) | undefined; // the controller told it is no longer open (below)
           const done = (answer: string | string[] | null) => {
             if (!open) return;
             open = false;
             signal.removeEventListener("abort", stop);
             ui.setForm((f) => (f?.id === id ? null : f));
+            unasked?.();
             resolve(answer);
           };
           const stop = () => done(null);
           signal.addEventListener("abort", stop, { once: true });
           latest.current.closeDetail();
           ui.setForm({ id, field, ...(given !== undefined && { given }), done });
+          // Open for the user, it is waiting, not working, as ask's question is (release 12a, Codex's review,
+          // answers.md item 56): the lead's with no owner, a subagent's by its id. An answer, Esc and every stop end
+          // in `done`.
+          unasked = ui.budget?.controller.question(owner?.id);
           void latest.current.comeBack();
         }),
       visit: (question, owner, signal) => {
@@ -587,6 +634,8 @@ export function App(props: AppProps) {
           ui.rerender((n) => n + 1);
         };
       },
+      // A form no subagent's goes at a hard stop, as ask's question with no owner does (step 23's review).
+      stop: () => ui.budget?.controller.signal,
     });
     // The launch printed the settings file's warnings to stderr, which full screen hides until the user quits, so
     // they show here too (release 6 plan, Task 9, "The launch's warnings show in the session too"); in classic mode
@@ -660,23 +709,35 @@ export function App(props: AppProps) {
       ui.bus.off("memory", onMemory);
       ui.bus.off("search", onSearch);
       ui.bus.off("offer", onOffer);
+      ui.bus.off("limit", onLimit);
+      unFault?.();
+      unChange?.();
       unbindForms?.();
       // However the screen closes, /exit or Ctrl-C or Ctrl-D twice, no subagent goes on spending; nor does a turn, which
       // Ink ending on a drawing error would leave with nothing on screen. Commands stop unrecorded, so a resume reports
-      // them (background commands plan, choice 29, the user's).
-      ui.tasks.close();
+      // them (background commands plan, choice 29, the user's). A budget's stop of the tasks still under way is waited for
+      // first, as the close waits for it (queue.ts, leave), so the tasks' close does not race its kill (release 12a plan,
+      // step 20's review, answers.md item 45).
+      const stopping = ui.budget?.stopping();
+      if (stopping) void stopping.catch(() => {}).then(() => ui.tasks.close());
+      else ui.tasks.close();
       ui.abort.current?.abort();
       ui.saved.release(); // the window leaves its session (release 8a plan, choice 8)
     };
   }, []);
 
   // The working line's spinner and time, while something runs; the panel's times, once a second, while
-  // only subagents or commands do.
+  // only subagents or commands do; and the status line's time limit, once a second, while it is shown to the second and
+  // its clock runs, whatever runs (release 12a plan, step 22; answers.md item 50: the controller says when its clock
+  // starts or stops). At minute precision the minute's redraw serves.
+  const budget = ui.budget?.controller;
+  const timeMax = budget?.snapshot().time.max;
+  const seconds = budget !== undefined && budget.clockRunning && timeMax !== undefined && timeMax % 60_000 !== 0;
   useEffect(() => {
-    if (!ui.busy && !ui.running) return;
+    if (!ui.busy && !ui.running && !seconds) return;
     const spin = setInterval(() => ui.setNow(Date.now()), ui.busy ? SPIN_MS : 1000);
     return () => clearInterval(spin);
-  }, [ui.busy, ui.running]);
+  }, [ui.busy, ui.running, seconds]);
   useInput(fns.onInput);
 
   // A pasted block goes in whole, its line breaks as new lines: it is never sent by them; one of only paths to picture
@@ -869,6 +930,32 @@ export function App(props: AppProps) {
   );
   const laid = layout(prompt.text, promptWidth(ui.columns));
   const offered = ui.full && ui.picker ? listRows(ui.picker, "") : [];
+  const statusInfo: StatusInfo = {
+    lead: ui.session.lead.id,
+    context: ui.stats.context,
+    contextWindow: ui.contextWindow,
+    input: ui.stats.input,
+    output: ui.stats.output,
+    cost: ui.stats.cost,
+    costUnknown: ui.stats.costUnknown,
+    mode: ui.perm.current,
+    errors: ui.stats.errors,
+    project: ui.project,
+    branch: ui.branch,
+    elapsed: ui.now - ui.started.current,
+    running: ui.tasks.running,
+    ...memoryMarker(ui.memory?.service.state),
+    ...indexProgress(ui.searchService?.state),
+    ...(ui.budget && { budget: ui.budget.controller.snapshot() }),
+  };
+  // The status line's rows, one or two as it wraps (StatusLine.tsx, statusLines), for the frame and the lists' rows.
+  // Once it has needed two, it keeps two until the width changes (the user's "Stay two rows", release 12a, answers.md
+  // item 62), so a part coming or going, or the time growing a digit, does not move the screen a row; a resize works it
+  // out afresh, the height alone not. Changed while drawing, as `copied` below.
+  const needed = statusLines(statusInfo, ui.shownSegments, ui.columns, theme).length;
+  if (needed === 2) statusHeld.current = ui.columns;
+  else if (statusHeld.current !== ui.columns) statusHeld.current = null;
+  const statusRows = statusHeld.current === ui.columns ? 2 : needed;
   const movable = ui.full && ui.question && !picking && !ui.question.short; // a question that can still move into the conversation
   const f = frameOf({
     rows: ui.height,
@@ -882,6 +969,7 @@ export function App(props: AppProps) {
     toolLine: !picking && ui.shownSegments.includes("tools") && ui.calls.current.length > 0,
     detail: d !== null,
     hint: hintFor(1) !== null, // whether there is a hint does not depend on the rows left (usualHint)
+    statusRows,
     menu: menu ? menu.entries.length : null,
     taskRows: (rows) => taskRows(ui.tasks.all, rows, ui.now, ui.run.options.names, ui.workspace.root),
     todoRows: (rows) => (!ui.todos.current.hidden && unfinished(ui.todos.current.items) ? todoRows(ui.todos.current.items, rows) : []),
@@ -1052,7 +1140,7 @@ export function App(props: AppProps) {
             <Field key={ui.form.id} asked={ui.form} bindings={ui.table} keys={ui.pickerKey} rows={pickerRows + 1} columns={ui.columns} full pasted={ui.keyed} />
           </Box>
         ) : (
-          <Field key={ui.form.id} asked={ui.form} bindings={ui.table} keys={ui.pickerKey} rows={ui.height - 3} columns={ui.columns} full={false} pasted={ui.keyed} />
+          <Field key={ui.form.id} asked={ui.form} bindings={ui.table} keys={ui.pickerKey} rows={ui.height - 2 - statusRows} columns={ui.columns} full={false} pasted={ui.keyed} />
         )
       ) : ui.picker ? (
         ui.full ? (
@@ -1070,7 +1158,7 @@ export function App(props: AppProps) {
             />
           </Box>
         ) : (
-          <ModelPicker groups={ui.picker} current={ui.session.lead.id} onPick={fns.pick} onClose={fns.closePicker} keys={ui.pickerKey} bindings={ui.table} />
+          <ModelPicker groups={ui.picker} current={ui.session.lead.id} onPick={fns.pick} onClose={fns.closePicker} keys={ui.pickerKey} bindings={ui.table} statusRows={statusRows} />
         )
       ) : ui.sessions ? (
         // /resume's list (release 8a plan, choice 14), where the model list goes. In classic mode it takes the rows above
@@ -1080,7 +1168,7 @@ export function App(props: AppProps) {
             <SessionList {...ui.sessions} bindings={ui.table} onPick={pickSession} onClose={fns.closeSessions} keys={ui.pickerKey} maxRows={pickerRows} />
           </Box>
         ) : (
-          <SessionList {...ui.sessions} bindings={ui.table} onPick={pickSession} onClose={fns.closeSessions} keys={ui.pickerKey} maxRows={ui.height - 3} />
+          <SessionList {...ui.sessions} bindings={ui.table} onPick={pickSession} onClose={fns.closeSessions} keys={ui.pickerKey} maxRows={ui.height - 2 - statusRows} />
         )
       ) : ui.mcpList && ui.mcp ? (
         // /mcp's list (release 8c plan, Task 10), where /resume's goes, in the same rows.
@@ -1089,7 +1177,7 @@ export function App(props: AppProps) {
             <McpList servers={ui.mcp.servers} bindings={ui.table} onAction={fns.mcpAction} onClose={fns.closeMcp} keys={ui.pickerKey} maxRows={pickerRows} />
           </Box>
         ) : (
-          <McpList servers={ui.mcp.servers} bindings={ui.table} onAction={fns.mcpAction} onClose={fns.closeMcp} keys={ui.pickerKey} maxRows={ui.height - 3} />
+          <McpList servers={ui.mcp.servers} bindings={ui.table} onAction={fns.mcpAction} onClose={fns.closeMcp} keys={ui.pickerKey} maxRows={ui.height - 2 - statusRows} />
         )
       ) : ui.rewindList ? (
         // /rewind's list (release 9 plan, step 17), where /resume's goes, in the same rows.
@@ -1098,7 +1186,7 @@ export function App(props: AppProps) {
             <PromptList prompts={ui.rewindList.prompts} offer={fns.rewindOffer} bindings={ui.table} onPick={fns.rewindPick} onClose={fns.rewindEnd} keys={ui.pickerKey} maxRows={pickerRows} />
           </Box>
         ) : (
-          <PromptList prompts={ui.rewindList.prompts} offer={fns.rewindOffer} bindings={ui.table} onPick={fns.rewindPick} onClose={fns.rewindEnd} keys={ui.pickerKey} maxRows={ui.height - 3} />
+          <PromptList prompts={ui.rewindList.prompts} offer={fns.rewindOffer} bindings={ui.table} onPick={fns.rewindPick} onClose={fns.rewindEnd} keys={ui.pickerKey} maxRows={ui.height - 2 - statusRows} />
         )
       ) : ui.question ? (
         // A dangerous command's red lines above the question, one per danger (release 7 plan, Task 8); auto mode's pause, a
@@ -1188,27 +1276,7 @@ export function App(props: AppProps) {
           {hint}
         </Text>
       )}
-      <StatusLine
-        segments={ui.shownSegments}
-        columns={ui.columns}
-        info={{
-          lead: ui.session.lead.id,
-          context: ui.stats.context,
-          contextWindow: ui.contextWindow,
-          input: ui.stats.input,
-          output: ui.stats.output,
-          cost: ui.stats.cost,
-          costUnknown: ui.stats.costUnknown,
-          mode: ui.perm.current,
-          errors: ui.stats.errors,
-          project: ui.project,
-          branch: ui.branch,
-          elapsed: ui.now - ui.started.current,
-          running: ui.tasks.running,
-          ...memoryMarker(ui.memory?.service.state),
-          ...indexProgress(ui.searchService?.state),
-        }}
-      />
+      <StatusLine segments={ui.shownSegments} columns={ui.columns} info={statusInfo} rows={statusRows} />
       {tooled && <ToolLine calls={ui.calls.current} names={ui.run.options.names} />}
     </>
   );

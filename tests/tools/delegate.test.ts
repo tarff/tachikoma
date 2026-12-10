@@ -67,6 +67,27 @@ describe("delegate", () => {
     expect(tasks.all[0]!.state).toBe("stopped");
   });
 
+  // Release 12a plan, step 15 (A14): the lead is only waiting while a delegate call waits for its subagent's answer.
+  it("says it only waits while it waits for a subagent's answer, and says nothing for a background start", async () => {
+    const said: string[] = [];
+    const waiting = () => (said.push("waiting"), () => void said.push("done"));
+    const held = await setup(hanging());
+    const answer = held.tool.run({ description: "find x", task: "find x" }, { ...held.ctx, waiting });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(said).toEqual(["waiting"]);
+    held.tasks.stop("t1");
+    await answer;
+    expect(said).toEqual(["waiting", "done"]);
+    const { tool, ctx, tasks } = await setup(new FakeProvider("w", [reply("found")]));
+    await tool.run({ description: "find y", task: "find y", background: true }, { ...ctx, waiting });
+    await tasks.all[0]!.done;
+    expect(said).toEqual(["waiting", "done"]);
+    // With -p a background task runs in the foreground, so the lead waits for it.
+    const p = await setup(new FakeProvider("w", [reply("found")]), true);
+    await p.tool.run({ description: "find z", task: "find z", background: true }, { ...p.ctx, waiting });
+    expect(said).toEqual(["waiting", "done", "waiting", "done"]);
+  });
+
   it("runs beside the reply's other delegate calls, and gives subagents only the reading tools", async () => {
     const { tool } = await setup(hanging());
     expect(tool.parallel).toBe(true);

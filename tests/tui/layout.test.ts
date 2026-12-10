@@ -86,6 +86,7 @@ const base: FrameIn = {
   toolLine: false,
   detail: false,
   hint: true,
+  statusRows: 1,
   menu: null,
   taskRows: () => [],
   todoRows: () => [],
@@ -212,6 +213,16 @@ describe("frame", () => {
     expect(frame(list)).toMatchObject({ pickerRows: 8, hinted: false, viewHeight: 1 });
     expect(frame({ ...list, hint: true })).toMatchObject({ pickerRows: 7, hinted: true, viewHeight: 1 });
     expect(frame({ ...list, pickerNeeded: 3 })).toMatchObject({ pickerRows: 3, viewHeight: 6 });
+  });
+
+  // The user's "Wrap to two lines" (release 12a, answers.md item 61): a status line too long for one line takes two rows.
+  it("counts a status line of two rows as two, the frame still a row short", () => {
+    const two: FrameIn = { ...base, statusRows: 2 };
+    expect(frame(two)).toMatchObject({ rules: true, promptSpace: 10, left: 14, viewHeight: 13, promptFirst: 14 });
+    expect(frame({ ...two, full: false, rows: 10, promptRows: 12, cursorRow: 11 })).toMatchObject({ promptSpace: 6, promptShown: 6 });
+    const list: FrameIn = { ...two, rows: 12, hint: false, pickerNeeded: 30 };
+    expect(frame(list)).toMatchObject({ pickerRows: 7, viewHeight: 1 });
+    expect(frame({ ...list, pickerNeeded: 3 })).toMatchObject({ pickerRows: 3, viewHeight: 5 });
   });
 
   // The question is drawn in a box (TUI design pass, Task 9): sixty columns inside one of 64, and two border rows, so
@@ -482,27 +493,28 @@ describe("frame", () => {
                 for (const menu of [null, 2, 20])
                   for (const todos of [false, true])
                     for (const queued of [0, 2, 7])
-                      for (const panel of [false, true]) {
-                        const i: FrameIn = {
-                          ...base,
-                          ...{ rows, full, promptRows, cursorRow: promptRows - 1, working, toolLine, hint, menu, queued },
-                          taskRows: panel ? (r) => taskRows(tasks, r, 0) : () => [],
-                          todoRows: todos ? (r) => todoRows(items, r) : () => [],
-                        };
-                        const f = frame(i);
-                        const name = JSON.stringify({ rows, full, promptRows, working, toolLine, hint, menu, todos, queued, panel });
-                        total++;
-                        // The live area's rows on screen, the lines left out: the working line, the to-do list, the queue,
-                        // the prompt, the menu, the task panel, the hint row, the status line and the tool line.
-                        const others = (working ? 1 : 0) + f.todoShown.length + f.queuedShown + f.promptShown + f.menuRows + f.panel.length + (f.hinted ? 1 : 0) + 1 + (f.tooled ? 1 : 0);
-                        // The frame is a row short of the terminal; in full screen the conversation keeps at least one row.
-                        const fits = (drawn: number) => (full ? rows - 1 - drawn >= 1 : drawn <= rows - 1);
-                        if (f.rules) {
-                          lined++;
-                          if (!fits(others + 2)) wrong.push(`${name}: the lines drawn in ${others} + 2 rows`);
-                          if (full && others + 2 + f.viewHeight !== rows - 1) wrong.push(`${name}: ${others} + 2 + ${f.viewHeight} rows`);
-                        } else if (fits(others + 2)) wrong.push(`${name}: the lines left out with room for them`);
-                      }
+                      for (const panel of [false, true])
+                        for (const statusRows of [1, 2]) {
+                          const i: FrameIn = {
+                            ...base,
+                            ...{ rows, full, promptRows, cursorRow: promptRows - 1, working, toolLine, hint, menu, queued, statusRows },
+                            taskRows: panel ? (r) => taskRows(tasks, r, 0) : () => [],
+                            todoRows: todos ? (r) => todoRows(items, r) : () => [],
+                          };
+                          const f = frame(i);
+                          const name = JSON.stringify({ rows, full, promptRows, working, toolLine, hint, menu, todos, queued, panel, statusRows });
+                          total++;
+                          // The live area's rows on screen, the lines left out: the working line, the to-do list, the queue,
+                          // the prompt, the menu, the task panel, the hint row, the status line's rows and the tool line.
+                          const others = (working ? 1 : 0) + f.todoShown.length + f.queuedShown + f.promptShown + f.menuRows + f.panel.length + (f.hinted ? 1 : 0) + statusRows + (f.tooled ? 1 : 0);
+                          // The frame is a row short of the terminal; in full screen the conversation keeps at least one row.
+                          const fits = (drawn: number) => (full ? rows - 1 - drawn >= 1 : drawn <= rows - 1);
+                          if (f.rules) {
+                            lined++;
+                            if (!fits(others + 2)) wrong.push(`${name}: the lines drawn in ${others} + 2 rows`);
+                            if (full && others + 2 + f.viewHeight !== rows - 1) wrong.push(`${name}: ${others} + 2 + ${f.viewHeight} rows`);
+                          } else if (fits(others + 2)) wrong.push(`${name}: the lines left out with room for them`);
+                        }
     expect(wrong).toEqual([]);
     expect(lined).toBeGreaterThan(0); // the grid has frames with the lines and without
     expect(lined).toBeLessThan(total);

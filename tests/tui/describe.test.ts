@@ -1,6 +1,8 @@
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { exportText } from "../../src/core/exportText.js";
 import { truncate } from "../../src/core/session.js";
+import { readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message } from "../../src/core/types.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import type { Event, Hook } from "../../src/hooks/config.js";
@@ -17,6 +19,7 @@ import {
 } from "../../src/tui/describe.js";
 import { palette } from "../../src/tui/theme.js";
 import { textWidth } from "../../src/tui/view.js";
+import { tempDir } from "../helpers.js";
 
 describe("describe", () => {
   const P = palette({ light: false, color: true, full: true }); // the marks' colours (TUI design pass, Task 3)
@@ -98,6 +101,29 @@ describe("describe", () => {
     } as const;
     const hi = { type: "text", text: "hi" } as const;
     expect(lines({ role: "user", parts: [recalled, hi] }, P, W)).toEqual(lines({ role: "user", parts: [hi] }, P, W));
+  });
+
+  // Release 12a plan, step 25: the model's limits are for the model, so a prompt or results carrying them draw as they
+  // would without them, live and as a resumed conversation reads them back from its file.
+  it("draws nothing for the model's limits, live and resumed", () => {
+    const limits = { type: "text", text: "Tachikoma's note, not the user's words. Limits: some.\nTachikoma stops the work itself.", from: "limits" } as const;
+    const hi = { type: "text", text: "hi" } as const;
+    const result = { type: "tool_result", callId: "c1", output: "ran", isError: false } as const;
+    const live: Message[] = [{ role: "user", parts: [hi, limits] }, { role: "user", parts: [result, limits] }];
+    const dir = tempDir("tachi-describe-");
+    const transcript = new Transcript(path.join(dir, "s.jsonl"), path.join(dir, "s", "pictures"), { inherits: true });
+    transcript.write({ t: "start", v: 1, id: "s", project: "p", lead: "fake:a", version: "0.8.0", print: false, system: "t", tools: [] });
+    transcript.write({ t: "message", message: live[0]! });
+    transcript.write({ t: "message", message: { role: "assistant", parts: [{ type: "tool_call", id: "c1", name: "echo", input: {} }] } });
+    transcript.write({ t: "message", message: live[1]! });
+    const read = readTranscript(transcript.file, path.join(dir, "s", "pictures"));
+    if ("problem" in read) throw new Error(read.problem);
+    const resumed = [read.messages[0]!, read.messages[2]!];
+    expect(resumed).toEqual(live);
+    for (const shown of [live, resumed]) {
+      expect(lines(shown[0]!, P, W)).toEqual(lines({ role: "user", parts: [hi] }, P, W));
+      expect(lines(shown[1]!, P, W)).toEqual(lines({ role: "user", parts: [result] }, P, W));
+    }
   });
 });
 

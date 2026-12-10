@@ -69,7 +69,8 @@ export function skillTool(o: SkillToolOptions): SkillTool {
         return f.text;
       }
       const signal = ctx.signal && { signal: ctx.signal };
-      const r = await invoke({ ...o.context(), skill, args: args ?? "", invokedBy: "claude", ...signal });
+      const waiting = ctx.waiting && { waiting: ctx.waiting }; // a fork skill's wait (release 12a plan, step 16)
+      const r = await invoke({ ...o.context(), skill, args: args ?? "", invokedBy: "claude", ...signal, ...waiting });
       if ("refused" in r) {
         // The lines gathered before it stopped still reach the user; a refusal is a declined call, as the shell tool's
         // own, with no error logged and no PostToolUseFailure, and a failure a failed one (step 12's review).
@@ -96,9 +97,11 @@ export function skillTool(o: SkillToolOptions): SkillTool {
       command_args: args,
       command_source: skill.source,
     },
-    run: async (signal) => {
+    run: async (signal, waiting) => {
       const asking = ask && { ask };
-      const r = await invoke({ ...o.context(), skill, args, invokedBy: "user", ...asking, ...(signal && { signal }) });
+      const r = await invoke({
+        ...o.context(), skill, args, invokedBy: "user", ...asking, ...(signal && { signal }), ...(waiting && { waiting }),
+      });
       if (!("refused" in r)) o.uses.set(skill.name, (o.uses.get(skill.name) ?? 0) + 1);
       return r;
     },

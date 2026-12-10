@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { Budget } from "../core/budget.js";
 import { Declined, type PermissionGate, visible } from "../core/permissions.js";
 import { gitBash, onPath } from "../exec/env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "../exec/executor.js";
@@ -22,6 +23,7 @@ import type { Skill } from "./load.js";
 // (tools/commands.ts). `platform`, `gitBash` and `onPath` (the executor's own look for bash on another system's host)
 // are the host's unless a test gives others. `started`: told as each command starts, as files may have changed (release
 // 11 plan, step 15; Q10 (i)(a)); cli.tsx's context gives it, for a skill the model calls and one the user types alike.
+// `budget`: the launch's controller, asked immediately before each command starts (release 12a plan, step 18).
 export interface Expanding {
   skill: Pick<Skill, "name" | "arguments" | "shell" | "body" | "source" | "folder">;
   args: string;
@@ -40,6 +42,7 @@ export interface Expanding {
   gitBash?: () => string | null;
   onPath?: (name: string) => string | undefined;
   started?: () => void;
+  budget?: Pick<Budget, "admit">;
 }
 
 // The skill's text with each command's output in its place, and a `Not run in /<name>` line for each command a hook
@@ -350,6 +353,9 @@ export async function expand(e: Expanding): Promise<Expanded> {
       // A stop during the asks or hooks, or the command before, starts nothing, as the shell tool checks just before it
       // starts its command (tools/commands.ts; Codex's final review).
       if (e.signal?.aborted) throw new Error("Cancelled");
+      // The budget controller, last, so nothing starts once a limit refuses; its refusal is thrown as it comes, for the
+      // caller to take as the budget's (release 12a plan, steps 15 and 18).
+      e.budget?.admit("command");
       const run = e.executor.start(shell === "bash" ? `exec 2>&1\n${c.command}` : c.command, e.cwd, shell);
       e.started?.();
       const way = await firstOf(run, e.timeout, e.signal);

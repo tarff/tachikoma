@@ -72,6 +72,14 @@ describe("switchFields", () => {
     expect(fields({ to: OPUS, contextTokens: 0 })).toMatchObject({ estimated_cache_write_usd: 0, pricing: "catalog" });
   });
 
+  // Release 12a plan, step 4: Claude Haiku 5.5's two cache-write prices (0.125 up to 100,000 prompt tokens, 0.625
+  // over; docs/plans/2026-12-09-tachikoma-release-12a-checks.md, section 1.2), picked by the context number handed in.
+  it("picks Claude Haiku 5.5's cache-write price by the context number, on each side of 100,000", () => {
+    const HAIKU = "anthropic:claude-haiku-5-5";
+    expect(fields({ to: HAIKU, contextTokens: 100_000 })).toMatchObject({ estimated_cache_write_usd: (100_000 * 0.125) / 1_000_000, pricing: "catalog" });
+    expect(fields({ to: HAIKU, contextTokens: 100_001 })).toMatchObject({ estimated_cache_write_usd: (100_001 * 0.625) / 1_000_000, pricing: "catalog" });
+  });
+
   it("gives null with no pricing for a model the price list has no price for", () => {
     const f = fields({ to: "openai:gpt-5.5", contextTokens: 200_000 });
     expect(f.estimated_cache_write_usd).toBeNull();

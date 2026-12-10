@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import { callText } from "../../src/core/exportText.js";
 import { Sizes } from "../../src/core/fit.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
@@ -18,6 +19,7 @@ import {
 } from "../../src/core/shorten.js";
 import type { CompletionRequest, Message, Provider, ToolCall, ToolSpec, Turn, Usage } from "../../src/core/types.js";
 import type { Workspace } from "../../src/exec/workspace.js";
+import { OpenAIProvider } from "../../src/providers/openai.js";
 
 // Release 8a plan, Task 11 (design, "How shortening works"; choices 22-23).
 
@@ -401,6 +403,31 @@ describe("problems", () => {
     const calls: Turn = { parts: [call("c9", "a.txt")], usage };
     expect(await run(new Lead([calls]), [user("hi")], "between").result).toEqual({ problem: EMPTY_SUMMARY });
   });
+
+  // Release 12a plan, step 14: the budget's refusal of the summary request passes through unchanged, never as a
+  // shortening problem, also when the caller's stop came with it. The metered lead is an OpenAIProvider of kind ollama,
+  // made after the global fetch is stubbed (the plan's Part D), with its one request already used.
+  it("lets the budget's refusal of a summary request through unchanged, not as a problem", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("nothing is sent in this test");
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const budget = new Budget({ limits: { requests: 1 } });
+    budget.takeRequest();
+    const metered = new OpenAIProvider("ollama", "m", budget) as unknown as Lead;
+    const refusal = await run(metered, [user("hi"), said("hello")], "between").result.catch((e: unknown) => e);
+    expect(refusal).toBeInstanceOf(BudgetRefusal);
+    expect(refusal).toMatchObject({ reason: "requests", refused: "request" });
+    const stop = new AbortController();
+    const given = new BudgetRefusal("time", "request");
+    const stopped = new Lead([
+      () => {
+        stop.abort();
+        throw given;
+      },
+    ]);
+    await expect(run(stopped, [user("hi"), said("hello")], "between", { signal: stop.signal }).result).rejects.toBe(given);
+  });
 });
 
 describe("usage", () => {
@@ -608,5 +635,60 @@ describe("a summary of one side of a prompt", () => {
       problem: CANCELLED,
     });
     expect(lead.seen).toEqual([]);
+  });
+});
+
+// Release 12a plan, step 25 (A19): the model's limits, a part marked "limits", are left out of the prompt kept whole and
+// the latest round's text, as a date note is; the summarised part goes as it is; and the new message gets one part of
+// its own, last, from the session's `limits`, read as each candidate is built, so what is measured is what is sent.
+describe("the model's limits", () => {
+  const part = (text: string) => ({ type: "text", text, from: "limits" }) as const;
+  const old = part("Tachikoma's note, not the user's words. Limits: the old figures.");
+  const marked = (m: Message) => m.parts.filter((p) => p.type === "text" && p.from === "limits");
+  const doX = { type: "text", text: "do x" } as const;
+  const c1 = call("c1", "a.txt");
+
+  it("at a turn's start, keeps the prompt without its old part and puts one new part last, its figures after the summary's request", async () => {
+    let requests = 0;
+    const lead = new Lead([() => (requests++, reply("S"))]);
+    const kept: Message = { role: "user", parts: [doX, old] };
+    const done = await run(lead, [user("p1"), said("r1"), kept], "start", { limits: () => [part(`used ${requests}`)] }).result;
+    const parts = [{ type: "text", text: `${SHORTENED}S\n\n${REQUEST}do x` }, part("used 1")];
+    expect(done).toEqual({ messages: [{ role: "user", parts }], summary: "S" });
+  });
+
+  it("during a turn, keeps the part out of the round's text and the kept prompt, and puts one new part last", async () => {
+    const asked: Message = { role: "user", parts: [doX, old] };
+    const noted: Message = { role: "user", parts: [...results("c1", "A").parts, old] };
+    const history = [user("p1"), said("a1"), asked, asks(c1), noted];
+    const done = await run(new Lead([reply("S")]), history, "during", { asked, limits: () => [part("now")] }).result;
+    const parts = [{ type: "text", text: `${SHORTENED}S\n\n${REQUEST}do x\n\n${ROUND}${callText(c1, "A")}` }, part("now")];
+    expect(done).toEqual({ messages: [{ role: "user", parts }], summary: "S" });
+    expect(JSON.stringify(done)).not.toContain("the old figures");
+  });
+
+  it("puts the part after a setup note still due", async () => {
+    const note = { type: "text", text: "a setup note", from: "note", note: { setup: { sandbox: "off", git: "repo" } } } as const;
+    const done = await run(new Lead([reply("S")]), [user("p1"), said("r1"), user("do x")], "start", { note, limits: () => [part("now")] }).result;
+    expect(done).toMatchObject({ messages: [{ parts: [{ type: "text" }, note, part("now")] }] });
+  });
+
+  it("measures each candidate with the part in it", async () => {
+    const history = [user("p1"), said("r1"), user("do x")];
+    const fitting = run(new Lead([reply("S")]), history, "start", { sizes: counted(), window: 1000, limits: () => [part("p")] });
+    expect(await fitting.result).toMatchObject({ summary: "S" });
+    // The prompt alone fits; with a part of 1,000 characters it does not, so nothing is asked.
+    const lead = new Lead([]);
+    const { result } = run(lead, history, "start", { sizes: counted(), window: 1000, limits: () => [part("p".repeat(1000))] });
+    expect(await result).toEqual({ problem: PROMPT_TOO_BIG });
+    expect(lead.seen).toEqual([]);
+  });
+
+  it("sends the summary request exactly the marked parts the conversation held, and none with its instructions", async () => {
+    const first: Message = { role: "user", parts: [{ type: "text", text: "p1" }, old] };
+    const lead = new Lead([reply("S")]);
+    await run(lead, [first, said("r1"), user("do x")], "start", { limits: () => [part("now")] }).result;
+    expect(lead.seen[0]!.map((m) => marked(m))).toEqual([[old], [], []]);
+    expect(lead.seen[0]!.at(-1)).toEqual({ role: "user", parts: [instructions] });
   });
 });
