@@ -3495,6 +3495,24 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       expect(hits).toEqual(["time"]);
     });
 
+    // answers.md item 59: the clock stepped back after the hard stop, so the stop has no refusal to give: the summary
+    // is saved as normal, nothing thrown, as at /compact.
+    it("summarizes as normal when the clock steps back after its summary's hard stop", async () => {
+      let at = 120_000;
+      const budget = new Budget({ counts: "wall", start: 0, now: () => at });
+      const back = () => {
+        budget.set("time", 60_000);
+        at = 0;
+        return summaryOf("S");
+      };
+      const lead = new Lead("fake:a", [...three(), back], 1_000_000);
+      const { session, transcript, errors } = await started(lead, { budget });
+      await talk(session, "one", "two", "three");
+      expect(await session.summarize(2, "up to")).toEqual({ summary: "S" });
+      expect([budget.signal.aborted, budget.snapshot().blocked]).toEqual([true, undefined]);
+      expect([errors, savedLines(transcript).at(-1)?.t]).toEqual([[], "summarized"]);
+    });
+
     // Q14 (a): the line is saved, but the file cannot be read back.
     it("says Q14's line when its saved line cannot be read back, refusing every later prompt, rewind and summary with it", async () => {
       const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
@@ -3658,6 +3676,25 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       expect(savedLines(transcript).some((l) => l.t === "shortened")).toBe(false);
       budget.userRefused(compacted as BudgetRefusal); // as the window reports it (queue.ts, limitRefused)
       expect(hits).toEqual(["time"]);
+    });
+
+    // answers.md item 59: a hard stop whose limit no longer blocks by the time the line is written (the clock stepped
+    // back, a known limit), so the stop has no refusal to give, is no limit's: the shortening is saved as normal, as
+    // the meter and #stoppable treat that state, and nothing is thrown.
+    it("shortens as normal on /compact when the clock steps back after its summary's hard stop", async () => {
+      let at = 120_000;
+      const budget = new Budget({ counts: "wall", start: 0, now: () => at });
+      const back = () => {
+        budget.set("time", 60_000);
+        at = 0;
+        return reply("S.");
+      };
+      const lead = new Lead("fake:a", [measured("noted"), back], 1_000_000);
+      const { session, errors, summaries, transcript } = await setup(lead, { budget });
+      await session.send(big);
+      expect(await session.compact("")).toBeUndefined();
+      expect([budget.signal.aborted, budget.snapshot().blocked]).toEqual([true, undefined]);
+      expect([errors, summaries, savedLines(transcript).filter((l) => l.t === "shortened").length]).toEqual([[], ["S."], 1]);
     });
 
     // Inside a turn, whose signal carries the budget's stop, a stop by the summary's charge is already caught as the

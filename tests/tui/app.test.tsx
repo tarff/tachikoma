@@ -20067,6 +20067,32 @@ describe("a limit refuses what the user asked for between turns", () => {
     expect(app.lastFrame()).not.toContain("\u001b[31m");
     expect(session.messages).toEqual(before);
   });
+
+  // The reviewer's re-check (answers.md item 58): Summarize from here whose summary's own charge brings a hard stop,
+  // its request setting a time limit already passed on the wall clock as it answers (as a meter settles after the
+  // reply). The limit's line is said once, when it ran out, and nothing else; nothing is summarised.
+  it("a hard stop by Summarize from here's own summary: the limit's line once, nothing else, the conversation unchanged", async () => {
+    const budget = new Budget({ counts: "wall", start: 0, now: () => 120_000 });
+    const hits: string[] = [];
+    budget.onHit((r) => hits.push(r));
+    const answers = [() => reply("noted"), () => (budget.set("time", 60_000), reply("S."))];
+    const lead: Provider = { id: "fake:a", complete: async () => answers.shift()!(), contextWindow: async () => 1_000_000 };
+    const { app, session } = await mount([], { lead, budget, save: true });
+    await type(app, "hi");
+    await until(app, "noted");
+    const before = structuredClone(session.messages);
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    await press(app, "\r", "\u001b[B", "\r"); // the newest prompt, then its second choice
+    const line = "The time limit ran out: 2m of 1m (wall-clock time). Raise it with /budget to go on.";
+    await untilOnScreen(app, line);
+    await gone(app, "Esc to stop");
+    for (let i = 0; i < 4; i++) await tick();
+    const frame = app.lastFrame()!.replaceAll(/ *\n */g, " ");
+    expect(frame.split(line).length - 1).toBe(1);
+    for (const other of ["✗", "could not be", "budget:", REWIND_WORDS.summarizedFrom(1)]) expect(frame).not.toContain(other);
+    expect([hits, session.messages, answers.length]).toEqual([["time"], before, 0]);
+  });
 });
 
 // Release 12a plan, step 18: a hook the budget refuses at something the user asked for between turns, as table 3.13
@@ -20891,6 +20917,28 @@ describe("waiting for the user, and Ctrl-C", () => {
     expect(await answer).toEqual({ action: "cancel" });
     await gone(app, "Name (optional):");
     expect(app.lastFrame()).not.toContain("You declined");
+    expect([r.open, r.closed()]).toEqual([[], 1]);
+  });
+
+  // The reviewer's re-check (answers.md item 58): a page request no subagent owns, open at a hard stop, is cancelled as
+  // a form field is: the server gets a cancel, not a decline, and the question says its own "cancelled". A guard: it
+  // held already with e688485 (forms.ts joins the budget's stop into an ownerless form's signal).
+  it("a hard stop cancels the lead's open MCP page request: the server gets a cancel, and its count closes once", async () => {
+    let at = 0;
+    let fire = () => {};
+    const budget = new Budget({
+      limits: { time: 60_000 }, counts: "wall", start: 0, now: () => at, setTimer: (fn) => (fire = fn), clearTimer: () => {},
+    });
+    const r = reported(budget);
+    const { app, mcp } = await mount([], { budget, mcp: formsOnly });
+    const page = { mode: "url" as const, message: "Sign there", elicitationId: "e1", url: "https://example.com/x" };
+    const answer = mcp!.servers.forms.answer("s", page, { signal: new AbortController().signal });
+    await until(app, "Open it? [y/n]");
+    expect(r.open).toEqual([undefined]);
+    at = 2 * 60_000;
+    fire();
+    expect(await answer).toEqual({ action: "cancel" });
+    await until(app, "Open it: cancelled");
     expect([r.open, r.closed()]).toEqual([[], 1]);
   });
 

@@ -1173,9 +1173,9 @@ export class Session {
       if (hooks && !(await this.#aroundShortening(hooks, "PostCompact", { trigger: "manual", compact_summary: r.summary }, "manual", signal))) {
         return { problem: CANCELLED, through };
       }
-      // A hard stop that came while it ran saves nothing, as a shortening's (#shorten; answers.md items 33 and 57).
-      const budget = this.opts.budget;
-      if (budget?.signal.aborted) throw budget.stopRefusal();
+      // A hard stop that came while it ran saves nothing, as a shortening's (#shorten; answers.md items 33, 57 and 59).
+      const stopped = this.opts.budget?.signal.aborted ? this.opts.budget.stopRefusal() : undefined;
+      if (stopped) throw stopped;
       t.write({ t: "summarized", side, n, message: r.message });
       // Saved only when the write returns with saving still going, as a rewound line (Q21 (a)).
       if (t.failed !== null) {
@@ -2301,9 +2301,11 @@ export class Session {
     const built = fresh.setup ? { date: fresh.date, setup: fresh.setup } : {};
     // A hard stop that came while it ran, by the summary's own charge too, which its meter settles after the reply (the
     // stop's refusal, Meter.run), replaces nothing and writes nothing: it is that refusal, for the caller to take as a
-    // refused summary request's (release 12a, Codex's review, answers.md item 56).
-    const budget = this.opts.budget;
-    if (budget?.signal.aborted) throw budget.stopRefusal();
+    // refused summary request's (release 12a, Codex's review, answers.md item 56). A stop whose limit no longer blocks
+    // (the clock stepped back) has no refusal, and is no limit's, as the meter and #stoppable take it (answers.md item
+    // 59).
+    const stopped = this.opts.budget?.signal.aborted ? this.opts.budget.stopRefusal() : undefined;
+    if (stopped) throw stopped;
     t.write({ t: "shortened", system: fresh.system, message, ...built });
     if (t.failed !== null) {
       this.#saving();
