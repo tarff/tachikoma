@@ -274,6 +274,7 @@ export interface Fns {
 export function App(props: AppProps) {
   const ui = useAppState(props);
   const theme = useContext(ThemeContext); // for the status line's rows (statusLines), as it reads the theme itself
+  const statusHeld = useRef<number | null>(null); // the width the status line last needed two rows at (statusRows)
   // Every area's functions, made again at each drawing, as App's own were: each reads this drawing's `ui` and calls
   // the others through this drawing's `fns`, so a function keeps the drawing it was made in (state.ts, fullNow).
   const fns = {} as Fns;
@@ -948,7 +949,13 @@ export function App(props: AppProps) {
     ...(ui.budget && { budget: ui.budget.controller.snapshot() }),
   };
   // The status line's rows, one or two as it wraps (StatusLine.tsx, statusLines), for the frame and the lists' rows.
-  const statusRows = statusLines(statusInfo, ui.shownSegments, ui.columns, theme).length;
+  // Once it has needed two, it keeps two until the width changes (the user's "Stay two rows", release 12a, answers.md
+  // item 62), so a part coming or going, or the time growing a digit, does not move the screen a row; a resize works it
+  // out afresh, the height alone not. Changed while drawing, as `copied` below.
+  const needed = statusLines(statusInfo, ui.shownSegments, ui.columns, theme).length;
+  if (needed === 2) statusHeld.current = ui.columns;
+  else if (statusHeld.current !== ui.columns) statusHeld.current = null;
+  const statusRows = statusHeld.current === ui.columns ? 2 : needed;
   const movable = ui.full && ui.question && !picking && !ui.question.short; // a question that can still move into the conversation
   const f = frameOf({
     rows: ui.height,
@@ -1269,7 +1276,7 @@ export function App(props: AppProps) {
           {hint}
         </Text>
       )}
-      <StatusLine segments={ui.shownSegments} columns={ui.columns} info={statusInfo} />
+      <StatusLine segments={ui.shownSegments} columns={ui.columns} info={statusInfo} rows={statusRows} />
       {tooled && <ToolLine calls={ui.calls.current} names={ui.run.options.names} />}
     </>
   );

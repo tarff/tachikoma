@@ -53,8 +53,8 @@ const dark = palette(on);
 const themed = (line: ReactElement, theme: Theme = { look: on, palette: dark }) => <ThemeContext value={theme}>{line}</ThemeContext>;
 
 // Renders once and unmounts, so Ink instances do not pile up; at the test terminal's 100 columns unless given.
-function frame(i: StatusInfo, segments: Segment[], columns = 100) {
-  const app = render(themed(<StatusLine info={i} segments={segments} columns={columns} />));
+function frame(i: StatusInfo, segments: Segment[], columns = 100, rows?: number) {
+  const app = render(themed(<StatusLine info={i} segments={segments} columns={columns} rows={rows} />));
   const shown = app.lastFrame();
   app.unmount();
   return shown;
@@ -329,6 +329,15 @@ describe("StatusLine's fit", () => {
     const busy = { ...long, running: 1 };
     expect(lineAt(58, busy, SEGMENTS)).toBe(`${first}\n${second} | ⏱ 14m`); // the tasks part would make 59
     expect(lineAt(59, busy, SEGMENTS)).toBe(`${first}\n${second} | ⏱ 14m | 1 running`);
+  });
+
+  // The user's "Stay two rows" (release 12a, answers.md item 62): the App keeps a second row once it was needed, until
+  // the width changes, and the line draws it blank when its parts fit on one.
+  it("draws a blank second row when given two rows and its parts fit on one, and one row otherwise", () => {
+    expect(frame(info, ["mode"], 100, 2)!.split("\n")).toEqual([" perm ask", ""]);
+    expect(frame(info, ["mode"], 100, 1)).toBe(" perm ask");
+    expect(frame(info, ["mode"])).toBe(" perm ask");
+    expect(frame(info, ["mode", "lead"], 20, 2)!.split("\n")).toEqual([" perm ask", " lead anthropic:claude-opus-5-5"]); // the test terminal's 100 columns
   });
 
   it("counts a two-column character as two when it decides where the line breaks", () => {

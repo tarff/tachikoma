@@ -4842,6 +4842,16 @@ const said = (n: number, text = (i: number) => `said ${i}.`) => Array.from({ len
 // Each row of the frame, without the scroll bar's column (the last of ink-testing-library's 100) and the spaces before it.
 const shown = (app: ReturnType<typeof render>, columns = 100) => app.lastFrame()!.split("\n").map((r) => r.slice(0, columns - 1).trimEnd());
 const SHOWN_RULE = RULE.slice(0, 99); // the prompt's lines as shown() cuts them, the scroll bar's column left out
+// Eight lead parts, 111 columns on one line, so the status line takes two rows at the test screen's 100 columns: seven
+// parts, then one (release 12a, answers.md item 61).
+const TWO_ROWS: Segment[] = Array<Segment>(8).fill("lead");
+const TWO_ROWS_SHOWN = [` ${Array<string>(7).fill("lead fake:a").join(" | ")}`, " lead fake:a"];
+// The rows from the line `top` starts to the frame's foot: a list's in classic mode, which should take all but the
+// terminal's last row, the status line's two included, and no more.
+const fromRow = (app: ReturnType<typeof render>, top: string) => {
+  const rows = app.lastFrame()!.split("\n").map((r) => r.trimEnd());
+  return rows.slice(rows.findIndex((r) => r.startsWith(top)));
+};
 
 describe("App in full screen", () => {
   it("draws the conversation at the top and the status line at the bottom, in a frame a row shorter than the terminal", async () => {
@@ -4866,6 +4876,82 @@ describe("App in full screen", () => {
     const rows = shown(app, 30);
     expect(rows).toHaveLength(11);
     expect(rows.slice(-2)).toEqual([" lead fake:a | ctx 0", " perm ask | proj | ⏱ <1m"]);
+  });
+
+  // The user's "Stay two rows" (release 12a, answers.md item 62): once the status line has needed two rows it keeps
+  // them, the second blank when one would do, until the width changes, so a part growing or shrinking does not move
+  // the screen by a row. " lead fake:a | perm ask" is 24 columns, with "perm project" 28, with "perm auto" 25.
+  describe("the status line's second row", () => {
+    const resize = async (app: ReturnType<typeof render>, columns: number) => {
+      Object.defineProperty(app.stdout, "columns", { value: columns, configurable: true });
+      app.stdout.emit("resize");
+      await tick();
+    };
+    const SHIFT_TAB = "\u001b[Z";
+    // The frame's rows, and how far from its foot the prompt's row is.
+    const drawn = (app: ReturnType<typeof render>) => {
+      const rows = shown(app);
+      return { rows, prompt: rows.length - rows.findIndex((r) => r.startsWith("› a")) };
+    };
+
+    it.each([
+      { screen: "classic", full: false },
+      { screen: "full screen", full: true },
+    ])("is kept while one row would do at the same width, in $screen", async ({ full }) => {
+      const { app } = await mount([], { full, rows: 12, segments: ["lead", "mode"] });
+      await resize(app, 26);
+      await press(app, "a");
+      expect(drawn(app).rows.at(-1)).toBe(" lead fake:a | perm ask");
+      await press(app, SHIFT_TAB); // project: two rows
+      await until(app, "perm project");
+      const two = drawn(app);
+      expect(two.rows.slice(-2)).toEqual([" lead fake:a", " perm project"]);
+      await press(app, SHIFT_TAB); // auto: one row would do
+      await until(app, "perm auto");
+      const auto = drawn(app);
+      expect(auto.rows.slice(-2)).toEqual([" lead fake:a | perm auto", ""]);
+      if (full) expect(auto.rows).toHaveLength(two.rows.length); // in classic the frame holds the lines said too
+      expect(auto.prompt).toBe(two.prompt); // the screen has not moved
+      await press(app, SHIFT_TAB); // ask
+      await until(app, "perm ask");
+      expect(drawn(app).rows.slice(-2)).toEqual([" lead fake:a | perm ask", ""]);
+      expect(drawn(app).prompt).toBe(two.prompt);
+    });
+
+    it.each([
+      { screen: "classic", full: false },
+      { screen: "full screen", full: true },
+    ])("is worked out afresh when the width changes, in $screen", async ({ full }) => {
+      const { app } = await mount([], { full, rows: 12, segments: ["lead", "mode"] });
+      await resize(app, 26);
+      await press(app, "a", SHIFT_TAB, SHIFT_TAB); // project, then auto: two rows kept
+      await until(app, "perm auto");
+      const held = drawn(app);
+      expect(held.rows.slice(-2)).toEqual([" lead fake:a | perm auto", ""]);
+      await resize(app, 27);
+      const after = drawn(app);
+      expect(after.rows.at(-1)).toBe(" lead fake:a | perm auto");
+      expect(after.rows.at(-2)).not.toBe("");
+      expect(after.prompt).toBe(held.prompt - 1); // the prompt a row nearer the foot
+      await resize(app, 26); // back to the first width: worked out afresh again, so one row
+      expect(drawn(app).rows.at(-1)).toBe(" lead fake:a | perm auto");
+      expect(drawn(app).prompt).toBe(after.prompt);
+    });
+
+    it("is never drawn in a window wide enough for one line", async () => {
+      const { app } = await mount([], { full: true, rows: 12, segments: ["lead", "mode"] });
+      await press(app, "a");
+      const first = drawn(app);
+      expect(first.rows.at(-1)).toBe(" lead fake:a | perm ask");
+      for (const mode of ["project", "auto", "ask"]) {
+        await press(app, SHIFT_TAB);
+        await until(app, `perm ${mode}`);
+        const now = drawn(app);
+        expect(now.rows.at(-1)).toBe(` lead fake:a | perm ${mode}`);
+        expect(now.rows).toHaveLength(first.rows.length);
+        expect(now.prompt).toBe(first.prompt);
+      }
+    });
   });
 
   it("shows the newest lines, earlier ones on PgUp, holds the view while a reply arrives, and goes back to the newest on Ctrl+End", async () => {
@@ -11997,6 +12083,18 @@ describe("App's sessions", () => {
     await until(app, "Resumed: the older one.");
   });
 
+  // Answers.md item 62, "Add tests": in classic mode the list takes the rows over a status line of two rows, none past
+  // the frame's foot, a row short of the terminal.
+  it("fits /resume's list over a status line of two rows in classic mode", async () => {
+    for (const p of ["one", "two", "three", "four", "five"]) await earlier(p);
+    const { app } = await saved([], { rows: 8, segments: TWO_ROWS });
+    await type(app, "/resume");
+    await until(app, "Saved sessions in this folder, newest first:");
+    const rows = fromRow(app, "Saved sessions in this folder");
+    expect(rows).toHaveLength(7);
+    expect(rows.slice(-2)).toEqual(TWO_ROWS_SHOWN);
+  });
+
   it("closes /resume's list on Esc, the window staying in its session", async () => {
     await earlier("a session to leave");
     const { app, session } = await saved([]);
@@ -12346,6 +12444,21 @@ describe("App's /rewind", () => {
     await press(app, "\u001b");
     await gone(app, REWIND_WORDS.heading);
     emptyPrompt(app);
+  });
+
+  // Answers.md item 62, "Add tests": in classic mode the list takes the rows over a status line of two rows, none past
+  // the frame's foot, a row short of the terminal.
+  it("fits the list over a status line of two rows in classic mode", async () => {
+    const { app } = await saved([1, 2, 3, 4, 5].map((n) => reply(`answer ${n}`)), { rows: 8, segments: TWO_ROWS });
+    for (const n of [1, 2, 3, 4, 5]) {
+      await type(app, `prompt ${n}`);
+      await until(app, `answer ${n}`);
+    }
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    const rows = fromRow(app, REWIND_WORDS.heading);
+    expect(rows).toHaveLength(7);
+    expect(rows.slice(-2)).toEqual(TWO_ROWS_SHOWN);
   });
 
   it.each(["/rewind", "/undo", "/checkpoint"])("says %s takes nothing after it", async (command) => {
@@ -14990,6 +15103,21 @@ describe("App's MCP", () => {
 
   // Reconnect stops the server and starts it again, its connection number raised (design, finding 4), and the list shows
   // it as it starts and once it is ready.
+  // Answers.md item 62, "Add tests": in classic mode the list takes the rows over a status line of two rows, none past
+  // the frame's foot, a row short of the terminal.
+  it("fits /mcp's list over a status line of two rows in classic mode", async () => {
+    const { config, servers } = await mcpSetup();
+    const names = ["s1", "s2", "s3", "s4", "s5"];
+    const configs = await Promise.all(names.map((n) => config(n)));
+    const { app, mcp } = await mount([], { rows: 8, segments: TWO_ROWS, mcp: servers(configs) });
+    await soon(() => expect(states(mcp!.servers)).toEqual(names.map((n) => `${n} ready`)));
+    await type(app, "/mcp");
+    await shows(app, "MCP servers, from");
+    const rows = fromRow(app, "MCP servers, from");
+    expect(rows).toHaveLength(7);
+    expect(rows.slice(-2)).toEqual(TWO_ROWS_SHOWN);
+  });
+
   it("reconnects a stopped server from /mcp, its connection number raised, and goes back to the list", async () => {
     const { config, servers } = await mcpSetup();
     const { app, mcp } = await mount([], { mcp: servers([await config("ends", { tools: [tool("one")] })]) });
@@ -15384,6 +15512,21 @@ describe("App's MCP", () => {
     await shows(app, "You declined s's form.");
     await shows(app, "answered");
     expect(answerOf(session)).toEqual({ action: "decline" });
+  });
+
+  // Answers.md item 62, "Add tests": in classic mode a form's field takes the rows over a status line of two rows, none
+  // past the frame's foot, a row short of the terminal.
+  it("fits a form's pick over a status line of two rows in classic mode", async () => {
+    const { config, servers } = await mcpSetup();
+    const items = { anyOf: ["a", "b", "c", "d", "e", "f"].map((c) => ({ const: c, title: `Pick ${c}` })) };
+    const schema = { type: "object", properties: { tops: { type: "array", title: "Tops", items } } };
+    const { app, mcp } = await mount(asking(formOf(schema)), { rows: 8, segments: TWO_ROWS, mcp: servers([await config("s", {}, trusted)]) });
+    await soon(() => expect(states(mcp!.servers)).toEqual(["s ready"]));
+    await type(app, "go");
+    await shows(app, "Tops (optional):");
+    // The field draws the rows it is given: the terminal's less the one Ink ends on, its hint's and the status line's two.
+    const rows = fromRow(app, "Tops (optional):");
+    expect(rows).toEqual(["Tops (optional):", "  Pick a", "  Pick b", "↑↓ move · Space mark · Enter answer · Esc decline", ...TWO_ROWS_SHOWN]);
   });
 
   it("draws a form's pick in full screen above the status line, the picks of several marked with Space", async () => {
