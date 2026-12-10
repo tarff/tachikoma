@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { Budget, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { combine, type Combined } from "../../src/hooks/answer.js";
 import type { Hooks } from "../../src/hooks/hooks.js";
 import type { Effort } from "../../src/providers/anthropic.js";
@@ -35,6 +36,7 @@ interface Stand {
   fails?: Record<string, string>; // what making a spec throws, by spec
   stop?: AbortController; // stopped when the user is asked
   context?: number; // the status line's context number handed in
+  budget?: Budget; // the launch's controller, whose dollar-limit check is handed in over the spec and the lead (A18)
 }
 // The input turnModel is given, and what it did: the specs made, the questions asked, the hooks' calls.
 function setup(o: Stand) {
@@ -72,6 +74,7 @@ function setup(o: Stand) {
       },
     }),
     ...(o.stop && { signal: o.stop.signal }),
+    ...(o.budget && { unpriced: (spec: string) => o.budget!.unpriced([spec, lead.id]) }),
   };
   return { i, lead, made, asked, fired };
 }
@@ -318,5 +321,23 @@ describe("turnModel", () => {
     expect((await turnModel(s.i))?.notes).toEqual([
       '/deploy stays on the lead: Tachikoma does not know the model "x\\u001b[31m".',
     ]);
+  });
+
+  // Release 12a plan, step 21 (A18): a dollar limit standing alone cannot count a model with no price, so the skill
+  // stays on the lead, or its subagent on the model that would otherwise run it, with W25, asking, making and firing
+  // nothing; with a request limit as well it runs on the model. The limits are fixtures (A17).
+  it("no price: keeps the lead with W25 under a dollar limit alone, asking and making nothing; runs on it with a " +
+    "request limit as well", async () => {
+    const ending = `${GPT} has no price, so the cost limit needs a time or request limit as well.`;
+    const cost = 2 * UNITS_PER_DOLLAR;
+    const alone = setup({ model: GPT, answers: [true], budget: new Budget({ limits: { cost } }) });
+    expect(await turnModel(alone.i)).toEqual({ notes: [`/deploy stays on the lead: ${ending}`] });
+    expect([alone.made, alone.asked, alone.fired]).toEqual([[], [], []]);
+    const fork = setup({ model: GPT, answers: [true], budget: new Budget({ limits: { cost } }) });
+    const subagent = `/deploy's subagent stays on ${OPUS}: ${ending}`;
+    expect(await turnModel({ ...fork.i, fork: true })).toEqual({ notes: [subagent] });
+    const both = setup({ model: GPT, answers: [true], budget: new Budget({ limits: { cost, requests: 10 } }) });
+    const r = await turnModel(both.i);
+    expect([r?.model?.id, r?.notes, both.asked]).toEqual([GPT, [], [QUESTION(GPT)]]);
   });
 });

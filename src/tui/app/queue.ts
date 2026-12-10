@@ -5,8 +5,8 @@ import { withLock } from "../../auth/lock.js";
 import { leadGone, type Opened, tidyOpened } from "../../clilib.js";
 import { BudgetRefusal } from "../../core/budget.js";
 import {
-  BUDGET_NAMES, BUDGET_USAGE, budgetLines, costNotSet, limitRemoved, limitSet, notRemoved, parseCost, parseRequests,
-  parseTime,
+  BUDGET_NAMES, BUDGET_USAGE, budgetLines, costNotSet, limitRemoved, limitSet, notLead, notRemoved, parseCost,
+  parseRequests, parseTime,
 } from "../../core/budgetText.js";
 import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
@@ -62,6 +62,17 @@ import type { UI } from "./state.js";
 // How long the window waits after the lead's turn ends before Notification's idle_prompt: the design's figure, Claude
 // Code's, not measured for Tachikoma (release 8e plan, step 18).
 const IDLE_MS = 60_000;
+
+// Everyone taking part now, by their `provider:model` ids (release 12a plan, A18): the lead, its fallback, the worker,
+// the launch's judge, and each running or waiting subagent's model and fallback.
+const takingPart = (ui: UI) =>
+  [ui.session.lead.id, ui.session.fallback?.id, ui.tasks.worker.id, ui.budget?.judge, ...ui.tasks.takingPart()]
+    .flatMap((id) => (id === undefined ? [] : [id]));
+// The dollar-limit check before `id` takes part (release 12a plan, step 21): the first model with no price among it and
+// everyone taking part now, when a dollar limit would stand alone; undefined otherwise, and with no budget. `id` comes
+// first, so a refusal names it. One the change replaces is still counted, which refuses nothing: it passed this check
+// when it began to take part, and no limit can be removed past it since (budgetCommand).
+export const unpricedWith = (ui: UI, id: string) => ui.budget?.controller.unpriced([id, ...takingPart(ui)]);
 
 export const queue = (ui: UI, fns: Fns) => {
   // Called without await, so nothing may escape: an unhandled rejection ends the program. The queue
@@ -731,9 +742,12 @@ export const queue = (ui: UI, fns: Fns) => {
   // switch is refused if it cannot be (release 8a design, "When to shorten"). Meanwhile it works as a turn does: what is
   // typed waits in the queue, and Ctrl-C stops it, quietly, the lead staying as it was, as a stopped turn says nothing.
   // PreModelSwitch's hooks decide it before the shortening, in the same state, `source` saying which of the two asked
-  // (release 8e plan, step 13); one they stop shortens nothing.
+  // (release 8e plan, step 13); one they stop shortens nothing. Before both, a model a dollar limit standing alone
+  // could not count is refused with W23, red, as the switch refused below (release 12a plan, step 21).
   const leadTo = async (spec: string, source: "command" | "picker" = "command") => {
     const provider = fns.make(spec);
+    const unpriced = unpricedWith(ui, provider.id);
+    if (unpriced !== undefined) return fns.say({ text: notLead(unpriced), color: "error" });
     const hooked = switchHooked(provider);
     // With nothing to shorten, or no window to look up, no check can be needed: the switch is made at once, so a prompt
     // typed straight after /lead waits for it in the queue as one of its own (Task 13's spec review); with hooks to
@@ -875,8 +889,7 @@ export const queue = (ui: UI, fns: Fns) => {
         return fns.say({ text: errorText(err), color: "error" });
       }
     }
-    const ids = [ui.session.lead.id, ui.session.fallback?.id, ui.tasks.worker.id, b.judge, ...ui.tasks.takingPart()];
-    const model = controller.unpriced(ids.flatMap((id) => (id === undefined ? [] : [id])), { kind, value: limit });
+    const model = controller.unpriced(takingPart(ui), { kind, value: limit });
     if (model !== undefined) return fns.say({ text: kind === "cost" ? costNotSet(model) : notRemoved(kind, model), color: "error" });
     fns.say(gray(limit === undefined ? limitRemoved(kind) : limitSet(kind, limit, controller.counts)));
     controller.set(kind, limit);
@@ -1238,7 +1251,8 @@ export const queue = (ui: UI, fns: Fns) => {
   // A pick opens the session as the launch opens it, a copy when another window holds it (Task 6); one that cannot be
   // read or copied is said in red, and the window stays in its session (design, "When something goes wrong"). It leads
   // with its saved lead, switched to as /lead switches, once its conversation is loaded; one that cannot be made leaves
-  // the window's leading, with the launch's line (user, 2026-11-06: "The session's saved lead").
+  // the window's leading, with the launch's line (user, 2026-11-06: "The session's saved lead"); so does one a dollar
+  // limit standing alone could not count, with W23 in that line's place (release 12a plan, step 21).
   const pickSession = async (id: string) => {
     ui.listOpen.current = false;
     ui.setSessions(null);
@@ -1253,13 +1267,20 @@ export const queue = (ui: UI, fns: Fns) => {
       let gone: string | undefined;
       const next = ui.saved.resume(id, (saved) => {
         if (saved === now) return now;
+        let lead: Provider;
         try {
-          made = fns.make(saved);
-          return saved;
+          lead = fns.make(saved);
         } catch (err) {
           gone = leadGone(saved, err, now);
           return now;
         }
+        const unpriced = unpricedWith(ui, lead.id);
+        if (unpriced !== undefined) {
+          gone = notLead(unpriced);
+          return now;
+        }
+        made = lead;
+        return saved;
       });
       // Its red line a block of its own, as a command's output is (TUI design pass, Task 3's code review); a conversation
       // opened brings its own blocks, and its resume lines are one under it, as after -c or -r (the whole PR's review). A

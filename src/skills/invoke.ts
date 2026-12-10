@@ -77,13 +77,14 @@ async function expanded(i: Invoking): Promise<Expanded> {
 }
 
 // A fork skill (design, "`context: fork`"; A5, A6): its subagent's model chosen first, however the skill was started,
-// against the model that would otherwise run it, which sees no conversation, only the skill's text; then its commands
+// against the model that would otherwise run it, which sees no conversation, only the skill's text, the launch's
+// dollar-limit check passed on (release 12a plan, step 21); then its commands
 // run through the ask and the hooks; then the filled text is the read-only subagent's whole task, its
 // `disallowed-tools` taken from it for its whole run. In the background unless the skill says otherwise or the caller
 // must wait; a subagent waited for stops with the caller's turn, and its answer is given as delegate gives one.
 async function forked(i: Invoking): Promise<Invoked> {
   const { tasks, wait } = i.fork!;
-  const choosing = i.models && { lead: tasks.worker, make: i.models.make };
+  const choosing = i.models && { lead: tasks.worker, make: i.models.make, unpriced: i.models.unpriced };
   const chosen = choosing
     ? await turnModel({ ...choosing, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal, fork: true })
     : { notes: [] };

@@ -9455,6 +9455,38 @@ describe("App's live settings", () => {
     expect(session.lead.id).toBe("fake:a");
   });
 
+  // Release 12a plan, step 21 (A18): a lead, fallback or worker the file names that a dollar limit standing alone
+  // cannot count is not taken, W24 saying so for each, red as the line for one that cannot be made; with a request
+  // limit as well each is taken. The limits are fixtures (A17).
+  it("no price: keeps the lead, fallback and worker under a dollar limit alone when the file names a model with no " +
+    "price, saying W24 for each; with a request limit as well each is taken", async () => {
+    const W24 = (entry: string, was: string) =>
+      `settings.json: "${entry}": fake:b has no price, so the cost limit needs a time or request limit as well; it ` +
+      `stays ${was}.`;
+    const models = () => ({ worker: new Held("ollama:w"), newLead: new FakeProvider("b", []) });
+    await inColour(1, async () => {
+      const lead = new Held("ollama:a");
+      const alone = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+      const { app, session, tasks, write } = await watching([], {}, { ...models(), lead, budget: alone });
+      const plain = () => stripVTControlCharacters(app.lastFrame()!).replaceAll(/ *\n */g, " ");
+      write({ lead: "fake:b", fallback: "fake:b", worker: "fake:b" });
+      for (const [entry, was] of [["lead", "ollama:a"], ["fallback", "off"], ["worker", "ollama:w"]]) {
+        await vi.waitFor(() => expect(plain()).toContain(W24(entry!, was!)), WATCHED);
+        expect(app.lastFrame()).toContain(`\u001b[31msettings.json: "${entry}": fake:b has no price`);
+      }
+      expect([session.lead, session.fallback, tasks.worker.id]).toEqual([lead, undefined, "ollama:w"]);
+      for (const line of ["lead is now", "fallback is now", "worker is now"]) expect(plain()).not.toContain(line);
+    });
+    const both = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR, requests: 10 } });
+    const second = await watching([], {}, { ...models(), lead: new Held("ollama:a"), budget: both });
+    second.write({ lead: "fake:b", fallback: "fake:b", worker: "fake:b" });
+    await sees(second.app, `lead is now fake:b ${FROM}`);
+    await sees(second.app, `fallback is now fake:b ${FROM}`);
+    await sees(second.app, `worker is now fake:b ${FROM}`);
+    const ids = [second.session.lead.id, second.session.fallback?.id, second.tasks.worker.id];
+    expect(ids).toEqual(["fake:b", "fake:b", "fake:b"]);
+  });
+
   // Release 6 plan, choice 32 (the outside review of PR #5): a shell command the user allowed could rewrite the file to
   // put the session in project mode, so a live edit of "mode" never changes it; Shift+Tab still does.
   it("keeps the mode as at launch on a live edit of it, says so, and still switches it on Shift+Tab", async () => {
@@ -11816,6 +11848,35 @@ describe("App's sessions", () => {
     await type(app, "go on");
     await until(app, "b answers");
     expect(rowOf(first.session.id)?.lead).toBe("fake:b"); // written into it, as tachi -r writes it
+  });
+
+  // Release 12a plan, step 21 (A18): a saved lead a dollar limit standing alone cannot count is left out as one that
+  // cannot be made is, with W23 in its place; with a request limit as well it leads. The limits are fixtures (A17).
+  it("no price: keeps the window's lead when a resumed session's saved lead has no price under a dollar limit alone, " +
+    "saying W23; with a request limit as well it leads", async () => {
+    const W23 = "fake:a was not made the lead: it has no price, so the cost limit needs a time or request limit as " +
+      "well (/budget time or /budget requests).";
+    const first = await earlier("lead a's session, its price unknown");
+    const lead = new Held("ollama:b");
+    const alone = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+    const models = () => ({ worker: new Held("ollama:w"), newLead: new FakeProvider("a", []) });
+    const refused = await saved([], { ...models(), budget: alone, lead });
+    await type(refused.app, "/resume");
+    await until(refused.app, "lead a's session, its price unknown");
+    await press(refused.app, "\r");
+    await until(refused.app, "Resumed: lead a's session, its price unknown.");
+    expect(bare(refused.app.lastFrame()!)).toContain(bare(W23));
+    expect(refused.session.lead).toBe(lead);
+    expect(rowOf(first.session.id)?.lead).toBe("ollama:b"); // written into it, as for a lead that cannot be made
+    refused.app.unmount();
+    await earlier("lead a's session, with a request limit");
+    const both = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR, requests: 10 } });
+    const allowed = await saved([], { ...models(), budget: both, lead: new Held("ollama:b") });
+    await type(allowed.app, "/resume");
+    await until(allowed.app, "lead a's session, with a request limit");
+    await press(allowed.app, "\r");
+    await until(allowed.app, "lead is now fake:a");
+    expect(allowed.session.lead.id).toBe("fake:a");
   });
 
   // Release 8a plan, Task 7: the error log follows the open session, as cli.tsx attaches it.
@@ -16826,6 +16887,38 @@ describe("App's PreModelSwitch hooks (release 8e plan, step 13)", { timeout: 60_
     expect([runs, session.lead.id]).toEqual([[], "fake:a"]);
   });
 
+  // Release 12a plan, step 21 (A18): a dollar limit standing alone cannot count a model with no price, so /lead and a
+  // pick refuse one with W23, red, before any hook or shortening, the lead staying; with a request limit as well the
+  // switch goes ahead. The limits are fixtures (A17).
+  it("no price: refuses /lead and a pick of a model with no price under a dollar limit alone with W23, before any " +
+    "hook; with a request limit as well it switches", async () => {
+    const W23 = "fake:b was not made the lead: it has no price, so the cost limit needs a time or request limit as " +
+      "well (/budget time or /budget requests).";
+    const runs = switchRuns();
+    const budget = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+    const lead = named("ollama:a");
+    const listed: ModelGroup[] = [{ provider: "ollama", models: ["a"] }, { provider: "fake", models: ["b"] }];
+    const opts = { budget, lead, worker: named("ollama:w"), models: listed, newLead: new FakeProvider("b", []) };
+    await inColour(1, async () => {
+      const { app, session } = await mount([], { ...opts, hooks: [switchHook()] });
+      const plain = () => stripVTControlCharacters(app.lastFrame()!).replaceAll(/ *\n */g, " ");
+      await type(app, "/lead fake:b");
+      await vi.waitFor(() => expect(plain()).toContain(W23), WATCHED);
+      expect(app.lastFrame()).toContain("\u001b[31mfake:b was not made the lead: it has no price");
+      await type(app, "/model");
+      await vi.waitFor(() => expect(plain()).toContain("● ollama:a"), WATCHED);
+      await tick(); // the picker starts reading keys just after it first appears
+      await press(app, "\u001b[B");
+      await press(app, "\r");
+      await vi.waitFor(() => expect(plain().split(W23)).toHaveLength(3), WATCHED);
+      expect([session.lead, runs]).toEqual([lead, []]);
+      budget.set("requests", 10);
+      await type(app, "/lead fake:b");
+      await vi.waitFor(() => expect(plain()).toContain("lead is now fake:b"), WATCHED);
+      expect([session.lead.id, preRuns(runs).length]).toEqual(["fake:b", 1]);
+    });
+  });
+
   it("sends a real hook a /lead switch's fields, matched on the new model's canonical name, then switches, and the next prompt goes to the new lead", async () => {
     const dir = tempDir("tachi-app-switch-");
     const file = path.join(dir, "input.json");
@@ -19988,6 +20081,9 @@ describe("a limit refuses a hook", { timeout: 60_000 }, () => {
     budget.onHit((r) => hits.push(r));
     return hits;
   };
+  // Models with a price (`ollama:` ones), so a switch under a dollar limit alone gets past the dollar-limit check to
+  // its hook (step 21).
+  const priced = () => ({ lead: new Held("ollama:a"), worker: new Held("ollama:w"), newLead: new Held("ollama:b") });
   // A window watching a settings file of `{}` whose reads are handed to it straight, as the ConfigChange tests' launch does.
   async function launched(more: Parameters<typeof mount>[1]) {
     const home = tempDir("tachi-home-");
@@ -20026,12 +20122,12 @@ describe("a limit refuses a hook", { timeout: 60_000 }, () => {
     const budget = new Budget({ limits: { cost: 100 } });
     const hits = watched(budget);
     const got = unhandled();
-    const { app, session } = await mount([], { budget, newLead: new FakeProvider("b", []), hooks: [switchHook()] });
+    const { app, session } = await mount([], { budget, ...priced(), hooks: [switchHook()] });
     budget.settle("unknown");
-    await type(app, "/lead fake:b");
+    await type(app, "/lead ollama:b");
     await waitFor(() => hits.length === 1);
     await tick();
-    expect([hits, session.lead.id, runs, got]).toEqual([["unknown"], "fake:a", [], []]);
+    expect([hits, session.lead.id, runs, got]).toEqual([["unknown"], "ollama:a", [], []]);
     for (const line of ["stopped by a hook", "lead is now", "budget:"]) expect(flat(app)).not.toContain(line);
   });
 
@@ -20040,12 +20136,12 @@ describe("a limit refuses a hook", { timeout: 60_000 }, () => {
     const budget = new Budget({ limits: { cost: 100 } });
     const hits = watched(budget);
     const got = unhandled();
-    const { app, session, hand } = await launched({ budget, newLead: new FakeProvider("b", []), hooks: [switchHook()] });
+    const { app, session, hand } = await launched({ budget, ...priced(), hooks: [switchHook()] });
     budget.settle("unknown");
     hand(JSON.stringify({ lead: "ollama:b" }));
     await waitFor(() => hits.length === 1);
     await tick();
-    expect([hits, session.lead.id, runs, got]).toEqual([["unknown"], "fake:a", [], []]);
+    expect([hits, session.lead.id, runs, got]).toEqual([["unknown"], "ollama:a", [], []]);
     for (const line of ["stopped by a hook", "lead is now", "budget:"]) expect(flat(app)).not.toContain(line);
   });
 

@@ -1,7 +1,7 @@
 import path from "node:path";
 import { resolve } from "../../clilib.js";
 import { BudgetRefusal } from "../../core/budget.js";
-import { settingsHeld, TIME_COUNTS_LIVE } from "../../core/budgetText.js";
+import { settingsHeld, settingStays, TIME_COUNTS_LIVE } from "../../core/budgetText.js";
 import { visible } from "../../core/permissions.js";
 import { errorText, type Provider } from "../../core/types.js";
 import { KEYBINDINGS, type KeysLoaded } from "../../keybindings.js";
@@ -15,6 +15,7 @@ import type { Fns } from "../App.js";
 import { editorCommand } from "../external.js";
 import { start as vimStart } from "../vim.js";
 import { FROM, gray, LIVE, tokens } from "./constants.js";
+import { unpricedWith } from "./queue.js";
 import type { UI } from "./state.js";
 
 // Whether an entry's value is unchanged: a hook's matcher holds a RegExp, which JSON writes as {}, so it is compared by
@@ -171,10 +172,17 @@ export const liveEdits = (ui: UI, fns: Fns) => {
     ui.keysWarned.current = problems;
     ui.setTable(read.table);
   };
+  // A model the file names for `entry` that a dollar limit standing alone could not count (release 12a plan, step 21):
+  // W24, red as the line for one that cannot be made, `was` the one kept. True when it is refused.
+  const priceless = (entry: "lead" | "worker" | "fallback", p: Provider, was: string) => {
+    const unpriced = unpricedWith(ui, p.id);
+    if (unpriced !== undefined) fns.note({ text: settingStays(entry, unpriced, was), color: "error" });
+    return unpriced !== undefined;
+  };
   // One entry's new value, `s` the file's, `now` what applies (above) and `was` the file's before the edit, with its line.
   // A lead or a screen waits for next() (queue.ts). A model the file names that cannot be made is said, as at launch
-  // (cli.tsx), and the one before is kept.
-  const applyEntry = (key: (typeof LIVE)[number], s: Settings, now: ReturnType<typeof resolve>, was: Settings) => {
+  // (cli.tsx), and the one before is kept; so is one a dollar limit standing alone could not count (priceless).
+  const applyEntry = (key:(typeof LIVE)[number], s: Settings, now: ReturnType<typeof resolve>, was: Settings) => {
     const line = (value: string) => fns.note(gray(`${key} is now ${value}${FROM}`));
     const model = (spec: string | undefined) => {
       if (!spec) return undefined; // an empty --fallback or --worker is none at launch too (cli.tsx)
@@ -232,13 +240,15 @@ export const liveEdits = (ui: UI, fns: Fns) => {
       line(now.effort ?? "the model's default");
     } else if (key === "fallback") {
       const p = model(now.fallback);
-      if (p === null) return;
+      if (p === null || (p && priceless("fallback", p, ui.session.fallback?.id ?? "off"))) return;
       ui.session.setFallback(p);
       ui.tasks.setFallback(p); // subagents get the lead's fallback, as at launch (cli.tsx)
       line(p?.id ?? "off");
     } else if (key === "worker") {
       const p = model(now.worker);
-      if (p === null) return;
+      // The worker kept, for W24: the model leading when none is set (below), said as its line says it.
+      const kept = ui.tasks.worker === ui.session.lead ? "the lead's model" : ui.tasks.worker.id;
+      if (p === null || (p && priceless("worker", p, kept))) return;
       ui.tasks.setWorker(() => p ?? ui.session.lead); // without one, a subagent uses the model leading when it starts (cli.tsx)
       line(p?.id ?? "the lead's model");
     } else if (key === "maxTasks") {
@@ -322,6 +332,7 @@ export const liveEdits = (ui: UI, fns: Fns) => {
       fns.note({ text: `${SETTINGS}: "lead": ${errorText(err)}`, color: "error" });
       return false;
     }
+    if (priceless("lead", provider, ui.session.lead.id)) return false; // before any hook, as /lead (queue.ts, leadTo)
     // With PostModelSwitch's fields, worked out as it is made, "command" and the file's value (release 8e plan, step 14),
     // none when the model named leads already (Q31, told by the ids as queue.ts's switched tells it), so nothing fires.
     const set = () => {

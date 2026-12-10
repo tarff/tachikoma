@@ -963,10 +963,16 @@ const skill = skillTool({
     where: box ? "box" : "host",
     timeout: DEFAULT_TIMEOUT,
     // A typed skill's model for its turn (release 10 plan, step 16): the lead now, made as /lead makes one, and the
-    // status line's context number for PreModelSwitch, as /lead sends it (step 16's review).
+    // status line's context number for PreModelSwitch, as /lead sends it (step 16's review); and the dollar-limit check
+    // with the skill's model and everyone taking part now (release 12a plan, step 21; A18): the lead, its fallback, the
+    // worker, the judge, and each running or waiting subagent's model and fallback.
     models: {
       lead: session.lead, lastReply: session.lastReply, make: makeProvider, contextTokens: stats.context,
       effortNow: () => session.effortNow,
+      unpriced: (spec: string) => {
+        const now = [session.lead, session.fallback, tasks.worker, judgeProvider].flatMap((p) => (p ? [p.id] : []));
+        return budget.unpriced([spec, ...now, ...tasks.takingPart()]);
+      },
     },
     // A fork skill's subagent, always waited for with -p (step 17), and the window's question before its model of
     // another provider when the model calls it; none with -p, where nobody can answer.
