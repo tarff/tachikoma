@@ -1,5 +1,5 @@
 import chalk from "chalk";
-import { renderToString } from "ink";
+import { renderToString, Text } from "ink";
 import { render } from "ink-testing-library";
 import type { ReactElement } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -338,6 +338,18 @@ describe("StatusLine's fit", () => {
     expect(frame(info, ["mode"], 100, 1)).toBe(" perm ask");
     expect(frame(info, ["mode"])).toBe(" perm ask");
     expect(frame(info, ["mode", "lead"], 20, 2)!.split("\n")).toEqual([" perm ask", " lead anthropic:claude-opus-5-5"]); // the test terminal's 100 columns
+  });
+
+  // Answers.md item 63: with no part to show, still the rows it is given, each blank, as the App counts them.
+  it("draws a blank row for each row it is given when no part is shown", () => {
+    const under = (rows?: number) => {
+      const app = render(themed(<><StatusLine info={{ ...info, errors: 0 }} segments={["errors"]} columns={100} rows={rows} /><Text>under</Text></>));
+      const shown = app.lastFrame();
+      app.unmount();
+      return shown!.split("\n");
+    };
+    expect(under()).toEqual(["", "under"]);
+    expect(under(2)).toEqual(["", "", "under"]);
   });
 
   it("counts a two-column character as two when it decides where the line breaks", () => {

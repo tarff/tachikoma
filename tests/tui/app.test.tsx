@@ -10060,6 +10060,46 @@ describe("App's live settings", () => {
 
   // Choice 26, the user's: a missing file is skipped, as an empty one is, so an editor that saves by renaming a new
   // file over the old one changes nothing while there is none.
+  // Answers.md item 63: a status line with no part to show still draws the rows the frame counts for it, one, or two while
+  // they are held (the user's "Stay two rows", item 62), each a blank row, so the prompt is where the frame says.
+  describe("an empty status line", () => {
+    // How far from the frame's foot the prompt's row is, and the frame's rows.
+    const drawn = (app: ReturnType<typeof render>) => {
+      const rows = shown(app);
+      return { rows, prompt: rows.length - rows.findIndex((r) => r.startsWith("› a")) };
+    };
+
+    it.each([
+      { screen: "classic", full: false },
+      { screen: "full screen", full: true },
+    ])("draws its one row blank, in $screen", async ({ full }) => {
+      const one = await mount([], { full, rows: 12, segments: ["mode"] });
+      await press(one.app, "a");
+      const { app } = await mount([], { full, rows: 12, segments: ["errors", "cost"] }); // no errors, no spend: no part
+      await press(app, "a");
+      const empty = drawn(app);
+      expect(empty.rows.slice(-2)).toEqual(["? for shortcuts", ""]);
+      expect(empty.rows).toHaveLength(drawn(one.app).rows.length);
+      expect(empty.prompt).toBe(drawn(one.app).prompt);
+    });
+
+    it.each([
+      { screen: "classic", full: false },
+      { screen: "full screen", full: true },
+    ])("draws two blank rows while two are held, in $screen", async ({ full }) => {
+      const { app, write } = await watching([], {}, { full, rows: 12, segments: TWO_ROWS });
+      await press(app, "a");
+      const two = drawn(app);
+      expect(two.rows.slice(-2)).toEqual(TWO_ROWS_SHOWN);
+      write({ status: ["errors", "cost"] }); // at the same width: no part, the two rows held
+      await sees(app, `status is now errors, cost ${FROM}`);
+      const empty = drawn(app);
+      expect(empty.rows.slice(-2)).toEqual(["", ""]);
+      if (full) expect(empty.rows).toHaveLength(two.rows.length); // in classic the frame holds the lines said too
+      expect(empty.prompt).toBe(two.prompt);
+    });
+  });
+
   it("shows the status parts the file names at once, and keeps them while the file is missing and once it is back", async () => {
     const { app, write, remove, where } = await watching([], {});
     write({ status: ["lead"] });

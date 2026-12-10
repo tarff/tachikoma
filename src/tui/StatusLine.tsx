@@ -219,7 +219,8 @@ export function statusLines(info: StatusInfo, segments: Segment[], columns: numb
 // alone cut at the end (Ink measures it in columns). On the terminal's own background, its parts split by a grey ` | `
 // (release 5 design, "The status line's colours"). Given two `rows` while its parts fit on one line, the second is a
 // blank row: the App keeps the row once it was needed, until the width changes (the user's "Stay two rows", release 12a,
-// answers.md item 62).
+// answers.md item 62). With no part to show, its line is a blank row too, so it always draws the rows the App counts
+// (item 63).
 export function StatusLine({ info, segments, columns, rows = 1 }: { info: StatusInfo; segments: Segment[]; columns: number; rows?: number }) {
   const theme = useContext(ThemeContext);
   const { look, palette } = theme;
@@ -228,6 +229,7 @@ export function StatusLine({ info, segments, columns, rows = 1 }: { info: Status
     <>
       {lines.map((shown, l) => (
         <Text key={l} wrap="truncate-end">
+          {shown.length === 0 && " " /* an empty Text takes no row */}
           {shown.map((s, n) => {
             const bar = s === "context" && info.contextWindow ? contextBar(used(info)) : null;
             return (
