@@ -311,7 +311,10 @@ export function App(props: AppProps) {
       // A tool still finishing after Ctrl-C must not ask about a turn the user has stopped, nor a
       // stopped subagent about anything.
       const signal = owner ? owner.signal : ui.abort.current?.signal;
-      if (signal?.aborted || withdrawn?.aborted) return Promise.resolve(false);
+      // The lead's goes at a hard stop too (time or money run out), as the budget's stop of the tasks stops a subagent
+      // and so its questions; a soft block leaves it open (release 12a plan, step 23's review, answers.md item 52).
+      const stop = owner ? undefined : ui.budget?.controller.signal;
+      if (signal?.aborted || stop?.aborted || withdrawn?.aborted) return Promise.resolve(false);
       // The lead's own question comes from its call running now, the last to start: delegate's calls, which ask only
       // through their subagents, start before the rest (session.ts; release 7 plan, choice 66). A skill's command
       // line's belongs to no call (`uncalled`; Codex's fourth final review, the user's choice).
@@ -352,7 +355,7 @@ export function App(props: AppProps) {
       return new Promise((resolve) => {
         let open = true; // answered once: two keys arriving together would otherwise both be logged
         let unasked: (() => void) | undefined; // the controller told it is no longer open (below)
-        // When its owner stops (Esc or Ctrl-C for the lead's turn, /tasks stop, a failure), the
+        // When its owner stops (Esc or Ctrl-C for the lead's turn, /tasks stop, a failure, a hard stop), the
         // question goes from the line, on screen or not, answered as cancelled.
         const cancel = () => q.answer(false, plain ? "cancelled" : "This was cancelled.");
         // A server's page request it withdraws goes the same way, saying nothing here: the forms code says so.
@@ -379,6 +382,7 @@ export function App(props: AppProps) {
             if (!open) return;
             open = false;
             signal?.removeEventListener("abort", cancel);
+            stop?.removeEventListener("abort", cancel);
             withdrawn?.removeEventListener("abort", withdraw);
             const typedAt = ui.questions.current[0] === q && ui.asked.current;
             ui.questions.current = ui.questions.current.filter((x) => x !== q);
@@ -411,6 +415,7 @@ export function App(props: AppProps) {
           },
         };
         signal?.addEventListener("abort", cancel, { once: true });
+        stop?.addEventListener("abort", cancel, { once: true });
         withdrawn?.addEventListener("abort", withdraw, { once: true });
         // A question closes the detail view: y and n answer it, and n is "next match" there (release 5 design, "The detail
         // view"). Closed here, before it is drawn, so its first drawing places the conversation's view (release 5 plan,
