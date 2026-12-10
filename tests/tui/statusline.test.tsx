@@ -3,6 +3,7 @@ import { renderToString } from "ink";
 import { render } from "ink-testing-library";
 import type { ReactElement } from "react";
 import { describe, expect, it, vi } from "vitest";
+import { type BudgetSnapshot, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { describe as describeMessage, lastTurn, screen } from "../../src/tui/describe.js";
 import {
   contextBar,
@@ -32,6 +33,16 @@ const info: StatusInfo = {
   elapsed: 14 * 60_000,
   running: 0,
 };
+
+// The budget controller's snapshot, no limit set unless given (release 12a plan, step 22).
+const snap = (o: Partial<BudgetSnapshot> = {}): BudgetSnapshot => ({
+  time: { used: 0, max: undefined },
+  requests: { used: 0, max: undefined },
+  cost: { used: 0, max: undefined },
+  unknown: 0,
+  blocked: undefined,
+  ...o,
+});
 
 // The dark full look and its colours, as the App's tests get them (theme.ts).
 const on: Look = { light: false, color: true, full: true };
@@ -111,7 +122,10 @@ describe("StatusLine's pieces", () => {
     const shown = SEGMENTS.filter((s): s is LineSegment => s !== "tools");
     for (const mode of ["ask", "project", "auto", "never"] as const)
       for (const context of [100_000, 750_000, 900_000]) {
-        const i = { ...info, mode, context, contextWindow: 1_000_000, errors: 1, running: 1, memory: "off" as const, index: { done: 1, total: 2 } };
+        const i = {
+          ...info, mode, context, contextWindow: 1_000_000, errors: 1, running: 1, memory: "off" as const, index: { done: 1, total: 2 },
+          budget: snap({ requests: { used: 40, max: 50 } }),
+        };
         for (const s of shown) for (const p of pieces(s, i, none, off)) expect(p.color).toBeUndefined();
         const line = coloured(i, shown, { look: off, palette: none });
         expect(line).toContain("█");
@@ -169,8 +183,11 @@ describe("StatusLine's pieces", () => {
   it("are each drawn in their own colour, every piece of every part", () => {
     const shown = SEGMENTS.filter((s): s is LineSegment => s !== "tools");
     for (const i of [
-      { ...info, running: 1, memory: "setting up", index: { done: 3_120, total: 11_764, secondsLeft: 2_400 } },
-      { ...info, contextWindow: null, errors: 1, mode: "never", branch: null, running: 1, memory: "off", index: { done: 0, total: 9 } },
+      { ...info, running: 1, memory: "setting up", index: { done: 3_120, total: 11_764, secondsLeft: 2_400 }, budget: snap({ requests: { used: 40, max: 50 } }) },
+      {
+        ...info, contextWindow: null, errors: 1, mode: "never", branch: null, running: 1, memory: "off", index: { done: 0, total: 9 },
+        budget: snap({ requests: { used: 1, max: 50 } }),
+      },
     ] satisfies StatusInfo[]) {
       const line = coloured(i, shown);
       for (const s of shown)
@@ -306,7 +323,8 @@ describe("StatusLine's fit", () => {
 describe("StatusLine", () => {
   it("shows every part by default", () => {
     expect(SEGMENTS).toEqual([
-      "lead", "context", "tokens", "cost", "mode", "errors", "memory", "index", "project", "time", "tasks", "tools",
+      "lead", "context", "tokens", "cost", "requests", "mode", "errors", "memory", "index", "project", "time", "tasks",
+      "tools",
     ]);
     // In two parts: all of them are wider than the test terminal's 100 columns.
     const shown = frame(info, SEGMENTS.slice(0, 4));
@@ -415,6 +433,71 @@ describe("StatusLine", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+// Release 12a plan, step 22: with a limit set, its part says what is used of it (W41 to W43, the user's approval of
+// 2026-12-09, answers.md item 14), from the controller's snapshot; the warning colour from 80% used and the error
+// colour once it has run out, worked from the real figures (A13), today's colour otherwise; with no limit, every part
+// as today.
+describe("StatusLine's limits", () => {
+  const D = UNITS_PER_DOLLAR;
+  const cost = (used: number, max = 2 * D, unknown = 0) => ({ ...info, budget: snap({ cost: { used, max }, unknown }) });
+  const time = (used: number, max = 3_600_000) => ({ ...info, budget: snap({ time: { used, max } }) });
+  const requests = (used: number, max = 50) => ({ ...info, budget: snap({ requests: { used, max } }) });
+
+  it("says the cost of the dollar limit from the controller's figures, with a + for a charge not reported (W41)", () => {
+    expect(pieces("cost", cost(0.1 * D), dark, on)).toEqual([{ text: "$0.10 of $2.00", color: dark.success }]);
+    expect(formatSegment("cost", cost(0.42 * D, 2 * D, 1))).toBe("$0.42+ of $2.00");
+    expect(formatSegment("cost", { ...cost(0), lead: "chatgpt:gpt-6.1-sol" })).toBe("ChatGPT plan + $0.00 of $2.00");
+  });
+
+  it("shows the cost part with a dollar limit even at $0.00", () => {
+    expect(frame({ ...cost(0), cost: 0 }, ["cost", "mode"])).toBe(" $0.00 of $2.00 | perm ask");
+  });
+
+  it("says the time of the time limit, counted as the limit counts (W42)", () => {
+    expect(pieces("time", time(14 * 60_000 + 59_000), dark, on)).toEqual([{ text: "⏱ 14m of 1h", dim: true }]);
+    expect(formatSegment("time", time(45_000, 90_000))).toBe("⏱ 45s of 1m30s");
+    expect(formatSegment("time", time(400, 90_000))).toBe("⏱ <1s of 1m30s");
+  });
+
+  it("says the requests of the request limit, with no colour of its own (W43)", () => {
+    expect(pieces("requests", requests(12), dark, on)).toEqual([{ text: "12 of 50 requests" }]);
+    expect(frame(requests(12), ["cost", "requests", "mode"])).toBe(" $0.42 | 12 of 50 requests | perm ask");
+  });
+
+  it("leaves the requests part out with no request limit", () => {
+    expect(frame({ ...info, budget: snap({ cost: { used: 0, max: D }, time: { used: 0, max: 60_000 } }) }, ["requests", "mode"])).toBe(" perm ask");
+    expect(frame(info, ["requests", "mode"])).toBe(" perm ask");
+  });
+
+  it("draws the whole line as today with no limit set", () => {
+    for (const i of [info, { ...info, cost: 0, input: 0, output: 0, errors: 0 }, { ...info, costUnknown: true, running: 1 }]) {
+      const today = { ...i, budget: snap({ time: { used: 5 * 60_000, max: undefined }, requests: { used: 3, max: undefined }, cost: { used: D, max: undefined }, unknown: 2 }) };
+      expect(frame(today, SEGMENTS)).toBe(frame(i, SEGMENTS));
+      expect(coloured(today, SEGMENTS)).toBe(coloured(i, SEGMENTS));
+    }
+  });
+
+  // A13: the 80% and the limit from the real figures, so a figure that rounds to the limit on screen is not yet red.
+  it.each([
+    ["cost", "$1.60 of $2.00", "today", cost(1.6 * D - 1)],
+    ["cost", "$1.60 of $2.00", "warning", cost(1.6 * D)],
+    ["cost", "$2.00 of $2.00", "warning", cost(2 * D - 1)],
+    ["cost", "$2.00 of $2.00", "error", cost(2 * D)],
+    ["time", "⏱ 47m of 1h", "today", time(2_880_000 - 1)],
+    ["time", "⏱ 48m of 1h", "warning", time(2_880_000)],
+    ["time", "⏱ 59m of 1h", "warning", time(3_600_000 - 1)],
+    ["time", "⏱ 1h of 1h", "error", time(3_600_000)],
+    ["requests", "39 of 50 requests", "today", requests(39)],
+    ["requests", "40 of 50 requests", "warning", requests(40)],
+    ["requests", "49 of 50 requests", "warning", requests(49)],
+    ["requests", "50 of 50 requests", "error", requests(50)],
+  ] as const)("colours the %s part at %s: %s", (s, text, colour, i) => {
+    const today = { cost: { text, color: dark.success }, time: { text, dim: true }, requests: { text } }[s];
+    expect(pieces(s, i, dark, on)).toEqual([colour === "today" ? today : { text, color: dark[colour] }]);
+    if (colour !== "today") expect(coloured(i, [s])).toContain(`${code(dark[colour]!)}${text}`);
   });
 });
 

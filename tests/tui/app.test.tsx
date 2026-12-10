@@ -20550,3 +20550,226 @@ describe("budget in the window", () => {
     await waitFor(() => close.mock.calls.length === 1);
   });
 });
+
+// Release 12a plan, step 22: the status line's limit parts redraw on their own. The window redraws when the
+// controller's change listener fires (a limit run out while idle), and ticks once a second while a time limit shown to
+// the second is set and its clock runs (answers.md item 50), whether or not a turn or task runs.
+describe("status line limit", () => {
+  // The budget's timer on the faked setInterval, as tick() needs the real setTimeout.
+  const onInterval = {
+    setTimer: (fn: () => void, ms: number) => {
+      const t = setInterval(() => {
+        clearInterval(t);
+        fn();
+      }, ms);
+      return t;
+    },
+    clearTimer: (t: unknown) => clearInterval(t as ReturnType<typeof setInterval>),
+  };
+
+  it("status line limit: a wall-clock limit running out while nothing runs turns the time part red without a key press", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    try {
+      await inColour(1, async () => {
+        // 1m30s of a 2m limit used at the start, so it runs out 30 s on, before the window's minute tick.
+        const budget = new Budget({ counts: "wall", start: Date.now() - 90_000, limits: { time: 120_000 }, ...onInterval });
+        const { app } = await mount([], { budget, segments: ["time"] });
+        expect(app.lastFrame()).toContain("⏱ 1m of 2m");
+        expect(app.lastFrame()).not.toContain("\u001b[31m⏱");
+        vi.advanceTimersByTime(30_000);
+        await tick();
+        expect(app.lastFrame()).toContain("\u001b[31m⏱ 2m of 2m");
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("status line limit: a limit in seconds counts each second while idle with wall-clock counting", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    try {
+      const budget = new Budget({ counts: "wall", limits: { time: 90_000 }, ...onInterval });
+      const { app } = await mount([], { budget, segments: ["time"] });
+      expect(app.lastFrame()).toContain("⏱ <1s of 1m30s");
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 1s of 1m30s");
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 2s of 1m30s");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("status line limit: working time shown advances each second while only a hook outside a turn runs", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    try {
+      // A ConfigChange hook deciding a save of the settings file: no turn, no working line, nothing in the panel (a
+      // switch's hook would not do, as /lead runs it under the working line, which redraws on its own).
+      let done: (() => void) | undefined;
+      configRuns(() => new Promise<Ran>((resolve) => (done = () => resolve(ran()))));
+      const budget = new Budget({ limits: { time: 90_000 }, ...onInterval });
+      const home = tempDir("tachi-home-");
+      mkdirSync(settingsDir(home), { recursive: true });
+      writeFileSync(path.join(settingsDir(home), "settings.json"), "{}");
+      const loaded = readSettings("{}");
+      if ("problem" in loaded) throw new Error(loaded.problem);
+      const { app } = await mount([], { budget, segments: ["time"], home, live: { loaded, given: {} }, hooks: [configHook()] });
+      expect(app.lastFrame()).toContain("⏱ <1s of 1m30s");
+      // Idle, the working-time clock stands, so the window does not tick each second; while the hook runs, the clock's
+      // timer and the window's tick are armed, and both go once it ends.
+      const idle = vi.getTimerCount();
+      const w = watchers.get(home)!;
+      w.begin?.();
+      w.on(readSettings('{ "scrollSpeed": 3 }'));
+      await waitFor(() => done !== undefined);
+      await tick(); // the redraw the clock's start asked for
+      expect(vi.getTimerCount()).toBe(idle + 2);
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 1s of 1m30s");
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 2s of 1m30s");
+      done!();
+      await until(app, "scrollSpeed is now 3");
+      expect(vi.getTimerCount()).toBe(idle);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// Release 12a plan, step 23: a question open for the user is waiting, not working (A14). The window tells the controller
+// when each question opens and closes, the lead's when it has no owner and a subagent's by its owner's id. Ctrl-C is as
+// it was: it stops the turn and leaves the background work running.
+describe("waiting for the user, and Ctrl-C", () => {
+  // A controller on a clock the test moves, with no limit, so nothing fires.
+  function clocked(counts: "working" | "wall" = "working") {
+    let at = 0;
+    const budget = new Budget({ counts, start: 0, now: () => at });
+    return { budget, used: () => budget.snapshot().time.used, move: (ms: number) => void (at += ms) };
+  }
+  // A file outside the project, which a subagent's read asks about.
+  const outside = path.join(tmpdir(), "tachi-elsewhere.txt");
+  const waited = (id: string, task: string) => callTool(id, "delegate", { description: task, task });
+
+  it("working time: stands while the lead's permission question is open and nothing else runs, and runs while a " +
+    "background command runs under the same question", async () => {
+    const c = clocked();
+    const { app, tasks } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")], { budget: c.budget });
+    await type(app, "make a file");
+    await until(app, "Allow write");
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at);
+    tasks.adopt(standInRun(new Promise<ExecResult>(() => {})), { command: "npm run dev" });
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    await press(app, "y");
+    await until(app, "written");
+  });
+
+  it("working time: stands while a waited subagent's question is open and nothing else runs, and runs while a second " +
+    "waited subagent works", async () => {
+    const c = clocked();
+    const worker = new Held("fake:w");
+    const { app } = await mount([waited("c1", "a"), reply("done")], { budget: c.budget, worker });
+    await type(app, "go");
+    await waitFor(() => worker.asked.length === 1);
+    worker.answer(callTool("w1", "read_file", { path: outside }));
+    await until(app, "Allow t1 (a) to read");
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at);
+    const d = clocked();
+    const second = new Held("fake:w");
+    const two = await mount([{ parts: [...waited("c1", "a").parts, ...waited("c2", "b").parts], usage }, reply("done")], {
+      budget: d.budget, worker: second,
+    });
+    await type(two.app, "go");
+    await waitFor(() => second.asked.length === 2);
+    second.answer(callTool("w1", "read_file", { path: outside })); // the other's request still out
+    await until(two.app, ") to read");
+    const from = d.used();
+    d.move(100);
+    expect(d.used()).toBe(from + 100);
+  });
+
+  it("working time: a question closed by Ctrl-C and one dropped by a stop both count as closed", async () => {
+    const c = clocked();
+    // The controller's own question reports, each counted while it is open.
+    const open: (string | undefined)[] = [];
+    const question = c.budget.question.bind(c.budget);
+    c.budget.question = (id) => {
+      const end = question(id);
+      open.push(id);
+      return () => {
+        open.splice(open.indexOf(id), 1);
+        end();
+      };
+    };
+    const lead = new Held("fake:a");
+    const worker = new Held("fake:w");
+    const { app, tasks } = await mount([], { budget: c.budget, lead, worker });
+    await type(app, "make a file");
+    await waitFor(() => lead.asked.length === 1);
+    lead.answer(callTool("c1", "write_file", { path: "a.txt", content: "x" }));
+    await until(app, "Allow write");
+    expect(open).toEqual([undefined]);
+    await press(app, "\u0003");
+    await waitFor(() => open.length === 0);
+    // The lead's next turn counts again: no question of its own is left open.
+    await type(app, "again");
+    await waitFor(() => lead.asked.length === 2);
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    tasks.start("find x", { description: "find x", background: true });
+    await waitFor(() => worker.asked.length === 1);
+    worker.answer(callTool("w1", "read_file", { path: outside }));
+    await until(app, "Allow t1 (find x) to read");
+    expect(open).toEqual(["t1"]);
+    tasks.stop("t1");
+    await waitFor(() => open.length === 0);
+  });
+
+  it("working time: with wall-clock counting, time runs while the lead's or a waited subagent's question is open", async () => {
+    const c = clocked("wall");
+    const { app } = await mount([callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("written")], { budget: c.budget });
+    await type(app, "make a file");
+    await until(app, "Allow write");
+    const at = c.used();
+    c.move(100);
+    expect(c.used()).toBe(at + 100);
+    const d = clocked("wall");
+    const worker = new Held("fake:w");
+    const second = await mount([waited("c1", "a"), reply("done")], { budget: d.budget, worker });
+    await type(second.app, "go");
+    await waitFor(() => worker.asked.length === 1);
+    worker.answer(callTool("w1", "read_file", { path: outside }));
+    await until(second.app, "Allow t1 (a) to read");
+    const from = d.used();
+    d.move(100);
+    expect(d.used()).toBe(from + 100);
+  });
+
+  it("Ctrl-C: during a turn with a background command and a background subagent running stops the turn and leaves both " +
+    "running, with a controller present", async () => {
+    const budget = new Budget();
+    const lead = new Held("fake:a");
+    const worker = new Held("fake:w");
+    const { app, tasks } = await mount([], { budget, lead, worker });
+    tasks.adopt(standInRun(new Promise<ExecResult>(() => {})), { command: "npm run dev" });
+    tasks.start("find x", { description: "find x", background: true });
+    await waitFor(() => worker.asked.length === 1);
+    await type(app, "go");
+    await waitFor(() => lead.asked.length === 1);
+    await until(app, "Esc to stop");
+    await press(app, "\u0003");
+    await gone(app, "Esc to stop");
+    expect(tasks.all.map((t) => [t.id, t.state])).toEqual([["t1", "running"], ["t2", "running"]]);
+    expect(budget.signal.aborted).toBe(false);
+  });
+});

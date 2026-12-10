@@ -1,16 +1,19 @@
 import { Text } from "ink";
 import { useContext } from "react";
 import stringWidth from "string-width";
+import type { BudgetSnapshot } from "../core/budget.js";
+import { costPart, requestsPart, timePart } from "../core/budgetText.js";
 import { type Mode, visible } from "../core/permissions.js";
 import { SEARCH_WORDS } from "../search/words.js";
 import { type Colour, type Look, type Palette, ThemeContext } from "./theme.js";
 
 // The status line's parts, and `tools`, the line under it (release 3 design, "On screen"); `tasks`,
 // how many subagents run (release 4 design, "On screen"); `memory`, long-term memory's marker (8d plan, Q14);
-// `index`, search's progress while it encodes pieces (release 11 plan, step 18).
+// `index`, search's progress while it encodes pieces (release 11 plan, step 18); `requests`, the request limit's
+// (release 12a plan, step 22).
 export type Segment =
-  | "lead" | "context" | "tokens" | "cost" | "mode" | "errors" | "memory" | "index" | "project" | "time" | "tasks"
-  | "tools";
+  | "lead" | "context" | "tokens" | "cost" | "requests" | "mode" | "errors" | "memory" | "index" | "project" | "time"
+  | "tasks" | "tools";
 export type LineSegment = Exclude<Segment, "tools">;
 
 export interface StatusInfo {
@@ -33,6 +36,9 @@ export interface StatusInfo {
   // Search's progress while a build or refresh encodes pieces (release 11 plan, 2b item 18): the pieces done and in
   // all, and the seconds left once one piece has been encoded in this run; none at any other time.
   index?: { done: number; total: number; secondsLeft?: number };
+  // The budget controller's snapshot (release 12a plan, step 22): a part whose limit is set says what is used of it;
+  // with no limit set, every part is as without it.
+  budget?: BudgetSnapshot;
 }
 
 // The unit is picked after rounding, so 999,999 shows as 1.0M, not 1000.0k.
@@ -79,6 +85,15 @@ export interface Piece {
   dim?: boolean;
 }
 
+// A limit's part (release 12a plan, step 22): the palette's warning colour from 80% used and its error colour once the
+// limit has run out, worked from the real figures, never a rounded one (the plan's A13); `today`, its own, otherwise.
+function limitColour(limit: { used: number; max: number | undefined }, p: Palette, today?: Colour): Pick<Piece, "color" | "dim"> {
+  const max = limit.max!;
+  if (limit.used >= max) return { color: p.error };
+  if (limit.used * 5 >= max * 4) return { color: p.warning };
+  return today ? { color: today } : {};
+}
+
 // The mode by risk, as claude-hud has no such part (release 5 design, "The status line's colours"). Auto takes magenta,
 // which no other mode uses, so it stands apart (release 7 plan, Task 7). These and the context bar's keep their own colours,
 // as they mean risk and fullness, but only with colour (look.color): chalk does not read NO_COLOR, so a name handed to
@@ -103,7 +118,11 @@ export function pieces(s: LineSegment, i: StatusInfo, p: Palette, look: Look): P
     case "tokens":
       return [{ text: `${k(i.input)} ` }, { text: "in", color: p.muted }, { text: ` / ${k(i.output)} ` }, { text: "out", color: p.muted }];
     case "cost":
+      // With a dollar limit, the controller's confirmed dollars and unknown count (W41).
+      if (i.budget?.cost.max !== undefined) return [{ text: costPart(i.lead, i.budget), ...limitColour(i.budget.cost, p, p.success) }];
       return [{ text: costText(i.lead, i.cost, i.costUnknown), color: p.success }];
+    case "requests": // shown only with a request limit (zero, below); no colour of its own below 80% (W43)
+      return [{ text: requestsPart(i.budget!), ...limitColour(i.budget!.requests, p) }];
     case "mode":
       return [{ text: "perm", color: p.muted }, { text: " " }, { text: i.mode, color: look.color ? MODE_COLOR[i.mode] : undefined }];
     case "errors": // shown only once there is one (zero, below)
@@ -122,17 +141,27 @@ export function pieces(s: LineSegment, i: StatusInfo, p: Palette, look: Look): P
       if (i.branch === null) return [folder];
       return [folder, { text: " " }, { text: "git:(", color: p.muted }, { text: visible(i.branch), color: p.accent }, { text: ")", color: p.muted }];
     }
-    case "time":
+    case "time": {
+      // With a time limit, its time, counted as the limit counts (W42); grey below 80%, as without one.
+      const t = i.budget?.time;
+      if (t?.max !== undefined) {
+        const c = limitColour(t, p);
+        return [{ text: timePart(i.budget!), ...(c.color ? c : { dim: true }) }];
+      }
       return [{ text: `⏱ ${duration(i.elapsed)}`, dim: true }];
+    }
     case "tasks":
       return [{ text: `${i.running} running`, color: p.warning }];
   }
 }
 
 // A part with nothing to say yet (TUI design pass, Task 10): no errors, no tokens either way, a cost of 0 that is known.
-// The ChatGPT plan's cost part still says the plan is in use (costText). `tasks` shows only while a subagent runs,
-// `memory` only with a marker, `index` only while pieces are encoded.
+// The ChatGPT plan's cost part still says the plan is in use (costText), and a dollar limit's says $0.00 of it (release
+// 12a plan, step 22). `tasks` shows only while a subagent runs, `memory` only with a marker, `index` only while
+// pieces are encoded, `requests` only with a request limit.
 function zero(s: LineSegment, i: StatusInfo): boolean {
+  if (s === "requests") return i.budget?.requests.max === undefined;
+  if (s === "cost" && i.budget?.cost.max !== undefined) return false;
   if (s === "tasks") return i.running === 0;
   if (s === "memory") return i.memory === undefined;
   if (s === "index") return i.index === undefined;

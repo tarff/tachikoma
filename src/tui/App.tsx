@@ -351,6 +351,7 @@ export function App(props: AppProps) {
       }
       return new Promise((resolve) => {
         let open = true; // answered once: two keys arriving together would otherwise both be logged
+        let unasked: (() => void) | undefined; // the controller told it is no longer open (below)
         // When its owner stops (Esc or Ctrl-C for the lead's turn, /tasks stop, a failure), the
         // question goes from the line, on screen or not, answered as cancelled.
         const cancel = () => q.answer(false, plain ? "cancelled" : "This was cancelled.");
@@ -381,6 +382,7 @@ export function App(props: AppProps) {
             withdrawn?.removeEventListener("abort", withdraw);
             const typedAt = ui.questions.current[0] === q && ui.asked.current;
             ui.questions.current = ui.questions.current.filter((x) => x !== q);
+            unasked?.();
             // As at the opening (below): a chord half typed at the question on screen, which one cancelled can leave,
             // never runs on into the next question's keys nor the live ones (choice 32 and its code review). A chord
             // waiting was typed there exactly when it is the first in the line and the last key was read at a
@@ -418,6 +420,10 @@ export function App(props: AppProps) {
         // question's keys, the launch's (release 6 plan, choices 30 and 32; found at the combined review).
         if (!ui.questions.current.length) latest.current.dropChord();
         ui.questions.current.push(q);
+        // Open for the user, it is waiting, not working (release 12a plan, step 23; A14): the lead's with no owner, a
+        // subagent's by its owner's id. Every way it leaves the line, an answer, a cancel or a withdrawal, ends in
+        // `answer`, which tells the controller it closed.
+        unasked = ui.budget?.controller.question(owner?.id);
         ui.rerender((n) => n + 1);
         // Printed out, the view comes back at once, as on q, and the question shows (release 5 plan, Task 13).
         void latest.current.comeBack();
@@ -573,6 +579,9 @@ export function App(props: AppProps) {
       latest.current.endRun();
       latest.current.say({ text: visible(stopFault(errorText(e)), { tabs: true }), color: "error", block: true });
     });
+    // The controller's changes redraw the status line's limit parts (release 12a plan, step 22): a limit run out while
+    // nothing runs, a limit set or removed, its clock starting or stopping (answers.md item 50).
+    const unChange = ui.budget?.controller.onChange(() => ui.rerender((n) => n + 1));
     // A server's forms (release 8c plan, Task 12; choice 29): each field asked in the prompt's place, as the detail view
     // closes and a printed-out view comes back for a question; a stop of the form's signal takes it away. A visit request
     // is the window's own yes or no. The form open, its server's and its kind, is kept for Notification's wait, and its
@@ -686,6 +695,7 @@ export function App(props: AppProps) {
       ui.bus.off("offer", onOffer);
       ui.bus.off("limit", onLimit);
       unFault?.();
+      unChange?.();
       unbindForms?.();
       // However the screen closes, /exit or Ctrl-C or Ctrl-D twice, no subagent goes on spending; nor does a turn, which
       // Ink ending on a drawing error would leave with nothing on screen. Commands stop unrecorded, so a resume reports
@@ -701,12 +711,17 @@ export function App(props: AppProps) {
   }, []);
 
   // The working line's spinner and time, while something runs; the panel's times, once a second, while
-  // only subagents or commands do.
+  // only subagents or commands do; and the status line's time limit, once a second, while it is shown to the second and
+  // its clock runs, whatever runs (release 12a plan, step 22; answers.md item 50: the controller says when its clock
+  // starts or stops). At minute precision the minute's redraw serves.
+  const budget = ui.budget?.controller;
+  const timeMax = budget?.snapshot().time.max;
+  const seconds = budget !== undefined && budget.clockRunning && timeMax !== undefined && timeMax % 60_000 !== 0;
   useEffect(() => {
-    if (!ui.busy && !ui.running) return;
+    if (!ui.busy && !ui.running && !seconds) return;
     const spin = setInterval(() => ui.setNow(Date.now()), ui.busy ? SPIN_MS : 1000);
     return () => clearInterval(spin);
-  }, [ui.busy, ui.running]);
+  }, [ui.busy, ui.running, seconds]);
   useInput(fns.onInput);
 
   // A pasted block goes in whole, its line breaks as new lines: it is never sent by them; one of only paths to picture
@@ -1237,6 +1252,7 @@ export function App(props: AppProps) {
           running: ui.tasks.running,
           ...memoryMarker(ui.memory?.service.state),
           ...indexProgress(ui.searchService?.state),
+          ...(ui.budget && { budget: ui.budget.controller.snapshot() }),
         }}
       />
       {tooled && <ToolLine calls={ui.calls.current} names={ui.run.options.names} />}

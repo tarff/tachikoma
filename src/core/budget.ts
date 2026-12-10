@@ -179,6 +179,12 @@ export class Budget {
     return this.#begin(() => this.#waits++, () => this.#waits--);
   }
 
+  // Whether the time clock runs now: wall-clock time always does, working time while something works (A14). The
+  // change listeners are told when it starts or stops (the window's once-a-second tick; step 22, answers.md item 50).
+  get clockRunning(): boolean {
+    return this.counts === "wall" || this.#since !== undefined;
+  }
+
   // Aborts at a hard stop (time or money run out); a fresh one replaces it once no hard stop is in force.
   get signal(): AbortSignal {
     return this.#stop.signal;
@@ -343,8 +349,9 @@ export class Budget {
     return this.#turns > 0 || this.#works > 0 || this.#subagents.size > 0;
   }
 
-  // After a change to what is working: starts or stops the working-time clock to match, and re-arms the timer when
-  // it did. A clock that throws lets its error out of the call, after the change is recorded.
+  // After a change to what is working: starts or stops the working-time clock to match, and re-arms the timer and
+  // tells the change listeners when it did. A clock that throws lets its error out of the call, after the change is
+  // recorded.
   #moved(): void {
     if (this.counts === "wall") return;
     const run = this.#working();
@@ -356,6 +363,7 @@ export class Budget {
       this.#since = undefined;
     }
     this.#arm();
+    this.#changed();
   }
 
   // Arms the timer for the moment the time limit would run out while the clock runs, and none while it does not. A

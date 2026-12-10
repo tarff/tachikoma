@@ -875,6 +875,32 @@ describe("Budget: time", () => {
     expect(hits).toEqual(["time"]);
   });
 
+  // Step 22 (answers.md item 50): the window ticks once a second only while the clock runs, so the controller says
+  // when the working-time clock starts or stops, and whether it runs; wall-clock time always runs.
+  it("tells the change listener when the working-time clock starts or stops, and says whether it runs", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    let told = 0;
+    b.onChange(() => told++);
+    expect(b.clockRunning).toBe(false);
+    const endTurn = b.turn();
+    expect([told, b.clockRunning]).toEqual([1, true]);
+    const endCommand = b.work(); // already running: nothing to tell
+    expect([told, b.clockRunning]).toEqual([1, true]);
+    endTurn();
+    expect([told, b.clockRunning]).toEqual([1, true]);
+    endCommand();
+    expect([told, b.clockRunning]).toEqual([2, false]);
+    const endQuestion = b.question(); // no turn: the clock stays stopped
+    endQuestion();
+    expect([told, b.clockRunning]).toEqual([2, false]);
+    const wall = new Budget({ counts: "wall", ...clock(t) });
+    wall.onChange(() => told++);
+    expect(wall.clockRunning).toBe(true);
+    wall.work()();
+    expect([told, wall.clockRunning]).toEqual([2, true]);
+  });
+
   // Step 13's review (answers.md item 32): wall-clock time runs from launch (the design), so the launch hands the
   // controller its start; working time does not use it.
   it("counts wall-clock time from the launch's start when given one, and arms for what is left", () => {
