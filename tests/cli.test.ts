@@ -3741,10 +3741,12 @@ if (!helper && !rest.includes("mempalace.mcp_server")) {
       }, 1_000);
     }, 50);
     onTestFinished(() => clearInterval(poll));
+    // The typed prompt, not the newest user entry: with a limit set, the model's limits after tool results come as a
+    // user entry of their own (release 12a plan, step 25), so the results are counted after the prompt.
     const reply = (asked: { messages: { role: string; content: unknown }[] }, res: http.ServerResponse) => {
-      const at = asked.messages.findLastIndex((m) => m.role === "user");
+      const at = asked.messages.findLastIndex((m) => m.role === "user" && JSON.stringify(m.content ?? "").includes("FUMBLE"));
       const results = asked.messages.slice(at + 1).filter((m) => m.role === "tool").length;
-      const fumble = JSON.stringify(asked.messages[at]?.content ?? "").includes("FUMBLE");
+      const fumble = at >= 0;
       if (fumble && results === 0) answer(res, call("c1", "missing.txt"));
       else if (fumble && results === 1) answer(res, call("c2", "notes.txt"));
       else answer(res, { content: "done" });
