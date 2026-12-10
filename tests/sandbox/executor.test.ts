@@ -664,7 +664,9 @@ describe("DockerExecutor with a stand-in Docker", () => {
     const box = await DockerExecutor.start(OPTS, docker.run);
     const budget = new Budget({ limits: { cost: 100 } });
     const running = box.start("npm run dev", "/work");
-    budget.addStopper(() => running.stop()); // as the launch's stopper reaches it, through Tasks' budgetStop
+    // The stopper calls the run's stop itself, not through Tasks; Tasks' budgetStop making that call is tested in
+    // tests/core/tasks.test.ts (step 17).
+    budget.addStopper(() => running.stop());
     await started(fake);
     budget.settle({ units: 100 });
     expect(await running.done).toEqual({ code: null, signal: "SIGKILL", stdout: "", stderr: "" });

@@ -3090,13 +3090,15 @@ describe("dropOnExit", () => {
 describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000 }, () => {
   // `change`: the lead's stand-in writes a file into the copy's work/ before it answers, as the box would.
   // `more`: the run's own variables besides, such as a pretend home folder's. `flags`: the run's own flags besides.
-  // `hold`: the lead's stand-in never answers, after any change, so a time limit runs out while it waits.
+  // `later`: the run's clock moves on two hours once the lead's stand-in has made its change, before it answers (a
+  // module given to the run with --import, as step 19's quiet-stop test has it), so the reply's charge is the first ask
+  // to read the clock then, however fast the machine.
   async function copyRun(
     standin: "ok" | "start-fails" | "stuck" | "sites-leak",
     change = false,
     more: Record<string, string> = {},
     flags: string[] = [],
-    hold = false,
+    later = false,
   ) {
     const top = realpathSync.native(tempDir("tachi-cli-e2e-"));
     const proj = path.join(top, "proj");
@@ -3118,7 +3120,7 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
       req.on("end", () => {
         sent.push(JSON.parse(asked));
         if (change) for (const session of readdirSync(path.join(data, "copies"))) writeFileSync(path.join(data, "copies", session, "work", "new.txt"), "made-up\n");
-        if (hold) return;
+        if (later) writeFileSync(path.join(top, "later"), "");
         const message = { role: "assistant", content: "done" };
         const body = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [{ index: 0, finish_reason: "stop", message }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } };
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -3136,6 +3138,12 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     const copyFlags = ["--lead", "openai:lead", "--sandbox", "copy", "--no-memory", ...flags];
     const { argv, options } = launch([...copyFlags, "-p", "hi", env]);
     argv.splice(0, 0, "--import", pathToFileURL(path.resolve("tests/standin/register.mjs")).href); // before the program
+    if (later) {
+      const moved = JSON.stringify(path.join(top, "later"));
+      const clock = `import { existsSync } from "node:fs"; const real = Date.now; let on = false; ` +
+        `Date.now = () => real() + ((on ||= existsSync(${moved})) ? 7200000 : 0);`;
+      argv.splice(0, 0, "--import", `data:text/javascript,${encodeURIComponent(clock)}`);
+    }
     const child = spawn(process.execPath, argv, options);
     stopAtEnd(child);
     let stdout = "";
@@ -3191,17 +3199,17 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     expect(readdirSync(r.proj)).toEqual(["notes.txt"]);
   });
 
-  // Release 12a plan, step 24: a limit's stop keeps the copy. In never mode, the time limit runs out while the lead's
-  // stand-in holds its reply, after it changed a file in the copy: the run exits 3, names the copy kept for review
-  // (before the totals, which come last), and the changed file is still in the copy. 1s is the smallest --max-time
-  // (parseTime).
+  // Release 12a plan, step 24: a limit's stop keeps the copy. In never mode, the lead's stand-in changes a file in the
+  // copy, then the run's clock moves on two hours (`later`), so the reply's charge runs the hour's time limit out: the
+  // run exits 3, names the copy kept for review (before the totals, which come last), and the changed file is still in
+  // the copy. The used time is shown to the minute, so it reads 2h while the run's own working time is under a minute.
   it("with -p in never mode, at a limit's stop exits 3, names the copy kept for review and keeps the file changed in " +
     "it", async () => {
-    const r = await copyRun("ok", true, {}, ["--mode", "never", "--max-time", "1s"], true);
+    const r = await copyRun("ok", true, {}, ["--mode", "never", "--max-time", "1h"], true);
     expect(r.code).toBe(3);
     const lines = r.stderr.trimEnd().split("\n");
     const [session] = readdirSync(r.copies);
-    expect(lines).toContain("The time limit ran out: 1s of 1s (working time).");
+    expect(lines).toContain("The time limit ran out: 2h of 1h (working time).");
     expect(lines).toContain(`Changes kept for review: tachi review ${session}`);
     expect(readFileSync(path.join(r.copies, session!, "work", "new.txt"), "utf8")).toBe("made-up\n");
   });
