@@ -3178,7 +3178,7 @@ subagent still runs in the foreground; after the answer, `-p` waits only for bac
   hooks still running are waited for then too, each until it ends by itself or reaches its
   `timeout` (600 s by default, 30 s at UserPromptSubmit, PreModelSwitch and PostModelSwitch);
   Ctrl-C ends that wait and stops them, and the run exits 130. A run that ends any other way still
-  stops its `async` hooks at once.
+  stops its `async` hooks without waiting for them to end.
 - **Saved too:** a `-p` run is saved as a session, marked so, and left out of `tachi -c` and the
   `tachi -r` list until it is opened in the window. `tachi -c -p "<prompt>"` carries on the newest
   `-p` run, and `tachi -r <id or name> -p "<prompt>"` any saved session; the list itself needs the
@@ -4368,10 +4368,10 @@ sessions](#saved-sessions)), leaves these open:
 - **A resumed session keeps the notes of earlier launches.** Each note is saved with its message,
   so after `-c` or `-r` the model still reads the notes earlier launches wrote, each with that
   launch's figures, counted from zero at that launch. The newest note, at the end of the newest
-  message, is the one with this launch's figures. The old notes are not removed, so the saved
-  conversation the provider has cached stays the same; they go only when the part of the
-  conversation holding them is replaced by a summary. A launch with no limit set writes no note,
-  so the last note the model read is then an earlier launch's.
+  message, is the one with this launch's figures. The old notes are not removed, so the history
+  sent with later requests stays as it was saved, which lets a provider's cache be reused; they go
+  only when the part of the conversation holding them is replaced by a summary. A launch with no
+  limit set writes no note, so the last note the model read is then an earlier launch's.
 - **A second Ctrl-C while the window closes skips the wait for a limit's kill.** Closing the window
   while a limit is still killing a command in the sandbox waits for that kill; Ctrl-C during the
   wait closes at once, and the box is stopped without waiting for the kill to finish.
