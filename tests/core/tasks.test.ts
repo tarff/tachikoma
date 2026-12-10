@@ -3,12 +3,13 @@ import path from "node:path";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { privateDir } from "../../src/auth/private.js";
 import { Budget, BudgetRefusal } from "../../src/core/budget.js";
+import { limitsText } from "../../src/core/budgetText.js";
 import { type Ask, type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { Session } from "../../src/core/session.js";
 import { Stats } from "../../src/core/stats.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
-import type { CompletionRequest, Provider, Turn } from "../../src/core/types.js";
+import type { CompletionRequest, Message, Part, Provider, Turn } from "../../src/core/types.js";
 import { type ExecResult, MAX_TOOL_OUTPUT, type Running } from "../../src/exec/executor.js";
 import { CommandLog, deliver } from "../../src/exec/log.js";
 import type { Hook } from "../../src/hooks/config.js";
@@ -29,7 +30,7 @@ async function setup(
     max?: number; ask?: Ask; transcript?: () => Transcript | undefined;
     limits?: { started: number; moved: number; most: number };
     commandEnded?: () => void;
-    budget?: Budget; fallback?: Provider;
+    budget?: Budget; fallback?: Provider; interactive?: boolean;
   } = {},
 ) {
   const bus = new Bus();
@@ -47,6 +48,7 @@ async function setup(
     ...(opts.commandEnded && { commandEnded: opts.commandEnded }),
     ...(opts.budget && { budget: opts.budget }),
     ...(opts.fallback && { fallback: opts.fallback }),
+    ...(opts.interactive !== undefined && { interactive: opts.interactive }),
   });
   return { bus, tasks, ctx, errors: collectErrors(bus) };
 }
@@ -1442,5 +1444,58 @@ describe("Tasks, commands and the budget (release 12a plan, step 17)", () => {
     expect(budget.snapshot().time.used).toBe(100);
     answered();
     endTurn();
+  });
+});
+
+// Release 12a plan, step 25 (A19): a subagent is told the run's limits as the lead is, through its own session, with the
+// controller's figures, the lead's requests among them; on Claude Sonnet 5.5 in a window, with its task only.
+describe("Tasks, the model told its limits (release 12a plan, step 25)", () => {
+  const told = (used: number): Part => ({
+    type: "text",
+    text: limitsText({ time: { used: 0, max: undefined }, requests: { used, max: 9 }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working")!,
+    from: "limits",
+  });
+  const marked = (m: Message) => m.parts.filter((p) => p.type === "text" && p.from === "limits");
+  // A stand-in model with the id given, each request counted with `budget`.
+  class Model extends FakeProvider {
+    constructor(id: string, turns: Turn[], private readonly budget: Budget) {
+      super("", turns);
+      (this as { id: string }).id = id;
+    }
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.budget.takeRequest();
+      return super.complete(req);
+    }
+  }
+  const look = () => [callTool("c1", "read_file", { path: "a.txt" }), reply("found it")];
+
+  it("ends the subagent's first request with the part, the lead's requests counted, and its results' with the later figures", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    budget.takeRequest();
+    budget.takeRequest(); // the lead's two
+    const worker = new Model("fake:w", look(), budget);
+    const { tasks } = await setup(worker, { budget });
+    await tasks.start("find x", { background: false }).done;
+    expect(worker.seen[0]!.at(-1)!.parts).toEqual([{ type: "text", text: "find x" }, told(2)]);
+    const results = worker.seen[1]!.at(-1)!.parts;
+    expect([results[0]!.type, results.slice(1)]).toEqual(["tool_result", [told(3)]]);
+  });
+
+  describe.each(["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"])("on Claude Sonnet 5.5 (%s)", (id) => {
+    it("in a window, tells the subagent with its task and not after its tool results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const worker = new Model(id, look(), budget);
+      const { tasks } = await setup(worker, { budget, interactive: true });
+      await tasks.start("find x", { background: false }).done;
+      expect(worker.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+    });
+
+    it("in a -p launch, tells it after its tool results too", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const worker = new Model(id, look(), budget);
+      const { tasks } = await setup(worker, { budget, interactive: false });
+      await tasks.start("find x", { background: false }).done;
+      expect(worker.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], [told(1)]]);
+    });
   });
 });

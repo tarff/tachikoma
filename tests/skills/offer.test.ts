@@ -143,4 +143,23 @@ describe("the request to the lead", () => {
     expect([reason, notes, hits]).toEqual([undefined, ["Skipped the skill offer: the request limit ran out."], []]);
     expect(notes).toEqual([skipped("offer", "requests")]);
   });
+
+  // Release 12a plan, step 25 (A19): the skill offer gets no part of the model's limits, with limits set; its one
+  // message is its text alone.
+  it("adds none of the model's limits to its request, with limits set", async () => {
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL, init?: RequestInit) => {
+      sent.push(String(init?.body));
+      const message = { role: "assistant", refusal: null, content: "pushing to a protected branch" };
+      const body = { id: "c1", object: "chat.completion", created: 0, model: "m", choices: [{ index: 0, finish_reason: "stop", logprobs: null, message }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const lead = new OpenAIProvider("ollama", "m", new Budget({ limits: { requests: 9 } }));
+    const text = "Failed call: x\nIts error: y";
+    expect(await askOffer(lead, text, new AbortController().signal, new Bus())).toBe("pushing to a protected branch");
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0]!).messages).toEqual([{ role: "system", content: OFFER_REQUEST }, { role: "user", content: text }]);
+    expect(sent[0]).not.toContain("Tachikoma's note, not the user's words.");
+  });
 });

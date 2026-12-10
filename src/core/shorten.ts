@@ -63,6 +63,9 @@ export interface Shortening {
   // The session's shrunk pictures and its "send without pictures" answer for the lead, so a summary of a history with
   // pictures is sent as the conversation's requests are (Task 12's notes from Task 11's reviews).
   shrunk?: Cache;
+  // The model's limits for the new history's message, read each time a candidate is built, so it is measured as sent
+  // and its figures are those when the message used is built (release 12a plan, step 25); none between turns.
+  limits?: () => Part[];
   refusedBy?: string;
   // each summary request's usage, as soon as it ends; `cost`: the cost the reply reported (release 12a plan, step 11)
   onUsage: (u: { provider: string; usage: Usage; priceKnown?: boolean; cost?: number }) => void;
@@ -83,18 +86,19 @@ export async function shorten(s: Shortening, when: When): Promise<{ messages: Me
   // that reply with its calls' results, as text. Each option is the part summarised and the round kept, the second
   // option for when the round does not fit: then it goes into the summary too, a complete exchange (step 4).
   // The prompt is kept without a date note, as the new prompt has today's date (system prompt plan, decision 8;
-  // design, third review, finding 1).
+  // design, third review, finding 1), and without the model's limits, as the new message has its own (release 12a
+  // plan, step 25).
   let prompt: Part[] | undefined;
   let options: { part: Message[]; round?: string }[];
   if (when === "between") options = [{ part: messages }];
   else if (when === "start") {
-    prompt = messages.at(-1)!.parts.filter((p) => !isDateNote(p));
+    prompt = messages.at(-1)!.parts.filter((p) => !isDateNote(p) && !isLimits(p));
     options = [{ part: messages.slice(0, -1) }];
   } else {
     const reply = messages.findLastIndex((m) => m.role === "assistant");
     // The turn's prompt is the caller's, not looked for in `messages`: in a turn already shortened once, the last user
     // message there without results is that shortening's new history, which would be kept again, nesting deeper each time.
-    prompt = s.asked?.parts.filter((p) => !isDateNote(p));
+    prompt = s.asked?.parts.filter((p) => !isDateNote(p) && !isLimits(p));
     options = [{ part: messages.slice(0, reply), round: roundText(messages[reply]!, messages[reply + 1]) }, { part: messages }];
   }
   // The setup note the summary is written knowing: the session's, or at the start of a turn the one in the request
@@ -104,16 +108,16 @@ export async function shorten(s: Shortening, when: When): Promise<{ messages: Me
   try {
     // What is kept is checked alone first, so no summary is paid for that could not be used: a prompt that does not fit on
     // its own ends the shortening, and a round that does not fit with it goes into the summary from the start.
-    if (prompt && !(await fit(s, newHistory({ prompt, note: s.note })))) return { problem: PROMPT_TOO_BIG };
+    if (prompt && !(await fit(s, newHistory({ prompt, note: s.note, limits: s.limits?.() })))) return { problem: PROMPT_TOO_BIG };
     // Only the first option can be empty: the second, during a turn, is the whole history.
     if (!options[0]!.part.length) return { problem: NOTHING };
     const kept = options[0]!.round;
-    if (kept !== undefined && !(await fit(s, newHistory({ prompt, round: kept, note: s.note })))) options.shift();
+    if (kept !== undefined && !(await fit(s, newHistory({ prompt, round: kept, note: s.note, limits: s.limits?.() })))) options.shift();
     const files = await recentFiles(s);
     for (const { part, round } of options) {
       const summary = await summarise(summaryNote ? { ...s, note: summaryNote } : s, part);
       // The summary must fit the space the next request has, and is checked before it is used (design, "Carried over").
-      const message = newHistory({ summary, prompt, round, files, note: s.note });
+      const message = newHistory({ summary, prompt, round, files, note: s.note, limits: s.limits?.() });
       if (await fit(s, message)) return { messages: [message], summary };
     }
     return { problem: STILL_TOO_BIG };
@@ -253,19 +257,20 @@ function middle(part: Message[]): number | undefined {
 
 // The latest round as text: the reply's words, then each call with its result under it as /export writes it (callText),
 // then any text that came in with the results, so nothing in it is left out, but a date note (system prompt plan,
-// decision 8).
+// decision 8) and the model's limits (release 12a plan, step 25).
 function roundText(reply: Message, after: Message | undefined): string {
   const results = new Map(after?.parts.flatMap((p) => (p.type === "tool_result" ? [[p.callId, p.output] as const] : [])));
   const lines = reply.parts.flatMap((p) => (p.type === "text" ? [p.text] : p.type === "tool_call" ? [callText(p, results.get(p.id))] : []));
-  const texts = after?.parts.flatMap((p) => (p.type === "text" && !isDateNote(p) ? [p.text] : [])) ?? [];
+  const texts = after?.parts.flatMap((p) => (p.type === "text" && !isDateNote(p) && !isLimits(p) ? [p.text] : [])) ?? [];
   return [...lines, ...texts].join("\n");
 }
 
 // The new history's one message, in the approved layout (plan, "The new history's message"), each part only when it has
 // something in it. The prompt goes in as its parts, so its pictures are kept; its text and the layout's are one text
 // part where they meet, and a note the session added for the lead (`from: "tasks"`) stays its own. A setup note still
-// due goes last, its own part too (system prompt plan, Task 9).
-function newHistory(k: { summary?: string; prompt?: Part[]; round?: string; files?: string; note?: Part }): Message {
+// due goes last, its own part too (system prompt plan, Task 9), and after it the model's limits (release 12a plan, step
+// 25).
+function newHistory(k: { summary?: string; prompt?: Part[]; round?: string; files?: string; note?: Part; limits?: Part[] }): Message {
   const parts: Part[] = [];
   const put = (p: Part) => {
     const last = parts.at(-1);
@@ -282,8 +287,12 @@ function newHistory(k: { summary?: string; prompt?: Part[]; round?: string; file
     for (const x of section) put(typeof x === "string" ? { type: "text", text: x } : x);
   }
   if (k.note) put(k.note);
+  for (const p of k.limits ?? []) put(p);
   return { role: "user", parts };
 }
+
+// The model's limits, which the session puts last in a message (release 12a plan, step 25).
+const isLimits = (p: Part) => p.type === "text" && p.from === "limits";
 
 // The files read or edited in this session (choice 22): the `path` of each read_file, write_file and edit_file call,
 // the most recent call first, each file once and 5 at most, a file outside the project skipped and not counted. Each is

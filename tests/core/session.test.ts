@@ -8,9 +8,10 @@ import { z } from "zod";
 import type { ChatGPTAuth } from "../../src/auth/access.js";
 import { privateDir } from "../../src/auth/private.js";
 import { Budget, BudgetRefusal } from "../../src/core/budget.js";
+import { limitsText } from "../../src/core/budgetText.js";
 import type { ErrorEvent, Events } from "../../src/core/bus.js";
 import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
-import { callText } from "../../src/core/exportText.js";
+import { callText, exportText } from "../../src/core/exportText.js";
 import { characters } from "../../src/core/fit.js";
 import type { InstructionFile } from "../../src/core/instructions.js";
 import { type Ask, Declined, type Judge, PermissionGate } from "../../src/core/permissions.js";
@@ -3549,7 +3550,9 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       const { session, errors, inputs } = await setup(new OpenAIProvider("ollama", "m", budget), { budget }, stopHooks);
       expect(await session.send("go")).toEqual({ limit: "requests" });
       expect(session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
-      expect(session.messages[2]!.parts).toEqual([{ type: "tool_result", callId: "c1", output: "ping", isError: false }]);
+      // The turn went on to a request, so the results carry the model's limits (release 12a plan, step 25), none left.
+      const limits = { type: "text", text: limitsText(budget.snapshot(), "working"), from: "limits" };
+      expect(session.messages[2]!.parts).toEqual([{ type: "tool_result", callId: "c1", output: "ping", isError: false }, limits]);
       expect([sent.length, errors, inputs(), hits]).toEqual([1, [], [], ["requests"]]);
     });
 
@@ -3604,6 +3607,103 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       expect(made).toBeInstanceOf(BudgetRefusal);
       expect([errors, summaries, session.messages, session.lead.id, hits]).toEqual([[], [], before, "ollama:m", ["requests"]]);
       expect(session.budget).toBe(budget);
+    });
+  });
+
+  // Release 12a plan, step 25 (A19): a shortening inside a turn leaves the one new message with one part of the model's
+  // limits, last, with the figures when it is built; one between turns adds none.
+  describe("the model told its limits (release 12a plan, step 25)", () => {
+    // A lead that counts each request with the budget, as the real providers' meters do.
+    class Counted extends Lead {
+      constructor(id: string, turns: Script[], window: number | null, private readonly budget: Budget) {
+        super(id, turns, window);
+      }
+      override async complete(req: CompletionRequest): Promise<Turn> {
+        this.budget.takeRequest();
+        return super.complete(req);
+      }
+    }
+    const told = (used: number): Part => ({
+      type: "text",
+      text: limitsText({ time: { used: 0, max: undefined }, requests: { used, max: 99 }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working")!,
+      from: "limits",
+    });
+    const marked = (m: Message) => m.parts.filter((p) => p.type === "text" && p.from === "limits");
+    const limited = () => new Budget({ limits: { requests: 99 } });
+    const huge = "x".repeat(1500);
+    // The words of W55 and W56 that no export may print.
+    const words = ["Tachikoma's note, not the user's words", "Tachikoma stops the work itself"];
+    const round = callText({ type: "tool_call", id: "c1", name: "echo", input: { text: "one" } }, "one");
+    // At the start of the second turn, over the window of 2,000 at a ratio of 1.
+    const atStart = (id: string, budget: Budget) => new Counted(id, [measured("noted"), summaryOf("Many x."), reply("done")], 2000, budget);
+    // After the second turn's round of calls, too long for the lead.
+    const during = (id: string, budget: Budget) =>
+      new Counted(id, [measured("noted"), callTool("c1", "echo", { text: "one" }), new TooLong("prompt is too long"), summaryOf("S."), reply("done")], 1_000_000, budget);
+
+    it("before the turn's first reply, the new message holds the kept prompt without its old part and one part, last, after the summary's request", async () => {
+      const budget = limited();
+      const lead = atStart("fake:a", budget);
+      const { session, summaries } = await setup(lead, { budget });
+      await session.send(huge);
+      await session.send("now this");
+      expect(summaries).toEqual(["Many x."]);
+      // The summary request: the conversation's own parts, the instructions' message none.
+      expect(lead.seen[1]!.messages.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+      expect(lead.seen[2]!.messages).toEqual([{ role: "user", parts: [{ type: "text", text: shortened("Many x.", "now this") }, told(2)] }]);
+      expect(session.messages[0]).toEqual(lead.seen[2]!.messages[0]);
+      expect(exportText(session.messages, "fake:a")).not.toMatch(new RegExp(words.join("|")));
+    });
+
+    it("after a round of calls, the round's text holds none of the part, the kept prompt no old part, and the new message one part, last", async () => {
+      const budget = limited();
+      const lead = during("fake:a", budget);
+      const { session, summaries } = await setup(lead, { budget });
+      await session.send(big);
+      await session.send("do it");
+      expect(summaries).toEqual(["S."]);
+      const sent = lead.seen[4]!.messages;
+      expect(sent).toHaveLength(1);
+      const text = `${shortened("S.", "do it")}\n\nThe latest round of tool calls, and their results:\n${round}`;
+      expect(sent[0]!.parts).toEqual([{ type: "text", text }, told(4)]);
+      expect(exportText(session.messages, "fake:a")).not.toMatch(new RegExp(words.join("|")));
+    });
+
+    it.each(["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"])(
+      "on Claude Sonnet 5.5 (%s) in a window, gives the part to a shortening before the turn's first reply and none after a round",
+      async (id) => {
+        const first = limited();
+        const start = atStart(id, first);
+        const a = await setup(start, { budget: first, interactive: true });
+        await a.session.send(huge);
+        await a.session.send("now this");
+        expect(marked(start.seen[2]!.messages[0]!)).toEqual([told(2)]);
+        const second = limited();
+        const mid = during(id, second);
+        const b = await setup(mid, { budget: second, interactive: true });
+        await b.session.send(big);
+        await b.session.send("do it");
+        expect(mid.seen[4]!.messages.map((m) => marked(m))).toEqual([[]]);
+      },
+    );
+
+    it("adds none on /compact between turns", async () => {
+      const budget = limited();
+      const lead = new Counted("fake:a", [measured("noted"), summaryOf("Compacted.")], 1_000_000, budget);
+      const { session } = await setup(lead, { budget });
+      await session.send(big);
+      expect(await session.compact("")).toBeUndefined();
+      expect(session.messages).toEqual([typed("This conversation was shortened. A summary of everything before this point:\n\nCompacted.")]);
+    });
+
+    it("measures the request before it is sent with the part in it", async () => {
+      const budget = limited();
+      const measuredAsked: Message[][] = [];
+      const lead = Object.assign(new Counted("fake:a", [reply("ok")], 1_000_000, budget), {
+        countTokens: async (req: CompletionRequest) => (measuredAsked.push(structuredClone(req.messages)), 10),
+      });
+      const { session } = await setup(lead, { budget });
+      await session.send("hi");
+      expect(measuredAsked[0]!.at(-1)!.parts).toEqual([{ type: "text", text: "hi" }, told(0)]);
     });
   });
 });
@@ -3670,10 +3770,12 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
   // `judge` is auto mode's, which says no at once unless given. With `worker`, the lead has delegate, its subagents running
   // on that model with the lead's hooks, and the session has their Tasks. With `commands`, a stand-in executor, the lead's
   // shell, shell_output and stop_task are the real ones (tools/commands.ts), their commands in those Tasks. `mcp`, the
-  // session's MCP tools.
+  // session's MCP tools. `budget`, `interactive` and `lead`, the session's controller, whether it is a window's, and its
+  // lead's id; `setup`, the lead's setup and date (release 12a plan, step 25).
   async function setup(o: {
     mode: Mode5; says: Says[]; turns: Turn[]; answers?: Answers; transcript?: Transcript; root?: string; tools?: Tool[]; judge?: Judge;
     inbox?: () => string[]; worker?: Provider; commands?: Executor; mcp?: McpTools;
+    budget?: Budget; interactive?: boolean; lead?: string; setup?: ConstructorParameters<typeof Session>[0]["setup"];
   }) {
     const root = o.root ?? (await folder());
     const { script, seq, out } = await hookFolder();
@@ -3726,6 +3828,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     const where: Where = { sessionId: () => "s1", transcript: () => undefined, root, mode: () => gate.mode, effort: () => undefined, lead: () => "fake:a" };
     const ctx = { root, executor: o.commands ?? new LocalExecutor(), workspace: new LocalWorkspace(root), gate };
     const lead = new FakeProvider("a", o.turns);
+    if (o.lead) (lead as { id: string }).id = o.lead;
     const given = new Hooks({ hooks, off: false, leftOut: [] }, where, bus); // a test may set others in their place
     const worker = o.worker;
     const tasks = worker || o.commands
@@ -3748,7 +3851,16 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       ...(o.transcript ? { transcript: o.transcript } : {}),
       ...(o.inbox ? { inbox: o.inbox } : {}),
       ...(o.mcp ? { mcp: o.mcp } : {}),
+      ...(o.budget ? { budget: o.budget } : {}),
+      ...(o.interactive !== undefined ? { interactive: o.interactive } : {}),
+      ...(o.setup ? { setup: o.setup } : {}),
     });
+    // With a setup, a conversation that says what was told: the date and setup it is given first (system prompt plan,
+    // Task 7).
+    if (o.setup) {
+      const told = { date: o.setup.today(), setup: o.setup.now() };
+      session.load({ id: "s1", messages: [], system: "t", prompts: [], calls: [], nextPicture: 1, nextTask: 1, told, ...(o.transcript ? { transcript: o.transcript } : {}) });
+    }
     // Whole lines only: the last piece is empty once the hook has written its line, or the part of it written so far.
     const inputs = () => (existsSync(out) ? readFileSync(out, "utf8").split("\n").slice(0, -1).map((l) => JSON.parse(l) as Record<string, unknown>) : []);
     const errors = collectErrors(bus);
@@ -5942,6 +6054,101 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect(await s.session.send("go")).toBeUndefined();
     expect([s.results(), s.lead.seen.length]).toEqual([[{ output: "ran echo hi", isError: false }], 2]);
     expect(s.errors.map((e) => [e.kind, e.attempted, e.message])).toEqual([["hook", "PostToolBatch hook", "PostToolBatch hook failed: listener broke"]]);
+  });
+
+  // Release 12a plan, step 25 (A19, "Which messages get it"): the model's limits after a hooked batch's text and the
+  // rest the message takes, saved in its joined line; none on a message after which the turn ends.
+  describe("the model told its limits (release 12a plan, step 25)", () => {
+    // The stand-in lead counts no requests, so the part says none used.
+    const told: Part = {
+      type: "text",
+      text: limitsText({ time: { used: 0, max: undefined }, requests: { used: 0, max: 9 }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working")!,
+      from: "limits",
+    };
+    const marked = (m: Message) => m.parts.filter((p) => p.type === "text" && p.from === "limits");
+    const limited = () => new Budget({ limits: { requests: 9 } });
+    const answered = "Background task t1 (look) finished:\nfound it";
+    const savedLines = (file: string) => readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Line);
+
+    it("puts the part after a PostToolBatch hook's text, a background answer and a setup note, once, saved in the joined line", async () => {
+      const OFF: Setup = { sandbox: "off", git: "repo" };
+      const LIVE: Setup = { sandbox: "live", network: "on", git: "repo" };
+      let now: Setup = OFF;
+      const flip = defineTool("flip", "Changes the setup", z.object({}), async () => ((now = LIVE), "flipped"));
+      let asks = 0; // the prompt's message takes the inbox first, the results' message second
+      const inbox = () => (asks++ === 1 ? [answered] : []);
+      const p = pathsOf(path.join(await folder(), "s1.jsonl"));
+      const transcript = new Transcript(p.file, p.pictures);
+      transcript.write({ t: "start", v: 1, id: "s1", project: "p", lead: "fake:a", version: "0.8.0", print: false, system: "t", tools: [] });
+      const s = await setup({
+        mode: "never", says: [batchSays(after("PostToolBatch", { additionalContext: "batch checked" }))], turns: oneCall("flip", {}),
+        tools: [flip], inbox, transcript, budget: limited(), setup: { now: () => now, today: () => "2026-11-17", root: "C:\\proj", platform: "win32" },
+      });
+      expect(await s.session.send("go")).toBeUndefined();
+      const parts = s.lead.seen[1]!.at(-1)!.parts;
+      expect(parts.slice(0, 3)).toEqual([
+        { type: "tool_result", callId: "c1", output: "flipped", isError: false },
+        hookText("PostToolBatch", "batch checked"),
+        { type: "text", text: answered, from: "tasks" },
+      ]);
+      expect(parts[3]).toMatchObject({ from: "note", note: { setup: LIVE } });
+      expect(parts.slice(4)).toEqual([told]);
+      const lines = savedLines(p.file).filter((l) => l.t === "message" || l.t === "joined");
+      expect(lines[2]).toMatchObject({ t: "message", message: { role: "user", parts: [parts[0]] } });
+      expect(lines[3]).toEqual({ t: "joined", at: expect.any(String), message: { role: "user", parts: parts.slice(1) } });
+      const r = readTranscript(p.file, p.pictures);
+      if ("problem" in r) throw new Error(r.problem);
+      expect(r.messages).toEqual(s.session.messages);
+    });
+
+    it("adds no part when the PostToolBatch hook ends the turn", async () => {
+      const s = await setup({ mode: "never", says: [batchSays(block("Lint first"))], turns: shellCall("echo hi"), budget: limited() });
+      expect(await s.session.send("go")).toEqual({ stopped: "Lint first" });
+      expect(s.session.messages.map((m) => marked(m))).toEqual([[told], [], []]);
+    });
+
+    it("adds no part when a PreToolUse hook's continue: false stops the round", async () => {
+      const s = await setup({ mode: "never", says: [{ stdout: stops("Enough") }], turns: shellCall("echo hi"), budget: limited() });
+      expect(await s.session.send("go")).toEqual({ stopped: "Enough" });
+      expect(s.session.messages.map((m) => marked(m))).toEqual([[told], [], []]);
+    });
+
+    it("ends the message that keeps the turn going after a Stop hook with the part", async () => {
+      const says: Says[] = [{ event: "Stop", stdout: "", seq: [block("run the tests")] }];
+      const s = await setup({ mode: "never", says, turns: [reply("done, I think"), reply("the tests pass")], budget: limited() });
+      expect(await s.session.send("go")).toBeUndefined();
+      expect(s.lead.seen[1]!.at(-1)!.parts).toEqual([feedback("run the tests"), told]);
+    });
+
+    describe.each(["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"])("on Claude Sonnet 5.5 (%s)", (lead) => {
+      it("in a window, adds none to the keep-going message or a hooked batch's message", async () => {
+        const going = await setup({
+          mode: "never", says: [{ event: "Stop", stdout: "", seq: [block("run the tests")] }], turns: [reply("done"), reply("again")],
+          budget: limited(), interactive: true, lead,
+        });
+        await going.session.send("go");
+        expect(going.lead.seen[1]!.map((m) => marked(m))).toEqual([[told], [], []]);
+        const batch = await setup({
+          mode: "never", says: [batchSays(after("PostToolBatch", { additionalContext: "batch checked" }))], turns: shellCall("echo hi"),
+          budget: limited(), interactive: true, lead,
+        });
+        await batch.session.send("go");
+        expect(batch.lead.seen[1]!.map((m) => marked(m))).toEqual([[told], [], []]);
+      });
+
+      it("in a -p launch, adds it to a hooked batch's message", async () => {
+        const batch = await setup({
+          mode: "never", says: [batchSays(after("PostToolBatch", { additionalContext: "batch checked" }))], turns: shellCall("echo hi"),
+          budget: limited(), interactive: false, lead,
+        });
+        await batch.session.send("go");
+        expect(batch.lead.seen[1]!.at(-1)!.parts).toEqual([
+          { type: "tool_result", callId: "c1", output: "ran echo hi", isError: false },
+          hookText("PostToolBatch", "batch checked"),
+          told,
+        ]);
+      });
+    });
   });
 });
 
@@ -10598,6 +10805,21 @@ describe("Session, fork skills and the budget (release 12a plan, step 16)", { ti
       s.tasks.stop();
     }
   });
+
+  // Release 12a plan, step 25 (A19): the fork's subagent is told the run's limits with its task, as any subagent is.
+  it("starts a fork skill's subagent with the model's limits last in its first request, however the skill was started", async () => {
+    for (const how of ["model", "user"] as const) {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const worker = new Held();
+      const turns = how === "model" ? [called, reply("done")] : [reply("done")];
+      const s = await setup({ budget, waited: false, worker, turns });
+      expect(await (how === "model" ? s.session.send("go") : s.typed())).toBeUndefined();
+      await vi.waitFor(() => expect(worker.asked).toHaveLength(1));
+      const last = worker.asked[0]!.messages.at(-1)!.parts.at(-1);
+      expect([how, last]).toEqual([how, { type: "text", text: limitsText(budget.snapshot(), "working"), from: "limits" }]);
+      s.tasks.stop();
+    }
+  });
 });
 
 // Release 12a plan, step 18: hooks, a skill's commands and the budget's stop of a background command, through a real
@@ -10769,5 +10991,208 @@ describe("Session, hooks and the budget (release 12a plan, step 18)", { timeout:
     for (let i = 0; pids.some(alive) && i < 500; i++) await pause(20);
     expect(pids.map(alive)).toEqual([false, false]);
     expect(tasks.all.map((x) => [x.state, x.kind === "command" && x.stoppedBy])).toEqual([["stopped", "budget"]]);
+  });
+});
+
+// Release 12a plan, step 25 (A19; answers.md items 17, 20, 22 and 23): the model is told its limits, W55 and W56 as
+// one part marked "limits", last in each message a request of the same turn then reads, with the controller's figures
+// as the message is built. A stand-in model counts each request with the budget, as the real providers' meters do.
+describe("Session, the model told its limits (release 12a plan, step 25)", { timeout: 15_000 }, () => {
+  const SONNETS = ["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"];
+  // The part for a request limit of `max` with `used` used, as budgetText words it (tests/core/budgetText.test.ts).
+  const told = (used: number, max = 9): Part => ({
+    type: "text",
+    text: limitsText({ time: { used: 0, max: undefined }, requests: { used, max }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working")!,
+    from: "limits",
+  });
+  const marked = (m: Message) => m.parts.filter((p) => p.type === "text" && p.from === "limits");
+  const hi: Part = { type: "text", text: "hi" };
+  const result = (id = "c1", output = "ping"): Part => ({ type: "tool_result", callId: id, output, isError: false });
+  // A stand-in model with the id given, each request counted with `budget` and its system prompt kept.
+  class Model extends FakeProvider {
+    readonly systems: string[] = [];
+    constructor(id: string, turns: (Turn | Error)[], private readonly budget?: Budget) {
+      super("", turns);
+      (this as { id: string }).id = id;
+    }
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.budget?.takeRequest();
+      this.systems.push(req.system);
+      return super.complete(req);
+    }
+  }
+  async function lim(o: {
+    turns: (Turn | Error)[]; budget?: Budget; id?: string; interactive?: boolean; inbox?: () => string[]; fallback?: Provider;
+  }) {
+    const lead = new Model(o.id ?? "fake:a", o.turns, o.budget);
+    const session = new Session({
+      lead, tools: [echo], system: "test", ctx: await tempContext(), bus: new Bus(),
+      ...(o.budget ? { budget: o.budget } : {}),
+      ...(o.interactive !== undefined ? { interactive: o.interactive } : {}),
+      ...(o.inbox ? { inbox: o.inbox } : {}),
+      ...(o.fallback ? { fallback: o.fallback } : {}),
+    });
+    return { lead, session };
+  }
+  const echoes = () => [callTool("c1", "echo", { text: "ping" }), reply("done")];
+
+  it("puts the part last in the turn's first message, the typed parts unchanged before it, with the figures before its request", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: [reply("ok")], budget });
+    await session.send("hi");
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([hi, told(0)]);
+    expect(lead.seen[0]!.flatMap(marked)).toHaveLength(1);
+    expect(session.messages[0]!.parts).toEqual([hi, told(0)]); // saved with its message
+  });
+
+  it("puts the part last after a tool call's results, one more request used, the first message's part unchanged", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: echoes(), budget });
+    await session.send("hi");
+    expect(lead.seen[1]!.at(-1)!.parts).toEqual([result(), told(1)]);
+    expect(lead.seen[1]![0]).toEqual(lead.seen[0]![0]);
+    expect(lead.seen[1]!.flatMap(marked)).toEqual([told(0), told(1)]);
+  });
+
+  it("sends the same system prompt with limits as without", async () => {
+    const limited = await lim({ turns: echoes(), budget: new Budget({ limits: { requests: 9 } }) });
+    const plain = await lim({ turns: echoes() });
+    await limited.session.send("hi");
+    await plain.session.send("hi");
+    expect(limited.lead.systems).toEqual(plain.lead.systems);
+    expect(limited.lead.systems).toEqual(["test", "test"]);
+  });
+
+  it("adds nothing with no limit set, every request what it is without a budget", async () => {
+    const none = await lim({ turns: echoes(), budget: new Budget() });
+    const plain = await lim({ turns: echoes() });
+    await none.session.send("hi");
+    await plain.session.send("hi");
+    expect(none.lead.seen).toEqual(plain.lead.seen);
+    expect(none.lead.seen.flat().flatMap(marked)).toEqual([]);
+  });
+
+  it("puts the part in the next turn's message once a limit is set between two turns, and in no earlier one", async () => {
+    const budget = new Budget();
+    const { lead, session } = await lim({ turns: [reply("one"), reply("two")], budget });
+    await session.send("hi");
+    budget.set("requests", 9);
+    await session.send("again");
+    expect(lead.seen[1]!.map((m) => marked(m))).toEqual([[], [], [told(1)]]);
+  });
+
+  it("puts the part last in the message of a turn a background answer starts alone", async () => {
+    const waiting = ["Background task t1 (look) finished:\nfound it"];
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: [reply("noted")], budget, inbox: () => waiting.splice(0) });
+    await session.send("");
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual([{ type: "text", text: "Background task t1 (look) finished:\nfound it", from: "tasks" }, told(0)]);
+  });
+
+  it("sends the fallback the same message and the same part as the lead it rescues", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const rescue = new Model("fake:b", [reply("rescued")], budget);
+    const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+    const { lead, session } = await lim({ turns: [refused], budget, fallback: rescue });
+    await session.send("hi");
+    expect(rescue.seen[0]).toEqual(lead.seen[0]);
+    expect(rescue.seen[0]!.at(-1)!.parts).toEqual([hi, told(0)]);
+  });
+
+  it("keeps a prompt's picture and puts the part after it", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: [reply("ok")], budget });
+    const picture: Part = { type: "image", id: 1, mediaType: "image/png", data: Buffer.from("png") };
+    await session.send([{ type: "text", text: "see " }, picture]);
+    const parts = session.messages[0]!.parts;
+    expect(parts).toEqual([{ type: "text", text: "see " }, picture, told(0)]);
+    expect(lead.seen[0]!.at(-1)!.parts.map((p) => p.type)).toEqual(["text", "image", "text"]);
+  });
+
+  it("adds no part to the results of a cut-off reply, which end the turn", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const cut = { ...callTool("c1", "echo", { text: "ping" }), cutOff: { kind: "max_tokens" as const, detail: "the output limit" } };
+    const { session } = await lim({ turns: [cut], budget });
+    await session.send("hi");
+    expect(session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(marked(session.messages[2]!)).toEqual([]);
+  });
+
+  it("adds no part to the results of a round the user stopped", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const stop = new AbortController();
+    const halt = defineTool("halt", "Stops the turn", z.object({}), async () => (stop.abort(), "stopped"));
+    const lead = new Model("fake:a", [callTool("c1", "halt", {}), reply("never")], budget);
+    const session = new Session({ lead, tools: [halt], system: "test", ctx: await tempContext(), bus: new Bus(), budget });
+    await session.send("hi", stop.signal);
+    expect(session.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(marked(session.messages[2]!)).toEqual([]);
+  });
+
+  describe.each(SONNETS)("on Claude Sonnet 5.5 (%s)", (sonnet) => {
+    it("in a window, tells the turn's first message alone, not its tool results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const { lead, session } = await lim({ turns: echoes(), budget, id: sonnet, interactive: true });
+      await session.send("hi");
+      expect(lead.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+    });
+
+    it("in a -p launch, tells its tool results too", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const { lead, session } = await lim({ turns: echoes(), budget, id: sonnet, interactive: false });
+      await session.send("hi");
+      expect(lead.seen[1]!.at(-1)!.parts).toEqual([result(), told(1)]);
+    });
+
+    it("switched to between two turns in a window, its later tool results get none, and switched away they get it again", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const other = await lim({ turns: echoes(), budget, interactive: true });
+      await other.session.send("hi");
+      expect(marked(other.session.messages[2]!)).toEqual([told(1)]);
+      const model = new Model(sonnet, echoes(), budget);
+      other.session.setLead(model);
+      await other.session.send("again");
+      const before = structuredClone(other.session.messages.slice(0, 4));
+      expect(other.session.messages.slice(4).map((m) => marked(m))).toEqual([[told(2)], [], [], []]);
+      const back = new Model("fake:c", echoes(), budget);
+      other.session.setLead(back);
+      await other.session.send("more");
+      expect(other.session.messages.slice(8).map((m) => marked(m))).toEqual([[told(4)], [], [told(5)], []]);
+      expect(other.session.messages.slice(0, 4)).toEqual(before);
+    });
+
+    it("as a typed skill's turn model in a window, on a lead that is not, that turn follows the Sonnet 5.5 rule", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const model = new Model(sonnet, echoes(), budget);
+      const { session } = await lim({ turns: [], budget, interactive: true });
+      const fields = { expansion_type: "slash_command" as const, command_name: "look", command_args: "here", command_source: "user" };
+      const skill: TypedSkill = { fields, run: async () => ({ text: "look here", taken: [], notes: [], model }) };
+      await session.send("/look here", undefined, undefined, undefined, skill);
+      expect(model.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+    });
+  });
+
+  it("in a window, tells another model's tool results", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: echoes(), budget, id: "anthropic:claude-opus-5-5", interactive: true });
+    await session.send("hi");
+    expect(lead.seen[1]!.at(-1)!.parts).toEqual([result(), told(1)]);
+  });
+
+  // A19: the request /new-skill builds gets no part of its own; the conversation's parts go as they are.
+  it("sends /new-skill's request the conversation's two parts where they were and none with its asking message", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { lead, session } = await lim({ turns: [...echoes(), reply("a skill")], budget });
+    await session.send("hi");
+    const before = structuredClone(session.messages);
+    expect(before.flatMap(marked)).toEqual([told(0), told(1)]);
+    const turn = await session.newSkill("make a skill", new AbortController().signal);
+    expect(turn).toMatchObject({ parts: [{ type: "text", text: "a skill" }] });
+    const sent = lead.seen[2]!;
+    // Each marked part where it was (a request carries no message's `lead`, so the parts are compared).
+    expect(sent.slice(0, -1).map((m) => m.parts)).toEqual(before.map((m) => m.parts));
+    expect(sent.map((m) => marked(m))).toEqual([[told(0)], [], [told(1)], [], []]);
+    expect(sent.at(-1)).toEqual({ role: "user", parts: [{ type: "text", text: "make a skill" }] });
+    expect(session.messages).toEqual(before);
   });
 });

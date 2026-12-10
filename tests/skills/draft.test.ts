@@ -4,7 +4,7 @@ import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import { Bus, type Events } from "../../src/core/bus.js";
 import { PermissionGate } from "../../src/core/permissions.js";
 import { type Conversation, Session } from "../../src/core/session.js";
-import type { CompletionRequest, Provider, Turn } from "../../src/core/types.js";
+import type { CompletionRequest, Message, Provider, Turn } from "../../src/core/types.js";
 import type { Hit, Palace, Scope } from "../../src/memory/client.js";
 import { LESSONS } from "../../src/memory/paths.js";
 import { OpenAIProvider } from "../../src/providers/openai.js";
@@ -15,7 +15,7 @@ import {
 import { keptOf, type Offer } from "../../src/skills/offer.js";
 import { matchText } from "../../src/tools/memory.js";
 import { defineTool, type ToolContext } from "../../src/tools/tool.js";
-import { callTool, reply, usage } from "../helpers.js";
+import { callTool, FakeProvider, reply, usage } from "../helpers.js";
 
 // The draft of a skill (release 10 plan, step 23): the approved request (step 22a), how each of its two ways is sent,
 // the lessons it draws on (Q12 (a)), the reply read, and the check made before any save is offered (Q20 (a)).
@@ -391,6 +391,43 @@ describe("a draft a limit refuses", () => {
     const got = await draftAfterCommand(session, "deploys", going());
     expect(got).toBeInstanceOf(BudgetRefusal);
     expect(got).toMatchObject({ reason: "requests", refused: "request" });
+  });
+});
+
+// Release 12a plan, step 25 (A19): a draft's request gets no part of the model's limits of its own, with limits set:
+// after an offer its one message is the kept turn's lines alone; after /new-skill the conversation's own part goes as
+// it is, and the asking message has none.
+describe("a draft and the model's limits", () => {
+  const W55 = "Tachikoma's note, not the user's words.";
+  const marked = (m: Message) => m.parts.filter((p) => p.type === "text" && p.from === "limits");
+  class Recording extends FakeProvider {
+    readonly asked: Message[][] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.asked.push(structuredClone(req.messages));
+      return super.complete(req);
+    }
+  }
+  const limited = async (answers: Turn[]) => {
+    const lead = new Recording("a", [reply("ok"), ...answers]);
+    const ctx = { gate: new PermissionGate("never", async () => false) } as unknown as Omit<ToolContext, "signal">;
+    const session = new Session({ lead, tools: [TOOL], system: "the system prompt", ctx, bus: new Bus(), budget: new Budget({ limits: { requests: 9 } }) });
+    await session.send("hi");
+    expect(lead.asked[0]!.flatMap(marked)).toHaveLength(1); // the conversation holds one
+    return { lead, session };
+  };
+
+  it("adds none after an offer", async () => {
+    const { lead, session } = await limited([reply("a draft")]);
+    await draftAfterOffer(session, offerOf(), new Bus(), going());
+    expect(lead.asked[1]!.flatMap(marked)).toEqual([]);
+    expect(JSON.stringify(lead.asked[1])).not.toContain(W55);
+  });
+
+  it("adds none after /new-skill, the conversation's own part where it was", async () => {
+    const { lead, session } = await limited([reply("a draft")]);
+    await draftAfterCommand(session, "deploys", going());
+    expect(lead.asked[1]!.map((m) => marked(m).length)).toEqual([1, 0, 0]);
+    expect(JSON.stringify(lead.asked[1]!.at(-1))).not.toContain(W55);
   });
 });
 

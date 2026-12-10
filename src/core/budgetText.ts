@@ -3,7 +3,8 @@ import { type BudgetSnapshot, type LimitKind, type Reason, type TimeCounts, UNIT
 // The words of the spending limits (release 12a plan, step 7): every line of the plan's section 3, W1 to W44 and W54,
 // approved by the user 2026-12-09 (answers.md items 14 and 16), copied as written; the parsers for the limits; and the
 // formatters by the rules at the top of that section. How a time of zero is written, and time used with no time limit,
-// are the user's answers of the same day (answers.md item 28). The model's own line (W55, W56) is step 25's.
+// are the user's answers of the same day (answers.md item 28). The model's own line (W55, W56) is step 25's, approved
+// with the plan's section 3.15 (answers.md item 21), and is at the end.
 
 // Time is written as the flag is written: hours, minutes, seconds, the parts that are zero left out, no spaces.
 export function timeText(ms: number): string {
@@ -216,3 +217,28 @@ export const stopFault = (error: string, print = false) =>
 // W54: grey in the window, a settings-file change the budget held (answers.md item 16).
 export const settingsHeld = (reason: Reason) =>
   `The change to settings.json was not applied: ${reasonText(reason)}. Save the file again once the limit is raised.`;
+
+// W55 and W56 (section 3.15): what the model is told of its limits, one piece of text, W55 on the first line with a part
+// for each limit set, in the order time, requests, cost, and W56 on the second; nothing when no limit is set.
+export function limitsText(s: BudgetSnapshot, counts: TimeCounts): string | undefined {
+  const parts: string[] = [];
+  if (s.time.max !== undefined) {
+    const t = timeUsed(s.time.used, s.time.max);
+    const how = counts === "wall" ? "all time since launch counts" : "only time spent working counts";
+    parts.push(`time ${t.text} used of ${timeText(s.time.max)}, ${t.left} left (${how})`);
+  }
+  const r = s.requests;
+  if (r.max !== undefined) parts.push(`model requests ${r.used} used of ${r.max}, ${Math.max(0, r.max - r.used)} left`);
+  const c = s.cost;
+  if (c.max !== undefined) {
+    const of = `${dollars(c.used)} ${s.unknown > 0 ? "confirmed" : "used"} of ${dollars(c.max)}, ${dollarsLeft(c.used, c.max)} left`;
+    const unknown = s.unknown > 0 ? `, not counting ${plural(s.unknown, "request")} whose charge was not reported` : "";
+    parts.push(`cost ${of}${unknown}`);
+  }
+  if (!parts.length) return undefined;
+  return (
+    `Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: ${parts.join("; ")}.\n` +
+    "Tachikoma stops the work itself when a limit runs out, so there is no need to hurry, stop early or write hand-off notes " +
+    "because of these figures. Use what is left to do the task well."
+  );
+}

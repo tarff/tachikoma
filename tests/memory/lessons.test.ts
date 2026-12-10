@@ -182,6 +182,24 @@ describe("asking for a lesson", () => {
     expect(notes).toEqual([skipped("lesson", "requests")]);
   });
 
+  // Release 12a plan, step 25 (A19): the lesson question gets no part of the model's limits, with limits set; its one
+  // message is its text alone.
+  it("adds none of the model's limits to its request, with limits set", async () => {
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL, init?: RequestInit) => {
+      sent.push(String(init?.body));
+      const message = { role: "assistant", refusal: null, content: "A lesson." };
+      const body = { id: "c1", object: "chat.completion", created: 0, model: "m", choices: [{ index: 0, finish_reason: "stop", logprobs: null, message }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const lead = new OpenAIProvider("ollama", "m", new Budget({ limits: { requests: 9 } }));
+    expect(await askLesson(lead, TEXT, new AbortController().signal, new Bus())).toBe("A lesson.");
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0]!).messages).toEqual([{ role: "system", content: LESSON_REQUEST }, { role: "user", content: TEXT }]);
+    expect(sent[0]).not.toContain("Tachikoma's note, not the user's words.");
+  });
+
   it("reports its spend marked as the lesson ask's, the declined attempts' too", async () => {
     const declined = [{ provider: "fake:b", usage, priceKnown: true }];
     const a = await ask([{ ...reply("A lesson."), declined, servedBy: "fake:c" }]);

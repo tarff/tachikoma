@@ -33,6 +33,8 @@ export function exportText(messages: Message[], lead: string): string {
       // A typed skill's text, which follows its typed `/name args`, is left out as a prompt command's messages are
       // (release 10 plan, step 15).
       if (p.type === "text" && p.from === "skill") continue;
+      // So are the model's limits, for the model alone (release 12a plan, step 25).
+      if (p.type === "text" && p.from === "limits") continue;
       const note = p.type === "text" && p.from === "tasks";
       const told = p.type === "text" && p.from === "note";
       // A hook's text for the model is shown as those notes are, under its own first line, `<Event> hook:` (release 8b

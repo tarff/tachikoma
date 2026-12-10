@@ -107,6 +107,9 @@ export interface TasksOptions {
   // The run's budget controller (release 12a plan, step 16): asked before a subagent is made and again once it has its
   // place, told each one's working time, and given to each subagent's session.
   budget?: Budget;
+  // Whether the launch is a window, given to each subagent's session for how it tells the model its limits (release 12a
+  // plan, step 25).
+  interactive?: boolean;
 }
 
 // The task manager (release 4 design, "How it is built"): starts subagents, each its own Session,
@@ -506,6 +509,7 @@ export class Tasks {
       ...(this.opts.mcp ? { mcp: mcpTools(this.opts.mcp, this.opts.bus, approveOf(this.opts.mcp), { trustedOnly: true }) } : {}),
       ...(takenAway ? { takenAway } : {}),
       ...(this.opts.budget ? { budget: this.opts.budget } : {}),
+      ...(this.opts.interactive !== undefined ? { interactive: this.opts.interactive } : {}),
     });
     t.messages = session.messages;
     t.state = "running";

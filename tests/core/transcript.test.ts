@@ -2,10 +2,12 @@ import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFile
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { privateDir } from "../../src/auth/private.js";
+import { Budget } from "../../src/core/budget.js";
+import { Session } from "../../src/core/session.js";
 import { copySession } from "../../src/core/sessions.js";
 import { type Line, readOutline, readTranscript, Transcript, wholeLines } from "../../src/core/transcript.js";
 import type { Message, Part, Setup } from "../../src/core/types.js";
-import { fileTempDir, tempDir } from "../helpers.js";
+import { Bus, callTool, FakeProvider, fileTempDir, tempContext, tempDir } from "../helpers.js";
 
 // Release 8a plan, Task 3. The sessions folder is inside a fresh temporary folder, as privateDir needs (plan, "Rules for
 // every task"). Making a folder private starts PowerShell on Windows, so the cases share one, each with its own session
@@ -506,6 +508,23 @@ describe("transcript", { timeout: 15_000 }, () => {
       { name: "read_file", input: { path: "run" } },
       { name: "read_file", input: { path: "crash" } },
     ]);
+  });
+
+  // Release 12a plan, step 25: a session with limits set tells the model its limits in the prompt's message, never in a
+  // cut-off reply's results, so a resume still reads that reply as cut off.
+  it("reads a cut-off reply of a session with limits set as cut off, its results with no part of the model's limits", async () => {
+    const p = place();
+    const t = new Transcript(p.file, p.pictures);
+    t.write(start);
+    const cut = { ...callTool("c1", "read_file", { path: "cut off" }), cutOff: { kind: "max_tokens" as const, detail: "the output limit" } };
+    const budget = new Budget({ limits: { requests: 9 } });
+    const session = new Session({ lead: new FakeProvider("a", [cut]), tools: [], system: "Be brief.", ctx: await tempContext(), bus: new Bus(), transcript: t, budget });
+    await session.send("go");
+    const marked = (m: Message) => m.parts.filter((p) => p.type === "text" && p.from === "limits");
+    const r = read(p);
+    expect(r.messages).toEqual(session.messages);
+    expect(r.messages.map((m) => marked(m).length)).toEqual([1, 0, 0]);
+    expect(r.calls).toEqual([]);
   });
 
   it("counts both calls of a reply whose results only look like a cut-off reply's", async () => {

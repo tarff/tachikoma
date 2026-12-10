@@ -912,6 +912,7 @@ const tasks = new Tasks({
     },
   }),
   budget, // asked before each subagent and command starts (release 12a plan, steps 16 and 17)
+  interactive, // how each subagent tells its model the limits (release 12a plan, step 25)
 });
 // The launch's stopper (release 12a plan, step 18): at a hard stop the budget stops every subagent and background
 // command through Tasks, each recorded with the limit (W31, W32). The promise of that stop is kept here, undefined until
@@ -1110,6 +1111,7 @@ const { session, pictures } = leadSession({
   offeredNow,
   filesChanged,
   budget, // the turn asks it first and carries its stop (release 12a plan, steps 14, 15 and 18)
+  interactive, // how the model is told its limits (release 12a plan, step 25)
 });
 // SessionStart's source, by how the launch opened the conversation (release 8b plan, Task 10): a copy opened as another
 // window holds the session is still a resume, as -c or -r asked for one.

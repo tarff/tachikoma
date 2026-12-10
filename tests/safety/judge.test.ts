@@ -376,6 +376,25 @@ describe("what the session keeps for the judge", () => {
     expect([existsSync(target), errors]).toEqual([false, []]);
   });
 
+  // Release 12a plan, step 25 (A19): the judge's request gets no part of the model's limits, with limits set, though the
+  // lead's requests had them.
+  it("adds none of the model's limits to the judge's request, with limits set", async () => {
+    const project = tempDir("tachi-judge-");
+    const target = path.join(tempDir("tachi-judge-"), "notes.txt");
+    const bus = new Bus();
+    const lead = new FakeProvider("lead", [callTool("c1", "write_file", { path: target, content: "new" }), reply("done")]);
+    const j = new FakeProvider("judge", [reply('{"allow": true}')]);
+    let session: Session | undefined;
+    const gate = new PermissionGate("auto", async () => true, undefined, { root: project, judge: judgeOf(j, () => session!, "", bus) });
+    const own = { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate };
+    session = new Session({ lead, tools: [writeFileTool], system: "test", ctx: own, bus, budget: new Budget({ limits: { requests: 9 } }) });
+    await session.send("write the notes");
+    expect(JSON.stringify(lead.seen)).toContain("Tachikoma's note, not the user's words.");
+    expect(j.seen).toHaveLength(1);
+    expect(j.seen[0]!.flatMap((m) => m.parts.filter((p) => p.type === "text" && p.from === "limits"))).toEqual([]);
+    expect(JSON.stringify(j.seen)).not.toContain("Tachikoma's note, not the user's words.");
+  });
+
   it("keeps no prompt for a subagent, whose brief the lead wrote, but keeps its calls", async () => {
     const lead = new FakeProvider("worker", [callTool("c1", "peek", { at: "a.txt" }), reply("found it")]);
     const session = new Session({ lead, tools: [peek], system: "test", ctx, bus: new Bus(), subagent: true });

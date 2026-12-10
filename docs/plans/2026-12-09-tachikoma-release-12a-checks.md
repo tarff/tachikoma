@@ -277,3 +277,35 @@ Served by model: anthropic/claude-haiku-5.5
 Check by hand (the builder's arithmetic, not the reply's): 29 prompt tokens x 0.0000001 + 5 reply tokens x 0.0000005 =
 0.0000029 + 0.0000025 = 0.0000054 dollars, the same as the reported `usage.cost`, so the reported cost matches the
 model list's price for this request.
+
+## 4. The claude-api guide on a countdown after tool results
+
+**Read on:** 2026-12-10 (step 25 of the build plan).
+
+**Source:** the claude-api skill bundled with Claude Code 2.1.340 (its model table is still marked "cached:
+2026-11-03"), file `shared/prompt-audit.md`. answers.md item 22 read the one bundled with Claude Code 2.1.335, at that
+file's lines 151, 152 and 223; in 2.1.340 the three sentences below are still there, at the same three lines, and are
+copied word for word.
+
+- The one that names Claude Sonnet 5.5 and its fix (line 223): "**User text in the wrong place** (targeting Claude
+  Sonnet 5.5 or Claude Haiku 5.5): a harness that delivers a user's mid-task message inside a `tool_result` block, or
+  as a mid-conversation system message right after a tool result, or, on Claude Sonnet 5.5, adds its own token
+  countdown after every tool result on an interactive session, can make the model read the user's words as a
+  possible prompt injection. Report each site with its fix from `shared/model-migration.md` -> Migrating to Claude
+  Sonnet 5.5 -> Behavioral shifts (user input as a text block after the last `tool_result`, harness notices in a
+  separate system message, no harness countdown after tool results on interactive sessions)."
+- The one on where a reminder sent each turn goes (line 151): "Remove the repetition and re-test; where a genuinely
+  per-turn reminder remains, send it as a turn-scoped (`clear_at`) system message - or a text block after the tool
+  results - and never delete earlier copies."
+- The one on a clock the code updates (line 152), which lists what is not a limit that may not be real: "Not this
+  row: a limit that other code, a config value or a comment shows the harness enforces or the owner chose, even as an
+  estimate, which is context (keep-list item 1); a limit in the task's own domain, such as a refund cap or a
+  customer's deadline (1e); a cap on reply length (1b, 1f); a line that says time matters, or what to do if a limit is
+  reached, and doesn't say how much is left or that it is running short; a clock the code updates as the run goes,
+  with or without a budget ("elapsed 340s / 1200s"); a token count, token budget or context warning the code writes
+  into the prompt as it runs, which is Group 4, "Budget countdowns"."
+
+**The user's choice (answer 22, with answer 23 for the second id):** on Claude Sonnet 5.5 in a window
+(`anthropic:claude-sonnet-5-5` or `openrouter:anthropic/claude-sonnet-5.5`), the model is told its limits only with
+the message that starts a turn, never after tool results; every other model, and every model in a `-p` run, is told
+them after tool results as well.

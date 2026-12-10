@@ -369,3 +369,46 @@ describe("budgetText: the controller's own stop gone wrong (W44) and a held sett
     expect(T.settingsHeld("unknown")).toBe(`${start}a request's charge was not reported, and the cost limit cannot be counted on alone${end}`);
   });
 });
+
+// Release 12a plan, step 25: what the model is told of its limits, W55 on the first line and W56 on the second
+// (section 3.15, approved by the user 2026-12-09, answers.md item 21), every sample line of that section word for word.
+describe("budgetText: the model's limits line and pacing hint (W55, W56)", () => {
+  const W56 =
+    "Tachikoma stops the work itself when a limit runs out, so there is no need to hurry, stop early or write hand-off notes because of these figures. Use what is left to do the task well.";
+  const lines = (s: BudgetSnapshot, counts: "working" | "wall" = "working") => T.limitsText(s, counts)?.split("\n");
+
+  it("writes each of the seven combinations of limits word for word, W56 on the second line", () => {
+    const cases: [BudgetSnapshot, string][] = [
+      [snap({ time: [14 * MIN, HOUR] }), "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: time 14m used of 1h, 46m left (only time spent working counts)."],
+      [snap({ requests: [12, 50] }), "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: model requests 12 used of 50, 38 left."],
+      [snap({ cost: [usd(42), usd(200)] }), "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: cost $0.42 used of $2.00, $1.58 left."],
+      [snap({ time: [14 * MIN, HOUR], requests: [12, 50] }), "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: time 14m used of 1h, 46m left (only time spent working counts); model requests 12 used of 50, 38 left."],
+      [snap({ time: [14 * MIN, HOUR], cost: [usd(42), usd(200)] }), "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: time 14m used of 1h, 46m left (only time spent working counts); cost $0.42 used of $2.00, $1.58 left."],
+      [snap({ requests: [12, 50], cost: [usd(42), usd(200)] }), "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: model requests 12 used of 50, 38 left; cost $0.42 used of $2.00, $1.58 left."],
+      [SAMPLE, "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: time 14m used of 1h, 46m left (only time spent working counts); model requests 12 used of 50, 38 left; cost $0.42 used of $2.00, $1.58 left."],
+    ];
+    for (const [s, w55] of cases) expect(lines(s)).toEqual([w55, W56]);
+  });
+
+  it("writes wall-clock counting and charges not reported, one and two", () => {
+    expect(lines({ ...SAMPLE, unknown: 1 }, "wall")).toEqual([
+      "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: time 14m used of 1h, 46m left (all time since launch counts); model requests 12 used of 50, 38 left; cost $0.42 confirmed of $2.00, $1.58 left, not counting 1 request whose charge was not reported.",
+      W56,
+    ]);
+    expect(lines({ ...SAMPLE, unknown: 2 }, "wall")).toEqual([
+      "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: time 14m used of 1h, 46m left (all time since launch counts); model requests 12 used of 50, 38 left; cost $0.42 confirmed of $2.00, $1.58 left, not counting 2 requests whose charge was not reported.",
+      W56,
+    ]);
+  });
+
+  it("gives no text when no limit is set, a charge not reported or not", () => {
+    expect(T.limitsText(snap({ time: [14 * MIN, undefined], requests: [12, undefined], cost: [usd(42), undefined] }), "working")).toBeUndefined();
+    expect(T.limitsText(snap({ unknown: 2 }), "wall")).toBeUndefined();
+  });
+
+  it("never writes left below zero when a limit is passed", () => {
+    expect(lines(snap({ time: [2 * HOUR, HOUR], requests: [60, 50], cost: [usd(250), usd(200)] }))![0]).toBe(
+      "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: time 2h used of 1h, 0m left (only time spent working counts); model requests 60 used of 50, 0 left; cost $2.50 used of $2.00, $0.00 left.",
+    );
+  });
+});

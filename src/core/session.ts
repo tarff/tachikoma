@@ -25,7 +25,7 @@ import { fromRoot } from "../skills/paths.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
 import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
-import { noSubagent, notRun, stoppedPartWay } from "./budgetText.js";
+import { limitsText, noSubagent, notRun, stoppedPartWay } from "./budgetText.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
 import { type Checkpoints, type Kept, LIST } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
@@ -390,6 +390,9 @@ export interface SessionOptions {
   // The run's budget controller (release 12a plan, step 14): what the window reports a refusal of something the user
   // asked for to (A9). The session's requests are metered by its providers, not here. None: no limit is set.
   budget?: Budget;
+  // Whether the launch is a window, not -p (release 12a plan, step 25): the lead's from the launch, a subagent's from
+  // Tasks; on Claude Sonnet 5.5 in a window the model is told its limits at a turn's start only (#limits).
+  interactive?: boolean;
 }
 
 // A call of the turn as the lesson ask sees it (step 26): the call's place in the record of calls, which a hook's
@@ -1642,7 +1645,8 @@ export class Session {
     if (!own.length) return;
     // The text waiting for the next request goes first (Task 8), taken so it goes into exactly one message, a switch's
     // after it (release 8e plan, step 14); the note from long-term memory goes in front of the prompt (8d plan, step 24).
-    // Before them all, the using-superpowers text when it is due (release 10 plan, step 20; the user's answer).
+    // Before them all, the using-superpowers text when it is due (release 10 plan, step 20; the user's answer). After
+    // them all, the model's limits (release 12a plan, step 25).
     const parts: Part[] = [
       ...this.#superpowersParts(),
       ...this.#hookParts(this.#nextText),
@@ -1650,6 +1654,7 @@ export class Session {
       ...recalled,
       ...own,
       ...this.#notes(),
+      ...this.#limits("first"),
     ];
     // The turn's request, kept for a shortening during the turn: after a first one it is no longer in the history.
     const asked: Message = { role: "user", parts };
@@ -1829,7 +1834,7 @@ export class Session {
         kept = true;
         bus.emit("hook-note", keptGoing(id, c.block ?? ""), true);
         const said: Part[] = given.map((text) => ({ type: "text", text: `${FEEDBACK}\n${text}`, from: "hooks" }));
-        this.#push({ role: "user", parts: [...said, ...this.#switchParts(), ...this.#waiting(), ...this.#notes()] });
+        this.#push({ role: "user", parts: [...said, ...this.#switchParts(), ...this.#waiting(), ...this.#notes(), ...this.#limits("going")] });
         when = "during";
         shortened = false;
         continue;
@@ -1907,7 +1912,10 @@ export class Session {
       // A batch that ends the turn leaves what waits for the lead waiting, so a background answer that came meanwhile
       // still starts a turn of its own (Codex review 5 of 8e, point 1).
       const ends = batch !== undefined && (batch.stop ?? batch.block) !== undefined;
-      const rest = [...this.#hookParts(), ...this.#switchParts(), ...(ends ? [] : this.#waiting()), ...this.#notes()];
+      // The model's limits last, only when the turn goes on to a request: not after a round the user or a hook stopped,
+      // nor a batch that ends the turn (release 12a plan, step 25; A19).
+      const goesOn = !round.stopped && !signal?.aborted && !ends;
+      const rest = [...this.#hookParts(), ...this.#switchParts(), ...(ends ? [] : this.#waiting()), ...this.#notes(), ...(goesOn ? this.#limits("results") : [])];
       if (!hooked) {
         this.#push({ ...message, parts: [...message.parts, ...rest] });
         grown();
@@ -2229,6 +2237,9 @@ export class Session {
       ...(this.#refusedPictures.has(lead.id) ? { refusedBy: lead.id } : {}),
       // Counted as the judge's is, apart from the conversation's context (stats.ts).
       onUsage: (u) => bus.emit("usage", { ...u, summary: true }),
+      // Inside a turn, the model's limits for the one new message, as the turn's first before its first round of calls
+      // and as tool results after; between turns none, as the next prompt brings its own (release 12a plan, step 25).
+      ...(when !== "between" && { limits: () => this.#limits(when === "start" ? "first" : "results") }),
     };
     const r = await shorten(s, when);
     if ("problem" in r) return r;
@@ -2999,6 +3010,18 @@ export class Session {
     }
   }
 
+  // The model's limits for a message the turn builds for its next request (release 12a plan, step 25; A19): the turn's
+  // first, a message of tool results, or a keep-going one. One part, W55 and W56 with the controller's figures now, to
+  // go last in the message; none with no controller or no limit set. In a window, when the model the turn's next
+  // request goes to is Claude Sonnet 5.5, only the turn's first message gets it, as the claude-api guide advises.
+  #limits(kind: "first" | "results" | "going"): Part[] {
+    const budget = this.opts.budget;
+    const text = budget && limitsText(budget.snapshot(), budget.counts);
+    if (!text) return [];
+    if (kind !== "first" && this.opts.interactive && SONNET_5_5.includes(this.#leading.id)) return [];
+    return [{ type: "text", text, from: "limits" }];
+  }
+
   // The line is written before the event, so every message is on disk before anything else sees it (release 8a plan,
   // choice 4). A failed write stops saving and never the turn (transcript.ts).
   // `tell`: false when the caller tells of it once the parts joined to it are in (the PostToolBatch round). `prompt`: a
@@ -3045,6 +3068,10 @@ export class Session {
 // one looked at, the three a copy out with nothing expected gives (exec/local.ts, copyOut).
 const skipped = (s: Skipped): string =>
   s.why === "link" ? REWIND_WORDS.reasons.link : s.why === "other" ? REWIND_WORDS.reasons.notPlain : REWIND_WORDS.reasons.elsewhere;
+
+// Claude Sonnet 5.5, directly and through OpenRouter: on it, in a window, the model is told its limits at a turn's start
+// only, never after tool results (#limits; the release 12a checks file's section 4; answers.md items 22 and 23).
+const SONNET_5_5 = ["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"];
 
 // The approved line for a shortening that failed (release 8a plan, "Lines this plan adds"); /compact's stop says it too.
 export const cannot = (reason: string) => `The conversation could not be shortened (${reason}); it is unchanged.`;
