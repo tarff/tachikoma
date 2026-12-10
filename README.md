@@ -304,7 +304,8 @@ In `auto`, Tachikoma decides each action in this order, as Claude Code's auto mo
    never asked about it.
 3. Everything else goes to the judge: a second model, asked in a fresh request with no tools whether
    the action is a reasonable step toward what you asked for. A yes runs the action. A no goes back
-   to the model with the judge's reason (`The judge refused: <reason>`), so it can try another way.
+   to the model with the judge's reason (`The judge refused: <reason>`), so it can take a different
+   step; it is told not to reach the refused result another way.
 
 - **What the judge sees:** your own prompts in this session, as you typed them; the tool calls made
   so far, each tool's name and what it was given, but never what it returned (a file write shows
