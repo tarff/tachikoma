@@ -13,8 +13,9 @@ reviews of it the same day, one by the user and one checked line by line against
 that several of its statements did not hold and that it left cases open. The design was revised:
 choices 12 to 21 below are the user's answers to the points that needed a choice, and choice 9 was
 replaced by choice 15. A second review by the user, of the revised version (4189f1d), led to choices
-22 and 23. The points that did not need a choice are settled by keeping existing rules, each named
-where it applies; "Settled from the reviews" lists them.
+22 and 23, and a re-check of that revision replaced choice 23 by choice 24. The points that did not
+need a choice are settled by keeping existing rules, each named where it applies; "Settled from the
+reviews" lists them.
 
 ## The choices
 
@@ -58,8 +59,10 @@ where it applies; "Settled from the reviews" lists them.
     chosen: "Carry over").
 22. **A nested writer's kept changes, once its parent's copy is gone:** they apply to the folder the
     parent merged into (option chosen: "Parent's destination").
-23. **A rewind while a writer runs:** writers started at or after the restore point are stopped
-    first, their copies kept (option chosen: "Stop it, keep copy").
+23. *Replaced by choice 24.* (It assumed a rewind can start while a writer runs; `/rewind` is
+    refused then, src/tui/app/rewind.ts.)
+24. **Rewinding while subagents run:** stays refused, as today (option chosen: "Keep today's
+    refusal").
 
 Section 4's one open point in the first version, an `agent` name Tachikoma does not know, was shown
 as "runs as a reader" and approved as shown.
@@ -224,8 +227,13 @@ merge goes through four steps, each a state the writer shows in `/tasks`:
 
    **The log.** Each file's step is written to the writer's applied log, and flushed to disk,
    before it is made, with the file's fingerprint before the merge and the one it will have after,
-   as copy mode's apply log does today (src/sandbox/apply.ts, `logRow` and `appliedSoFar`). Once
-   every file is written, a last row marks the merge done, and only then is the copy removed.
+   as copy mode's apply log does today (src/sandbox/apply.ts, `logRow` and `appliedSoFar`). The
+   log sits with the writer's copy (`writers/<session>/<tN>/`), and its first row names the folder
+   the merge writes into and where its backups go: copy mode's log has neither, as it always applies
+   to the folder its copy was taken from, while a writer's leftover can apply to its parent's
+   destination (choice 22) or, from copy mode, to the real project. Recovery reads both from that
+   row, never from the manifest. Once every file is written, a last row marks the merge done, and
+   only then is the copy removed.
 
    **Undoing.** If a write fails, the steps already begun are undone in reverse order. Each file is
    judged by its fingerprint now: one with the merge's "after" fingerprint is put back (a replaced
@@ -244,10 +252,10 @@ code as the lead's own edits are, under the prompt during which the merge is wri
 that started the writer: Restore code takes each file's earliest record from the restore point on
 (src/core/checkpoints.ts), so recording a late merge under an early prompt would put back the wrong
 text when the lead edited the file in between. Restore code takes the same lock as merges. So
-rewinding to before any prompt puts files back as they were then, merged or not. A rewind first
-stops writers started at or after the restore point, keeping their copies for `tachi review`
-(choice 23); writers started earlier go on, and their later merges pass the conflict check against
-the rewound folder.
+rewinding to before any prompt puts files back as they were then, merged or not. `/rewind` stays
+refused while any subagent or background command runs or waits (choice 24; src/tui/app/rewind.ts),
+writers included, so a rewind never races a merge in this session; the shared lock covers `tachi
+review` applying from another terminal.
 
 **Afterwards** the lead's search index and file-change hooks see the change (today a subagent's
 `filesMayHaveChanged` is ignored, src/core/session.ts), and the copy is removed.
@@ -505,8 +513,10 @@ After release, real token counts from 12b sessions can confirm the per-check cos
   - crashes just before and just after a file's swap, after the done row but before the copy is
     removed, and halfway through an undo; a file someone changed after the crash left alone;
   - Restore code putting merged files back; a writer started at prompt 1 merging after the lead
-    edited the same file at prompt 2, then a rewind to before prompt 1 and to before prompt 2; a
-    rewind while a writer runs stopping it and keeping its copy;
+    edited the same file at prompt 2, then a rewind to before prompt 1 and to before prompt 2;
+    `/rewind` refused while a writer runs or waits to merge;
+  - recovery of a leftover applied to its parent's destination and of a copy-mode leftover applied
+    to the real project, each undone in the folder its log names;
   - a nested writer kept after a conflict, then its parent merging (with and without changes of
     its own), then the child applied by `tachi review` to the parent's destination.
 - **Held to the copy:** with the sandbox off, reads and writes outside the copy refused in every
