@@ -249,11 +249,12 @@ this repository, and the folder is removed at the end. The 60 seconds and the 50
 this check only.
 
 From this repository's folder, run these lines one at a time. The first two note where this repository is and make
-the empty folder; the last two come back and remove it.
+the empty folder; the last two come back and remove it. If the second line fails because the folder already exists,
+stop: look inside it and remove it yourself before going on, as the last line would delete whatever it holds.
 
 ```
 $repo = (Get-Location).Path
-$scratch = Join-Path $env:TEMP "release-12a-checklist-run"; New-Item -ItemType Directory -Force $scratch | Out-Null; Set-Location $scratch
+$scratch = Join-Path $env:TEMP "release-12a-checklist-run"; New-Item -ItemType Directory -ErrorAction Stop $scratch | Out-Null; Set-Location $scratch
 node "$repo\dist\cli.js" --lead anthropic:claude-haiku-5-5 --mode auto --max-requests 8 -p "Use the shell tool to start Start-Sleep -Seconds 60 in the background, with background set to true and timeout set to 5000. Then reply that it started. When you are later told the command has ended, quote word for word what you were told."
 Set-Location $repo
 Remove-Item -Recurse -Force $scratch
