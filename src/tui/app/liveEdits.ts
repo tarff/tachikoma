@@ -182,7 +182,7 @@ export const liveEdits = (ui: UI, fns: Fns) => {
   // One entry's new value, `s` the file's, `now` what applies (above) and `was` the file's before the edit, with its line.
   // A lead or a screen waits for next() (queue.ts). A model the file names that cannot be made is said, as at launch
   // (cli.tsx), and the one before is kept; so is one a dollar limit standing alone could not count (priceless).
-  const applyEntry = (key:(typeof LIVE)[number], s: Settings, now: ReturnType<typeof resolve>, was: Settings) => {
+  const applyEntry = (key: (typeof LIVE)[number], s: Settings, now: ReturnType<typeof resolve>, was: Settings) => {
     const line = (value: string) => fns.note(gray(`${key} is now ${value}${FROM}`));
     const model = (spec: string | undefined) => {
       if (!spec) return undefined; // an empty --fallback or --worker is none at launch too (cli.tsx)

@@ -16888,17 +16888,19 @@ describe("App's PreModelSwitch hooks (release 8e plan, step 13)", { timeout: 60_
   });
 
   // Release 12a plan, step 21 (A18): a dollar limit standing alone cannot count a model with no price, so /lead and a
-  // pick refuse one with W23, red, before any hook or shortening, the lead staying; with a request limit as well the
-  // switch goes ahead. The limits are fixtures (A17).
+  // pick refuse one with W23, red, before any hook or shortening, the lead staying; with a time limit as well the
+  // switch goes ahead (step 21's review), and with a request limit as well. The limits are fixtures (A17).
   it("no price: refuses /lead and a pick of a model with no price under a dollar limit alone with W23, before any " +
-    "hook; with a request limit as well it switches", async () => {
+    "hook; with a time limit or a request limit as well it switches", async () => {
     const W23 = "fake:b was not made the lead: it has no price, so the cost limit needs a time or request limit as " +
       "well (/budget time or /budget requests).";
     const runs = switchRuns();
     const budget = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
     const lead = named("ollama:a");
     const listed: ModelGroup[] = [{ provider: "ollama", models: ["a"] }, { provider: "fake", models: ["b"] }];
-    const opts = { budget, lead, worker: named("ollama:w"), models: listed, newLead: new FakeProvider("b", []) };
+    const [b, c] = [new FakeProvider("b", []), new FakeProvider("c", [])];
+    const makeLead = (spec: string) => (spec === "fake:c" ? c : b);
+    const opts = { budget, lead, worker: named("ollama:w"), models: listed, makeLead };
     await inColour(1, async () => {
       const { app, session } = await mount([], { ...opts, hooks: [switchHook()] });
       const plain = () => stripVTControlCharacters(app.lastFrame()!).replaceAll(/ *\n */g, " ");
@@ -16912,10 +16914,15 @@ describe("App's PreModelSwitch hooks (release 8e plan, step 13)", { timeout: 60_
       await press(app, "\r");
       await vi.waitFor(() => expect(plain().split(W23)).toHaveLength(3), WATCHED);
       expect([session.lead, runs]).toEqual([lead, []]);
-      budget.set("requests", 10);
+      budget.set("time", 3_600_000);
       await type(app, "/lead fake:b");
       await vi.waitFor(() => expect(plain()).toContain("lead is now fake:b"), WATCHED);
       expect([session.lead.id, preRuns(runs).length]).toEqual(["fake:b", 1]);
+      budget.set("requests", 10);
+      budget.set("time", undefined);
+      await type(app, "/lead fake:c");
+      await vi.waitFor(() => expect(plain()).toContain("lead is now fake:c"), WATCHED);
+      expect([session.lead.id, preRuns(runs).length]).toEqual(["fake:c", 2]);
     });
   });
 

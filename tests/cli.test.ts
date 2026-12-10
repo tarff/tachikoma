@@ -2077,6 +2077,39 @@ setInterval(() => {}, 1000);`,
     expect([existsSync(path.join(s.proj, "marked")), s.asked()]).toEqual([false, 2]);
   });
 
+  // Release 12a plan, step 21's review (answers.md item 49): the launch hands the skill tool's `models` the
+  // dollar-limit check, as the window launched for real on the stand-in terminal (windowLater) shows. With --max-cost
+  // alone and a priced lead (the stand-in above), a typed skill whose `model` line names a model with no price stays on
+  // the lead with W25; the check comes before that model is made, and the turn's one request reaches the lead's
+  // stand-in. The openai: address is one nothing listens at, so nothing is sent anywhere else. 60 s and a 15 s wait, as
+  // the window's other cases have.
+  it("hands a typed skill's model the launch's dollar-limit check: with --max-cost alone, W25 and the turn on the " +
+    "lead", { timeout: 60_000 }, async () => {
+    const s = await unreported({ text: "looked", priced: true });
+    const home = homeWith("{}");
+    const skills = path.join(home.HOME, ".tachikoma", "skills", "look");
+    mkdirSync(skills, { recursive: true });
+    const text = "---\nname: look\ndescription: Looks\nmodel: openai:gpt-5.5\n---\nLook $ARGUMENTS\n";
+    writeFileSync(path.join(skills, "SKILL.md"), text);
+    const env = { ...s.env, ...home, OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" };
+    const w = windowLater("--lead", s.lead, "--max-cost", "1", env);
+    // Run together, as the window wraps a long line.
+    const said = () => stripVTControlCharacters(w.stdout()).replace(/\s+/g, "");
+    const WAIT = { timeout: 15_000 };
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    await vi.waitFor(() => expect(said()).toContain(`Tachikoma${version}`), WAIT);
+    // The line typed, then Enter as a key of its own, 200 ms after, as windowLater's exit() types /exit.
+    w.write("/look here");
+    await sleep(200);
+    w.write("\r");
+    const W25 = "/look stays on the lead: openai:gpt-5.5 has no price, so the cost limit needs a time or request " +
+      "limit as well.";
+    await vi.waitFor(() => expect(said()).toContain(W25.replace(/\s+/g, "")), WAIT);
+    await vi.waitFor(() => expect(said()).toContain("looked"), WAIT);
+    expect(s.asked()).toBe(1);
+    expect(await w.exit()).toBe(0);
+  });
+
   // Release 12a plan, step 19: -p and the limits. The limit's line (W5 to W8) on stderr once, the totals (W9) at the
   // run's end, exit code 3 when a limit stopped the run before it finished (A7), the `limit` event with --json (3.10).
   const totals = (...lines: string[]) => `${lines.join("\n")}\n`;
