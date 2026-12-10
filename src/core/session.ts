@@ -1173,6 +1173,9 @@ export class Session {
       if (hooks && !(await this.#aroundShortening(hooks, "PostCompact", { trigger: "manual", compact_summary: r.summary }, "manual", signal))) {
         return { problem: CANCELLED, through };
       }
+      // A hard stop that came while it ran saves nothing, as a shortening's (#shorten; answers.md items 33 and 57).
+      const budget = this.opts.budget;
+      if (budget?.signal.aborted) throw budget.stopRefusal();
       t.write({ t: "summarized", side, n, message: r.message });
       // Saved only when the write returns with saving still going, as a rewound line (Q21 (a)).
       if (t.failed !== null) {

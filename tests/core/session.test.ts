@@ -3470,6 +3470,31 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       expect([errors.length, lead.seen.length]).toEqual([1, 4]);
     });
 
+    // Codex's review, carried to the rewind menu (answers.md item 57): the summary's own charge can bring a hard stop
+    // after its reply came back (Meter.run). Here its request sets a time limit already passed on the wall clock as it
+    // answers. Nothing is saved or changed: the stop's refusal is thrown, its hit already reported, so the window's
+    // report of it (rewind.ts, userRefused) says nothing more, as at /compact (item 33).
+    it("saves and changes nothing when its summary's charge brings a hard stop, throwing the stop's refusal", async () => {
+      const budget = new Budget({ counts: "wall", start: 0, now: () => 120_000 });
+      const hits: string[] = [];
+      budget.onHit((r) => hits.push(r));
+      const stopping = () => {
+        budget.set("time", 60_000);
+        return summaryOf("S");
+      };
+      const lead = new Lead("fake:a", [...three(), stopping], 1_000_000);
+      const { session, transcript, summaries, errors } = await started(lead, { budget });
+      await talk(session, "one", "two", "three");
+      const messages = structuredClone(session.messages);
+      const lines = savedLines(transcript).length;
+      const refused = await session.summarize(2, "up to").catch((err: unknown) => err);
+      expect(refused).toBeInstanceOf(BudgetRefusal);
+      expect(refused).toMatchObject({ reason: "time" });
+      expect([savedLines(transcript).length, session.messages, summaries, errors, hits]).toEqual([lines, messages, [], [], ["time"]]);
+      budget.userRefused(refused as BudgetRefusal); // as the window reports it (rewind.ts)
+      expect(hits).toEqual(["time"]);
+    });
+
     // Q14 (a): the line is saved, but the file cannot be read back.
     it("says Q14's line when its saved line cannot be read back, refusing every later prompt, rewind and summary with it", async () => {
       const lead = new Lead("fake:a", [...three(), summaryOf("S")], 1_000_000);
