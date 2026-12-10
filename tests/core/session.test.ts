@@ -3819,6 +3819,38 @@ process.stdin.setEncoding("utf8").on("data", (d) => (t += d)).on("end", () => {
       expect(rescue.seen[0]!.messages.map((m) => marked(m))).toEqual([[told(4)]]);
     });
 
+    // The same copy leaves the part out of a keep-going message (answers.md item 68): a Stop hook that blocks each time,
+    // so the turn goes on until its 8 blocks in a row; the lead's second request is refused and rescued.
+    it("in a window, a refusal after a Stop hook's block sends a Sonnet 5.5 fallback the keep-going message without its part", async () => {
+      const budget = limited();
+      const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+      const again = Array.from({ length: 7 }, () => reply("again"));
+      const lead = new Counted("anthropic:claude-opus-5-5", [reply("first"), refused, ...again], null, budget);
+      const rescue = new Counted("anthropic:claude-sonnet-5-5", [reply("rescued")], null, budget);
+      const stop = JSON.stringify({ decision: "block", reason: "go on" });
+      const { session } = await setup(lead, { budget, interactive: true, fallback: rescue }, [{ event: "Stop", stdout: stop }]);
+      await session.send("hi");
+      const going = { type: "text", text: "Stop hook feedback:\ngo on", from: "hooks" };
+      expect(rescue.seen[0]!.messages.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+      expect(rescue.seen[0]!.messages[2]!.parts).toEqual([going]);
+      expect(session.messages.slice(0, 3).map((m) => marked(m))).toEqual([[told(0)], [], [told(1)]]);
+      expect(session.messages[2]!.parts).toEqual([going, told(1)]);
+    });
+
+    // The pictures question's retry to that fallback is sent the same copy (answers.md item 68).
+    it("in a window, a Sonnet 5.5 fallback sent again without the pictures is sent the copy without the part again", async () => {
+      const budget = limited();
+      const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+      const lead = new Counted("anthropic:claude-opus-5-5", [callTool("c1", "echo", { text: "one" }), refused], null, budget);
+      const failed = Object.assign(new Error("failed with 400"), { status: 400 });
+      const rescue = new Counted("anthropic:claude-sonnet-5-5", [failed, reply("rescued")], null, budget);
+      const { session } = await setup(lead, { budget, interactive: true, fallback: rescue, ask: async () => true });
+      await session.send([{ type: "text", text: "see " }, { type: "image", id: 1, mediaType: "image/png", data: Buffer.from([0x89, 0x50, 0x4e, 0x47]) }]);
+      expect(rescue.seen.map((r) => r.refusedBy)).toEqual([undefined, "anthropic:claude-sonnet-5-5"]);
+      expect(rescue.seen.map((r) => r.messages.map((m) => marked(m)))).toEqual([[[told(0)], [], []], [[told(0)], [], []]]);
+      expect(marked(session.messages[2]!)).toEqual([told(1)]);
+    });
+
     it("adds none on /compact between turns", async () => {
       const budget = limited();
       const lead = new Counted("fake:a", [measured("noted"), summaryOf("Compacted.")], 1_000_000, budget);
@@ -11366,6 +11398,46 @@ describe("Session, the model told its limits (release 12a plan, step 25)", { tim
       await session.send("hi");
       expect(rescue.seen[0]).toEqual(lead.seen[1]);
       expect(rescue.seen[0]!.at(-1)!.parts).toEqual([result(), told(1)]);
+    });
+
+    // The mirror case (answers.md item 68, "Add the note"): a Sonnet 5.5 lead's tool results hold no part in a window, so
+    // a rescue by another model is sent a copy whose newest message ends with the part, its figures at the retry.
+    it("as the lead in a window, refusing after a tool round, has another fallback sent the part after the results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(opus, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [call(), refused], budget, id: sonnet, interactive: true, fallback: rescue });
+      await session.send("hi");
+      expect(lead.seen[1]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+      expect(rescue.seen[0]!.at(-1)!.parts).toEqual([result(), told(2)]);
+      expect(rescue.seen[0]!.slice(0, -1)).toEqual(lead.seen[1]!.slice(0, -1));
+      expect(session.messages.map((m) => marked(m))).toEqual([[told(0)], [], [], []]);
+    });
+
+    it("as the lead in a window, refusing the turn's first request, has another fallback sent its part once", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(opus, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [refused], budget, id: sonnet, interactive: true, fallback: rescue });
+      await session.send("hi");
+      expect(rescue.seen[0]).toEqual(lead.seen[0]);
+      expect(rescue.seen[0]!.at(-1)!.parts).toEqual([hi, told(0)]);
+    });
+
+    it("as the lead in a -p launch, refusing after a tool round, has another fallback sent the lead's messages", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(opus, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [call(), refused], budget, id: sonnet, interactive: false, fallback: rescue });
+      await session.send("hi");
+      expect(rescue.seen[0]).toEqual(lead.seen[1]);
+      expect(rescue.seen[0]!.at(-1)!.parts).toEqual([result(), told(1)]);
+    });
+
+    it("as the lead in a window with no limit set, has another fallback sent no part", async () => {
+      const budget = new Budget();
+      const rescue = new Model(opus, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [call(), refused], budget, id: sonnet, interactive: true, fallback: rescue });
+      await session.send("hi");
+      expect(rescue.seen[0]).toEqual(lead.seen[1]);
+      expect(rescue.seen[0]!.flatMap(marked)).toEqual([]);
     });
   });
 

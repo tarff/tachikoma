@@ -1764,8 +1764,8 @@ export class Session {
         // The refused reply is discarded, never stored, so the history stays append-only.
         const refused = { kind: "refusal", attempted: `response from ${lead.id}`, message: turn.cutOff.detail, lead: lead.id } as const;
         answeredBy = rescue;
-        // A Sonnet 5.5 fallback in a window is sent its own copy, decided now (#forSonnet).
-        const rescued = await this.#request(rescue, signal, this.#forSonnet(rescue));
+        // In a window, the history its own model would have, decided now (#forRescue).
+        const rescued = await this.#request(rescue, signal, this.#forRescue(lead, rescue));
         // The rescue's "too long" answer is reported as it came: only the lead's request is shortened for.
         if (rescued && "tooLong" in rescued) this.#failed(rescue, rescued.tooLong);
         turn = rescued && !("tooLong" in rescued) && !("failed" in rescued) ? rescued : undefined;
@@ -1953,7 +1953,7 @@ export class Session {
   // One request. Its usage is reported even if the reply is then discarded, because it is billed. A "too long" answer is
   // handed back as it came, with nothing said, for the turn to shorten the history (release 8a plan, choice 20).
   // A failure is handed back as it was shown, for StopFailure, and undefined only for a stop, wherever it came (release
-  // 8e plan, step 10). `history`: the one a Sonnet 5.5 fallback is sent in place of the conversation's (#forSonnet).
+  // 8e plan, step 10). `history`: the one a rescue's fallback is sent in place of the conversation's (#forRescue).
   async #request(provider: Provider, signal?: AbortSignal, history?: History): Promise<Turn | { tooLong: unknown } | { failed: ErrorEvent } | undefined> {
     const { bus } = this.opts;
     const refused = this.#refusedPictures.has(provider.id);
@@ -3022,31 +3022,44 @@ export class Session {
   }
 
   // The model's limits for a message the turn builds for its next request (release 12a plan, step 25; A19): the turn's
-  // first, a message of tool results, or a keep-going one. One part, W55 and W56 with the controller's figures now, to
-  // go last in the message; none with no controller or no limit set, and none when a limit already blocks, as the next
-  // request is then refused and the turn ends with the message unread (A19; answers.md item 46). In a window, when the
-  // model the turn's next request goes to is Claude Sonnet 5.5, only the turn's first message gets it, as the
-  // claude-api guide advises. A Sonnet 5.5 fallback is sent a copy without them instead (#forSonnet).
+  // first, a message of tool results, or a keep-going one: #limitsNow's part, to go last in the message. In a window,
+  // when the model the turn's next request goes to is Claude Sonnet 5.5, only the turn's first message gets it, as the
+  // claude-api guide advises. A rescue's fallback is sent the history its own model would have (#forRescue).
   #limits(kind: "first" | "results" | "going"): Part[] {
+    if (kind !== "first" && this.opts.interactive && SONNET_5_5.includes(this.#leading.id)) return [];
+    return this.#limitsNow();
+  }
+
+  // One part, W55 and W56 with the controller's figures now; none with no controller or no limit set, and none when a
+  // limit already blocks, as the next request is then refused and the turn ends with the message unread (A19;
+  // answers.md item 46).
+  #limitsNow(): Part[] {
     const budget = this.opts.budget;
     const now = budget?.snapshot();
     const text = budget && now && now.blocked === undefined && limitsText(now, budget.counts);
-    if (!text) return [];
-    if (kind !== "first" && this.opts.interactive && SONNET_5_5.includes(this.#leading.id)) return [];
-    return [{ type: "text", text, from: "limits" }];
+    return text ? [{ type: "text", text, from: "limits" }] : [];
   }
 
-  // The history a refusal's rescue sends a Claude Sonnet 5.5 fallback in a window, decided as it is sent: a copy whose
-  // tool results and keep-going messages hold none of the model's limits, as that model's own would not; the messages
-  // that start a turn, and a shortening's, keep theirs, and the conversation and its transcript keep every part (the
-  // review of ea0ee82; answers.md items 66 and 67). None, the history as it is, for another fallback or under -p.
-  #forSonnet(rescue: Provider): History | undefined {
-    if (!this.opts.interactive || !SONNET_5_5.includes(rescue.id)) return undefined;
+  // The history a refusal's rescue sends its fallback in a window, decided as it is sent, by the model it goes to, as
+  // `lead`'s messages were built for `lead`; a copy, the conversation and its transcript keeping every part as it is.
+  // To Claude Sonnet 5.5: tool results and keep-going messages hold none of the model's limits, as that model's own
+  // would not; the messages that start a turn, and a shortening's, keep theirs (the review of ea0ee82; answers.md
+  // items 66 and 67). From a Sonnet 5.5 lead to another model: the newest message, when it holds none, ends with
+  // #limitsNow's part, as that model's would (item 68). None, the history as it is, otherwise or under -p.
+  #forRescue(lead: Provider, rescue: Provider): History | undefined {
+    if (!this.opts.interactive) return undefined;
     const limits = (p: Part) => p.type === "text" && p.from === "limits";
-    const going = (p: Part | undefined) => p?.type === "text" && p.from === "hooks" && p.text.startsWith(`${FEEDBACK}\n`);
-    const after = (m: Message) => m.parts.some((p) => p.type === "tool_result") || going(m.parts[0]);
-    const messages = this.messages.map((m) => (after(m) && m.parts.some(limits) ? { ...m, parts: m.parts.filter((p) => !limits(p)) } : m));
-    return { messages, under: (m) => this.#under.get(m) };
+    const under = (m: Message) => this.#under.get(m);
+    if (SONNET_5_5.includes(rescue.id)) {
+      const going = (p: Part | undefined) => p?.type === "text" && p.from === "hooks" && p.text.startsWith(`${FEEDBACK}\n`);
+      const after = (m: Message) => m.parts.some((p) => p.type === "tool_result") || going(m.parts[0]);
+      const messages = this.messages.map((m) => (after(m) && m.parts.some(limits) ? { ...m, parts: m.parts.filter((p) => !limits(p)) } : m));
+      return { messages, under };
+    }
+    const last = this.messages.at(-1);
+    if (!SONNET_5_5.includes(lead.id) || !last || last.parts.some(limits)) return undefined;
+    const part = this.#limitsNow();
+    return part.length ? { messages: [...this.messages.slice(0, -1), { ...last, parts: [...last.parts, ...part] }], under } : undefined;
   }
 
   // The line is written before the event, so every message is on disk before anything else sees it (release 8a plan,
@@ -3097,7 +3110,7 @@ const skipped = (s: Skipped): string =>
   s.why === "link" ? REWIND_WORDS.reasons.link : s.why === "other" ? REWIND_WORDS.reasons.notPlain : REWIND_WORDS.reasons.elsewhere;
 
 // Claude Sonnet 5.5, directly and through OpenRouter: on it, in a window, the model is told its limits at a turn's start
-// only, never after tool results (#limits, #forSonnet; the release 12a checks file's section 4; answers.md items 22 and
+// only, never after tool results (#limits, #forRescue; the release 12a checks file's section 4; answers.md items 22 and
 // 23).
 const SONNET_5_5 = ["anthropic:claude-sonnet-5-5", "openrouter:anthropic/claude-sonnet-5.5"];
 
