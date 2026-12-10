@@ -1940,6 +1940,138 @@ setInterval(() => {}, 1000);`,
     expect(await w.exit()).toBe(0);
   });
 
+  // Release 12a plan, step 20's re-check (answers.md items 47 (1) and 51): the launch hands the window the budget's stop
+  // while it is under way, so a close waits for it. The window is launched for real on the stand-in terminal, in copy
+  // mode with the stand-in Docker in its "held-kill" form (tests/standin/docker.mjs): a box command `sleep ...` runs until
+  // it is stopped, and the stop's kill in the box is held until the case writes its release file. In never mode the
+  // lead's stand-in starts `sleep 600` in the background, then answers; the time limit runs out while that command works,
+  // and the budget's stop sends the kill. /exit comes while the kill is held, the release HELD ms after: the box is
+  // removed (Docker's `rm -f b0x`) only once the kill was let go, and the window closes with exit 0. A pass does not
+  // hang on HELD; only catching a close that does not wait does: measured 2026-12-10, such a close removed the box 54 ms
+  // after /exit, and with the wait no removal came in 10 s. --max-time 3s leaves the turn room to start the command on a
+  // busy machine (a turn the limit stops first starts none, and the wait for the kill fails): measured, the command
+  // reached the box 102-114 ms after Enter. 60 s and a 15 s wait, as the window's other cases have.
+  it("hands the window the budget's stop under way: a close waits for its kill in the box before removing the box",
+    { timeout: 60_000 }, async () => {
+      const HELD = 2000;
+      const WAIT = { timeout: 15_000 };
+      const { proj, data } = place();
+      const log = path.join(path.dirname(proj), "docker.log");
+      const release = path.join(path.dirname(proj), "release");
+      let asked = 0;
+      const server = http.createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          const args = JSON.stringify({ command: "sleep 600", background: true });
+          const call = { id: "c1", type: "function", function: { name: "shell", arguments: args } };
+          const first = asked++ === 0;
+          const message = first ? { role: "assistant", content: null, tool_calls: [call] } : { role: "assistant", content: "started" };
+          const choice = { index: 0, finish_reason: first ? "tool_calls" : "stop", message };
+          const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+          const reply = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply));
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      onTestFinished(() => {
+        server.close();
+        server.closeAllConnections();
+      });
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+      const env = {
+        cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, TACHI_TEST_STANDIN_DOCKER: "held-kill",
+        TACHI_TEST_STANDIN_LOG: log, TACHI_TEST_STANDIN_RELEASE: release,
+      };
+      const flags = ["--lead", "openai:lead", "--sandbox", "copy", "--mode", "never", "--max-time", "3s", "--no-memory"];
+      const w = screenLater([...flags, env], ["tests/standin/register.mjs"], true);
+      // Each Docker command the launch ran, its arguments joined by spaces.
+      const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => (JSON.parse(l) as string[]).join(" ")) : []);
+      // A line typed, then Enter as a key of its own, 200 ms after, as windowLater's exit() types /exit.
+      const typed = async (line: string) => {
+        w.write(line);
+        await sleep(200);
+        w.write("\r");
+      };
+      const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+      await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain(`Tachikoma ${version}`), WAIT);
+      await typed("start it");
+      await vi.waitFor(() => expect(calls().some((c) => c.startsWith("exec b0x bash -c touch "))).toBe(true), WAIT);
+      await typed("/exit");
+      await sleep(HELD);
+      writeFileSync(release, "");
+      expect(await w.closed()).toBe(0);
+      const done = calls();
+      expect(done).toContain("released");
+      expect(done.indexOf("rm -f b0x")).toBeGreaterThan(done.indexOf("released"));
+    });
+
+  // Release 12a plan, step 25's review and step 20's re-check (answers.md items 46 (2), 47 (2) and 51): the launch tells
+  // the lead's session it is in a window, so a lead on Claude Sonnet 5.5 is told its limits at the turn's start only,
+  // never after a tool's result (A19; items 22 and 23). The window is launched for real on the stand-in terminal, its
+  // lead a stand-in speaking Anthropic's API as claude-sonnet-5-5, with --max-requests 5: its first reply reads
+  // notes.txt, which no mode asks about, and its second answers. The first request's newest message, the typed prompt,
+  // ends with the limits part (W55); the second's, the tool's result, has none. 60 s and a 15 s wait, as the window's
+  // other cases have.
+  it("tells a Sonnet 5.5 lead in the window its limits at the turn's start only, not after a tool's result",
+    { timeout: 60_000 }, async () => {
+      const WAIT = { timeout: 15_000 };
+      const model = "claude-sonnet-5-5";
+      const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+      const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+      const streamed = (block: object, delta: object, stop: string) => [
+        event("message_start", { message: { id: "m", type: "message", role: "assistant", model, content: [], stop_reason: null, usage } }),
+        event("content_block_start", { index: 0, content_block: block }),
+        event("content_block_delta", { index: 0, delta }),
+        event("content_block_stop", { index: 0 }),
+        event("message_delta", { delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 1 } }),
+        event("message_stop", {}),
+      ].join("");
+      const replies = [
+        streamed({ type: "tool_use", id: "c1", name: "read_file", input: {} },
+          { type: "input_json_delta", partial_json: JSON.stringify({ path: "notes.txt" }) }, "tool_use"),
+        streamed({ type: "text", text: "" }, { type: "text_delta", text: "done" }, "end_turn"),
+      ];
+      const sent: { messages: unknown[] }[] = [];
+      const server = http.createServer((req, res) => {
+        let body = "";
+        req.setEncoding("utf8");
+        req.on("data", (d: string) => (body += d));
+        req.on("end", () => {
+          const json = (o: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o));
+          const at = req.url ?? "";
+          if (at.startsWith("/v1/models/")) return json({ type: "model", id: model, max_input_tokens: 50_000 });
+          if (at.startsWith("/v1/messages/count_tokens")) return json({ input_tokens: 10 });
+          sent.push(JSON.parse(body));
+          const next = replies[sent.length - 1];
+          if (!next) return res.writeHead(500).end();
+          res.writeHead(200, { "content-type": "text/event-stream" }).end(next);
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      onTestFinished(() => {
+        server.close();
+        server.closeAllConnections();
+      });
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const { proj, data, dir } = place();
+      writeFileSync(path.join(proj, "notes.txt"), "notes\n");
+      const env = { cwd: proj, TACHI_DATA_DIR: data, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: url };
+      const w = windowLater("--lead", `anthropic:${model}`, "--max-requests", "5", env);
+      const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+      await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain(`Tachikoma ${version}`), WAIT);
+      w.write("read the notes");
+      await sleep(200);
+      w.write("\r");
+      const reply = { role: "assistant", parts: [{ type: "text", text: "done" }] };
+      await vi.waitFor(() => expect(savedOne(dir).read.messages.at(-1)).toMatchObject(reply), WAIT);
+      expect(await w.exit()).toBe(0);
+      const NOTE = "Tachikoma's note, not the user's words.";
+      const newest = sent.map((s) => JSON.stringify(s.messages.at(-1)));
+      expect(newest).toHaveLength(2);
+      expect([newest[0]!.includes("read the notes"), newest[0]!.includes(NOTE)]).toEqual([true, true]);
+      expect([newest[1]!.includes('"tool_result"'), newest[1]!.includes(NOTE)]).toEqual([true, false]);
+    });
+
   // The lead in use is the one checked: a resumed session's saved lead, when no --lead is given.
   it("refuses --max-cost alone when a resumed session's saved lead has no price", () => {
     const { proj, data, dir } = place();
