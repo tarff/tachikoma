@@ -1,7 +1,7 @@
 # Tachikoma
 
-> **Work in progress.** Release 11 of 15 is done (search by meaning), after 10 (skills); the rest is
-> being built.
+> **Work in progress.** Release 12a of 15 is done (spending limits, the first of release 12's three
+> parts), after 11 (search by meaning); the rest is being built.
 > Expect missing features and changes that break things, and don't rely on it for real work yet.
 
 Tachikoma is a coding-agent harness written from scratch in TypeScript. Any of several model
@@ -9,7 +9,7 @@ providers can lead a session. Later releases add handing work to other models an
 `codex` and `kimi` command-line tools, long-term memory, search of the codebase by meaning, and
 lessons learned from its own error log.
 
-This is release 11 of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
+This is release 12a of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
 subagents that read, with a to-do list and your instruction files; a full screen with its own
 scrolling and mouse selection; a settings file, keys you can move, and Claude Code's external
 editor, stash, pictures and vim mode; a Docker sandbox, auto mode (a second model judging
@@ -18,8 +18,9 @@ too long for the model shortened into a summary; hooks, your own commands run at
 of a session, in Claude Code's format; MCP servers, whose tools the model can use, set up as in
 Claude Code; long-term memory, with lessons learned from failures; rewinding, going back to an
 earlier prompt with the files put back as they were; skills, instructions for one kind of task
-that you or the model can call up, superpowers' among them; and search by meaning, a tool that
-finds a project's files by what they do. After 8c came background commands, shell
+that you or the model can call up, superpowers' among them; search by meaning, a tool that
+finds a project's files by what they do; and spending limits on a session's time, model requests
+and dollars. After 8c came background commands, shell
 commands that keep running while the model works, a new look for the screen, and replies drawn as
 markdown. The command is `tachi`.
 So far it has been tested on Windows 11 only; release 14 adds testing on Linux and macOS.
@@ -38,7 +39,9 @@ So far it has been tested on Windows 11 only; release 14 adds testing on Linux a
   permission mode, set with `--mode`; when it asks about a write or an edit, it shows what will go
   into the file first. There are four: `ask` (the default), `project`, `auto` and `never`. See
   [Permission modes](#permission-modes). Each session's system prompt tells the model the date,
-  whether the project is a git repository, and whether its shell commands can reach the web.
+  whether the project is a git repository, and whether its shell commands can reach the web. In a
+  `-p` run it also tells the model that nobody will answer a question before the run ends, so it
+  should choose for itself and say what it chose.
 - **Background commands** (after release 8c): the model can run a shell command in the
   background, such as a dev server, read what it has printed since it last looked with
   `shell_output`, and stop it with `stop_task`. When one ends by itself, the model is told at once with the output it has not read
@@ -145,6 +148,10 @@ So far it has been tested on Windows 11 only; release 14 adds testing on Linux a
   With a limit set, cost reads "$0.42 of $2.00", time "⏱ 14m of 1h", and a requests part reads
   "12 of 50 requests"; each turns the warning colour from 80% used and the error colour once its
   limit has run out. A "status" list in the settings file must name requests to show it.
+- **Spending limits** (release 12a): `--max-time`, `--max-requests` and `--max-cost` limit a
+  session's time, model requests and US dollars, and `/budget` shows them and sets or changes them
+  as you go. When a limit runs out the work stops and the window stays open; a `-p` run ends with
+  exit code 3. See [Spending limits](#spending-limits).
 - **Headless runs:** `-p "<prompt>"` runs one prompt, prints the answer and exits. Add `--json` to
   get every event as one JSON line. Details below.
 - **An error log:** every failure, and every refusal another model answered, is written to a
@@ -766,7 +773,9 @@ limits](#the-private-folders-limits).
 
   The part after `folder` or `setup` is said only when a reply had thinking to leave out, and the
   line only at the launch that changed the setup. A project that has become a git repository, or
-  stopped being one, keeps its saved prompt.
+  stopped being one, keeps its saved prompt. A session moved between a `-p` run and the window gets
+  this launch's prompt too, since a `-p` run's prompt has one more line; when its tools differ as
+  well, the line about the tools is said.
 - **The model is told what changed:** on the first message whose local date differs from the last
   one it was told, as in a session reopened the next day, `This note is from Tachikoma, not the
   user: today's date is now <date>.`; after a resume under another setup, one note naming what
@@ -3145,7 +3154,8 @@ subagent still runs in the foreground; after the answer, `-p` waits only for bac
 - **`--json`** prints one line per event: `message`, `usage`, `error`, `lead`, `hook-note`, each
   hook's grey line (see [Hooks](#hooks)), and `mcp-note`, each MCP server's grey line (see
   [MCP servers](#mcp-in--p-runs)), and `note`, each other grey line, such as a skill's (see
-  [Skills](#skills-in--p-runs)). A request that Anthropic's fallback rescued gives one
+  [Skills](#skills-in--p-runs)), and `limit`, when a spending limit stops the run (see
+  [Spending limits](#spending-limits)). A request that Anthropic's fallback rescued gives one
   `usage` line for each model that declined (marked `priceKnown`), then one for the reply.
 - **Modes and the sandbox:** in `auto` the judge still decides, and its no is final; a dangerous
   command is refused. With the sandbox, the launch lines go to stderr, the image must already be
@@ -3172,8 +3182,9 @@ subagent still runs in the foreground; after the answer, `-p` waits only for bac
   so does the line of a saving or a shortening that failed, alone, without a `kind:` label. A run
   whose saving fails still finishes, its exit code unchanged by it, and so does one where a
   shortening for the `/autocompact` size failed and the request was sent as it was.
-- **Exit codes:** 0 when the run finished; 1 when a request failed, the model refused or hit a limit,
-  or an action that needed your answer was refused (a refusal by the judge, or in `never`, which
+- **Exit codes:** 0 when the run finished; 1 when a request failed, the model refused, its reply was
+  cut off at the model's output limit, or an action that needed your answer was refused (a refusal
+  by the judge, or in `never`, which
   nobody was asked about, leaves the code as it is); 3 when a spending limit stopped the run before
   it finished (a run that finishes on its last allowed request exits 0); 130 when stopped with
   Ctrl-C; 143 on SIGTERM
@@ -4324,9 +4335,6 @@ sessions](#saved-sessions)), leaves these open:
   ends.
 - **A typed skill naming a `chatgpt:` model** while you are not signed in is not caught as not set
   up; the turn's request fails instead, as after `/lead`.
-- **A skill's turn on Haiku 5.5 or Fable 5.2 has no known price,** as Tachikoma's price list has
-  neither, so the cost gets its `+` ([providers](#providers)), and PreModelSwitch's
-  `estimated_cache_write_usd` is null for them.
 - **Under a lead or subagent model that is not Anthropic's, a fork skill naming an Anthropic model
   and no effort** starts at the launch's effort, not one changed in the window since.
 - **On Windows, a program a skill's command started that outlives the command** is not stopped at
@@ -4363,6 +4371,13 @@ sessions](#saved-sessions)), leaves these open:
   the work ended until the next good reading; a time limit's stop could wait for the next thing that
   asks to start, after the red line `Something went wrong while a spending limit was stopping the
   work (<error>)`; and a launch with a time limit would end with the error.
+- **Changing the PC's clock during a run moves the time counted.** Both ways of counting time read
+  the computer's clock, so setting it forward or back makes the time used jump by as much (for
+  working time, when the change comes while Tachikoma is working).
+- **An Anthropic refusal that is not billed still counts as spent.** Anthropic does not bill some
+  refusals that come before any output, but the reply still reports its tokens, and Tachikoma
+  prices them. A dollar limit can then run out sooner than your bill says; it never lets more be
+  spent.
 
 ## What comes next
 
@@ -4401,8 +4416,13 @@ sessions](#saved-sessions)), leaves these open:
     turn what it has learned into new skills, saved only on your yes (see [Skills](#skills))
     (done).
 11. Search of the codebase by meaning, with EmbeddingGemma 2 (see
-    [Search by meaning](#search-by-meaning)) (this release).
-12. A budget controller, then handing work to the `claude`, `codex` and `kimi` command-line tools.
+    [Search by meaning](#search-by-meaning)) (done).
+12. In three parts:
+    - 12a: spending limits on a session's time, model requests and dollars, set by flags or
+      `/budget` (see [Spending limits](#spending-limits)) (this release);
+    - 12b: subagents that write, each in its own copy of the project merged back, with fork skills
+      that write and each worker's own MCP servers;
+    - 12c: handing work to the `claude`, `codex` and `kimi` command-line tools.
 13. Loops: on a timer, and until a task is done; then workflows, saved routes of steps joined by
     checks.
 14. `tachi setup` and `tachi doctor`, with a first-run import of settings, skills, MCP servers and
