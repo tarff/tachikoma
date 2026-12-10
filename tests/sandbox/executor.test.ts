@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
+import { Budget } from "../../src/core/budget.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { docker, type DockerRun, dockerState } from "../../src/sandbox/docker.js";
 import {
@@ -624,6 +625,50 @@ describe("DockerExecutor with a stand-in Docker", () => {
     const box = await DockerExecutor.start(OPTS, fake.run);
     expect(box.id).toBe("b0x");
     await box.stop();
+  });
+
+  // Release 12a plan, step 24: the budget's hard stop (here the cost limit run out) reaches a command in the box as Esc
+  // and a stop do, killing its group in the box. From the kill on, Docker is asked for nothing but the next command,
+  // which runs: nothing stops or removes the box.
+  const keepsTheBox = async (
+    fake: ReturnType<typeof fakeDocker>,
+    docker: ReturnType<typeof holding>,
+    box: DockerExecutor,
+  ) => {
+    const kill = fake.calls.findIndex((c) => c[0] === "exec" && c[1] === "b0x" && c.at(-1)!.includes("kill -KILL"));
+    expect(kill).toBeGreaterThan(-1);
+    const next = box.exec("echo hi", "/work");
+    await vi.waitFor(() => expect(fake.calls.filter((c) => c[1] === "-w")).toHaveLength(2));
+    docker.release();
+    expect(await next).toEqual({ code: 0, signal: null, stdout: "", stderr: "" });
+    expect(fake.calls.slice(kill + 1))
+      .toEqual([["exec", "-w", "/work", "b0x", "bash", "-c", expect.stringContaining("setsid"), "_", "echo hi"]]);
+  };
+
+  it("the budget's stop kills a waited command's group in the box through its signal, and keeps the box", async () => {
+    const fake = answering(() => ok());
+    const docker = holding(fake, [], ok());
+    const box = await DockerExecutor.start(OPTS, docker.run);
+    const budget = new Budget({ limits: { cost: 100 } });
+    const running = box.exec("sleep 600", "/work", budget.signal);
+    await started(fake);
+    budget.settle({ units: 100 });
+    await expect(running).rejects.toThrow("Cancelled");
+    await keepsTheBox(fake, docker, box);
+  });
+
+  it("the budget's stop kills a background command's group in the box through the run's stop, and keeps the " +
+    "box", async () => {
+    const fake = answering(() => ok());
+    const docker = holding(fake, ["serving\n"], ok());
+    const box = await DockerExecutor.start(OPTS, docker.run);
+    const budget = new Budget({ limits: { cost: 100 } });
+    const running = box.start("npm run dev", "/work");
+    budget.addStopper(() => running.stop()); // as the launch's stopper reaches it, through Tasks' budgetStop
+    await started(fake);
+    budget.settle({ units: 100 });
+    expect(await running.done).toEqual({ code: null, signal: "SIGKILL", stdout: "", stderr: "" });
+    await keepsTheBox(fake, docker, box);
   });
 });
 
