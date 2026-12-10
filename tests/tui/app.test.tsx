@@ -20546,3 +20546,93 @@ describe("budget in the window", () => {
     await waitFor(() => close.mock.calls.length === 1);
   });
 });
+
+// Release 12a plan, step 22: the status line's limit parts redraw on their own. The window redraws when the
+// controller's change listener fires (a limit run out while idle), and ticks once a second while a time limit shown to
+// the second is set and its clock runs (answers.md item 50), whether or not a turn or task runs.
+describe("status line limit", () => {
+  // The budget's timer on the faked setInterval, as tick() needs the real setTimeout.
+  const onInterval = {
+    setTimer: (fn: () => void, ms: number) => {
+      const t = setInterval(() => {
+        clearInterval(t);
+        fn();
+      }, ms);
+      return t;
+    },
+    clearTimer: (t: unknown) => clearInterval(t as ReturnType<typeof setInterval>),
+  };
+
+  it("status line limit: a wall-clock limit running out while nothing runs turns the time part red without a key press", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    try {
+      await inColour(1, async () => {
+        // 1m30s of a 2m limit used at the start, so it runs out 30 s on, before the window's minute tick.
+        const budget = new Budget({ counts: "wall", start: Date.now() - 90_000, limits: { time: 120_000 }, ...onInterval });
+        const { app } = await mount([], { budget, segments: ["time"] });
+        expect(app.lastFrame()).toContain("⏱ 1m of 2m");
+        expect(app.lastFrame()).not.toContain("\u001b[31m⏱");
+        vi.advanceTimersByTime(30_000);
+        await tick();
+        expect(app.lastFrame()).toContain("\u001b[31m⏱ 2m of 2m");
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("status line limit: a limit in seconds counts each second while idle with wall-clock counting", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    try {
+      const budget = new Budget({ counts: "wall", limits: { time: 90_000 }, ...onInterval });
+      const { app } = await mount([], { budget, segments: ["time"] });
+      expect(app.lastFrame()).toContain("⏱ <1s of 1m30s");
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 1s of 1m30s");
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 2s of 1m30s");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("status line limit: working time shown advances each second while only a hook outside a turn runs", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    try {
+      // A ConfigChange hook deciding a save of the settings file: no turn, no working line, nothing in the panel (a
+      // switch's hook would not do, as /lead runs it under the working line, which redraws on its own).
+      let done: (() => void) | undefined;
+      configRuns(() => new Promise<Ran>((resolve) => (done = () => resolve(ran()))));
+      const budget = new Budget({ limits: { time: 90_000 }, ...onInterval });
+      const home = tempDir("tachi-home-");
+      mkdirSync(settingsDir(home), { recursive: true });
+      writeFileSync(path.join(settingsDir(home), "settings.json"), "{}");
+      const loaded = readSettings("{}");
+      if ("problem" in loaded) throw new Error(loaded.problem);
+      const { app } = await mount([], { budget, segments: ["time"], home, live: { loaded, given: {} }, hooks: [configHook()] });
+      expect(app.lastFrame()).toContain("⏱ <1s of 1m30s");
+      // Idle, the working-time clock stands, so the window does not tick each second; while the hook runs, the clock's
+      // timer and the window's tick are armed, and both go once it ends.
+      const idle = vi.getTimerCount();
+      const w = watchers.get(home)!;
+      w.begin?.();
+      w.on(readSettings('{ "scrollSpeed": 3 }'));
+      await waitFor(() => done !== undefined);
+      await tick(); // the redraw the clock's start asked for
+      expect(vi.getTimerCount()).toBe(idle + 2);
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 1s of 1m30s");
+      vi.advanceTimersByTime(1000);
+      await tick();
+      expect(app.lastFrame()).toContain("⏱ 2s of 1m30s");
+      done!();
+      await until(app, "scrollSpeed is now 3");
+      expect(vi.getTimerCount()).toBe(idle);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
