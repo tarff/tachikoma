@@ -11439,6 +11439,17 @@ describe("Session, the model told its limits (release 12a plan, step 25)", { tim
       expect(rescue.seen[0]).toEqual(lead.seen[1]);
       expect(rescue.seen[0]!.flatMap(marked)).toEqual([]);
     });
+
+    // Guards (the re-check of 9b8a5f1): a Sonnet 5.5 lead rescued by the other Sonnet 5.5 id.
+    it("as the lead in a window, refusing after a tool round, has the other Sonnet 5.5 id sent no part after the results", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const rescue = new Model(SONNETS.find((s) => s !== sonnet)!, [reply("rescued")], budget);
+      const { lead, session } = await lim({ turns: [call(), refused], budget, id: sonnet, interactive: true, fallback: rescue });
+      await session.send("hi");
+      expect(rescue.seen[0]).toEqual(lead.seen[1]);
+      expect(rescue.seen[0]!.map((m) => marked(m))).toEqual([[told(0)], [], []]);
+      expect(session.messages.map((m) => marked(m))).toEqual([[told(0)], [], [], []]);
+    });
   });
 
   it("in a window, tells another model's tool results", async () => {
@@ -11446,6 +11457,19 @@ describe("Session, the model told its limits (release 12a plan, step 25)", { tim
     const { lead, session } = await lim({ turns: echoes(), budget, id: "anthropic:claude-opus-5-5", interactive: true });
     await session.send("hi");
     expect(lead.seen[1]!.at(-1)!.parts).toEqual([result(), told(1)]);
+  });
+
+  // A guard (the re-check of 9b8a5f1): neither model Sonnet 5.5, the fallback is sent the lead's messages as they are.
+  it("in a window, has another lead's fallback on another model sent the lead's messages, the part after the results", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const rescue = new Model("anthropic:claude-opus-5", [reply("rescued")], budget);
+    const refused = { ...reply(""), cutOff: { kind: "refusal" as const, detail: "declined" } };
+    const turns = [callTool("c1", "echo", { text: "ping" }), refused];
+    const { lead, session } = await lim({ turns, budget, id: "anthropic:claude-opus-5-5", interactive: true, fallback: rescue });
+    await session.send("hi");
+    expect(rescue.seen[0]).toEqual(lead.seen[1]);
+    expect(rescue.seen[0]!.at(-1)!.parts).toEqual([result(), told(1)]);
+    expect(session.messages.map((m) => marked(m))).toEqual([[told(0)], [], [told(1)], []]);
   });
 
   // A19: the request /new-skill builds gets no part of its own; the conversation's parts go as they are.
