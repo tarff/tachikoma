@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { copyWhy, diskWhy, writerNotStarted } from "../../src/core/writerText.js";
@@ -16,11 +16,13 @@ import { tempDir, TREE } from "../helpers.js";
 // writers/<session>/<tN>/.
 
 // Release 12b plan, step 9: every path this process hands node:fs while `spy.state.on`, for the test that a copy taken
-// through a box opens nothing in the source folder on the host. Each call is the real one.
+// through a box opens nothing in the source folder on the host. Each call is the real one. Step 18's review: `before`,
+// when set, runs ahead of each node:fs/promises call, to put another writer's step between two of this one's.
 const spy = vi.hoisted(() => {
-  const state = { on: false, paths: [] as string[] };
-  const wrap = (fn: (...a: unknown[]) => unknown) => {
+  const state = { on: false, paths: [] as string[], before: undefined as ((name: string, args: unknown[]) => void) | undefined };
+  const wrap = (fn: (...a: unknown[]) => unknown, name = "", promises = false) => {
     const watched = function (this: unknown, ...args: unknown[]) {
+      if (promises) state.before?.(name, args);
       if (state.on) for (const a of args.slice(0, 2)) if (typeof a === "string") state.paths.push(a);
       return fn.apply(this, args);
     };
@@ -28,15 +30,15 @@ const spy = vi.hoisted(() => {
     for (const [name, own] of Object.entries(fn)) (watched as unknown as Record<string, unknown>)[name] = typeof own === "function" ? wrap(own as (...a: unknown[]) => unknown) : own;
     return watched;
   };
-  const watch = (mod: Record<string, unknown>) => {
+  const watch = (mod: Record<string, unknown>, promises = false) => {
     const out: Record<string, unknown> = { ...mod };
-    for (const [name, fn] of Object.entries(mod)) if (typeof fn === "function" && /^[a-z]/.test(name)) out[name] = wrap(fn as (...a: unknown[]) => unknown);
+    for (const [name, fn] of Object.entries(mod)) if (typeof fn === "function" && /^[a-z]/.test(name)) out[name] = wrap(fn as (...a: unknown[]) => unknown, name, promises);
     return out;
   };
   return { state, watch };
 });
 vi.mock("node:fs", async (original) => spy.watch(await original()));
-vi.mock("node:fs/promises", async (original) => spy.watch(await original()));
+vi.mock("node:fs/promises", async (original) => spy.watch(await original(), true));
 
 // A test's own folder, holding a project with `tree` in it, a data folder and a folder outside the project for links
 // to reach. Plenty of free space unless a test says otherwise.
@@ -163,6 +165,54 @@ describe("writerCopy", () => {
     expect("refused" in (await writerCopy(w.root, t2, w.data, { ...roomy, copied }))).toBe(true);
     expect(existsSync(path.join(first.work, "a.txt"))).toBe(true);
     expect(existsSync(w.writer("t2"))).toBe(false);
+  });
+
+  // Step 18's review (answer 42): another writer of the session, refused, removes the folders it made just after this
+  // one found them there and just before this one makes its own folder in them. `gone` are those folders, removed
+  // right before this writer's own mkdir.
+  async function raced(w: ReturnType<typeof world>, gone: string[], opts: Parameters<typeof writerCopy>[3]) {
+    let done = false;
+    spy.state.before = (name, args) => {
+      if (done || name !== "mkdir" || args[0] !== w.writer("t2") || args[1] !== undefined) return;
+      done = true;
+      for (const dir of gone) rmdirSync(dir);
+    };
+    try {
+      return await writerCopy(w.root, t2, w.data, opts);
+    } finally {
+      spy.state.before = undefined;
+    }
+  }
+
+  it("makes its folder when another writer's refusal removes the session's folder just before", async () => {
+    const w = world({ "a.txt": "one\n" });
+    const session = path.join(w.data, "writers", "s1");
+    mkdirSync(session, { recursive: true });
+    const got = await raced(w, [session], roomy);
+    if ("refused" in got) throw new Error(`refused: ${got.refused}`);
+    expect(readFileSync(path.join(got.work, "a.txt"), "utf8")).toBe("one\n");
+  });
+
+  it("removes the folders it made again when it is then refused itself", async () => {
+    const w = world({ "a.txt": "one\n" });
+    const session = path.join(w.data, "writers", "s1");
+    mkdirSync(session, { recursive: true });
+    const copied = () => {
+      throw new Error("made-up read failure");
+    };
+    expect(await raced(w, [session, path.dirname(session)], { ...roomy, copied })).toEqual({ refused: copyWhy("made-up read failure") });
+    expect(existsSync(path.join(w.data, "writers"))).toBe(false);
+  });
+
+  it("never removes a folder above writers/ after a refused copy, even one it made", async () => {
+    const w = world({ "a.txt": "one\n" });
+    const data = path.join(w.dir, "new-data");
+    const copied = () => {
+      throw new Error("made-up read failure");
+    };
+    expect(await writerCopy(w.root, t2, data, { ...roomy, copied })).toEqual({ refused: copyWhy("made-up read failure") });
+    expect(existsSync(path.join(data, "writers"))).toBe(false);
+    expect(existsSync(data)).toBe(true);
   });
 
   // Step 7's review: a removal that fails leaves the copy under its holding name, for the next launch, and the reason

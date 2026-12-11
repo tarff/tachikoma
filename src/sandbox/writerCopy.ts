@@ -80,7 +80,15 @@ export async function writerCopy(
     const free = await (opts.free ?? freeSpace)(data);
     if (needed > free) return { refused: diskWhy(needed, free) };
     above = await mkdir(path.dirname(folder), { recursive: true, mode: 0o700 });
-    await mkdir(folder); // not recursive: never into one already there
+    try {
+      await mkdir(folder); // not recursive: never into one already there
+    } catch (err) {
+      // Another writer of the session, refused, removed the folders it made in between: made again, once, and this
+      // call's own refusal or stop removes them as it would have (step 18's review, answer 42).
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      above = await mkdir(path.dirname(folder), { recursive: true, mode: 0o700 });
+      await mkdir(folder);
+    }
     made = true;
     privateDir(folder);
     const { description, parent } = writer;
@@ -102,8 +110,9 @@ export async function writerCopy(
 // The folders a refused or stopped copy made above its own, removed from `from` (writers/<session>/) up to `top`, the
 // first that call made, so nothing is left behind (step 18's review). Each only while empty (rmdir removes nothing
 // else), so one that holds another copy, or this copy where its removal failed, stays, with every folder above it.
+// Never above writers/, the data folder among them, even when this call made it (answer 42).
 async function unmade(from: string, top: string): Promise<void> {
-  for (let dir = from; ; dir = path.dirname(dir)) {
+  for (const dir of [from, path.dirname(from)]) {
     try {
       await rmdir(dir);
     } catch {
