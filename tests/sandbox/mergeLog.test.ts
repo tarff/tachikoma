@@ -150,6 +150,73 @@ describe("the log", () => {
     // A broken row with rows after it is not a torn end: the log is refused.
     writeFileSync(file, `${whole}{"row":"aft\n${JSON.stringify({ row: "done" })}\n`);
     await expect(readLog(file)).rejects.toThrow(/merge-1\.jsonl/);
+    // A row whole but for its line break was cut short too: its flush never ended, so its step never began.
+    writeFileSync(file, `${whole}${JSON.stringify({ row: "done" })}`);
+    expect((await readLog(file)).ended).toBeUndefined();
+  });
+
+  // Step 11's review, finding 1: recovery adds undo rows to a log a crash left torn.
+  it("adds a row after a torn last line, which is cut off first, and more rows after that", async () => {
+    const folder = tempDir("tachikoma-mergelog-");
+    const file = await startLog(folder, 1, first);
+    await addRow(file, { row: "file", path: "a.txt", before });
+    await addRow(file, { row: "staged", path: "a.txt", staged: "a.tmp" });
+    const whole = readFileSync(file, "utf8");
+    const zero = String.fromCharCode(0);
+    for (const torn of ['{"row":"after","path":"a.t', `${zero.repeat(8)}\n`, JSON.stringify({ row: "done" })]) {
+      writeFileSync(file, `${whole}${torn}`);
+      await addRow(file, { row: "undo", path: "a.txt", staged: "a.undo.tmp" });
+      await addRow(file, { row: "undone" });
+      expect(readFileSync(file, "utf8")).toBe(`${whole}${JSON.stringify({ row: "undo", path: "a.txt", staged: "a.undo.tmp" })}\n${JSON.stringify({ row: "undone" })}\n`);
+      const log = await readLog(file);
+      expect(log.files).toEqual([{ path: "a.txt", before, stage: "named", staged: "a.tmp" }]);
+      expect(log.undo).toEqual([{ path: "a.txt", staged: "a.undo.tmp" }]);
+      expect(log.ended).toBe("undone");
+    }
+  });
+
+  it("finds a torn end in a log of many blocks, its rows longer than a block", async () => {
+    const folder = tempDir("tachikoma-mergelog-");
+    const file = await startLog(folder, 1, first);
+    // Paths that make each row span more than one of the blocks the end is read back by.
+    const long = (n: number) => `${String(n).repeat(5000)}.txt`;
+    for (let n = 1; n <= 4; n++) await addRow(file, { row: "file", path: long(n), before });
+    const whole = readFileSync(file, "utf8");
+    for (const torn of [JSON.stringify({ row: "after", path: long(4), after }), `${String.fromCharCode(0).repeat(9000)}\n`]) {
+      writeFileSync(file, `${whole}${torn}`);
+      await addRow(file, { row: "after", path: long(4), after });
+      expect(readFileSync(file, "utf8")).toBe(`${whole}${JSON.stringify({ row: "after", path: long(4), after })}\n`);
+      const log = await readLog(file);
+      expect(log.files.map((f) => f.stage)).toEqual(["moved", "moved", "moved", "staged"]);
+    }
+  });
+
+  // Step 11's review, finding 2: a later try never writes over an earlier try's log (the plan's A20).
+  it("refuses to start a log under a number that already has one, leaving that log as it was", async () => {
+    const folder = tempDir("tachikoma-mergelog-");
+    const file = await startLog(folder, 1, first);
+    await addRow(file, { row: "file", path: "a.txt", before });
+    const was = readFileSync(file, "utf8");
+    await expect(startLog(folder, 1, { ...first, backups: "elsewhere" })).rejects.toThrow(/merge-1\.jsonl/);
+    expect(readFileSync(file, "utf8")).toBe(was);
+    expect(readdirSync(folder)).toEqual(["merge-1.jsonl"]);
+  });
+
+  // Step 11's review, finding 3: no row makes a log, so none is ever without its first row.
+  it("refuses a row for a log that is not there, and makes none", async () => {
+    const folder = tempDir("tachikoma-mergelog-");
+    await expect(addRow(path.join(folder, "merge-1.jsonl"), { row: "done" })).rejects.toThrow();
+    expect(readdirSync(folder)).toEqual([]);
+  });
+
+  // Step 11's review, finding 4.
+  it("lists each folder the attempt may have made once", async () => {
+    const folder = tempDir("tachikoma-mergelog-");
+    const file = await startLog(folder, 1, first);
+    await addRow(file, { row: "file", path: "x/a.txt", before: { kind: "none" }, missing: "x" });
+    await addRow(file, { row: "file", path: "y/b.txt", before: { kind: "none" }, missing: "y" });
+    await addRow(file, { row: "file", path: "x/c.txt", before: { kind: "none" }, missing: "x" });
+    expect((await readLog(file)).made).toEqual(["x", "y"]);
   });
 
   it("gives each file's stage for a log cut after each kind of row", async () => {

@@ -14,7 +14,7 @@
 // row with the staged file's fingerprint as read back, the "after", before it is moved; undo rows; and a last row, done
 // or undone. A file's row is written only once the file before it was moved into place, so a later file's row, or the
 // done row, says the one before was moved.
-import { open, readdir, readFile, rename } from "node:fs/promises";
+import { type FileHandle, lstat, open, readdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import type { Looked } from "../exec/local.js";
 import { stateOf } from "./apply.js";
@@ -59,6 +59,7 @@ export interface MergeLog {
 const windows = process.platform === "win32";
 const NAME = /^merge-(\d+)\.jsonl$/;
 const logName = (attempt: number) => `merge-${attempt}.jsonl`;
+const NL = "\n".charCodeAt(0);
 
 // The fingerprint of a path on the host, following no link.
 export async function fingerprintOf(file: string): Promise<Fingerprint> {
@@ -86,9 +87,17 @@ export async function nextAttempt(folder: string): Promise<number> {
 }
 
 // Starts attempt `attempt`'s log with its first row, and gives its path. The row is written and flushed under another
-// name and then renamed into place, so a log is never there without its first row.
+// name and then renamed into place, so a log is never there without its first row. A number that already has a log is
+// refused, as a later try never writes over an earlier one's (the plan's A20; step 11's review). A rename replaces
+// whatever has the name, so the name is looked at first; the writer's lock, held by whoever starts a try, keeps two
+// tries from starting in one folder at once.
 export async function startLog(folder: string, attempt: number, first: { target: string; backups: string }): Promise<string> {
   const file = path.join(folder, logName(attempt));
+  const there = await lstat(file).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return undefined;
+    throw err;
+  });
+  if (there) throw new Error(`${file} is already there; a later try starts a log of its own`);
   const temp = `${file}.tmp`;
   const out = await open(temp, "w", 0o600);
   try {
@@ -101,15 +110,47 @@ export async function startLog(folder: string, attempt: number, first: { target:
   return file;
 }
 
-// One row appended to a log and flushed to disk, before the step it names goes on.
+// One row appended to a log and flushed to disk, before the step it names goes on. A log that is not there is refused,
+// never made, so none is without its first row. A torn last line a crash left is cut off first, and that cut flushed,
+// so the row starts a line of its own (step 11's review): a crash at any point here leaves a log readLog reads the same,
+// with or without the new row.
 export async function addRow(file: string, row: Exclude<Row, { row: "merge" }>): Promise<void> {
-  const out = await open(file, "a", 0o600);
+  const out = await open(file, "r+");
   try {
-    await out.appendFile(line(row), "utf8");
+    const { end, size } = await wholeEnd(out);
+    if (end < size) {
+      await out.truncate(end);
+      await out.sync();
+    }
+    const bytes = Buffer.from(line(row), "utf8");
+    for (let done = 0; done < bytes.length; ) done += (await out.write(bytes, done, bytes.length - done, end + done)).bytesWritten;
     await out.sync();
   } finally {
     await out.close();
   }
+}
+
+// Where a log's whole rows end, as readLog counts them: just past its last line break, or, when the line that break
+// ends is not a row, just past the one before. Read back from the end a block at a time, until two line breaks are
+// read or the start is reached, so a long log is not read whole for each row.
+async function wholeEnd(out: FileHandle): Promise<{ end: number; size: number }> {
+  const { size, blksize } = await out.stat();
+  // A file system that gives no block size has the rest read at once.
+  const block = blksize > 0 ? blksize : size;
+  let from = size;
+  let tail = Buffer.alloc(0);
+  while (from > 0 && tail.indexOf(NL) === tail.lastIndexOf(NL)) {
+    const start = Math.max(0, from - block);
+    const chunk = Buffer.alloc(from - start);
+    await out.read(chunk, 0, chunk.length, start);
+    tail = Buffer.concat([chunk, tail]);
+    from = start;
+  }
+  const last = tail.lastIndexOf(NL);
+  if (last < 0) return { end: 0, size };
+  const before = last > 0 ? tail.lastIndexOf(NL, last - 1) : -1;
+  const whole = parse(tail.subarray(before + 1, last).toString("utf8")) !== undefined;
+  return { end: from + (whole ? last + 1 : before + 1), size };
 }
 
 // A writer's folder's newest log, read; undefined when it has none.
@@ -118,13 +159,14 @@ export async function newestLog(folder: string): Promise<MergeLog | undefined> {
   return all.length === 0 ? undefined : readLog(path.join(folder, logName(Math.max(...all))));
 }
 
-// A log, read. A torn last line, as a crash leaves it, is ignored; any other line that is not a row, or a log whose
-// first row does not name its target, is refused.
+// A log, read. A torn last line, as a crash leaves it, is ignored: what follows the last line break (a row is whole only
+// with its break, step 11's review), and a last line that is not a row; any other line that is not a row, or a log
+// whose first row does not name its target, is refused.
 export async function readLog(file: string): Promise<MergeLog> {
   const lines = (await readFile(file, "utf8")).split("\n");
-  while (lines.length > 0 && lines.at(-1) === "") lines.pop();
+  lines.pop();
   const rows = lines.map(parse);
-  if (rows.length > 0 && rows.at(-1) === undefined) rows.pop();
+  if (rows.at(-1) === undefined) rows.pop();
   if (rows.includes(undefined)) throw new Error(`${file} has a line that is not a merge log row`);
   const [head, ...rest] = rows as Row[];
   if (head?.row !== "merge") throw new Error(`${file} has no first row naming the folder it writes into`);
@@ -139,7 +181,7 @@ export async function readLog(file: string): Promise<MergeLog> {
       const last = log.files.at(-1);
       if (last) last.stage = "moved";
       log.files.push({ path: row.path, before: row.before, ...(row.missing === undefined ? {} : { missing: row.missing }), stage: "announced" });
-      if (row.missing !== undefined) log.made.push(row.missing);
+      if (row.missing !== undefined && !log.made.includes(row.missing)) log.made.push(row.missing);
     } else if (row.row === "staged") Object.assign(stepOf(row.path), { stage: "named", staged: row.staged });
     else if (row.row === "after") Object.assign(stepOf(row.path), { stage: "staged", after: row.after });
     else if (row.row === "undo") log.undo.push(row.staged === undefined ? { path: row.path } : { path: row.path, staged: row.staged });
