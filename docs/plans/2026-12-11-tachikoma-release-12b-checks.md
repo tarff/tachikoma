@@ -399,7 +399,8 @@ made), and the last two lines of command 11 printed nothing.
 
 ## 3. Copy time
 
-Step 10 writes this section. In plain words: copying the project's files through a running box
+How long a writer's copy takes through a running box, against the same copy on the host, measured
+once on a sample of this repo (step 10). In plain words: copying the project's files through a box
 took 6 minutes for about 800 files, against 10.5 seconds on the host, about 36 times slower. The
 user judged that too slow as it is (3.4 below).
 
@@ -407,7 +408,9 @@ user judged that too slow as it is (3.4 below).
 
 Run on 2026-12-11 at commit 2c579af, Docker engine 29.9.3, Node 24.22.1, one run of each, nothing
 in parallel, by a script kept outside the repo that calls the step 9 code (`writerCopy` in
-`src/sandbox/writerCopy.ts`) as it is.
+`src/sandbox/writerCopy.ts`) as it is. A first attempt failed before copying anything: the data
+folder it was given did not exist yet, and `writerCopy` reads that folder's free space first. The
+script then made the data folders first and ran once more; the figures below are from that run.
 
 - What was copied: a temporary copy of the repo's top level except `node_modules` and `.git`, made
   for this. It held 904 entries: 810 files, 94 folders, no links. The copy leaves `.tachikoma` out
@@ -432,8 +435,9 @@ in parallel, by a script kept outside the repo that calls the step 9 code (`writ
 
 - Through the box the pace was even: each 100 files took between 44 and 51 s.
 - Step 9 makes 3 `docker exec` calls per file (the copy-out check, the bytes, the look after), so
-  each call took about 150 ms (worked: 0.463 s / 3). The time follows the number of files, not
-  their sizes.
+  each call took about 150 ms (worked: 0.463 s / 3). Assumed, not tested: the time follows the
+  number of files more than their sizes, since each file costs the same 3 calls. The sample did
+  not compare files of different sizes.
 - The Node process's peak memory: 107 MB after the copy through the box, 121 MB over the whole run
   (`process.resourceUsage().maxRSS`; the `docker` processes it starts are not counted).
 
@@ -445,7 +449,7 @@ in parallel, by a script kept outside the repo that calls the step 9 code (`writ
 - Estimate through the box: 15,755 x 0.463 s = about 7,300 s, about 2 hours.
 - Estimate on the host: 15,755 x 0.013 s = about 205 s, about 3.5 minutes.
 - How: the sample's per-file rate times the file count, which assumes the cost per file stays the
-  same with smaller files, as 3.2 suggests. Not measured either: the box's walk of the folder comes
+  same with smaller files, as 3.2 assumes. Not measured either: the box's walk of the folder comes
   back as one reply held whole in memory, and its time and memory at about 16,500 entries are
   unknown; the sample's walk was 904 entries.
 
