@@ -116,8 +116,9 @@ table.
 ### 1.6 Where this differs from the design's sentence
 
 The design says "1 writer on an 8 GiB Docker, 2 on 16 GiB and 6 on about 31 GiB"
-(`docs/plans/2026-12-11-tachikoma-release-12b-design.md:364`). Those are the network off or on
-counts: they add up the lead's box and the writers only. With the allowed sites the launch also
+(`docs/plans/2026-12-11-tachikoma-release-12b-design.md:364`). That sentence names no network
+mode. Its figures match the network off or on case, because they leave out the proxy: they add up
+the lead's box and the writers only (worked, 1.4). With the allowed sites the launch also
 runs the proxy with the box's own ceiling (1.3), and the design's own rule counts the proxy's
 ceiling (`docs/plans/2026-12-11-tachikoma-release-12b-design.md:357`), so there the counts are 1, 1
 and 5. The user confirmed these allowed-sites counts on 2026-12-11 ("Proxy counts").
