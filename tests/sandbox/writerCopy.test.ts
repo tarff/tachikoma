@@ -415,6 +415,39 @@ describe("writerCopy through a running box", () => {
     expect(tight).toEqual({ refused: diskWhy(2 * (1000 + 4), 2 * (1000 + 4) - 1) });
   });
 
+  // Step 9's review: with no name to swap the case of, the copy takes the folder as one that ignores case, so more
+  // spellings of `.git` and `.tachikoma` (a box-made `.GIT`) are set aside, not fewer.
+  it("takes a folder with no name holding a letter as one that ignores letter case, with no look to tell it", async () => {
+    const trees: Record<string, string>[] = [{}, { "1/2": "two\n", "3": "three\n" }];
+    for (const tree of trees) {
+      const w = world(tree);
+      const fake = standIn();
+      const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
+      expect(got.manifest.ignoresCase).toBe(true);
+      // Only the look after each file's copy out.
+      expect(fake.calls("look")).toBe(Object.keys(tree).length);
+    }
+  });
+
+  // Step 9's review, a known difference kept: the walk cannot see outside the folder, so through a box a link that
+  // leads outside to nothing, written as an absolute path or climbing out, is left out as leading outside, where the
+  // host's copy, which can look there, says it leads nowhere. Both leave it out.
+  it("leaves out a link leading outside to nothing as one leading outside, where the host says nowhere", async () => {
+    const w = world({ "a.txt": "a\n" });
+    // A junction on Windows needs no special rights, and may lead to nothing.
+    symlinkSync(path.join(w.outside, "missing"), w.at("dangling"), "junction");
+    // A relative link that climbs out needs more rights on Windows, so the walk is made to give one.
+    const climbing = (r: Asked, out: string) =>
+      r.op === "tree" ? walked(out, (es) => [...es, { path: w.at("climbing"), kind: "link", target: path.join("..", "elsewhere", "missing") }]) : out;
+    const box = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", standIn({ answer: climbing }).run, w.root) });
+    expect([...box.manifest.leftOut].sort((a, b) => (a.path < b.path ? -1 : 1))).toEqual([
+      { path: "climbing", why: "a link that leads outside the project" },
+      { path: "dangling", why: "a link that leads outside the project" },
+    ]);
+    const host = await made(w.root, { ...t2, id: "t3" }, w.data, roomy);
+    expect(host.manifest.leftOut).toEqual([{ path: "dangling", why: "a link that leads nowhere" }]);
+  });
+
   it("gives a copy on which the changes, with nothing touched, find no change, an ignored file among it", async () => {
     const w = world({ ".gitignore": "*.log\n", "a.txt": "a\n", "x.log": "log\n" });
     const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", standIn().run, w.root) });

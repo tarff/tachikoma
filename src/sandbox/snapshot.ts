@@ -249,13 +249,15 @@ export function boxEntries(tree: TreeEntry[], root: string, folds: boolean): { r
 // Whether a folder a box runs over ignores letter case, as mounts.ts's ignoresCase tells it on the host, but through the
 // box's workspace: a name in it, spelled with its letters' case swapped, reaches that same entry. The name is one of the
 // folder's own, one that is not a file first, so the look reads no file's bytes where it can; else any under it. A
-// folder that lists both spellings holds two entries. No name with letters: false.
+// folder that lists both spellings holds two entries. No name with letters (an empty folder, or digits only): true,
+// as the folders above, which mounts.ts would ask next, are not the box's to see; so more spellings of `.git` and
+// `.tachikoma` are set aside, not fewer (step 9's review).
 export async function boxIgnoresCase(ws: Workspace, tree: TreeEntry[]): Promise<boolean> {
   const p = flavour(ws.root);
   const named = tree.filter((e) => /[a-z]/i.test(p.basename(e.path)));
   const own = named.filter((e) => p.dirname(e.path) === ws.root);
   const e = own.find((n) => n.kind !== "file") ?? own[0] ?? named[0];
-  if (e === undefined) return false;
+  if (e === undefined) return true;
   const name = p.basename(e.path);
   const swapped = p.join(p.dirname(e.path), name.replace(/[a-z]/gi, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())));
   if (tree.some((t) => t.path === swapped)) return false;
@@ -271,7 +273,9 @@ type Led = { at: string; folder: boolean } | "nowhere" | "outside";
 // remake on the host: the target's parts in turn, from the link's folder or the target's root; a link on the way
 // replaced by the place it leads to, worked out once; `..` taken from what has been reached. "nowhere": a part is not
 // there, a file has more after it, or a link needs itself to be worked out. "outside": a part is outside the folder (the
-// folders it is in aside), which the walk does not see. Letter case is ignored where the folder ignores it.
+// folders it is in aside), which the walk does not see. Letter case is ignored where the folder ignores it. A known
+// difference, kept (step 9's review): a link leading outside to nothing is "outside" here, where remake, which can look
+// there, says it leads nowhere; both leave it out.
 function placeIn(tree: TreeEntry[], root: string, folds: boolean): (link: TreeEntry & { kind: "link" }) => Led {
   const p = flavour(root);
   const key = (at: string) => (folds ? at.toLowerCase() : at);
@@ -343,8 +347,10 @@ async function copyThrough(
     await opts.copied?.(rel);
     const now = out?.kind === "file" ? await ws.look(abs).catch(moved) : undefined;
     if (out?.kind === "file" && now?.kind === "file" && now.file === out.file && now.sha256 === out.sha256) {
-      if (!windows) await chmod(to.work, now.mode & 0o777 & ~process.umask());
+      // base/'s copy made first, while work/'s can still be read: the box's bits may deny the owner reading it (step
+      // 9's review); then both get them, as copyOnce leaves both.
       await copyBytes(to.work, to.base, constants.COPYFILE_EXCL);
+      if (!windows) for (const copy of [to.base, to.work]) await chmod(copy, now.mode & 0o777 & ~process.umask());
       const copy = await lstat(to.work);
       return { type: "file", sha256: out.sha256, exec: !windows && (now.mode & 0o100) !== 0, size: copy.size, mtimeMs: copy.mtimeMs };
     }
