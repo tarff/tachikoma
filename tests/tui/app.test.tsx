@@ -16012,7 +16012,7 @@ describe("App's MCP", () => {
     await shows(first.app, "one");
     await type(first.app, "/fake:auth");
     await shows(first.app, "two");
-    const own = (p: FakeProvider) => p.seen.map((m) => (m[0]!.parts[0] as { text: string }).text);
+    const own = (p: FakeProvider) => p.seen.map((m) => (m[0]!.parts[1] as { text: string }).text);
     const heading = "The user's own messages, in order, each a JSON string:\n";
     expect(own(judge)[0]).toContain(`${heading}["read @fake:note://auth now"]\n`);
     expect(own(judge)[1]).toContain(`${heading}["read @fake:note://auth now","/fake:auth"]\n`);

@@ -1074,7 +1074,7 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
     await session.send("write it");
     // The prompt joins the shortening's message, so user and assistant messages alternate (Task 12).
     expect(lead.seen[0]).toEqual([{ role: "user", parts: [...summary.parts, ...typed("write it").parts] }]);
-    const asked = texts(judge.seen[0]![0]!)[0]!.split("\n"); // the prompts' block, then the calls' (judge.ts, request)
+    const asked = texts(judge.seen[0]![0]!)[1]!.split("\n"); // the prompts' block, then the calls' (judge.ts, request)
     expect(JSON.parse(asked[1]!)).toEqual(["ping it", "thanks", "write it"]);
     expect(JSON.parse(asked[4]!).map((c: { name: string }) => c.name)).toEqual(["echo", "write_file"]);
     expect(JSON.parse(asked[4]!)[0]).toEqual({ name: "echo", input: { text: "ping" } });

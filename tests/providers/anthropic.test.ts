@@ -9,9 +9,12 @@ import { limitsText } from "../../src/core/budgetText.js";
 import { Session } from "../../src/core/session.js";
 import { readTranscript, Transcript } from "../../src/core/transcript.js";
 import { type CompletionRequest, type Message, type Picture, type Prepared, type Provider, sentAll, type Turn } from "../../src/core/types.js";
+import { askLesson, LESSON_REQUEST } from "../../src/memory/lessons.js";
 import { AnthropicProvider, fromAnthropic, toAnthropic } from "../../src/providers/anthropic.js";
 import { PRICES } from "../../src/providers/pricing.js";
-import { judge } from "../../src/safety/judge.js";
+import { judge, judgeOf, SYSTEM } from "../../src/safety/judge.js";
+import { draftAfterOffer } from "../../src/skills/draft.js";
+import { askOffer, OFFER_REQUEST } from "../../src/skills/offer.js";
 import { defineTool } from "../../src/tools/tool.js";
 import { Bus, callTool, collectErrors, FakeProvider, reply, tempContext, tempDir } from "../helpers.js";
 
@@ -318,8 +321,9 @@ describe("AnthropicProvider", () => {
     expect(stream.mock.calls[1]![0]).toHaveProperty("tools", [{ name: "echo", description: "Echo text back", input_schema: { type: "object" } }]);
   });
 
-  // Release 7 plan, Task 9: the judge's one message is different every time, so caching it would only add the write price.
-  it("asks for no prompt caching on a judge request, and still does on an ordinary one", async () => {
+  // Release 12b plan, step 5 (design, section 6): the judge's request asks for no cache of the whole request, only one
+  // mark after the instruction files; an ordinary request still asks for the whole request's.
+  it("marks only the instruction files on a judge request, and still caches an ordinary one whole", async () => {
     const answer = message({ content: [{ type: "text", text: '{"allow": true}', citations: null }] });
     const stream = vi.spyOn(Messages.prototype, "stream").mockReturnValue({ finalMessage: async () => answer } as never);
     const p = new AnthropicProvider("claude-opus-5-5");
@@ -327,6 +331,8 @@ describe("AnthropicProvider", () => {
     expect(await judge(p, { prompts: ["go"], calls: [], action, instructions: "" }, new AbortController().signal, new Bus())).toEqual({ allow: true });
     await p.complete({ system: "s", messages: [], tools: [] });
     expect(stream.mock.calls[0]![0]).not.toHaveProperty("cache_control");
+    expect(stream.mock.calls[0]![0].messages[0]!.content).toMatchObject([{ cache_control: { type: "ephemeral" } }, { type: "text" }]);
+    expect(stream.mock.calls[0]![0].messages[0]!.content[1]).not.toHaveProperty("cache_control");
     expect(stream.mock.calls[1]![0]).toHaveProperty("cache_control", { type: "ephemeral" });
   });
 
@@ -763,5 +769,94 @@ describe("the model's limits in the request body (release 12a plan, step 25)", (
     const { live, read } = await savedAndRead();
     expect(occurrences(live)).toBe(2);
     expect(await body({ system: "s", messages: sentAll(read), tools: [] })).toEqual(await body({ system: "s", messages: sentAll(live), tools: [] }));
+  });
+});
+
+// Release 12b plan, step 5 (design, section 6): the judge's request as the Anthropic adapter sends it, compared on the
+// body's own bytes. The global fetch is stubbed before each provider is made, as the SDK takes it then; no request
+// leaves the machine.
+describe("the judge's request body (release 12b plan, step 5)", () => {
+  const MARK = '"cache_control"';
+  const marks = (raw: string) => raw.split(MARK).length - 1;
+  const action = { kind: "shell", outside: false, summary: "run: npm test", command: "npm test" } as const;
+  const instructions = '<file path="/made/up/project/AGENTS.md">\nrun the tests first\n</file>';
+  // Each request body as sent, raw; every reply is the judge's yes.
+  function bodies(): string[] {
+    const raw: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL, init?: RequestInit) => {
+      raw.push(String(init?.body));
+      const start = { type: "message_start", message: message({ content: [{ type: "text", text: '{"allow": true}', citations: null }] } as Partial<BetaMessage>) };
+      const events = [["message_start", start], ["message_stop", { type: "message_stop" }]];
+      const text = events.map(([event, data]) => `event: ${event as string}\ndata: ${JSON.stringify(data)}\n\n`).join("");
+      return new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    return raw;
+  }
+  type Body = { cache_control?: unknown; system: string; messages: { role: string; content: { type: string; text: string; cache_control?: unknown }[] }[] };
+
+  beforeEach(() => vi.stubEnv("ANTHROPIC_API_KEY", "test-key"));
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it("has exactly one cache mark, after the instruction files, and none on the whole request", async () => {
+    const raw = bodies();
+    const p = new AnthropicProvider("claude-opus-5-5");
+    for (const text of [instructions, ""]) {
+      expect(await judge(p, { prompts: ["go"], calls: [], action, instructions: text }, new AbortController().signal, new Bus())).toEqual({ allow: true });
+    }
+    for (const [i, text] of [instructions, ""].entries()) {
+      expect(marks(raw[i]!)).toBe(1);
+      const sent = JSON.parse(raw[i]!) as Body;
+      expect(sent.cache_control).toBeUndefined();
+      expect(sent.system).toBe(SYSTEM);
+      const [first, rest, ...more] = sent.messages[0]!.content;
+      expect([sent.messages.length, more]).toEqual([1, []]);
+      expect(first).toEqual({ type: "text", text: `The instruction files' text, as read at launch, as a JSON string:\n${JSON.stringify(text)}`, cache_control: { type: "ephemeral" } });
+      expect(rest).toEqual({ type: "text", text: expect.stringMatching(/^The user's own messages, in order, each a JSON string:\n[\s\S]*\nThe action to judge, as JSON:\n.*$/) });
+    }
+  });
+
+  it("sends the same bytes up to the mark on the next check, with more calls and a subagent's calls added", async () => {
+    const raw = bodies();
+    const p = new AnthropicProvider("claude-opus-5-5");
+    const lead = { prompts: ["make the tests pass"], calls: [{ name: "read_file", input: { path: "src/app.ts" } }] as { name: string; input: unknown }[], lead: p };
+    const judging = judgeOf(undefined, () => lead, instructions, new Bus());
+    await judging(action, new AbortController().signal);
+    lead.calls = [...lead.calls, { name: "delegate", input: { prompt: "fix the tests", write: true } }];
+    const own = { calls: () => [{ name: "shell", input: { command: "npm test" } }], bus: new Bus() };
+    await judging({ ...action, summary: "run: npm test -- --run", command: "npm test -- --run" }, new AbortController().signal, own);
+    expect(raw).toHaveLength(2);
+    expect(raw.map(marks)).toEqual([1, 1]);
+    const before = raw.map((r) => r.slice(0, r.indexOf(MARK)));
+    expect(before[1]).toBe(before[0]);
+    expect(before[0]).toContain(JSON.stringify(SYSTEM));
+    expect(before[0]).toContain(JSON.stringify(`The instruction files' text, as read at launch, as a JSON string:\n${JSON.stringify(instructions)}`).slice(0, -1));
+    // After the mark they differ: the calls, the subagent's last, and the action.
+    expect(raw[1]).not.toBe(raw[0]);
+    const calls = (r: string) => JSON.parse((JSON.parse(r) as Body).messages[0]!.content[1]!.text.split("\n")[4]!) as { name: string }[];
+    expect(calls(raw[1]!).map((c) => c.name)).toEqual(["read_file", "delegate", "shell"]);
+  });
+
+  // The other requests sent with `cache: false` (the lesson question, the skill offer, the skill draft) are sent as before
+  // this step: no cache mark anywhere, each message one text block of its own.
+  it("leaves the other cache: false requests' bodies unchanged, with no cache mark", async () => {
+    const raw = bodies();
+    const p = new AnthropicProvider("claude-opus-5-5");
+    const signal = new AbortController().signal;
+    await askLesson(p, "the lesson's text", signal, new Bus());
+    await askOffer(p, "the offer's text", signal, new Bus());
+    const kept = { failed: { name: "shell", input: { command: "npm tset" } }, error: "not found", lessons: [] };
+    const drafting = { lead: p, skillLessons: async () => [] } as unknown as Parameters<typeof draftAfterOffer>[0];
+    await draftAfterOffer(drafting, { reason: "a typo", kept, live: () => true }, new Bus(), signal);
+    expect(raw).toHaveLength(3);
+    for (const r of raw) {
+      expect(marks(r)).toBe(0);
+      const sent = JSON.parse(r) as Body;
+      expect(sent.messages).toHaveLength(1);
+      expect(sent.messages[0]!.content.map((b) => Object.keys(b))).toEqual([["type", "text"]]);
+    }
+    expect([(JSON.parse(raw[0]!) as Body).system, (JSON.parse(raw[1]!) as Body).system]).toEqual([LESSON_REQUEST, OFFER_REQUEST]);
   });
 });

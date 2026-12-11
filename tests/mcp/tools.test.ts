@@ -1206,7 +1206,7 @@ describe("MCP tools in the session: saved", () => {
     const { start: s, messages, system, prompts, calls, nextPicture, nextTask } = r;
     resumed.load({ id: s.id, messages, system, transcript: new Transcript(file, pictures), prompts, calls, nextPicture, nextTask });
     await resumed.send("write it");
-    const asked = texts(judge.seen[0]![0]!)[0]!.split("\n"); // the prompts' block, then the calls' (judge.ts, request)
+    const asked = texts(judge.seen[0]![0]!)[1]!.split("\n"); // the prompts' block, then the calls' (judge.ts, request)
     expect(JSON.parse(asked[1]!)).toEqual(["show it", "write it"]);
   });
 });

@@ -20,10 +20,11 @@ const SMALL_WINDOW_PICTURES = 100;
 // Tool-call ids from other providers may hold characters Anthropic rejects.
 const safeId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "_");
 
-function toBlock(p: Part, prepared: Prepared): BetaContentBlockParam | BetaContentBlockParam[] {
+// `mark`: the one text part the request's cache mark goes after (release 12b plan, step 5; CompletionRequest's `cache`).
+function toBlock(p: Part, prepared: Prepared, mark?: Part): BetaContentBlockParam | BetaContentBlockParam[] {
   switch (p.type) {
     case "text":
-      return { type: "text", text: p.text };
+      return { type: "text", text: p.text, ...(p === mark ? { cache_control: { type: "ephemeral" as const } } : {}) };
     case "tool_call":
       return { type: "tool_use", id: safeId(p.id), name: p.name, input: p.input };
     case "tool_result":
@@ -42,13 +43,13 @@ function toBlock(p: Part, prepared: Prepared): BetaContentBlockParam | BetaConte
   }
 }
 
-export function toAnthropic(messages: Message[], prepared: Prepared = new Map()): BetaMessageParam[] {
+export function toAnthropic(messages: Message[], prepared: Prepared = new Map(), mark?: Part): BetaMessageParam[] {
   return (
     messages
       .map((m): BetaMessageParam =>
         m.role === "assistant" && m.native?.provider === "anthropic"
           ? { role: "assistant", content: m.native.content as BetaContentBlockParam[] }
-          : { role: m.role, content: m.parts.flatMap((p) => toBlock(p, prepared)) },
+          : { role: m.role, content: m.parts.flatMap((p) => toBlock(p, prepared, mark)) },
       )
       // A reply can come back empty (context full before any output), but the API rejects an empty
       // message anywhere but last, and the history is append-only, so it would fail every later request.
@@ -200,6 +201,8 @@ export class AnthropicProvider implements Provider {
     const { system, messages, tools, signal } = req;
     const effort = this.#effort; // read once, so the request measured is the request sent
     const list = tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema as BetaTool["input_schema"] }));
+    // The judge's one mark (release 12b plan, step 5): set on its part's block, and then none for the whole request.
+    const mark = typeof req.cache === "object" ? req.cache.after : undefined;
     const params = (prepared: Prepared) => ({
       model: this.model,
       max_tokens: MAX_TOKENS,
@@ -208,8 +211,8 @@ export class AnthropicProvider implements Provider {
       // nothing here, and it would move input validation from the API to us (claude-api skill, tool-use-concepts.md).
       // Left out when there are none, as the judge's request has (release 7 plan, Task 9), as openai.ts and chatgpt.ts do.
       ...(list.length ? { tools: list } : {}),
-      messages: toAnthropic(messages, prepared),
-      ...(req.cache === false ? {} : { cache_control: { type: "ephemeral" as const } }),
+      messages: toAnthropic(messages, prepared, mark),
+      ...(req.cache === false || mark ? {} : { cache_control: { type: "ephemeral" as const } }),
       ...(effort ? { output_config: { effort } } : {}),
       ...(FALLBACK_MODELS.has(this.model) ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
     });

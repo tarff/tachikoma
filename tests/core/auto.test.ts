@@ -32,7 +32,7 @@ const calls = (...made: [string, unknown][]): Turn => ({ parts: made.flatMap(([n
 // What the tools gave back in the last request the lead was sent.
 const results = (lead: FakeProvider) => lead.seen.at(-1)!.flatMap((m: Message) => m.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : [])));
 // The action line of each judge's request (judge.ts, request).
-const judged = (j: { seen: Message[][] }) => j.seen.map((messages) => JSON.parse(texts(messages[0]!)[0]!.split("\n")[7]!) as Action);
+const judged = (j: { seen: Message[][] }) => j.seen.map((messages) => JSON.parse(texts(messages[0]!)[1]!.split("\n")[7]!) as Action);
 
 // A session in auto as cli.tsx makes it: the gate's judge is judgeOf on the session, and a subagent's gate adds its own
 // calls. The user answers each question from `answers`, and no when they run out.
@@ -170,13 +170,13 @@ describe("auto mode, in a session", () => {
     expect(JSON.stringify(lead.seen)).toContain("MARKER-from-a-tool");
     expect(j.seen).toHaveLength(1);
     expect(JSON.stringify(j.seen)).not.toContain("MARKER");
-    const lines = texts(j.seen[0]![0]!)[0]!.split("\n");
+    const lines = texts(j.seen[0]![0]!)[1]!.split("\n");
     expect(lines[1]).toBe('["read both"]');
     expect(JSON.parse(lines[4]!)).toEqual([
       { name: "read_file", input: { path: "a.txt" } },
       { name: "read_file", input: { path: s.out("b.txt") } },
     ]);
-    expect(lines[10]).toBe('"Run the tests before committing."');
+    expect(texts(j.seen[0]![0]!)[0]!.split("\n")[1]).toBe('"Run the tests before committing."');
   });
 
   it("judges a subagent's action with the lead's prompts, the lead's calls and then its own, and counts its refusals in the lead's gate", async () => {
@@ -186,7 +186,7 @@ describe("auto mode, in a session", () => {
     const lead = new FakeProvider("lead", [calls(["delegate", { description: "look", task: "find the notes" }]), calls(["write_file", { path: "/made/up/elsewhere/d.txt", content: "x" }]), reply("done")]);
     const s = await setup(lead, j, { worker });
     await s.session.send("find the notes");
-    const lines = texts(j.seen[0]![0]!)[0]!.split("\n");
+    const lines = texts(j.seen[0]![0]!)[1]!.split("\n");
     expect(lines[1]).toBe('["find the notes"]');
     expect(JSON.parse(lines[4]!)).toEqual([
       { name: "delegate", input: { description: "look", task: "find the notes" } },
