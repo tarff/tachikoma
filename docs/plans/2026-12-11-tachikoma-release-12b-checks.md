@@ -122,3 +122,276 @@ the lead's box and the writers only (worked, 1.4). With the allowed sites the la
 runs the proxy with the box's own ceiling (1.3), and the design's own rule counts the proxy's
 ceiling (`docs/plans/2026-12-11-tachikoma-release-12b-design.md:357`), so there the counts are 1, 1
 and 5. The user confirmed these allowed-sites counts on 2026-12-11 ("Proxy counts").
+
+## 2. Networks
+
+Step 2 writes this section. The user runs the commands; the builder ran none of them.
+
+### 2.1 What this checks
+
+The design keeps every box from reaching another over the network
+(`docs/plans/2026-12-11-tachikoma-release-12b-design.md:338-350`). With the network on, each
+writer's box gets "a network of its own instead, as the sites network makes one (`--internal`
+aside)" (`:342-343`), while the lead's box stays on Docker's default `bridge`. With the allowed
+sites, each writer's box gets its own internal network and the launch's one proxy is joined to each
+(`:344-349`). The sites network is made with `--internal`, `--ipv6=false` and
+`-o com.docker.network.bridge.gateway_mode_ipv4=isolated` (`src/sandbox/sitesNet.ts:94-97`); the
+last option may not be allowed on a network that is not internal. The commands answer:
+
+1. A box on a network of its own, made without `--internal`, cannot reach a small listener in a box
+   on Docker's default `bridge`, nor one in a box on another such network, in either direction, and
+   can still reach the internet.
+2. Which options `docker network create` accepts for that network: with and without the sites
+   network's gateway option.
+3. A running container already on one internal network can be joined to a second internal network
+   with `docker network connect`, has an address there (`docker inspect`), and a box on the second
+   network reaches it at that address and reaches nothing on the first network.
+
+### 2.2 How the commands work
+
+- They use only Tachikoma's own box image, `tachikoma-sandbox:5879e9863c31`: the first 12 hex
+  characters of the SHA-256 of `sandbox/Dockerfile` with its line endings read as LF, as
+  `src/sandbox/image.ts:62-77` names it (worked out with Node on 2026-12-11; this project has no
+  `.tachikoma/sandbox.Dockerfile`). Every `docker run` passes `--pull never`, so nothing is
+  fetched. Docker was not running when this list was written, so command 1 checks the image is
+  here; if it says "No such image", stop there and tell Claude. Do not build or pull.
+- Everything made is named `tachi-test-12b-...` and labelled `tachikoma.test=1`. Command 11
+  removes all of it by exact name.
+- Each box runs a small Node web server on port 8080 that answers with the box's name. 8080 is any
+  port above 1023, as the box's user is not root (`sandbox/Dockerfile`, `USER tachi`); Tachikoma
+  uses no such number.
+- `$probe` asks one address from inside a box and prints one line: `REACHED <url> : <reply>`,
+  `NOT REACHED <url> : <error code>`, or `NO ANSWER in 5 s: <url>`. The 5 s only bounds the wait;
+  commands 5 and 8 show how fast a box that can be reached answers.
+- Each listener is first asked from inside its own box (commands 5 and 8), so a later
+  `NOT REACHED` or `NO ANSWER` means the network, not a dead listener. If one of those says
+  `ECONNREFUSED`, the server had not started yet: run that line again.
+- Written for Windows PowerShell 5.1. Paste each numbered block whole; a line that ends in `+` or
+  `{` carries on to the next. Every flag was checked against `docker <command> --help` on this PC
+  (Docker client 29.9.3). The PowerShell quoting of `$listen` and `$probe` was checked by passing
+  them to Node on the host, and the probe's three outcomes were seen there.
+
+### 2.3 The commands and what each should print
+
+Command 1. The image and Docker's version.
+
+```
+$img = 'tachikoma-sandbox:5879e9863c31'
+docker image inspect --format '{{.Id}}' $img
+docker version --format '{{.Server.Version}}'
+```
+
+Should print: the image's id (`sha256:` and 64 hex characters), then Docker's version.
+
+Command 2. Names and the two scripts. Prints nothing.
+
+```
+$t = 'tachi-test-12b'
+$gwopt = 'com.docker.network.bridge.gateway_mode_ipv4=isolated'
+$run = 'run', '-d', '--pull', 'never', '--label', 'tachikoma.test=1'
+$listen = "require('http').createServer((q,s)=>s.end(process.argv[1])).listen(8080)"
+$probe = "const u=process.argv[1],t=setTimeout(()=>{console.log('NO ANSWER in 5 s: '+u);" +
+  "process.exit()},5000);require(u.split(':')[0]).get(u,r=>r.once('data',d=>{" +
+  "console.log('REACHED '+u+' : '+String(d).slice(0,40));process.exit()}))" +
+  ".on('error',e=>{console.log('NOT REACHED '+u+' : '+e.code);process.exit()})"
+function Get-TestIp($box, $net) {
+  (docker inspect -f '{{json .NetworkSettings.Networks}}' $box | ConvertFrom-Json).$net.IPAddress
+}
+```
+
+Command 3 (question 2). A network without `--internal`, first with the sites network's gateway
+option, then without it (twice, for question 1), and what Docker made.
+
+```
+docker network create --ipv6=false -o $gwopt --label tachikoma.test=1 "$t-gw"
+docker network create --ipv6=false --label tachikoma.test=1 "$t-own1"
+docker network create --ipv6=false --label tachikoma.test=1 "$t-own2"
+$show = '{{.Name}} internal={{.Internal}} {{json .IPAM.Config}} {{json .Options}}'
+docker network inspect -f $show "$t-gw" "$t-own1"
+```
+
+Should print: for `$t-gw`, either a network id (64 hex characters: accepted) or Docker's error
+(refused); either is the finding. Then two network ids. Then one line per network that exists:
+`internal=false`, its subnet and gateway, and its options; if `$t-gw` was refused, an error for it.
+
+Command 4 (question 1). Three listeners: one on each own network, one on Docker's `bridge`.
+
+```
+docker @run --name "$t-a" --network "$t-own1" $img node -e $listen "$t-a"
+docker @run --name "$t-b" --network "$t-own2" $img node -e $listen "$t-b"
+docker @run --name "$t-c" --network bridge $img node -e $listen "$t-c"
+```
+
+Should print: three container ids.
+
+Command 5 (question 1). Each listener answers inside its own box.
+
+```
+docker exec "$t-a" node -e $probe http://127.0.0.1:8080/
+docker exec "$t-b" node -e $probe http://127.0.0.1:8080/
+docker exec "$t-c" node -e $probe http://127.0.0.1:8080/
+```
+
+Should print: `REACHED http://127.0.0.1:8080/ : tachi-test-12b-a`, then the same for `-b` and `-c`.
+
+Command 6 (question 1). The boxes' addresses, then each crossing, then the internet.
+
+```
+$ipA = Get-TestIp "$t-a" "$t-own1"; $ipB = Get-TestIp "$t-b" "$t-own2"
+$ipC = Get-TestIp "$t-c" bridge; "a=$ipA b=$ipB c=$ipC"
+docker exec "$t-a" node -e $probe "http://${ipC}:8080/"
+docker exec "$t-c" node -e $probe "http://${ipA}:8080/"
+docker exec "$t-a" node -e $probe "http://${ipB}:8080/"
+docker exec "$t-b" node -e $probe "http://${ipA}:8080/"
+docker exec "$t-a" node -e $probe https://example.com/
+```
+
+Should print: three IPv4 addresses; then, for the four crossings (own network to `bridge`, `bridge`
+to own network, own network to the other own network, and back), `NOT REACHED` or `NO ANSWER`;
+then `REACHED https://example.com/ : ` and the page's first characters.
+
+Command 7 (question 3). Two internal networks made as the sites network is, a stand-in proxy and a
+stand-in lead's box on the first, a stand-in writer's box on the second.
+
+```
+docker network create --internal --ipv6=false -o $gwopt --label tachikoma.test=1 "$t-int1"
+docker network create --internal --ipv6=false -o $gwopt --label tachikoma.test=1 "$t-int2"
+docker @run --name "$t-p" --network "$t-int1" $img node -e $listen "$t-p"
+docker @run --name "$t-q" --network "$t-int1" $img node -e $listen "$t-q"
+docker @run --name "$t-w" --network "$t-int2" $img node -e $listen "$t-w"
+```
+
+Should print: two network ids, then three container ids.
+
+Command 8 (question 3). The two listeners on the first network answer inside their own boxes.
+
+```
+docker exec "$t-p" node -e $probe http://127.0.0.1:8080/
+docker exec "$t-q" node -e $probe http://127.0.0.1:8080/
+```
+
+Should print: `REACHED http://127.0.0.1:8080/ : tachi-test-12b-p`, then the same for `-q`.
+
+Command 9 (question 3). The running stand-in proxy joined to the second network, and its
+addresses.
+
+```
+docker network connect "$t-int2" "$t-p"
+$ipP1 = Get-TestIp "$t-p" "$t-int1"; $ipP2 = Get-TestIp "$t-p" "$t-int2"
+$ipQ = Get-TestIp "$t-q" "$t-int1"; "p1=$ipP1 p2=$ipP2 q=$ipQ"
+```
+
+Should print: nothing for the connect, then three IPv4 addresses, `p2` in a different block from
+`p1` and `q`.
+
+Command 10 (question 3). From the stand-in writer's box: the proxy at its second-network address,
+then the lead's stand-in and the proxy at their first-network addresses.
+
+```
+docker exec "$t-w" node -e $probe "http://${ipP2}:8080/"
+docker exec "$t-w" node -e $probe "http://${ipQ}:8080/"
+docker exec "$t-w" node -e $probe "http://${ipP1}:8080/"
+```
+
+Should print: `REACHED http://<p2>:8080/ : tachi-test-12b-p`, then `NOT REACHED` or `NO ANSWER`
+twice.
+
+Command 11. Remove everything made, by exact name, then look for anything left.
+
+```
+docker rm -f "$t-a" "$t-b" "$t-c" "$t-p" "$t-q" "$t-w"
+docker network rm -f "$t-gw" "$t-own1" "$t-own2" "$t-int1" "$t-int2"
+docker ps -a --filter "name=$t" --format '{{.Names}}'
+docker network ls --filter "name=$t" --format '{{.Name}}'
+```
+
+Should print: the six container names, then the network names removed (`$t-gw` only if command 3
+made it; `-f` keeps a missing one from being an error), then nothing from the last two lines.
+
+### 2.4 The output (pasted after the user ran the commands)
+
+Run on 2026-12-11 by Claude (the coordinator of this build), at the user's request, with Docker
+Desktop started (engine 29.9.3): the 11 blocks in one Windows PowerShell 5.1 session, exactly as
+written in 2.3, with two differences: a header line (`=== N`) printed before each block's output,
+and a 3-second pause after commands 4 and 7, so the listeners had started before commands 5 and 8.
+
+How it is pasted here: the two Docker errors in command 3 came as PowerShell error records; only
+Docker's own text ("Error response from daemon: ...") is kept, and each record's other lines
+(script path and line, the command echoed, `CategoryInfo`, `FullyQualifiedErrorId`) are left out.
+The `network inspect` line in command 3 was 125 characters long; it is wrapped at a space, the
+second part indented by two spaces. Nothing else is changed.
+
+```
+=== 1
+sha256:4612e6d951f2999926cbceda93802bbc5d5027574ffee78b12260025acd1eb16
+29.9.3
+=== 2
+=== 3
+Error response from daemon: gateway mode 'isolated' can only be used for an internal network
+4cc75257718b815531ba3a845243d09c219297d35f5f795fca0e6eccf4bcc494
+04ea542b736214791b0a47b3e0d0e85b0d956149bc70799c8d1742981028f622
+tachi-test-12b-own1 internal=false [{"Subnet":"172.23.0.0/16","Gateway":"172.23.0.1"}]
+  {"com.docker.network.enable_ipv4":"true"}
+Error response from daemon: network tachi-test-12b-gw not found
+=== 4
+e8dc987ba9b86123cebd01a3e16a5e1eac6ca0e902e0a39a7061e8644e15b9cb
+2f9dc7d756d1614218caae0ed97567292eb3dbf3051ab1e4a5a3bbb61fa62fc9
+1413588ac46d8a0d423bbada94ad1a9b18f8c0af4de2fe1d017e3248d86b3bb7
+=== 5
+REACHED http://127.0.0.1:8080/ : tachi-test-12b-a
+REACHED http://127.0.0.1:8080/ : tachi-test-12b-b
+REACHED http://127.0.0.1:8080/ : tachi-test-12b-c
+=== 6
+a=172.23.0.2 b=172.24.0.2 c=172.17.0.2
+NO ANSWER in 5 s: http://172.17.0.2:8080/
+NO ANSWER in 5 s: http://172.23.0.2:8080/
+NO ANSWER in 5 s: http://172.24.0.2:8080/
+NO ANSWER in 5 s: http://172.23.0.2:8080/
+REACHED https://example.com/ : <!doctype html><html lang=en><head><meta
+=== 7
+ef20fac539bff0b34bd814360d08dfa2b22000a27fcfa18ceef7d4be460f537d
+c7432ab3690c8b169d62755507a58b48e47a8022c9aa36b9b578f49fbbb078b8
+2cbd737fbf55215d8f42ccf49853dd12c826c7efd363d64eb2ff14347c4139e7
+3603a58449727475532d69df3bb346d577202224175da671e50c3a9d55609d51
+7417716f6ed2e9ff1c90ab58ab1d6bf8b8a5560f7a76796a62f258278b4239e4
+=== 8
+REACHED http://127.0.0.1:8080/ : tachi-test-12b-p
+REACHED http://127.0.0.1:8080/ : tachi-test-12b-q
+=== 9
+p1=172.25.0.1 p2=172.26.0.2 q=172.25.0.2
+=== 10
+REACHED http://172.26.0.2:8080/ : tachi-test-12b-p
+NOT REACHED http://172.25.0.2:8080/ : ENETUNREACH
+NOT REACHED http://172.25.0.1:8080/ : ENETUNREACH
+=== 11
+tachi-test-12b-a
+tachi-test-12b-b
+tachi-test-12b-c
+tachi-test-12b-p
+tachi-test-12b-q
+tachi-test-12b-w
+tachi-test-12b-own1
+tachi-test-12b-own2
+tachi-test-12b-int1
+tachi-test-12b-int2
+=== end
+```
+
+### 2.5 Findings
+
+1. Question 1 holds: a box on a network of its own reached nothing on Docker's `bridge` or on
+   another such network, either way (all four crossings: `NO ANSWER in 5 s`; every listener had
+   answered inside its own box, command 5), and it still reached the internet (example.com).
+2. Question 2: the gateway option is refused without `--internal` ("gateway mode 'isolated' can
+   only be used for an internal network"), so a writer's own network with the network on is made
+   with `--ipv6=false` and the label only. Docker gave it a subnet with a gateway
+   (172.23.0.0/16, gateway 172.23.0.1) and the option `com.docker.network.enable_ipv4=true`.
+3. Question 3 holds: `docker network connect` joined the running stand-in proxy to a second
+   internal network (it printed nothing), the proxy had an address on each, and the writer's
+   stand-in reached it at its second-network address and got `ENETUNREACH` for the lead's
+   stand-in and for the proxy's first-network address.
+
+Also seen: on an internal network made with the gateway option, the first container got the
+network's `.1` address (the stand-in proxy, 172.25.0.1), because such a network has no gateway.
+Cleanup removed all 6 containers and the 4 networks that existed (`tachi-test-12b-gw` was never
+made), and the last two lines of command 11 printed nothing.
