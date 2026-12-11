@@ -928,3 +928,195 @@ describe("the box's tree walk", () => {
     expect(fake.calls).toEqual([]);
   });
 });
+
+// Release 12b plan, step 13: the box's swap split in two (design, "Writing"), for a merge's log. The start answers with
+// the new file's name and the folders it made before any byte is sent, and the caller is given that point (`named`);
+// the finish is two requests, the first setting the bits, checking the bytes and giving the new file's fingerprint, the
+// caller given that point (`read`), the second checking the target and the new file again and renaming. Through the
+// stand-in, which proves the requests and their order; the bits themselves are shown in real Docker
+// (tests/sandbox/boxWorkspace.test.ts) and on a Linux host (tests/sandbox/mergeLinux.test.ts).
+describe("the box's swap in two halves", () => {
+  // The helper request each call into the box sent, and "raw <way>" for each raw run.
+  const requests = (calls: Call[]) =>
+    calls
+      .filter((c) => c.args[0] === "exec" && c.args[1] === "-i")
+      .map((c) => (c.args.includes(RAW) ? `raw ${c.args[c.args.indexOf(RAW) + 1]}` : (JSON.parse(c.input!.toString("utf8")) as { request: Record<string, unknown> }).request));
+  const ops = (calls: Call[]) => requests(calls).map((r) => (typeof r === "string" ? r : (r as { op: string }).op));
+  // A record that keeps what it is told, as tests above keep one.
+  const told = () => {
+    const seen: unknown[][] = [];
+    const flight: Flight = {
+      started: (staged, made) => seen.push(["started", staged, made.map((m) => m.folder)]),
+      wrote: (file) => seen.push(["wrote", file]),
+      ended: () => seen.push(["ended"]),
+    };
+    return { seen, flight };
+  };
+
+  it("sends its requests in order, the new file's name back before any byte is sent, its fingerprint back before any rename", async () => {
+    const { root, store, at } = await project({ "a.txt": "the lead's" });
+    const fake = standIn();
+    const box = new BoxWorkspace("box1", fake.run, root);
+    const seen = await box.look(at("a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const t = told();
+    const points: unknown[] = [];
+    const got = await box.swapIn(
+      at("a.txt"),
+      await copyOf(store, "new", "merged"),
+      { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } },
+      {
+        flight: t.flight,
+        named: async (staged, made) => {
+          points.push(["named", path.dirname(staged!) === root && LEFTOVER.test(path.basename(staged!)), made, ops(fake.calls), existsSync(staged!)]);
+        },
+        read: async (after) => {
+          points.push(["read", after, ops(fake.calls), await readFile(at("a.txt"), "utf8"), t.seen.map((s) => s[0])]);
+        },
+      },
+    );
+    expect(got).toEqual({ kind: "done" });
+    const wrote = t.seen.find((s) => s[0] === "wrote")![1];
+    expect(points).toEqual([
+      ["named", true, [], ["look", "swapStart"], false],
+      ["read", { file: wrote, sha256: sha("merged"), mode: expect.any(Number) }, ["look", "swapStart", "raw in", "swapCheck"], "the lead's", ["started", "wrote"]],
+    ]);
+    expect(ops(fake.calls)).toEqual(["look", "swapStart", "raw in", "swapCheck", "swapEnd"]);
+    expect(await readFile(at("a.txt"), "utf8")).toBe("merged");
+    expect(t.seen.map((s) => s[0])).toEqual(["started", "wrote", "ended"]);
+    // The second request carries the fingerprint the first gave, for its check that the new file is still that one.
+    const end = requests(fake.calls).at(-1) as Record<string, unknown>;
+    expect(end.staged).toMatchObject({ file: wrote, sha256: sha("merged") });
+  });
+
+  it("gives the folders it made at the first point, and a delete its points with no new file", async () => {
+    const { root, store, at } = await project({ "b.txt": "to go" });
+    const fake = standIn();
+    const box = new BoxWorkspace("box1", fake.run, root);
+    const points: unknown[] = [];
+    const named = async (staged: string | undefined, made: Made[]) => {
+      points.push(["named", staged === undefined ? undefined : path.dirname(staged), made.map((m) => [m.folder, existsSync(m.folder)])]);
+    };
+    const read = async (after: unknown) => {
+      points.push(["read", after]);
+    };
+    expect(await box.swapIn(at("new/deeper/a.txt"), await copyOf(store, "a", "added"), {}, { named, read })).toEqual({ kind: "done" });
+    const seen = await box.look(at("b.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const before = fake.calls.length;
+    expect(await box.swapIn(at("b.txt"), undefined, { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, { named, read })).toEqual({ kind: "done" });
+    expect(points).toEqual([
+      ["named", at("new/deeper"), [[at("new"), true], [at("new/deeper"), true]]],
+      ["read", { file: expect.any(String), sha256: sha("added"), mode: expect.any(Number) }],
+      ["named", undefined, []],
+      ["read", undefined],
+    ]);
+    // A delete has no bytes and no new file: its start, then its finish's second request alone.
+    expect(ops(fake.calls.slice(before))).toEqual(["swapStart", "swapEnd"]);
+    expect(existsSync(at("b.txt"))).toBe(false);
+  });
+
+  // A stop at either point: by the caller's own failure there (its log row not written), or by its stop.
+  for (const point of ["named", "read"] as const) {
+    for (const how of ["fails", "is stopped"] as const) {
+      it(`leaves the target untouched, the new file and the folders made named in the record, when the caller ${how} at "${point}"`, async () => {
+        const { root, store, at } = await project({ "keep.txt": "kept" });
+        const fake = standIn();
+        const box = new BoxWorkspace("box1", fake.run, root);
+        const t = told();
+        const stop = new AbortController();
+        let there: unknown;
+        const stopHere = async () => {
+          const [, staged, made] = t.seen[0] as [string, string, string[]];
+          there = [
+            t.seen.map((s) => s[0]),
+            path.dirname(staged),
+            existsSync(staged),
+            made,
+            made.map((m) => existsSync(m)),
+            existsSync(at("new/deeper/a.txt")),
+            ops(fake.calls).includes("swapEnd"),
+          ];
+          if (how === "fails") throw new Error("the log row could not be written");
+          stop.abort();
+        };
+        const swapping = box.swapIn(at("new/deeper/a.txt"), await copyOf(store, "a", "added"), {}, {
+          flight: t.flight,
+          signal: stop.signal,
+          ...(point === "named" ? { named: stopHere } : { read: stopHere }),
+        });
+        await expect(swapping).rejects.toThrow(how === "fails" ? "the log row could not be written" : "Cancelled");
+        expect(there).toEqual([
+          point === "named" ? ["started"] : ["started", "wrote"],
+          at("new/deeper"),
+          point === "read",
+          [at("new"), at("new/deeper")],
+          [true, true],
+          false,
+          false,
+        ]);
+        // Then the swap's own clean-up: no new file, no folder it made, the record closed.
+        expect([existsSync(at("new")), await readdir(root), t.seen.at(-1)]).toEqual([false, ["keep.txt"], ["ended"]]);
+      });
+    }
+  }
+
+  it("sends the bit to set and the bit expected in its requests, and neither when it is given none", async () => {
+    const { root, store, at } = await project({ "run.sh": "echo old", "plain.txt": "old" });
+    const fake = standIn();
+    const box = new BoxWorkspace("box1", fake.run, root);
+    const look = async (p: string) => {
+      const seen = await box.look(at(p));
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      return seen;
+    };
+    const run = await look("run.sh");
+    const before = fake.calls.length;
+    const bytes = { ...(await copyOf(store, "new", "echo new", 0o644)), exec: true };
+    // The bit the target is expected to have is the box's to compare; this PC has no bit, so the stand-in's helper
+    // does not compare it.
+    expect(await box.swapIn(at("run.sh"), bytes, { folder: run.folder, file: { id: run.file, sha256: run.sha256, exec: false } })).toEqual({ kind: "done" });
+    const [start, , check, end] = requests(fake.calls.slice(before)) as Record<string, unknown>[];
+    expect(start).toMatchObject({ op: "swapStart", bytes: { mode: 0o644, exec: true }, expect: { file: { exec: false } } });
+    expect(check).toMatchObject({ op: "swapCheck" });
+    // The mode the new file is given: the replaced file's, with the bit set as Tachikoma's merge sets it (apply.ts,
+    // modeFor): the owner's, and the group's and others' where they may read.
+    const plain = run.mode & ~0o111;
+    expect(check!.mode).toBe(plain | 0o100 | ((plain & 0o044) >> 2));
+    expect(end).toMatchObject({ op: "swapEnd", expect: { file: { exec: false } } });
+    const txt = await look("plain.txt");
+    const from = fake.calls.length;
+    expect(await box.swapIn(at("plain.txt"), await copyOf(store, "new2", "new"), { folder: txt.folder, file: { id: txt.file, sha256: txt.sha256 } })).toEqual({ kind: "done" });
+    const [start2, , check2] = requests(fake.calls.slice(from)) as Record<string, { exec?: unknown; file?: { exec?: unknown } }>[];
+    expect([start2!.bytes!.exec, start2!.expect!.file!.exec, check2!.mode]).toEqual([undefined, undefined, txt.mode]);
+  });
+
+  // The design's "a swap whose answer was lost": the second request ran, so whether its rename was done is not known;
+  // the first request changes nothing in the target, so a lost answer to it is a failure.
+  it("gives a lost answer to its second request as not known, and to its first as a failure with the target untouched", async () => {
+    const { root, store, at } = await project({ "a.txt": "the lead's", "b.txt": "the lead's" });
+    const loses = (op: string) => {
+      const inner = standIn();
+      const run: DockerRun = async (args, o = {}) => {
+        const got = await inner.run(args, o);
+        const asked = o.input ? (JSON.parse(o.input.toString("utf8")) as { request: { op: string } }).request.op : undefined;
+        return asked === op ? { code: 1, out: "", err: "Error response from daemon: container box1 is not running" } : got;
+      };
+      return new BoxWorkspace("box1", run, root);
+    };
+    const expectOf = async (p: string) => {
+      const seen = await new BoxWorkspace("box1", standIn().run, root).look(at(p));
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      return { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } };
+    };
+    expect(await loses("swapEnd").swapIn(at("a.txt"), await copyOf(store, "a", "merged"), await expectOf("a.txt"))).toEqual({
+      kind: "unknown",
+      error: "The file tool stopped in the box before it answered: Error response from daemon: container box1 is not running.",
+    });
+    expect(await readFile(at("a.txt"), "utf8")).toBe("merged");
+    await expect(loses("swapCheck").swapIn(at("b.txt"), await copyOf(store, "b", "merged"), await expectOf("b.txt"))).rejects.toThrow(
+      "The file tool stopped in the box before it answered: Error response from daemon: container box1 is not running.",
+    );
+    expect([await readFile(at("b.txt"), "utf8"), await leftovers(root)]).toEqual(["the lead's", []]);
+  });
+});

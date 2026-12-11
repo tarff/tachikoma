@@ -5,7 +5,7 @@ import { describe, expect, it, type TestContext } from "vitest";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { changes } from "../../src/sandbox/changes.js";
-import { docker, dockerState } from "../../src/sandbox/docker.js";
+import { docker, type DockerRun, dockerState } from "../../src/sandbox/docker.js";
 import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbox/executor.js";
 import { imageFor } from "../../src/sandbox/image.js";
 import { writerCopy } from "../../src/sandbox/writerCopy.js";
@@ -174,4 +174,93 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     ctx.annotate(`the box's folder ignores letter case: ${got.manifest.ignoresCase}`);
     expect(await changes(got.manifest, got.work)).toEqual({ changes: [], leftOut: [] });
   });
+
+  // Release 12b plan, step 13: the swap given the executable bit to set and the one to expect, for a merge through a
+  // box, in a folder shown to hold the bit. The swap's calls go through a runner that sets, in the box, a umask that
+  // clears the owner's execute bit (a write through it shows that umask in force), so the bit is seen set outright.
+  it("sets the executable bit a swap is passed, under a umask that clears it, and keeps a replaced file's mode given none", async (ctx) => {
+    const { box } = await realBox(ctx, {});
+    const folder = await bitFolder(ctx, box);
+    const umasked: DockerRun = (args, o) =>
+      docker(args[0] === "exec" && args[1] === "-i" ? args.map((a, i) => (args[i - 1] === "-c" ? `umask 0177; ${a}` : a)) : args, o);
+    const ws = new BoxWorkspace(box.id, umasked, folder);
+    const modeOf = async (name: string) => (await box.exec(`stat -c %a ${name}`, folder)).stdout.trim();
+    await ws.writeText(`${folder}/probe.txt`, "x");
+    expect(await modeOf("probe.txt")).toBe("600");
+    const copies = copiesIn();
+    const run = `${folder}/run.sh`;
+    // An added file, given the bit: executable, its copy's mode not.
+    expect(await ws.swapIn(run, { ...(await copies.copy("echo hi\n", 0o644)), exec: true }, {})).toEqual({ kind: "done" });
+    expect(await modeOf("run.sh")).toBe("755");
+    // A replaced file whose only change is the bit, either way: the bit passed wins over the replaced file's mode.
+    for (const [exec, mode] of [[false, "644"], [true, "755"]] as const) {
+      expect(await ws.swapIn(run, { ...(await copies.copy("echo hi\n", 0o600)), exec }, await expectOf(ws, run))).toEqual({ kind: "done" });
+      expect([await modeOf("run.sh"), await ws.readText(run)]).toEqual([mode, "echo hi\n"]);
+    }
+    // No bit passed: the replaced file keeps its mode, not the copy's.
+    expect(await ws.swapIn(run, await copies.copy("echo new\n", 0o600), await expectOf(ws, run))).toEqual({ kind: "done" });
+    expect([await modeOf("run.sh"), await ws.readText(run)]).toEqual(["755", "echo new\n"]);
+  });
+
+  it("refuses a target whose executable bit alone changed since the check, and a new file replaced between the finish's two requests", async (ctx) => {
+    const { box } = await realBox(ctx, {});
+    const folder = await bitFolder(ctx, box);
+    const ws = new BoxWorkspace(box.id, docker, folder);
+    const sh = async (command: string) => expect(await box.exec(command, folder)).toMatchObject({ code: 0 });
+    const modeOf = async (name: string) => (await box.exec(`stat -c %a ${name}`, folder)).stdout.trim();
+    await sh("printf 'echo hi\\n' > a.sh && printf 'echo hi\\n' > b.sh && chmod 644 a.sh b.sh");
+    const copies = copiesIn();
+    // Changed before the swap: its start refuses it.
+    const a = `${folder}/a.sh`;
+    const was = await expectOf(ws, a);
+    await sh("chmod 755 a.sh");
+    expect(await ws.swapIn(a, await copies.copy("echo bye\n", 0o644), was)).toEqual({ kind: "skipped", why: "changed" });
+    // Changed between the finish's two requests: the second refuses it.
+    const b = `${folder}/b.sh`;
+    const read = async () => sh("chmod 755 b.sh");
+    expect(await ws.swapIn(b, await copies.copy("echo bye\n", 0o644), await expectOf(ws, b), { read })).toEqual({ kind: "skipped", why: "changed" });
+    expect([await modeOf("a.sh"), await ws.readText(a), await modeOf("b.sh"), await ws.readText(b)]).toEqual(["755", "echo hi\n", "755", "echo hi\n"]);
+    // The new file replaced by another with the very same bytes between the finish's two requests: not moved in.
+    let staged = "";
+    const named = async (name: string | undefined) => void (staged = name!);
+    const swap = async () => sh(`cp ${staged} ${staged}.x && mv -f ${staged}.x ${staged}`);
+    expect(await ws.swapIn(b, await copies.copy("echo bye\n", 0o644), await expectOf(ws, b), { named, read: swap })).toEqual({ kind: "skipped", why: "staged" });
+    expect(await ws.readText(b)).toBe("echo hi\n");
+  });
 });
+
+// A folder in the box shown to hold the executable bit, as "tells an executable file from a plain one" finds one: /work
+// where the mounted host folder keeps the bits, else a folder of the container's own (release 12b plan, step 13).
+async function bitFolder(ctx: TestContext, box: DockerExecutor): Promise<string> {
+  const setBits = (folder: string) =>
+    box.exec(`mkdir -p ${folder} && cd ${folder} && printf x > bits.probe && chmod 755 bits.probe && stat -c %a bits.probe && chmod 644 bits.probe && stat -c %a bits.probe && rm bits.probe`, "/");
+  let folder = "/work";
+  let read = await setBits(folder);
+  if (read.stdout !== "755\n644\n") {
+    folder = `/tmp/bits-${randomUUID()}`;
+    read = await setBits(folder);
+  }
+  expect(read).toMatchObject({ code: 0, stdout: "755\n644\n" });
+  ctx.annotate(`the bits were set and read back in ${folder}`);
+  return folder;
+}
+
+// Host files to swap in, each a new file in a test folder, with what a swap is told of it.
+function copiesIn() {
+  const store = tempDir("tachi-boxws-store-");
+  let n = 0;
+  return {
+    copy: async (text: string, mode: number) => {
+      const from = path.join(store, `copy-${++n}`);
+      await writeFile(from, text);
+      return { from, sha256: createHash("sha256").update(text).digest("hex"), mode };
+    },
+  };
+}
+
+// What a swap is told to expect of the file at `abs`, as a look through `ws` finds it, with its executable bit.
+async function expectOf(ws: BoxWorkspace, abs: string) {
+  const seen = await ws.look(abs);
+  if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+  return { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256, exec: (seen.mode & 0o100) !== 0 } };
+}

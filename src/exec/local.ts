@@ -282,11 +282,13 @@ export class LocalWorkspace implements Workspace {
   // skips; the target is left whole, and the folders this job made are removed again, newest first, each only while it
   // is still the one made and empty (step 9's review). A source that cannot be read rejects, nothing made. `step` is a
   // test's, called after staging and after the last check, as apply.ts's is. `flight` is told what the swap may leave
-  // (workspace.ts), so a process killed part way leaves a record of it (release 9 plan, step 13).
+  // (workspace.ts), so a process killed part way leaves a record of it (release 9 plan, step 13). Release 12b plan, step
+  // 13: `bytes.exec`, when given, is set over those bits (withExec), and `expect.file.exec`, when given, is checked at
+  // both checks, on a system that has the bit; the box's `named` and `read` points are not this one's.
   async swapIn(
     given: string,
-    bytes: { from: string; sha256: string; mode: number } | undefined,
-    expect: { folder?: string; file?: { id: string; sha256: string } },
+    bytes: { from: string; sha256: string; mode: number; exec?: boolean } | undefined,
+    expect: { folder?: string; file?: { id: string; sha256: string; exec?: boolean } },
     opts: { step?: (at: "staged" | "checked") => void | Promise<void>; flight?: Flight } = {},
   ): Promise<{ kind: "done" } | Skipped> {
     const { step } = opts;
@@ -303,7 +305,7 @@ export class LocalWorkspace implements Workspace {
       const was = await judge(first, expect, undefined, false);
       if (was.kind === "skipped") return was;
       if (bytes && first.kind === "here") {
-        const mode = was.mode ?? bytes.mode;
+        const mode = withExec(was.mode ?? bytes.mode, bytes.exec);
         const name = path.join(first.folder, leftover(first.name));
         flight = opts.flight;
         flight?.started(name, made);
@@ -558,12 +560,22 @@ const seenFile = (real: string, folder: string, st: BigIntStats, sha256: string)
   mode: Number(st.mode & 0o777n),
 });
 
+// Release 12b plan, step 13: `mode` with the executable bit `exec` set as Tachikoma's merge sets it (apply.ts, modeFor):
+// with it, the owner's, and the group's and others' where they may read; without it, every execute bit cleared. Left
+// out, `mode` as it is.
+const withExec = (mode: number, exec: boolean | undefined): number => {
+  if (exec === undefined) return mode;
+  const plain = mode & ~0o111;
+  return exec ? plain | 0o100 | ((plain & 0o044) >> 2) : plain;
+};
+
 // A swap's check of what a walk found against `expect`, and against `staged`, the folder the new file was staged in.
 // Without `hash`, the target's fingerprint is not read: the check before staging, which also gives the target's
-// permission bits as they are now. `present`: a file is there, to be replaced or deleted.
+// permission bits as they are now. `present`: a file is there, to be replaced or deleted. The executable bit expected,
+// when given, is part of the fingerprint, checked where the system has the bit (release 12b plan, step 13).
 async function judge(
   w: Walked,
-  expect: { folder?: string; file?: { id: string; sha256: string } },
+  expect: { folder?: string; file?: { id: string; sha256: string; exec?: boolean } },
   staged: string | undefined,
   hash: boolean,
 ): Promise<Skipped | { kind: "ok"; folder?: string; present: boolean; mode?: number }> {
@@ -584,6 +596,7 @@ async function judge(
   if (id(st) !== expect.file.id) return { kind: "skipped", why: "replaced" };
   if (st.nlink > 1n) return { kind: "skipped", why: "names" };
   const mode = Number(st.mode & 0o777n);
+  if (expect.file.exec !== undefined && !windows && ((mode & 0o100) !== 0) !== expect.file.exec) return { kind: "skipped", why: "changed" };
   if (!hash) return { kind: "ok", folder, present: true, mode };
   const seen = await opened(abs);
   if (!seen) return { kind: "skipped", why: "replaced" };

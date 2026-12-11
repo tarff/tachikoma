@@ -1,6 +1,8 @@
-import { chmodSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { LocalWorkspace } from "../../src/exec/local.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
@@ -82,6 +84,56 @@ describe("writing one file into a host folder, with the executable bit", () => {
     expect(await writeHostFile(w.log, w.target, file, false, someone)).toMatchObject({ path: "run.sh", result: "conflict" });
     expect(readFileSync(w.at("run.sh"), "utf8")).toBe("echo hi\n");
     expect(bits(w.at("run.sh"))).toBe(0o755);
+  });
+});
+
+// Release 12b plan, step 13: the host workspace's swap given the executable bit to set and the one to expect, as a
+// merge's undo and Restore code give them (steps 16 and 22). That a swap given no bit keeps the replaced file's mode is
+// shown on every system (tests/exec/workspace.test.ts); the same through a real box, in
+// tests/sandbox/boxWorkspace.test.ts.
+describe("the host workspace's swap, with the executable bit", () => {
+  // A test folder for the target, one for the copies swapped in, and what a swap is told to expect of a file there.
+  async function place() {
+    const root = realpathSync.native(tempDir("tachi-swap-linux-"));
+    const store = tempDir("tachi-swap-linux-store-");
+    const ws = new LocalWorkspace(root);
+    const copy = (name: string, text: string, mode: number) => {
+      const from = path.join(store, name);
+      writeFileSync(from, text);
+      return { from, sha256: createHash("sha256").update(text).digest("hex"), mode };
+    };
+    const expectOf = async (file: string, exec?: boolean) => {
+      const seen = await ws.look(file);
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      return { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256, ...(exec !== undefined && { exec }) } };
+    };
+    return { root, ws, copy, expectOf };
+  }
+
+  it.skipIf(!linux)(`sets the bit it is passed over the replaced file's mode, either way ${ONLY}`, async () => {
+    const { root, ws, copy, expectOf } = await place();
+    const target = path.join(root, "run.sh");
+    // The replaced file's mode, the bit passed, and the mode the new file gets: the bit set as apply.ts's modeFor sets
+    // it (the owner's, and the group's and others' where they may read), or every execute bit cleared.
+    for (const [was, exec, now] of [[0o644, true, 0o755], [0o755, false, 0o644], [0o640, true, 0o750]] as const) {
+      writeFileSync(target, "echo hi\n");
+      chmodSync(target, was);
+      expect(await ws.swapIn(target, { ...copy(`copy-${was}`, "echo hi\n", 0o600), exec }, await expectOf(target))).toEqual({ kind: "done" });
+      expect([bits(target), readFileSync(target, "utf8")]).toEqual([now, "echo hi\n"]);
+    }
+  });
+
+  it.skipIf(!linux)(`refuses a target whose executable bit alone differs from the one expected ${ONLY}`, async () => {
+    const { root, ws, copy, expectOf } = await place();
+    const target = path.join(root, "run.sh");
+    writeFileSync(target, "echo hi\n");
+    chmodSync(target, 0o755);
+    expect(await ws.swapIn(target, copy("new", "echo bye\n", 0o644), await expectOf(target, false))).toEqual({ kind: "skipped", why: "changed" });
+    expect(await ws.swapIn(target, undefined, await expectOf(target, false))).toEqual({ kind: "skipped", why: "changed" });
+    expect([bits(target), readFileSync(target, "utf8"), readdirSync(root)]).toEqual([0o755, "echo hi\n", ["run.sh"]]);
+    // The bit it has, expected: the swap goes ahead.
+    expect(await ws.swapIn(target, copy("new2", "echo bye\n", 0o644), await expectOf(target, true))).toEqual({ kind: "done" });
+    expect(readFileSync(target, "utf8")).toBe("echo bye\n");
   });
 });
 

@@ -24,9 +24,13 @@ type Seen =
   | { kind: "absent"; real: string; folder?: string };
 type Looked = Seen | { kind: "link" | "other"; at: string };
 type Skipped = { kind: "skipped"; why: "link" | "other" | "folder" | "replaced" | "names" | "changed" | "staged"; at?: string };
-type Expect = { folder?: string; file?: { id: string; sha256: string } };
+// `exec`: the executable bit expected of the target (release 12b plan, step 13).
+type Expect = { folder?: string; file?: { id: string; sha256: string; exec?: boolean } };
 export type Made = { folder: string; id: string };
 
+// Release 12b plan, step 13: the swap's finish is two requests. `swapCheck` sets the new file's bits, checks its bytes
+// and gives back its fingerprint (`Read`); `swapEnd`, sent after the caller has had that, checks the target and that the
+// new file is still the one given back (its `staged`), then renames. `swapStart`'s `bytes.exec`: the bit to set.
 export type Request = { root: string } & (
   | { op: "resolve" | "readText"; path: string }
   | { op: "writeText"; path: string; content: string }
@@ -35,8 +39,9 @@ export type Request = { root: string } & (
   | { op: "branch" }
   | { op: "look"; path: string }
   | { op: "copyOut"; path: string; expect?: { folder: string; file: string } }
-  | { op: "swapStart"; path: string; bytes?: { mode: number }; expect: Expect }
-  | { op: "swapEnd"; path: string; expect: Expect; folder?: string; staged?: { path: string; file: string; sha256: string }; mode?: number; made: Made[] }
+  | { op: "swapStart"; path: string; bytes?: { mode: number; exec?: boolean }; expect: Expect }
+  | { op: "swapCheck"; path: string; expect: Expect; folder?: string; staged: { path: string; file: string; sha256: string }; mode?: number; made: Made[] }
+  | { op: "swapEnd"; path: string; expect: Expect; folder?: string; staged?: { path: string; file: string; sha256: string; mode: number }; made: Made[] }
   | { op: "swapDrop"; staged?: string; made: Made[] }
   | { op: "unstage"; staged?: string; file?: string; made: Made[] }
   | { op: "tree" }
@@ -54,6 +59,9 @@ export type Opened = { kind: "open"; abs: string; real: string; folder: string; 
 // before staging saw it; `staged`, the new file for the raw program to make, and `mode`, the bits it is to have; `made`,
 // the folders the walk made.
 export type Started = { kind: "started"; abs: string; folder?: string; staged?: string; mode?: number; made: Made[] };
+// What the finish's first request gives when the swap goes on: the new file's identity, the SHA-256 of its bytes and
+// its permission bits, read back once the bits are set (workspace.ts, Staged).
+export type Read = { kind: "read"; file: string; sha256: string; mode: number };
 
 export function helper(request: Request, ignore: Ignore, require: NodeJS.Require): unknown {
   const fs: Fs = require("node:fs");
@@ -250,6 +258,8 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     if (id(st) !== expect.file.id) return { kind: "skipped", why: "replaced" };
     if (st.nlink > 1n) return { kind: "skipped", why: "names" };
     const mode = Number(st.mode & 0o777n);
+    // The executable bit expected, when given, where the system has the bit (local.ts's judge; release 12b plan, step 13).
+    if (expect.file.exec !== undefined && process.platform !== "win32" && ((mode & 0o100) !== 0) !== expect.file.exec) return { kind: "skipped", why: "changed" };
     if (!hash) return { kind: "ok", folder, present: true, mode };
     const seen = await opened(abs);
     if (!seen) return { kind: "skipped", why: "replaced" };
@@ -306,9 +316,15 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       await seen.handle.close();
     }
   };
+  // local.ts's withExec: `mode` with the executable bit set or cleared as Tachikoma's merge does, or as it is.
+  const withExec = (mode: number, exec: boolean | undefined): number => {
+    if (exec === undefined) return mode;
+    const plain = mode & ~0o111;
+    return exec ? plain | 0o100 | ((plain & 0o044) >> 2) : plain;
+  };
   // local.ts's swapIn up to its staging: the walk (making missing folders, as there), the check before staging, and the
   // new file's name and bits; the raw program then makes and writes it. A skip removes the folders this walk made.
-  const swapStart = async (given: string, bytes: { mode: number } | undefined, expect: Expect): Promise<Started | Skipped> => {
+  const swapStart = async (given: string, bytes: { mode: number; exec?: boolean } | undefined, expect: Expect): Promise<Started | Skipped> => {
     const abs = path.resolve(given);
     const made: Made[] = [];
     let done = false;
@@ -318,35 +334,72 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       if (was.kind === "skipped") return was;
       const staged = bytes && first.kind === "here" ? path.join(first.folder, leftover(first.name)) : undefined;
       done = true;
-      return { kind: "started", abs, folder: was.folder, staged, mode: staged ? (was.mode ?? bytes!.mode) : undefined, made };
+      return { kind: "started", abs, folder: was.folder, staged, mode: staged ? withExec(was.mode ?? bytes!.mode, bytes!.exec) : undefined, made };
     } finally {
       if (!done) await unmake(made);
     }
   };
-  // The rest of local.ts's swapIn, after the raw program's write: the new file's bits set outright (not on Windows),
-  // its fingerprint checked against the one expected of the bytes sent, after making sure it is the very file that
-  // program made. The raw program made it readable by its owner, so it opens whatever the bits; they are set on that
-  // open handle before it is read, which they no longer bar (step 10's review). Then the last check, with the folder
-  // the check before staging saw; then the rename, or the delete. Any failed check removes the new file and the folders
-  // the start made, as there.
+  // The rest of local.ts's swapIn, after the raw program's write, in two requests (release 12b plan, step 13), so the
+  // caller can log the new file's fingerprint before anything is moved. Each first makes sure the new file is still the
+  // very file that program made (`reopened`). Any failed check, in either, removes the new file and the folders the
+  // start made, as there (`dropped`).
+  //
+  // The new file opened again when it is still the very file the raw program made; else why the swap skips: gone, or
+  // another, its folder may have been swapped away with it, which the last check names, as the host's swap, which holds
+  // no handle on it, does.
+  const reopened = async (r: { path: string; expect: Expect; folder?: string; staged: { path: string; file: string } }) => {
+    const seen = await opened(r.staged.path);
+    if (seen && id(seen.st) === r.staged.file) return seen;
+    await seen?.handle.close();
+    const why = await judge(await walkTo(r.path), r.expect, r.folder, true);
+    return why.kind === "skipped" ? why : ({ kind: "skipped", why: "staged" } as const);
+  };
+  // Only the new file, by its name, and only while it is still the very file the raw program made (Codex round 1,
+  // point 6, the user's choice): another put at its name is left. A failure to remove it must not hide the one that got
+  // here. Then the folders the start made.
+  const dropped = async (staged: { path: string; file: string } | undefined, made: Made[]): Promise<void> => {
+    if (staged) {
+      const st = await fsp.lstat(staged.path, { bigint: true }).catch(() => undefined);
+      if (st?.isFile() && id(st) === staged.file) await fsp.unlink(staged.path).catch(() => undefined);
+    }
+    await unmake(made);
+  };
+  // The first: the new file's bits set outright (not on Windows), its fingerprint checked against the one expected of
+  // the bytes sent, and given back with its identity and bits as read back. The raw program made it readable by its
+  // owner, so it opens whatever the bits; they are set on that open handle before it is read, which they no longer bar
+  // (release 9 plan, step 10's review).
+  const swapCheck = async (r: Extract<Request, { op: "swapCheck" }>): Promise<Read | Skipped> => {
+    let done = false;
+    try {
+      const seen = await reopened(r);
+      if ("kind" in seen) return seen;
+      try {
+        if (process.platform !== "win32") {
+          await seen.handle.chmod(r.mode!);
+          await seen.handle.sync();
+        }
+        const sha256 = await streamed(seen.handle);
+        if (sha256 !== r.staged.sha256) return { kind: "skipped", why: "staged" };
+        const st = await seen.handle.stat({ bigint: true });
+        done = true;
+        return { kind: "read", file: id(st), sha256, mode: Number(st.mode & 0o777n) };
+      } finally {
+        await seen.handle.close();
+      }
+    } finally {
+      if (!done) await dropped(r.staged, r.made);
+    }
+  };
+  // The second: the new file still the one the first gave back, its bytes and bits as read then; then the last check,
+  // with the folder the check before staging saw; then the rename, or the delete.
   const swapEnd = async (r: Extract<Request, { op: "swapEnd" }>): Promise<{ kind: "done" } | Skipped> => {
     let done = false;
     try {
       if (r.staged) {
-        const seen = await opened(r.staged.path);
-        if (!seen || id(seen.st) !== r.staged.file) {
-          await seen?.handle.close();
-          // The new file gone, or another: its folder may have been swapped away with it, which the last check names,
-          // as the host's swap, which holds no handle on it, does.
-          const why = await judge(await walkTo(r.path), r.expect, r.folder, true);
-          return why.kind === "skipped" ? why : { kind: "skipped", why: "staged" };
-        }
+        const seen = await reopened({ ...r, staged: r.staged });
+        if ("kind" in seen) return seen;
         try {
-          if (process.platform !== "win32") {
-            await seen.handle.chmod(r.mode!);
-            await seen.handle.sync();
-          }
-          if ((await streamed(seen.handle)) !== r.staged.sha256) return { kind: "skipped", why: "staged" };
+          if (Number(seen.st.mode & 0o777n) !== r.staged.mode || (await streamed(seen.handle)) !== r.staged.sha256) return { kind: "skipped", why: "staged" };
         } finally {
           await seen.handle.close();
         }
@@ -361,14 +414,7 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       done = true;
       return { kind: "done" };
     } finally {
-      // Only the new file, by its name, and only while it is still the very file the raw program made (Codex round 1,
-      // point 6, the user's choice): another put at its name is left. A failure to remove it must not hide the one
-      // that got here.
-      if (!done && r.staged) {
-        const st = await fsp.lstat(r.staged.path, { bigint: true }).catch(() => undefined);
-        if (st?.isFile() && id(st) === r.staged.file) await fsp.unlink(r.staged.path).catch(() => undefined);
-      }
-      if (!done) await unmake(r.made);
+      if (!done) await dropped(r.staged, r.made);
     }
   };
 
@@ -492,6 +538,8 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       return copyOut(request.path, request.expect);
     case "swapStart":
       return swapStart(request.path, request.bytes, request.expect);
+    case "swapCheck":
+      return swapCheck(request);
     case "swapEnd":
       return swapEnd(request);
     // A swap that went no further than its start, or whose raw write failed: the new file, when the raw program may

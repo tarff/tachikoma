@@ -1,4 +1,5 @@
-import { mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, type TestContext, vi } from "vitest";
@@ -137,5 +138,27 @@ describe("the host workspace's tree walk", () => {
     const root = tempDir("tachi-tree-");
     writeFileSync(path.join(root, "a.txt"), "a");
     await expect(new LocalWorkspace(root).tree(AbortSignal.abort())).rejects.toThrow("This operation was aborted");
+  });
+});
+
+// Release 12b plan, step 13: a swap can be passed the executable bit its new file must have. Given none, a replaced file
+// keeps its own mode, as before, whatever the copy's; on every system. The bit passed winning, and the bit expected
+// being checked, are shown on Linux (tests/sandbox/mergeLinux.test.ts), as only a system with the bit can show them.
+describe("the host workspace's swap, given no executable bit", () => {
+  it("keeps the mode of the file it replaces, not the copy's", async () => {
+    const root = tempDir("tachi-swapmode-");
+    const target = path.join(root, "run.sh");
+    writeFileSync(target, "echo old\n");
+    chmodSync(target, 0o751);
+    const mode = statSync(target).mode & 0o777;
+    const from = path.join(tempDir("tachi-swapmode-store-"), "copy");
+    writeFileSync(from, "echo new\n");
+    const ws = new LocalWorkspace(root);
+    const seen = await ws.look(target);
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    const sha256 = createHash("sha256").update("echo new\n").digest("hex");
+    const expected = { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } };
+    expect(await ws.swapIn(target, { from, sha256, mode: 0o640 }, expected)).toEqual({ kind: "done" });
+    expect([readFileSync(target, "utf8"), statSync(target).mode & 0o777]).toEqual(["echo new\n", mode]);
   });
 });

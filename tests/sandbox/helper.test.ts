@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { linkSync } from "node:fs";
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -345,6 +346,22 @@ describe("the helper's text", () => {
     ],
   });
 
+  // Release 12b plan, step 13: the first of the swap's two finishing requests, on a new file the test made in the raw
+  // program's place: it sets the bits (not on Windows) and gives back the file's identity, fingerprint and mode.
+  const checked = async (code: string, root: string) => {
+    const staged = path.join(root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+    await writeFile(staged, "new\n");
+    const id = async () => {
+      const st = await stat(staged, { bigint: true });
+      return `${st.dev}:${st.ino}`;
+    };
+    const file = await id();
+    const sha256 = createHash("sha256").update("new\n").digest("hex");
+    const request = { op: "swapCheck", path: path.join(root, "a.txt"), expect: {}, staged: { path: staged, file, sha256 }, mode: 0o640, made: [] };
+    expect(await ask(code, root, request)).toEqual({ ok: { kind: "read", file, sha256, mode: (await stat(staged)).mode & 0o777 } });
+    if (process.platform !== "win32") expect((await stat(staged)).mode & 0o777).toBe(0o640);
+  };
+
   it("runs as tsx gives it", { timeout: 0 }, async () => {
     const root = await folderWith({ "a.txt": "a\n", "sub/b.txt": "b\n" });
     const tsx = path.join(ROOT, "node_modules/tsx/dist/cli.mjs");
@@ -359,6 +376,7 @@ describe("the helper's text", () => {
     expect(printed).toContain("__name(");
     expect(await ask(printed, root)).toEqual({ ok: ["a.txt", "sub/b.txt"] });
     expect(await ask(printed, root, { op: "tree" })).toEqual(walked(root));
+    await checked(printed, await folderWith({ "a.txt": "a\n" }));
   });
 
   it("runs as tsc builds it", { timeout: 0 }, async () => {
@@ -373,5 +391,6 @@ describe("the helper's text", () => {
     const { helper } = await import(pathToFileURL(path.join(out, "helper.js")).href);
     expect(await ask(helperCode(String(helper)), root)).toEqual({ ok: ["a.txt", "sub/b.txt"] });
     expect(await ask(helperCode(String(helper)), root, { op: "tree" })).toEqual(walked(root));
+    await checked(helperCode(String(helper)), await folderWith({ "a.txt": "a\n" }));
   });
 });

@@ -31,11 +31,21 @@ export interface Workspace {
   look(abs: string): Promise<Looked>;
   // `signal`: a stop, which the box's jobs take (step 10); the host's run each to its end.
   copyOut(abs: string, to: string, expect?: { folder: string; file: string }, signal?: AbortSignal): Promise<Seen | Skipped>;
+  // Release 12b plan, step 13: `bytes.exec`, the executable bit the new file must have, set over the replaced file's
+  // mode (left out: that mode is kept, as before); `expect.file.exec`, the bit the target must still have, checked on a
+  // system that has the bit (left out: not checked, as before). `named` and `read` are the box's alone, as `signal` is:
+  // the points a merge writes its log's rows at, once the new file is named and the folders made (no byte sent yet),
+  // and once the new file's fingerprint is read back (nothing moved yet). A delete is given both, with no new file.
   swapIn(
     abs: string,
-    bytes: { from: string; sha256: string; mode: number } | undefined,
-    expect: { folder?: string; file?: { id: string; sha256: string } },
-    opts?: { flight?: Flight; signal?: AbortSignal },
+    bytes: { from: string; sha256: string; mode: number; exec?: boolean } | undefined,
+    expect: { folder?: string; file?: { id: string; sha256: string; exec?: boolean } },
+    opts?: {
+      flight?: Flight;
+      signal?: AbortSignal;
+      named?: (staged: string | undefined, made: Made[]) => void | Promise<void>;
+      read?: (staged: Staged | undefined) => void | Promise<void>;
+    },
   ): Promise<{ kind: "done" } | Skipped | Unknown>;
   // `signal`: the box's takes it, as copyOut's (release 9 plan, step 15's re-check).
   unstage(left: Left, signal?: AbortSignal): Promise<void>;
@@ -60,6 +70,9 @@ export type TreeEntry =
 export type Unknown = { kind: "unknown"; error: string };
 // A folder a swap's walk made, and its identity.
 export type Made = { folder: string; id: string };
+// A swap's new file as read back once its bits are set and before it is moved in (release 12b plan, step 13): its
+// identity, the SHA-256 of its bytes and its permission bits.
+export type Staged = { file: string; sha256: string; mode: number };
 // A swap in flight, told what it may leave if it is cut off before its own clean-up runs (Docker stopping, or the
 // process killed): `started` once it is about to leave something, the new file it names (none for a delete) and the
 // folders it made; `wrote` once the new file is written, with its identity; `ended` once nothing it made is left but
