@@ -238,20 +238,28 @@ merge goes through four steps, each a state the writer shows in `/tasks`:
      would also show in the session's review as never applied.
 
    **The log.** Each file's step is written to the writer's applied log, and flushed to disk,
-   before it is made, with the file's fingerprint before the merge and the one it will have after,
-   as copy mode's apply log does today (src/sandbox/apply.ts, `logRow` and `appliedSoFar`). Copy
+   before it is made, with the file's fingerprint before the merge and the one it has after, as
+   copy mode's apply log does today (src/sandbox/apply.ts, `logRow` and `appliedSoFar`). Copy
    mode's fingerprint is the content hash alone, which cannot tell a step that only changed the
    executable bit from one never made; a writer's fingerprint is whether the path exists, what kind
    of entry it is, its bytes' hash, and its executable bit, the one mode bit a merge carries (as the
-   snapshot records it). The other mode bits are not compared: a new file's are what the user's
-   umask leaves (src/sandbox/apply.ts), so they cannot be known before the write. Windows has no
-   executable bit. The
-   log sits with the writer's copy (`writers/<session>/<tN>/`), and its first row names the folder
-   the merge writes into and where its backups go: copy mode's log has neither, as it always applies
-   to the folder its copy was taken from, while a writer's leftover can apply to its parent's
-   destination (choice 22) or, from copy mode, to the real project. Recovery reads both from that
-   row, never from the manifest. Once every file is written, a last row marks the merge done, and
-   only then is the copy removed.
+   snapshot records it). The other mode bits are not compared. Windows has no executable bit.
+
+   **The "after" fingerprint is read, not predicted.** A new file's mode is what the user's umask
+   leaves (src/sandbox/apply.ts), and the host's apply and the box's `swapIn`
+   (src/sandbox/helper.ts) set modes differently, so the bit a merge asks for need not be the one
+   that lands. So each file is first staged under a temporary name beside its place, its executable
+   bit is then set outright to the merge's value (a set mode is not filtered by the umask), and the
+   staged file's own fingerprint is read back; that read fingerprint is the "after" in the log row,
+   written before the staged file is moved into place. A staged file never moved in is removed by
+   recovery.
+
+   The log sits with the writer's copy (`writers/<session>/<tN>/`), and its first row names the
+   folder the merge writes into and where its backups go: copy mode's log has neither, as it always
+   applies to the folder its copy was taken from, while a writer's leftover can apply to its
+   parent's destination (choice 22) or, from copy mode, to the real project. Recovery reads both
+   from that row, never from the manifest. Once every file is written, a last row marks the merge
+   done, and only then is the copy removed.
 
    **Undoing.** If a write fails, the steps already begun are undone in reverse order. Each file is
    judged by its fingerprint now: one with the merge's "after" fingerprint is put back (a replaced
@@ -262,9 +270,9 @@ merge goes through four steps, each a state the writer shows in `/tasks`:
 
    **After a crash.** The next launch, or `tachi review`, takes the target folder's lock and holds
    it while it reads the log and undoes: with the done row, the merge finished and only removing the
-   copy is left; without it, the merge is undone as above. If
-   an undo itself fails, nothing more is tried: the user is told which files and which backups, and
-   the README says how to put them back by hand.
+   copy is left; without it, the merge is undone as above. If an undo itself fails, nothing more is
+   tried: the user is told which files and which backups, and the README says how to put them back
+   by hand.
 
 **Restore code** (choice 20). Each merged file's text from before the merge is recorded for Restore
 code as the lead's own edits are, under the latest prompt of the session at the moment the merge is
@@ -437,9 +445,11 @@ nested writer's leftover is listed under its parent's, and applies into its pare
 that copy is kept; once the parent's copy is gone, it applies to the folder the parent merged into,
 with the same conflict check (choice 22), so a child never holds back its parent's merge.
 
-Where a kept child applies is written into the child's own folder before the parent's copy is
-removed, since the parent's log and manifest go with it: the parent's destination when the parent
-merged, and the same when the parent had no changes and is removed without a merge. If that
+Where a kept child applies is written into the child's own folder when the child is kept, not when
+its parent's copy is removed, so no crash between the parent's done row and its removal can lose
+it: the record names the parent's copy, and, for when that copy is gone, the parent's destination.
+The parent's destination is fixed when the parent starts (the folder it copied from), so the record
+never needs changing, whether the parent later merges, has no changes, or is removed. If that
 destination is copy mode's session copy and it is later applied or discarded, the child applies to
 the real project, as copy mode's own leftovers do (below). Discarding a parent's kept copy in
 `tachi review` names its kept nested work and asks whether to discard both; a no discards nothing
@@ -553,10 +563,14 @@ After release, real token counts from 12b sessions can confirm the per-check cos
     to the real project, each undone in the folder its log names;
   - a nested writer kept after a conflict, then its parent merging (with and without changes of
     its own), then the child applied by `tachi review` to the parent's destination; the same after
-    the session's copy is applied; discarding the parent asking about the child;
+    the session's copy is applied; discarding the parent asking about the child; a crash after the
+    parent's done row and before its copy is removed, the child still applying to the parent's
+    destination;
   - a crash after a step that only changed the executable bit, and an executable bit changed by
-    someone after the crash left alone; on Linux, a new file under a umask that removes bits still
-    undone after a crash; recovery holding the folder's lock;
+    someone after the crash left alone; on Linux, an added executable file under a umask that
+    clears owner execute (such as 177) landing executable and undone after a crash, through both the
+    host's apply and the box's `swapIn`; a staged file never moved in removed; recovery holding
+    the folder's lock;
   - a merge queued behind another while the mode changes from `project` to `ask`: decided again,
     and the question asked with the lock let go;
   - `/clear` and `/resume` refused while a writer runs or waits to merge; a merge between prompts
@@ -571,8 +585,9 @@ After release, real token counts from 12b sessions can confirm the per-check cos
   the fit count for 8, 16 and 31 GiB; no limits applied; the labels, per writer; removal at the end
   and at exit; each writer's box on a network of its own with the network on and with the allowed
   sites, the one proxy joined to each, each writer given the proxy's address on its own network
-  and checked there, and the allowed sites still reached; a service on the lead's box and on a
-  sibling writer's box not reachable from a writer's box.
+  and checked there, and the allowed sites still reached. The stand-in checks the wiring and the
+  failures only; that a service on the lead's box and on a sibling writer's box cannot be reached
+  from a writer's box is checked with real Docker, in the user's checklist.
 - **Nesting:** a writer starts a writer that merges into its copy; one level down nothing can start
   more; `--max-tasks 1` with a parent waiting for its child; a full set of parents each waiting for
   a child; the judge seeing the chain's calls; auto's counts shared with the lead.
