@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { copyWhy, diskWhy } from "../../src/core/writerText.js";
+import { copyWhy, diskWhy, writerNotStarted } from "../../src/core/writerText.js";
 import { removeCopy, snapshot } from "../../src/sandbox/snapshot.js";
 import { heldCopies, keep, keptCopies, removeWriter, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
 import { tempDir, TREE } from "../helpers.js";
@@ -97,10 +97,52 @@ describe("writerCopy", () => {
       if (rel === "a.txt") writeFileSync(w.at("a.txt"), `changed ${++n}\n`);
     };
     const got = await writerCopy(w.root, t2, w.data, { ...roomy, copied });
+    // The words' own full stop dropped, as W72 adds its own (step 7's review).
     expect(got).toEqual({
-      refused: copyWhy("The project would not hold still while it was copied (a.txt kept changing); try again when nothing is writing to it."),
+      refused: copyWhy("The project would not hold still while it was copied (a.txt kept changing); try again when nothing is writing to it"),
     });
+    expect(writerNotStarted("t2", "refused" in got ? got.refused : "")).toBe(
+      "t2 was not started: the project could not be copied: The project would not hold still while it was copied (a.txt kept changing); try again when nothing is writing to it.",
+    );
     expect(existsSync(w.writer("t2"))).toBe(false);
+  });
+
+  // Step 7's review: a removal that fails leaves the copy under its holding name, for the next launch, and the reason
+  // or the stop still comes back, not the removal's own error.
+  it("gives the reason back when the failed copy cannot be removed", async () => {
+    const w = world({ "a.txt": "one\n" });
+    const copied = () => {
+      throw new Error("made-up read failure.");
+    };
+    const remove = async () => {
+      throw new Error("made-up removal failure");
+    };
+    expect(await writerCopy(w.root, t2, w.data, { ...roomy, copied, remove })).toEqual({ refused: copyWhy("made-up read failure") });
+    expect(existsSync(path.join(w.writer("t2"), "manifest.json"))).toBe(false);
+  });
+
+  it("gives the stop back when the stopped copy cannot be removed", async () => {
+    const w = world(TREE);
+    const stop = new AbortController();
+    const copied = () => stop.abort();
+    const remove = async () => {
+      throw new Error("made-up removal failure");
+    };
+    await expect(writerCopy(w.root, t2, w.data, { ...roomy, copied, remove, signal: stop.signal })).rejects.toThrow(/aborted/i);
+  });
+
+  it("removes a failed copy holding a link to a folder outside it whole, never following the link", async () => {
+    const w = world({ "a.txt": "one\n", "b.txt": "two\n" });
+    const work = path.join(w.writer("t2"), "work");
+    // A junction on Windows needs no special rights; elsewhere it is an ordinary symlink.
+    const copied = (rel: string) => {
+      if (rel !== "a.txt") return;
+      symlinkSync(w.outside, path.join(work, "out"), "junction");
+      throw new Error("made-up read failure");
+    };
+    expect(await writerCopy(w.root, t2, w.data, { ...roomy, copied })).toEqual({ refused: copyWhy("made-up read failure") });
+    expect(existsSync(w.writer("t2"))).toBe(false);
+    expect(readFileSync(path.join(w.outside, "secret.txt"), "utf8")).toBe("made-up outside text\n");
   });
 
   it("never copies over a writer folder already there, and leaves it as it was", async () => {

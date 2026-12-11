@@ -36,8 +36,8 @@ export const writerLock = copyLock;
 // `<why>`): the disk check (the plan's A15) adds up the sizes of the files the copy would hold, by the same rules the
 // snapshot copies by, and twice that (base/ and work/) must fit in the free space of the disk the data folder is on.
 // A copy that fails part way, or that the snapshot refuses, is removed whole. A stopped one too, and the stop is thrown
-// on. A folder already there is never copied into nor removed. `free` (the free-space read), `copied` and
-// `ignoresCase` are a test's, as the snapshot's are.
+// on. A folder already there is never copied into nor removed. `free` (the free-space read), `copied`,
+// `ignoresCase` and `remove` (the remover) are a test's, as the snapshot's are.
 export async function writerCopy(
   source: string,
   writer: { session: string; id: string; description: string; parent?: string },
@@ -47,6 +47,7 @@ export async function writerCopy(
     free?: (folder: string) => Promise<number>;
     copied?: (path: string) => void | Promise<void>;
     ignoresCase?: (folder: string) => boolean;
+    remove?: (folder: string) => Promise<void>;
   } = {},
 ): Promise<{ folder: string; manifest: Manifest; base: string; work: string; record: WriterRecord } | { refused: string }> {
   const folder = path.join(writers(writer.session, data), writer.id);
@@ -67,9 +68,12 @@ export async function writerCopy(
     const got = await snapshot(real, writer.session, data, { folder, signal: opts.signal, copied: opts.copied, ignoresCase: () => folds });
     return { folder, ...got, record };
   } catch (err) {
-    if (made) await removeCopy(folder);
+    // A removal that fails leaves the copy under its holding name, never listed, for a later launch to settle (step
+    // 31); the reason or the stop is what is given back, not the removal's own error (step 7's review).
+    if (made) await (opts.remove ?? removeCopy)(folder).catch(() => {});
     if (opts.signal?.aborted) throw err;
-    return { refused: copyWhy(errorText(err)) };
+    // One full stop of the copy's own words dropped, as W72 ends with its own (step 7's review).
+    return { refused: copyWhy(errorText(err).replace(/\.$/, "")) };
   }
 }
 
