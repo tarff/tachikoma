@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -15,6 +16,7 @@ import {
 import { createServer } from "node:net";
 import path from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
+import { system32 } from "../../src/exec/env.js";
 import { removeCopy, snapshot } from "../../src/sandbox/snapshot.js";
 import { tempDir, TREE } from "../helpers.js";
 
@@ -86,6 +88,28 @@ describe("snapshot", () => {
     // still launching (Task 21's spec review).
     expect(JSON.parse(readFileSync(path.join(w.copies, "manifest.pending.json"), "utf8"))).toEqual(manifest);
     expect(existsSync(path.join(w.copies, "manifest.json"))).toBe(false);
+  });
+
+  // Release 12b plan, step 7: a writer's copy goes in a folder of its own, made private as copies/<session> is.
+  it("puts its copy in the folder it is given, made private as its own copies/<session> is", async () => {
+    const w = world(TREE);
+    const folder = path.join(w.data, "writers", "s1", "t2");
+    const { manifest, base, work } = await snapshot(w.root, "s1", w.data, { folder });
+    expect(base).toBe(path.join(folder, "base"));
+    expect(work).toBe(path.join(folder, "work"));
+    expect(readFileSync(path.join(work, "src/a.ts"), "utf8")).toBe(TREE["src/a.ts"]);
+    expect(JSON.parse(readFileSync(path.join(folder, "manifest.pending.json"), "utf8"))).toEqual(manifest);
+    expect(existsSync(path.join(w.data, "copies"))).toBe(false);
+    // Copy mode's own copy, made as before, to compare the two folders' permissions with.
+    await snapshot(w.root, "s1", w.data);
+    if (windows) {
+      // The folders' access entries as icacls lists them (read only), each without its own path.
+      const acl = (dir: string) => execFileSync(system32("icacls.exe"), [dir], { encoding: "utf8" }).replace(dir, "");
+      expect(acl(folder)).toBe(acl(w.copies));
+    } else {
+      expect(statSync(folder).mode & 0o777).toBe(0o700);
+      expect(statSync(w.copies).mode & 0o777).toBe(0o700);
+    }
   });
 
   it("leaves out every .git and .tachikoma, folder or file, at any depth, compared as protected.ts compares names", async () => {

@@ -52,15 +52,17 @@ export const PENDING = "manifest.pending.json";
 // Copies `root` into `<data>/copies/<session>/`, and writes PENDING, its manifest, last. `copied` is a test's, called after
 // each file is copied and before it is hashed again. `signal` is checked at each entry, so a Ctrl-C during a long copy
 // stops it with the signal's error, leaving what was made for the launch to remove (clilib.ts, dropOnExit).
-// `ignoresCase` is the letter-case check, which tests replace.
+// `ignoresCase` is the letter-case check, which tests replace. `folder` puts the copy there instead of
+// `copies/<session>/`, made private the same way: a writer's copy, `writers/<session>/<tN>/` (release 12b plan, step 7;
+// writerCopy.ts).
 export async function snapshot(
   root: string,
   session: string,
   data = dataDir(),
-  opts: { copied?: (path: string) => void | Promise<void>; signal?: AbortSignal; ignoresCase?: (folder: string) => boolean } = {},
+  opts: { copied?: (path: string) => void | Promise<void>; signal?: AbortSignal; ignoresCase?: (folder: string) => boolean; folder?: string } = {},
 ): Promise<{ manifest: Manifest; base: string; work: string }> {
   const real = realpathSync.native(root);
-  const copies = path.join(data, "copies", session);
+  const copies = opts.folder ?? path.join(data, "copies", session);
   privateDir(copies); // first, so on Windows base/ and work/ take its owner-only permission as they are made
   const base = path.join(copies, "base");
   const work = path.join(copies, "work");
