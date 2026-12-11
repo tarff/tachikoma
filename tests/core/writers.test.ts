@@ -2,21 +2,33 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { withLock } from "../../src/auth/lock.js";
 import { privateDir } from "../../src/auth/private.js";
-import { type Mode, PermissionGate } from "../../src/core/permissions.js";
+import { BudgetRefusal } from "../../src/core/budget.js";
+import { judgeNotAsked } from "../../src/core/budgetText.js";
+import { type Action, type Ask, type Judge, type Mode, type Own, type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message, Provider, Turn } from "../../src/core/types.js";
-import type { Kit, WriterCopy } from "../../src/core/writer.js";
-import { outsideCopy, writerPrompt } from "../../src/core/writerText.js";
+import { decide, type Kit, type WriterCopy } from "../../src/core/writer.js";
+import { judgeRefused, LEFT_OUT, NOT_MERGED, outsideCopy, WHERE, writerPrompt } from "../../src/core/writerText.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
+import { judgeOf } from "../../src/safety/judge.js";
+import type { MergePlan, Planned } from "../../src/sandbox/merge.js";
 import { inMergeLock } from "../../src/sandbox/mergeLock.js";
 import { heldCopies, keptCopies } from "../../src/sandbox/writerCopy.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
 import { Bus, callTool, FakeProvider, fileTempDir, Held, reply, tempDir } from "../helpers.js";
+
+// Step 19's lock spy: every lock is taken with withLock (the merge lock through mergeLock.ts, a copy's own through
+// writer.ts), so a decision made while it is never called took none. It runs as it is.
+vi.mock("../../src/auth/lock.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../src/auth/lock.js")>();
+  return { ...real, withLock: vi.fn(real.withLock) };
+});
 
 // Release 12b plan, step 18: a writer runs in its copy. Fake models drive every writer; the project, the data folder and
 // the copies are real temporary folders, the data folder moved there with TACHI_DATA_DIR, so the file tools' narrow way
@@ -481,5 +493,319 @@ describe("a writer's id after a resume", { timeout: 15_000 }, () => {
     expect(existsSync(w.work("t2"))).toBe(true);
     again.answer("done");
     expect((await next.done).state).toBe("done");
+  });
+});
+
+// Release 12b plan, step 19: the merge's decisions, by mode (design, section 2, "Merging back", step 1's table), from a
+// checked plan (step 15) and the lead's gate, all made with no lock held. The plans are made by hand: the decisions read
+// only what is to be written, each file's protected part and new text, what is left out, what conflicts and the stamp.
+describe("the merge's decisions, by mode", () => {
+  const KEY = "d"; // W73's key is step 20's decision; the decisions are given it
+  const PAUSED = "Auto mode paused after 3 refusals; approving this resumes it.";
+  const PRINT = "Not allowed in -p mode, where nobody can approve it"; // the -p gate's refusal (cli.tsx)
+  type Asked = { summary: string; detail?: string; note?: string; owner?: Owner };
+
+  // A plan, deletes first as checkMerge orders it, each new text in a real file (the judge's detail).
+  function planOf(files: { path: string; how: Planned["how"]; part?: string; text?: string }[], more: Partial<MergePlan> = {}): MergePlan {
+    const dir = tempDir("tachi-decide-");
+    const write = files.map((f, i): Planned => {
+      const marks = f.part === undefined ? {} : { part: f.part };
+      if (f.how === "deleted") return { path: f.path, how: f.how, expected: { kind: "file", sha256: `was-${i}` }, ...marks };
+      const file = path.join(dir, String(i));
+      writeFileSync(file, f.text ?? `${f.path}, new\n`);
+      return { path: f.path, how: f.how, expected: { kind: "none" }, source: { file, sha256: `sha-${i}`, exec: false }, ...marks };
+    });
+    return { write, leftOut: [{ path: "dist/x.js", why: LEFT_OUT.ignored }], conflicts: [], stamp: "the plan's stamp", ...more };
+  }
+  const MIXED = [
+    { path: "old.txt", how: "deleted" as const },
+    { path: ".vscode/settings.json", how: "deleted" as const, part: ".vscode" },
+    { path: "a.txt", how: "changed" as const },
+    { path: ".husky/pre-commit", how: "changed" as const, part: ".husky", text: "npm test\n" },
+    { path: "new.txt", how: "added" as const },
+  ];
+  // W73 and W74 for MIXED, as the plan's section 3.2 words them.
+  const W73 = {
+    summary: "merge t2 (fix the tests)'s changes into your project: 5 files",
+    detail: "deleted old.txt\ndeleted .vscode/settings.json (protected: .vscode)\nchanged a.txt\nchanged .husky/pre-commit (protected: .husky)\nadded new.txt",
+    note: "d shows the changes",
+  };
+  const W74 = {
+    summary: "merge t2 (fix the tests)'s changes to protected files into your project: 2 files",
+    detail: "deleted .vscode/settings.json (protected: .vscode)\nchanged .husky/pre-commit (protected: .husky)",
+    note: "A no leaves these out; its other changes merge either way.",
+  };
+  const without = (plan: MergePlan, ...paths: string[]) => plan.write.filter((f) => !paths.includes(f.path));
+
+  // The lead's gate in `mode`, its asker the window's (a question whose owner stops is closed as a no, App.tsx) or -p's
+  // (each question reported, answered no, cli.tsx); `answer`, the user's, or "hold" to leave it open. The merge's own
+  // stop is `stop`, apart from the writer's model work.
+  function decider(mode: Mode, o: { headless?: boolean; answer?: boolean | "hold"; judge?: Judge } = {}) {
+    const headless = o.headless ?? false;
+    const asked: Asked[] = [];
+    const answers: ((yes: boolean) => void)[] = [];
+    const judged: { action: Action; own?: Own }[] = [];
+    const ask: Ask = (summary, detail, owner, _plain, _warnings, note) =>
+      new Promise((resolve) => {
+        asked.push({ summary, ...(detail === undefined ? {} : { detail }), ...(note ? { note } : {}), ...(owner ? { owner } : {}) });
+        answers.push(resolve);
+        if (owner?.signal.aborted) return resolve(false);
+        owner?.signal.addEventListener("abort", () => resolve(false), { once: true });
+        if (headless) resolve(false);
+        else if (o.answer !== "hold") resolve(o.answer ?? true);
+      });
+    const judge: Judge = o.judge ?? (async () => ({ allow: true }));
+    const gate = new PermissionGate(mode, ask, headless ? PRINT : undefined, {
+      headless,
+      judge: (action, signal, own) => (judged.push({ action, ...(own ? { own } : {}) }), judge(action, signal, own)),
+    });
+    const stop = new AbortController();
+    const owner: Owner = { name: "t2 (fix the tests)", signal: stop.signal, stop: () => stop.abort(), id: "t2" };
+    const own: Own = { calls: () => [{ name: "write_file", input: { path: "a.txt" } }], bus: new Bus() };
+    const run = (plan: MergePlan) => decide(plan, { gate, own, owner, writer: { id: "t2", description: "fix the tests" }, where: WHERE.project, key: KEY });
+    const questions = () => asked.map(({ summary, detail, note }) => ({ summary, ...(detail === undefined ? {} : { detail }), ...(note ? { note } : {}) }));
+    return { gate, asked, answers, judged, stop, owner, own, run, questions };
+  }
+
+  it("asks one question in ask mode, in a window, naming the subagent and listing every file, protected ones marked; a yes merges them all", async () => {
+    const d = decider("ask");
+    const plan = planOf(MIXED);
+    const got = await d.run(plan);
+    expect(d.questions()).toEqual([W73]);
+    expect(d.asked[0]!.owner).toBe(d.owner);
+    expect(got).toEqual({ kind: "merge", write: plan.write, leftOut: plan.leftOut, version: d.gate.version, stamp: "the plan's stamp" });
+    expect(d.judged).toEqual([]);
+  });
+
+  it("merges nothing after a no in ask mode", async () => {
+    const d = decider("ask", { answer: false });
+    expect(await d.run(planOf(MIXED))).toEqual({ kind: "none", why: NOT_MERGED.userNo });
+    expect(d.questions()).toEqual([W73]);
+  });
+
+  it("refuses ask mode's question with -p, through the gate's own report, and merges nothing", async () => {
+    const d = decider("ask", { headless: true });
+    expect(await d.run(planOf(MIXED))).toEqual({ kind: "none", why: NOT_MERGED.print });
+    expect(d.questions()).toEqual([W73]);
+  });
+
+  it("merges ordinary files unasked in project mode and asks one W74 question for the protected ones, in a window", async () => {
+    const yes = decider("project");
+    const plan = planOf(MIXED);
+    expect(await yes.run(plan)).toEqual({ kind: "merge", write: plan.write, leftOut: plan.leftOut, version: yes.gate.version, stamp: plan.stamp });
+    expect(yes.questions()).toEqual([W74]);
+    expect(yes.asked[0]!.owner).toBe(yes.owner);
+    const no = decider("project", { answer: false });
+    expect(await no.run(plan)).toEqual({
+      kind: "merge",
+      write: without(plan, ".vscode/settings.json", ".husky/pre-commit"),
+      leftOut: [
+        { path: ".husky/pre-commit", why: LEFT_OUT.userNo },
+        { path: ".vscode/settings.json", why: LEFT_OUT.userNo },
+        { path: "dist/x.js", why: LEFT_OUT.ignored },
+      ],
+      version: no.gate.version,
+      stamp: plan.stamp,
+    });
+    expect([no.questions(), no.judged]).toEqual([[W74], []]);
+  });
+
+  it("leaves the protected files out with -p in project mode, the question reported, and merges the rest", async () => {
+    const d = decider("project", { headless: true });
+    const plan = planOf(MIXED);
+    expect(await d.run(plan)).toEqual({
+      kind: "merge",
+      write: without(plan, ".vscode/settings.json", ".husky/pre-commit"),
+      leftOut: [
+        { path: ".husky/pre-commit", why: LEFT_OUT.print },
+        { path: ".vscode/settings.json", why: LEFT_OUT.print },
+        { path: "dist/x.js", why: LEFT_OUT.ignored },
+      ],
+      version: d.gate.version,
+      stamp: plan.stamp,
+    });
+    expect(d.questions()).toEqual([W74]);
+  });
+
+  it.each(["project", "auto", "never"] as const)("asks nobody and judges nothing in %s mode when no file is protected, in a window and headless", async (mode) => {
+    for (const headless of [false, true]) {
+      const d = decider(mode, { headless });
+      const plan = planOf(MIXED.filter((f) => f.part === undefined));
+      expect(await d.run(plan)).toEqual({ kind: "merge", write: plan.write, leftOut: plan.leftOut, version: d.gate.version, stamp: plan.stamp });
+      expect([headless, d.asked, d.judged]).toEqual([headless, [], []]);
+    }
+  });
+
+  it("calls the judge once per protected file in auto mode with W75's action, never for ordinary files, in a window and headless", async () => {
+    for (const headless of [false, true]) {
+      const judge: Judge = async (action) =>
+        action.protectedPart === ".vscode" ? { allow: false, reason: "it deletes the editor's settings" } : { allow: true };
+      const d = decider("auto", { headless, judge });
+      const plan = planOf(MIXED);
+      expect(await d.run(plan)).toEqual({
+        kind: "merge",
+        write: without(plan, ".vscode/settings.json"),
+        leftOut: [
+          { path: ".vscode/settings.json", why: judgeRefused("it deletes the editor's settings") },
+          { path: "dist/x.js", why: LEFT_OUT.ignored },
+        ],
+        version: d.gate.version,
+        stamp: plan.stamp,
+      });
+      expect(d.judged.map((j) => j.action)).toEqual([
+        { kind: "write", outside: false, summary: "merge t2's deletion of .vscode/settings.json", protectedPart: ".vscode" },
+        { kind: "write", outside: false, summary: "merge t2's change to .husky/pre-commit", detail: "npm test\n", protectedPart: ".husky" },
+      ]);
+      // The writer's calls follow the lead's, its spend on its bus.
+      expect(d.judged.every((j) => j.own === d.own)).toBe(true);
+      expect([headless, d.asked]).toEqual([headless, []]);
+    }
+  });
+
+  it("leaves protected files out in never mode and lists them, asking and judging nobody, in a window and headless", async () => {
+    for (const headless of [false, true]) {
+      const d = decider("never", { headless });
+      const plan = planOf(MIXED);
+      expect(await d.run(plan)).toEqual({
+        kind: "merge",
+        write: without(plan, ".vscode/settings.json", ".husky/pre-commit"),
+        leftOut: [
+          { path: ".husky/pre-commit", why: LEFT_OUT.never },
+          { path: ".vscode/settings.json", why: LEFT_OUT.never },
+          { path: "dist/x.js", why: LEFT_OUT.ignored },
+        ],
+        version: d.gate.version,
+        stamp: plan.stamp,
+      });
+      expect([headless, d.asked, d.judged]).toEqual([headless, [], []]);
+    }
+  });
+
+  it.each(["ask", "project", "auto", "never"] as const)("asks nobody and calls no judge in %s mode for a plan holding a conflict, a target file with another name among them", async (mode) => {
+    for (const headless of [false, true]) {
+      const d = decider(mode, { headless, judge: async () => ({ allow: false, reason: "no" }) });
+      const conflicts: MergePlan["conflicts"] = [{ path: ".husky/pre-commit", mark: "otherName" }, { path: "b.txt", markers: "/c/b.txt" }];
+      const plan = planOf(MIXED.filter((f) => f.path !== ".husky/pre-commit"), { conflicts });
+      expect(await d.run(plan)).toEqual({ kind: "conflict", conflicts });
+      expect([headless, d.asked, d.judged]).toEqual([headless, [], []]);
+    }
+  });
+
+  it("counts the judge's refusals on the lead's gate: once auto is paused, the protected files left are put to the user in one W74 question with the pause's line", async () => {
+    const d = decider("auto", { answer: false, judge: async () => ({ allow: false, reason: "No." }) });
+    const files = ["a", "b", "c", "d"].map((n) => ({ path: `.husky/${n}`, how: "changed" as const, part: ".husky" }));
+    const plan = planOf([...files, { path: "x.txt", how: "changed" }]);
+    const got = await d.run(plan);
+    expect(d.judged.map((j) => j.action.summary)).toEqual(["merge t2's change to .husky/a", "merge t2's change to .husky/b", "merge t2's change to .husky/c"]);
+    expect(d.questions()).toEqual([
+      { summary: "merge t2 (fix the tests)'s changes to protected files into your project: 1 file", detail: "changed .husky/d (protected: .husky)", note: PAUSED },
+    ]);
+    expect(got).toEqual({
+      kind: "merge",
+      write: without(plan, ...files.map((f) => f.path)),
+      leftOut: [
+        { path: ".husky/a", why: judgeRefused("No.") },
+        { path: ".husky/b", why: judgeRefused("No.") },
+        { path: ".husky/c", why: judgeRefused("No.") },
+        { path: ".husky/d", why: LEFT_OUT.userNo },
+        { path: "dist/x.js", why: LEFT_OUT.ignored },
+      ],
+      version: d.gate.version,
+      stamp: plan.stamp,
+    });
+    expect(d.gate.paused).toBe(true);
+  });
+
+  it("asks the user in a paused auto, in one W74 question with the pause's line, whose yes merges them and lifts the pause", async () => {
+    const d = decider("auto", { judge: async () => ({ allow: false, reason: "No." }) });
+    const run: Action = { kind: "shell", outside: false, summary: "run: echo hi", command: "echo hi" };
+    for (let i = 0; i < 3; i++) await expect(d.gate.require(run)).rejects.toThrow("The judge refused: No.");
+    expect(d.gate.paused).toBe(true);
+    const plan = planOf(MIXED);
+    expect(await d.run(plan)).toEqual({ kind: "merge", write: plan.write, leftOut: plan.leftOut, version: d.gate.version, stamp: plan.stamp });
+    expect(d.questions()).toEqual([{ ...W74, note: PAUSED }]);
+    expect(d.judged).toHaveLength(3);
+    expect(d.gate.paused).toBe(false);
+  });
+
+  it("leaves out a protected file whose judge could not be asked, with the judge's own words, and merges the rest", async () => {
+    const lead = new FakeProvider("lead", []);
+    const spent = new FakeProvider("judge", [new BudgetRefusal("cost", "request"), new BudgetRefusal("cost", "request")]);
+    const d = decider("auto", { judge: judgeOf(spent, () => ({ prompts: [], calls: [], lead }), "", new Bus()) });
+    const plan = planOf(MIXED);
+    expect(await d.run(plan)).toEqual({
+      kind: "merge",
+      write: without(plan, ".vscode/settings.json", ".husky/pre-commit"),
+      leftOut: [
+        { path: ".husky/pre-commit", why: judgeRefused(judgeNotAsked("cost")) },
+        { path: ".vscode/settings.json", why: judgeRefused(judgeNotAsked("cost")) },
+        { path: "dist/x.js", why: LEFT_OUT.ignored },
+      ],
+      version: d.gate.version,
+      stamp: plan.stamp,
+    });
+    expect(d.asked).toEqual([]);
+  });
+
+  it("keeps a question open after the writer's model work is stopped, and withdraws it when the merge's own stop comes", async () => {
+    for (const mode of ["ask", "project"] as const) {
+      const d = decider(mode, { answer: "hold" });
+      const model = new AbortController(); // the writer's model work's, which a spending stop ends
+      let ended = false;
+      const deciding = d.run(planOf(MIXED)).finally(() => (ended = true));
+      await vi.waitFor(() => expect(d.asked).toHaveLength(1));
+      model.abort();
+      await new Promise((r) => setTimeout(r, 50));
+      expect([mode, ended]).toEqual([mode, false]);
+      expect(d.asked[0]!.owner!.signal).toBe(d.stop.signal);
+      d.asked[0]!.owner!.stop();
+      expect(await deciding).toEqual({ kind: "none", why: NOT_MERGED.cancelled });
+    }
+  });
+
+  it("is cancelled when the merge's stop comes while the judge decides", async () => {
+    let d!: ReturnType<typeof decider>;
+    d = decider("auto", { judge: async () => (d.stop.abort(), { allow: true }) });
+    expect(await d.run(planOf(MIXED))).toEqual({ kind: "none", why: NOT_MERGED.cancelled });
+  });
+
+  it("records the gate's version and the plan's stamp, and decides again from the start when the mode changes while the judge is out", async () => {
+    let release!: () => void;
+    const out = new Promise<void>((r) => (release = r));
+    const d = decider("auto", { judge: async () => (await out, { allow: true }) });
+    const before = d.gate.version;
+    const plan = planOf(MIXED);
+    const deciding = d.run(plan);
+    await vi.waitFor(() => expect(d.judged).toHaveLength(1));
+    d.gate.mode = "ask";
+    release();
+    expect(await deciding).toEqual({ kind: "merge", write: plan.write, leftOut: plan.leftOut, version: d.gate.version, stamp: plan.stamp });
+    expect(d.gate.version).not.toBe(before);
+    expect([d.judged.length, d.questions()]).toEqual([1, [W73]]);
+  });
+
+  it("asks nothing in ask mode when nothing is left to write", async () => {
+    const d = decider("ask");
+    const plan = planOf([]);
+    expect(await d.run(plan)).toEqual({ kind: "merge", write: [], leftOut: plan.leftOut, version: d.gate.version, stamp: plan.stamp });
+    expect(d.asked).toEqual([]);
+  });
+
+  it("makes every decision with no lock taken (a lock spy), in every mode, while the target's merge lock is held elsewhere", async () => {
+    const data = tempDir("tachi-decide-lock-");
+    const target = tempDir("tachi-decide-target-");
+    let free!: () => void;
+    const holding = inMergeLock(target, () => new Promise<void>((r) => (free = r)), { data });
+    await vi.waitFor(() => expect(free).toBeTypeOf("function"));
+    vi.mocked(withLock).mockClear();
+    for (const mode of ["ask", "project", "auto", "never"] as const) {
+      for (const headless of [false, true]) {
+        const d = decider(mode, { headless, judge: async (action) => (action.protectedPart === ".husky" ? { allow: true } : { allow: false, reason: "no" }) });
+        expect((await d.run(planOf(MIXED))).kind).not.toBe("conflict");
+      }
+    }
+    expect(withLock).not.toHaveBeenCalled();
+    free();
+    await holding;
   });
 });

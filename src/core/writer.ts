@@ -3,14 +3,16 @@
 // copy of a finished writer to the kit's merge, and keeps or removes the copy after; the steps after it add the merge
 // itself (step 20), its stops (step 21) and a writer's container (step 26). Tasks (tasks.ts) holds the writer's place and
 // runs its session.
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { withLock } from "../auth/lock.js";
 import { changes } from "../sandbox/changes.js";
+import type { MergePlan, Planned } from "../sandbox/merge.js";
 import type { Manifest } from "../sandbox/snapshot.js";
 import { keep, removeWriter, writerCopy, writerLock, type WriterRecord } from "../sandbox/writerCopy.js";
 import type { Tool } from "../tools/tool.js";
+import { type Action, Declined, type Own, type Owner, type PermissionGate, StoppedFirst, visible } from "./permissions.js";
 import { errorText } from "./types.js";
-import { copyWhy } from "./writerText.js";
+import { copyWhy, judgeRefused, judgeSummary, LEFT_OUT, type Merging, mergeQuestion, NOT_MERGED, protectedQuestion } from "./writerText.js";
 
 // A writer's copy, as writerCopy made it: its folder `writers/<session>/<tN>/`, the manifest still under its holding
 // name, base/, work/ and its record.
@@ -56,6 +58,103 @@ export async function finish(kit: Kit, copy: WriterCopy, answer: string | undefi
   else ({ text, keep: kept } = await kit.merge(copy, answer));
   await withLock(writerLock(copy.folder), () => (kept ? keep(copy.folder) : removeWriter(copy.folder))).catch(() => {});
   return text;
+}
+
+// The merge's decisions (release 12b plan, step 19; design, section 2, "Merging back", step 1's table), from a checked
+// plan (merge.ts, checkMerge) and the lead's gate, all made with no lock held, so nothing waiting for the user or the
+// judge holds up the lead. A plan that holds a conflict asks nothing and nothing merges ("conflict"); a target file with
+// another name is one (A21), so it is never offered as a protected file. Otherwise, by the mode in force:
+// - ask: one question (W73) naming the subagent and listing every file, protected ones marked; a no, or -p's refusal,
+//   merges nothing ("none", with W71's why);
+// - project: ordinary files unasked; one question (W74) for the protected ones, whose no leaves those out;
+// - auto: ordinary files unasked; the judge decides each protected file (W75), its refusal, or its answer that it could
+//   not be asked (judge.ts, a spending stop), leaving that file out with its own words; while auto is paused, the
+//   protected files left are put to the user in one W74 question, with the pause's line (the gate's);
+// - never: ordinary files unasked; protected ones left out.
+// With -p, a protected file that would be asked is left out. The questions go through the lead's gate (A12), made for
+// `owner`, the merge's, whose stop is the merge's own and not the writer's model work's (A22): a spending stop that ended
+// the model work leaves them open, and the merge's stop cancels the decisions. The judge is handed the writer's calls
+// after the lead's (`own`). A "merge" records the gate's version it was decided under and the plan's stamp, for the
+// check under the lock (step 20); a change of the mode or the rules while the judge is out decides again from the start.
+export type Decided =
+  | { kind: "conflict"; conflicts: MergePlan["conflicts"] }
+  | { kind: "none"; why: string }
+  | { kind: "merge"; write: Planned[]; leftOut: { path: string; why: string }[]; version: number; stamp: string };
+
+// `where`: W73's and W74's; `key`: the key W73 says shows the changes (step 20's).
+export interface Deciding {
+  gate: PermissionGate;
+  own?: Own;
+  owner: Owner;
+  writer: { id: string; description: string };
+  where: string;
+  key: string;
+}
+
+export async function decide(plan: MergePlan, o: Deciding): Promise<Decided> {
+  if (plan.conflicts.length) return { kind: "conflict", conflicts: plan.conflicts };
+  const gate = o.gate.for(o.owner, o.own);
+  for (;;) {
+    const decided = await decideOnce(plan, gate, o);
+    if (decided) return decided;
+  }
+}
+
+// One round of decide's decisions under the version in force at its start; undefined when that changed before or while
+// the judge decided a file, so decide starts again.
+async function decideOnce(plan: MergePlan, gate: PermissionGate, o: Deciding): Promise<Decided | undefined> {
+  const cancelled: Decided = { kind: "none", why: NOT_MERGED.cancelled };
+  const stop = o.owner.signal;
+  const version = gate.version;
+  const { id, description } = o.writer;
+  const listed = (files: Planned[]): Merging[] => files.map((f) => ({ path: f.path, how: f.how, ...(f.part === undefined ? {} : { part: f.part }) }));
+  const marked = plan.write.filter((f) => f.part !== undefined);
+  const refused: { path: string; why: string }[] = [];
+  // One W74 question about `files`; a no, or -p's refusal, leaves them out.
+  const ask = async (files: Planned[]) => {
+    const said = await gate.mergeAsks(protectedQuestion(id, description, o.where, listed(files)), stop);
+    if (said !== "yes") refused.push(...files.map((f) => ({ path: f.path, why: said === "nobody" ? LEFT_OUT.print : LEFT_OUT.userNo })));
+  };
+  try {
+    if (stop.aborted) return cancelled;
+    const mode = gate.mode;
+    if (mode === "ask" && plan.write.length) {
+      const said = await gate.mergeAsks(mergeQuestion(id, description, o.where, listed(plan.write), o.key), stop);
+      if (stop.aborted) return cancelled;
+      if (said !== "yes") return { kind: "none", why: said === "nobody" ? NOT_MERGED.print : NOT_MERGED.userNo };
+    } else if (mode === "never") refused.push(...marked.map((f) => ({ path: f.path, why: LEFT_OUT.never })));
+    else if (mode === "project" && marked.length) await ask(marked);
+    else if (mode === "auto") {
+      for (const [i, f] of marked.entries()) {
+        const action: Action = {
+          kind: "write",
+          outside: false,
+          summary: judgeSummary(id, f.path, f.how === "deleted"),
+          ...(f.source ? { detail: await readFile(f.source.file, "utf8") } : {}),
+          protectedPart: f.part!,
+        };
+        if (stop.aborted) return cancelled;
+        if (gate.version !== version) return undefined;
+        if (gate.paused) {
+          await ask(marked.slice(i));
+          break;
+        }
+        try {
+          if (!(await gate.mergeJudged(action, stop))) return undefined;
+        } catch (err) {
+          if (!(err instanceof Declined && err.judged)) throw err;
+          refused.push({ path: f.path, why: judgeRefused(visible(err.judged.reason)) });
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof StoppedFirst) return cancelled;
+    throw err;
+  }
+  if (stop.aborted) return cancelled;
+  const out = new Set(refused.map((r) => r.path));
+  const byPath = (a: { path: string }, b: { path: string }) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  return { kind: "merge", write: plan.write.filter((f) => !out.has(f.path)), leftOut: [...plan.leftOut, ...refused].sort(byPath), version, stamp: plan.stamp };
 }
 
 // Whether work/ differs from the copy as it was taken, by copy mode's comparison (changes.ts); one that cannot be read is

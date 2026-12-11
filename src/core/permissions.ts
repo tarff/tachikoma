@@ -169,6 +169,9 @@ const hookReason = (reason: string) => (reason ? ` (${visible(reason)})` : "");
 const hookNeverRefusal = (reason: string) => `Not allowed in never mode: a PreToolUse hook asked for this call to be approved${hookReason(reason)}.`;
 const hookHeadlessRefusal = (reason: string) => `Not allowed: a PreToolUse hook asked for this call to be approved${hookReason(reason)}, and -p cannot ask.`;
 const hookNote = (reason: string) => (reason ? `A hook asks: ${visible(reason)}` : "A hook asks.");
+// Auto mode's pause, the grey row of a question asked under it (Task 10), the gate's own and a merge's (release 12b plan,
+// step 19).
+const pauseNote = (count: number) => `Auto mode paused after ${count} refusals; approving this resumes it.`;
 // An MCP call's grey note: its tool's description cut to its first line, escaped; none for a tool with none (release 8c
 // plan, choice 14).
 const descriptionNote = (description = "") => {
@@ -527,7 +530,7 @@ export class PermissionGate {
     const warnings = found.map((d) => visible(`Danger: ${named(d)}`));
     // The question has one grey row: under a pause, the pause's line, as approving resumes auto mode; else an MCP call's
     // tool's own words, cut to one screen row (choice 47).
-    const note = pause === null ? descriptionNote(action.note) : `Auto mode paused after ${pause.count} refusals; approving this resumes it.`;
+    const note = pause === null ? descriptionNote(action.note) : pauseNote(pause.count);
     // The call's PermissionRequest decider first, here and headless before the ask's refusal (release 8e plan, step 7). Its
     // allow skips the question, its red lines and -p's refusal of a danger, and lifts no pause: only the user's yes does
     // (Q6). A change of the mode or the rules while it ran, as while the judge decides, has the call decided again under
@@ -554,11 +557,47 @@ export class PermissionGate {
     }
   }
 
+  // Whether auto mode is paused for this gate's questions, as require reads it: the mode is auto, not -p, and the top
+  // gate's pause is on. A merge then puts its protected files to the user rather than the judge (release 12b plan,
+  // step 19).
+  get paused(): boolean {
+    return this.mode === "auto" && !this.options.headless && (this.#parent ?? this).#pause !== null;
+  }
+
+  // Release 12b plan, step 19 (A12): a merge's one question about several files (W73, W74), put as require puts its own,
+  // its summary escaped, with the owner this gate was made for (for), the merge's, so a stop of the writer's model work
+  // does not withdraw it. While auto is paused, the pause's line is its grey row in place of `note`, and a yes lifts the
+  // pause as a yes to require's question does. -p's ask is the launch's report of a refusal, so there the answer is
+  // "nobody". A yes after `signal`, the merge's stop, throws StoppedFirst.
+  async mergeAsks(q: { summary: string; detail: string; note: string }, signal: AbortSignal): Promise<"yes" | "no" | "nobody"> {
+    const top = this.#parent ?? this;
+    const pause = this.paused ? top.#pause : null;
+    const yes = await this.ask(visible(q.summary), q.detail, undefined, undefined, [], pause === null ? q.note : pauseNote(pause.count));
+    if (this.options.headless) return "nobody";
+    if (!yes) return "no";
+    if (signal.aborted) throw new StoppedFirst();
+    if (pause !== null && top.#pause === pause) {
+      top.#pause = null;
+      top.#inRow = 0;
+    }
+    return "yes";
+  }
+
+  // Release 12b plan, step 19: auto mode's judge asked about one protected file of a merge (W75), as #judged asks it: with
+  // the calls this gate hands it (Own), its refusal counted on the top gate, pausing auto mode as any refusal does, and
+  // thrown as Declined with its verdict (`judged`); a stop throws StoppedFirst. False when the mode or the rules changed
+  // while it was out: its answer is thrown away, and the merge decides again from the start, never this file alone.
+  async mergeJudged(action: Action, signal: AbortSignal): Promise<boolean> {
+    let again = false;
+    await this.#judged(action, signal, async () => void (again = true));
+    return !again;
+  }
+
   // Task 10, steps 3 to 5. The judge's answer counts only if nothing changed while it was out: a stopped turn runs
   // nothing, and a change of the mode, even one back to auto, or a live edit of the rules throws the answer away, and the
-  // action is decided again from the start under what is in force now. Nothing is kept: the same action asked again goes
-  // to the judge again.
-  async #judged(action: Action, signal: AbortSignal): Promise<void> {
+  // action is decided again from the start under what is in force now (`again`; a merge's file, mergeJudged, decides
+  // nothing here). Nothing is kept: the same action asked again goes to the judge again.
+  async #judged(action: Action, signal: AbortSignal, again = () => this.#required(action, signal)): Promise<void> {
     const top = this.#parent ?? this;
     const version = top.#version;
     // A stop while the judge decides, its request cut off or its answer late, runs nothing (Task 7's re-check).
@@ -566,7 +605,7 @@ export class PermissionGate {
       throw signal.aborted ? new StoppedFirst() : err;
     });
     if (signal.aborted) throw new StoppedFirst();
-    if (top.#version !== version) return this.#required(action, signal);
+    if (top.#version !== version) return again();
     if (verdict.allow) {
       top.#inRow = 0; // a yes ends the row
       return;
