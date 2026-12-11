@@ -163,7 +163,7 @@ last option may not be allowed on a network that is not internal. The commands a
 - `$probe` asks one address from inside a box and prints one line: `REACHED <url> : <reply>`,
   `NOT REACHED <url> : <error code>`, or `NO ANSWER in 5 s: <url>`. The 5 s only bounds the wait;
   commands 5 and 8 show how fast a box that can be reached answers.
-- Each listener is first asked from inside its own box (commands 5 and 8), so a later
+- Each listener that is probed is first asked from inside its own box (commands 5 and 8), so a later
   `NOT REACHED` or `NO ANSWER` means the network, not a dead listener. If one of those says
   `ECONNREFUSED`, the server had not started yet: run that line again.
 - Written for Windows PowerShell 5.1. Paste each numbered block whole; a line that ends in `+` or
@@ -318,7 +318,7 @@ and a 3-second pause after commands 4 and 7, so the listeners had started before
 How it is pasted here: the two Docker errors in command 3 came as PowerShell error records; only
 Docker's own text ("Error response from daemon: ...") is kept, and each record's other lines
 (script path and line, the command echoed, `CategoryInfo`, `FullyQualifiedErrorId`) are left out.
-The `network inspect` line in command 3 was 125 characters long; it is wrapped at a space, the
+The `network inspect` line in command 3 was 128 characters long; it is wrapped at a space, the
 second part indented by two spaces. Nothing else is changed.
 
 ```
@@ -392,6 +392,7 @@ tachi-test-12b-int2
    stand-in and for the proxy's first-network address.
 
 Also seen: on an internal network made with the gateway option, the first container got the
-network's `.1` address (the stand-in proxy, 172.25.0.1), because such a network has no gateway.
+network's `.1` address (the stand-in proxy, 172.25.0.1). Why was not checked: this run did not
+inspect that network.
 Cleanup removed all 6 containers and the 4 networks that existed (`tachi-test-12b-gw` was never
 made), and the last two lines of command 11 printed nothing.
