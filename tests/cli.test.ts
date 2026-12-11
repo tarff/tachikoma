@@ -1480,6 +1480,35 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     expect([r.code, existsSync(staged), ends()]).toEqual([0, false, ["start", "end"]]);
   });
 
+  // Step 17's review (answer 39): in the window the launch's clean-up says W78 before the window listens for notes, so
+  // the line is held until it does, then shown; the leftovers are removed once the lock is let go. 60 s and a 15 s wait,
+  // as the window's other cases have.
+  it("in the window, shows W78 while another process holds the project's merge lock, then removes the leftovers", { timeout: 60_000 }, async () => {
+    const { proj, data, dir } = place();
+    const folder = path.join(dir, "heldw", "restores", "r1");
+    const staged = path.join(proj, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+    writeFileSync(staged, "new");
+    mkdirSync(folder, { recursive: true });
+    const flight = path.join(folder, "in-flight.jsonl");
+    writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+    const restoring = { t: "restoring", at, id: "r1", n: 1, files: [path.join(proj, "a.txt")], folder };
+    write(dir, "heldw", [start("heldw"), message("user", "first"), message("assistant", "one"), restoring]);
+    const ends = () => readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t);
+    let letGo!: () => void;
+    const holding = inMergeLock(proj, () => new Promise<void>((resolve) => (letGo = resolve)), { data });
+    onTestFinished(() => letGo());
+    const w = windowLater("--lead", "ollama:none", "-r", "heldw", { cwd: proj, TACHI_DATA_DIR: data });
+    // The line as drawn, whatever the window's width wrapped.
+    const shown = () => stripVTControlCharacters(w.stdout()).replace(/\s+/g, "");
+    await vi.waitFor(() => expect(shown()).toContain("isunderway;waitingforittoend..."), { timeout: 15_000 });
+    expect([existsSync(staged), ends()]).toEqual([true, ["start"]]);
+    letGo();
+    await holding;
+    await vi.waitFor(() => expect(existsSync(staged)).toBe(false), { timeout: 15_000 });
+    expect(ends()).toEqual(["start", "end"]);
+    expect(await w.exit()).toBe(0);
+  });
+
   it("tells the model of a subagent that had not finished and of a call a crash left without its result", async () => {
     const { url, sent } = await standIn();
     const { proj, data, dir } = place();

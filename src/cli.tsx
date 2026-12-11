@@ -1057,8 +1057,13 @@ const said = [...opened.lines, ...opened.interrupted.map((text) => ({ text })), 
 // The lead's folder on the host, whose merge lock its file tools' last part and Restore code hold (release 12b plan,
 // step 14; answer 25): the project with the sandbox off or live, the copy's work/ in copy mode. While another process
 // holds it, W78 is said as a note: grey in the window, on stderr with -p (step 14's review). The clean-ups of interrupted
-// restores, the launch's and /resume's and /branch's, run inside it too (step 17's review, answers 36 and 38).
-const locked = <T,>(fn: () => Promise<T>, signal?: AbortSignal) =>
+// restores, the launch's and /resume's and /branch's, run inside it too (step 17's review, answers 36 and 38). The
+// launch's starts before the window listens for notes, so in the window a note said before then is held, and said once
+// it listens (below, after Ink's first render; answer 39); -p's listener is on before any can be said.
+const early: string[] = [];
+const hold = (line: string) => void early.push(line);
+if (interactive) bus.on("note", hold);
+const locked =<T,>(fn: () => Promise<T>, signal?: AbortSignal) =>
   inMergeLock(box?.copy ? path.join(box.copy.folder, "work") : root, fn, { data, say: (line) => bus.emit("note", line), ...(signal && { signal }) });
 const windowSessions = new WindowSessions(
   sessions,
@@ -1514,7 +1519,9 @@ if (parsed.print !== undefined) {
   // Ink's first render, in its legacy mode, runs the App's effects before render() returns (measured 2026-11-06), so its
   // listeners are on: a start line or mend that failed is said on screen now, not at the first write. So are SessionStart's
   // lines (release 8b plan, Task 10), and the MCP servers' (release 8c plan, Task 9), started now, before a prompt can be
-  // typed, which waits for them (choice 25).
+  // typed, which waits for them (choice 25). The notes held until now are said too (above, `early`).
+  bus.off("note", hold);
+  for (const line of early) bus.emit("note", line);
   servers.startAll();
   memory.start();
   if (settingUp) setUpMemory(); // "Yes"
