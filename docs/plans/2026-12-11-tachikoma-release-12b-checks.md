@@ -396,3 +396,61 @@ network's `.1` address (the stand-in proxy, 172.25.0.1). Why was not checked: th
 inspect that network.
 Cleanup removed all 6 containers and the 4 networks that existed (`tachi-test-12b-gw` was never
 made), and the last two lines of command 11 printed nothing.
+
+## 3. Copy time
+
+Step 10 writes this section. In plain words: copying the project's files through a running box
+took 6 minutes for about 800 files, against 10.5 seconds on the host, about 36 times slower. The
+user judged that too slow as it is (3.4 below).
+
+### 3.1 What was measured
+
+Run on 2026-12-11 at commit 2c579af, Docker engine 29.9.3, Node 24.22.1, one run of each, nothing
+in parallel, by a script kept outside the repo that calls the step 9 code (`writerCopy` in
+`src/sandbox/writerCopy.ts`) as it is.
+
+- What was copied: a temporary copy of the repo's top level except `node_modules` and `.git`, made
+  for this. It held 904 entries: 810 files, 94 folders, no links. The copy leaves `.tachikoma` out
+  (its folder and 2 files), so each copy held 901 entries, 808 of them files.
+- Through the box: one container from `tachikoma-sandbox:5879e9863c31` (never pulled), started
+  by Tachikoma's own box start (`DockerExecutor.start`) with the network off and the sandbox's
+  usual limits, over that temporary folder, labelled `tachikoma.test`. One `writerCopy` through
+  it (`box` set) into a second temporary folder.
+- On the host: the container removed first, then one `writerCopy` of the same folder without
+  `box` into a third temporary folder.
+- Both copies held the same entries with the same hashes. Afterwards the container and the three
+  temporary folders were removed by exact name, and `docker ps -a --filter label=tachikoma.test`
+  listed none.
+
+### 3.2 The figures (measured)
+
+| | Through the box | On the host |
+|---|---|---|
+| Copy of 808 files (901 entries) | 374.2 s | 10.5 s |
+| Per file | 0.463 s (about 2.2 files a second) | 0.013 s (about 77 files a second) |
+| Container start, not in the copy's time | 0.6 s | none |
+
+- Through the box the pace was even: each 100 files took between 44 and 51 s.
+- Step 9 makes 3 `docker exec` calls per file (the copy-out check, the bytes, the look after), so
+  each call took about 150 ms (worked: 0.463 s / 3). The time follows the number of files, not
+  their sizes.
+- The Node process's peak memory: 107 MB after the copy through the box, 121 MB over the whole run
+  (`process.resourceUsage().maxRSS`; the `docker` processes it starts are not counted).
+
+### 3.3 The full repo: an ESTIMATE, not measured
+
+- Counted with `find` on 2026-12-11, nothing copied: the repo without `.git` holds 16,546 entries,
+  15,757 files (14,947 of them in `node_modules`), 789 folders, no links. Without `.tachikoma`'s 2
+  files, a copy would take 15,755 files.
+- Estimate through the box: 15,755 x 0.463 s = about 7,300 s, about 2 hours.
+- Estimate on the host: 15,755 x 0.013 s = about 205 s, about 3.5 minutes.
+- How: the sample's per-file rate times the file count, which assumes the cost per file stays the
+  same with smaller files, as 3.2 suggests. Not measured either: the box's walk of the folder comes
+  back as one reply held whole in memory, and its time and memory at about 16,500 entries are
+  unknown; the sample's walk was 904 entries.
+
+### 3.4 The user's decision
+
+The user's decision, 2026-12-11: too slow as it is; the full repo was not run. Steps 11 to 25 go
+ahead. Before step 26, a faster copy through the box (for example, many files per `docker` call)
+is proposed, approved by the user and measured again.
