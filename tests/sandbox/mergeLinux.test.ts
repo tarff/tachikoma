@@ -6,8 +6,9 @@ import { LocalWorkspace } from "../../src/exec/local.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
-import { writeHostFile } from "../../src/sandbox/merge.js";
+import { checkMerge, writeHostFile } from "../../src/sandbox/merge.js";
 import { fingerprintOf, readLog, sameFingerprint, startLog } from "../../src/sandbox/mergeLog.js";
+import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { writerCopy } from "../../src/sandbox/writerCopy.js";
 import { tempDir } from "../helpers.js";
 
@@ -175,6 +176,57 @@ describe("a copy through a running box, with the box's permission bits", () => {
       }
       expect(got.manifest.entries["locked.txt"]).toMatchObject({ type: "file", exec: false });
     }
+  });
+});
+
+// Release 12b plan, step 15: checking a merge into a host folder, with the executable bit. A writer's copy made by hand
+// as the snapshot leaves one, of a target holding `tree`, as tests/sandbox/merge.test.ts makes its own; the manifest's
+// executable bits read as the snapshot reads them.
+function copyOf(tree: Record<string, string>) {
+  const dir = realpathSync.native(tempDir("tachi-merge-linux-check-"));
+  const target = path.join(dir, "target");
+  const folder = path.join(dir, "writer");
+  const work = path.join(folder, "work");
+  const manifest: Manifest = { session: "s1", pid: process.pid, root: target, at: new Date().toISOString(), entries: Object.create(null), leftOut: [] };
+  for (const [rel, text] of Object.entries(tree)) {
+    for (const copy of [target, path.join(folder, "base"), work]) {
+      mkdirSync(copy, { recursive: true });
+      writeFileSync(path.join(copy, rel), text);
+    }
+    const st = statSync(path.join(work, rel));
+    manifest.entries[rel] = { type: "file", sha256: sha(text), exec: (st.mode & 0o100) !== 0, size: st.size, mtimeMs: st.mtimeMs };
+  }
+  return { target, work, copy: { folder, manifest } };
+}
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+describe("checking a merge, with the executable bit", () => {
+  it.skipIf(!linux)(`gives another stamp when only a target file's executable bit changed, the bit in what is checked and written ${ONLY}`, async () => {
+    const w = copyOf({ "a.txt": "one\ntwo\nthree\n" });
+    writeFileSync(path.join(w.work, "a.txt"), "one\ntwo\nTHREE\n");
+    const first = await checkMerge(w.copy, { host: w.target });
+    expect(first.write).toMatchObject([{ path: "a.txt", expected: { kind: "file", exec: false }, source: { exec: false } }]);
+    // The bytes as the copy found them; the bit alone changed, so git merges the writer's change in.
+    chmodSync(path.join(w.target, "a.txt"), 0o755);
+    const then = await checkMerge(w.copy, { host: w.target });
+    expect(then.conflicts).toEqual([]);
+    expect(then.write).toMatchObject([{ path: "a.txt", expected: { kind: "file", sha256: sha("one\ntwo\nthree\n"), exec: true }, source: { sha256: sha("one\ntwo\nTHREE\n"), exec: true } }]);
+    expect(then.stamp).not.toBe(first.stamp);
+  });
+
+  it.skipIf(!linux)(`plans a writer's change to the executable bit alone as a change ${ONLY}`, async () => {
+    const w = copyOf({ "run.sh": "echo hi\n" });
+    chmodSync(path.join(w.work, "run.sh"), 0o755);
+    const plan = await checkMerge(w.copy, { host: w.target });
+    expect(plan.write).toEqual([
+      {
+        path: "run.sh",
+        how: "changed",
+        expected: { kind: "file", sha256: sha("echo hi\n"), exec: false },
+        source: { file: path.join(w.work, "run.sh"), sha256: sha("echo hi\n"), exec: true },
+      },
+    ]);
+    expect(plan.conflicts).toEqual([]);
   });
 });
 

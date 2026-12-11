@@ -39,7 +39,9 @@ const NO_GIT = "git was not found, so it cannot be merged; resolve it by hand";
 const throughLink = (part: string) => `${part} is a link, and apply never writes through one`;
 const leadsOutside = (rel: string) => `${rel} leads outside your folder`;
 const notAFolder = (part: string) => `${part} is not a folder, so nothing can be written in it`;
-const hardLinked = (rel: string) => `${rel} has other names (hard links), so it was not replaced`;
+// Exported for a writer's merge's check, which tells by it that placeOf found a file with more than one name (release
+// 12b plan, step 15; A21).
+export const hardLinked = (rel: string) => `${rel} has other names (hard links), so it was not replaced`;
 const backupTaken = (rel: string) => `${rel} is already there and is not this file's backup; move it, then apply again`;
 const markersTaken = (rel: string) => `${rel} already exists; move it, then merge again`;
 // appliedSoFar's, for a change logged as begun and never logged as done (main design, "After a crash").
@@ -82,36 +84,27 @@ export async function applyChange(c: Change, ctx: ApplyContext, merge = false, o
   if (c.binary) return conflict(BINARY);
   if (!merge) return conflict(CHANGED_SINCE);
   if (c.kind === "deleted" || now.kind !== "file" || !at.file) return conflict(CANNOT_MERGE);
-  const exe = opts.git ? undefined : onPath("git", opts.env);
-  if (!opts.git && !exe) return conflict(NO_GIT);
-  const run = opts.git ?? ((args: string[], cwd: string) => git(exe!, args, cwd, opts.env ?? process.env));
+  const run = gitRun(opts);
+  if (!run) return conflict(NO_GIT);
 
   // Three copies, in a fresh folder of the copy's own in the data folder, which is outside every project the sandbox
   // accepts (choice 13): the real file as it is now, the snapshot's (empty for an added file) and the box's. Git
   // merges into the first. Its folder is removed after, by the names made in it.
   const folder = await mkdtemp(path.join(path.dirname(ctx.work), "merge-"));
-  const names = ["yours", "snapshot", "box"];
-  const [yours, snap, box] = names.map((name) => path.join(folder, name)) as [string, string, string];
+  const [yours, snap, box] = MERGE_FILES.map((name) => path.join(folder, name)) as [string, string, string];
   try {
     const before = await copyTo(at.file, yours, undefined);
     if (c.kind === "changed") await copyTo(path.join(ctx.base, ...c.path.split("/")), snap, undefined);
     else await (await open(snap, "wx")).close();
     await copyTo(await boxFile(from), box, undefined);
-    const labels = ["-L", "your folder", "-L", "the snapshot", "-L", "the box's copy"];
-    const ran = await run(["merge-file", ...labels, ...names], folder);
-    const failed = conflict(`git merge-file failed: ${ran.err.trim().split("\n")[0] || `exit code ${ran.code}`}`);
-    if (ran.code === 0) {
+    const ran = await threeWay(run, folder, before);
+    if (ran === "clean") {
       // The box's executable flag when the box changed it, otherwise the real file's.
       const exec = c.execBefore !== c.execAfter ? (c.execAfter ?? false) : now.exec;
       // Awaited here, so the merge's folder is kept until it is applied.
       return await replace(job, { ...now, sha256: before }, { file: yours, mode: modeFor(now, exec) });
     }
-    // Git's exit code is the number of conflicts, up to 127, and negative on an error (git-merge-file(1)).
-    if (ran.code > 127) return failed;
-    // A merge with conflicts always rewrites the first file, with its markers. One left as it was is a git that failed
-    // with a code that reads as a count: macOS's /usr/bin/git without Apple's developer tools prints an error and exits
-    // non-zero (Task 19's spec review), and its file has no markers to show.
-    if ((await hashFile(yours)) === before) return failed;
+    if (ran !== "conflict") return conflict(ran.failed);
     // Written only when nothing is there yet, so whatever the user keeps under that name, a link included, is never
     // written over or through. The markers have the real file's permission bits, as they hold its text.
     const markers = `${c.path}.tachikoma-merge`;
@@ -208,8 +201,9 @@ async function backUp(job: Job, before: string, mode: number): Promise<{ result:
 // is checked first, so a missing folder is never made in the wrong place, nor reported as simply missing. `blocked`: a
 // folder on the way is a file, so nothing can be there; no `file`: a folder on the way is missing, and `missing` names
 // the topmost one, from the project with "/" (release 12b plan, step 12, for a merge's log). `folds`: the manifest's
-// ignoresCase. `made`: a test's hook, called once each missing folder is made (step 12).
-async function placeOf(
+// ignoresCase. `made`: a test's hook, called once each missing folder is made (step 12). Exported for a writer's merge's
+// check, which looks at the target through it, so it and the writer refuse the same paths (release 12b plan, step 15).
+export async function placeOf(
   root: string,
   rel: string,
   make: boolean,
@@ -388,6 +382,37 @@ async function logRow(file: string, row: { path: string; state: "pending" | "don
   } finally {
     await out.close();
   }
+}
+
+// One git run, as `git` below makes it or a test's stand-in (ApplyOptions' `git`).
+export type GitRun = (args: string[], cwd: string) => Promise<{ code: number; err: string }>;
+
+// How a three-way merge runs git: a test's stand-in, or the git on PATH (`env`'s), or none when there is no git there.
+// Exported, with threeWay, for a writer's merge's check (release 12b plan, step 15).
+export function gitRun(opts: Pick<ApplyOptions, "env" | "git">): GitRun | undefined {
+  if (opts.git) return opts.git;
+  const exe = onPath("git", opts.env);
+  return exe ? (args, cwd) => git(exe, args, cwd, opts.env ?? process.env) : undefined;
+}
+
+// The three files of a three-way merge, by their names in its folder: the folder's file as it is now, the copy's as it
+// was taken (empty for an added file), and the copy's now. Git merges into the first.
+export const MERGE_FILES = ["yours", "snapshot", "box"] as const;
+
+// Git's three-way merge of MERGE_FILES in `folder` (choice 25), with apply's labels for the markers. `before`: the first
+// file's hash before the run. "clean", or "conflict" with the markers left in the first file, or why git failed.
+export async function threeWay(run: GitRun, folder: string, before: string): Promise<"clean" | "conflict" | { failed: string }> {
+  const labels = ["-L", "your folder", "-L", "the snapshot", "-L", "the box's copy"];
+  const ran = await run(["merge-file", ...labels, ...MERGE_FILES], folder);
+  if (ran.code === 0) return "clean";
+  const failed = { failed: `git merge-file failed: ${ran.err.trim().split("\n")[0] || `exit code ${ran.code}`}` };
+  // Git's exit code is the number of conflicts, up to 127, and negative on an error (git-merge-file(1)).
+  if (ran.code > 127) return failed;
+  // A merge with conflicts always rewrites the first file, with its markers. One left as it was is a git that failed
+  // with a code that reads as a count: macOS's /usr/bin/git without Apple's developer tools prints an error and exits
+  // non-zero (Task 19's spec review), and its file has no markers to show.
+  if ((await hashFile(path.join(folder, MERGE_FILES[0]))) === before) return failed;
+  return "conflict";
 }
 
 // One git run from `cwd`, by its full path, with none of the user's git variables but the two naming the settings
