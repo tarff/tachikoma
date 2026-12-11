@@ -88,4 +88,5 @@ jobs:
       - run: |
           sfw npm ci
           test -d node_modules/typescript || { echo "sfw npm ci installed nothing"; exit 1; }
-      - run: node node_modules/vitest/vitest.mjs run tests/scripts/updateSuperpowers.test.ts
+      # With the Linux-only host tests of release 12b's merge, all in one file (release 12b plan, section 4).
+      - run: node node_modules/vitest/vitest.mjs run tests/scripts/updateSuperpowers.test.ts tests/sandbox/mergeLinux.test.ts

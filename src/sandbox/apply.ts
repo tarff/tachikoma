@@ -7,7 +7,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, realpathSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rmdir, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { dataDir } from "../core/datadir.js";
 import { commandEnv, onPath } from "../exec/env.js";
@@ -206,9 +206,17 @@ async function backUp(job: Job, before: string, mode: number): Promise<{ result:
 // name (a short name such as GIT~1 on Windows). An existing file there must be a plain file with one name. With `make`,
 // missing folders are made, one at a time, each read again once made. Where a folder is missing, the deepest one there
 // is checked first, so a missing folder is never made in the wrong place, nor reported as simply missing. `blocked`: a
-// folder on the way is a file, so nothing can be there; no `file`: a folder on the way is missing. `folds`: the
-// manifest's ignoresCase.
-async function placeOf(root: string, rel: string, make: boolean, folds: boolean, ours = false): Promise<{ why: string } | { file?: string; blocked?: boolean }> {
+// folder on the way is a file, so nothing can be there; no `file`: a folder on the way is missing, and `missing` names
+// the topmost one, from the project with "/" (release 12b plan, step 12, for a merge's log). `folds`: the manifest's
+// ignoresCase. `made`: a test's hook, called once each missing folder is made (step 12).
+async function placeOf(
+  root: string,
+  rel: string,
+  make: boolean,
+  folds: boolean,
+  ours = false,
+  made?: () => void | Promise<void>,
+): Promise<{ why: string } | { file?: string; blocked?: boolean; missing?: string }> {
   const parts = rel.split("/");
   if (parts.some((p) => p === "" || p === "." || p === ".." || p.includes(path.sep))) return { why: leadsOutside(rel) };
   // The real place of a folder on the way, or why it is refused.
@@ -226,9 +234,10 @@ async function placeOf(root: string, rel: string, make: boolean, folds: boolean,
     if (!st) {
       const there = await placed(folder);
       if ("why" in there) return there;
-      if (!make) return {};
+      if (!make) return { missing: parts.slice(0, i + 1).join("/") };
       await mkdir(p).catch(taken);
       st = await lstat(p);
+      await made?.();
     }
     const part = parts.slice(0, i + 1).join("/");
     if (st.isSymbolicLink()) return { why: throughLink(part) };
@@ -293,6 +302,78 @@ async function copyTo(src: string, dest: string, mode: number | undefined): Prom
     throw err;
   }
   return hash.digest("hex");
+}
+
+// Release 12b plan, step 12: the steps of one file's write for a writer's merge, each told to a test's hook as it ends:
+// the file's row logged; a missing folder made (once for each); the staged file named; its bytes staged and its
+// executable bit set; its fingerprint read back and logged; the move made.
+export type StagedStep = "announced" | "folder" | "named" | "written" | "read" | "moved";
+
+// What a merge's write logs and checks (src/sandbox/merge.ts gives them, as the log and the fingerprint are its, so
+// nothing here reads either). `announce` logs the file's row with the topmost folder above it that is missing, from the
+// target with "/"; `name` the staged file's name, the same way, before a byte of it is there; `readBack` reads the staged
+// file's fingerprint and logs it as the "after" (a delete stages none); `asChecked` says whether the target path still
+// holds what the check saw (none given when a folder on the way is missing); `asRead` whether the staged file still holds
+// what `readBack` read.
+export interface Staging {
+  announce: (missing: string | undefined) => Promise<void>;
+  name: (staged: string) => Promise<void>;
+  readBack: (staged: string | undefined) => Promise<void>;
+  asChecked: (target: string | undefined) => Promise<boolean>;
+  asRead: (staged: string) => Promise<boolean>;
+  step?: (at: StagedStep) => void | Promise<void>;
+}
+
+const STAGED_CHANGED = "its staged copy changed before it was moved into place";
+
+// One file of a writer's merge written into the host folder `target` (release 12b plan, step 12; design, section 2,
+// "Writing"): `source`'s bytes with the executable bit `exec`, or with no source a delete. In the design's order: the
+// file's row, written before anything is made; missing folders made; the staged file's name; the file staged beside its
+// place; its executable bit set outright, as a set mode is not filtered by the umask (one only made with a mode is); its
+// fingerprint read back, never predicted, and logged; the target looked at once more, which must still hold what the
+// check saw, and the staged file what was read back; only then the move. The place is found as apply finds its own
+// (placeOf), so nothing is written through a link in the target, and a file with other names is refused. Backups are
+// the merge's, not this. A stop at a look removes the staged file it made; a failure that throws leaves it, named by its
+// row, for the merge's undo or recovery.
+export async function stagedWrite(target: string, rel: string, source: { file: string; exec: boolean } | undefined, folds: boolean, staging: Staging): Promise<Outcome> {
+  const { step } = staging;
+  const root = realpathSync.native(target);
+  const first = await placeOf(root, rel, false, folds);
+  if ("why" in first) return { path: rel, result: "refused", why: first.why };
+  if (first.blocked) return { path: rel, result: "conflict", why: CHANGED_SINCE };
+  // A delete makes no folder.
+  await staging.announce(source ? first.missing : undefined);
+  await step?.("announced");
+  const at = source ? await placeOf(root, rel, true, folds, false, () => step?.("folder")) : first;
+  if ("why" in at) return { path: rel, result: "refused", why: at.why };
+  let staged: string | undefined;
+  if (source) {
+    const file = at.file!; // with `make`, every folder on the way is there
+    // Named as replace names its own.
+    staged = path.join(path.dirname(file), `${path.basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+    await staging.name(path.relative(root, staged).split(path.sep).join("/"));
+    await step?.("named");
+    await copyTo(source.file, staged, windows ? undefined : modeFor(await stateOf(file), source.exec));
+    if (!windows) {
+      const landed = await stateOf(staged);
+      if (landed.kind === "file") await chmod(staged, modeFor(landed, source.exec)!);
+    }
+    await step?.("written");
+  }
+  await staging.readBack(staged);
+  await step?.("read");
+  const stopped = async (result: "refused" | "conflict", why: string): Promise<Outcome> => {
+    if (staged) await unlink(staged).catch(() => undefined);
+    return { path: rel, result, why };
+  };
+  const again = await placeOf(root, rel, false, folds);
+  if ("why" in again) return stopped("refused", again.why);
+  if (again.blocked || !(await staging.asChecked(again.file))) return stopped("conflict", CHANGED_SINCE);
+  if (staged && !(await staging.asRead(staged))) return stopped("conflict", STAGED_CHANGED);
+  if (staged) await rename(staged, at.file!);
+  else if (again.file) await unlink(again.file);
+  await step?.("moved");
+  return { path: rel, result: "applied" };
 }
 
 // One row of applied.jsonl, appended and flushed to disk before the step it records goes on.
