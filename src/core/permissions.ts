@@ -3,6 +3,7 @@ import type { Verdict } from "../safety/judge.js";
 import { type Context, type Danger, dangers, NO_RULES, shown as named, type UserRules } from "../safety/rules.js";
 import { type Shell, shellOf } from "../safety/split.js";
 import type { Bus } from "./bus.js";
+import { outsideCopy } from "./writerText.js";
 
 // ask:     ask before every write and shell command, and before anything outside the project
 // project: ask before shell commands and anything outside the project
@@ -214,6 +215,10 @@ export class PermissionGate {
   #owner: Owner | undefined;
   // A skill's command line's gate (fresh): its questions belong to no tool call (Ask, `uncalled`).
   #uncalled = false;
+  // A gate in a writer's copy (for; release 12b plan, step 4): "writes" on a writer's own, where a write in the copy
+  // passes unasked and unjudged, "reads" on a reader's a writer started; on both a read or write outside the copy is
+  // refused with W64. Passed on to the gate's copies (withHook, fresh, noting, admitting, deciding).
+  #copy: "writes" | "reads" | undefined;
   // Set on a gate for one call (admitting), and passed on to the call's copies (noting, withHook, deciding): the budget
   // controller's admission of the call, asked again at the moment a permission is granted, since a question can stay open
   // while the limits change; it throws the budget's refusal (release 12a plan, step 15).
@@ -263,16 +268,27 @@ export class PermissionGate {
   set protection(protection: Protection) {
     this.#protection = protection;
   }
+  // The version of the top gate's mode and rules, which every set of either raises, read from outside for a merge's
+  // check under its lock (release 12b plan, step 4). A subagent's gate, nested or not, reads the lead's.
+  get version(): number {
+    return (this.#parent ?? this).#version;
+  }
 
   // A subagent's gate: the lead's mode, rules, protection and auto mode's counts, questions that name the subagent, and
-  // what it adds for the judge (Own).
-  for(owner: Owner, own?: Own): PermissionGate {
-    const ask: Ask = (summary, detail, _owner, plain, warnings, note, oneRow, tool, uncalled) =>
-      this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool, uncalled);
+  // what it adds for the judge (Own). Release 12b plan, step 4: one made from a subagent's gate, a writer's own
+  // subagent's, has the lead's gate as its top too, so the counts, the pause and the version are the lead's at every
+  // level; its questions name it, not the subagent it was made from, as an owner a question already carries is kept on
+  // the way up to the window's asker; and the judge is handed the calls of the gate it was made from, then its own.
+  // `writes`: a writer's gate (#copy); a gate made from a writer's without it is a reader's in the writer's copy.
+  for(owner: Owner, own?: Own, writes?: boolean): PermissionGate {
+    const ask: Ask = (summary, detail, given, plain, warnings, note, oneRow, tool, uncalled) =>
+      this.ask(summary, detail, given ?? owner, plain, warnings, note, oneRow, tool, uncalled);
     const gate = new PermissionGate(this.#mode, ask, this.refusal, this.options);
-    gate.#parent = this;
+    gate.#parent = this.#parent ?? this;
     gate.#owner = owner;
-    if (own) gate.#own = own;
+    const above = this.#own;
+    if (own) gate.#own = above ? { calls: () => [...above.calls(), ...own.calls()], bus: own.bus } : own;
+    gate.#copy = writes ? "writes" : this.#copy && "reads";
     return gate;
   }
 
@@ -289,6 +305,7 @@ export class PermissionGate {
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
+    gate.#copy = this.#copy;
     gate.#hook = h;
     gate.#request = this.#request;
     gate.#base = this.#base;
@@ -309,6 +326,7 @@ export class PermissionGate {
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
+    gate.#copy = this.#copy;
     gate.#uncalled = true;
     return gate;
   }
@@ -325,6 +343,7 @@ export class PermissionGate {
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
+    gate.#copy = this.#copy;
     gate.#hook = this.#hook;
     gate.#request = this.#request;
     gate.#base = this.#base;
@@ -339,6 +358,7 @@ export class PermissionGate {
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
+    gate.#copy = this.#copy;
     gate.#hook = this.#hook;
     gate.#request = this.#request;
     gate.#base = this.#base;
@@ -356,6 +376,7 @@ export class PermissionGate {
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
+    gate.#copy = this.#copy;
     gate.#hook = this.#hook;
     gate.#base = this.#base;
     gate.#admit = this.#admit;
@@ -452,6 +473,14 @@ export class PermissionGate {
   }
 
   async #required(action: Action, signal?: AbortSignal): Promise<void> {
+    // Release 12b plan, step 4: in a writer's copy, a read or write outside it is refused with W64 in every mode, asking
+    // and judging nobody, and a writer's write in it passes in every mode, protected or not, unasked and unjudged; shell
+    // and MCP actions go on below, as for any subagent. The path as shown is a protected write's own, or else the
+    // summary's after its verb, as the file and search tools write every read and write's summary ("read <shown>").
+    if (this.#copy && (action.kind === "read" || action.kind === "write")) {
+      if (action.outside) throw new Declined(outsideCopy(visible(action.path ?? action.summary.slice(action.summary.indexOf(" ") + 1))));
+      if (this.#copy === "writes" && action.kind === "write") return;
+    }
     const mode = this.mode;
     const context = action.shell ? { ...this.#context, shell: action.shell } : this.#context;
     const found = action.command === undefined ? [] : dangers(action.command, context, this.rules);
