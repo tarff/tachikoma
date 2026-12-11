@@ -1449,6 +1449,37 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     expect(readFileSync(file, "utf8")).toContain('"t":"restore-reported"');
   });
 
+  // Release 12b plan, step 17's review (answers 36 and 38): the launch's clean-up runs inside the project's merge lock,
+  // as a Restore under way in another window cannot be told from a crash's leftovers. While another process holds it,
+  // here this test's own, the leftovers stay and W78 is said; once it is let go they are removed.
+  it("with -p, removes an interrupted restore's leftovers only once another process lets the project's merge lock go", async () => {
+    const { url } = await standIn();
+    const { proj, data, dir } = place();
+    const folder = path.join(dir, "held", "restores", "r1");
+    const staged = path.join(proj, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+    writeFileSync(staged, "new");
+    mkdirSync(folder, { recursive: true });
+    const flight = path.join(folder, "in-flight.jsonl");
+    writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+    const restoring = { t: "restoring", at, id: "r1", n: 1, files: [path.join(proj, "a.txt")], folder };
+    write(dir, "held", [start("held"), message("user", "first"), message("assistant", "one"), restoring]);
+    const ends = () => readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t);
+    let letGo!: () => void;
+    const holding = inMergeLock(proj, () => new Promise<void>((resolve) => (letGo = resolve)), { data });
+    let waited = false;
+    const run = tachiLater("-p", "next", "-r", "held", where(proj, data, url), (stderr) => void (waited ||= stderr.includes("is under way")));
+    let ended = false;
+    void run.then(() => (ended = true));
+    for (let i = 0; i < 200 && !waited && !ended; i++) await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 500));
+    expect([waited, existsSync(staged), ends()]).toEqual([true, true, ["start"]]);
+    letGo();
+    await holding;
+    const r = await run;
+    expect(r.stderr).toContain(`note: A merge into ${proj} is under way; waiting for it to end...\n`);
+    expect([r.code, existsSync(staged), ends()]).toEqual([0, false, ["start", "end"]]);
+  });
+
   it("tells the model of a subagent that had not finished and of a call a crash left without its result", async () => {
     const { url, sent } = await standIn();
     const { proj, data, dir } = place();

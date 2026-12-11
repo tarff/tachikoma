@@ -13,7 +13,7 @@ import { type ApplyOptions, gitRun, hardLinked, MERGE_FILES, type Outcome, place
 import { type Change, changes, NEVER_APPLIED } from "./changes.js";
 import type { DockerRun } from "./docker.js";
 import { boxOver } from "./executor.js";
-import { addRow, type FileStep, type Fingerprint, fingerprintOf, fromLook, newestLog, nextAttempt, readLog, sameFingerprint, startLog } from "./mergeLog.js";
+import { addRow, type FileStep, type Fingerprint, fingerprintOf, fromLook, type MergeLog, newestLog, nextAttempt, readLog, sameFingerprint, startLog } from "./mergeLog.js";
 import { inMergeLock } from "./mergeLock.js";
 import { ignoresCase } from "./mounts.js";
 import { hashFile, type Manifest, reserved } from "./snapshot.js";
@@ -471,9 +471,11 @@ async function undo(sides: Sides, log: string, backups: string, error: string, p
 // the folder the log names, or that cannot be told, so the log is left as it is, for a later launch; `undone`: every
 // step begun undone, but for `changed`, files someone changed since, left as they are (W79's facts); `notUndone`: the
 // undo failed (`error`) and stopped there, `notPut` naming the files not put back, each with its backup when it has one
-// (W80's facts). `target`: the folder the log's first row names.
+// (W80's facts); `unread`: the newest log, or the writer's folder, could not be read, `error` the reader's own words,
+// which name the file, and nothing is done (step 17's review, answer 37). `target`: the folder the log's first row names.
 export type Recovered =
   | { kind: "none" }
+  | { kind: "unread"; error: string }
   | { kind: "done"; target: string }
   | { kind: "later"; target: string }
   | { kind: "undone"; target: string; changed: string[] }
@@ -492,7 +494,12 @@ export type Recovered =
 // (stagedWrite), as the bits the box's look saw lived only in that process too. Each backup is found from the root of
 // its file system, so no part of its way may have become a link since the write found it.
 export async function recoverMerge(folder: string, opts: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal } = {}): Promise<Recovered> {
-  const log = await newestLog(folder);
+  let log: MergeLog | undefined;
+  try {
+    log = await newestLog(folder);
+  } catch (err) {
+    return { kind: "unread", error: errorText(err) };
+  }
   if (!log || log.ended === "undone") return { kind: "none" };
   const { target, backups } = log;
   if (log.ended === "done") return { kind: "done", target };

@@ -212,6 +212,21 @@ describe("recovering a writer's merge cut short (release 12b plan, step 17)", ()
     expect(rows(w.log)).toEqual(logged);
   });
 
+  // A crash between the log's making and its first row leaves it empty (step 17's review, answer 37).
+  it("names a newest log it cannot read, with the reader's own words, and leaves it and the folder as they are", async () => {
+    const w = copyWorld({ "a.txt": "a\n" });
+    writeFileSync(w.log, "");
+    const before = [state(w.target), state(w.folder)];
+    const calls: string[][] = [];
+    const run: DockerRun = async (args) => {
+      calls.push(args);
+      return "missing";
+    };
+    const got = await recover(w, run).catch((err: unknown) => ({ rejected: String(err) }));
+    expect(got).toEqual({ kind: "unread", error: `${w.log} has no first row naming the folder it writes into` });
+    expect([state(w.target), state(w.folder), calls]).toEqual([...before, []]);
+  });
+
   // The undo's own rows, as a crash halfway through it leaves them: z.txt already put back, a.txt's backup staged under
   // the name its row gives and not yet moved in.
   it("finishes an undo a crash cut halfway, removing the file it had staged", async () => {

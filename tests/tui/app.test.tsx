@@ -72,6 +72,7 @@ import { dangers, NO_RULES } from "../../src/safety/rules.js";
 import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState } from "../../src/sandbox/executor.js";
+import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { answerFor, saveAnswer } from "../../src/search/asked.js";
 import { envPython, type Installed, isInstalled, type Ready } from "../../src/search/install.js";
@@ -293,6 +294,9 @@ async function mount(
     // The launch's budget controller, as cli.tsx gives it to the session (release 12a plan, step 14), the hooks (step 18),
     // the tasks and the window (step 20); none when not given.
     budget?: Budget;
+    // The merge lock the window's sessions take for /resume's and /branch's clean-ups, as cli.tsx gives it (release 12b
+    // plan, step 17's review); none when not given.
+    locked?: WindowSessions["locked"];
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -368,7 +372,7 @@ async function mount(
   // The launch's place "off", as cli.tsx gives it with no sandbox, where an opened session's leftovers are cleared
   // (release 9 plan, step 18: the user's answer).
   const offered = { ...start, tools: () => start.tools };
-  const windowSessions = new WindowSessions(sessions, offered, { setup: OFF, full: opts.prompt ?? "t" }, opened, "off");
+  const windowSessions = new WindowSessions(sessions, offered, { setup: OFF, full: opts.prompt ?? "t" }, opened, "off", opts.locked);
   const mcp = opts.mcp && { project: [], ...opts.mcp(bus) };
   if (mcp) onTestFinished(() => mcp.servers.stopAll());
   if (mcp && hooks) mcp.servers.forms.useHooks(hooks); // as cli.tsx gives the servers' forms the hooks (release 8c plan, Task 12)
@@ -13136,6 +13140,45 @@ process.stdin.resume().on("end", () => {
     await until(later.app, "Resumed:");
     await tick();
     expect(later.app.lastFrame()).not.toContain("was interrupted");
+  });
+
+  // Release 12b plan, step 17's review (answers 36 and 38): /resume's clean-up runs inside the merge lock the window's
+  // sessions are given, as the launch's does; here held by another process, as a file holding a running process's id.
+  it("clears a resumed session's leftovers on /resume only once the project's merge lock another process holds is let go", async () => {
+    const sessions = path.join(tempDir("tachi-app-data-"), "data", "sessions");
+    const earlier = await mount([reply("one")], { save: true, sessions });
+    await type(earlier.app, "first");
+    await until(earlier.app, "one");
+    const id = earlier.session.id;
+    const folder = path.join(sessions, id, RESTORES, "r1");
+    earlier.session.transcript!.write({ t: "restoring", id: "r1", n: 1, files: [path.join(earlier.ctx.root, "a.txt")], folder });
+    earlier.app.unmount();
+    const data = tempDir("tachi-app-lock-");
+    let root = "";
+    const said: string[] = [];
+    const locked = <T,>(fn: () => Promise<T>, signal?: AbortSignal) =>
+      inMergeLock(root, fn, { data, say: (line) => said.push(line), ...(signal && { signal }) });
+    const { app, ctx } = await mount([], { save: true, sessions, copies: true, locked });
+    root = ctx.root;
+    const lock = mergeLockFile(root, data);
+    mkdirSync(path.dirname(lock), { recursive: true });
+    writeFileSync(lock, String(process.ppid)); // running, and not this process
+    const staged = path.join(ctx.root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+    writeFileSync(staged, "new");
+    mkdirSync(folder, { recursive: true });
+    const flight = path.join(folder, "in-flight.jsonl");
+    writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+    await type(app, "/resume");
+    await until(app, "Saved sessions in this folder, newest first:");
+    await press(app, "\r");
+    await until(app, "Resumed:");
+    await waitFor(() => said.length === 1);
+    await tick();
+    expect([existsSync(staged), readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t)]).toEqual([true, ["start"]]);
+    unlinkSync(lock);
+    await waitFor(() => !existsSync(staged));
+    expect(readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t)).toEqual(["start", "end"]);
+    app.unmount();
   });
 });
 

@@ -47,6 +47,7 @@ import { checkSites, holdLine, leftLine, removeSitesNet, startSitesNet } from ".
 import { MANIFEST, type Manifest, PENDING, removeCopySync, snapshot } from "./sandbox/snapshot.js";
 import type { SandboxLimits, Settings } from "./settings.js";
 import type { Skill } from "./skills/load.js";
+import type { ToolContext } from "./tools/tool.js";
 import { screen } from "./tui/describe.js";
 import { gitBranch } from "./tui/git.js";
 import { Pictures } from "./tui/pictures.js";
@@ -1254,6 +1255,8 @@ export class WindowSessions {
     readonly prompt: { setup: Setup; full: string },
     open?: Opened,
     readonly place?: string,
+    // The merge lock those clean-ups, and the launch's, run inside (tidyOpened; release 12b plan, step 17's review).
+    readonly locked?: ToolContext["locked"],
   ) {
     this.#open = open;
     this.#lost = [...(open?.lost ?? [])];
@@ -1376,10 +1379,20 @@ export type Tidying = { ended: Promise<void>; stop: () => void };
 // for the clean-up and let go when it ends, and left to a window that holds it, as a plain -r leaves them (step 18's
 // round 3 re-check, the user's choice); /branch's original is the window's own. `running`: the window's clean-ups by
 // folder, one still running for a folder being reused, so one runs per record (the same re-check). `stop` stops all
-// of it.
+// of it. `locked`: the project folder's merge lock Restore code takes, each clean-up run inside it, as a Restore under
+// way in another window cannot be told from a crash's leftovers (release 12b plan, step 17's review, answers 36 and 38);
+// a stop while it waits, or a lock that cannot be taken, ends it with nothing done, the leftovers left for a later run.
 export function tidyOpened(
   opened: Opened,
-  o: { dir: string; place: string; workspace: Workspace; original?: string; lock?: boolean; running?: Map<string, Tidying> },
+  o: {
+    dir: string;
+    place: string;
+    workspace: Workspace;
+    original?: string;
+    lock?: boolean;
+    running?: Map<string, Tidying>;
+    locked?: ToolContext["locked"];
+  },
 ): Tidying | undefined {
   if (!opened.interrupted.length) return undefined;
   const tidy = (id: string): Tidying => {
@@ -1387,7 +1400,9 @@ export function tidyOpened(
     const was = o.running?.get(folder);
     if (was) return was;
     const stop = new AbortController();
-    const now: Tidying = { ended: clearLeftovers(folder, o.place, o.workspace, stop.signal), stop: () => stop.abort() };
+    const clear = () => clearLeftovers(folder, o.place, o.workspace, stop.signal);
+    const ended = o.locked ? o.locked(clear, stop.signal).catch(() => {}) : clear();
+    const now: Tidying = { ended, stop: () => stop.abort() };
     o.running?.set(folder, now);
     void now.ended.then(() => o.running?.get(folder) === now && o.running.delete(folder));
     return now;

@@ -1054,12 +1054,19 @@ const said = [...opened.lines, ...opened.interrupted.map((text) => ({ text })), 
 // The subagents a crash cut short, and the background commands that had not ended (background commands plan, choice 15),
 // reach the model with its next request, as waiting answers do (release 8a design, "Resuming"), and are marked reported
 // once handed out: the window's session's, which /clear, /resume and /branch switch (release 8a plan, Task 7).
+// The lead's folder on the host, whose merge lock its file tools' last part and Restore code hold (release 12b plan,
+// step 14; answer 25): the project with the sandbox off or live, the copy's work/ in copy mode. While another process
+// holds it, W78 is said as a note: grey in the window, on stderr with -p (step 14's review). The clean-ups of interrupted
+// restores, the launch's and /resume's and /branch's, run inside it too (step 17's review, answers 36 and 38).
+const locked = <T,>(fn: () => Promise<T>, signal?: AbortSignal) =>
+  inMergeLock(box?.copy ? path.join(box.copy.folder, "work") : root, fn, { data, say: (line) => bus.emit("note", line), ...(signal && { signal }) });
 const windowSessions = new WindowSessions(
   sessions,
   { project: root, version: VERSION, tools: offeredSpecs },
   launchPrompt,
   opened,
   placeOf(sandbox, sessionId), // where /resume and /branch clear a session's leftovers (release 9 plan, step 18)
+  locked,
 );
 // An interrupted restore's opening removes the leftovers of this session's swaps still in flight in this place, through
 // its workspace (step 10's proposal (a), the user's choice; restore.ts), in -p too, and with file copies off, where no
@@ -1077,6 +1084,7 @@ const leftovers = tidyOpened(opened, {
   workspace,
   running: windowSessions.tidying,
   ...(parsed["fork-session"] && chosen !== undefined && { original: chosen, lock: true }),
+  locked,
 });
 const { session, pictures } = leadSession({
   lead,
@@ -1091,14 +1099,8 @@ const { session, pictures } = leadSession({
     instructionsAt,
     mode === "never" ? "all" : asked,
   ),
-  // The lead's folder on the host, whose merge lock its file tools' last part and Restore code hold (release 12b plan,
-  // step 14; answer 25): the project with the sandbox off or live, the copy's work/ in copy mode. While another process
-  // holds it, W78 is said as a note: grey in the window, on stderr with -p (step 14's review).
-  ctx: {
-    root: where.root, executor, workspace, gate,
-    locked: (fn, signal) =>
-      inMergeLock(box?.copy ? path.join(box.copy.folder, "work") : root, fn, { data, say: (line) => bus.emit("note", line), ...(signal && { signal }) }),
-  },
+  // The lead's folder's merge lock (above).
+  ctx: { root: where.root, executor, workspace, gate, locked },
   bus,
   skills: skill, // the skill tool's list, taken for each request (release 10 plan, step 12)
   ...(superpowers && { superpowers }), // the using-superpowers text (step 20)

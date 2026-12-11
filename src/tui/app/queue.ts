@@ -1333,8 +1333,8 @@ export const queue = (ui: UI, fns: Fns) => {
     next.shown();
     const place = ui.saved.place;
     if (place === undefined) return;
-    const { dir, tidying: running } = ui.saved;
-    const tidy = tidyOpened(next, { dir, place, workspace: ui.workspace, running, ...(original !== undefined && { original }) });
+    const { dir, tidying: running, locked } = ui.saved;
+    const tidy = tidyOpened(next, { dir, place, workspace: ui.workspace, running, ...(original !== undefined && { original }), ...(locked && { locked }) });
     if (tidy) ui.session.addLeftovers(tidy);
   };
   // /rename <name> names this session in its transcript, as the lists then show it (design, "Names, branches and export").

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
@@ -78,6 +78,8 @@ import { setupNote } from "../src/core/setup.js";
 import type { Skill } from "../src/skills/load.js";
 import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "../src/tools/commands.js";
 import { writeFileTool } from "../src/tools/files.js";
+import { mergeUnderWay } from "../src/core/writerText.js";
+import { inMergeLock, mergeLockFile } from "../src/sandbox/mergeLock.js";
 import { SEGMENTS } from "../src/tui/segments.js";
 import { callTool, FakeProvider, fakeWorkspace, fileTempDir, reply, standInRun, tempContext, tempDir, usage } from "./helpers.js";
 import { standinBox } from "./mcp/fake.js";
@@ -2330,6 +2332,43 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
         await Promise.all([first.ended, second.ended]);
         expect([unstaged, existsSync(f.staged), f.ends()]).toEqual([1, false, ["start", "end"]]);
         expect(running.size).toBe(0); // each let go once it ended
+      });
+
+      // Release 12b plan, step 17's review (answers 36 and 38): the clean-up runs inside the project folder's merge lock
+      // Restore code takes, as a Restore under way in another window cannot be told from a crash's leftovers. The lock
+      // held by another process, as a file holding a running process's id that is not this one.
+      const heldLock = (root: string) => {
+        const data = tempDir("tachi-tidy-lock-");
+        const file = mergeLockFile(root, data);
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(file, String(process.ppid)); // running, and not this process
+        const said: string[] = [];
+        const locked = <T,>(fn: () => Promise<T>, signal?: AbortSignal) =>
+          inMergeLock(root, fn, { data, say: (line) => said.push(line), ...(signal && { signal }) });
+        return { file, said, locked };
+      };
+
+      it("waits for the folder's merge lock another process holds, removing nothing and saying W78, then clears the leftover once it is let go", async () => {
+        const f = await forked("ir-merge-lock");
+        const lock = heldLock(f.ctx.root);
+        const tidy = tidyOpened(f.fork, { dir, place: "off", workspace: f.ctx.workspace, original: "ir-merge-lock", locked: lock.locked })!;
+        await vi.waitFor(() => expect(lock.said).toEqual([mergeUnderWay(f.ctx.root)]));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect([existsSync(f.staged), f.ends()]).toEqual([true, ["start"]]);
+        unlinkSync(lock.file);
+        await tidy.ended;
+        expect([existsSync(f.staged), f.ends()]).toEqual([false, ["start", "end"]]);
+      });
+
+      it("ends quietly when stopped while it waits for the merge lock, leaving the leftover for a later run", async () => {
+        const f = await forked("ir-merge-stop");
+        const lock = heldLock(f.ctx.root);
+        const tidy = tidyOpened(f.fork, { dir, place: "off", workspace: f.ctx.workspace, original: "ir-merge-stop", locked: lock.locked })!;
+        await vi.waitFor(() => expect(lock.said).toHaveLength(1));
+        tidy.stop();
+        const ended = await tidy.ended.then(() => "resolved", (err: unknown) => `rejected: ${String(err)}`);
+        expect([ended, existsSync(f.staged), f.ends()]).toEqual(["resolved", true, ["start"]]);
+        unlinkSync(lock.file);
       });
 
       // Q21 (a): a line that lost its line break was not saved.
