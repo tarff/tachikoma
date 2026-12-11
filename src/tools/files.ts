@@ -59,12 +59,13 @@ function folderOf(p: string): BigIntStats | undefined {
 // number), since Windows reaches one folder by its short name, by \\?\ and by \\localhost\C$, and
 // macOS ignores case. A hard link is another name for a file in an ordinary folder, so a file with
 // more than one name is compared with each file directly in the data folder. `platform` is the system's, which a test
-// gives as another's, with that system's path rules (samePath).
-export function inData(data: string, real: string, platform: NodeJS.Platform = process.platform): boolean {
-  if (withinPath(data, real, platform)) return true;
+// gives as another's, with that system's path rules (samePath). `placed`: `real` is in one of the places the file tools
+// were given (Place), so only that last comparison is made (release 12b plan, step 6).
+export function inData(data: string, real: string, platform: NodeJS.Platform = process.platform, placed = false): boolean {
+  if (!placed && withinPath(data, real, platform)) return true;
   const id = statSync(data, { bigint: true, throwIfNoEntry: false });
   if (!id) return false;
-  for (let p = real; ; p = path.dirname(p)) {
+  for (let p = real; !placed; p = path.dirname(p)) {
     if (same(folderOf(p), id)) return true;
     if (path.dirname(p) === p) break;
   }
@@ -201,15 +202,36 @@ const NOWHERE = " (through a link that leads nowhere)";
 const UNTOLD = " (where it really leads cannot be told)";
 export const noted = (shown: string): boolean => shown.endsWith(NOWHERE) || shown.endsWith(UNTOLD) || / \(really .+\)$/.test(shown);
 
+// A folder inside the data folder that the file tools may use, for reading and writing or for reading only (release 12b
+// plan, step 6; the design's choice 12): a writing subagent's own work/ folder, and a kept copy's work/ and conflicts/.
+// Which folders is the business of whoever makes the workspace; every other path in the data folder stays refused.
+export type Place = { path: string; write: boolean };
+
+// The place `real` is in, by what each place's real folder is (its volume and file number) against each folder on the
+// way up from `real`, as inData compares the data folder; none for a place that is not there or cannot be told.
+function placeOf(places: readonly Place[], real: string): Place | undefined {
+  return places.find((place) => {
+    const at = realTarget(path.resolve(place.path));
+    const id = at ? statSync(at, { bigint: true, throwIfNoEntry: false }) : undefined;
+    if (!id?.isDirectory()) return false;
+    for (let p = real; ; p = path.dirname(p)) {
+      if (same(folderOf(p), id)) return true;
+      if (path.dirname(p) === p) return false;
+    }
+  });
+}
+
 // `shown` is what the approval prompt names: the path, plus where it really leads when a link, or Windows' own
 // spelling of the real place (a path typed as \\?\C:\... or with a short name), differs from what was typed (review
 // fixes plan, fix 12, the user's choice, "Show the real place"). `real` is that real place, when it can be told, for the
-// protected paths (release 7 plan, Task 8).
+// protected paths (release 7 plan, Task 8). `places` are the data folder's places these file tools may use (Place);
+// `readOnly`, a path in one for reading only, which the write tools refuse with W65 before anyone is asked (release 12b
+// plan, step 6; the user's choice, "Refuse first").
 export function resolveIn(
   root: string,
   p: string,
-  { trusted = false }: { trusted?: boolean } = {},
-): { abs: string; outside: boolean; shown: string; real?: string } {
+  { trusted = false, places = [] }: { trusted?: boolean; places?: readonly Place[] } = {},
+): { abs: string; outside: boolean; shown: string; real?: string; readOnly?: boolean } {
   const abs = path.resolve(root, p);
   // `trusted` skips the root's walk, the text check and the link check, with its 63-link count, so network and device
   // paths go through: for the user's own instruction files and what they import, read before the check was made
@@ -249,9 +271,10 @@ export function resolveIn(
   if (real === null) return { abs, outside: true, shown: `${abs}${NOWHERE}` };
   if (real === undefined) return { abs, outside: true, shown: `${abs}${UNTOLD}` };
   // The saved login lives there. Refused in every mode, `never` included, and after following links,
-  // so a link cannot get round it.
+  // so a link cannot get round it. Inside one of `places` only another name of one of its files is (step 6).
   const data = realTarget(path.resolve(dataDir()));
-  if (!data || inData(data, real)) throw new Error(`${abs} is in Tachikoma's data folder, which the file tools never touch`);
+  const place = data ? placeOf(places, real) : undefined;
+  if (!data || inData(data, real, process.platform, place !== undefined)) throw new Error(`${abs} is in Tachikoma's data folder, which the file tools never touch`);
   // The settings and keys files, the same way: when the project is the home folder they are inside it,
   // where `project` mode would let the model rewrite them unasked.
   const settings = realTarget(settingsDir());
@@ -268,7 +291,7 @@ export function resolveIn(
   // Case ignored on Windows, where A.TXT and a.txt are one file (fix 16, the user's choice, "Hide case-only").
   const typed = path.relative(root, abs);
   const asTyped = process.platform === "win32" ? rel.toLowerCase() === typed.toLowerCase() : rel === typed;
-  return { abs, outside: leaves(rel), shown: asTyped ? abs : `${abs} (really ${real})`, real };
+  return { abs, outside: leaves(rel), shown: asTyped ? abs : `${abs} (really ${real})`, real, ...(place?.write === false ? { readOnly: true } : {}) };
 }
 
 // What makes a write protected (release 7 plan, Task 8), or undefined: the protected part of its real place, with the
@@ -283,6 +306,15 @@ function protectedOf(ctx: ToolContext, real: string | undefined, linked: boolean
   if (part !== undefined) return part;
   const file = linked === undefined ? statSync(real, { bigint: true, throwIfNoEntry: false }) : undefined;
   return (linked ?? (file?.isFile() && file.nlink >= 2n)) ? "a file with another name" : undefined;
+}
+
+// W65, a write into a place for reading only, refused before the gate, so nobody is asked and no judge called (release
+// 12b plan, step 6; the user's choice, "Refuse first"). The words are writerText.ts's, imported when needed: writerText
+// imports sandbox/changes.ts, which imports search.ts and so this file, and a load that starts at changes.ts would read
+// writerText's LEFT_OUT before changes.ts had made NEVER_APPLIED.
+async function keptCopy(abs: string): Promise<Error> {
+  const { inKeptCopy } = await import("../core/writerText.js");
+  return new Error(inKeptCopy(abs));
 }
 
 // Read the way Claude Code's own Read tool does (its tool description, 2026-10-22): up to 2,000 lines
@@ -328,7 +360,8 @@ export const writeFileTool = defineTool(
   "Create or overwrite a text file. Paths are relative to the project root.",
   z.object({ path: z.string(), content: z.string() }),
   async ({ path: p, content }, ctx) => {
-    const { abs, outside, shown, real, linked } = await ctx.workspace.resolve(p);
+    const { abs, outside, shown, real, linked, readOnly } = await ctx.workspace.resolve(p);
+    if (readOnly) throw await keptCopy(abs);
     const part = protectedOf(ctx, real, linked);
     await ctx.gate.require({ kind: "write", outside, summary: `write ${shown}`, detail: content, ...(part ? { protectedPart: part, path: shown } : {}) }, ctx.signal);
     // Whether the file is new, for a hook's Write result (release 8b plan, choice 11), looked for only when a hook may be
@@ -347,7 +380,8 @@ export const editFileTool = defineTool(
   "Replace one exact, unique piece of text in a file. Read the file first; old_text leaves out the line numbers read_file shows.",
   z.object({ path: z.string(), old_text: z.string().min(1), new_text: z.string() }),
   async ({ path: p, old_text, new_text }, ctx) => {
-    const { abs, outside, shown, real, linked } = await ctx.workspace.resolve(p);
+    const { abs, outside, shown, real, linked, readOnly } = await ctx.workspace.resolve(p);
+    if (readOnly) throw await keptCopy(abs);
     const part = protectedOf(ctx, real, linked);
     const marked = (sign: string, s: string) => s.split("\n").map((l) => `${sign} ${l}`);
     const detail = [...marked("-", old_text), ...(new_text ? marked("+", new_text) : [])].join("\n");

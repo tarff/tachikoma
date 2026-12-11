@@ -5,7 +5,7 @@ import { type FileHandle, lstat, mkdir, open, readdir, readFile, rename, rmdir, 
 import path from "node:path";
 import type { Readable } from "node:stream";
 import type { Shell } from "../safety/split.js";
-import { leaves, resolveIn } from "../tools/files.js";
+import { leaves, type Place, resolveIn } from "../tools/files.js";
 import { filesIn, findIn, searchIn } from "../tools/search.js";
 import { gitBranch } from "../tui/git.js";
 import { commandEnv, gitBash, onPath, system32 } from "./env.js";
@@ -173,11 +173,16 @@ export class LocalExecutor implements Executor {
 
 // The project's files on the host (workspace.ts): today's code for each, unchanged (plan, Task 13). The checks a path
 // needs before it is read (the gate's question) are the caller's; find and search take `start` as resolve does.
+// `places`: the folders inside the data folder its file tools may use (files.ts, Place), as its maker gives them;
+// resolve, find and search each honour them (release 12b plan, step 6).
 export class LocalWorkspace implements Workspace {
-  constructor(readonly root: string) {}
+  constructor(
+    readonly root: string,
+    readonly places: readonly Place[] = [],
+  ) {}
 
   async resolve(p: string, opts?: { trusted?: boolean }) {
-    return resolveIn(this.root, p, opts);
+    return resolveIn(this.root, p, { ...opts, places: this.places });
   }
 
   readText(abs: string): Promise<string> {
@@ -191,13 +196,13 @@ export class LocalWorkspace implements Workspace {
   }
 
   find(start: string, pattern: string, signal?: AbortSignal): Promise<string[]> {
-    const { abs, outside } = resolveIn(this.root, start);
-    return findIn(this.root, filesIn(this.root, abs, outside, signal), pattern);
+    const { abs, outside } = resolveIn(this.root, start, { places: this.places });
+    return findIn(this.root, filesIn(this.root, abs, outside, signal, undefined, this.places), pattern);
   }
 
   search(start: string, pattern: string, glob: string | undefined, signal?: AbortSignal): Promise<{ matches: Match[]; beyond: number }> {
-    const { abs, outside } = resolveIn(this.root, start);
-    return searchIn(this.root, filesIn(this.root, abs, outside, signal), pattern, glob, signal);
+    const { abs, outside } = resolveIn(this.root, start, { places: this.places });
+    return searchIn(this.root, filesIn(this.root, abs, outside, signal, undefined, this.places), pattern, glob, signal, this.places);
   }
 
   async branch(): Promise<string | null> {

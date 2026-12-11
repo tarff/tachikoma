@@ -22,7 +22,7 @@ export interface Workspace {
   // True once the box is known to have stopped, for Restore code's answer in live mode; the host's has none (release 9
   // plan, step 14, the user's choice).
   readonly stopped?: boolean;
-  resolve(p: string, opts?: { trusted?: boolean }): Promise<{ abs: string; outside: boolean; shown: string; real?: string; linked?: boolean }>;
+  resolve(p: string, opts?: { trusted?: boolean }): Promise<{ abs: string; outside: boolean; shown: string; real?: string; linked?: boolean; readOnly?: boolean }>;
   readText(abs: string): Promise<string>;
   writeText(abs: string, content: string): Promise<void>;
   find(start: string, pattern: string, signal?: AbortSignal): Promise<string[]>;

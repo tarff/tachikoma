@@ -1,7 +1,9 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LocalWorkspace } from "../../src/exec/local.js";
+import { tempDir } from "../helpers.js";
 
 // Release 7 plan, Task 14: the file tools and the App's areas reach the project's files through the Workspace
 // (src/exec/workspace.ts), so in the sandbox nothing on the host opens a path in the box's folder. Each line
@@ -61,5 +63,41 @@ describe("the Workspace's callers", () => {
       if (lines.length) found[m] = lines;
     }
     expect(found).toEqual(Object.fromEntries(Object.entries(ALLOWED).map(([m, a]) => [m, a.lines])));
+  });
+});
+
+// Release 12b plan, step 6: the host workspace is made with the places inside the data folder its file tools may use,
+// and its resolve, find and search each honour them; made without, it refuses the data folder as before.
+describe("the host workspace's places in the data folder", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  function world() {
+    const data = path.join(tempDir("tachi-data-"), "data");
+    const work = path.join(data, "writers", "s1", "t2", "work");
+    mkdirSync(work, { recursive: true });
+    writeFileSync(path.join(work, "a.txt"), "token");
+    writeFileSync(path.join(data, "chatgpt.json"), "token");
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    return { data, work };
+  }
+
+  it("resolves, finds and searches inside a place it is given", async () => {
+    const { work } = world();
+    const ws = new LocalWorkspace(work, [{ path: work, write: true }]);
+    expect(await ws.resolve("a.txt")).toMatchObject({ abs: path.join(work, "a.txt"), outside: false, real: path.join(realpathSync.native(work), "a.txt") });
+    expect(await ws.find(".", "**/*")).toEqual(["a.txt"]);
+    expect(await ws.search(".", "token", undefined)).toEqual({ matches: [{ file: "a.txt", line: 1, text: "token" }], beyond: 0 });
+  });
+
+  it("refuses the rest of the data folder, and all of it when given no places", async () => {
+    const { data, work } = world();
+    const refused = "is in Tachikoma's data folder, which the file tools never touch";
+    const ws = new LocalWorkspace(work, [{ path: work, write: true }]);
+    await expect(ws.resolve(path.join(data, "chatgpt.json"))).rejects.toThrow(refused);
+    expect(() => ws.find(data, "**/*")).toThrow(refused);
+    expect(() => ws.search(data, "token", undefined)).toThrow(refused);
+    const none = new LocalWorkspace(work);
+    await expect(none.resolve("a.txt")).rejects.toThrow(refused);
+    expect(() => none.find(".", "**/*")).toThrow(refused);
   });
 });
