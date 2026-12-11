@@ -1,19 +1,24 @@
 import path from "node:path";
 import type { ExecResult, Running } from "../exec/executor.js";
+import { LocalWorkspace } from "../exec/local.js";
 import { deliver, headCommand } from "../exec/log.js";
 import type { Hooks } from "../hooks/hooks.js";
 import type { Paths } from "../hooks/tools.js";
 import type { Servers } from "../mcp/servers.js";
 import { approveOf, mcpTools } from "../mcp/tools.js";
 import { charged } from "../providers/pricing.js";
+import { inMergeLock } from "../sandbox/mergeLock.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
 import { backgroundKillFailed, backgroundStopped, subagentNotStarted, subagentStopped } from "./budgetText.js";
 import { Bus, type ErrorEvent } from "./bus.js";
 import type { Owner, PermissionGate } from "./permissions.js";
+import { writerSubagentPrompt } from "./prompt.js";
 import { type Ended, Session, truncate } from "./session.js";
 import { pathsOf, Transcript } from "./transcript.js";
 import { errorText, type Message, type Provider } from "./types.js";
+import { copyFor, finish, type Kit, type WriterCopy } from "./writer.js";
+import { type WRITER_STATES, writerNotStarted } from "./writerText.js";
 
 export type TaskState = "waiting" | "running" | "done" | "failed" | "stopped";
 
@@ -45,6 +50,10 @@ export interface SubagentTask {
   shown: boolean; // on the panel: finished ones leave it at the next turn the user starts
   messages: Message[]; // its conversation, for /tasks t3
   done: Promise<Result>;
+  // A subagent that writes, in its own copy (release 12b plan, step 18), and while it does more than run its session,
+  // which of W76's states it is in, for its second line; its state stays `running` throughout.
+  writes?: true;
+  stage?: keyof typeof WRITER_STATES;
 }
 
 // One background command, a task of its own kind (background commands plan, choice 5): `running`, then `done` for exit
@@ -110,6 +119,8 @@ export interface TasksOptions {
   // Whether the launch is a window, given to each subagent's session for how it tells the model its limits (release 12a
   // plan, step 25).
   interactive?: boolean;
+  // What a subagent that writes needs (release 12b plan, step 18; writer.ts); without it, no writer can be started.
+  kit?: Kit;
 }
 
 // The task manager (release 4 design, "How it is built"): starts subagents, each its own Session,
@@ -187,7 +198,8 @@ export class Tasks {
 
   // `signal` is the lead's turn, for a subagent it waits for: stopping the turn stops it too. A fork skill's subagent
   // (release 10 plan, step 17; Q10) may have `model` in place of the worker, and `takenAway`, tools taken away for its
-  // whole run, its MCP tools and tool_search included (step 11's set for the session); delegate gives neither.
+  // whole run, its MCP tools and tool_search included (step 11's set for the session); delegate gives neither. `writes`:
+  // a subagent that writes, in its own copy, with the kit's tools (release 12b plan, step 18); only with a kit.
   start(
     task: string,
     opts: {
@@ -196,6 +208,7 @@ export class Tasks {
       signal?: AbortSignal;
       model?: Provider;
       takenAway?: readonly string[];
+      writes?: boolean;
     },
   ): SubagentTask {
     // The controller is asked before anything is made: refused, the refusal is thrown (release 12a plan, step 16).
@@ -212,6 +225,7 @@ export class Tasks {
       started: Date.now(), output: 0, cost: 0, costUnknown: false, lastTool: null, shown: true, messages: [],
     };
     const t = made as Omit<SubagentTask, "done"> as SubagentTask;
+    if (opts.writes) t.writes = true;
     this.all.push(t);
     t.done = this.#run(t, provider, this.#fallback, stop.signal, opts.takenAway);
     this.#changed();
@@ -463,6 +477,64 @@ export class Tasks {
       if (err instanceof BudgetRefusal) return { state: "failed", text: subagentNotStarted(t.id, err.reason) };
       throw err;
     }
+    if (t.writes) return this.#writer(t, provider, fallback, signal, own, takenAway);
+    return this.#session(t, provider, fallback, signal, own, takenAway);
+  }
+
+  // A writer, once it has its place (release 12b plan, step 18): its copy is made, shown as W76's `copying the project`;
+  // one that cannot be made ends it as failed with W72, nothing left behind (writerCopy), and a stop meanwhile as
+  // stopped. Then its session runs in the copy, and at its end the copy is merged, kept or removed (writer.ts, finish);
+  // a session that throws ends it as failed, its copy kept while it holds changes. Its place is held until then, the
+  // merge included.
+  async #writer(
+    t: SubagentTask,
+    provider: Provider,
+    fallback: Provider | undefined,
+    signal: AbortSignal,
+    own: Transcript | undefined,
+    takenAway: readonly string[] | undefined,
+  ): Promise<(Result & { hook?: string }) | null> {
+    const kit = this.opts.kit!; // start is given `writes` only with a kit
+    try {
+      t.state = "running";
+      t.stage = "copying";
+      this.#changed();
+      let copy: WriterCopy | { refused: string };
+      try {
+        copy = await copyFor(kit, t, signal);
+      } catch (err) {
+        if (signal.aborted) return null;
+        throw err;
+      } finally {
+        delete t.stage;
+      }
+      if ("refused" in copy) return { state: "failed", text: writerNotStarted(t.id, copy.refused) };
+      let r: (Result & { hook?: string }) | null;
+      try {
+        r = await this.#session(t, provider, fallback, signal, own, takenAway, copy);
+      } catch (err) {
+        r = { state: "failed", text: errorText(err) };
+      }
+      const text = await finish(kit, copy, r?.state === "done" && !signal.aborted ? r.text : undefined);
+      return r && text !== undefined ? { ...r, text } : r;
+    } finally {
+      this.#release();
+    }
+  }
+
+  // The subagent's session, run to its end. `copy`: a writer's (#writer), whose session gets the kit's tools, W63 and the
+  // instruction files as its prompt, a host workspace rooted at its copy's work/ with that folder as its one place in
+  // the data folder it may write (step 6), the writer's gate (step 4), and that folder's merge lock for its writes
+  // (step 14); its place is let go by #writer, after its copy's end.
+  async #session(
+    t: SubagentTask,
+    provider: Provider,
+    fallback: Provider | undefined,
+    signal: AbortSignal,
+    own: Transcript | undefined,
+    takenAway: readonly string[] | undefined,
+    copy?: WriterCopy,
+  ): Promise<(Result & { hook?: string }) | null> {
     const bus = new Bus();
     let failure: ErrorEvent | undefined;
     bus.on("usage", (u) => {
@@ -492,13 +564,28 @@ export class Tasks {
     const owner: Owner = { name: `${t.id} (${t.description})`, signal, stop: () => this.stop(t.id), id: t.id };
     const { ctx } = this.opts;
     const hooks = this.opts.hooks?.for({ id: t.id, ...(own ? { transcript: own.file } : {}) }, bus);
+    const kit = this.opts.kit;
+    const work = copy?.work;
+    const tools = work && kit ? kit.tools : this.opts.tools;
+    const system = work && kit
+      ? [writerSubagentPrompt(work, kit.tools.map((tool) => tool.spec.name), takenAway), kit.instructions].filter(Boolean).join("\n\n")
+      : this.opts.system;
+    // A writer's merge lock is its own work/ folder's, waiting with W78 on the lead's bus, as the lead's does (cli.tsx).
+    const inCopy = work && kit
+      ? {
+          root: work,
+          workspace: new LocalWorkspace(work, [{ path: work, write: true }]),
+          locked: <T>(fn: () => Promise<T>, s?: AbortSignal) =>
+            inMergeLock(work, fn, { data: kit.data, say: (line) => this.opts.bus.emit("note", line), ...(s && { signal: s }) }),
+        }
+      : {};
     // The judge sees the subagent's own calls after the lead's, and reports to its bus (release 7 plan, Task 10).
     const session: Session = new Session({
       lead: provider,
       ...(fallback ? { fallback } : {}),
-      tools: this.opts.tools,
-      system: this.opts.system,
-      ctx: { ...ctx, gate: ctx.gate.for(owner, { calls: () => session.calls, bus }) },
+      tools,
+      system,
+      ctx: { ...ctx, ...inCopy, gate: ctx.gate.for(owner, { calls: () => session.calls, bus }, work !== undefined) },
       bus,
       subagent: true,
       id: t.id, // names it in its saving line
@@ -532,7 +619,7 @@ export class Tasks {
       ended = await session.send(t.task, signal);
     } finally {
       working?.();
-      this.#release();
+      if (!copy) this.#release(); // a writer's, after its copy's end (#writer)
     }
     if (signal.aborted) return null;
     // Its own request refused, or its turn ended by the budget's stop before stop() reached it: failed with W31 (release

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { gitLine, MEMORY_LINE, subagentPrompt, systemPrompt, UNATTENDED_LINE } from "../../src/core/prompt.js";
+import { gitLine, MEMORY_LINE, subagentPrompt, systemPrompt, UNATTENDED_LINE, writerSubagentPrompt } from "../../src/core/prompt.js";
 import type { Setup } from "../../src/core/types.js";
+import { writerPrompt } from "../../src/core/writerText.js";
 
 const OFF: Setup = { sandbox: "off", git: "repo" };
 const at = (setup: Setup, root = "C:\\proj", lead = "anthropic:claude-opus-5-5") => ({
@@ -289,5 +290,21 @@ describe("subagentPrompt", () => {
           : l,
       ),
     );
+  });
+});
+
+// Release 12b plan, step 18: W63, a writer's prompt, its third line naming the tools it really has.
+describe("writerSubagentPrompt", () => {
+  const NAMES = ["read_file", "find_files", "search_files", "write_file", "edit_file"];
+  it("gives W63 at the copy's root, naming the writer's own tools", () => {
+    expect(writerSubagentPrompt("/w", NAMES)).toBe(writerPrompt("/w", NAMES));
+    expect(writerSubagentPrompt("/w", NAMES).split("\n").slice(1, 3)).toEqual([
+      "You work in your own copy of the user's project, at /w. File paths are relative to it. A path outside the copy is refused.",
+      "Your tools include read_file, find_files, search_files, write_file and edit_file. Call them directly.",
+    ]);
+  });
+
+  it("leaves out of its names the tools a skill took away", () => {
+    expect(writerSubagentPrompt("/w", NAMES, ["write_file", "edit_file"])).toBe(writerPrompt("/w", ["read_file", "find_files", "search_files"]));
   });
 });

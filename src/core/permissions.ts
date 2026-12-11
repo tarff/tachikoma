@@ -298,6 +298,12 @@ export class PermissionGate {
     return this.#owner;
   }
 
+  // Whether this is a gate in a writer's copy (#copy), a writer's or a reader's it started, for a PreToolUse hook's ask
+  // (putHookAsk's `where`; release 12b plan, step 18).
+  get inCopy(): boolean {
+    return this.#copy !== undefined;
+  }
+
   // A gate for one call a PreToolUse hook allowed, or whose question the user said yes to (release 8b plan, Task 6 and
   // choice 15): the mode's question and the judge are skipped, except for a write outside the project (require); the rest
   // is this gate's, its questions, mode, rules, protection and auto mode's counts. The two are alike here: a yes to the
@@ -433,14 +439,25 @@ export class PermissionGate {
   // put, -p included, before its refusal (Q4); then as hookCannotAsk and hookAsks. The refusal's words where the call
   // cannot be put to the user, which the session says; undefined when it may run, by the decider's allow or the user's
   // yes, and runs with withHook({ asked: true }). A no or the decider's deny throws Declined, its new input StartAgain.
-  async putHookAsk(summary: string, reason: string, mcp = false, boxed = false, signal?: AbortSignal): Promise<string | undefined> {
+  // Release 12b plan, step 18 (answers.md items 12 and 13, "Refuse first"): on a gate in a writer's copy, `where`, a file
+  // or search tool's path as the session resolved it, outside the copy is refused first, with W64 in every mode, as the
+  // tool's own check would refuse it (#required), before never mode's refusal, the decider and the question.
+  async putHookAsk(
+    summary: string,
+    reason: string,
+    mcp = false,
+    boxed = false,
+    signal?: AbortSignal,
+    where?: { outside: boolean; shown: string },
+  ): Promise<string | undefined> {
+    if (this.#copy && where?.outside) throw new Declined(outsideCopy(visible(where.shown)));
     if (this.#hookNever(mcp, boxed)) return hookNeverRefusal(reason);
     // A change of the mode or the rules while the decider ran has the ask put again under what is in force now, its
     // answer kept for the call, as require() does (Codex review 2 of 8e, point 1).
     const top = this.#parent ?? this;
     const version = top.#version;
     const allowed = await this.#decided(signal);
-    if (top.#version !== version) return this.putHookAsk(summary, reason, mcp, boxed, signal);
+    if (top.#version !== version) return this.putHookAsk(summary, reason, mcp, boxed, signal, where);
     if (!allowed) {
       const cannot = this.hookCannotAsk(reason, mcp, boxed);
       if (cannot !== undefined) return cannot;

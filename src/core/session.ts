@@ -84,6 +84,9 @@ const NOT_RUN = "Not run: a hook stopped the turn.";
 const STOPPED = "Stopped: a hook stopped the turn.";
 // The sentence a PermissionDenied hook's retry adds to the judge's refusal (release 8e design, "The permission events").
 const RETRY = "A hook says you may try this again.";
+// The input field naming the path each of Tachikoma's file and search tools acts on, "" for find_files, which always
+// starts at the root, for a PreToolUse hook's ask in a writer's copy (release 12b plan, step 18); none given, the root.
+const COPY_PATHS: Record<string, string> = { read_file: "path", write_file: "path", edit_file: "path", search_files: "path", find_files: "" };
 // The grey line for a hook's continue: false, with its stopReason when it gave one (the same).
 const stoppedTurn = (event: Event, reason: string) => (reason ? `A ${event} hook stopped the turn: ${reason}` : `A ${event} hook stopped the turn.`);
 // StopFailure's `error` for a failed request, by its HTTP status (release 8e design, "The turn ending, and tool batches").
@@ -2887,7 +2890,13 @@ export class Session {
       // a box server's while the box's network is off (8c-2a plan, choice 7). The decider comes first where the question
       // would be put, -p included (release 8e plan, step 7).
       const summary = `${call.name} ${JSON.stringify(input)}`;
-      const cannot = await gate.putHookAsk(summary, c.reason ?? "", offered !== undefined, offered?.boxNetwork === "off", signal);
+      // In a writer's copy, the path the file or search tool would act on, resolved as the tool resolves it, so one
+      // outside the copy is refused before the question (putHookAsk; release 12b plan, step 18, answer 12). A path the
+      // workspace refuses (the data folder) throws its own words here, as the tool would.
+      const field = gate.inCopy && own && Object.hasOwn(COPY_PATHS, call.name) ? COPY_PATHS[call.name]! : undefined;
+      const given = field && input && typeof input === "object" ? (input as Record<string, unknown>)[field] : undefined;
+      const where = field === undefined ? undefined : await this.opts.ctx.workspace.resolve(typeof given === "string" ? given : ".");
+      const cannot = await gate.putHookAsk(summary, c.reason ?? "", offered !== undefined, offered?.boxNetwork === "off", signal, where);
       if (cannot !== undefined) return refused(cannot);
       gate = gate.withHook({ asked: true });
     } else if (c.decision === "allow") gate = gate.withHook({ allow: true });
