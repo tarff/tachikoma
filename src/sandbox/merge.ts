@@ -325,7 +325,10 @@ const OTHER: Fingerprint = { kind: "other" };
 // the attempt's backups folder, which is made next; then each file in the plan's order, deletes first: backed up before it
 // is touched, by the host, the bytes taken out through the box's workspace when a box runs over the target (A4); written
 // in step 12's logged steps on the host, or through step 13's split swap, with the merge's executable bit passed and the
-// check's fingerprint as what the target must still hold; the done row last. A write that fails is undone (undo).
+// check's fingerprint as what the target must still hold; the done row last. A write that fails is undone (undo). A
+// backups' root or a writer's folder that cannot be read is a refusal too, with its error, as nothing is written then
+// (step 16's review). The caller holds the target folder's merge lock (inMergeLock, mergeLock.ts; the plan's A6) around
+// this call, its check under the lock, and so its undo: nothing here takes it.
 export async function writeMerge(
   copy: { folder: string; manifest: Manifest },
   target: Target,
@@ -335,14 +338,17 @@ export async function writeMerge(
 ): Promise<Written> {
   if (plan.conflicts.length > 0) return { kind: "refused", why: HOLDS_CONFLICTS };
   const folds = copy.manifest.ignoresCase ?? false;
-  const root = realpathSync.native(opts.backups.root);
-  const attempt = await nextAttempt(copy.folder);
-  const rel = `${opts.backups.rel}/${attempt}`;
-  const place = await placeOf(root, rel, true, folds, true);
-  if ("why" in place) return { kind: "refused", why: place.why };
-  const backups = place.file!; // with `make`, every folder on the way is there
+  let root: string;
+  let rel: string;
+  let backups: string;
   let log: string;
   try {
+    root = realpathSync.native(opts.backups.root);
+    const attempt = await nextAttempt(copy.folder);
+    rel = `${opts.backups.rel}/${attempt}`;
+    const place = await placeOf(root, rel, true, folds, true);
+    if ("why" in place) return { kind: "refused", why: place.why };
+    backups = place.file!; // with `make`, every folder on the way is there
     log = await startLog(copy.folder, attempt, { target: folder, backups });
   } catch (err) {
     return { kind: "refused", why: errorText(err) };
@@ -365,7 +371,7 @@ export async function writeMerge(
     await addRow(log, { row: "done" });
     return { kind: "done", log, backups };
   } catch (err) {
-    return undo(sides, log, backups, errorText(err));
+    return undo(sides, log, backups, errorText(err), { root, rel, folds });
   }
 }
 
@@ -388,8 +394,10 @@ interface Sides {
 // spelling, an added file removed; the "before" means never written, and a staged file named by a row is removed;
 // anything else was changed by someone since, and is left alone and reported. Then the folders the attempt made, now
 // empty, are removed, and the log ends with its undone row. An undo that fails stops there and names the files not put
-// back with their backups, the log left without its undone row for recovery (step 17).
-async function undo(sides: Sides, log: string, backups: string, error: string): Promise<Written> {
+// back with their backups, the log left without its undone row for recovery (step 17). Each backup is found again as the
+// write found its place, from the backups' root (`place`: placeOf, no part of the way a link), so one whose folder was
+// made a link since is never read; that refusal fails the undo, naming the file and its backup (step 16's review).
+async function undo(sides: Sides, log: string, backups: string, error: string, place: { root: string; rel: string; folds: boolean }): Promise<Written> {
   const changed: string[] = [];
   let files: FileStep[] = [];
   try {
@@ -402,9 +410,15 @@ async function undo(sides: Sides, log: string, backups: string, error: string): 
     try {
       const now = await sides.now(f.path);
       if (f.after !== undefined && sameFingerprint(now, f.after)) {
-        const backup = backupOf(f);
         const before = f.before;
-        await sides.undo(log, f.path, f.after, backup && before.kind === "file" ? { file: backup, sha256: before.sha256, exec: before.exec ?? false } : undefined);
+        let from: { file: string; sha256: string; exec: boolean } | undefined;
+        if (before.kind === "file") {
+          const at = await placeOf(place.root, `${place.rel}/${f.path}`, false, place.folds, true);
+          if ("why" in at) throw new Error(at.why);
+          // A folder on the way gone: the put-back fails on the missing file with the system's own error.
+          from = { file: at.file ?? backupOf(f)!, sha256: before.sha256, exec: before.exec ?? false };
+        }
+        await sides.undo(log, f.path, f.after, from);
       } else if (sameFingerprint(now, f.before)) {
         if (f.staged !== undefined) {
           await addRow(log, { row: "undo", path: f.path });

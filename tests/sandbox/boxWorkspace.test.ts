@@ -283,6 +283,10 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     expect((await sh("mv /work/.tachikoma /work/moved")).code).not.toBe(0);
     expect((await sh("rmdir /work/.tachikoma")).code).not.toBe(0);
     expect((await sh("mkdir /work/other && mv -T /work/other /work/.tachikoma")).code).not.toBe(0);
+    // The control (step 16's review): the same rename, replace and removal of an ordinary folder in /work go through, so
+    // the refusals above are the tmpfs's. Each folder made here is removed by its name.
+    expect(await sh("rmdir /work/other && mkdir /work/free && mv /work/free /work/free2 && mkdir /work/free3 && mv -T /work/free3 /work/free2 && rmdir /work/free2")).toMatchObject({ code: 0 });
+    expect(await sh("ls -A /work")).toMatchObject({ code: 0, stdout: ".tachikoma\na.txt\n" });
     if (ignoresCase(folder)) {
       expect(liveMounts(folder, undefined, { submodules: false })).toEqual({ refused: CASE_REFUSED });
       ctx.annotate("this folder ignores letter case, so live mode refuses it; another spelling of .tachikoma was not tried here");

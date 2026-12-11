@@ -744,6 +744,31 @@ describe.each(["host", "box"] as const)("writing a merge through the %s", (via) 
     expect([readFileSync(w.at("a.txt"), "utf8"), readFileSync(w.at("z.txt"), "utf8")]).toEqual(["a\n", "someone's\n"]);
   });
 
+  // Step 16's review: the undo finds each backup as the write found its place, so a backups folder made a link after the
+  // write is never read through.
+  it("puts nothing back from a backups folder made a link after the write, naming the file and its backup (skipped where links cannot be made)", async (t) => {
+    const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("z.txt", "z, changed\n");
+    const attempt = path.dirname(backupOf(w, "a.txt"));
+    const moved = path.join(w.dir, "moved-backups");
+    let linked = "";
+    // The attempt's backups folder moved away, and a junction to it put in its place.
+    const swap = () => {
+      renameSync(attempt, moved);
+      try {
+        symlinkSync(moved, attempt, "junction");
+      } catch (err) {
+        linked = (err as Error).message;
+      }
+    };
+    const { got } = await write(w, via, { step: failAt("z.txt", "announced", swap) });
+    if (linked) t.skip(`this PC cannot make a link: ${linked}`);
+    expect(got).toMatchObject({ kind: "notUndone", undoError: expect.stringContaining("is a link"), notPut: [{ path: "a.txt", backup: backupOf(w, "a.txt") }] });
+    expect(readFileSync(w.at("a.txt"), "utf8")).toBe("a, changed\n");
+    expect((await readLog(logOf(got))).ended).toBeUndefined();
+  });
+
   it("stops and undoes the write when a target file is given a second name between the check and its move", async () => {
     const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
     w.writer("a.txt", "a, changed\n");
@@ -755,6 +780,17 @@ describe.each(["host", "box"] as const)("writing a merge through the %s", (via) 
 });
 
 describe("writing a merge", () => {
+  // Step 16's review: a backups' root that cannot be read is a refusal with its error, as a refused place is, not a throw.
+  it("refuses, with nothing written, a merge whose backups' root folder is not there", async () => {
+    const w = copyWorld({ "a.txt": "a\n" });
+    w.writer("a.txt", "a, changed\n");
+    const was = state(w.target);
+    const { got } = await write(w, "host", { backups: { root: path.join(w.dir, "no-such-folder"), rel: "copies/s1/backups/t2" } });
+    expect(got).toMatchObject({ kind: "refused", why: expect.stringContaining("no-such-folder") });
+    expect(state(w.target)).toEqual(was);
+    expect(readdirSync(w.folder).filter((name) => name.startsWith("merge-"))).toEqual([]);
+  });
+
   it("never writes a plan that holds a conflict, nor starts a log for it", async () => {
     const w = copyWorld({ "two.txt": "two\n" });
     w.writer("two.txt", "two, changed\n");

@@ -249,14 +249,17 @@ describe("undoing a merge, with the executable bit", () => {
       ["run.sh", false],
       ["z.txt", false],
     ]);
+    // Read in the hook, checked once the merge has returned: the merge catches what the hook throws (step 16's review).
+    let written: boolean[] = [];
     const fail = (at: StagedStep, rel: string) => {
       if (at !== "announced" || rel !== "z.txt") return;
-      // Written so far: the added file executable, the replaced one without the bit.
-      expect([runs(path.join(w.target, "new.sh")), runs(path.join(w.target, "run.sh"))]).toEqual([true, false]);
+      written = [runs(path.join(w.target, "new.sh")), runs(path.join(w.target, "run.sh"))];
       throw new Error("the disk is full");
     };
     const backups = backupsPlace({ kind: "project", project: w.target }, "s1", "t2");
     expect(await writeMerge(w.copy, { host: w.target }, w.target, plan, { backups, step: fail })).toMatchObject({ kind: "undone", changed: [] });
+    // Written before the failure: the added file executable, the replaced one without the bit.
+    expect(written).toEqual([true, false]);
     expect([runs(path.join(w.target, "run.sh")), readFileSync(path.join(w.target, "run.sh"), "utf8")]).toEqual([true, "echo hi\n"]);
     expect(readdirSync(w.target).sort()).toEqual([".tachikoma", "run.sh", "z.txt"]);
   });
