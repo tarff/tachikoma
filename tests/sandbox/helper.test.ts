@@ -332,10 +332,18 @@ describe("a helper answer that is not JSON (choice 106)", () => {
 // it, beside Vitest's, which every test above runs: tsx names each inner function with a `__name` call of its own.
 describe("the helper's text", () => {
   const ROOT = path.resolve(import.meta.dirname, "../..");
-  const ask = async (code: string, root: string) => {
-    const got = await node(["-e", LOADER], Buffer.from(JSON.stringify({ code, request: { op: "find", root, path: ".", pattern: "**" } })));
+  const ask = async (code: string, root: string, request: object = { op: "find", path: ".", pattern: "**" }) => {
+    const got = await node(["-e", LOADER], Buffer.from(JSON.stringify({ code, request: { ...request, root } })));
     return JSON.parse(got.out);
   };
+  // Release 12b plan, step 8: the tree walk, as each build gives the helper.
+  const walked = (root: string) => ({
+    ok: [
+      { path: path.join(root, "a.txt"), kind: "file", size: 2, exec: false },
+      { path: path.join(root, "sub"), kind: "folder" },
+      { path: path.join(root, "sub", "b.txt"), kind: "file", size: 2, exec: false },
+    ],
+  });
 
   it("runs as tsx gives it", { timeout: 0 }, async () => {
     const root = await folderWith({ "a.txt": "a\n", "sub/b.txt": "b\n" });
@@ -350,6 +358,7 @@ describe("the helper's text", () => {
     });
     expect(printed).toContain("__name(");
     expect(await ask(printed, root)).toEqual({ ok: ["a.txt", "sub/b.txt"] });
+    expect(await ask(printed, root, { op: "tree" })).toEqual(walked(root));
   });
 
   it("runs as tsc builds it", { timeout: 0 }, async () => {
@@ -363,5 +372,6 @@ describe("the helper's text", () => {
     expect(built).toMatchObject({ code: 0 });
     const { helper } = await import(pathToFileURL(path.join(out, "helper.js")).href);
     expect(await ask(helperCode(String(helper)), root)).toEqual({ ok: ["a.txt", "sub/b.txt"] });
+    expect(await ask(helperCode(String(helper)), root, { op: "tree" })).toEqual(walked(root));
   });
 });

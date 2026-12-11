@@ -39,7 +39,21 @@ export interface Workspace {
   ): Promise<{ kind: "done" } | Skipped | Unknown>;
   // `signal`: the box's takes it, as copyOut's (release 9 plan, step 15's re-check).
   unstage(left: Left, signal?: AbortSignal): Promise<void>;
+  // Every entry under the root, following no link (release 12b plan, step 8; design, "No host access to a running box's
+  // folder"), for a writer's copy taken from a folder a box runs over. `signal`: a stop.
+  tree(signal?: AbortSignal): Promise<TreeEntry[]>;
 }
+
+// One entry a tree walk gives (release 12b plan, step 8): its path, from the root as given (/work in the box); its
+// kind; a file's size and the owner's executable bit, as lstat gives them; a link's target as written, never followed.
+// A link listed with no target (on Windows, a reparse point that is none) is what lstat says it is; one lstat cannot
+// read either is "other", as the snapshot reads both (snapshot.ts, unreadable). Each folder's entries come by name, each
+// folder's own just after it. `.git` and ignored folders are listed like any other: what is left out is the caller's
+// to say.
+export type TreeEntry =
+  | { path: string; kind: "folder" | "other" }
+  | { path: string; kind: "file"; size: number; exec: boolean }
+  | { path: string; kind: "link"; target: string };
 
 // A swap whose last step was sent but whose answer was lost, so whether it was done cannot be known: the box's, when
 // its finish gives no answer of its own (release 9 plan, step 13's review, round 2); `error` is why it gave none.

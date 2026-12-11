@@ -7,7 +7,7 @@ import { unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
 import type { Looked, Seen, Skipped } from "../exec/local.js";
-import type { Flight, Left, Match, Unknown, Workspace } from "../exec/workspace.js";
+import type { Flight, Left, Match, TreeEntry, Unknown, Workspace } from "../exec/workspace.js";
 import { BINARY_TEST_BYTES, LINE_CUT } from "../tools/search.js";
 import { docker, type DockerRun } from "./docker.js";
 import { BoxState, inGroup, NO_DOCKER, rawInGroup } from "./executor.js";
@@ -204,6 +204,12 @@ export class BoxWorkspace implements Workspace {
   // (a)).
   async unstage(left: Left, signal?: AbortSignal): Promise<void> {
     await this.#call({ op: "unstage", ...left }, signal);
+  }
+
+  // Release 12b plan, step 8: LocalWorkspace's tree, in the box, by the helper's walk: one call, its answer whole, as
+  // find's is. `signal`: a stop, as find's.
+  async tree(signal?: AbortSignal): Promise<TreeEntry[]> {
+    return (await this.#call({ op: "tree" }, signal)) as TreeEntry[];
   }
 
   // One call, in a process group of its own, as DockerExecutor.exec runs a command (executor.ts, inGroup), so an abort

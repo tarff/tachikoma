@@ -1,7 +1,7 @@
-import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, type TestContext, vi } from "vitest";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import { tempDir } from "../helpers.js";
 
@@ -99,5 +99,43 @@ describe("the host workspace's places in the data folder", () => {
     const none = new LocalWorkspace(work);
     await expect(none.resolve("a.txt")).rejects.toThrow(refused);
     expect(() => none.find(".", "**/*")).toThrow(refused);
+  });
+});
+
+// Release 12b plan, step 8: the host workspace's walk of its folder (design, "No host access to a running box's folder"),
+// following no link; the box's gives the same (tests/sandbox/boxBytes.test.ts).
+describe("the host workspace's tree walk", () => {
+  // A junction on Windows, which needs no special rights, and a symbolic link elsewhere; a skip where none can be made.
+  function folderLink(ctx: TestContext, target: string, link: string): void {
+    try {
+      symlinkSync(target, link, "junction");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EPERM" && (err as NodeJS.ErrnoException).code !== "EACCES") throw err;
+      ctx.skip("this system cannot make a link here without more rights");
+    }
+  }
+
+  it("gives every entry under its folder, each folder's by name, a link's target as written, and follows no link", (ctx) => {
+    const root = tempDir("tachi-tree-");
+    const outside = tempDir("tachi-tree-out-");
+    mkdirSync(path.join(root, "sub"));
+    writeFileSync(path.join(root, "sub", "b.txt"), "bb");
+    writeFileSync(path.join(root, "a.txt"), "a");
+    writeFileSync(path.join(outside, "far.txt"), "far");
+    folderLink(ctx, path.join(root, "sub"), path.join(root, "in"));
+    folderLink(ctx, outside, path.join(root, "out"));
+    return expect(new LocalWorkspace(root).tree()).resolves.toEqual([
+      { path: path.join(root, "a.txt"), kind: "file", size: 1, exec: false },
+      { path: path.join(root, "in"), kind: "link", target: readlinkSync(path.join(root, "in")) },
+      { path: path.join(root, "out"), kind: "link", target: readlinkSync(path.join(root, "out")) },
+      { path: path.join(root, "sub"), kind: "folder" },
+      { path: path.join(root, "sub", "b.txt"), kind: "file", size: 2, exec: false },
+    ]);
+  });
+
+  it("stops on a stop", async () => {
+    const root = tempDir("tachi-tree-");
+    writeFileSync(path.join(root, "a.txt"), "a");
+    await expect(new LocalWorkspace(root).tree(AbortSignal.abort())).rejects.toThrow("This operation was aborted");
   });
 });

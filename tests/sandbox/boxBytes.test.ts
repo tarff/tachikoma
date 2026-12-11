@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, linkSync, readFileSync, realpathSync } from "node:fs";
-import { mkdir, open, readdir, readFile, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, readlink, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { LocalWorkspace, type Looked, type Seen, type Skipped } from "../../src/exec/local.js";
@@ -850,5 +850,81 @@ describe("the box's exact-byte jobs alone", () => {
     expect(await readdir(store)).toEqual([]);
     expect(shell.state.broken).toBeUndefined();
     expect(await shell.exec("exit 3", "/work")).toMatchObject({ code: 3 });
+  });
+});
+
+// Release 12b plan, step 8: the helper's walk of the box's folder (design, "No host access to a running box's folder"),
+// through the stand-in: the calls made and the answer's shape. That the executable bit and links in a real box come
+// back as they are there is shown in real Docker (tests/sandbox/boxWorkspace.test.ts).
+describe("the box's tree walk", () => {
+  // The request each call into the box sent.
+  const requests = (calls: Call[]) => calls.map((c) => (JSON.parse(c.input!.toString("utf8")) as { request: unknown }).request);
+
+  it("gives every entry in one call, each link with its target as written and none followed, .git and ignored folders listed", async (ctx) => {
+    const { root, at } = await project({
+      ".gitignore": "build/\n",
+      "a.txt": "aaa",
+      "build/out.js": "out",
+      ".git/HEAD": "ref: refs/heads/main\n",
+      "sub/b.txt": "b",
+    });
+    const outside = tempDir("tachi-boxbytes-out-");
+    await writeFile(path.join(outside, "far.txt"), "far");
+    await folderLink(ctx, at("sub"), at("in"));
+    await folderLink(ctx, outside, at("out"));
+    const fake = standIn();
+    const got = await new BoxWorkspace("box1", fake.run, root).tree();
+    expect(requests(fake.calls)).toEqual([{ op: "tree", root }]);
+    expect(got).toEqual([
+      { path: at(".git"), kind: "folder" },
+      { path: at(".git/HEAD"), kind: "file", size: 21, exec: false },
+      { path: at(".gitignore"), kind: "file", size: 7, exec: false },
+      { path: at("a.txt"), kind: "file", size: 3, exec: false },
+      { path: at("build"), kind: "folder" },
+      { path: at("build/out.js"), kind: "file", size: 3, exec: false },
+      { path: at("in"), kind: "link", target: await readlink(at("in")) },
+      { path: at("out"), kind: "link", target: await readlink(at("out")) },
+      { path: at("sub"), kind: "folder" },
+      { path: at("sub/b.txt"), kind: "file", size: 1, exec: false },
+    ]);
+    expect(await new LocalWorkspace(root).tree()).toEqual(got);
+  });
+
+  it("gives a link to a file inside as a link, its target as written", async (ctx) => {
+    const { root, at } = await project({ "a.txt": "a" });
+    const made = await symlink("a.txt", at("to-a"), "file").then(
+      () => true,
+      (err: NodeJS.ErrnoException) => {
+        if (err.code !== "EPERM" && err.code !== "EACCES") throw err;
+        return false;
+      },
+    );
+    if (!made) ctx.skip("this system cannot make a link to a file without more rights");
+    const got = await new BoxWorkspace("box1", standIn().run, root).tree();
+    expect(got).toEqual([
+      { path: at("a.txt"), kind: "file", size: 1, exec: false },
+      { path: at("to-a"), kind: "link", target: "a.txt" },
+    ]);
+    expect(await new LocalWorkspace(root).tree()).toEqual(got);
+  });
+
+  it("gives a tree of several thousand entries back whole, as the host workspace does", async () => {
+    const { root } = await project({});
+    // 40 folders of 99 files each: 4,000 entries.
+    for (let f = 0; f < 40; f++) {
+      await mkdir(path.join(root, `folder${f}`));
+      await Promise.all(Array.from({ length: 99 }, (_, i) => writeFile(path.join(root, `folder${f}`, `file${i}.txt`), `${f}-${i}`)));
+    }
+    const fake = standIn();
+    const got = await new BoxWorkspace("box1", fake.run, root).tree();
+    expect(fake.calls).toHaveLength(1);
+    expect(got).toHaveLength(4000);
+    expect(got).toEqual(await new LocalWorkspace(root).tree());
+  });
+
+  it("does not start once stopped", async () => {
+    const fake = standIn();
+    await expect(new BoxWorkspace("box1", fake.run, "/work").tree(AbortSignal.abort())).rejects.toThrow("Cancelled");
+    expect(fake.calls).toEqual([]);
   });
 });

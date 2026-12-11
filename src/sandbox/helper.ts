@@ -39,7 +39,13 @@ export type Request = { root: string } & (
   | { op: "swapEnd"; path: string; expect: Expect; folder?: string; staged?: { path: string; file: string; sha256: string }; mode?: number; made: Made[] }
   | { op: "swapDrop"; staged?: string; made: Made[] }
   | { op: "unstage"; staged?: string; file?: string; made: Made[] }
+  | { op: "tree" }
 );
+// Release 12b plan, step 8: workspace.ts's TreeEntry, written out again here, as above.
+export type TreeEntry =
+  | { path: string; kind: "folder" | "other" }
+  | { path: string; kind: "file"; size: number; exec: boolean }
+  | { path: string; kind: "link"; target: string };
 
 // What a copy out's check gives when the file is there to copy: the host's answer (local.ts's Seen) but for the
 // fingerprint, which comes with the raw program's bytes, and `abs`, the tidied path that program is to open.
@@ -366,6 +372,48 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     }
   };
 
+  // Release 12b plan, step 8: local.ts's tree, from the root as given, so paths come back as /work paths. Each answer
+  // is one reply, whole, as find's is.
+  const tree = (): TreeEntry[] => {
+    const out: TreeEntry[] = [];
+    const targetOf = (at: string): string | undefined => {
+      try {
+        return fs.readlinkSync(at);
+      } catch {
+        return undefined;
+      }
+    };
+    // An entry listed as a link that is none, and that lstat cannot read either (snapshot.ts, unreadable).
+    const lstatOf = (at: string): import("node:fs").Stats | undefined => {
+      try {
+        return fs.lstatSync(at);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EACCES") return undefined;
+        throw err;
+      }
+    };
+    const into = (folder: string): void => {
+      for (const d of fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => byName(a.name, b.name))) {
+        const at = path.join(folder, d.name);
+        const target = d.isSymbolicLink() ? targetOf(at) : undefined;
+        if (target !== undefined) {
+          out.push({ path: at, kind: "link", target });
+          continue;
+        }
+        const kind = d.isSymbolicLink() ? lstatOf(at) : d;
+        if (kind?.isDirectory()) {
+          out.push({ path: at, kind: "folder" });
+          into(at);
+        } else if (kind?.isFile()) {
+          const st = fs.lstatSync(at);
+          out.push({ path: at, kind: "file", size: st.size, exec: (st.mode & 0o100) !== 0 });
+        } else out.push({ path: at, kind: "other" });
+      }
+    };
+    into(root);
+    return out;
+  };
+
   switch (request.op) {
     case "resolve": {
       const { abs, real } = place(request.path);
@@ -474,5 +522,7 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
         return null;
       })();
     }
+    case "tree":
+      return tree();
   }
 }

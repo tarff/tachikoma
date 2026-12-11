@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { type BigIntStats, type Dirent, realpathSync } from "node:fs";
-import { type FileHandle, lstat, mkdir, open, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { type FileHandle, lstat, mkdir, open, readdir, readFile, readlink, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable } from "node:stream";
 import type { Shell } from "../safety/split.js";
@@ -11,7 +11,7 @@ import { gitBranch } from "../tui/git.js";
 import { commandEnv, gitBash, onPath, system32 } from "./env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "./executor.js";
 import { CommandLog } from "./log.js";
-import type { Flight, Left, Made, Match, Workspace } from "./workspace.js";
+import type { Flight, Left, Made, Match, TreeEntry, Workspace } from "./workspace.js";
 
 export function shellFor(platform: NodeJS.Platform = process.platform): { name: string; argv: (command: string) => string[] } {
   if (platform === "win32") {
@@ -376,6 +376,41 @@ export class LocalWorkspace implements Workspace {
       }
     }
     await unmake(left.made);
+  }
+
+  // Release 12b plan, step 8: every entry under the root, following no link (workspace.ts, TreeEntry), as the box's
+  // helper gives it (helper.ts, tree). A link is known by its folder's entry and a target readlink gives, as the
+  // snapshot knows one (snapshot.ts, walk). A folder that cannot be read fails the walk, as it fails the snapshot's.
+  // `signal` is checked at each folder, as search's walk checks it.
+  async tree(signal?: AbortSignal): Promise<TreeEntry[]> {
+    const out: TreeEntry[] = [];
+    // An entry listed as a link that is none, and that lstat cannot read either (snapshot.ts, unreadable).
+    const unreadable = (err: NodeJS.ErrnoException): undefined => {
+      if (err.code === "EACCES") return undefined;
+      throw err;
+    };
+    const into = async (folder: string): Promise<void> => {
+      signal?.throwIfAborted();
+      const listed = await readdir(folder, { withFileTypes: true });
+      for (const d of listed.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+        const at = path.join(folder, d.name);
+        const target = d.isSymbolicLink() ? await readlink(at).catch(() => undefined) : undefined;
+        if (target !== undefined) {
+          out.push({ path: at, kind: "link", target });
+          continue;
+        }
+        const kind = d.isSymbolicLink() ? await lstat(at).catch(unreadable) : d;
+        if (kind?.isDirectory()) {
+          out.push({ path: at, kind: "folder" });
+          await into(at);
+        } else if (kind?.isFile()) {
+          const st = await lstat(at);
+          out.push({ path: at, kind: "file", size: st.size, exec: (st.mode & 0o100) !== 0 });
+        } else out.push({ path: at, kind: "other" });
+      }
+    };
+    await into(this.root);
+    return out;
   }
 }
 

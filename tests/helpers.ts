@@ -125,6 +125,8 @@ export function fakeWorkspace(root: string, files: Record<string, string> = {}) 
     },
     // The clean-up of a swap in flight (release 9 plan, step 13): only its call is kept.
     unstage: async (left) => void calls.push(`unstage${left.staged ? ` ${left.staged}` : ""}`),
+    // The tree walk (release 12b plan, step 8): only its call is kept, and it finds nothing.
+    tree: async () => (calls.push("tree"), []),
   };
   const seen = (abs: string) => {
     const f = files[abs];

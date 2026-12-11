@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, expect, it, type TestContext } from "vitest";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
-import { dockerState } from "../../src/sandbox/docker.js";
+import { docker, dockerState } from "../../src/sandbox/docker.js";
 import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbox/executor.js";
 import { imageFor } from "../../src/sandbox/image.js";
 import { tempDir, TREE } from "../helpers.js";
@@ -96,5 +96,44 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     stop.abort();
     await expect(searching).rejects.toThrow("Cancelled");
     expect(await processes(box)).not.toMatch(HELPER);
+  });
+
+  // Release 12b plan, step 8: the helper's tree walk (design, "No host access to a running box's folder"), on Linux
+  // paths and links made in the box. The mounted host folder's executable bits are Docker Desktop's to show, so this one
+  // takes no side on them; the next test tells the bit.
+  it("walks /work as /work paths, each link's target as written, an absolute link and a chain of links not followed", async (ctx) => {
+    const { box } = await realBox(ctx, { "a.txt": "aa\n", "sub/b.txt": "b\n" });
+    const links = "ln -s a.txt rel && ln -s rel chain && ln -s /work/sub abs && ln -s /etc etc && ln -s ../a.txt sub/up";
+    expect((await box.exec(links, "/work")).code).toBe(0);
+    expect(await new BoxWorkspace(box.id).tree()).toEqual([
+      { path: "/work/a.txt", kind: "file", size: 3, exec: expect.any(Boolean) },
+      { path: "/work/abs", kind: "link", target: "/work/sub" },
+      { path: "/work/chain", kind: "link", target: "rel" },
+      { path: "/work/etc", kind: "link", target: "/etc" },
+      { path: "/work/rel", kind: "link", target: "a.txt" },
+      { path: "/work/sub", kind: "folder" },
+      { path: "/work/sub/b.txt", kind: "file", size: 2, exec: expect.any(Boolean) },
+      { path: "/work/sub/up", kind: "link", target: "../a.txt" },
+    ]);
+  });
+
+  // The folder used must hold the bit at all: the bits are set and read back first, in /work, and where the mounted
+  // host folder does not keep them, in a folder of the container's own, not a mount.
+  it("tells an executable file from a plain one", async (ctx) => {
+    const { box } = await realBox(ctx, {});
+    const setBits = (folder: string) =>
+      box.exec(`mkdir -p ${folder} && cd ${folder} && printf run > run.sh && printf plain > plain.txt && chmod 755 run.sh && chmod 644 plain.txt && stat -c %a run.sh plain.txt`, "/");
+    let folder = "/work";
+    let read = await setBits(folder);
+    if (read.stdout !== "755\n644\n") {
+      folder = `/tmp/tree-${randomUUID()}`;
+      read = await setBits(folder);
+    }
+    expect(read).toMatchObject({ code: 0, stdout: "755\n644\n" });
+    ctx.annotate(`the bits were set and read back in ${folder}`);
+    expect(await new BoxWorkspace(box.id, docker, folder).tree()).toEqual([
+      { path: `${folder}/plain.txt`, kind: "file", size: 5, exec: false },
+      { path: `${folder}/run.sh`, kind: "file", size: 3, exec: true },
+    ]);
   });
 });
