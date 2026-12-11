@@ -242,7 +242,10 @@ merge goes through four steps, each a state the writer shows in `/tasks`:
    as copy mode's apply log does today (src/sandbox/apply.ts, `logRow` and `appliedSoFar`). Copy
    mode's fingerprint is the content hash alone, which cannot tell a step that only changed the
    executable bit from one never made; a writer's fingerprint is whether the path exists, what kind
-   of entry it is, its bytes' hash, and the mode bits the merge sets. The
+   of entry it is, its bytes' hash, and its executable bit, the one mode bit a merge carries (as the
+   snapshot records it). The other mode bits are not compared: a new file's are what the user's
+   umask leaves (src/sandbox/apply.ts), so they cannot be known before the write. Windows has no
+   executable bit. The
    log sits with the writer's copy (`writers/<session>/<tN>/`), and its first row names the folder
    the merge writes into and where its backups go: copy mode's log has neither, as it always applies
    to the folder its copy was taken from, while a writer's leftover can apply to its parent's
@@ -273,10 +276,10 @@ file in between. Restore code takes the same lock as merges. So
 rewinding to before any prompt puts files back as they were then, merged or not. `/rewind` stays
 refused while any subagent or background command runs or waits (choice 24; src/tui/app/rewind.ts),
 writers included, so a rewind never races a merge in this session; the shared lock covers `tachi
-review` applying from another terminal. `/clear` and `/resume` are refused the same way while a
-writer runs or waits to merge (choice 25), with the line `/rewind` and `/branch` give (today they
-switch and keep running subagents going, src/tui/app/queue.ts), so a merge is always filed in the
-conversation that started it, and there is always a prompt to file it under.
+review` applying from another terminal. `/clear` and `/resume` stay refused the same way while a
+writer runs or waits to merge (choice 25), as they already are while a subagent runs
+(`stillRunning`, src/tui/app/queue.ts); a writer waiting to merge counts as running. So a merge is
+always filed in the conversation that started it, and there is always a prompt to file it under.
 
 **Afterwards** the lead's search index and file-change hooks see the change (today a subagent's
 `filesMayHaveChanged` is ignored, src/core/session.ts), and the copy is removed.
@@ -551,8 +554,9 @@ After release, real token counts from 12b sessions can confirm the per-check cos
   - a nested writer kept after a conflict, then its parent merging (with and without changes of
     its own), then the child applied by `tachi review` to the parent's destination; the same after
     the session's copy is applied; discarding the parent asking about the child;
-  - a crash after a step that only changed the executable bit, and a mode changed by someone after
-    the crash left alone; recovery holding the folder's lock;
+  - a crash after a step that only changed the executable bit, and an executable bit changed by
+    someone after the crash left alone; on Linux, a new file under a umask that removes bits still
+    undone after a crash; recovery holding the folder's lock;
   - a merge queued behind another while the mode changes from `project` to `ask`: decided again,
     and the question asked with the lock let go;
   - `/clear` and `/resume` refused while a writer runs or waits to merge; a merge between prompts
@@ -616,7 +620,8 @@ applies:
 - the merge log's done row and undo by fingerprint (copy mode's apply log; section 2);
 - every merge decision made before the lock, by mode, as the lead's writes are decided, and checked
   again under the lock (section 2);
-- fingerprints that include existence, kind and mode bits, and recovery under the lock (section 2);
+- fingerprints that include existence, kind and the executable bit, and recovery under the lock
+  (section 2);
 - a kept child's destination written into its own folder before its parent's copy goes (section 5);
 - writers' hooks named `general-purpose` on every event (section 1).
 
