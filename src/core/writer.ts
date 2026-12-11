@@ -6,13 +6,14 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { withLock } from "../auth/lock.js";
 import { changes } from "../sandbox/changes.js";
+import { isBinary } from "../sandbox/diff.js";
 import type { MergePlan, Planned } from "../sandbox/merge.js";
 import type { Manifest } from "../sandbox/snapshot.js";
 import { keep, removeWriter, writerCopy, writerLock, type WriterRecord } from "../sandbox/writerCopy.js";
 import type { Tool } from "../tools/tool.js";
 import { type Action, Declined, type Own, type Owner, type PermissionGate, StoppedFirst, visible } from "./permissions.js";
 import { errorText } from "./types.js";
-import { copyWhy, judgeRefused, judgeSummary, LEFT_OUT, type Merging, mergeQuestion, NOT_MERGED, protectedQuestion } from "./writerText.js";
+import { binaryForJudge, copyWhy, judgeRefused, judgeSummary, LEFT_OUT, type Merging, mergeQuestion, NOT_MERGED, notReadForJudge, otherHalf, protectedQuestion } from "./writerText.js";
 
 // A writer's copy, as writerCopy made it: its folder `writers/<session>/<tN>/`, the manifest still under its holding
 // name, base/, work/ and its record.
@@ -108,12 +109,35 @@ async function decideOnce(plan: MergePlan, gate: PermissionGate, o: Deciding): P
   const version = gate.version;
   const { id, description } = o.writer;
   const listed = (files: Planned[]): Merging[] => files.map((f) => ({ path: f.path, how: f.how, ...(f.part === undefined ? {} : { part: f.part }) }));
-  const marked = plan.write.filter((f) => f.part !== undefined);
+  // The plan's files as decisions: each its own, but the two halves of a case-only rename (its add's `pair`, merge.ts)
+  // one, so neither merges when either is refused and a protected file is never removed while its replacement is
+  // refused (step 19's review, answers.md answer 43). The delete comes first in the plan, so it is seen first. A decision
+  // is protected when either half is; only its protected halves are asked or judged, and never mode leaves them out.
+  const units: Planned[][] = [];
+  const deletes = new Map<string, Planned[]>();
+  for (const f of plan.write) {
+    const half = f.pair === undefined ? undefined : deletes.get(f.pair);
+    if (half) half.push(f);
+    else {
+      units.push([f]);
+      if (f.how === "deleted") deletes.set(f.path, units.at(-1)!);
+    }
+  }
+  const marked = units.filter((u) => u.some((f) => f.part !== undefined));
+  const shielded = (unit: Planned[]) => unit.filter((f) => f.part !== undefined);
   const refused: { path: string; why: string }[] = [];
-  // One W74 question about `files`; a no, or -p's refusal, leaves them out.
-  const ask = async (files: Planned[]) => {
-    const said = await gate.mergeAsks(protectedQuestion(id, description, o.where, listed(files)), stop);
-    if (said !== "yes") refused.push(...files.map((f) => ({ path: f.path, why: said === "nobody" ? LEFT_OUT.print : LEFT_OUT.userNo })));
+  // Leaves a decision out: each half `own` gives a reason keeps it, and any other is left out as the other half of its
+  // rename (answer 47), so an unprotected half is never called protected.
+  const leave = (unit: Planned[], own: (f: Planned) => string | undefined) => {
+    const first = unit.find((f) => own(f) !== undefined)!;
+    for (const f of unit) refused.push({ path: f.path, why: own(f) ?? otherHalf(first.path) });
+  };
+  // One W74 question about the protected halves of `decisions`; a no, or -p's refusal, leaves those decisions out.
+  const ask = async (decisions: Planned[][]) => {
+    const said = await gate.mergeAsks(protectedQuestion(id, description, o.where, listed(decisions.flatMap(shielded))), stop);
+    if (said === "yes") return;
+    const why = said === "nobody" ? LEFT_OUT.print : LEFT_OUT.userNo;
+    for (const unit of decisions) leave(unit, (f) => (f.part === undefined ? undefined : why));
   };
   try {
     if (stop.aborted) return cancelled;
@@ -122,28 +146,46 @@ async function decideOnce(plan: MergePlan, gate: PermissionGate, o: Deciding): P
       const said = await gate.mergeAsks(mergeQuestion(id, description, o.where, listed(plan.write), o.key), stop);
       if (stop.aborted) return cancelled;
       if (said !== "yes") return { kind: "none", why: said === "nobody" ? NOT_MERGED.print : NOT_MERGED.userNo };
-    } else if (mode === "never") refused.push(...marked.map((f) => ({ path: f.path, why: LEFT_OUT.never })));
+    } else if (mode === "never") for (const unit of marked) leave(unit, (f) => (f.part === undefined ? undefined : LEFT_OUT.never));
     else if (mode === "project" && marked.length) await ask(marked);
     else if (mode === "auto") {
-      for (const [i, f] of marked.entries()) {
-        const action: Action = {
-          kind: "write",
-          outside: false,
-          summary: judgeSummary(id, f.path, f.how === "deleted"),
-          ...(f.source ? { detail: await readFile(f.source.file, "utf8") } : {}),
-          protectedPart: f.part!,
-        };
-        if (stop.aborted) return cancelled;
-        if (gate.version !== version) return undefined;
-        if (gate.paused) {
-          await ask(marked.slice(i));
-          break;
-        }
-        try {
-          if (!(await gate.mergeJudged(action, stop))) return undefined;
-        } catch (err) {
-          if (!(err instanceof Declined && err.judged)) throw err;
-          refused.push({ path: f.path, why: judgeRefused(visible(err.judged.reason)) });
+      // Each protected half of a decision is judged; the first refused, or whose new text cannot be read for the judge
+      // (answer 45), leaves out the whole decision. A binary file is judged by its size (answer 46). Once paused, the
+      // decisions left, this one whole, are put to the user.
+      units: for (const [u, unit] of marked.entries()) {
+        for (const f of shielded(unit)) {
+          let detail: string | undefined;
+          if (f.source) {
+            try {
+              const bytes = await readFile(f.source.file);
+              detail = isBinary(bytes) ? binaryForJudge(bytes.length) : bytes.toString("utf8");
+            } catch (err) {
+              const why = notReadForJudge(errorText(err));
+              leave(unit, (h) => (h === f ? why : undefined));
+              break;
+            }
+          }
+          const action: Action = {
+            kind: "write",
+            outside: false,
+            summary: judgeSummary(id, f.path, f.how === "deleted"),
+            ...(detail === undefined ? {} : { detail }),
+            protectedPart: f.part!,
+          };
+          if (stop.aborted) return cancelled;
+          if (gate.version !== version) return undefined;
+          if (gate.paused) {
+            await ask(marked.slice(u));
+            break units;
+          }
+          try {
+            if (!(await gate.mergeJudged(action, stop))) return undefined;
+          } catch (err) {
+            if (!(err instanceof Declined && err.judged)) throw err;
+            const why = judgeRefused(visible(err.judged.reason));
+            leave(unit, (h) => (h === f ? why : undefined));
+            break;
+          }
         }
       }
     }

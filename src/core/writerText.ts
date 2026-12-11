@@ -75,6 +75,10 @@ export const LEFT_OUT = {
   notCopied: NOT_COPIED,
 } as const;
 export const judgeRefused = (reason: string) => `protected, and the judge refused it: ${reason}`;
+// A protected file whose new text could not be read for the judge, with the system's own words; and the half of a
+// case-only rename that was not itself refused, left out with the other (step 19's review, answers.md answers 45 and 47).
+export const notReadForJudge = (error: string) => `protected, and it could not be read for the judge: ${error}`;
+export const otherHalf = (other: string) => `left out with ${other}, the other half of its rename`;
 export const notMerged = (left: { path: string; why: string }[]) => `Not merged: ${left.map((l) => `${l.path} (${l.why})`).join("; ")}.`;
 
 // The labels git's conflict markers carry in a writer's merge, in every mode, for the folder merged into, the copy as it
@@ -150,6 +154,8 @@ export const networkWhy = (words: string) => `its container's network could not 
 
 // W75: auto mode's judge's summary for one protected file of a merge.
 export const judgeSummary = (id: string, p: string, deleted: boolean) => `merge ${id}'s ${deleted ? "deletion of" : "change to"} ${p}`;
+// W75's detail for a binary file, in place of its text (step 19's review, answers.md answer 46).
+export const binaryForJudge = (n: number) => `A binary file of ${n} bytes; its contents are not shown.`;
 
 // W73, W74: the merge questions, as the gate's summary, detail and the note under them. `where`: WHERE's two, or
 // parentCopy for a nested writer. W73's key that shows the changes is step 20's decision, so it is given.

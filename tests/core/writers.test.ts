@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -11,7 +11,7 @@ import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message, Provider, Turn } from "../../src/core/types.js";
 import { decide, type Kit, type WriterCopy } from "../../src/core/writer.js";
-import { judgeRefused, LEFT_OUT, NOT_MERGED, outsideCopy, WHERE, writerPrompt } from "../../src/core/writerText.js";
+import { binaryForJudge, judgeRefused, LEFT_OUT, NOT_MERGED, notReadForJudge, otherHalf, outsideCopy, WHERE, writerPrompt } from "../../src/core/writerText.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
@@ -506,10 +506,10 @@ describe("the merge's decisions, by mode", () => {
   type Asked = { summary: string; detail?: string; note?: string; owner?: Owner };
 
   // A plan, deletes first as checkMerge orders it, each new text in a real file (the judge's detail).
-  function planOf(files: { path: string; how: Planned["how"]; part?: string; text?: string }[], more: Partial<MergePlan> = {}): MergePlan {
+  function planOf(files: { path: string; how: Planned["how"]; part?: string; text?: string | Buffer; pair?: string }[], more: Partial<MergePlan> = {}): MergePlan {
     const dir = tempDir("tachi-decide-");
     const write = files.map((f, i): Planned => {
-      const marks = f.part === undefined ? {} : { part: f.part };
+      const marks = { ...(f.part === undefined ? {} : { part: f.part }), ...(f.pair === undefined ? {} : { pair: f.pair }) };
       if (f.how === "deleted") return { path: f.path, how: f.how, expected: { kind: "file", sha256: `was-${i}` }, ...marks };
       const file = path.join(dir, String(i));
       writeFileSync(file, f.text ?? `${f.path}, new\n`);
@@ -789,6 +789,115 @@ describe("the merge's decisions, by mode", () => {
     const plan = planOf([]);
     expect(await d.run(plan)).toEqual({ kind: "merge", write: [], leftOut: plan.leftOut, version: d.gate.version, stamp: plan.stamp });
     expect(d.asked).toEqual([]);
+  });
+
+  // Step 19's review (answers.md, answers 43 and 47): on a target that ignores letter case, a case-only rename is a
+  // delete of one spelling and the add of another, paired by checkMerge (`pair`, merge.ts). The two halves are one
+  // decision: if either is refused, neither merges, so a protected file is never removed while its replacement is
+  // refused. The half refused keeps its own reason; the other is left out as the other half of its rename, and an
+  // unprotected half is never called protected, in a question or a reason.
+  const RENAME = [
+    { path: ".vscode/Settings.json", how: "deleted" as const, part: ".vscode" },
+    { path: "a.txt", how: "changed" as const },
+    { path: ".vscode/settings.json", how: "added" as const, part: ".vscode", pair: ".vscode/Settings.json" },
+  ];
+
+  it("leaves out both halves of a case-only rename in auto mode when the judge allows the delete and refuses the add", async () => {
+    const judge: Judge = async (action) => (action.summary.includes("deletion") ? { allow: true } : { allow: false, reason: "not that file" });
+    const d = decider("auto", { judge });
+    const plan = planOf(RENAME);
+    expect(await d.run(plan)).toEqual({
+      kind: "merge",
+      write: without(plan, ".vscode/Settings.json", ".vscode/settings.json"),
+      leftOut: [
+        { path: ".vscode/Settings.json", why: otherHalf(".vscode/settings.json") },
+        { path: ".vscode/settings.json", why: judgeRefused("not that file") },
+        { path: "dist/x.js", why: LEFT_OUT.ignored },
+      ],
+      version: d.gate.version,
+      stamp: plan.stamp,
+    });
+    expect(d.judged.map((j) => j.action.summary)).toEqual(["merge t2's deletion of .vscode/Settings.json", "merge t2's change to .vscode/settings.json"]);
+  });
+
+  it("judges no more of a case-only rename in auto mode once its delete is refused, leaving the add out as its other half", async () => {
+    const d = decider("auto", { judge: async () => ({ allow: false, reason: "no" }) });
+    const plan = planOf(RENAME);
+    expect((await d.run(plan)) as { leftOut: unknown }).toMatchObject({
+      leftOut: [
+        { path: ".vscode/Settings.json", why: judgeRefused("no") },
+        { path: ".vscode/settings.json", why: otherHalf(".vscode/Settings.json") },
+        { path: "dist/x.js", why: LEFT_OUT.ignored },
+      ],
+    });
+    expect(d.judged.map((j) => j.action.summary)).toEqual(["merge t2's deletion of .vscode/Settings.json"]);
+  });
+
+  it("asks only about the protected half of a case-only rename in project mode, and a no leaves both out", async () => {
+    const d = decider("project", { answer: false });
+    const plan = planOf([{ ...RENAME[0]!, part: undefined }, RENAME[1]!, RENAME[2]!]);
+    expect(await d.run(plan)).toEqual({
+      kind: "merge",
+      write: without(plan, ".vscode/Settings.json", ".vscode/settings.json"),
+      leftOut: [
+        { path: ".vscode/Settings.json", why: otherHalf(".vscode/settings.json") },
+        { path: ".vscode/settings.json", why: LEFT_OUT.userNo },
+        { path: "dist/x.js", why: LEFT_OUT.ignored },
+      ],
+      version: d.gate.version,
+      stamp: plan.stamp,
+    });
+    expect(d.questions()).toEqual([
+      {
+        summary: "merge t2 (fix the tests)'s changes to protected files into your project: 1 file",
+        detail: "added .vscode/settings.json (protected: .vscode)",
+        note: W74.note,
+      },
+    ]);
+  });
+
+  it("leaves out both halves of a case-only rename in never mode when only one is protected, the other as its other half", async () => {
+    const d = decider("never");
+    const plan = planOf([RENAME[0]!, RENAME[1]!, { ...RENAME[2]!, part: undefined }]);
+    expect(await d.run(plan)).toEqual({
+      kind: "merge",
+      write: without(plan, ".vscode/Settings.json", ".vscode/settings.json"),
+      leftOut: [
+        { path: ".vscode/Settings.json", why: LEFT_OUT.never },
+        { path: ".vscode/settings.json", why: otherHalf(".vscode/Settings.json") },
+        { path: "dist/x.js", why: LEFT_OUT.ignored },
+      ],
+      version: d.gate.version,
+      stamp: plan.stamp,
+    });
+  });
+
+  // Step 19's review (answers.md, answers 44 to 46): a protected file whose new text cannot be read for the judge is left
+  // out with the system's words, and the rest merges; a binary one is judged by its size, its bytes never decoded.
+  it("leaves out a protected file whose new text cannot be read for the judge, and merges the rest", async () => {
+    const d = decider("auto");
+    const plan = planOf(MIXED);
+    const husky = plan.write.find((f) => f.path === ".husky/pre-commit")!;
+    rmSync(husky.source!.file);
+    const got = await d.run(plan);
+    if (got.kind !== "merge") throw new Error(got.kind);
+    expect(got.write).toEqual(without(plan, ".husky/pre-commit"));
+    expect(got.leftOut).toEqual([
+      { path: ".husky/pre-commit", why: expect.stringMatching(/^protected, and it could not be read for the judge: ENOENT: /) },
+      { path: "dist/x.js", why: LEFT_OUT.ignored },
+    ]);
+    expect(got.leftOut[0]!.why).toBe(notReadForJudge(got.leftOut[0]!.why.slice(notReadForJudge("").length)));
+    expect(d.judged.map((j) => j.action.summary)).toEqual(["merge t2's deletion of .vscode/settings.json"]);
+  });
+
+  it("judges a binary protected file by its size, its bytes never decoded", async () => {
+    const d = decider("auto");
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0xff, 0xfe]);
+    const plan = planOf([{ path: ".husky/logo.png", how: "added", part: ".husky", text: bytes }]);
+    expect((await d.run(plan)).kind).toBe("merge");
+    expect(d.judged.map((j) => j.action)).toEqual([
+      { kind: "write", outside: false, summary: "merge t2's change to .husky/logo.png", detail: binaryForJudge(8), protectedPart: ".husky" },
+    ]);
   });
 
   it("makes every decision with no lock taken (a lock spy), in every mode, while the target's merge lock is held elsewhere", async () => {

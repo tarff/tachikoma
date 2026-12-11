@@ -82,6 +82,16 @@ describe("writerText: what the model reads (W62 to W72, W75)", () => {
     // A socket or pipe left in work/, in copy mode's words (answers.md, answer 30).
     expect(T.LEFT_OUT.notCopied).toBe(NOT_COPIED);
     expect(why(T.LEFT_OUT.notCopied)).toBe("Not merged: p (not a file, folder or link).");
+    // Step 19's review (answers.md, answers 45 and 47): a protected file whose new text could not be read for the judge,
+    // and the half of a case-only rename that was not itself refused.
+    expect(why(T.notReadForJudge("EACCES: permission denied"))).toBe("Not merged: p (protected, and it could not be read for the judge: EACCES: permission denied).");
+    expect(why(T.otherHalf("Foo.json"))).toBe("Not merged: p (left out with Foo.json, the other half of its rename).");
+  });
+
+  // Step 19's review (answers.md, answer 46): the judge's detail for a binary protected file of a merge, in place of its
+  // text.
+  it("says a binary file's size in place of its contents, for the judge", () => {
+    expect(T.binaryForJudge(1234)).toBe("A binary file of 1234 bytes; its contents are not shown.");
   });
 
   it("says a writer changed nothing (W68)", () => {
