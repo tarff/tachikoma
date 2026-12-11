@@ -6,7 +6,7 @@ import { LocalWorkspace } from "../../src/exec/local.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
-import { checkMerge, writeHostFile } from "../../src/sandbox/merge.js";
+import { backupsPlace, checkMerge, writeHostFile, writeMerge } from "../../src/sandbox/merge.js";
 import { fingerprintOf, readLog, sameFingerprint, startLog } from "../../src/sandbox/mergeLog.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { writerCopy } from "../../src/sandbox/writerCopy.js";
@@ -229,6 +229,36 @@ describe("checking a merge, with the executable bit", () => {
       },
     ]);
     expect(plan.conflicts).toEqual([]);
+  });
+});
+
+// Release 12b plan, step 16: an undo puts a replaced file back with its executable bit, from the "before" its row logged.
+describe("undoing a merge, with the executable bit", () => {
+  it.skipIf(!linux)(`puts back the executable bit of a file whose only change was the bit, and removes an added executable file ${ONLY}`, async () => {
+    const w = copyOf({ "run.sh": "echo hi\n", "z.txt": "z\n" });
+    chmodSync(path.join(w.target, "run.sh"), 0o755);
+    (w.copy.manifest.entries["run.sh"] as { exec: boolean }).exec = true;
+    // The writer cleared the bit, changed z.txt and added an executable file.
+    chmodSync(path.join(w.work, "run.sh"), 0o644);
+    writeFileSync(path.join(w.work, "z.txt"), "z, changed\n");
+    writeFileSync(path.join(w.work, "new.sh"), "echo new\n");
+    chmodSync(path.join(w.work, "new.sh"), 0o755);
+    const plan = await checkMerge(w.copy, { host: w.target }, unprotected);
+    expect(plan.write.map((f) => [f.path, f.source?.exec])).toEqual([
+      ["new.sh", true],
+      ["run.sh", false],
+      ["z.txt", false],
+    ]);
+    const fail = (at: StagedStep, rel: string) => {
+      if (at !== "announced" || rel !== "z.txt") return;
+      // Written so far: the added file executable, the replaced one without the bit.
+      expect([runs(path.join(w.target, "new.sh")), runs(path.join(w.target, "run.sh"))]).toEqual([true, false]);
+      throw new Error("the disk is full");
+    };
+    const backups = backupsPlace({ kind: "project", project: w.target }, "s1", "t2");
+    expect(await writeMerge(w.copy, { host: w.target }, w.target, plan, { backups, step: fail })).toMatchObject({ kind: "undone", changed: [] });
+    expect([runs(path.join(w.target, "run.sh")), readFileSync(path.join(w.target, "run.sh"), "utf8")]).toEqual([true, "echo hi\n"]);
+    expect(readdirSync(w.target).sort()).toEqual([".tachikoma", "run.sh", "z.txt"]);
   });
 });
 

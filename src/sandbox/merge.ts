@@ -3,14 +3,15 @@
 // attempt's log (mergeLog.ts) and flushed before the step it names. The file system's part, and the place found as
 // apply finds its own, is apply's stagedWrite; this gives it the rows and the fingerprints.
 import { constants, realpathSync } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, open, rename, rmdir, unlink } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
+import { errorText } from "../core/types.js";
 import { type Conflict, LEFT_OUT, MARKER_LABELS } from "../core/writerText.js";
-import type { Workspace } from "../exec/workspace.js";
+import type { Made, Staged, Workspace } from "../exec/workspace.js";
 import { fold } from "../safety/protected.js";
 import { type ApplyOptions, gitRun, hardLinked, MERGE_FILES, type Outcome, placeOf, type StagedStep, stagedWrite, threeWay } from "./apply.js";
 import { type Change, changes, NEVER_APPLIED } from "./changes.js";
-import { addRow, type Fingerprint, fingerprintOf, fromLook, sameFingerprint } from "./mergeLog.js";
+import { addRow, type FileStep, type Fingerprint, fingerprintOf, fromLook, nextAttempt, readLog, sameFingerprint, startLog } from "./mergeLog.js";
 import { hashFile, type Manifest, reserved } from "./snapshot.js";
 
 // One file a merge writes: its path from the target, with "/"; the target's fingerprint the check saw; and the exact
@@ -120,6 +121,8 @@ export async function checkMerge(
   const key = (rel: string) => rel.split("/").map((part) => fold(part, "box" in target ? "linux" : process.platform, true)).join("/");
   const deleting = new Map<string, string>();
   const run = gitRun(opts);
+  // What this check keeps in conflicts/, so what an earlier one left there is removed after (step 16).
+  const fresh = new Set<string>();
 
   // A file to write: `expected`, the target's fingerprint; `exec`, the target's bit, when known; `from`, a merged file.
   const plan = async (c: Extract<Change, { binary: boolean }>, expected: Fingerprint, exec: boolean | undefined, from?: string, pair?: string): Promise<Planned> => {
@@ -182,6 +185,7 @@ export async function checkMerge(
         const keep = at(kept, c.path);
         await mkdir(path.dirname(keep), { recursive: true });
         await rename(yours, keep);
+        fresh.add(keep);
         if (ran === "clean") write.push(await plan(c, got.fp, got.fp.exec, keep));
         else conflicts.push({ path: c.path, markers: keep });
       } finally {
@@ -192,9 +196,28 @@ export async function checkMerge(
     }
   }
 
+  await clearStale(kept, fresh);
   const byPath = (a: { path: string }, b: { path: string }) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   const stamp = JSON.stringify(write.map((f) => ({ path: f.path, how: f.how, expected: f.expected, sha256: f.source?.sha256, exec: f.source?.exec, part: f.part, pair: f.pair })));
   return { write, leftOut: leftOut.sort(byPath), conflicts: conflicts.sort(byPath), stamp };
+}
+
+// What an earlier check of the copy left in its conflicts/ folder and this one did not keep again, removed by name, so
+// W69 never points the lead at a stale file (release 12b plan, step 16; step 15's review): each entry as its folder
+// lists it, a folder once emptied, nothing followed. None there is nothing to do.
+async function clearStale(folder: string, fresh: Set<string>): Promise<void> {
+  const entries = await readdir(folder, { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return [];
+    throw err;
+  });
+  for (const d of entries) {
+    const p = path.join(folder, d.name);
+    if (d.isDirectory()) {
+      await clearStale(p, fresh);
+      // Only an empty one goes; one holding what this check kept stays.
+      await rmdir(p).catch(() => undefined);
+    } else if (!fresh.has(p)) await unlink(p);
+  }
 }
 
 // The fingerprint the copy found at `rel`, from its manifest: the bit only where this system has one, as the manifest
@@ -262,4 +285,333 @@ function inBox(ws: Workspace): Reads {
       return "mark" in now ? now : { mark: "deleted" };
     },
   };
+}
+
+// Release 12b plan, step 16 (the plan's A4): where a writer's merge keeps its backups, by what it writes into: the real
+// project, in its `.tachikoma/backups/<session>/<tN>/`; copy mode's session copy, `copies/<session>/backups/<tN>/` in the
+// data folder; a parent writer's copy, `writers/<session>/<parent>/backups/<tN>/` there. Each outside the target's
+// work/. A root folder and a path from it with "/", so the place is checked folder by folder from the root (placeOf).
+export type BackupsFor = { kind: "project"; project: string } | { kind: "session"; data: string } | { kind: "writer"; data: string; parent: string };
+export function backupsPlace(into: BackupsFor, session: string, id: string): { root: string; rel: string } {
+  if (into.kind === "project") return { root: into.project, rel: `.tachikoma/backups/${session}/${id}` };
+  if (into.kind === "session") return { root: into.data, rel: `copies/${session}/backups/${id}` };
+  return { root: into.data, rel: `writers/${session}/${into.parent}/backups/${id}` };
+}
+
+// How writing a merge ended. `refused`: nothing written and no log started (a plan holding a conflict, or a backups'
+// place refused, with why); `done`: every file written, the log's done row last; `undone`: a write failed (`error`) and
+// every step begun was undone, but for `changed`, files someone changed since, left as they are; `notUndone`: the undo
+// itself failed (`undoError`) and stopped there, `notPut` naming the files not put back, each with its backup when it has
+// one. `backups`: the attempt's backups folder.
+export type Written =
+  | { kind: "refused"; why: string }
+  | { kind: "done"; log: string; backups: string }
+  | { kind: "undone"; log: string; backups: string; error: string; changed: string[] }
+  | { kind: "notUndone"; log: string; backups: string; error: string; undoError: string; changed: string[]; notPut: { path: string; backup?: string }[] };
+
+// A test's hook, given each file's step (step 12's, StagedStep) and its path.
+type MergeStep = (at: StagedStep, rel: string) => void | Promise<void>;
+
+// Internal reasons, which W71 gives as its `<error>`.
+const HOLDS_CONFLICTS = "the merge holds a conflict, so none of it is written";
+const CHANGED = "changed in the folder since the merge was checked";
+const OTHER: Fingerprint = { kind: "other" };
+
+// Release 12b plan, step 16 (design, section 2, "Writing", "The log" and "Undoing"): a checked plan (checkMerge) written
+// in one go, as a new attempt (the plan's A20). A plan that holds a conflict is never written. The backups' place
+// (`backups`, from backupsPlace) is found and checked first, as apply finds its own (placeOf: no part of it a link, each
+// missing folder made one at a time and read again), and the merge stops with nothing written if it is refused; then the
+// log's first row, naming `folder` (the target's folder on the host, which recovery opens once no box runs over it) and
+// the attempt's backups folder, which is made next; then each file in the plan's order, deletes first: backed up before it
+// is touched, by the host, the bytes taken out through the box's workspace when a box runs over the target (A4); written
+// in step 12's logged steps on the host, or through step 13's split swap, with the merge's executable bit passed and the
+// check's fingerprint as what the target must still hold; the done row last. A write that fails is undone (undo).
+export async function writeMerge(
+  copy: { folder: string; manifest: Manifest },
+  target: Target,
+  folder: string,
+  plan: MergePlan,
+  opts: { backups: { root: string; rel: string }; step?: MergeStep },
+): Promise<Written> {
+  if (plan.conflicts.length > 0) return { kind: "refused", why: HOLDS_CONFLICTS };
+  const folds = copy.manifest.ignoresCase ?? false;
+  const root = realpathSync.native(opts.backups.root);
+  const attempt = await nextAttempt(copy.folder);
+  const rel = `${opts.backups.rel}/${attempt}`;
+  const place = await placeOf(root, rel, true, folds, true);
+  if ("why" in place) return { kind: "refused", why: place.why };
+  const backups = place.file!; // with `make`, every folder on the way is there
+  let log: string;
+  try {
+    log = await startLog(copy.folder, attempt, { target: folder, backups });
+  } catch (err) {
+    return { kind: "refused", why: errorText(err) };
+  }
+  const sides = "host" in target ? onHostSide(target.host, folds) : inBoxSide(target.box);
+  const step: MergeStep = async (at, file) => opts.step?.(at, file);
+  try {
+    // Never into one already there: a later try's backups are its own.
+    await mkdir(backups, { mode: 0o700 });
+    if (!(await lstat(backups)).isDirectory()) throw new Error(`${backups} is not a folder`);
+    for (const f of plan.write) {
+      let backup: string | undefined;
+      if (f.expected.kind === "file") {
+        const at = await placeOf(root, `${rel}/${f.path}`, true, folds, true);
+        if ("why" in at) throw new Error(at.why);
+        backup = at.file!;
+      }
+      await sides.write(log, f, backup, step);
+    }
+    await addRow(log, { row: "done" });
+    return { kind: "done", log, backups };
+  } catch (err) {
+    return undo(sides, log, backups, errorText(err));
+  }
+}
+
+// What writing a merge does in its target, on the host or through a box. `write`: one file, backed up first to `backup`
+// when it has one (a file the check saw there), its rows logged; `now`: what the target holds at a path, read as the
+// writers read it, a second name not counted; `undo`: a path given back a backup's bytes with its executable bit, or
+// removed (none), only while it still holds `was`, its undo rows logged first; `drop`: a staged file named by a row and
+// never moved in, removed; `unmake`: the folders the attempt made, each removed only while empty.
+interface Sides {
+  write(log: string, f: Planned, backup: string | undefined, step: MergeStep): Promise<void>;
+  now(rel: string): Promise<Fingerprint>;
+  undo(log: string, rel: string, was: Fingerprint, from?: { file: string; sha256: string; exec: boolean }): Promise<void>;
+  drop(staged: string): Promise<void>;
+  unmake(files: FileStep[]): Promise<void>;
+}
+
+// Undoing (design, section 2, "Undoing"): the steps begun, from the log, in reverse order, each file judged by what the
+// target holds now (never by its stage alone, which says "moved" only once a later row follows: step 11's review): the
+// merge's "after" means put back, a replaced or deleted file from its backup with its executable bit, under its own
+// spelling, an added file removed; the "before" means never written, and a staged file named by a row is removed;
+// anything else was changed by someone since, and is left alone and reported. Then the folders the attempt made, now
+// empty, are removed, and the log ends with its undone row. An undo that fails stops there and names the files not put
+// back with their backups, the log left without its undone row for recovery (step 17).
+async function undo(sides: Sides, log: string, backups: string, error: string): Promise<Written> {
+  const changed: string[] = [];
+  let files: FileStep[] = [];
+  try {
+    files = [...(await readLog(log)).files].reverse();
+  } catch (err) {
+    return { kind: "notUndone", log, backups, error, undoError: errorText(err), changed, notPut: [] };
+  }
+  const backupOf = (f: FileStep) => (f.before.kind === "file" ? path.join(backups, ...f.path.split("/")) : undefined);
+  for (const [i, f] of files.entries()) {
+    try {
+      const now = await sides.now(f.path);
+      if (f.after !== undefined && sameFingerprint(now, f.after)) {
+        const backup = backupOf(f);
+        const before = f.before;
+        await sides.undo(log, f.path, f.after, backup && before.kind === "file" ? { file: backup, sha256: before.sha256, exec: before.exec ?? false } : undefined);
+      } else if (sameFingerprint(now, f.before)) {
+        if (f.staged !== undefined) {
+          await addRow(log, { row: "undo", path: f.path });
+          await sides.drop(f.staged);
+        }
+      } else changed.push(f.path);
+    } catch (err) {
+      // This file, and those still to undo that may have been written.
+      const notPut = files.slice(i).filter((g) => g === f || g.after !== undefined);
+      return {
+        kind: "notUndone",
+        log,
+        backups,
+        error,
+        undoError: errorText(err),
+        changed,
+        notPut: notPut.map((g) => ({ path: g.path, ...(backupOf(g) !== undefined && { backup: backupOf(g) }) })),
+      };
+    }
+  }
+  try {
+    await sides.unmake(files);
+    await addRow(log, { row: "undone" });
+  } catch (err) {
+    return { kind: "notUndone", log, backups, error, undoError: errorText(err), changed, notPut: [] };
+  }
+  return { kind: "undone", log, backups, error, changed };
+}
+
+// A host folder, written in step 12's logged steps (writeHostFile, stagedWrite), each path found by apply's own finder.
+function onHostSide(folder: string, folds: boolean): Sides {
+  const root = realpathSync.native(folder);
+  const fail = (got: Outcome) => {
+    if (got.result !== "applied") throw new Error(got.why ?? got.result);
+  };
+  return {
+    write: async (log, f, backup, step) => {
+      if (backup !== undefined) {
+        const at = await placeOf(root, f.path, false, folds);
+        if ("why" in at) throw new Error(at.why);
+        if (at.blocked || !at.file || f.expected.kind !== "file") throw new Error(CHANGED);
+        await copyFile(at.file, backup, constants.COPYFILE_EXCL);
+        await flushed(backup);
+        if ((await hashFile(backup)) !== f.expected.sha256) throw new Error(CHANGED);
+      }
+      const source = f.source && { file: f.source.file, exec: f.source.exec };
+      fail(await writeHostFile(log, root, { path: f.path, expected: f.expected, ...(source && { source }) }, folds, (at) => step(at, f.path)));
+    },
+    now: async (rel) => {
+      const place = await placeOf(root, rel, false, folds);
+      // A second name changes nothing in what the path holds.
+      if ("why" in place) return place.why === hardLinked(rel) ? fingerprintOf(path.join(root, ...rel.split("/"))) : OTHER;
+      if (place.blocked) return OTHER;
+      return place.file ? fingerprintOf(place.file) : NONE;
+    },
+    undo: async (log, rel, was, from) => {
+      let read: Fingerprint = NONE;
+      const got = await stagedWrite(root, rel, from && { file: from.file, exec: from.exec }, folds, {
+        announce: () => addRow(log, { row: "undo", path: rel }),
+        name: (staged) => addRow(log, { row: "undo", path: rel, staged }),
+        readBack: async (staged) => {
+          read = staged === undefined ? NONE : await fingerprintOf(staged);
+        },
+        asChecked: async (at) => sameFingerprint(at === undefined ? NONE : await fingerprintOf(at), was),
+        // The backup's bytes, as the merge took them, and still the staged file read back.
+        asRead: async (staged) => read.kind === "file" && read.sha256 === from?.sha256 && sameFingerprint(await fingerprintOf(staged), read),
+      });
+      fail(got);
+    },
+    drop: async (staged) => {
+      // Found as any path is, so no link on the way is followed; only a plain file is removed.
+      const place = await placeOf(root, staged, false, folds);
+      if ("why" in place || !place.file) return;
+      if ((await lstat(place.file).catch(() => undefined))?.isFile()) await unlink(place.file);
+    },
+    unmake: async (files) => {
+      for (const f of files) {
+        if (f.missing === undefined) continue;
+        // From the file's own folder up to the topmost one the attempt found missing, each only while a real, empty folder.
+        const parts = f.path.split("/");
+        for (let i = parts.length - 1; i >= f.missing.split("/").length; i--) {
+          const place = await placeOf(root, parts.slice(0, i).join("/"), false, folds);
+          if ("why" in place) break;
+          if (!place.file) continue;
+          if (!(await lstat(place.file).catch(() => undefined))?.isDirectory()) break;
+          if (!(await rmdir(place.file).then(() => true, () => false))) break;
+        }
+      }
+    },
+  };
+}
+
+// A folder a box runs over, written only through that box's workspace (look, copyOut, swapIn, unstage), the host
+// writing only the backups, into its own place. Each file: a look, which must find what the check saw, a plain file
+// with one name or nothing; its backup copied out, checked to be that file; for an added file whose folder is missing, a
+// look for the topmost missing one, for its row; then step 13's split swap, its rows written at the points it gives. A
+// swap whose answer was lost is settled by looking again: with the logged "after" the move was made; with the "before"
+// it was not, and the staged file and the folders the swap made are removed, and the write has failed; a box that cannot
+// be reached to look fails the write, what is left being recovery's (step 17). An added file is given the writer's copy's
+// own permission bits, as this machine reads them, with the merge's executable bit set (answers.md, answer 32), as
+// Restore code gives a swap a file's own bits; a deleted file put back, the bits the box's look saw before the delete.
+function inBoxSide(ws: Workspace): Sides {
+  // As inBox has them: the box's path rules, or this system's where a test's stand-in runs here.
+  const p = path.posix.isAbsolute(ws.root) ? path.posix : path.win32;
+  const abs = (rel: string) => p.join(ws.root, ...rel.split("/"));
+  const relOf = (at: string) => p.relative(ws.root, at).split(p.sep).join("/");
+  // What only this process knows, for its own undo: the folders each file's swap made, and a backed-up file's bits.
+  const made = new Map<string, Made[]>();
+  const modes = new Map<string, number>();
+  const ownBits = async (file: string) => (await lstat(file)).mode & 0o777;
+  const expectOf = (seen: Awaited<ReturnType<Workspace["look"]>>) =>
+    seen.kind === "file"
+      ? { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256, exec: (seen.mode & 0o100) !== 0 } }
+      : seen.kind === "absent" && seen.folder !== undefined
+        ? { folder: seen.folder }
+        : {};
+  const skipped = (why: string) => new Error(`the box's swap skipped it (${why})`);
+  return {
+    write: async (log, f, backup, step) => {
+      const at = abs(f.path);
+      const seen = await ws.look(at);
+      if ((seen.kind !== "file" && seen.kind !== "absent") || (seen.kind === "file" && seen.names > 1) || !sameFingerprint(fromLook(seen), f.expected)) throw new Error(CHANGED);
+      if (backup !== undefined && seen.kind === "file") {
+        const got = await ws.copyOut(at, backup, { folder: seen.folder, file: seen.file });
+        if (got.kind !== "file" || got.sha256 !== seen.sha256) {
+          await unlink(backup).catch(() => undefined);
+          throw new Error(CHANGED);
+        }
+        modes.set(f.path, seen.mode);
+      }
+      let missing: string | undefined;
+      if (f.source && seen.kind === "absent" && seen.folder === undefined) {
+        const parts = f.path.split("/");
+        for (let i = 1; i < parts.length && missing === undefined; i++) {
+          const prefix = parts.slice(0, i).join("/");
+          if ((await ws.look(abs(prefix))).kind === "absent") missing = prefix;
+        }
+      }
+      await addRow(log, { row: "file", path: f.path, before: f.expected, ...(missing === undefined ? {} : { missing }) });
+      await step("announced", f.path);
+      const bytes = f.source && { from: f.source.file, sha256: f.source.sha256, mode: await ownBits(f.source.file), exec: f.source.exec };
+      let staged: string | undefined;
+      let swapMade: Made[] = [];
+      let read: Staged | undefined;
+      let after: Fingerprint = NONE;
+      const done = await ws.swapIn(at, bytes, expectOf(seen), {
+        named: async (name, folders) => {
+          staged = name;
+          swapMade = folders;
+          made.set(f.path, folders);
+          if (name === undefined) return;
+          await addRow(log, { row: "staged", path: f.path, staged: relOf(name) });
+          await step("named", f.path);
+        },
+        read: async (got) => {
+          read = got;
+          after = got ? { kind: "file", sha256: got.sha256, exec: (got.mode & 0o100) !== 0 } : NONE;
+          await addRow(log, { row: "after", path: f.path, after });
+          await step("read", f.path);
+        },
+      });
+      if (done.kind === "skipped") throw skipped(done.why);
+      if (done.kind === "unknown") {
+        const now = fromLook(await ws.look(at));
+        if (!sameFingerprint(now, after)) {
+          if (sameFingerprint(now, f.expected)) await ws.unstage({ ...(staged !== undefined && { staged }), ...(read && { file: read.file }), made: swapMade });
+          throw new Error(done.error);
+        }
+      }
+      await step("moved", f.path);
+    },
+    now: async (rel) => fromLook(await ws.look(abs(rel))),
+    undo: async (log, rel, was, from) => {
+      const at = abs(rel);
+      const seen = await ws.look(at);
+      if (!sameFingerprint(fromLook(seen), was)) throw new Error(CHANGED);
+      await addRow(log, { row: "undo", path: rel });
+      const bytes = from && { from: from.file, sha256: from.sha256, mode: modes.get(rel) ?? (await ownBits(from.file)), exec: from.exec };
+      const done = await ws.swapIn(at, bytes, expectOf(seen), {
+        named: async (name) => {
+          if (name !== undefined) await addRow(log, { row: "undo", path: rel, staged: relOf(name) });
+        },
+      });
+      if (done.kind === "skipped") throw skipped(done.why);
+      if (done.kind === "unknown") {
+        const now = fromLook(await ws.look(at));
+        if (!(from ? now.kind === "file" && now.sha256 === from.sha256 : now.kind === "none")) throw new Error(done.error);
+      }
+    },
+    drop: async (staged) => {
+      await ws.unstage({ staged: abs(staged), made: [] });
+    },
+    unmake: async (files) => {
+      for (const f of files) {
+        const folders = made.get(f.path);
+        if (folders?.length) await ws.unstage({ made: folders });
+      }
+    },
+  };
+}
+
+// A file just written, flushed to disk before the step it is kept for goes on.
+async function flushed(file: string): Promise<void> {
+  const out = await open(file, "r+");
+  try {
+    await out.sync();
+  } finally {
+    await out.close();
+  }
 }

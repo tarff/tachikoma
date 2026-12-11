@@ -1,13 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, type TestContext } from "vitest";
 import { LocalWorkspace } from "../../src/exec/local.js";
+import type { StagedStep } from "../../src/sandbox/apply.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { changes } from "../../src/sandbox/changes.js";
 import { docker, type DockerRun, dockerState } from "../../src/sandbox/docker.js";
 import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbox/executor.js";
 import { imageFor } from "../../src/sandbox/image.js";
+import { backupsPlace, checkMerge, writeMerge } from "../../src/sandbox/merge.js";
+import { CASE_REFUSED, ignoresCase, liveMounts, type Mount } from "../../src/sandbox/mounts.js";
 import { writerCopy } from "../../src/sandbox/writerCopy.js";
 import { tempDir, TREE } from "../helpers.js";
 import { cleanUp } from "./cleanUp.js";
@@ -16,8 +20,9 @@ const TEST_LABEL = { "tachikoma.test": "1" }; // the plan's rule for every conta
 
 // A box from the sandbox's own image (choice 73: never pulled, network off, labelled, removed), on a test folder holding
 // `tree`, or a skip with the reason on any Docker the box cannot use. At the end the links made in the box are removed
-// there, as the host may not read them as links, then the box, then the folder.
-async function realBox(ctx: TestContext, tree: Record<string, string>): Promise<{ box: DockerExecutor; folder: string }> {
+// there, as the host may not read them as links, then the box, then the folder. `mounts`: the box's, as a launch gives
+// them; a hidden one's folder is made first, as live mode makes `.tachikoma` (mounts.ts), since Docker would make it.
+async function realBox(ctx: TestContext, tree: Record<string, string>, mounts: Mount[] = []): Promise<{ box: DockerExecutor; folder: string }> {
   const state = await dockerState();
   if (state === "missing") ctx.skip("no docker program on PATH");
   if (state === "stopped") ctx.skip("Docker is not running");
@@ -32,10 +37,11 @@ async function realBox(ctx: TestContext, tree: Record<string, string>): Promise<
     await mkdir(path.dirname(path.join(folder, p)), { recursive: true });
     await writeFile(path.join(folder, p), text);
   }
+  for (const m of mounts) if ("hidden" in m) await mkdir(path.join(folder, ...path.posix.relative("/work", m.box).split("/")), { recursive: true });
   const opts = { image: info.tag, folder, limits: got.limits, user: boxUser(space), network: "off" } as const;
   const session = `test-${randomUUID()}`;
   const box = await cleanUp(session).launch(
-    (run) => DockerExecutor.start({ ...opts, mounts: [], session, labels: TEST_LABEL }, run),
+    (run) => DockerExecutor.start({ ...opts, mounts, session, labels: TEST_LABEL }, run),
     async (box) => {
       await box.exec("find /work -type l -delete", "/").catch(() => {});
       await box.stop();
@@ -227,7 +233,103 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     expect(await ws.swapIn(b, await copies.copy("echo bye\n", 0o644), await expectOf(ws, b), { named, read: swap })).toEqual({ kind: "skipped", why: "staged" });
     expect(await ws.readText(b)).toBe("echo hi\n");
   });
+
+  // Release 12b plan, step 16: a writer's merge written through a real box, each copy taken through it (step 9), and one
+  // merge undone after a failure part way.
+  it("writes a merge through the box, and undoes one that fails part way", async (ctx) => {
+    const { box, folder } = await realBox(ctx, { "a.txt": "a\n", "gone.txt": "bye\n", "z.txt": "z\n" });
+    const ws = new BoxWorkspace(box.id);
+    const merger = mergeThrough(ws, folder);
+    const first = await merger.copy("t2");
+    writeFileSync(path.join(first.work, "a.txt"), "a, changed\n");
+    mkdirSync(path.join(first.work, "new"));
+    writeFileSync(path.join(first.work, "new", "c.txt"), "c\n");
+    unlinkSync(path.join(first.work, "gone.txt"));
+    expect(await merger.merge(first, backupsPlace({ kind: "session", data: merger.data }, "s1", "t2"))).toMatchObject({ kind: "done" });
+    expect([await ws.readText("/work/a.txt"), await ws.readText("/work/new/c.txt"), (await ws.look("/work/gone.txt")).kind]).toEqual(["a, changed\n", "c\n", "absent"]);
+    // The added file has the writer's copy's own bits, as this machine reads them, with no executable bit (answers.md,
+    // answer 32); /work holds the bits on this PC (the step 13 tests above).
+    const own = (statSync(path.join(first.work, "new", "c.txt")).mode & 0o777 & ~0o111).toString(8);
+    expect((await box.exec("stat -c %a /work/new/c.txt", "/work")).stdout.trim()).toBe(own);
+    ctx.annotate(`the added file's bits in the box: ${own}`);
+    const second = await merger.copy("t3");
+    writeFileSync(path.join(second.work, "a.txt"), "a, again\n");
+    mkdirSync(path.join(second.work, "more"));
+    writeFileSync(path.join(second.work, "more", "d.txt"), "d\n");
+    writeFileSync(path.join(second.work, "z.txt"), "z, changed\n");
+    const fail = (at: StagedStep, rel: string) => {
+      if (at === "read" && rel === "z.txt") throw new Error("the disk is full");
+    };
+    expect(await merger.merge(second, backupsPlace({ kind: "session", data: merger.data }, "s1", "t3"), fail)).toMatchObject({ kind: "undone", changed: [] });
+    expect([await ws.readText("/work/a.txt"), (await ws.look("/work/more")).kind, await ws.readText("/work/z.txt")]).toEqual(["a, changed\n", "absent", "z\n"]);
+    expect((await box.exec("ls -A /work", "/work")).stdout.split("\n").filter(Boolean).sort()).toEqual(["a.txt", "new", "z.txt"]);
+  });
+
+  // The plan's A4, live mode's case: the host writes a merge's backups into the project's real .tachikoma, over which the
+  // box has an empty tmpfs, as live mode mounts it (mounts.ts). The box cannot see them there, nor rename, remove or
+  // replace the folder, and they outlast the box. Another spelling of the folder reaches it on a folder that ignores
+  // letter case, which live mode refuses (answers.md, answer 31).
+  it("keeps a merge's backups in the real .tachikoma out of the box's sight and reach, as live mode mounts it", async (ctx) => {
+    const { box, folder } = await realBox(ctx, { "a.txt": "a\n" }, [{ box: "/work/.tachikoma", hidden: true }]);
+    const ws = new BoxWorkspace(box.id);
+    const merger = mergeThrough(ws, folder);
+    const copy = await merger.copy("t2");
+    writeFileSync(path.join(copy.work, "a.txt"), "a, changed\n");
+    expect(await merger.merge(copy, backupsPlace({ kind: "project", project: folder }, "s1", "t2"))).toMatchObject({ kind: "done" });
+    const backup = path.join(folder, ".tachikoma", "backups", "s1", "t2", "1", "a.txt");
+    expect(readFileSync(backup, "utf8")).toBe("a\n");
+    const sh = (command: string) => box.exec(command, "/work");
+    expect(await sh("ls -A /work/.tachikoma")).toMatchObject({ code: 0, stdout: "" });
+    expect((await sh("mv /work/.tachikoma /work/moved")).code).not.toBe(0);
+    expect((await sh("rmdir /work/.tachikoma")).code).not.toBe(0);
+    expect((await sh("mkdir /work/other && mv -T /work/other /work/.tachikoma")).code).not.toBe(0);
+    if (ignoresCase(folder)) {
+      expect(liveMounts(folder, undefined, { submodules: false })).toEqual({ refused: CASE_REFUSED });
+      ctx.annotate("this folder ignores letter case, so live mode refuses it; another spelling of .tachikoma was not tried here");
+    } else expect((await sh("test -e /work/.TACHIKOMA")).code).not.toBe(0);
+    await box.stop();
+    expect(readFileSync(backup, "utf8")).toBe("a\n");
+  });
+
+  it("refuses a merge whose .tachikoma/backups is a link into the folder the box can see, writing nothing (skipped where links cannot be made)", async (ctx) => {
+    const { box, folder } = await realBox(ctx, { "a.txt": "a\n" }, [{ box: "/work/.tachikoma", hidden: true }]);
+    const ws = new BoxWorkspace(box.id);
+    const visible = path.join(folder, "visible");
+    mkdirSync(visible);
+    // A junction needs no special rights on Windows; elsewhere it is an ordinary symlink.
+    try {
+      symlinkSync(visible, path.join(folder, ".tachikoma", "backups"), "junction");
+    } catch (err) {
+      ctx.skip(`this PC cannot make a link: ${(err as Error).message}`);
+    }
+    expect(await box.exec("ls -A /work/visible", "/work")).toMatchObject({ code: 0 });
+    const merger = mergeThrough(ws, folder);
+    const copy = await merger.copy("t2");
+    writeFileSync(path.join(copy.work, "a.txt"), "a, changed\n");
+    expect(await merger.merge(copy, backupsPlace({ kind: "project", project: folder }, "s1", "t2"))).toMatchObject({ kind: "refused", why: expect.stringContaining("is a link") });
+    expect([readdirSync(visible), await ws.readText("/work/a.txt")]).toEqual([[], "a\n"]);
+    expect(readdirSync(copy.folder).filter((name) => name.startsWith("merge-"))).toEqual([]);
+  });
 });
+
+// Release 12b plan, step 16: writers' copies of the folder a real box runs over, taken through it into a data folder of
+// the test's own, and a copy's merge checked and written back through it.
+function mergeThrough(ws: BoxWorkspace, folder: string) {
+  const data = tempDir("tachi-boxws-data-");
+  return {
+    data,
+    copy: async (id: string) => {
+      const got = await writerCopy(folder, { session: "s1", id, description: "a merge through the box" }, data, { box: ws });
+      if ("refused" in got) throw new Error(got.refused);
+      return got;
+    },
+    merge: async (copy: { folder: string; manifest: Parameters<typeof checkMerge>[0]["manifest"] }, backups: { root: string; rel: string }, step?: (at: StagedStep, rel: string) => void) => {
+      const plan = await checkMerge(copy, { box: ws }, { protectedOf: () => undefined });
+      expect(plan.conflicts).toEqual([]);
+      return writeMerge(copy, { box: ws }, folder, plan, { backups, ...(step && { step }) });
+    },
+  };
+}
 
 // A folder in the box shown to hold the executable bit, as "tells an executable file from a plain one" finds one: /work
 // where the mounted host folder keeps the bits, else a folder of the container's own (release 12b plan, step 13).
