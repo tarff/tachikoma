@@ -40,6 +40,9 @@ const runs = (file: string) => (bits(file) & 0o100) !== 0;
 describe("writing one file into a host folder, with the executable bit", () => {
   it.skipIf(!linux)(`lands an added executable file executable under a umask that clears owner execute, its after row read back ${ONLY}`, async () => {
     const w = await world();
+    // The folder made first under the usual umask: one made under 0o177 could not be searched by its owner. Folders the
+    // write makes are covered in merge.test.ts.
+    mkdirSync(w.at("bin"));
     const file = { path: "bin/run.sh", expected: { kind: "none" as const }, source: { file: w.source("run.sh", "echo hi\n"), exec: true } };
     const was = process.umask(0o177);
     try {

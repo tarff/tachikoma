@@ -329,7 +329,8 @@ const STAGED_CHANGED = "its staged copy changed before it was moved into place";
 // One file of a writer's merge written into the host folder `target` (release 12b plan, step 12; design, section 2,
 // "Writing"): `source`'s bytes with the executable bit `exec`, or with no source a delete. In the design's order: the
 // file's row, written before anything is made; missing folders made; the staged file's name; the file staged beside its
-// place; its executable bit set outright, as a set mode is not filtered by the umask (one only made with a mode is); its
+// place; its executable bits set outright to the merge's value once it is made, as a set mode is not filtered by the
+// umask (one only made with a mode is), its other bits left as they landed; its
 // fingerprint read back, never predicted, and logged; the target looked at once more, which must still hold what the
 // check saw, and the staged file what was read back; only then the move. The place is found as apply finds its own
 // (placeOf), so nothing is written through a link in the target, and a file with other names is refused. Backups are
@@ -337,6 +338,8 @@ const STAGED_CHANGED = "its staged copy changed before it was moved into place";
 // row, for the merge's undo or recovery.
 export async function stagedWrite(target: string, rel: string, source: { file: string; exec: boolean } | undefined, folds: boolean, staging: Staging): Promise<Outcome> {
   const { step } = staging;
+  // As applyChange refuses them: placeOf reads only the folders on the way, so the file's own name is checked here too.
+  if (rel.split("/").some((part) => reserved(part, folds))) return { path: rel, result: "refused", why: NEVER_APPLIED };
   const root = realpathSync.native(target);
   const first = await placeOf(root, rel, false, folds);
   if ("why" in first) return { path: rel, result: "refused", why: first.why };

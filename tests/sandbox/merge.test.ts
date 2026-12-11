@@ -2,6 +2,7 @@ import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSyn
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { StagedStep } from "../../src/sandbox/apply.js";
+import { NEVER_APPLIED } from "../../src/sandbox/changes.js";
 import { writeHostFile } from "../../src/sandbox/merge.js";
 import { type Fingerprint, fingerprintOf, readLog, startLog } from "../../src/sandbox/mergeLog.js";
 import { tempDir } from "../helpers.js";
@@ -171,5 +172,22 @@ describe("writing one file into a host folder", () => {
     // Refused before anything was made, so no row was written either.
     expect((await readLog(w.log)).files).toEqual([]);
     expect(w.stagedIn("")).toEqual([]);
+  });
+
+  it("refuses a path that is or passes through .git or .tachikoma, in any spelling where case is ignored, before any row", async () => {
+    const w = await world();
+    const cases = [
+      { rel: ".git", folds: false },
+      { rel: ".tachikoma/settings.json", folds: false },
+      { rel: ".GIT", folds: true },
+      { rel: "sub/.Tachikoma/x.txt", folds: true },
+    ];
+    for (const { rel, folds } of cases) {
+      const file = { path: rel, expected: none, source: { file: w.source("x.txt", "new\n"), exec: false } };
+      expect(await writeHostFile(w.log, w.target, file, folds)).toEqual({ path: rel, result: "refused", why: NEVER_APPLIED });
+    }
+    // Nothing made, and no row written.
+    expect(readdirSync(w.target)).toEqual([]);
+    expect((await readLog(w.log)).files).toEqual([]);
   });
 });
