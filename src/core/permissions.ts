@@ -287,7 +287,9 @@ export class PermissionGate {
     gate.#parent = this.#parent ?? this;
     gate.#owner = owner;
     const above = this.#own;
+    // Without calls of its own, the parent's still reach the judge, with the parent's bus (step 4's review).
     if (own) gate.#own = above ? { calls: () => [...above.calls(), ...own.calls()], bus: own.bus } : own;
+    else if (above) gate.#own = above;
     gate.#copy = writes ? "writes" : this.#copy && "reads";
     return gate;
   }

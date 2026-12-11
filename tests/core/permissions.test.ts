@@ -993,6 +993,18 @@ describe("a nested gate and a writer's gate", () => {
     expect(seen[0]!.bus).toBe(childBus);
   });
 
+  // Step 4's review: a nested gate made without calls of its own still hands the judge its parent's, with the parent's bus.
+  it("hands the judge the parent's calls for a nested gate made without calls of its own", async () => {
+    const seen: { calls: unknown[]; bus?: Bus }[] = [];
+    const { gate } = gateIn("auto", true, async (_action, _signal, own) => (seen.push({ calls: own?.calls() ?? [], ...(own ? { bus: own.bus } : {}) }), { allow: true }));
+    const parentCalls = [{ name: "delegate", input: { task: "look", write: true } }];
+    const parentBus = new Bus();
+    const child = gate.for(ownerOf("t1"), ownOf(parentCalls, parentBus), true).for(ownerOf("t3"));
+    await child.require(run);
+    expect(seen).toEqual([{ calls: parentCalls, bus: parentBus }]);
+    expect(seen[0]!.bus).toBe(parentBus);
+  });
+
   it("gives the top gate's version, which a change of the mode or the rules raises, read the same through a nested gate", () => {
     const { gate } = gateIn("ask");
     const child = gate.for(ownerOf("t1"), undefined, true).for(ownerOf("t3"));
