@@ -40,6 +40,7 @@ import { NO_UV } from "../src/memory/memory.js";
 import { memoryPaths, roomName } from "../src/memory/paths.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
 import { NOT_BUILT, NOT_INSTALLED, NOT_RUNNING } from "../src/sandbox/image.js";
+import { inMergeLock } from "../src/sandbox/mergeLock.js";
 import { answerFor } from "../src/search/asked.js";
 import { envPython, type Ready } from "../src/search/install.js";
 import { ENCODER, indexFolder, lockFolder, searchPaths } from "../src/search/paths.js";
@@ -1824,6 +1825,25 @@ setInterval(() => {}, 1000);`,
     const { id, read } = savedOne(dir);
     expect(existsSync(path.join(dir, id, "checkpoints"))).toBe(false);
     expect(read.accepted).toEqual([{ n: 1, words: "write it", at: 1 }]);
+  });
+
+  // Release 12b plan, step 14 (answer 25): the launch gives the lead's session the merge lock of the project's folder,
+  // in its data folder, so the lead's write_file waits while another process holds it, here this test's own: the model
+  // is not asked again, and a.txt not written, until the lock is let go.
+  it("with -p, makes the lead's write_file wait while another process holds the project's merge lock", async () => {
+    const { proj, data } = place();
+    writeFileSync(path.join(proj, "a.txt"), "old");
+    const { url, asked } = await writesThenDone();
+    let letGo!: () => void;
+    const holding = inMergeLock(proj, () => new Promise<void>((resolve) => (letGo = resolve)), { data });
+    const run = tachiLater("--mode", "project", "-p", "write it", where(proj, data, url));
+    for (let i = 0; i < 300 && asked() < 1; i++) await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 1_000));
+    expect([asked(), readFileSync(path.join(proj, "a.txt"), "utf8")]).toEqual([1, "old"]);
+    letGo();
+    await holding;
+    expect(await run).toEqual({ code: 0, stdout: "done\n", stderr: "" });
+    expect([asked(), readFileSync(path.join(proj, "a.txt"), "utf8")]).toEqual([2, "new"]);
   });
 
   // Release 9 plan, step 12 (rev 3): the window launched for real on the stand-in terminal (windowLater) hands its lead

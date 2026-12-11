@@ -9,6 +9,7 @@ import { protectedPart } from "../safety/protected.js";
 import { type ApplyOptions, applyChange, CANNOT_MERGE, type Outcome, type ToReview, toReview } from "../sandbox/apply.js";
 import type { Change } from "../sandbox/changes.js";
 import { fileDiff } from "../sandbox/diff.js";
+import { inMergeLock } from "../sandbox/mergeLock.js";
 import { fileCount, type Manifest, removeCopy } from "../sandbox/snapshot.js";
 import { type Bindings, type Context, strokeOf } from "./bindings.js";
 import { type Line, screen } from "./describe.js";
@@ -227,8 +228,29 @@ export function Review({
   };
 
   // One change applied, its failure caught, so one file's error never stops the rest (main design: not all-or-nothing).
+  // Each inside the merge lock of the project's folder, in the data folder the copy is in (`copies/<session>/` there), so
+  // no merge writes there meanwhile, and let go after it, so a conflict's question is never asked holding it (release 12b
+  // plan, step 14; A6). The callers hold the copy's own lock first, never the other way round (A24). While another process
+  // holds it, the busy row says W78.
+  const data = path.dirname(path.dirname(folder));
   const applyOne = (c: Change, merge: boolean): Promise<Done> =>
-    applyChange(c, ctx, merge, options).catch((err): Done => ({ path: c.path, result: "failed", why: errorText(err) }));
+    inMergeLock(
+      manifest.root,
+      async () => {
+        if (s.doing !== APPLYING) {
+          s.doing = APPLYING;
+          again();
+        }
+        return applyChange(c, ctx, merge, options);
+      },
+      {
+        data,
+        say: (line) => {
+          s.doing = line;
+          again();
+        },
+      },
+    ).catch((err): Done => ({ path: c.path, result: "failed", why: errorText(err) }));
   // The kept changes, deletes first: on Windows and macOS a case-only rename in the box (Readme.md to README.md) lists as
   // an add and a delete, and added first, the add is a false conflict and the delete then removes the user's only copy
   // (Task 19's review, measured). A conflict asks whether to merge; a binary one or a delete cannot be merged, and is not

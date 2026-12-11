@@ -376,18 +376,25 @@ export const writeFileTool = defineTool(
   "Create or overwrite a text file. Paths are relative to the project root.",
   z.object({ path: z.string(), content: z.string() }),
   async ({ path: p, content }, ctx) => {
-    const { abs, outside, shown, real, linked, readOnly } = await ctx.workspace.resolve(p);
-    if (readOnly) throw await keptCopy(abs);
-    const part = protectedOf(ctx, real, linked);
-    await ctx.gate.require({ kind: "write", outside, summary: `write ${shown}`, detail: content, ...(part ? { protectedPart: part, path: shown } : {}) }, ctx.signal);
-    // Whether the file is new, for a hook's Write result (release 8b plan, choice 11), looked for only when a hook may be
-    // sent it, and through the workspace, as the box's files are never opened on the host (release 7 design).
-    const created = ctx.report && (await ctx.workspace.readText(abs).then(() => false, (err) => (err as NodeJS.ErrnoException).code === "ENOENT"));
-    ctx.signal?.throwIfAborted(); // a stop during the read, such as a hook's continue: false, writes nothing (Task 7's re-check)
-    await written(ctx, abs, content, outside);
-    ctx.touched?.(abs, outside);
-    ctx.report?.({ path: abs, created });
-    return `Wrote ${content.length} characters to ${p}`;
+    for (;;) {
+      const looked = await ctx.workspace.resolve(p);
+      const { abs, outside, shown, real, linked, readOnly } = looked;
+      if (readOnly) throw await keptCopy(abs);
+      const part = protectedOf(ctx, real, linked);
+      await ctx.gate.require({ kind: "write", outside, summary: `write ${shown}`, detail: content, ...(part ? { protectedPart: part, path: shown } : {}) }, ctx.signal);
+      const created = await lastPart(ctx, p, looked, part, async () => {
+        // Whether the file is new, for a hook's Write result (release 8b plan, choice 11), looked for only when a hook may
+        // be sent it, and through the workspace, as the box's files are never opened on the host (release 7 design).
+        const created = ctx.report && (await ctx.workspace.readText(abs).then(() => false, (err) => (err as NodeJS.ErrnoException).code === "ENOENT"));
+        ctx.signal?.throwIfAborted(); // a stop during the read, such as a hook's continue: false, writes nothing (Task 7's re-check)
+        await written(ctx, abs, content, outside);
+        return created;
+      });
+      if (created === AGAIN) continue;
+      ctx.touched?.(abs, outside);
+      ctx.report?.({ path: abs, created });
+      return `Wrote ${content.length} characters to ${p}`;
+    }
   },
 );
 
@@ -396,22 +403,52 @@ export const editFileTool = defineTool(
   "Replace one exact, unique piece of text in a file. Read the file first; old_text leaves out the line numbers read_file shows.",
   z.object({ path: z.string(), old_text: z.string().min(1), new_text: z.string() }),
   async ({ path: p, old_text, new_text }, ctx) => {
-    const { abs, outside, shown, real, linked, readOnly } = await ctx.workspace.resolve(p);
-    if (readOnly) throw await keptCopy(abs);
-    const part = protectedOf(ctx, real, linked);
-    const marked = (sign: string, s: string) => s.split("\n").map((l) => `${sign} ${l}`);
-    const detail = [...marked("-", old_text), ...(new_text ? marked("+", new_text) : [])].join("\n");
-    // Inside the project a read needs no approval, so an edit that cannot work fails before the user is
-    // asked. It is checked again after: the file may change while the question waits.
-    if (!outside) edited(await ctx.workspace.readText(abs), p, old_text, new_text);
-    await ctx.gate.require({ kind: "write", outside, summary: `edit ${shown}`, detail, ...(part ? { protectedPart: part, path: shown } : {}) }, ctx.signal);
-    const text = edited(await ctx.workspace.readText(abs), p, old_text, new_text);
-    ctx.signal?.throwIfAborted(); // as write_file's
-    await written(ctx, abs, text, outside);
-    ctx.touched?.(abs, outside);
-    return `Edited ${p}`;
+    for (;;) {
+      const looked = await ctx.workspace.resolve(p);
+      const { abs, outside, shown, real, linked, readOnly } = looked;
+      if (readOnly) throw await keptCopy(abs);
+      const part = protectedOf(ctx, real, linked);
+      const marked = (sign: string, s: string) => s.split("\n").map((l) => `${sign} ${l}`);
+      const detail = [...marked("-", old_text), ...(new_text ? marked("+", new_text) : [])].join("\n");
+      // Inside the project a read needs no approval, so an edit that cannot work fails before the user is
+      // asked. It is checked again after, inside the lock: the file may change while the question waits.
+      if (!outside) edited(await ctx.workspace.readText(abs), p, old_text, new_text);
+      await ctx.gate.require({ kind: "write", outside, summary: `edit ${shown}`, detail, ...(part ? { protectedPart: part, path: shown } : {}) }, ctx.signal);
+      const done = await lastPart(ctx, p, looked, part, async () => {
+        const text = edited(await ctx.workspace.readText(abs), p, old_text, new_text);
+        ctx.signal?.throwIfAborted(); // as write_file's
+        await written(ctx, abs, text, outside);
+      });
+      if (done === AGAIN) continue;
+      ctx.touched?.(abs, outside);
+      return `Edited ${p}`;
+    }
   },
 );
+
+// What a write's last part gives when, inside the lock, its path was found leading somewhere else or protected now: the
+// call goes through its approval again, with the lock let go.
+const AGAIN = Symbol("again");
+
+// A write's last part (release 12b plan, step 14; A6): inside the folder's merge lock when the context gives one, the
+// path looked up again first. If it now leads somewhere else (its real place, whether it is outside, or whether it is in
+// a place for reading only, differ), or is protected when the approval saw it was not, `fn` is not run and AGAIN is
+// given, so no question is ever asked while the lock is held. Without a lock, `fn` runs at once, as before.
+async function lastPart<T>(
+  ctx: ToolContext,
+  p: string,
+  looked: { real?: string; outside: boolean; readOnly?: boolean },
+  part: string | undefined,
+  fn: () => Promise<T>,
+): Promise<T | typeof AGAIN> {
+  if (!ctx.locked) return fn();
+  return ctx.locked(async () => {
+    const now = await ctx.workspace.resolve(p);
+    const moved = now.real !== looked.real || now.outside !== looked.outside || (now.readOnly ?? false) !== (looked.readOnly ?? false);
+    if (moved || (part === undefined && protectedOf(ctx, now.real, now.linked) !== undefined)) return AGAIN;
+    return fn();
+  }, ctx.signal);
+}
 
 // The write, between the lead's file copies' two calls when the session takes copies (release 9 plan, step 12): the
 // first may refuse it (Q20 (a)); taking the copy can take long enough for a stop to come, so the stop is checked again

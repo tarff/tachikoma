@@ -95,6 +95,7 @@ import { boxCheck, dropIfNothing, reviewCommand } from "./sandbox/copies.js";
 import { docker } from "./sandbox/docker.js";
 import { sandboxCommand } from "./sandbox/image.js";
 import { ignoresCase } from "./sandbox/mounts.js";
+import { inMergeLock } from "./sandbox/mergeLock.js";
 import { copyLock } from "./sandbox/snapshot.js";
 import { answerFor, saveAnswer } from "./search/asked.js";
 import { findCard, isInstalled } from "./search/install.js";
@@ -1090,7 +1091,12 @@ const { session, pictures } = leadSession({
     instructionsAt,
     mode === "never" ? "all" : asked,
   ),
-  ctx: { root: where.root, executor, workspace, gate },
+  // The lead's folder on the host, whose merge lock its file tools' last part and Restore code hold (release 12b plan,
+  // step 14; answer 25): the project with the sandbox off or live, the copy's work/ in copy mode.
+  ctx: {
+    root: where.root, executor, workspace, gate,
+    locked: (fn, signal) => inMergeLock(box?.copy ? path.join(box.copy.folder, "work") : root, fn, { data, ...(signal && { signal }) }),
+  },
   bus,
   skills: skill, // the skill tool's list, taken for each request (release 10 plan, step 12)
   ...(superpowers && { superpowers }), // the using-superpowers text (step 20)

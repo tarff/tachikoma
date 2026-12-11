@@ -4,7 +4,7 @@ import { symlink } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { Checkpoints } from "../../src/core/checkpoints.js";
-import { clearLeftovers, IN_FLIGHT, INDEX, type RestoreHooks, restoreCode } from "../../src/core/restore.js";
+import { begin, check, clearLeftovers, IN_FLIGHT, INDEX, putBack, type RestoreHooks, restoreCode } from "../../src/core/restore.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { RESTORES } from "../../src/core/sessions.js";
 import type { Prompt } from "../../src/core/transcript.js";
@@ -13,6 +13,7 @@ import type { Workspace } from "../../src/exec/workspace.js";
 import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState } from "../../src/sandbox/executor.js";
+import { inMergeLock } from "../../src/sandbox/mergeLock.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // Release 9 plan, step 13: Restore code, over real files in the test's own folder, the store of copies made as the
@@ -708,5 +709,58 @@ describe("Restore code's record of a put-back in flight", () => {
     await write(s, 1, "a.txt", "a1");
     const r = done((await restore(s, 1)).got);
     expect(rows(path.join(r.folder, IN_FLIGHT)).map((x) => x.t)).toEqual(["start", "wrote", "end"]);
+  });
+});
+
+// Release 12b plan, step 14 (A6): Restore code puts files back inside the merge lock of the folder it writes, given as
+// `locked`, both through restoreCode and through putBack called directly, as the rewind calls it (session.ts). The check
+// and the question come first, outside the lock.
+describe("Restore code inside the folder's merge lock", () => {
+  const tick = () => new Promise((r) => setTimeout(r, 50));
+  // The project's lock, in a data folder of the test's own, held until `open` is called.
+  function locking(s: Setup) {
+    const data = tempDir("tachi-restore-data-");
+    const locked = <T,>(fn: () => Promise<T>) => inMergeLock(s.root, fn, { data });
+    let open!: () => void;
+    const holding = locked(() => new Promise<void>((resolve) => (open = resolve)));
+    return { locked, holding, open: () => open() };
+  }
+
+  it("waits for the lock before putting files back through restoreCode, after asking", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    put(s, "a.txt", "by hand");
+    const l = locking(s);
+    await tick();
+    const asked: string[][] = [];
+    const restoring = restoreCode({
+      store: s.store, workspace: s.ws, folder: s.folder, read: { accepted: typed(1), incomplete: [] }, n: 1,
+      ask: async (names) => (asked.push(names), true), locked: l.locked,
+    });
+    await tick();
+    expect(asked).toEqual([[s.at("a.txt")]]);
+    expect(text(s, "a.txt")).toBe("by hand");
+    l.open();
+    await l.holding;
+    expect(done(await restoring)).toMatchObject({ put: 1 });
+    expect(text(s, "a.txt")).toBe("a0");
+  });
+
+  it("waits the same way through putBack called directly, as the rewind calls it", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    const checked = await check(s.store, s.ws, s.folder, { accepted: typed(1), incomplete: [] }, 1);
+    if (!("files" in checked)) throw new Error(`expected a check, got ${JSON.stringify(checked)}`);
+    const l = locking(s);
+    await tick();
+    const restoring = putBack(s.store, s.ws, s.folder, checked, begin(s.folder), {}, undefined, l.locked);
+    await tick();
+    expect(text(s, "a.txt")).toBe("a1");
+    l.open();
+    await l.holding;
+    expect(await restoring).toMatchObject({ put: 1 });
+    expect(text(s, "a.txt")).toBe("a0");
   });
 });

@@ -1026,7 +1026,8 @@ export class Session {
           return { kind: "unsaved" };
         }
       }
-      const restored = await putBack(store, workspace, folder, checked, begun, hooks, signal);
+      // Inside the merge lock the tools are given, as Restore code's own (release 12b plan, step 14).
+      const restored = await putBack(store, workspace, folder, checked, begun, hooks, signal, this.opts.ctx.locked);
       // Every file not known to be put back, those whose put-back lost its answer too (step 15's review, the user's
       // choice).
       const unknown = (restored.unknown ?? []).map((f) => f.path);
@@ -1059,7 +1060,9 @@ export class Session {
       const read = readTranscript(t.file, t.pictures);
       if ("problem" in read) return { kind: "unread", problem: read.problem };
       const folder = path.dirname(pathsOf(t.file).pictures);
-      return await putCodeBack({ store, workspace: this.opts.ctx.workspace, folder, read, n, ask, ...(signal && { signal }) });
+      // Its files put back inside the merge lock the tools are given (release 12b plan, step 14).
+      const { workspace, locked } = this.opts.ctx;
+      return await putCodeBack({ store, workspace, folder, read, n, ask, ...(signal && { signal }), ...(locked && { locked }) });
     } finally {
       this.#running = false;
     }

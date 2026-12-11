@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -16,11 +16,13 @@ import path from "node:path";
 import chalk from "chalk";
 import { render } from "ink-testing-library";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
+import { tryLock } from "../../src/auth/lock.js";
 import type { Protection } from "../../src/core/permissions.js";
 import { onPath } from "../../src/exec/env.js";
 import { readKeybindings } from "../../src/keybindings.js";
 import { type ApplyOptions, applyChange } from "../../src/sandbox/apply.js";
 import { changes } from "../../src/sandbox/changes.js";
+import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { Bindings, DEFAULTS, tableOf } from "../../src/tui/bindings.js";
 import { diffOf, Review, type ReviewEnd } from "../../src/tui/Review.js";
@@ -725,5 +727,83 @@ describe("Review's colours", SLOW, () => {
     const { list, diff } = await drawn(theme);
     expect(list).toContain(`${fg(light.muted!)}1 change in paths git ignores`);
     for (const [colour, text] of [[light.muted, "changed a.txt"], [light.error, "-two"], [light.success, "+TWO"]] as const) expect(diff).toContain(`${fg(colour!)}${text}`);
+  });
+});
+
+// Release 12b plan, step 14 (A6): each apply runs inside the merge lock of the project's folder, in the data folder the
+// copy is in, so it never writes while a merge into that folder does; the lock is let go between applies, so a conflict's
+// question is never asked while it is held. The callers hold the copy's own lock first (copies.ts, queue.ts).
+describe("Review's apply inside the project's merge lock", SLOW, () => {
+  const file = (w: World) => mergeLockFile(w.root, w.data);
+  // Whether the project's lock is free now: taken and let go at once if so.
+  const free = (w: World) => {
+    const release = tryLock(file(w));
+    release?.();
+    return release !== null;
+  };
+
+  it("waits while another holder has the lock, and applies once it is let go", async () => {
+    const w = world({ "a.txt": "a\n" });
+    w.box("a.txt", "a box\n");
+    let letGo!: () => void;
+    const holding = inMergeLock(w.root, () => new Promise<void>((resolve) => (letGo = resolve)), { data: w.data });
+    const { app } = open(w);
+    await until(app, TOP);
+    await press(app, "a");
+    await tick();
+    expect(w.read("a.txt")).toBe("a\n");
+    letGo();
+    await holding;
+    await until(app, "Up/Down scroll · any other key closes");
+    expect(rowsOf(app)[0]).toBe("1 applied, 0 skipped");
+    expect(w.read("a.txt")).toBe("a box\n");
+  });
+
+  it("holds the lock for each apply and lets it go while a conflict's question is open", async () => {
+    const w = world({ "a.txt": "a\n", "b.txt": "b\n" });
+    w.box("a.txt", "a box\n");
+    w.box("b.txt", "b box\n");
+    w.user("a.txt", "a user\n");
+    const held: boolean[] = [];
+    mkdirSync(path.dirname(file(w)), { recursive: true });
+    const { app } = open(w, { step: (at) => void (at === "checked" && held.push(!free(w))) });
+    await until(app, TOP);
+    await press(app, "a");
+    await until(app, "a.txt changed in your folder since the copy was made. m to merge, s to skip");
+    expect(free(w)).toBe(true);
+    await press(app, "s");
+    await until(app, "Up/Down scroll · any other key closes");
+    expect(held).toEqual([true]); // b.txt's apply: a.txt's stopped at its conflict before the step
+    expect([w.read("a.txt"), w.read("b.txt")]).toEqual(["a user\n", "b box\n"]);
+  });
+
+  it("says W78 while a second process holds the lock, and applies once it lets go", async () => {
+    const w = world({ "a.txt": "a\n" });
+    w.box("a.txt", "a box\n");
+    mkdirSync(path.dirname(file(w)), { recursive: true });
+    // The second process takes the lock file as lock.ts does, its pid linked in, says "held", and lets it go when told.
+    const script = [
+      "const fs = require('node:fs');",
+      "const file = process.argv[1];",
+      "const mine = `${file}.${process.pid}`;",
+      "fs.writeFileSync(mine, String(process.pid));",
+      "fs.linkSync(mine, file);",
+      "fs.unlinkSync(mine);",
+      "process.stdout.write('held\\n');",
+      "process.stdin.once('data', () => { fs.unlinkSync(file); process.exit(0); });",
+    ].join("\n");
+    const child = spawn(process.execPath, ["-e", script, file(w)], { stdio: ["pipe", "pipe", "inherit"] });
+    onTestFinished(() => void child.kill());
+    await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
+    const { app } = open(w);
+    await until(app, TOP);
+    await press(app, "a");
+    await untilSaid(app, `A merge into ${w.root} is under way; waiting for it to end...`);
+    expect(w.read("a.txt")).toBe("a\n");
+    const gone = new Promise((resolve) => child.on("exit", resolve));
+    child.stdin.write("go\n");
+    await gone;
+    await until(app, "Up/Down scroll · any other key closes");
+    expect(w.read("a.txt")).toBe("a box\n");
   });
 });

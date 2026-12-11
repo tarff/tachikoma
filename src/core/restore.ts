@@ -16,6 +16,7 @@ import { closeSync, type Dirent, fstatSync, mkdirSync, openSync, readdirSync, re
 import path from "node:path";
 import type { Looked, Seen, Skipped } from "../exec/local.js";
 import type { Flight, Left, Made, Workspace } from "../exec/workspace.js";
+import type { ToolContext } from "../tools/tool.js";
 import type { Checkpoints, Last, PutBack, Refusal } from "./checkpoints.js";
 import { REWIND_WORDS } from "./rewindWords.js";
 import { RESTORES } from "./sessions.js";
@@ -29,6 +30,8 @@ export const INDEX = "files.jsonl";
 export const IN_FLIGHT = "in-flight.jsonl";
 
 const R = REWIND_WORDS.reasons;
+// The merge lock of the folder files are put back in (release 12b plan, step 14): the file tools' own call.
+type Locked = NonNullable<ToolContext["locked"]>;
 
 // A file not put back, with section 3's reason; `at`, for a link, the link's place, which the line names: a link on the
 // way and a link at the file both say "it is a link" (step 9's review, the user's choice).
@@ -80,7 +83,8 @@ export type Outcome = { kind: "refused"; refusal: Refusal } | { kind: "boxStoppe
 
 // The whole of Restore code to before prompt `n` (plan, step 13): the store's refusal, if any, and nothing done; the
 // check, and its question when a file is not as the lead left it, a no changing nothing; then the restore's folder and
-// the files. `signal` is the user's stop (Esc; step 13's review, the user's choice).
+// the files. `signal` is the user's stop (Esc; step 13's review, the user's choice). `locked`: the merge lock of the
+// folder the files are put back in, which putBack holds (release 12b plan, step 14).
 export async function restoreCode(o: {
   store: Checkpoints;
   workspace: Workspace;
@@ -90,6 +94,7 @@ export async function restoreCode(o: {
   ask: (names: [string, ...string[]]) => Promise<boolean>;
   hooks?: RestoreHooks;
   signal?: AbortSignal;
+  locked?: Locked;
 }): Promise<Outcome> {
   const checked = await check(o.store, o.workspace, o.folder, o.read, o.n);
   if ("refused" in checked) return { kind: "refused", refusal: checked.refused };
@@ -99,7 +104,7 @@ export async function restoreCode(o: {
   // Looked at again after the yes, as the box can stop while the question is open (step 14's review, the user's
   // choice).
   if (liveBoxStopped(o.store, o.workspace)) return { kind: "boxStopped" };
-  return { kind: "done", ...(await putBack(o.store, o.workspace, o.folder, checked, begin(o.folder), o.hooks, o.signal)) };
+  return { kind: "done", ...(await putBack(o.store, o.workspace, o.folder, checked, begin(o.folder), o.hooks, o.signal, o.locked)) };
 }
 
 // Whether live mode's box is known to have stopped (release 9 plan, step 14, the user's choice); copy mode's never
@@ -170,7 +175,9 @@ export function begin(folder: string): Begun {
 // against it. A state that cannot be recorded leaves the
 // lead's: the next restore then asks about those files, which is the safe side. A stop is looked for before each
 // file, and passed to the workspace's jobs, the box's taking it (step 10): a file is put back whole, or left whole, and
-// a box swap the stop cuts off removes its new file, or leaves its record for the next clean-up.
+// a box swap the stop cuts off removes its new file, or leaves its record for the next clean-up. All of it inside
+// `locked`, the merge lock of the folder written, when given (release 12b plan, step 14; A6), so no merge or file tool
+// writes there meanwhile; its wait is not ended by the stop, which then leaves every file untouched once the lock is held.
 export async function putBack(
   store: Checkpoints,
   workspace: Workspace,
@@ -179,7 +186,9 @@ export async function putBack(
   begun: Begun,
   hooks: RestoreHooks = {},
   signal?: AbortSignal,
+  locked?: Locked,
 ): Promise<Restored> {
+  if (locked) return locked(() => putBack(store, workspace, folder, checked, begun, hooks, signal));
   await clearLeftovers(folder, store.place, workspace, signal);
   const notPut = [...checked.notPut];
   const now: { path: string; sha256: string | null }[] = [];

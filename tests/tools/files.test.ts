@@ -1,16 +1,18 @@
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, realpathSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { tryLock } from "../../src/auth/lock.js";
 import { type Mode, PermissionGate } from "../../src/core/permissions.js";
 import { inKeptCopy } from "../../src/core/writerText.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import type { Changing, ToolContext } from "../../src/tools/tool.js";
 import { editFileTool, programEnvironment, readFileTool, inData, inSettings, type Place, resolveIn, sameIgnoringCase, writeFileTool } from "../../src/tools/files.js";
 import { fakeWorkspace, shortName, tempContext, tempDir } from "../helpers.js";
@@ -1105,5 +1107,158 @@ describe("the file tools' word that files may have changed", () => {
     await writeFileTool.run({ path: "b.txt", content: "new" }, live);
     await editFileTool.run({ path: "a.txt", old_text: "one", new_text: "two" }, live);
     expect([heard.n, await readFile(path.join(ctx.root, "b.txt"), "utf8")]).toEqual([2, "new"]);
+  });
+});
+
+// Release 12b plan, step 14 (A6): write_file and edit_file do their last part inside the folder's merge lock, given by
+// the session as the context's `locked`: the path looked up again, an edit's old text read, the Restore copy taken and
+// the write. The approval stays before it; a path that leads somewhere else, or is protected, once the lock is held is
+// asked about again with the lock let go.
+describe("one writer into a folder at a time", () => {
+  const tick = () => new Promise((r) => setTimeout(r, 50));
+  // A promise and the call that settles it, for holding a lock until the test lets it go.
+  const gate = () => {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    return { open, opened };
+  };
+  // A project of the test's own, by its real name, in `mode`, the questions answered by `answer` and each kept with
+  // whether the lock was free while it was asked; and its `locked`, the merge lock of the project's folder in a data
+  // folder of the test's own.
+  function project(mode: Mode, answer: (summary: string) => boolean | Promise<boolean> = () => true) {
+    const root = realpathSync.native(tempDir("tachi-mlock-"));
+    const data = realpathSync.native(tempDir("tachi-mlock-data-"));
+    mkdirSync(path.dirname(mergeLockFile(root, data))); // for the questions' look at the lock, before any holder made it
+    const asked: { summary: string; free: boolean }[] = [];
+    const gate = new PermissionGate(mode, async (summary) => {
+      const release = tryLock(mergeLockFile(root, data));
+      release?.();
+      asked.push({ summary, free: release !== null });
+      return answer(summary);
+    });
+    const locked = <T,>(fn: () => Promise<T>, signal?: AbortSignal) => inMergeLock(root, fn, { data, ...(signal && { signal }) });
+    const ctx: ToolContext = { root, executor: new LocalExecutor(), workspace: new LocalWorkspace(root), gate, locked };
+    const hold = (during: Promise<void>, then?: () => void) => inMergeLock(root, async () => {
+      await during;
+      then?.();
+    }, { data });
+    return { root, data, ctx, asked, hold, at: (p: string) => path.join(root, p) };
+  }
+
+  it("holds a write_file that arrives while the lock is held until it is let go, and never one into another folder", async () => {
+    const p = project("never");
+    const other = project("never");
+    const held = gate();
+    const holding = p.hold(held.opened);
+    await tick();
+    const writing = writeFileTool.run({ path: "a.txt", content: "new" }, p.ctx);
+    await tick();
+    expect(existsSync(p.at("a.txt"))).toBe(false);
+    expect(await writeFileTool.run({ path: "b.txt", content: "elsewhere" }, other.ctx)).toBe("Wrote 9 characters to b.txt");
+    held.open();
+    await holding;
+    expect(await writing).toBe("Wrote 3 characters to a.txt");
+    expect(await readFile(p.at("a.txt"), "utf8")).toBe("new");
+  });
+
+  it.each(["the write first", "the holder first"] as const)("makes a holder wait for a write_file's whole last part, %s", async (first) => {
+    const p = project("never");
+    const order: string[] = [];
+    const inside = gate();
+    const go = gate();
+    // The Restore copy is taken inside the lock: held there, so the write is in its last part.
+    p.ctx.changing = async () => {
+      order.push("copy taken");
+      inside.open();
+      await go.opened;
+      return { ended: () => void order.push("written") };
+    };
+    const held = gate();
+    let holding: Promise<void> | undefined;
+    if (first === "the holder first") holding = p.hold(held.opened, () => order.push("holder"));
+    await tick();
+    const writing = writeFileTool.run({ path: "a.txt", content: "new" }, p.ctx);
+    if (holding) {
+      await tick();
+      expect(order).toEqual([]); // the write waits for the holder
+      held.open();
+    }
+    await inside.opened;
+    const after = p.hold(Promise.resolve(), () => order.push("holder after"));
+    await tick();
+    expect(order).toEqual([...(holding ? ["holder"] : []), "copy taken"]);
+    go.open();
+    await Promise.all([writing, after, holding]);
+    expect(order).toEqual([...(holding ? ["holder"] : []), "copy taken", "written", "holder after"]);
+  });
+
+  it.each([
+    ["applies to the new text when its old text is still there", "alpha gamma\n", "beta gamma\n"],
+    ["fails without writing when its old text is gone", "delta\n", undefined],
+  ] as const)("reads an edit approved before another holder rewrote the file inside the lock: %s", async (_name, rewritten, after) => {
+    let holding: Promise<void> | undefined;
+    const p = project("ask", () => {
+      // The yes is given while another holder takes the lock and rewrites the file.
+      const held = gate();
+      holding = p.hold(held.opened, () => writeFileSync(p.at("a.txt"), rewritten));
+      setTimeout(held.open, 50);
+      return true;
+    });
+    writeFileSync(p.at("a.txt"), "alpha\n");
+    const editing = editFileTool.run({ path: "a.txt", old_text: "alpha", new_text: "beta" }, p.ctx);
+    if (after === undefined) await expect(editing).rejects.toThrow("old_text was not found in a.txt");
+    else expect(await editing).toBe("Edited a.txt");
+    await holding;
+    expect(await readFile(p.at("a.txt"), "utf8")).toBe(after ?? rewritten);
+    expect(p.asked).toEqual([{ summary: `edit ${p.at("a.txt")}`, free: true }]);
+  });
+
+  it("asks again, with the lock let go, about a path that became protected while the call waited", async () => {
+    const p = project("project", () => false);
+    writeFileSync(p.at("notes.txt"), "old");
+    const held = gate();
+    const holding = p.hold(held.opened);
+    await tick();
+    const writing = writeFileTool.run({ path: "notes.txt", content: "new" }, p.ctx);
+    await tick();
+    expect(p.asked).toEqual([]); // one name, so project mode did not ask
+    linkSync(p.at("notes.txt"), p.at("another.txt")); // now a file with another name, which is protected
+    held.open();
+    await holding;
+    await expect(writing).rejects.toThrow(`The user declined: write ${p.at("notes.txt")}`);
+    expect(p.asked).toEqual([{ summary: `write ${p.at("notes.txt")}`, free: true }]);
+    expect(await readFile(p.at("notes.txt"), "utf8")).toBe("old");
+  });
+
+  it("asks again, with the lock let go, about a path that leads somewhere else once the call holds the lock", async () => {
+    const p = project("ask");
+    mkdirSync(p.at("sub"));
+    mkdirSync(p.at("elsewhere"));
+    let holding: Promise<void> | undefined;
+    let first = true;
+    p.ctx.gate = new PermissionGate("ask", async (summary) => {
+      const release = tryLock(mergeLockFile(p.root, p.data));
+      release?.();
+      p.asked.push({ summary, free: release !== null });
+      if (first) {
+        // After the first yes, sub/ is swapped for a link to elsewhere/ while another holder has the lock.
+        first = false;
+        const held = gate();
+        holding = p.hold(held.opened, () => {
+          rmdirSync(p.at("sub"));
+          symlinkSync(p.at("elsewhere"), p.at("sub"), "junction");
+        });
+        setTimeout(held.open, 50);
+      }
+      return true;
+    });
+    const typed = path.join(p.root, "sub", "x.txt");
+    expect(await writeFileTool.run({ path: "sub/x.txt", content: "new" }, p.ctx)).toBe("Wrote 3 characters to sub/x.txt");
+    await holding;
+    expect(p.asked).toEqual([
+      { summary: `write ${typed}`, free: true },
+      { summary: `write ${typed} (really ${p.at("elsewhere/x.txt")})`, free: true },
+    ]);
+    expect(await readFile(p.at("elsewhere/x.txt"), "utf8")).toBe("new");
   });
 });
