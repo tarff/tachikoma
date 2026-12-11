@@ -1,13 +1,42 @@
-import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { copyWhy, diskWhy, writerNotStarted } from "../../src/core/writerText.js";
-import { removeCopy, snapshot } from "../../src/sandbox/snapshot.js";
+import { LocalWorkspace } from "../../src/exec/local.js";
+import type { TreeEntry } from "../../src/exec/workspace.js";
+import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
+import { changes } from "../../src/sandbox/changes.js";
+import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { type Manifest, removeCopy, snapshot } from "../../src/sandbox/snapshot.js";
 import { heldCopies, keep, keptCopies, removeWriter, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
 import { tempDir, TREE } from "../helpers.js";
 
 // Release 12b plan, step 7: a writer's copy folder, taken on the host, in Tachikoma's data folder at
 // writers/<session>/<tN>/.
+
+// Release 12b plan, step 9: every path this process hands node:fs while `spy.state.on`, for the test that a copy taken
+// through a box opens nothing in the source folder on the host. Each call is the real one.
+const spy = vi.hoisted(() => {
+  const state = { on: false, paths: [] as string[] };
+  const wrap = (fn: (...a: unknown[]) => unknown) => {
+    const watched = function (this: unknown, ...args: unknown[]) {
+      if (state.on) for (const a of args.slice(0, 2)) if (typeof a === "string") state.paths.push(a);
+      return fn.apply(this, args);
+    };
+    // Its own functions too, realpathSync.native among them.
+    for (const [name, own] of Object.entries(fn)) (watched as unknown as Record<string, unknown>)[name] = typeof own === "function" ? wrap(own as (...a: unknown[]) => unknown) : own;
+    return watched;
+  };
+  const watch = (mod: Record<string, unknown>) => {
+    const out: Record<string, unknown> = { ...mod };
+    for (const [name, fn] of Object.entries(mod)) if (typeof fn === "function" && /^[a-z]/.test(name)) out[name] = wrap(fn as (...a: unknown[]) => unknown);
+    return out;
+  };
+  return { state, watch };
+});
+vi.mock("node:fs", async (original) => spy.watch(await original()));
+vi.mock("node:fs/promises", async (original) => spy.watch(await original()));
 
 // A test's own folder, holding a project with `tree` in it, a data folder and a folder outside the project for links
 // to reach. Plenty of free space unless a test says otherwise.
@@ -203,5 +232,219 @@ describe("writerCopy", () => {
   it("has its lock beside the writer folder, not in it", async () => {
     const w = world();
     expect(writerLock(w.writer("t2"))).toBe(`${w.writer("t2")}.lock`);
+  });
+});
+
+// Release 12b plan, step 9: the copy taken from a folder a box runs over, read only through that box's workspace, with
+// the host's Node in Docker's place. What these cannot show (Linux paths, links made in a box, the executable bit) is
+// shown in real Docker (tests/sandbox/boxWorkspace.test.ts).
+
+type Asked = { op: string; path?: string };
+// As tests/sandbox/boxBytes.test.ts's stand-in runs a call (choice 69): what follows the wrapper's "_" runs as `node
+// -e`, here over the test's own folder. Each call's request is recorded (the raw program's as op "raw", with the file it
+// is to open); `before` is told it before it runs, and `answer` may change what the helper answered. Anything else docker
+// is asked is answered with exit 0, and the box is said to run.
+function standIn(hooks: { before?: (r: Asked) => void | Promise<void>; answer?: (r: Asked, out: string) => string } = {}) {
+  const asked: Asked[] = [];
+  const run: DockerRun = async (args, o = {}) => {
+    if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
+    if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
+    const rest = args.slice(args.indexOf("_") + 1);
+    const r: Asked = o.input ? (JSON.parse(o.input.toString("utf8")) as { request: Asked }).request : { op: "raw", path: rest[2] };
+    asked.push(r);
+    await hooks.before?.(r);
+    const got = await launch(process.execPath, ["-e", ...rest], o);
+    return hooks.answer ? { ...got, out: hooks.answer(r, got.out) } : got;
+  };
+  return { run, asked, calls: (op: string, file?: string) => asked.filter((r) => r.op === op && (file === undefined || r.path === file)).length };
+}
+// The walk's answer, changed by `change`.
+const walked = (out: string, change: (entries: TreeEntry[]) => TreeEntry[]) => JSON.stringify({ ok: change((JSON.parse(out) as { ok: TreeEntry[] }).ok) });
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+const holdStill = (rel: string) => copyWhy(`The project would not hold still while it was copied (${rel} kept changing); try again when nothing is writing to it`);
+
+// What a manifest says of the tree: each entry, a file's but for its modified time, a link's place in the copy as
+// relative to work/; what was left out and why, in order; and whether the folder ignores letter case.
+function facts(got: { manifest: Manifest; work: string }) {
+  const entries = Object.fromEntries(
+    Object.entries(got.manifest.entries).map(([rel, e]) => {
+      if (e.type === "file") return [rel, { type: e.type, sha256: e.sha256, exec: e.exec, size: e.size }];
+      if (e.type === "folder") return [rel, e];
+      const at = path.join(got.work, ...rel.split("/"));
+      return [rel, { type: e.type, target: e.target, inCopy: path.relative(got.work, path.resolve(path.dirname(at), e.inCopy)) }];
+    }),
+  );
+  const leftOut = [...got.manifest.leftOut].sort((a, b) => (a.path < b.path ? -1 : 1));
+  return { entries, leftOut, ignoresCase: got.manifest.ignoresCase, root: got.manifest.root };
+}
+// A copy's folder as the host sees it: each entry's path in it, kind, a file's text and a link's place in it.
+async function shape(folder: string) {
+  return (await new LocalWorkspace(folder).tree()).map((e) => {
+    const rel = path.relative(folder, e.path);
+    if (e.kind === "file") return { rel, kind: e.kind, text: readFileSync(e.path, "utf8") };
+    if (e.kind === "link") return { rel, kind: e.kind, to: path.relative(folder, path.resolve(path.dirname(e.path), e.target)) };
+    return { rel, kind: e.kind };
+  });
+}
+
+describe("writerCopy through a running box", () => {
+  it("gives the copy and the manifest a host copy of the same tree gives, taking each file out with copyOut", async () => {
+    const w = world(TREE);
+    // A junction on Windows needs no special rights; elsewhere it is an ordinary symlink.
+    symlinkSync(w.at("src"), w.at("joined"), "junction");
+    symlinkSync(w.outside, w.at("out"), "junction");
+    symlinkSync(w.at("missing"), w.at("gone"), "junction");
+    const fake = standIn();
+    const box = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
+    const host = await made(w.root, { ...t2, id: "t3" }, w.data, roomy);
+    expect(facts(box)).toEqual(facts(host));
+    expect(await shape(box.work)).toEqual(await shape(host.work));
+    expect(await shape(box.base)).toEqual(await shape(host.base));
+    expect(box.manifest.leftOut.map((l) => l.path).sort()).toEqual(["gone", "out"]);
+    // One walk, and each file taken out once and looked at once after; nothing else asked of the box.
+    const files = Object.values(box.manifest.entries).filter((e) => e.type === "file").length;
+    expect(fake.calls("tree")).toBe(1);
+    expect(fake.calls("copyOut")).toBe(files);
+    expect(new Set(fake.asked.map((r) => r.op))).toEqual(new Set(["tree", "look", "copyOut", "raw"]));
+  });
+
+  it("opens nothing in the source folder on the host, nor uses the host's workspace there", async () => {
+    const w = world({ ...TREE, "sub/deeper/c.txt": "c\n" });
+    symlinkSync(w.at("src"), w.at("joined"), "junction");
+    const under = (p: string) => {
+      const rel = path.relative(w.root, path.resolve(p));
+      return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    };
+    const host = (["resolve", "readText", "find", "search", "look", "copyOut", "tree"] as const).map((m) => vi.spyOn(LocalWorkspace.prototype, m));
+    const take = async (id: string, box?: BoxWorkspace) => {
+      spy.state.paths = [];
+      spy.state.on = true;
+      try {
+        await made(w.root, { ...t2, id }, w.data, { ...roomy, ...(box ? { box } : {}) });
+      } finally {
+        spy.state.on = false;
+      }
+      return spy.state.paths.filter(under);
+    };
+    // The spy sees a host copy's reads there, so its seeing none below means none.
+    expect((await take("t3")).length).toBeGreaterThan(0);
+    expect(await take("t2", new BoxWorkspace("box1", standIn().run, w.root))).toEqual([]);
+    for (const m of host) expect(m).not.toHaveBeenCalled();
+  });
+
+  it("takes a file again that changed between its copy out and the look after it, and keeps the second", async () => {
+    const w = world({ "a.txt": "one\n", "b.txt": "two\n" });
+    const fake = standIn();
+    let edits = 0;
+    // The same size, so only the fingerprint tells.
+    const copied = (rel: string) => {
+      if (rel === "a.txt" && edits++ === 0) writeFileSync(w.at("a.txt"), "ONE\n");
+    };
+    const got = await made(w.root, t2, w.data, { ...roomy, copied, box: new BoxWorkspace("box1", fake.run, w.root) });
+    expect(fake.calls("copyOut", w.at("a.txt"))).toBe(2);
+    expect(got.manifest.entries["a.txt"]).toMatchObject({ type: "file", sha256: sha("ONE\n") });
+    for (const copy of [got.work, got.base]) expect(readFileSync(path.join(copy, "a.txt"), "utf8")).toBe("ONE\n");
+  });
+
+  it("refuses with the snapshot's words when the file changes again, leaving nothing behind", async () => {
+    const w = world({ "a.txt": "one\n", "b.txt": "two\n" });
+    let n = 0;
+    const copied = (rel: string) => {
+      if (rel === "a.txt") writeFileSync(w.at("a.txt"), `on${++n}\n`);
+    };
+    const got = await writerCopy(w.root, t2, w.data, { ...roomy, copied, box: new BoxWorkspace("box1", standIn().run, w.root) });
+    expect(got).toEqual({ refused: holdStill("a.txt") });
+    expect(existsSync(w.writer("t2"))).toBe(false);
+  });
+
+  it("holds the bytes of a file edited between the walk and its copy out, taken once", async () => {
+    const w = world({ "a.txt": "one\n", "b.txt": "two\n" });
+    const fake = standIn({
+      before: (r) => {
+        if (r.op === "copyOut" && r.path === w.at("a.txt") && !readFileSync(w.at("a.txt"), "utf8").startsWith("ONE")) writeFileSync(w.at("a.txt"), "ONE\n");
+      },
+    });
+    const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
+    expect(fake.calls("copyOut", w.at("a.txt"))).toBe(1);
+    expect(got.manifest.entries["a.txt"]).toMatchObject({ type: "file", sha256: sha("ONE\n"), size: 4 });
+    for (const copy of [got.work, got.base]) expect(readFileSync(path.join(copy, "a.txt"), "utf8")).toBe("ONE\n");
+  });
+
+  it("fails the copy when a folder became a link between the walk and the copy, reading nothing through it", async () => {
+    const w = world({ "sub/b.txt": "b\n" });
+    writeFileSync(path.join(w.outside, "b.txt"), "outside b\n");
+    const fake = standIn({
+      before: (r) => {
+        if (r.op === "copyOut" && r.path === w.at("sub/b.txt") && !existsSync(w.at("sub-was"))) {
+          renameSync(w.at("sub"), w.at("sub-was"));
+          symlinkSync(w.outside, w.at("sub"), "junction");
+        }
+      },
+    });
+    const got = await writerCopy(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
+    expect(got).toEqual({ refused: holdStill("sub/b.txt") });
+    expect(existsSync(w.writer("t2"))).toBe(false);
+    expect(fake.calls("raw")).toBe(0); // no bytes were taken out
+    expect(readFileSync(path.join(w.outside, "b.txt"), "utf8")).toBe("outside b\n");
+  });
+
+  it("takes a link's target from the walk, not from the folder", async () => {
+    const w = world({ "src/a.ts": "a\n", "notes/n.txt": "n\n" });
+    symlinkSync(w.at("src"), w.at("joined"), "junction");
+    // The walk says the link leads to notes; the folder's own link leads to src.
+    const fake = standIn({
+      answer: (r, out) => (r.op === "tree" ? walked(out, (es) => es.map((e) => (e.path === w.at("joined") ? { ...e, target: w.at("notes") } : e))) : out),
+    });
+    const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
+    expect(got.manifest.entries.joined).toMatchObject({ type: "link", target: w.at("notes") });
+    expect(readFileSync(path.join(got.work, "joined", "n.txt"), "utf8")).toBe("n\n");
+  });
+
+  it("records a file's size and modified time as work/ holds it, and uses the walk's sizes only for the disk check", async () => {
+    const w = world({ "a.txt": "one\n", "b.txt": "two\n" });
+    const bigger = (r: Asked, out: string) => (r.op === "tree" ? walked(out, (es) => es.map((e) => (e.path === w.at("a.txt") ? { ...e, size: 1000 } : e))) : out);
+    const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", standIn({ answer: bigger }).run, w.root) });
+    for (const rel of ["a.txt", "b.txt"]) {
+      const st = lstatSync(path.join(got.work, rel));
+      expect(got.manifest.entries[rel]).toMatchObject({ size: st.size, mtimeMs: st.mtimeMs });
+    }
+    expect(got.manifest.entries["a.txt"]).toMatchObject({ size: 4 });
+    // One byte short of twice the walk's sizes, and far more than twice what the files hold.
+    const free = async () => 2 * (1000 + 4) - 1;
+    const tight = await writerCopy(w.root, { ...t2, id: "t3" }, w.data, { free, box: new BoxWorkspace("box1", standIn({ answer: bigger }).run, w.root) });
+    expect(tight).toEqual({ refused: diskWhy(2 * (1000 + 4), 2 * (1000 + 4) - 1) });
+  });
+
+  it("gives a copy on which the changes, with nothing touched, find no change, an ignored file among it", async () => {
+    const w = world({ ".gitignore": "*.log\n", "a.txt": "a\n", "x.log": "log\n" });
+    const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", standIn().run, w.root) });
+    expect(await changes(got.manifest, got.work)).toEqual({ changes: [], leftOut: [] });
+  });
+
+  // Step 8's review: an entry that goes between the walk's listing and its read fails the walk with the system's error.
+  it("walks again once when an entry went during the walk, and refuses with the snapshot's words when it goes again", async () => {
+    const w = world({ "a.txt": "one\n" });
+    // The system's own words for an entry that is not there, as the helper gives them.
+    const vanished = (() => {
+      try {
+        lstatSync(w.at("gone.txt"));
+      } catch (err) {
+        const e = err as NodeJS.ErrnoException;
+        return JSON.stringify({ error: e.message, code: e.code });
+      }
+      throw new Error("gone.txt is there");
+    })();
+    const failing = (times: number) => {
+      let n = 0;
+      return standIn({ answer: (r, out) => (r.op === "tree" && n++ < times ? vanished : out) });
+    };
+    const once = failing(1);
+    const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", once.run, w.root) });
+    expect(once.calls("tree")).toBe(2);
+    expect(readFileSync(path.join(got.work, "a.txt"), "utf8")).toBe("one\n");
+    const twice = failing(2);
+    expect(await writerCopy(w.root, { ...t2, id: "t3" }, w.data, { ...roomy, box: new BoxWorkspace("box1", twice.run, w.root) })).toEqual({ refused: holdStill("gone.txt") });
+    expect(twice.calls("tree")).toBe(2);
+    expect(existsSync(w.writer("t3"))).toBe(false);
   });
 });

@@ -5,11 +5,12 @@
 // applied back. No link is followed: one leading inside the project is made again in each copy, pointing at the same
 // place there; any other is left out, with its why.
 import { createHash } from "node:crypto";
-import { type BigIntStats, createReadStream, existsSync, readdirSync, realpathSync, rmdirSync, unlinkSync } from "node:fs";
-import { type FileHandle, lstat, mkdir, open, readdir, readlink, rmdir, stat, symlink, unlink } from "node:fs/promises";
+import { type BigIntStats, constants, createReadStream, existsSync, readdirSync, realpathSync, rmdirSync, unlinkSync } from "node:fs";
+import { chmod, copyFile as copyBytes, type FileHandle, lstat, mkdir, open, readdir, readlink, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import path from "node:path";
 import { privateDir, writePrivate } from "../auth/private.js";
 import { dataDir } from "../core/datadir.js";
+import type { TreeEntry, Workspace } from "../exec/workspace.js";
 import { fold } from "../safety/protected.js";
 import { leaves } from "../tools/files.js";
 import { ignoresCase } from "./mounts.js";
@@ -54,12 +55,13 @@ export const PENDING = "manifest.pending.json";
 // stops it with the signal's error, leaving what was made for the launch to remove (clilib.ts, dropOnExit).
 // `ignoresCase` is the letter-case check, which tests replace. `folder` puts the copy there instead of
 // `copies/<session>/`, made private the same way: a writer's copy, `writers/<session>/<tN>/` (release 12b plan, step 7;
-// writerCopy.ts).
+// writerCopy.ts). `box`: `root` is a folder a box runs over, read only through that box's workspace, from its walk
+// (release 12b plan, step 9; fromBox below).
 export async function snapshot(
   root: string,
   session: string,
   data = dataDir(),
-  opts: { copied?: (path: string) => void | Promise<void>; signal?: AbortSignal; ignoresCase?: (folder: string) => boolean; folder?: string } = {},
+  opts: { copied?: (path: string) => void | Promise<void>; signal?: AbortSignal; ignoresCase?: (folder: string) => boolean; folder?: string; box?: BoxSource } = {},
 ): Promise<{ manifest: Manifest; base: string; work: string }> {
   const real = realpathSync.native(root);
   const copies = opts.folder ?? path.join(data, "copies", session);
@@ -71,7 +73,7 @@ export async function snapshot(
   await mkdir(work);
   // No prototype, so a file named `__proto__` is an entry like any other, not the object's prototype.
   const manifest: Manifest = { session, pid: process.pid, root: real, at: new Date().toISOString(), entries: Object.create(null), leftOut: [] };
-  manifest.ignoresCase = (opts.ignoresCase ?? ignoresCase)(root);
+  manifest.ignoresCase = opts.ignoresCase?.(root) ?? (opts.box ? await boxIgnoresCase(opts.box.ws, opts.box.tree) : ignoresCase(root));
   const links: string[] = [];
 
   const walk = async (rel: string): Promise<void> => {
@@ -124,7 +126,38 @@ export async function snapshot(
     return undefined;
   };
 
-  await walk("");
+  // Release 12b plan, step 9: the same, for a folder a box runs over, read only through that box's workspace (design,
+  // "No host access to a running box's folder"): the walk's entries, sorted as walk sorts them; each file taken out
+  // with copyOut (copyThrough); folders and links made here, in the copy, which no box runs over. Where a link leads is
+  // worked out from the walk (placeIn), which gives a link's target only as written, and judged as remake judges it.
+  const fromBox = async ({ ws, tree }: BoxSource): Promise<void> => {
+    const p = flavour(ws.root);
+    const placeOf = placeIn(tree, ws.root, manifest.ignoresCase === true);
+    for (const { rel: r, entry: e } of boxEntries(tree, ws.root, manifest.ignoresCase === true)) {
+      opts.signal?.throwIfAborted();
+      const to = (copy: string) => path.join(copy, ...r.split("/"));
+      if (e.kind === "link") {
+        const led = placeOf(e);
+        const climbs = !p.isAbsolute(e.target) && leavesIn(p, p.relative(ws.root, p.resolve(p.dirname(e.path), e.target)));
+        if (led === "nowhere" || led === "outside" || leavesIn(p, p.relative(ws.root, led.at)) || climbs) {
+          manifest.leftOut.push({ path: r, why: led === "nowhere" ? LEADS_NOWHERE : LEADS_OUTSIDE });
+          continue;
+        }
+        const place = p.relative(ws.root, led.at).split(p.sep).join(path.sep);
+        await Promise.all([base, work].map((copy) => linkIn(copy, to(copy), e.target, place, led.folder)));
+        manifest.entries[r] = { type: "link", target: e.target, inCopy: await readlink(to(work)) };
+        links.push(r);
+      } else if (e.kind === "folder") {
+        await mkdir(to(base));
+        await mkdir(to(work));
+        manifest.entries[r] = { type: "folder" };
+      } else if (e.kind === "file") manifest.entries[r] = await copyThrough(ws, e.path, r, { base: to(base), work: to(work) }, opts);
+      else manifest.leftOut.push({ path: r, why: NOT_COPIED });
+    }
+  };
+
+  if (opts.box) await fromBox(opts.box);
+  else await walk("");
   // Every link in work/ is one made above: the rest are files and folders made new. Each must still resolve inside
   // work/, or the box could reach the real folder through it (main design, "Links"). One that leads nowhere leads
   // nowhere outside either.
@@ -168,10 +201,163 @@ async function copyFile(src: string, rel: string, to: string[], copied?: (path: 
       // The owner's executable bit, as git reads it (git's read-cache.c, ce_permissions). Windows has none.
       return { type: "file", sha256, exec: !windows && (st.mode & 0o100n) !== 0n, size: copy.size, mtimeMs: copy.mtimeMs };
     }
-    if (tries === 2) {
-      throw new SnapshotRefused(`The project would not hold still while it was copied (${rel} kept changing); try again when nothing is writing to it.`);
+    if (tries === 2) throw new SnapshotRefused(stillWords(rel));
+  }
+}
+
+const stillWords = (rel: string) => `The project would not hold still while it was copied (${rel} kept changing); try again when nothing is writing to it.`;
+
+// Release 12b plan, step 9: what the walk of a folder a box runs over gave (workspace.ts, tree), and that box's
+// workspace, for a copy taken through it (snapshot, fromBox).
+export interface BoxSource { ws: Workspace; tree: TreeEntry[] }
+
+// The path rules of the folder's own system: the box's, Linux's, where its root is a Linux path (/work); else this
+// system's, as a test's stand-in for the box runs on the host.
+const flavour = (root: string) => (path.posix.isAbsolute(root) ? path.posix : path.win32);
+const leavesIn = (p: path.PlatformPath, rel: string) => rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel);
+
+// The box's walk of its folder (workspace.ts, tree). An entry that goes between the walk's listing and its read fails
+// the walk with the system's error (step 8's review): the folder is walked once more, as copyFile takes a file once
+// more, and a second such failure refuses the copy in copyFile's words, naming the entry the system's error names.
+export async function boxTree(ws: Workspace, signal?: AbortSignal): Promise<TreeEntry[]> {
+  for (let tries = 1; ; tries++) {
+    try {
+      return await ws.tree(signal);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
+      if (tries === 1) continue;
+      const p = flavour(ws.root);
+      // The system's words end with the call and the path it was given: "..., lstat '/work/a'".
+      const named = /, \w+ '(.*)'$/s.exec((err as Error).message)?.[1];
+      const rel = named === undefined ? "" : p.relative(ws.root, named);
+      if (rel === "" || leavesIn(p, rel)) throw err;
+      throw new SnapshotRefused(stillWords(rel.split(p.sep).join("/")));
     }
   }
+}
+
+// The walk's entries the copy takes, each with its path in the folder, its parts joined by `/`: every `.git` and
+// `.tachikoma` left out with all under it, as walk never enters one.
+export function boxEntries(tree: TreeEntry[], root: string, folds: boolean): { rel: string; entry: TreeEntry }[] {
+  const p = flavour(root);
+  return tree
+    .map((entry) => ({ rel: p.relative(root, entry.path).split(p.sep).join("/"), entry }))
+    .filter(({ rel }) => !rel.split("/").some((name) => reserved(name, folds)));
+}
+
+// Whether a folder a box runs over ignores letter case, as mounts.ts's ignoresCase tells it on the host, but through the
+// box's workspace: a name in it, spelled with its letters' case swapped, reaches that same entry. The name is one of the
+// folder's own, one that is not a file first, so the look reads no file's bytes where it can; else any under it. A
+// folder that lists both spellings holds two entries. No name with letters: false.
+export async function boxIgnoresCase(ws: Workspace, tree: TreeEntry[]): Promise<boolean> {
+  const p = flavour(ws.root);
+  const named = tree.filter((e) => /[a-z]/i.test(p.basename(e.path)));
+  const own = named.filter((e) => p.dirname(e.path) === ws.root);
+  const e = own.find((n) => n.kind !== "file") ?? own[0] ?? named[0];
+  if (e === undefined) return false;
+  const name = p.basename(e.path);
+  const swapped = p.join(p.dirname(e.path), name.replace(/[a-z]/gi, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())));
+  if (tree.some((t) => t.path === swapped)) return false;
+  const seen = await ws.look(swapped);
+  if (seen.kind === "file") return p.basename(seen.real) === name;
+  return seen.kind !== "absent" && seen.at === e.path;
+}
+
+// Where a link leads, from the walk alone: the place reached and whether it is a folder; "nowhere" or "outside".
+type Led = { at: string; folder: boolean } | "nowhere" | "outside";
+
+// Where each link the walk gave really leads, worked out from the walk alone, as the system's realpath works it out for
+// remake on the host: the target's parts in turn, from the link's folder or the target's root; a link on the way
+// replaced by the place it leads to, worked out once; `..` taken from what has been reached. "nowhere": a part is not
+// there, a file has more after it, or a link needs itself to be worked out. "outside": a part is outside the folder (the
+// folders it is in aside), which the walk does not see. Letter case is ignored where the folder ignores it.
+function placeIn(tree: TreeEntry[], root: string, folds: boolean): (link: TreeEntry & { kind: "link" }) => Led {
+  const p = flavour(root);
+  const key = (at: string) => (folds ? at.toLowerCase() : at);
+  const entries = new Map(tree.map((e) => [key(e.path), e]));
+  const known = new Map<string, Led>();
+  const working = new Set<string>();
+  // The root, or a folder it is in.
+  const holdsRoot = (at: string) => !leavesIn(p, p.relative(at, root));
+  const from = (start: string, text: string): Led => {
+    let at = start;
+    let folder = true;
+    for (const name of text.split(p === path.win32 ? /[\\/]/ : "/")) {
+      if (!folder) return "nowhere";
+      if (name === "" || name === ".") continue;
+      if (name === "..") {
+        at = p.dirname(at);
+        continue;
+      }
+      const next = p.join(at, name);
+      if (holdsRoot(next)) {
+        at = next;
+        continue;
+      }
+      if (leavesIn(p, p.relative(root, next))) return "outside";
+      const e = entries.get(key(next));
+      if (e === undefined) return "nowhere";
+      if (e.kind === "link") {
+        const led = of(e);
+        if (typeof led === "string") return led;
+        ({ at, folder } = led);
+      } else {
+        at = e.path;
+        folder = e.kind === "folder";
+      }
+    }
+    return { at, folder };
+  };
+  const of = (link: TreeEntry & { kind: "link" }): Led => {
+    const done = known.get(link.path);
+    if (done !== undefined) return done;
+    if (working.has(link.path)) return "nowhere";
+    working.add(link.path);
+    const top = p.parse(link.target).root;
+    const led = from(top || p.dirname(link.path), link.target.slice(top.length));
+    working.delete(link.path);
+    known.set(link.path, led);
+    return led;
+  };
+  return of;
+}
+
+// Release 12b plan, step 9: a file of a folder a box runs over, taken out into work/ with the box's copyOut and its
+// checks (boxWorkspace.ts), then looked at again through the box: it must still be the same file with the fingerprint
+// copyOut gave, or it is taken once more, as copyFile takes a file again, and a second miss refuses the copy in its
+// words. A file gone, or with a link now on its way (which the helper's own walk refuses), counts as one that changed.
+// Its entry (the plan's A25): the fingerprint copyOut gave, which the look confirmed; the size and modified time of
+// work/'s copy, as copyFile reads them; and the owner's executable bit as the look saw it in the box, where this system
+// has such a bit, when work/'s copy is given the box's permission bits, as copyOnce gives a copy the file's own. base/'s
+// copy is work/'s, copied.
+async function copyThrough(
+  ws: Workspace,
+  abs: string,
+  rel: string,
+  to: { base: string; work: string },
+  opts: { copied?: (path: string) => void | Promise<void>; signal?: AbortSignal },
+): Promise<ManifestEntry> {
+  for (let tries = 1; ; tries++) {
+    const out = await ws.copyOut(abs, to.work, undefined, opts.signal).catch(moved);
+    await opts.copied?.(rel);
+    const now = out?.kind === "file" ? await ws.look(abs).catch(moved) : undefined;
+    if (out?.kind === "file" && now?.kind === "file" && now.file === out.file && now.sha256 === out.sha256) {
+      if (!windows) await chmod(to.work, now.mode & 0o777 & ~process.umask());
+      await copyBytes(to.work, to.base, constants.COPYFILE_EXCL);
+      const copy = await lstat(to.work);
+      return { type: "file", sha256: out.sha256, exec: !windows && (now.mode & 0o100) !== 0, size: copy.size, mtimeMs: copy.mtimeMs };
+    }
+    if (out?.kind === "file") await unlink(to.work);
+    if (tries === 2) throw new SnapshotRefused(stillWords(rel));
+  }
+}
+
+// A path the box's helper found gone, or whose folder is no longer one, between its walk and its read, counts as one
+// that changed.
+function moved(err: NodeJS.ErrnoException): undefined {
+  if (err.code === "ENOENT" || err.code === "ENOTDIR") return undefined;
+  throw err;
 }
 
 // An entry listed as a link that is none, and that lstat cannot read either: Docker Desktop on Windows keeps a socket

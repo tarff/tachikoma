@@ -1,12 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, type TestContext } from "vitest";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
+import { changes } from "../../src/sandbox/changes.js";
 import { docker, dockerState } from "../../src/sandbox/docker.js";
 import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbox/executor.js";
 import { imageFor } from "../../src/sandbox/image.js";
+import { writerCopy } from "../../src/sandbox/writerCopy.js";
 import { tempDir, TREE } from "../helpers.js";
 import { cleanUp } from "./cleanUp.js";
 
@@ -135,5 +137,41 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
       { path: `${folder}/plain.txt`, kind: "file", size: 5, exec: false },
       { path: `${folder}/run.sh`, kind: "file", size: 3, exec: true },
     ]);
+  });
+
+  // Release 12b plan, step 9: a writer's copy taken through the box, of a tree whose links and executable bit were made
+  // in the box, so only the box's helper reads them. The link kept is an absolute one to a folder, which this PC makes
+  // again as a junction; a relative one needs a link Windows makes only with Developer Mode (design, "Taking the copy").
+  it("copies /work through the box, and the changes on the untouched copy find no change", async (ctx) => {
+    const tree = { ".gitignore": "*.log\n", "a.txt": "aa\n", "sub/deeper/c.txt": "c\n", "x.log": "log\n" };
+    const { box, folder } = await realBox(ctx, tree);
+    const inBox = "printf 'run\\n' > run.sh && chmod 755 run.sh && ln -s /work/sub inlink && ln -s /etc outlink && stat -c %a run.sh";
+    expect(await box.exec(inBox, "/work")).toMatchObject({ code: 0, stdout: "755\n" });
+    const ws = new BoxWorkspace(box.id);
+    // The box shows the file as executable.
+    expect(await ws.look("/work/run.sh")).toMatchObject({ kind: "file", mode: 0o755 });
+    const data = tempDir("tachi-boxws-data-");
+    const got = await writerCopy(folder, { session: "s1", id: "t2", description: "a copy through the box" }, data, { box: ws });
+    if ("refused" in got) throw new Error(got.refused);
+    const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+    const file = (text: string, exec = false) => ({ type: "file", sha256: sha(text), exec, size: Buffer.byteLength(text), mtimeMs: expect.any(Number) });
+    expect(got.manifest.entries).toEqual({
+      ".gitignore": file(tree[".gitignore"]),
+      "a.txt": file(tree["a.txt"]),
+      inlink: { type: "link", target: "/work/sub", inCopy: expect.any(String) },
+      // The bit the look saw, on a host that has one; this PC has none.
+      "run.sh": file("run\n", process.platform !== "win32"),
+      sub: { type: "folder" },
+      "sub/deeper": { type: "folder" },
+      "sub/deeper/c.txt": file(tree["sub/deeper/c.txt"]),
+      "x.log": file(tree["x.log"]),
+    });
+    expect(got.manifest.leftOut).toEqual([{ path: "outlink", why: "a link that leads outside the project" }]);
+    for (const copy of [got.work, got.base]) {
+      expect(await readFile(path.join(copy, "inlink", "deeper", "c.txt"), "utf8")).toBe("c\n");
+      expect(await readFile(path.join(copy, "run.sh"), "utf8")).toBe("run\n");
+    }
+    ctx.annotate(`the box's folder ignores letter case: ${got.manifest.ignoresCase}`);
+    expect(await changes(got.manifest, got.work)).toEqual({ changes: [], leftOut: [] });
   });
 });

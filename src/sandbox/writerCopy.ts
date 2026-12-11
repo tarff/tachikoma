@@ -4,7 +4,8 @@
 // the manifest, made by the snapshot as copy mode's copy is (untracked and ignored files in, `.git` and `.tachikoma`
 // out, links inside kept and never followed, links leading out or nowhere left out), and the writer's record. The
 // manifest keeps its holding name (snapshot.ts, PENDING) until the copy is kept (the plan's A19), so a copy a writer or
-// its merge still uses is never listed. This step takes the copy on the host; through a running box is step 9's.
+// its merge still uses is never listed. Step 7 takes the copy on the host; step 9 takes it through a running box, when
+// the folder it copies from is one a box runs over.
 import { realpathSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, readlink, rename, statfs } from "node:fs/promises";
 import path from "node:path";
@@ -12,8 +13,22 @@ import { privateDir, writePrivate } from "../auth/private.js";
 import { dataDir } from "../core/datadir.js";
 import { errorText } from "../core/types.js";
 import { copyWhy, diskWhy } from "../core/writerText.js";
+import type { Workspace } from "../exec/workspace.js";
 import { ignoresCase } from "./mounts.js";
-import { copyLock, MANIFEST, type Manifest, PENDING, removeCopy, reserved, snapshot, unreadable } from "./snapshot.js";
+import {
+  boxEntries,
+  boxIgnoresCase,
+  type BoxSource,
+  boxTree,
+  copyLock,
+  MANIFEST,
+  type Manifest,
+  PENDING,
+  removeCopy,
+  reserved,
+  snapshot,
+  unreadable,
+} from "./snapshot.js";
 
 // Who started the copy and where its changes go, written once as the copy is made and never changed: the writer's id
 // and few words, its parent's id for a nested writer, the session's process (the plan's A23, so a later launch can
@@ -36,14 +51,17 @@ export const writerLock = copyLock;
 // `<why>`): the disk check (the plan's A15) adds up the sizes of the files the copy would hold, by the same rules the
 // snapshot copies by, and twice that (base/ and work/) must fit in the free space of the disk the data folder is on.
 // A copy that fails part way, or that the snapshot refuses, is removed whole. A stopped one too, and the stop is thrown
-// on. A folder already there is never copied into nor removed. `free` (the free-space read), `copied`,
-// `ignoresCase` and `remove` (the remover) are a test's, as the snapshot's are.
+// on. A folder already there is never copied into nor removed. `box`: `source` is a folder a box runs over, and this is
+// that box's workspace, through which alone it is read (release 12b plan, step 9): walked once, the walk's sizes giving
+// the disk check, and its files taken out by the snapshot (snapshot.ts, fromBox). `free` (the free-space read),
+// `copied`, `ignoresCase` and `remove` (the remover) are a test's, as the snapshot's are.
 export async function writerCopy(
   source: string,
   writer: { session: string; id: string; description: string; parent?: string },
   data = dataDir(),
   opts: {
     signal?: AbortSignal;
+    box?: Workspace;
     free?: (folder: string) => Promise<number>;
     copied?: (path: string) => void | Promise<void>;
     ignoresCase?: (folder: string) => boolean;
@@ -54,8 +72,9 @@ export async function writerCopy(
   let made = false;
   try {
     const real = realpathSync.native(source);
-    const folds = (opts.ignoresCase ?? ignoresCase)(real);
-    const needed = 2 * (await sizeOf(real, folds, opts.signal));
+    const box: BoxSource | undefined = opts.box && { ws: opts.box, tree: await boxTree(opts.box, opts.signal) };
+    const folds = opts.ignoresCase?.(real) ?? (box ? await boxIgnoresCase(box.ws, box.tree) : ignoresCase(real));
+    const needed = 2 * (box ? sizeIn(box, folds) : await sizeOf(real, folds, opts.signal));
     const free = await (opts.free ?? freeSpace)(data);
     if (needed > free) return { refused: diskWhy(needed, free) };
     await mkdir(path.dirname(folder), { recursive: true, mode: 0o700 });
@@ -65,7 +84,7 @@ export async function writerCopy(
     const { description, parent } = writer;
     const record: WriterRecord = { id: writer.id, description, ...(parent === undefined ? {} : { parent }), pid: process.pid, to: real };
     writePrivate(path.join(folder, RECORD), `${JSON.stringify(record, null, 2)}\n`);
-    const got = await snapshot(real, writer.session, data, { folder, signal: opts.signal, copied: opts.copied, ignoresCase: () => folds });
+    const got = await snapshot(real, writer.session, data, { folder, signal: opts.signal, copied: opts.copied, ignoresCase: () => folds, box });
     return { folder, ...got, record };
   } catch (err) {
     // A removal that fails leaves the copy under its holding name, never listed, for a later launch to settle (step
@@ -95,6 +114,11 @@ async function sizeOf(root: string, folds: boolean, signal?: AbortSignal): Promi
   };
   await walk(root);
   return total;
+}
+
+// The same, from a box's walk (release 12b plan, step 9): the sizes of the files the copy would take, by its rules.
+function sizeIn(box: BoxSource, folds: boolean): number {
+  return boxEntries(box.tree, box.ws.root, folds).reduce((n, { entry }) => n + (entry.kind === "file" ? entry.size : 0), 0);
 }
 
 // The free space of the disk `folder` is on, as an unprivileged user may use it.
