@@ -177,7 +177,7 @@ export function begin(folder: string): Begun {
 // file, and passed to the workspace's jobs, the box's taking it (step 10): a file is put back whole, or left whole, and
 // a box swap the stop cuts off removes its new file, or leaves its record for the next clean-up. All of it inside
 // `locked`, the merge lock of the folder written, when given (release 12b plan, step 14; A6), so no merge or file tool
-// writes there meanwhile; its wait is not ended by the stop, which then leaves every file untouched once the lock is held.
+// writes there meanwhile. The stop ends its wait too (step 14's review): nothing touched, every file named as stopped.
 export async function putBack(
   store: Checkpoints,
   workspace: Workspace,
@@ -188,7 +188,14 @@ export async function putBack(
   signal?: AbortSignal,
   locked?: Locked,
 ): Promise<Restored> {
-  if (locked) return locked(() => putBack(store, workspace, folder, checked, begun, hooks, signal));
+  if (locked) {
+    try {
+      return await locked(() => putBack(store, workspace, folder, checked, begun, hooks, signal), signal);
+    } catch (err) {
+      if (signal?.aborted !== true || err !== signal.reason) throw err;
+      return { id: begun.id, folder: begun.folder, put: 0, notPut: [...checked.notPut], cannot: checked.cannot, stopped: checked.files.map((f) => f.path) };
+    }
+  }
   await clearLeftovers(folder, store.place, workspace, signal);
   const notPut = [...checked.notPut];
   const now: { path: string; sha256: string | null }[] = [];

@@ -1092,10 +1092,12 @@ const { session, pictures } = leadSession({
     mode === "never" ? "all" : asked,
   ),
   // The lead's folder on the host, whose merge lock its file tools' last part and Restore code hold (release 12b plan,
-  // step 14; answer 25): the project with the sandbox off or live, the copy's work/ in copy mode.
+  // step 14; answer 25): the project with the sandbox off or live, the copy's work/ in copy mode. While another process
+  // holds it, W78 is said as a note: grey in the window, on stderr with -p (step 14's review).
   ctx: {
     root: where.root, executor, workspace, gate,
-    locked: (fn, signal) => inMergeLock(box?.copy ? path.join(box.copy.folder, "work") : root, fn, { data, ...(signal && { signal }) }),
+    locked: (fn, signal) =>
+      inMergeLock(box?.copy ? path.join(box.copy.folder, "work") : root, fn, { data, say: (line) => bus.emit("note", line), ...(signal && { signal }) }),
   },
   bus,
   skills: skill, // the skill tool's list, taken for each request (release 10 plan, step 12)

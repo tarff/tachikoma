@@ -1161,6 +1161,26 @@ describe("one writer into a folder at a time", () => {
     expect(await readFile(p.at("a.txt"), "utf8")).toBe("new");
   });
 
+  // Step 14's review: Esc ends the wait, and nothing is written.
+  it("ends a write_file's wait for the lock on Esc, writing nothing", async () => {
+    const p = project("never");
+    const held = gate();
+    const holding = p.hold(held.opened);
+    await tick();
+    const esc = new AbortController();
+    const writing = writeFileTool.run({ path: "a.txt", content: "new" }, { ...p.ctx, signal: esc.signal });
+    await tick();
+    esc.abort();
+    try {
+      const got = await Promise.race([writing.then(() => "written", (err: Error) => err.name), tick().then(() => "still waiting")]);
+      expect(got).toBe("AbortError");
+      expect(existsSync(p.at("a.txt"))).toBe(false);
+    } finally {
+      held.open();
+      await holding;
+    }
+  });
+
   it.each(["the write first", "the holder first"] as const)("makes a holder wait for a write_file's whole last part, %s", async (first) => {
     const p = project("never");
     const order: string[] = [];

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, readdirSync, realpathSync } from "node:fs";
+import { mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { symlink } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
@@ -93,6 +94,40 @@ describe("the merge lock (release 12b plan, step 14)", () => {
       await Promise.all([a, b]);
       expect(order).toEqual(["long", "other spelling"]);
     }
+  });
+
+  it("is let go by a holder that throws, so the next one runs", async () => {
+    const w = world();
+    await expect(inMergeLock(w.folder, async () => {
+      throw new Error("the holder failed");
+    }, { data: w.data })).rejects.toThrow("the holder failed");
+    const next = inMergeLock(w.folder, async () => "ran", { data: w.data });
+    expect(await Promise.race([next, tick().then(() => "still waiting")])).toBe("ran");
+  });
+
+  it("is one lock for a folder reached through a link to it", async (t) => {
+    const w = world();
+    const link = path.join(w.dir, "through a link");
+    const made = await symlink(w.folder, link, "junction").then(
+      () => true,
+      (err: NodeJS.ErrnoException) => {
+        if (err.code !== "EPERM" && err.code !== "EACCES") throw err;
+        return false;
+      },
+    );
+    if (!made) t.skip("this system cannot make a link here without more rights");
+    expect(mergeLockFile(link, w.data)).toBe(mergeLockFile(w.folder, w.data));
+  });
+
+  it("fails as a rejection, never a throw, when its folder in the data folder cannot be made", async () => {
+    const w = world();
+    mkdirSync(w.data);
+    writeFileSync(path.join(w.data, "merge-locks"), "a file where the folder goes");
+    let ran = false;
+    let got: Promise<void> | undefined;
+    expect(() => void (got = inMergeLock(w.folder, async () => void (ran = true), { data: w.data }))).not.toThrow();
+    await expect(got).rejects.toThrow();
+    expect(ran).toBe(false);
   });
 
   it("makes this process wait while a second process holds it, saying W78 through the wait's callback", async () => {

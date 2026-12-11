@@ -19,8 +19,9 @@ export function mergeLockFile(folder: string, data: string = dataDir()): string 
 }
 
 // `fn` run inside `folder`'s lock, which is let go when it returns or throws. `say` is told W78 once, when another
-// process holds the lock and this one waits; `signal` ends the wait (withLock). `data`: a test's data folder.
-export function inMergeLock<T>(
+// process holds the lock and this one waits; `signal` ends the wait (withLock). `data`: a test's data folder. Async, so a
+// lock folder that cannot be made is a rejection the caller's catch sees, never a throw (step 14's review).
+export async function inMergeLock<T>(
   folder: string,
   fn: () => Promise<T>,
   o: { data?: string; say?: (line: string) => void; signal?: AbortSignal } = {},

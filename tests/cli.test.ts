@@ -1829,7 +1829,8 @@ setInterval(() => {}, 1000);`,
 
   // Release 12b plan, step 14 (answer 25): the launch gives the lead's session the merge lock of the project's folder,
   // in its data folder, so the lead's write_file waits while another process holds it, here this test's own: the model
-  // is not asked again, and a.txt not written, until the lock is let go.
+  // is not asked again, and a.txt not written, until the lock is let go. W78 is said while it waits, as a note, which -p
+  // gives on stderr (step 14's review).
   it("with -p, makes the lead's write_file wait while another process holds the project's merge lock", async () => {
     const { proj, data } = place();
     writeFileSync(path.join(proj, "a.txt"), "old");
@@ -1842,7 +1843,7 @@ setInterval(() => {}, 1000);`,
     expect([asked(), readFileSync(path.join(proj, "a.txt"), "utf8")]).toEqual([1, "old"]);
     letGo();
     await holding;
-    expect(await run).toEqual({ code: 0, stdout: "done\n", stderr: "" });
+    expect(await run).toEqual({ code: 0, stdout: "done\n", stderr: `note: A merge into ${proj} is under way; waiting for it to end...\n` });
     expect([asked(), readFileSync(path.join(proj, "a.txt"), "utf8")]).toEqual([2, "new"]);
   });
 

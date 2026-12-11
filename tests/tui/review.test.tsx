@@ -777,6 +777,25 @@ describe("Review's apply inside the project's merge lock", SLOW, () => {
     expect([w.read("a.txt"), w.read("b.txt")]).toEqual(["a user\n", "b box\n"]);
   });
 
+  // Step 14's review: a lock folder that cannot be made fails that change, as any apply's failure does, and the rest go on.
+  it("fails each change, and finishes, when the lock's folder in the data folder cannot be made", async () => {
+    const w = world({ "a.txt": "a\n", "b.txt": "b\n" });
+    w.box("a.txt", "a box\n");
+    w.box("b.txt", "b box\n");
+    writeFileSync(path.dirname(file(w)), "a file where the folder goes");
+    const { app, ended } = open(w);
+    await until(app, TOP);
+    await press(app, "a");
+    await until(app, "Up/Down scroll · any other key closes");
+    expect(rowsOf(app)[0]).toBe("0 applied, 0 skipped, 2 left in the copy");
+    await press(app, "x");
+    expect(ended[0]!.outcomes.map((o) => [o.path, o.result, o.why?.startsWith("EEXIST")])).toEqual([
+      ["a.txt", "failed", true],
+      ["b.txt", "failed", true],
+    ]);
+    expect([w.read("a.txt"), w.read("b.txt")]).toEqual(["a\n", "b\n"]);
+  });
+
   it("says W78 while a second process holds the lock, and applies once it lets go", async () => {
     const w = world({ "a.txt": "a\n" });
     w.box("a.txt", "a box\n");

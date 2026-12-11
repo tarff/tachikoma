@@ -720,7 +720,7 @@ describe("Restore code inside the folder's merge lock", () => {
   // The project's lock, in a data folder of the test's own, held until `open` is called.
   function locking(s: Setup) {
     const data = tempDir("tachi-restore-data-");
-    const locked = <T,>(fn: () => Promise<T>) => inMergeLock(s.root, fn, { data });
+    const locked = <T,>(fn: () => Promise<T>, signal?: AbortSignal) => inMergeLock(s.root, fn, { data, ...(signal && { signal }) });
     let open!: () => void;
     const holding = locked(() => new Promise<void>((resolve) => (open = resolve)));
     return { locked, holding, open: () => open() };
@@ -745,6 +745,33 @@ describe("Restore code inside the folder's merge lock", () => {
     await l.holding;
     expect(done(await restoring)).toMatchObject({ put: 1 });
     expect(text(s, "a.txt")).toBe("a0");
+  });
+
+  // Step 14's review: Esc during the wait ends it, every file then named as stopped and left untouched, as a stop between
+  // files names those not reached.
+  it("ends its wait for the lock on Esc, naming every file as stopped and touching none", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    put(s, "b.txt", "b0");
+    await write(s, 1, "a.txt", "a1");
+    await write(s, 1, "b.txt", "b1");
+    const l = locking(s);
+    await tick();
+    const esc = new AbortController();
+    const restoring = restoreCode({
+      store: s.store, workspace: s.ws, folder: s.folder, read: { accepted: typed(1), incomplete: [] }, n: 1,
+      ask: async () => true, signal: esc.signal, locked: l.locked,
+    });
+    await tick();
+    esc.abort();
+    try {
+      const got = await Promise.race([restoring, tick().then(() => "still waiting" as const)]);
+      expect(got).toMatchObject({ kind: "done", put: 0, notPut: [], cannot: [], stopped: [s.at("a.txt"), s.at("b.txt")] });
+      expect([text(s, "a.txt"), text(s, "b.txt")]).toEqual(["a1", "b1"]);
+    } finally {
+      l.open();
+      await l.holding;
+    }
   });
 
   it("waits the same way through putBack called directly, as the rewind calls it", async () => {
