@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import * as T from "../../src/core/writerText.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { NEVER_APPLIED } from "../../src/sandbox/changes.js";
+import { NOT_COPIED } from "../../src/sandbox/snapshot.js";
 
 // Release 12b plan, step 3: every line of the plan's section 3.1 to 3.3 (W62 to W90), approved by the user with the
 // plan (answers.md item 9), compared character for character with the plan for sample values; singular and plural; W70
@@ -78,6 +79,9 @@ describe("writerText: what the model reads (W62 to W72, W75)", () => {
     expect(why(T.LEFT_OUT.print)).toBe("Not merged: p (protected, and nobody can be asked in -p).");
     expect(T.LEFT_OUT.own).toBe(NEVER_APPLIED);
     expect(why(T.LEFT_OUT.own)).toBe("Not merged: p (Tachikoma's own and git's folders are never applied).");
+    // A socket or pipe left in work/, in copy mode's words (answers.md, answer 30).
+    expect(T.LEFT_OUT.notCopied).toBe(NOT_COPIED);
+    expect(why(T.LEFT_OUT.notCopied)).toBe("Not merged: p (not a file, folder or link).");
   });
 
   it("says a writer changed nothing (W68)", () => {

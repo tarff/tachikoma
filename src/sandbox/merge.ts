@@ -5,13 +5,13 @@
 import { constants, realpathSync } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, rename, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
-import { type Conflict, LEFT_OUT } from "../core/writerText.js";
+import { type Conflict, LEFT_OUT, MARKER_LABELS } from "../core/writerText.js";
 import type { Workspace } from "../exec/workspace.js";
 import { fold } from "../safety/protected.js";
 import { type ApplyOptions, gitRun, hardLinked, MERGE_FILES, type Outcome, placeOf, type StagedStep, stagedWrite, threeWay } from "./apply.js";
 import { type Change, changes, NEVER_APPLIED } from "./changes.js";
 import { addRow, type Fingerprint, fingerprintOf, fromLook, sameFingerprint } from "./mergeLog.js";
-import { hashFile, type Manifest } from "./snapshot.js";
+import { hashFile, type Manifest, reserved } from "./snapshot.js";
 
 // One file a merge writes: its path from the target, with "/"; the target's fingerprint the check saw; and the exact
 // file to write with the executable bit it must have, or none for a delete.
@@ -95,7 +95,7 @@ type Now = { fp: Fingerprint; file?: string } | { mark: NonNullable<Conflict["ma
 export async function checkMerge(
   copy: { folder: string; manifest: Manifest },
   target: Target,
-  opts: Pick<ApplyOptions, "env" | "git"> & { protectedOf?: (rel: string) => string | undefined } = {},
+  opts: Pick<ApplyOptions, "env" | "git"> & { protectedOf: (rel: string) => string | undefined },
 ): Promise<MergePlan> {
   const { folder, manifest } = copy;
   const work = path.join(folder, "work");
@@ -123,7 +123,7 @@ export async function checkMerge(
 
   // A file to write: `expected`, the target's fingerprint; `exec`, the target's bit, when known; `from`, a merged file.
   const plan = async (c: Extract<Change, { binary: boolean }>, expected: Fingerprint, exec: boolean | undefined, from?: string, pair?: string): Promise<Planned> => {
-    const part = opts.protectedOf?.(c.path);
+    const part = opts.protectedOf(c.path);
     const marks = { ...(part === undefined ? {} : { part }), ...(pair === undefined ? {} : { pair }) };
     if (c.kind === "deleted") return { path: c.path, how: c.kind, expected, ...marks };
     const file = from ?? at(work, c.path);
@@ -173,7 +173,7 @@ export async function checkMerge(
         if (c.kind === "changed") await copyPlain(at(base, c.path), snap);
         else await (await open(snap, "wx")).close();
         await copyPlain(at(work, c.path), theirs);
-        const ran = await threeWay(run, scratch, got.fp.sha256);
+        const ran = await threeWay(run, scratch, got.fp.sha256, MARKER_LABELS);
         if (typeof ran === "object") {
           conflicts.push({ path: c.path });
           continue;
@@ -240,7 +240,9 @@ function onHost(folder: string, folds: boolean): Reads {
 }
 
 // A folder a box runs over, read only through that box's workspace: its look, which says what the box's swap refuses
-// (a link, anything but a plain file, a file with more than one name), and its copy out.
+// (a link, anything but a plain file, a file with more than one name), and its copy out. A path into .git or .tachikoma
+// in any spelling, letter case ignored, is left out before the box is asked, as the host's finder leaves it out there
+// (step 15's review; answers.md, answer 28): the box's look has no such refusal.
 function inBox(ws: Workspace): Reads {
   // The box's path rules, Linux's, where its root is a Linux path; else this system's, as a test's stand-in runs here.
   const p = path.posix.isAbsolute(ws.root) ? path.posix : path.win32;
@@ -251,7 +253,7 @@ function inBox(ws: Workspace): Reads {
     return { fp: fromLook(seen) };
   };
   return {
-    look: async (rel) => sorted(await ws.look(abs(rel))),
+    look: async (rel) => (rel.split("/").some((part) => reserved(part, true)) ? { why: LEFT_OUT.own } : sorted(await ws.look(abs(rel)))),
     take: async (rel, _now, to) => {
       const seen = await ws.copyOut(abs(rel), to);
       const now: Now = seen.kind === "skipped" ? { mark: "notFile" } : sorted(seen);

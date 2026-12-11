@@ -1,5 +1,6 @@
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
 import { NEVER_APPLIED } from "../sandbox/changes.js";
+import { NOT_COPIED } from "../sandbox/snapshot.js";
 
 // The words of subagents that write (release 12b plan, step 3): every line of the plan's section 3.1 to 3.3, W62 to
 // W90, approved by the user with the plan on 2026-12-11 (answers.md item 9), copied as written, with the formatters they
@@ -69,9 +70,16 @@ export const LEFT_OUT = {
   never: "protected, and never mode leaves protected files out",
   print: "protected, and nobody can be asked in -p",
   own: NEVER_APPLIED,
+  // An entry of work/ that is not a file, folder or link (a socket or pipe), in copy mode's own words (answers.md,
+  // answer 30).
+  notCopied: NOT_COPIED,
 } as const;
 export const judgeRefused = (reason: string) => `protected, and the judge refused it: ${reason}`;
 export const notMerged = (left: { path: string; why: string }[]) => `Not merged: ${left.map((l) => `${l.path} (${l.why})`).join("; ")}.`;
+
+// The labels git's conflict markers carry in a writer's merge, in every mode, for the folder merged into, the copy as it
+// was taken and the writer's copy (answers.md, answer 29). Copy mode's own apply keeps its labels (sandbox/apply.ts).
+export const MARKER_LABELS = ["your folder", "the snapshot", "the writer's copy"] as const;
 
 // W68.
 export const nothingChanged = (id: string) => `${id} changed no file, so there was nothing to merge.`;

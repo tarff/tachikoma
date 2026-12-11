@@ -199,16 +199,18 @@ function copyOf(tree: Record<string, string>) {
   return { target, work, copy: { folder, manifest } };
 }
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+// No file is protected in these tests.
+const unprotected = { protectedOf: () => undefined };
 
 describe("checking a merge, with the executable bit", () => {
   it.skipIf(!linux)(`gives another stamp when only a target file's executable bit changed, the bit in what is checked and written ${ONLY}`, async () => {
     const w = copyOf({ "a.txt": "one\ntwo\nthree\n" });
     writeFileSync(path.join(w.work, "a.txt"), "one\ntwo\nTHREE\n");
-    const first = await checkMerge(w.copy, { host: w.target });
+    const first = await checkMerge(w.copy, { host: w.target }, unprotected);
     expect(first.write).toMatchObject([{ path: "a.txt", expected: { kind: "file", exec: false }, source: { exec: false } }]);
     // The bytes as the copy found them; the bit alone changed, so git merges the writer's change in.
     chmodSync(path.join(w.target, "a.txt"), 0o755);
-    const then = await checkMerge(w.copy, { host: w.target });
+    const then = await checkMerge(w.copy, { host: w.target }, unprotected);
     expect(then.conflicts).toEqual([]);
     expect(then.write).toMatchObject([{ path: "a.txt", expected: { kind: "file", sha256: sha("one\ntwo\nthree\n"), exec: true }, source: { sha256: sha("one\ntwo\nTHREE\n"), exec: true } }]);
     expect(then.stamp).not.toBe(first.stamp);
@@ -217,7 +219,7 @@ describe("checking a merge, with the executable bit", () => {
   it.skipIf(!linux)(`plans a writer's change to the executable bit alone as a change ${ONLY}`, async () => {
     const w = copyOf({ "run.sh": "echo hi\n" });
     chmodSync(path.join(w.work, "run.sh"), 0o755);
-    const plan = await checkMerge(w.copy, { host: w.target });
+    const plan = await checkMerge(w.copy, { host: w.target }, unprotected);
     expect(plan.write).toEqual([
       {
         path: "run.sh",

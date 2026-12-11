@@ -331,13 +331,14 @@ const boxRun: DockerRun = async (args, o = {}) => {
 
 // The check, into the host folder or through the box stand-in over it, and every path under the target this process
 // handed node:fs meanwhile: through the box, none.
-async function check(w: CopyWorld, via: "host" | "box", opts: Parameters<typeof checkMerge>[2] = {}): Promise<{ plan: MergePlan; under: string[] }> {
+// No file is protected unless a test says so.
+async function check(w: CopyWorld, via: "host" | "box", opts: Partial<Parameters<typeof checkMerge>[2]> = {}): Promise<{ plan: MergePlan; under: string[] }> {
   const target: Target = via === "host" ? { host: w.target } : { box: new BoxWorkspace("box1", boxRun, w.target) };
   spy.state.paths = [];
   spy.state.on = true;
   let plan: MergePlan;
   try {
-    plan = await checkMerge({ folder: w.folder, manifest: w.manifest }, target, { env: w.env, ...opts });
+    plan = await checkMerge({ folder: w.folder, manifest: w.manifest }, target, { env: w.env, protectedOf: () => undefined, ...opts });
   } finally {
     spy.state.on = false;
   }
@@ -400,6 +401,10 @@ describe.each(["host", "box"] as const)("checking a merge through the %s, with n
     expect(plan.conflicts).toEqual([{ path: "m.txt", markers: w.conflicts("m.txt") }]);
     const markers = readFileSync(w.conflicts("m.txt"), "utf8");
     for (const part of ["<<<<<<<", "the writer's", "the user's", ">>>>>>>"]) expect(markers).toContain(part);
+    // A writer's labels (answers.md, answer 29); copy mode's own apply keeps "the box's copy" (apply.test.ts).
+    expect(markers).toContain("<<<<<<< your folder\n");
+    expect(markers).toContain(">>>>>>> the writer's copy\n");
+    expect(markers).not.toContain("the box's copy");
     expect(plan.write.map((f) => f.path)).toEqual(["a.txt"]);
     // No markers file, nor anything else, in the target.
     expect(state(w.target)).toEqual(was);
@@ -459,6 +464,22 @@ describe.each(["host", "box"] as const)("checking a merge through the %s, with n
       { path: "t.txt", why: LEFT_OUT.retyped },
     ]);
     expect(plan.conflicts).toEqual([]);
+  });
+
+  it("leaves out a path into .git with copy mode's words, the box's look refused as the host's finder refuses it", async () => {
+    const w = copyWorld({ "a.txt": "a\n" });
+    // A manifest entry no snapshot makes, so the path reaches the target's read: a file under .git, which work/ (whose
+    // .git is never listed) no longer holds, so it reads as deleted, and the target still holds it as the copy found it.
+    w.user(".git/config", "[core]\n");
+    mkdirSync(path.join(w.folder, "base", ".git"));
+    writeFileSync(path.join(w.folder, "base", ".git", "config"), "[core]\n");
+    const st = lstatSync(w.at(".git/config"));
+    w.manifest.entries[".git/config"] = { type: "file", sha256: sha("[core]\n"), exec: !windows && (st.mode & 0o100) !== 0, size: st.size, mtimeMs: st.mtimeMs };
+    const was = state(w.target);
+    const { plan } = await check(w, via);
+    expect(plan.leftOut).toEqual([{ path: ".git/config", why: LEFT_OUT.own }]);
+    expect(plan).toMatchObject({ write: [], conflicts: [] });
+    expect(state(w.target)).toEqual(was);
   });
 
   it("marks a protected file with its part, for the decisions", async () => {

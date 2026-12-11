@@ -399,11 +399,14 @@ export function gitRun(opts: Pick<ApplyOptions, "env" | "git">): GitRun | undefi
 // was taken (empty for an added file), and the copy's now. Git merges into the first.
 export const MERGE_FILES = ["yours", "snapshot", "box"] as const;
 
-// Git's three-way merge of MERGE_FILES in `folder` (choice 25), with apply's labels for the markers. `before`: the first
-// file's hash before the run. "clean", or "conflict" with the markers left in the first file, or why git failed.
-export async function threeWay(run: GitRun, folder: string, before: string): Promise<"clean" | "conflict" | { failed: string }> {
-  const labels = ["-L", "your folder", "-L", "the snapshot", "-L", "the box's copy"];
-  const ran = await run(["merge-file", ...labels, ...MERGE_FILES], folder);
+// The labels apply's markers carry, one for each of MERGE_FILES.
+const APPLY_LABELS = ["your folder", "the snapshot", "the box's copy"] as const;
+
+// Git's three-way merge of MERGE_FILES in `folder` (choice 25), with `labels` for the markers: apply's own, or a
+// writer's merge's (release 12b plan, step 15's review; answers.md, answer 29). `before`: the first file's hash before the
+// run. "clean", or "conflict" with the markers left in the first file, or why git failed.
+export async function threeWay(run: GitRun, folder: string, before: string, labels: readonly string[] = APPLY_LABELS): Promise<"clean" | "conflict" | { failed: string }> {
+  const ran = await run(["merge-file", ...labels.flatMap((label) => ["-L", label]), ...MERGE_FILES], folder);
   if (ran.code === 0) return "clean";
   const failed = { failed: `git merge-file failed: ${ran.err.trim().split("\n")[0] || `exit code ${ran.code}`}` };
   // Git's exit code is the number of conflicts, up to 127, and negative on an error (git-merge-file(1)).
