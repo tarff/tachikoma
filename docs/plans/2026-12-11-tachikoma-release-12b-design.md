@@ -248,11 +248,21 @@ merge goes through four steps, each a state the writer shows in `/tasks`:
    **The "after" fingerprint is read, not predicted.** A new file's mode is what the user's umask
    leaves (src/sandbox/apply.ts), and the host's apply and the box's `swapIn`
    (src/sandbox/helper.ts) set modes differently, so the bit a merge asks for need not be the one
-   that lands. So each file is first staged under a temporary name beside its place, its executable
-   bit is then set outright to the merge's value (a set mode is not filtered by the umask), and the
-   staged file's own fingerprint is read back; that read fingerprint is the "after" in the log row,
-   written before the staged file is moved into place. A staged file never moved in is removed by
-   recovery.
+   that lands. So each file goes in three logged steps:
+   - a row naming the temporary file it will be staged as (beside its place) is written first, so a
+     crash after staging always leaves a row that finds it;
+   - the file is staged, its executable bit is set outright to the merge's value (a set mode is not
+     filtered by the umask; the host's apply today only creates with a mode, so it gains this step),
+     and its fingerprint is read back; a second row records that read fingerprint as the "after";
+   - only then is it moved into place.
+
+   Recovery removes a staged file named by a row and never moved in. Through a box, the helper's
+   finishing step today sets the bits, checks and renames in one call (`swapEnd`,
+   src/sandbox/helper.ts), so it is split in two, the read fingerprint coming back before the rename
+   is asked for, with the swap's own record of what it started and wrote (`Flight`,
+   src/exec/workspace.ts) carrying the staged name. And the helper's start keeps a replaced file's
+   own mode (`swapStart`); a merge's executable bit is passed to it instead, so a change to that bit
+   alone is not lost.
 
    The log sits with the writer's copy (`writers/<session>/<tN>/`), and its first row names the
    folder the merge writes into and where its backups go: copy mode's log has neither, as it always
@@ -569,8 +579,9 @@ After release, real token counts from 12b sessions can confirm the per-check cos
   - a crash after a step that only changed the executable bit, and an executable bit changed by
     someone after the crash left alone; on Linux, an added executable file under a umask that
     clears owner execute (such as 177) landing executable and undone after a crash, through both the
-    host's apply and the box's `swapIn`; a staged file never moved in removed; recovery holding
-    the folder's lock;
+    host's apply and the box's `swapIn`; a replaced file whose only change is the executable bit,
+    through both; a crash after staging and before the fingerprint row, the staged file removed;
+    recovery holding the folder's lock;
   - a merge queued behind another while the mode changes from `project` to `ask`: decided again,
     and the question asked with the lock let go;
   - `/clear` and `/resume` refused while a writer runs or waits to merge; a merge between prompts
