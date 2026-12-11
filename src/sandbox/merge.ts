@@ -11,7 +11,11 @@ import type { Made, Staged, Workspace } from "../exec/workspace.js";
 import { fold } from "../safety/protected.js";
 import { type ApplyOptions, gitRun, hardLinked, MERGE_FILES, type Outcome, placeOf, type StagedStep, stagedWrite, threeWay } from "./apply.js";
 import { type Change, changes, NEVER_APPLIED } from "./changes.js";
-import { addRow, type FileStep, type Fingerprint, fingerprintOf, fromLook, nextAttempt, readLog, sameFingerprint, startLog } from "./mergeLog.js";
+import type { DockerRun } from "./docker.js";
+import { boxOver } from "./executor.js";
+import { addRow, type FileStep, type Fingerprint, fingerprintOf, fromLook, newestLog, nextAttempt, readLog, sameFingerprint, startLog } from "./mergeLog.js";
+import { inMergeLock } from "./mergeLock.js";
+import { ignoresCase } from "./mounts.js";
 import { hashFile, type Manifest, reserved } from "./snapshot.js";
 
 // One file a merge writes: its path from the target, with "/"; the target's fingerprint the check saw; and the exact
@@ -397,15 +401,28 @@ interface Sides {
 // back with their backups, the log left without its undone row for recovery (step 17). Each backup is found again as the
 // write found its place, from the backups' root (`place`: placeOf, no part of the way a link), so one whose folder was
 // made a link since is never read; that refusal fails the undo, naming the file and its backup (step 16's review).
-async function undo(sides: Sides, log: string, backups: string, error: string, place: { root: string; rel: string; folds: boolean }): Promise<Written> {
+// Release 12b plan, step 17: an undo a crash cut short is finished the same way, the files staged by its own rows and
+// never moved in removed first; and a staged file a row names and never moved in is removed whatever the target now
+// holds, as a file changed since was not that staged file.
+async function undo(sides: Sides, log: string, backups: string, error: string, place: { root: string; rel: string; folds: boolean }): Promise<Extract<Written, { kind: "undone" | "notUndone" }>> {
   const changed: string[] = [];
   let files: FileStep[] = [];
+  let begun: string[] = [];
   try {
-    files = [...(await readLog(log)).files].reverse();
+    const read = await readLog(log);
+    files = [...read.files].reverse();
+    begun = read.undo.flatMap((u) => (u.staged === undefined ? [] : [u.staged]));
   } catch (err) {
     return { kind: "notUndone", log, backups, error, undoError: errorText(err), changed, notPut: [] };
   }
   const backupOf = (f: FileStep) => (f.before.kind === "file" ? path.join(backups, ...f.path.split("/")) : undefined);
+  try {
+    for (const staged of begun) await sides.drop(staged);
+  } catch (err) {
+    // Nothing put back yet: every file that may have been written.
+    const notPut = files.filter((g) => g.after !== undefined);
+    return { kind: "notUndone", log, backups, error, undoError: errorText(err), changed, notPut: notPut.map((g) => ({ path: g.path, ...(backupOf(g) !== undefined && { backup: backupOf(g) }) })) };
+  }
   for (const [i, f] of files.entries()) {
     try {
       const now = await sides.now(f.path);
@@ -419,12 +436,13 @@ async function undo(sides: Sides, log: string, backups: string, error: string, p
           from = { file: at.file ?? backupOf(f)!, sha256: before.sha256, exec: before.exec ?? false };
         }
         await sides.undo(log, f.path, f.after, from);
-      } else if (sameFingerprint(now, f.before)) {
+      } else {
         if (f.staged !== undefined) {
           await addRow(log, { row: "undo", path: f.path });
           await sides.drop(f.staged);
         }
-      } else changed.push(f.path);
+        if (!sameFingerprint(now, f.before)) changed.push(f.path);
+      }
     } catch (err) {
       // This file, and those still to undo that may have been written.
       const notPut = files.slice(i).filter((g) => g === f || g.after !== undefined);
@@ -446,6 +464,60 @@ async function undo(sides: Sides, log: string, backups: string, error: string, p
     return { kind: "notUndone", log, backups, error, undoError: errorText(err), changed, notPut: [] };
   }
   return { kind: "undone", log, backups, error, changed };
+}
+
+// What recovery of a writer's newest log found and did. `none`: no log, or the newest ended with its undone row, so
+// nothing is left to do; `done`: it ended with its done row, so only the copy's removal is left; `later`: a box runs over
+// the folder the log names, or that cannot be told, so the log is left as it is, for a later launch; `undone`: every
+// step begun undone, but for `changed`, files someone changed since, left as they are (W79's facts); `notUndone`: the
+// undo failed (`error`) and stopped there, `notPut` naming the files not put back, each with its backup when it has one
+// (W80's facts). `target`: the folder the log's first row names.
+export type Recovered =
+  | { kind: "none" }
+  | { kind: "done"; target: string }
+  | { kind: "later"; target: string }
+  | { kind: "undone"; target: string; changed: string[] }
+  | { kind: "notUndone"; target: string; error: string; changed: string[]; notPut: { path: string; backup?: string }[] };
+
+// Release 12b plan, step 17 (design, section 2, "After a crash"): recovery of the newest log of the writer's folder
+// `folder`, as a later launch or `tachi review` runs it, with the writer's own lock held by the caller. A log that ended
+// is read only: its target is not opened. Otherwise the merge lock of the folder its first row names is taken and held
+// throughout (`data`, `say` and `signal` as inMergeLock takes them), and, with it held and before the host first opens
+// that folder, Docker is asked whether a box runs over it (boxOver; `run`); the log is left for later if one does or it
+// cannot be told. Then the steps begun are undone as a failed write's are (undo), on the host, in the folder and from the
+// backups the first row names, never the manifest's: each file judged by what the folder holds now, not by its stage; a
+// staged file a row names and never moved in removed; the folders the attempt may have made (each file's row names the
+// topmost one missing, as a box's swap's own list lived only in the process that crashed) removed while empty; an undo
+// already begun finished. A deleted file a box's merge put back is given what the host's write gives a file it makes
+// (stagedWrite), as the bits the box's look saw lived only in that process too. Each backup is found from the root of
+// its file system, so no part of its way may have become a link since the write found it.
+export async function recoverMerge(folder: string, opts: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal } = {}): Promise<Recovered> {
+  const log = await newestLog(folder);
+  if (!log || log.ended === "undone") return { kind: "none" };
+  const { target, backups } = log;
+  if (log.ended === "done") return { kind: "done", target };
+  const lock = { ...(opts.data !== undefined && { data: opts.data }), ...(opts.say && { say: opts.say }), ...(opts.signal && { signal: opts.signal }) };
+  return inMergeLock(
+    target,
+    async (): Promise<Recovered> => {
+      if ((await boxOver(target, opts.run)) !== "none") return { kind: "later", target };
+      let sides: Sides;
+      let folds: boolean;
+      try {
+        folds = ignoresCase(target);
+        sides = onHostSide(target, folds);
+      } catch (err) {
+        const notPut = [...log.files].reverse().filter((f) => f.after !== undefined);
+        return { kind: "notUndone", target, error: errorText(err), changed: [], notPut: notPut.map((f) => ({ path: f.path, ...(f.before.kind === "file" && { backup: path.join(backups, ...f.path.split("/")) }) })) };
+      }
+      const root = path.parse(backups).root;
+      const rel = path.relative(root, backups).split(path.sep).join("/");
+      const got = await undo(sides, log.file, backups, "", { root, rel, folds });
+      if (got.kind === "notUndone") return { kind: "notUndone", target, error: got.undoError, changed: got.changed, notPut: got.notPut };
+      return { kind: "undone", target, changed: got.changed };
+    },
+    lock,
+  );
 }
 
 // A host folder, written in step 12's logged steps (writeHostFile, stagedWrite), each path found by apply's own finder.
@@ -497,13 +569,16 @@ function onHostSide(folder: string, folds: boolean): Sides {
     unmake: async (files) => {
       for (const f of files) {
         if (f.missing === undefined) continue;
-        // From the file's own folder up to the topmost one the attempt found missing, each only while a real, empty folder.
+        // From the file's own folder up to the topmost one the attempt found missing, each only while a real, empty folder;
+        // one never made, as a crash while they were made leaves it (release 12b plan, step 17), is passed over.
         const parts = f.path.split("/");
         for (let i = parts.length - 1; i >= f.missing.split("/").length; i--) {
           const place = await placeOf(root, parts.slice(0, i).join("/"), false, folds);
           if ("why" in place) break;
           if (!place.file) continue;
-          if (!(await lstat(place.file).catch(() => undefined))?.isDirectory()) break;
+          const st = await lstat(place.file).catch(() => undefined);
+          if (!st) continue;
+          if (!st.isDirectory()) break;
           if (!(await rmdir(place.file).then(() => true, () => false))) break;
         }
       }

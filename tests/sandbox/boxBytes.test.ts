@@ -842,7 +842,7 @@ describe("the box's exact-byte jobs alone", () => {
       run,
     );
     // Removed through the stand-in at once, so a failed assertion cannot leave the exit handler a real `docker rm -f`.
-    onTestFinished(() => shell.stop());
+    onTestFinished(async () => void (await shell.stop()));
     const box = new BoxWorkspace(shell.id, run, root, shell.state);
     await expect(box.copyOut(at("a.txt"), path.join(store, "copy"))).rejects.toMatchObject({ code: "EISDIR" });
     expect(inner.raws()).toHaveLength(1);

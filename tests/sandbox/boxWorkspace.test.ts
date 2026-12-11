@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, type TestContext } from "vitest";
@@ -10,8 +10,10 @@ import { changes } from "../../src/sandbox/changes.js";
 import { docker, type DockerRun, dockerState } from "../../src/sandbox/docker.js";
 import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbox/executor.js";
 import { imageFor } from "../../src/sandbox/image.js";
-import { backupsPlace, checkMerge, writeMerge } from "../../src/sandbox/merge.js";
+import { backupsPlace, checkMerge, type MergePlan, recoverMerge, writeMerge } from "../../src/sandbox/merge.js";
+import { fromLook, readLog } from "../../src/sandbox/mergeLog.js";
 import { CASE_REFUSED, ignoresCase, liveMounts, type Mount } from "../../src/sandbox/mounts.js";
+import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { writerCopy } from "../../src/sandbox/writerCopy.js";
 import { tempDir, TREE } from "../helpers.js";
 import { cleanUp } from "./cleanUp.js";
@@ -314,7 +316,98 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     expect([readdirSync(visible), await ws.readText("/work/a.txt")]).toEqual([[], "a\n"]);
     expect(readdirSync(copy.folder).filter((name) => name.startsWith("merge-"))).toEqual([]);
   });
+
+  // Release 12b plan, step 17, part 1: what the box writes and logs up to a crash just after a file's move, with the
+  // executable bit, in a folder shown to hold it, under a umask in the box that clears the owner's execute bit (as step
+  // 13's test runs its swap). The host cannot open such a folder of the container's own, so nothing here recovers it;
+  // part 2, below, recovers a folder both can open.
+  it("logs, and writes with its bit, an added executable file and a replaced file whose only change is the bit, up to a crash after the move", async (ctx) => {
+    const { box } = await realBox(ctx, {});
+    const folder = await bitFolder(ctx, box);
+    const umasked: DockerRun = (args, o) =>
+      docker(args[0] === "exec" && args[1] === "-i" ? args.map((a, i) => (args[i - 1] === "-c" ? `umask 0177; ${a}` : a)) : args, o);
+    const ws = new BoxWorkspace(box.id, umasked, folder);
+    const modeOf = async (name: string) => (await box.exec(`stat -c %a ${name}`, folder)).stdout.trim();
+    expect(await box.exec("printf 'echo hi\\n' > tool.sh && chmod 644 tool.sh", folder)).toMatchObject({ code: 0 });
+    const copies = copiesIn();
+    for (const [name, expected] of [["new.sh", { kind: "none" as const }], ["tool.sh", fromLook(await ws.look(`${folder}/tool.sh`))]] as const) {
+      const { from, sha256 } = await copies.copy("echo hi\n", 0o644);
+      const writer = tempDir("tachi-boxws-writer-");
+      const manifest: Manifest = { session: "s1", pid: process.pid, root: folder, at: new Date().toISOString(), entries: {}, leftOut: [], ignoresCase: false };
+      const plan: MergePlan = { write: [{ path: name, how: expected.kind === "none" ? "added" : "changed", expected, source: { file: from, sha256, exec: true } }], leftOut: [], conflicts: [], stamp: "" };
+      const backups = { root: tempDir("tachi-boxws-data-"), rel: "copies/s1/backups/t2" };
+      await crashAfterMove(writeMerge({ folder: writer, manifest }, { box: ws }, folder, plan, { backups, step: (at, rel) => (at === "moved" && rel === name ? cut() : undefined) }));
+      const log = await readLog(path.join(writer, "merge-1.jsonl"));
+      expect(log.files).toEqual([{ path: name, before: expected, stage: "staged", staged: expect.any(String), after: { kind: "file", sha256, exec: true } }]);
+      expect((Number.parseInt(await modeOf(name), 8) & 0o100) !== 0).toBe(true);
+      expect(await ws.readText(`${folder}/${name}`)).toBe("echo hi\n");
+    }
+  });
+
+  // Release 12b plan, step 17, part 2: a merge through the box into the fixture's mounted folder, cut just after a
+  // file's move, the box then removed, and recovery run by the host on the same folder, for an added file and a
+  // replaced file. Where the folder holds the executable bit on both sides, the two cases carry the bit, the merge's
+  // swaps run under a umask that clears it; where it does not (Windows), they run without it, and the rows the box wrote
+  // with a bit are recovered all the same (step 11).
+  it("recovers on the host a merge through the box cut after a file's move, once the box is gone", async (ctx) => {
+    for (const kind of ["added", "replaced"] as const) {
+      const { box, folder } = await realBox(ctx, { "a.txt": "a\n", "tool.sh": "echo hi\n" });
+      const bit = await bitOnBothSides(box, folder);
+      if (!bit) ctx.annotate(`${kind}: this folder does not hold the executable bit on both sides, so the bit was not covered here`);
+      const data = tempDir("tachi-boxws-data-");
+      const got = await writerCopy(folder, { session: "s1", id: "t2", description: "a merge cut short" }, data, { box: new BoxWorkspace(box.id) });
+      if ("refused" in got) throw new Error(got.refused);
+      const name = kind === "added" ? "new.sh" : "tool.sh";
+      const file = path.join(got.work, name);
+      if (kind === "added" || !bit) writeFileSync(file, kind === "added" ? "echo new\n" : "echo bye\n");
+      if (bit) chmodSync(file, 0o755);
+      const umasked: DockerRun = (args, o) =>
+        docker(args[0] === "exec" && args[1] === "-i" ? args.map((a, i) => (args[i - 1] === "-c" ? `umask 0177; ${a}` : a)) : args, o);
+      const ws = new BoxWorkspace(box.id, bit ? umasked : docker);
+      const plan = await checkMerge(got, { box: ws }, { protectedOf: () => undefined });
+      expect(plan.write.map((f) => [f.path, f.how])).toEqual([[name, kind === "added" ? "added" : "changed"]]);
+      const backups = backupsPlace({ kind: "session", data }, "s1", "t2");
+      await crashAfterMove(writeMerge(got, { box: ws }, folder, plan, { backups, step: (at, rel) => (at === "moved" && rel === name ? cut() : undefined) }));
+      expect(fromLook(await ws.look(`/work/${name}`))).toMatchObject({ kind: "file", ...(bit && { exec: true }) });
+      // While the box runs over the folder, Docker lists it by its folder label and nothing is touched.
+      expect(await recoverMerge(got.folder, { data })).toEqual({ kind: "later", target: folder });
+      expect(await box.stop()).toBe(true);
+      expect(await recoverMerge(got.folder, { data })).toEqual({ kind: "undone", target: folder, changed: [] });
+      expect(existsSync(path.join(folder, "new.sh"))).toBe(false);
+      // As the test wrote it, with no executable bit.
+      expect([readFileSync(path.join(folder, "tool.sh"), "utf8"), (statSync(path.join(folder, "tool.sh")).mode & 0o100) !== 0]).toEqual(["echo hi\n", false]);
+      expect(readdirSync(folder).sort()).toEqual(["a.txt", "tool.sh"]);
+    }
+  });
 });
+
+// A test's hook's answer that never settles, so the merge it is given to stops there for good, as a crash stops it.
+let reached: (() => void) | undefined;
+const cut = () => {
+  reached?.();
+  return new Promise<void>(() => {});
+};
+// Waits until the merge reaches its cut; a merge that ends first fails the test with what it gave back.
+async function crashAfterMove(merging: Promise<unknown>): Promise<void> {
+  const there = new Promise<void>((resolve) => (reached = resolve));
+  const ended = merging.then((got) => {
+    throw new Error(`the merge ended before its cut: ${JSON.stringify(got)}`);
+  });
+  await Promise.race([there, ended]);
+}
+
+// Whether the mounted folder holds the executable bit both ways: set in the box and read on the host, and set on the
+// host and read in the box. The two probe files are removed by their names.
+async function bitOnBothSides(box: DockerExecutor, folder: string): Promise<boolean> {
+  const set = await box.exec("printf x > bit-in-box.probe && chmod 755 bit-in-box.probe", "/work");
+  const hostSees = set.code === 0 && (statSync(path.join(folder, "bit-in-box.probe")).mode & 0o100) !== 0;
+  writeFileSync(path.join(folder, "bit-on-host.probe"), "x");
+  chmodSync(path.join(folder, "bit-on-host.probe"), 0o755);
+  const boxSees = (await box.exec("stat -c %a bit-on-host.probe", "/work")).stdout.trim() === "755";
+  unlinkSync(path.join(folder, "bit-in-box.probe"));
+  unlinkSync(path.join(folder, "bit-on-host.probe"));
+  return hostSees && boxSees;
+}
 
 // Release 12b plan, step 16: writers' copies of the folder a real box runs over, taken through it into a data folder of
 // the test's own, and a copy's merge checked and written back through it.

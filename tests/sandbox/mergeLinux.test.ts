@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
-import { backupsPlace, checkMerge, writeHostFile, writeMerge } from "../../src/sandbox/merge.js";
+import { backupsPlace, checkMerge, recoverMerge, writeHostFile, writeMerge } from "../../src/sandbox/merge.js";
 import { fingerprintOf, readLog, sameFingerprint, startLog } from "../../src/sandbox/mergeLog.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { writerCopy } from "../../src/sandbox/writerCopy.js";
@@ -262,6 +262,69 @@ describe("undoing a merge, with the executable bit", () => {
     expect(written).toEqual([true, false]);
     expect([runs(path.join(w.target, "run.sh")), readFileSync(path.join(w.target, "run.sh"), "utf8")]).toEqual([true, "echo hi\n"]);
     expect(readdirSync(w.target).sort()).toEqual([".tachikoma", "run.sh", "z.txt"]);
+  });
+});
+
+// Release 12b plan, step 17: a merge cut short at a test hook just after a file's move, as a crash would cut it (the
+// write never goes on), then recovered as a later launch would recover it, with no Docker to ask.
+describe("recovering a merge cut short, with the executable bit", () => {
+  // The check, then the write, cut for good once `rel` is moved in; backups in the target's .tachikoma.
+  async function crashAfterMove(w: ReturnType<typeof copyOf>, rel: string): Promise<void> {
+    const plan = await checkMerge(w.copy, { host: w.target }, unprotected);
+    let reach!: () => void;
+    const reached = new Promise<void>((resolve) => (reach = resolve));
+    const step = (at: StagedStep, p: string) => {
+      if (at !== "moved" || p !== rel) return;
+      reach();
+      return new Promise<void>(() => {});
+    };
+    const backups = backupsPlace({ kind: "project", project: w.target }, "s1", "t2");
+    const ended = writeMerge(w.copy, { host: w.target }, w.target, plan, { backups, step }).then((got) => {
+      throw new Error(`the merge ended before ${rel} was moved: ${JSON.stringify(got)}`);
+    });
+    await Promise.race([reached, ended]);
+  }
+  const recover = (w: ReturnType<typeof copyOf>) => recoverMerge(w.copy.folder, { data: tempDir("tachi-merge-linux-data-"), run: async () => "missing" });
+
+  it.skipIf(!linux)(`removes an added executable file moved in under a umask that clears owner execute ${ONLY}`, async () => {
+    const w = copyOf({ "z.txt": "z\n" });
+    writeFileSync(path.join(w.work, "new.sh"), "echo new\n");
+    chmodSync(path.join(w.work, "new.sh"), 0o755);
+    // The backups' folders made first under the usual umask: a folder made under 0o177 could not be searched by its
+    // owner. The attempt's own folder is made by the merge, and an added file puts nothing in it.
+    mkdirSync(path.join(w.target, ".tachikoma", "backups", "s1", "t2"), { recursive: true });
+    const was = process.umask(0o177);
+    try {
+      await crashAfterMove(w, "new.sh");
+    } finally {
+      process.umask(was);
+    }
+    expect(runs(path.join(w.target, "new.sh"))).toBe(true);
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect(existsSync(path.join(w.target, "new.sh"))).toBe(false);
+    expect(readdirSync(w.target).sort()).toEqual([".tachikoma", "z.txt"]);
+  });
+
+  it.skipIf(!linux)(`puts back a replaced file whose only change was the executable bit ${ONLY}`, async () => {
+    const w = copyOf({ "run.sh": "echo hi\n" });
+    chmodSync(path.join(w.target, "run.sh"), 0o644);
+    chmodSync(path.join(w.work, "run.sh"), 0o755);
+    await crashAfterMove(w, "run.sh");
+    expect(runs(path.join(w.target, "run.sh"))).toBe(true);
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect([runs(path.join(w.target, "run.sh")), readFileSync(path.join(w.target, "run.sh"), "utf8")]).toEqual([false, "echo hi\n"]);
+  });
+
+  it.skipIf(!linux)(`leaves alone, and names, a file whose executable bit someone changed after the crash ${ONLY}`, async () => {
+    const w = copyOf({ "run.sh": "echo hi\n" });
+    chmodSync(path.join(w.target, "run.sh"), 0o644);
+    writeFileSync(path.join(w.work, "run.sh"), "echo bye\n");
+    chmodSync(path.join(w.work, "run.sh"), 0o755);
+    await crashAfterMove(w, "run.sh");
+    // Neither what the merge wrote (its bit set) nor what it found (other bytes).
+    chmodSync(path.join(w.target, "run.sh"), 0o644);
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: ["run.sh"] });
+    expect([bits(path.join(w.target, "run.sh")), readFileSync(path.join(w.target, "run.sh"), "utf8")]).toEqual([0o644, "echo bye\n"]);
   });
 });
 

@@ -2955,7 +2955,7 @@ describe("a sites launch", () => {
     const waits = { setup: 1000, check: 1000 }; // the test's own limits
     const opts = { network: "sites" as const, sites, limits: undefined, session: "s1", waits };
     const started = await sandboxStart(root, ready, opts, io);
-    if (!("exit" in started)) onTestFinished(() => started.box.stop());
+    if (!("exit" in started)) onTestFinished(async () => void (await started.box.stop()));
     return { root, lines, started, calls: s.calls };
   }
   const removals = (calls: string[][]) => calls.filter((c) => c[0] === "rm" || (c[0] === "network" && c[1] === "rm"));

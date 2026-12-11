@@ -12,6 +12,7 @@ import { docker, type DockerRun, dockerState } from "../../src/sandbox/docker.js
 import {
   type BoxOptions,
   boxLimits,
+  boxOver,
   boxUser,
   BoxState,
   DockerExecutor,
@@ -23,6 +24,7 @@ import {
   unlimitedLine,
 } from "../../src/sandbox/executor.js";
 import { imageFor } from "../../src/sandbox/image.js";
+import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { tempDir } from "../helpers.js";
 import { cleanUp } from "./cleanUp.js";
 
@@ -53,6 +55,8 @@ const THIS_PC = info(24, 33518923776);
 const room = async (answer: string) => dockerRoom(fakeDocker(() => ok(`${answer}\n`)).run);
 // The process space this test runs in, as choice 93 names it.
 const HOST = [os.hostname(), process.platform, ...(process.platform === "linux" ? [readlinkSync("/proc/self/ns/pid")] : [])].join("/");
+// The hash a folder's merge lock is named by (A6), which its box's folder label carries (release 12b plan, step 17).
+const lockHash = (folder: string) => path.basename(mergeLockFile(folder, "data"), ".lock");
 const OPTS: BoxOptions = {
   image: "tachikoma-sandbox:0123456789ab",
   folder: path.join(os.tmpdir(), "project"),
@@ -225,6 +229,7 @@ describe("DockerExecutor with a stand-in Docker", () => {
       "-v", `${OPTS.folder}:/work`, "-v", `${path.join(OPTS.folder, "web")}:/work/web`, "-v", `${path.join(OPTS.folder, ".git")}:/work/.git:ro`,
       "--tmpfs", "/work/.tachikoma", "-w", "/work",
       "--label", "tachikoma.session=s1", "--label", `tachikoma.host=${HOST}`, "--label", `tachikoma.pid=${process.pid}`,
+      "--label", `tachikoma.folder=${lockHash(OPTS.folder)}`,
       OPTS.image, "sleep", "infinity",
     ]);
     expect(fake.calls[1]).toEqual(["exec", "b0x", "cat", "/sys/fs/cgroup/memory.events"]);
@@ -274,6 +279,19 @@ describe("DockerExecutor with a stand-in Docker", () => {
     ]);
   });
 
+  // Release 12b plan, step 17 (Q1's answer, (a)): every box carries the folder it mounts at /work as a label, the hash
+  // that folder's merge lock is named by, so a box over a folder is found by the folder alone.
+  it("labels the lead's box and a sites launch's box with the folder each mounts, by its merge lock's hash", async () => {
+    const folder = tempDir("tachi-sites-test-");
+    for (const network of ["off", "on", { ...SITES, folder, check: "c.invalid" }] as const) {
+      const fake = answering(() => ok());
+      await (await DockerExecutor.start({ ...OPTS, network }, fake.run)).stop();
+      const run = fake.calls[0]!;
+      const at = run.indexOf(`tachikoma.folder=${lockHash(OPTS.folder)}`);
+      expect(run[at - 1]).toBe("--label");
+    }
+  });
+
   it("a stop removes the box, the proxy, then the network, and the proxy's folder", async () => {
     const fake = answering(() => ok());
     const folder = tempDir("tachi-sites-test-");
@@ -295,7 +313,8 @@ describe("DockerExecutor with a stand-in Docker", () => {
     });
     const folder = tempDir("tachi-sites-test-");
     const box = await DockerExecutor.start({ ...OPTS, network: { ...SITES, folder, check: "c.invalid" } }, fake.run);
-    await expect(box.stop()).resolves.toBeUndefined();
+    // The box itself was removed (release 12b plan, step 17: the stop says so).
+    await expect(box.stop()).resolves.toBe(true);
     expect(fake.calls.at(-1)).toEqual(["network", "rm", SITES.network]);
   });
 
@@ -695,6 +714,51 @@ describe("BoxState.stopped", () => {
     expect(await stopped(ok("true\n"))).toBe(false);
     expect(await stopped({ code: 1, out: "", err: "Cannot connect to the Docker daemon\n" })).toBe(false);
     expect(await stopped("missing")).toBe(false);
+  });
+
+  // Release 12b plan, step 17: the stop itself says whether the box is known gone, as BoxState.stopped tells it.
+  it("DockerExecutor.stop says the box is gone when its rm -f exited 0, or when it failed and inspect says not running", async () => {
+    const stopping = (rm: Answer, running: string) =>
+      fakeDocker((args) => (args[0] === "run" ? ok("b0x\n") : args[0] === "rm" ? rm : args[0] === "inspect" ? ok(running) : ok("oom_kill 0\n")));
+    const failed: Answer = { code: 1, out: "", err: "Error: boom\n" };
+    expect(await (await DockerExecutor.start(OPTS, stopping(ok(), "true\n").run)).stop()).toBe(true);
+    expect(await (await DockerExecutor.start(OPTS, stopping(failed, "false\n").run)).stop()).toBe(true);
+    expect(await (await DockerExecutor.start(OPTS, stopping(failed, "true\n").run)).stop()).toBe(false);
+    const cannot = fakeDocker((args) => (args[0] === "run" ? ok("b0x\n") : args[0] === "exec" ? ok("oom_kill 0\n") : failed));
+    expect(await (await DockerExecutor.start(OPTS, cannot.run)).stop()).toBe(false);
+  });
+});
+
+// Release 12b plan, step 17 (Q1's answer, (a)): "is a box running over this folder?", by the folder label alone.
+describe("boxOver", () => {
+  const folder = path.join(os.tmpdir(), "project");
+  const PS = ["ps", "-q", "--filter", `label=tachikoma.folder=${lockHash(folder)}`];
+  const VERSION = ["version", "--format", "{{.Server.Os}}"];
+
+  it("asks Docker for a running box with the folder's label: one listed runs, none listed is none", async () => {
+    const listed = fakeDocker(() => ok("b0x\n"));
+    expect(await boxOver(folder, listed.run)).toBe("running");
+    expect(listed.calls).toEqual([PS]);
+    expect(await boxOver(folder, fakeDocker(() => ok("")).run)).toBe("none");
+  });
+
+  it("is none with no docker program or with Docker not running, as boxCheck counts them (copies.ts)", async () => {
+    expect(await boxOver(folder, fakeDocker(() => "missing").run)).toBe("none");
+    const stopped = fakeDocker(() => ({ code: 1, out: "", err: "error during connect: the system cannot find the file specified.\n" }));
+    expect(await boxOver(folder, stopped.run)).toBe("none");
+    expect(stopped.calls).toEqual([PS, VERSION]);
+  });
+
+  it("cannot tell when the listing fails for another reason, or cannot be run", async () => {
+    const fails = fakeDocker((args) => (args[0] === "ps" ? { code: 1, out: "", err: "Error: boom\n" } : ok("linux\n")));
+    expect(await boxOver(folder, fails.run)).toBe("unknown");
+    expect(fails.calls).toEqual([PS, VERSION]);
+    const denied = fakeDocker(() => ({ code: 1, out: "", err: "permission denied while trying to connect\n" }));
+    expect(await boxOver(folder, denied.run)).toBe("unknown");
+    const thrown: DockerRun = async () => {
+      throw new Error("docker was ended by SIGKILL");
+    };
+    expect(await boxOver(folder, thrown)).toBe("unknown");
   });
 });
 

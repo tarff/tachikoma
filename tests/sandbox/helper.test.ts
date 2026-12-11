@@ -304,7 +304,7 @@ describe("a helper answer that is not JSON (choice 106)", () => {
       fake.run,
     );
     // Removed through the stand-in at once, so a failed assertion cannot leave the exit handler a real `docker rm -f`.
-    onTestFinished(() => box.stop());
+    onTestFinished(async () => void (await box.stop()));
     const ws = new BoxWorkspace(box.id, fake.run, "/work", box.state);
     fake.box.running = false;
     await expect(ws.readText("/work/a.txt")).rejects.toThrow(stopped("the box stopped"));

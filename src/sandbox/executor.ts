@@ -6,12 +6,13 @@ import { randomUUID } from "node:crypto";
 import { readlinkSync, rmdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { projectFile } from "../core/datadir.js";
 import { commandEnv, onPath } from "../exec/env.js";
 import type { ExecResult, Executor, Running } from "../exec/executor.js";
 import { CommandLog } from "../exec/log.js";
 import type { Shell } from "../safety/split.js";
 import type { SandboxLimits } from "../settings.js";
-import { docker, type DockerRun, HostFileError } from "./docker.js";
+import { docker, type DockerRun, dockerState, HostFileError } from "./docker.js";
 import type { Mount } from "./mounts.js";
 
 // Memory in bytes, as Docker takes --memory, and CPUs with decimals, as it takes --cpus (choice 75): a default is rounded
@@ -167,6 +168,11 @@ const pidSpace = () => {
   }
 };
 const HOST = [os.hostname(), process.platform, ...(process.platform === "linux" ? pidSpace() : [])].join("/");
+// The label naming the folder a box mounts at /work (release 12b plan, step 17; Q1's answer, (a)): the hash that folder's
+// merge lock is named by (the plan's A6; mergeLock.ts), taken from its real path as datadir.ts's projectFile takes it, so
+// a box over a folder is found by the folder alone, whatever spelling started it.
+const FOLDER_LABEL = "tachikoma.folder";
+const folderHash = (folder: string) => path.basename(projectFile("", folder, ""), ".jsonl");
 // The box's three labels, for what a sites launch makes beside it (8c-2b plan, Step 5), so the sweep finds those too.
 export const tachiLabels = (session: string) => [
   "--label", `tachikoma.session=${session}`, "--label", `tachikoma.host=${HOST}`,
@@ -299,7 +305,8 @@ export class DockerExecutor implements Executor {
   // HOME=/tmp, which every user can write: a Linux user the image does not know has no home (choice 77), and the
   // variables it is given, which `docker exec` passes to each command. Its
   // labels let the next launch find it when this session's process is gone (sweepBoxes): the session, this machine and
-  // this process.
+  // this process; and the folder it mounts, by which recovery and `tachi review` ask whether a box runs over a folder
+  // (release 12b plan, step 17; boxOver).
   static async start(opts: BoxOptions, run: DockerRun = docker): Promise<DockerExecutor> {
     const { memory, cpus, pids } = opts.limits;
     const unlimited = opts.unlimited ?? [];
@@ -328,6 +335,7 @@ export class DockerExecutor implements Executor {
       ...limit("processes", ["--pids-limit", String(pids)]),
       "-v", `${opts.folder}:/work`, ...mounts, "-w", "/work",
       "--label", `tachikoma.session=${opts.session}`, "--label", `tachikoma.host=${HOST}`, "--label", `tachikoma.pid=${process.pid}`,
+      "--label", `${FOLDER_LABEL}=${folderHash(opts.folder)}`,
       ...Object.entries(opts.labels ?? {}).flatMap(([name, value]) => ["--label", `${name}=${value}`]),
       opts.image, "sleep", "infinity",
     ]);
@@ -408,21 +416,24 @@ export class DockerExecutor implements Executor {
   }
 
   // Removes the box. What it held that is kept lives in /work, a host folder (choice 18). A removal that fails leaves the
-  // box to the next launch's sweep; one that worked is recorded in the state (BoxState.removed).
-  async stop(): Promise<void> {
+  // box to the next launch's sweep; one that worked is recorded in the state (BoxState.removed). Gives whether the box is
+  // known gone, as BoxState.stopped tells it (release 12b plan, step 17): its removal worked, or Docker says it is not
+  // running; asked once the rest is removed.
+  async stop(): Promise<boolean> {
     boxes.delete(this.id);
     const got = await this.run(["rm", "-f", this.id]).catch(() => undefined);
     if (got && got !== "missing" && got.code === 0) this.state.removed = true;
     // Then the proxy, then the network, which Docker refuses while a container is joined to it (8c-2b plan, Step 5).
     // One that fails is left to the next launch's sweep.
     const sites = this.sites;
-    if (!sites) return;
+    if (!sites) return this.state.stopped();
     const gone = (r: Awaited<ReturnType<DockerRun>> | undefined) => !!r && r !== "missing" && r.code === 0;
     const proxyGone = gone(await this.run(["rm", "-f", sites.proxy]).catch(() => undefined));
     if (proxyGone) atExit.proxies.delete(sites.proxy);
     const networkGone = gone(await this.run(["network", "rm", sites.network]).catch(() => undefined));
     if (networkGone) atExit.networks.delete(sites.network);
     if (removeProxyFolder(sites.folder)) atExit.folders.delete(sites.folder);
+    return this.state.stopped();
   }
 }
 
@@ -576,6 +587,21 @@ export async function sweepBoxes(run: DockerRun = docker, limitMs = SETUP_LIMIT_
 export async function sessionGone(session: string, run: DockerRun = docker): Promise<boolean> {
   const got = await run(["ps", "-a", "-q", "--filter", `label=tachikoma.session=${session}`]).catch(() => "missing" as const);
   return got === "missing" || got.code !== 0 || got.out.trim() === "";
+}
+
+// Release 12b plan, step 17 (Q1's answer, (a)): whether a box runs over `folder`, asked of Docker by the folder's label
+// (DockerExecutor.start): "running" while it lists a running one; "none" when it lists none, or when Docker is not
+// installed or not running (dockerState), as boxCheck counts them (copies.ts); "unknown" when the listing fails for
+// another reason or cannot be run, and the folder is then not opened. Asked with the folder's merge lock held, just
+// before the host first opens the folder, and never relied on from before the lock was taken: a launch starts a box over
+// a folder inside the same lock (step 31).
+export async function boxOver(folder: string, run: DockerRun = docker): Promise<"none" | "running" | "unknown"> {
+  const got = await run(["ps", "-q", "--filter", `label=${FOLDER_LABEL}=${folderHash(folder)}`]).catch(() => undefined);
+  if (got === "missing") return "none";
+  if (got === undefined) return "unknown";
+  if (got.code === 0) return got.out.trim() === "" ? "none" : "running";
+  const state = await dockerState(run).catch(() => undefined);
+  return state === "missing" || state === "stopped" ? "none" : "unknown";
 }
 
 // process.kill with signal 0 only asks: ESRCH is no such process, EPERM one that is not ours, but alive. `tachi review`
