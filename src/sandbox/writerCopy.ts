@@ -7,7 +7,7 @@
 // its merge still uses is never listed. Step 7 takes the copy on the host; step 9 takes it through a running box, when
 // the folder it copies from is one a box runs over.
 import { realpathSync } from "node:fs";
-import { lstat, mkdir, readdir, readFile, readlink, rename, statfs } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, readlink, rename, rmdir, statfs } from "node:fs/promises";
 import path from "node:path";
 import { privateDir, writePrivate } from "../auth/private.js";
 import { dataDir } from "../core/datadir.js";
@@ -70,6 +70,8 @@ export async function writerCopy(
 ): Promise<{ folder: string; manifest: Manifest; base: string; work: string; record: WriterRecord } | { refused: string }> {
   const folder = path.join(writers(writer.session, data), writer.id);
   let made = false;
+  // The topmost folder this call made above the copy's, writers/ or writers/<session>/, if it made one (step 18's review).
+  let above: string | undefined;
   try {
     const real = realpathSync.native(source);
     const box: BoxSource | undefined = opts.box && { ws: opts.box, tree: await boxTree(opts.box, opts.signal) };
@@ -77,7 +79,7 @@ export async function writerCopy(
     const needed = 2 * (box ? sizeIn(box, folds) : await sizeOf(real, folds, opts.signal));
     const free = await (opts.free ?? freeSpace)(data);
     if (needed > free) return { refused: diskWhy(needed, free) };
-    await mkdir(path.dirname(folder), { recursive: true, mode: 0o700 });
+    above = await mkdir(path.dirname(folder), { recursive: true, mode: 0o700 });
     await mkdir(folder); // not recursive: never into one already there
     made = true;
     privateDir(folder);
@@ -90,9 +92,24 @@ export async function writerCopy(
     // A removal that fails leaves the copy under its holding name, never listed, for a later launch to settle (step
     // 31); the reason or the stop is what is given back, not the removal's own error (step 7's review).
     if (made) await (opts.remove ?? removeCopy)(folder).catch(() => {});
+    if (above !== undefined) await unmade(path.dirname(folder), above);
     if (opts.signal?.aborted) throw err;
     // One full stop of the copy's own words dropped, as W72 ends with its own (step 7's review).
     return { refused: copyWhy(errorText(err).replace(/\.$/, "")) };
+  }
+}
+
+// The folders a refused or stopped copy made above its own, removed from `from` (writers/<session>/) up to `top`, the
+// first that call made, so nothing is left behind (step 18's review). Each only while empty (rmdir removes nothing
+// else), so one that holds another copy, or this copy where its removal failed, stays, with every folder above it.
+async function unmade(from: string, top: string): Promise<void> {
+  for (let dir = from; ; dir = path.dirname(dir)) {
+    try {
+      await rmdir(dir);
+    } catch {
+      return;
+    }
+    if (dir === top) return;
   }
 }
 

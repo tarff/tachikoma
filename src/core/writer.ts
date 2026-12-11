@@ -9,6 +9,8 @@ import { changes } from "../sandbox/changes.js";
 import type { Manifest } from "../sandbox/snapshot.js";
 import { keep, removeWriter, writerCopy, writerLock, type WriterRecord } from "../sandbox/writerCopy.js";
 import type { Tool } from "../tools/tool.js";
+import { errorText } from "./types.js";
+import { copyWhy } from "./writerText.js";
 
 // A writer's copy, as writerCopy made it: its folder `writers/<session>/<tN>/`, the manifest still under its holding
 // name, base/, work/ and its record.
@@ -30,9 +32,15 @@ export interface Kit {
 }
 
 // The writer's copy, once it has its place, or why it could not be made, in W72's words. The data folder is made first,
-// as writerCopy reads its free space and refuses when it is not there yet (step 10's note). A stop is thrown on.
+// as writerCopy reads its free space and refuses when it is not there yet (step 10's note); one that cannot be made is a
+// copy that cannot be made, in W72's words with its error's, one full stop dropped as writerCopy drops it (step 18's
+// review). A stop is thrown on.
 export async function copyFor(kit: Kit, writer: { id: string; description: string }, signal: AbortSignal): Promise<WriterCopy | { refused: string }> {
-  await mkdir(kit.data, { recursive: true, mode: 0o700 });
+  try {
+    await mkdir(kit.data, { recursive: true, mode: 0o700 });
+  } catch (err) {
+    return { refused: copyWhy(errorText(err).replace(/\.$/, "")) };
+  }
   return writerCopy(kit.folder, { session: kit.session(), id: writer.id, description: writer.description }, kit.data, { signal });
 }
 

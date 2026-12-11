@@ -136,6 +136,35 @@ describe("writerCopy", () => {
     expect(existsSync(w.writer("t2"))).toBe(false);
   });
 
+  // Step 18's review, F2: the folders above the copy's that the call made, writers/ and writers/<session>/, go too.
+  it("leaves no writers/ folder behind after a refused or stopped copy in a new session", async () => {
+    const w = world({ "a.txt": "one\n" });
+    const copied = () => {
+      throw new Error("made-up read failure");
+    };
+    expect(await writerCopy(w.root, t2, w.data, { ...roomy, copied })).toEqual({ refused: copyWhy("made-up read failure") });
+    expect(existsSync(path.join(w.data, "writers"))).toBe(false);
+    // Stopped after its first file, with more to copy.
+    const more = world(TREE);
+    const stop = new AbortController();
+    await expect(writerCopy(more.root, t2, more.data, { ...roomy, copied: () => stop.abort(), signal: stop.signal })).rejects.toThrow(/aborted/i);
+    expect(existsSync(path.join(more.data, "writers"))).toBe(false);
+  });
+
+  it("keeps a session's folder it did not make, and one holding another copy, after a refused copy", async () => {
+    const w = world({ "a.txt": "one\n" });
+    const copied = () => {
+      throw new Error("made-up read failure");
+    };
+    mkdirSync(path.join(w.data, "writers", "s1"), { recursive: true });
+    expect("refused" in (await writerCopy(w.root, t2, w.data, { ...roomy, copied }))).toBe(true);
+    expect(existsSync(path.join(w.data, "writers", "s1"))).toBe(true);
+    const first = await made(w.root, { ...t2, id: "t1" }, w.data, roomy);
+    expect("refused" in (await writerCopy(w.root, t2, w.data, { ...roomy, copied }))).toBe(true);
+    expect(existsSync(path.join(first.work, "a.txt"))).toBe(true);
+    expect(existsSync(w.writer("t2"))).toBe(false);
+  });
+
   // Step 7's review: a removal that fails leaves the copy under its holding name, for the next launch, and the reason
   // or the stop still comes back, not the removal's own error.
   it("gives the reason back when the failed copy cannot be removed", async () => {

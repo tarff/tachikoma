@@ -372,6 +372,19 @@ describe("a writer runs in its copy", () => {
     expect(w.merges).toEqual([]);
   });
 
+  // Step 18's review, F1: a data folder that cannot be made is a copy that cannot be made, so W72.
+  it("fails with W72 when the data folder cannot be made, sending nothing", async () => {
+    const worker = new Held();
+    const w = await world({ worker });
+    writeFileSync(w.data, "a file where the data folder goes");
+    const t = w.write();
+    const r = await t.done;
+    expect(r.state).toBe("failed");
+    expect(r.text).toMatch(/^t1 was not started: the project could not be copied: EEXIST: .*\.$/);
+    expect(worker.asked).toEqual([]);
+    expect(readFileSync(w.data, "utf8")).toBe("a file where the data folder goes");
+  });
+
   it("makes the data folder when it is not there yet, so the copy's disk check can read it", async () => {
     const worker = new FakeProvider("w", [reply("done")]);
     const w = await world({ worker });
