@@ -122,6 +122,21 @@ describe("writerText: what the model reads (W62 to W72, W75)", () => {
     expect(text.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT);
     expect(text.startsWith("Nothing was merged from t2: ")).toBe(true);
     expect(text).toMatch(/\n\[cut: \d+ more characters\]\nThe copy is kept for the user's tachi review\.$/);
+    // The cut fills the limit, by truncateLeaving's arithmetic (src/core/session.ts): the text before the last line is
+    // given the limit less that line and its newline, less the marker as long as it would be for the whole text; what is
+    // kept is the uncut text's start, and the marker's count is the rest of it.
+    const last = "\nThe copy is kept for the user's tachi review.";
+    const whole = [
+      "Nothing was merged from t2: these files were also changed in the folder since its copy was taken and could not be merged: big.txt.",
+      "big.txt, with both versions marked:",
+      markers.split("\n").map((line, i) => `${String(i + 1).padStart(6)}\t${line}`).join("\n"),
+    ].join("\n");
+    const at = text.lastIndexOf("\n[cut: ");
+    const kept = text.slice(0, at);
+    const cut = Number(/^\n\[cut: (\d+) more characters\]/.exec(text.slice(at))![1]);
+    expect(whole.startsWith(kept)).toBe(true);
+    expect(kept.length + cut).toBe(whole.length);
+    expect(kept.length).toBe(MAX_TOOL_OUTPUT - last.length - `\n[cut: ${whole.length} more characters]`.length);
   });
 
   it("says nothing merged for each other reason, the kept-copy sentence only when the copy holds changes (W71)", () => {
