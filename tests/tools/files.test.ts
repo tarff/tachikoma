@@ -308,6 +308,36 @@ describe("a place in the data folder", () => {
     expect(existsSync(path.join(work, "new.txt"))).toBe(false);
   });
 
+  // Step 6's review: a place counts only when its folder is inside the data folder; one that is the data folder, or
+  // holds it, is ignored.
+  it("ignores a place that is the data folder or holds it, refusing its files with today's words", async () => {
+    const { top, data } = await world();
+    const login = path.join(data, "chatgpt.json");
+    for (const place of [data, top, path.join(data, ".", "..", "data")]) {
+      for (const root of [top, path.join(data, "writers", "s1", "t2", "work")]) {
+        const ctx = context(root, [{ path: place, write: true }]);
+        await expect(readFileTool.run({ path: login }, ctx)).rejects.toThrow(`${login} ${refused}`);
+        await expect(writeFileTool.run({ path: login, content: "x" }, ctx)).rejects.toThrow(`${login} ${refused}`);
+        await expect(editFileTool.run({ path: login, old_text: "{}", new_text: "[]" }, ctx)).rejects.toThrow(`${login} ${refused}`);
+      }
+    }
+    expect(await readFile(login, "utf8")).toBe("{}");
+  });
+
+  // Step 6's review: a path in more than one place is read-only when any of them is, whatever the order given.
+  it("refuses a write with W65 in a place for writing inside one for reading only, given in either order", async () => {
+    const { top, data, work } = await world();
+    const t2 = path.join(data, "writers", "s1", "t2");
+    const file = path.join(work, "a.txt");
+    for (const places of [[{ path: t2, write: false }, { path: work, write: true }], [{ path: work, write: true }, { path: t2, write: false }]]) {
+      const ctx = context(top, places);
+      expect(await readFileTool.run({ path: file }, ctx)).toBe("     1\twork");
+      await expect(writeFileTool.run({ path: file, content: "x" }, ctx)).rejects.toThrow(inKeptCopy(file));
+      await expect(editFileTool.run({ path: file, old_text: "work", new_text: "x" }, ctx)).rejects.toThrow(inKeptCopy(file));
+    }
+    expect(await readFile(file, "utf8")).toBe("work");
+  });
+
   it("refuses everything there, the place included, when the workspace is made with no list", async () => {
     const { top, work } = await world();
     const ctx = context(work, []);

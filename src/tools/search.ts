@@ -8,7 +8,7 @@ import { dataDir, settingsDir } from "../core/datadir.js";
 import { errorText } from "../core/types.js";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
 import type { Match } from "../exec/workspace.js";
-import { leaves, type Place, programEnvironment, resolveIn, settingsName } from "./files.js";
+import { leaves, type Place, placesIn, programEnvironment, resolveIn, settingsName } from "./files.js";
 import { defineTool, type ToolContext } from "./tool.js";
 
 export type Rules = { base: string; rules: ReturnType<typeof ignore> }[];
@@ -118,8 +118,9 @@ export async function* filesIn(
   places: readonly Place[] = [],
 ): AsyncGenerator<string> {
   const real = await realpath(abs);
-  const open: Places = { given: places, real: (await Promise.all(places.map((p) => realpath(p.path).catch(() => undefined)))).filter((p) => p !== undefined) };
-  const data = places.length ? await realpath(dataDir()).catch(() => undefined) : undefined;
+  // Only the places that count (files.ts, placesIn): one that is the data folder or holds it opens nothing (step 6's review).
+  const open: Places = { given: places, real: placesIn(places).map((p) => p.real) };
+  const data = open.real.length ? await realpath(dataDir()).catch(() => undefined) : undefined;
   const shut = (folder: string) => data !== undefined && !leaves(path.relative(data, folder)) && !open.real.some((p) => !leaves(path.relative(p, folder)));
   // The rules of each folder above the start, from the project root down; the walk reads the start's own.
   const rules: Rules = [];

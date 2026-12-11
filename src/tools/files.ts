@@ -207,18 +207,34 @@ export const noted = (shown: string): boolean => shown.endsWith(NOWHERE) || show
 // Which folders is the business of whoever makes the workspace; every other path in the data folder stays refused.
 export type Place = { path: string; write: boolean };
 
-// The place `real` is in, by what each place's real folder is (its volume and file number) against each folder on the
-// way up from `real`, as inData compares the data folder; none for a place that is not there or cannot be told.
-function placeOf(places: readonly Place[], real: string): Place | undefined {
-  return places.find((place) => {
-    const at = realTarget(path.resolve(place.path));
-    const id = at ? statSync(at, { bigint: true, throwIfNoEntry: false }) : undefined;
-    if (!id?.isDirectory()) return false;
-    for (let p = real; ; p = path.dirname(p)) {
-      if (same(folderOf(p), id)) return true;
-      if (path.dirname(p) === p) return false;
-    }
+// Whether `p` is the folder `id` is, or inside it: each folder on the way up compared by what it is (its volume and file
+// number), as inData compares the data folder.
+function under(p: string, id: BigIntStats): boolean {
+  for (let q = p; ; q = path.dirname(q)) {
+    if (same(folderOf(q), id)) return true;
+    if (path.dirname(q) === q) return false;
+  }
+}
+
+// The places that count, each with its real folder and what that folder is: only those whose folder is inside the data
+// folder, below it, compared by what the folders are. One that is the data folder or holds it, one outside it, and one
+// not there or whose place cannot be told are left out, so they open nothing (step 6's review).
+export function placesIn(places: readonly Place[]): { write: boolean; real: string; id: BigIntStats }[] {
+  const data = realTarget(path.resolve(dataDir()));
+  const top = data ? statSync(data, { bigint: true, throwIfNoEntry: false }) : undefined;
+  if (!top) return [];
+  return places.flatMap((place) => {
+    const real = realTarget(path.resolve(place.path));
+    const id = real ? statSync(real, { bigint: true, throwIfNoEntry: false }) : undefined;
+    return real && id?.isDirectory() && under(path.dirname(real), top) ? [{ write: place.write, real, id }] : [];
   });
+}
+
+// Whether `real` is in one of the places that count, and whether it may be written there: not when any place it is in is
+// for reading only, whatever the order the places were given in (step 6's review).
+function placeOf(places: readonly Place[], real: string): { write: boolean } | undefined {
+  const holding = placesIn(places).filter((p) => under(real, p.id));
+  return holding.length ? { write: holding.every((p) => p.write) } : undefined;
 }
 
 // `shown` is what the approval prompt names: the path, plus where it really leads when a link, or Windows' own

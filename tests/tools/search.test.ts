@@ -416,6 +416,17 @@ describe("the search tools in a place in the data folder", () => {
     expect(await searchFilesTool.run({ pattern: "token", path: "data/writers/s1/t2/work" }, ctx)).toBe("data/writers/s1/t2/work/a.txt:1: token work\ndata/writers/s1/t2/work/src/b.txt:1: token deeper");
   });
 
+  // Step 6's review: a place that is the data folder, or holds it, is ignored, so the walk still skips the data folder.
+  it("ignore a place that is the data folder or holds it", async () => {
+    const { top, data } = await world();
+    for (const place of [data, top]) {
+      const ctx = context(top, [{ path: place, write: true }]);
+      expect(await findFilesTool.run({ pattern: "**/*" }, ctx)).toBe("own.txt");
+      expect(await searchFilesTool.run({ pattern: "token" }, ctx)).toBe("own.txt:1: token own");
+      await expect(searchFilesTool.run({ pattern: "token", path: "data" }, ctx)).rejects.toThrow(refused);
+    }
+  });
+
   it("refuse all of the data folder, the place included, with no list", async () => {
     const { top, work } = await world();
     await expect(findFilesTool.run({ pattern: "**/*" }, context(work, []))).rejects.toThrow(refused);
