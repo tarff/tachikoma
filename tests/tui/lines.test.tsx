@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ToolOutcome } from "../../src/core/bus.js";
 import type { TodoItem } from "../../src/tools/todo.js";
 import type { CommandTask, Task } from "../../src/core/tasks.js";
+import { WRITER_STATES } from "../../src/core/writerText.js";
 import { names } from "../../src/tui/app/constants.js";
 import { Printed } from "../../src/tui/Conversation.js";
 import type { Message } from "../../src/core/types.js";
@@ -167,6 +168,21 @@ describe("taskRows", () => {
     expect(rows.filter((_, i) => i % 2 === 0).map((r) => [r.mark, r.color])).toEqual([["◐", "muted"], ["✓", "success"], ["✗", "error"], ["⊘", "muted"]]);
     expect(rows[1]!.text).toBe("⎿ claude-haiku-5-5 · waiting");
     expect(rows[3]!.text).toBe("⎿ claude-haiku-5-5 · 10s · ↓ 1.2k tokens · $0.01");
+  });
+
+  // Release 12b plan, step 20 (W76): a writer's state, in the place where a waiting subagent says `waiting`; with no state
+  // of its own a running writer's line is any running subagent's.
+  it("says a writer's state where a waiting subagent says waiting, each of W76's", () => {
+    const states = Object.entries(WRITER_STATES) as [keyof typeof WRITER_STATES, string][];
+    for (const [stage, words] of states) {
+      expect(taskRows([task({ writes: true, stage })], 10, now)[1]!.text).toBe(`⎿ claude-haiku-5-5 · ${words}`);
+    }
+    expect(states.map(([, words]) => words)).toEqual([
+      "copying the project", "waiting for a container", "starting its container", "waiting for its subagents",
+      "waiting for your answer to merge", "waiting to merge", "checking the merge", "writing the merge",
+    ]);
+    expect(shown([task({ writes: true })])).toEqual(shown([task({})]));
+    expect(taskRows([task({ writes: true, state: "waiting" })], 10, now)[1]!.text).toBe("⎿ claude-haiku-5-5 · waiting");
   });
 
   it("puts running ones first, leaves out those taken off the panel, and says how many more do not fit", () => {

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -6,19 +6,20 @@ import { withLock } from "../../src/auth/lock.js";
 import { privateDir } from "../../src/auth/private.js";
 import { BudgetRefusal } from "../../src/core/budget.js";
 import { judgeNotAsked } from "../../src/core/budgetText.js";
-import { type Action, type Ask, type Judge, type Mode, type Own, type Owner, PermissionGate } from "../../src/core/permissions.js";
+import { type Action, type Ask, type Judge, type MergeChanges, type Mode, type Own, type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message, Provider, Turn } from "../../src/core/types.js";
-import { decide, type Kit, type WriterCopy } from "../../src/core/writer.js";
-import { judgeRefused, LEFT_OUT, NOT_MERGED, notReadForJudge, otherHalf, outsideCopy, WHERE, writerPrompt } from "../../src/core/writerText.js";
+import { decide, type Decided, keptPlaces, type Kit, mergeCopy, type WriterCopy } from "../../src/core/writer.js";
+import { conflictOff, inKeptCopy, judgeRefused, LEFT_OUT, NOT_MERGED, nothingMerged, notReadForJudge, otherHalf, outsideCopy, WHERE, writerPrompt } from "../../src/core/writerText.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { judgeOf } from "../../src/safety/judge.js";
-import type { MergePlan, Planned } from "../../src/sandbox/merge.js";
-import { inMergeLock } from "../../src/sandbox/mergeLock.js";
+import { checkMerge, type MergePlan, type Planned } from "../../src/sandbox/merge.js";
+import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { heldCopies, keptCopies } from "../../src/sandbox/writerCopy.js";
+import { type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
 import { Bus, callTool, FakeProvider, fileTempDir, Held, reply, tempDir } from "../helpers.js";
@@ -500,10 +501,11 @@ describe("a writer's id after a resume", { timeout: 15_000 }, () => {
 // checked plan (step 15) and the lead's gate, all made with no lock held. The plans are made by hand: the decisions read
 // only what is to be written, each file's protected part and new text, what is left out, what conflicts and the stamp.
 describe("the merge's decisions, by mode", () => {
-  const KEY = "d"; // W73's key is step 20's decision; the decisions are given it
   const PAUSED = "Auto mode paused after 3 refusals; approving this resumes it.";
   const PRINT = "Not allowed in -p mode, where nobody can approve it"; // the -p gate's refusal (cli.tsx)
-  type Asked = { summary: string; detail?: string; note?: string; owner?: Owner };
+  type Asked = { summary: string; detail?: string; note?: string; owner?: Owner; changes?: MergeChanges };
+  // The copy a merge question can show (step 20's changes key), handed through to every question unchanged.
+  const CHANGES = { session: "s1", folder: "/made/up/writers/s1/t2", manifest: {} as MergeChanges["manifest"], protection: { hooks: [], files: [] } };
 
   // A plan, deletes first as checkMerge orders it, each new text in a real file (the judge's detail).
   function planOf(files: { path: string; how: Planned["how"]; part?: string; text?: string | Buffer; pair?: string }[], more: Partial<MergePlan> = {}): MergePlan {
@@ -524,11 +526,11 @@ describe("the merge's decisions, by mode", () => {
     { path: ".husky/pre-commit", how: "changed" as const, part: ".husky", text: "npm test\n" },
     { path: "new.txt", how: "added" as const },
   ];
-  // W73 and W74 for MIXED, as the plan's section 3.2 words them.
+  // W73 and W74 for MIXED, as the plan's section 3.2 words them. W73's "<key> shows the changes" is drawn by the window
+  // under either question, naming the key bound there (step 20; answers.md, answers 49 and 50), so W73 has no note here.
   const W73 = {
     summary: "merge t2 (fix the tests)'s changes into your project: 5 files",
     detail: "deleted old.txt\ndeleted .vscode/settings.json (protected: .vscode)\nchanged a.txt\nchanged .husky/pre-commit (protected: .husky)\nadded new.txt",
-    note: "d shows the changes",
   };
   const W74 = {
     summary: "merge t2 (fix the tests)'s changes to protected files into your project: 2 files",
@@ -545,9 +547,11 @@ describe("the merge's decisions, by mode", () => {
     const asked: Asked[] = [];
     const answers: ((yes: boolean) => void)[] = [];
     const judged: { action: Action; own?: Own }[] = [];
-    const ask: Ask = (summary, detail, owner, _plain, _warnings, note) =>
+    const open: boolean[] = []; // the merge told a question opened (true) and closed (false), for W76
+    const ask: Ask = (summary, detail, owner, _plain, _warnings, note, _oneRow, _tool, _uncalled, changes) =>
       new Promise((resolve) => {
-        asked.push({ summary, ...(detail === undefined ? {} : { detail }), ...(note ? { note } : {}), ...(owner ? { owner } : {}) });
+        asked.push({ summary, ...(detail === undefined ? {} : { detail }), ...(note ? { note } : {}), ...(owner ? { owner } : {}), ...(changes ? { changes } : {}) });
+        expect(open.at(-1)).toBe(true);
         answers.push(resolve);
         if (owner?.signal.aborted) return resolve(false);
         owner?.signal.addEventListener("abort", () => resolve(false), { once: true });
@@ -562,9 +566,10 @@ describe("the merge's decisions, by mode", () => {
     const stop = new AbortController();
     const owner: Owner = { name: "t2 (fix the tests)", signal: stop.signal, stop: () => stop.abort(), id: "t2" };
     const own: Own = { calls: () => [{ name: "write_file", input: { path: "a.txt" } }], bus: new Bus() };
-    const run = (plan: MergePlan) => decide(plan, { gate, own, owner, writer: { id: "t2", description: "fix the tests" }, where: WHERE.project, key: KEY });
+    const run = (plan: MergePlan) =>
+      decide(plan, { gate, own, owner, writer: { id: "t2", description: "fix the tests" }, where: WHERE.project, changes: CHANGES, asking: (o) => void open.push(o) });
     const questions = () => asked.map(({ summary, detail, note }) => ({ summary, ...(detail === undefined ? {} : { detail }), ...(note ? { note } : {}) }));
-    return { gate, asked, answers, judged, stop, owner, own, run, questions };
+    return { gate, asked, answers, judged, stop, owner, own, run, questions, open };
   }
 
   it("asks one question in ask mode, in a window, naming the subagent and listing every file, protected ones marked; a yes merges them all", async () => {
@@ -575,6 +580,25 @@ describe("the merge's decisions, by mode", () => {
     expect(d.asked[0]!.owner).toBe(d.owner);
     expect(got).toEqual({ kind: "merge", write: plan.write, leftOut: plan.leftOut, version: d.gate.version, stamp: "the plan's stamp" });
     expect(d.judged).toEqual([]);
+  });
+
+  // Step 20: each question carries the copy for the changes key, and is bracketed by the merge's W76 state.
+  it("hands every merge question the copy its changes key shows, and says each question's opening and closing", async () => {
+    for (const [mode, plan] of [["ask", planOf(MIXED)], ["project", planOf(MIXED)]] as const) {
+      const d = decider(mode);
+      await d.run(plan);
+      expect([mode, d.asked.map((a) => a.changes)]).toEqual([mode, [CHANGES]]);
+      expect(d.open).toEqual([true, false]);
+    }
+    const paused = decider("auto", { judge: async () => ({ allow: false, reason: "No." }) });
+    const run: Action = { kind: "shell", outside: false, summary: "run: echo hi", command: "echo hi" };
+    for (let i = 0; i < 3; i++) await expect(paused.gate.require(run)).rejects.toThrow("The judge refused: No.");
+    await paused.run(planOf(MIXED));
+    expect(paused.asked.at(-1)!.changes).toBe(CHANGES);
+    expect(paused.open).toEqual([true, false]);
+    const never = decider("never");
+    await never.run(planOf(MIXED));
+    expect([never.asked, never.open]).toEqual([[], []]);
   });
 
   it("merges nothing after a no in ask mode", async () => {
@@ -956,5 +980,400 @@ describe("the merge's decisions, by mode", () => {
     expect(withLock).not.toHaveBeenCalled();
     free();
     await holding;
+  });
+});
+
+// Release 12b plan, step 20: the merge joined up. A writer's kit merges for real (mergeCopy), as cli.tsx gives it with
+// the sandbox off: its copy checked against the project (step 15), decided by mode (step 19), checked again and written
+// under the project's merge lock (steps 14 and 16), the lead's session told files changed, and the copy removed or kept.
+// Fake models drive every writer; the project, the data folder and the copies are real temporary folders.
+describe("the merge joined up", { timeout: 30_000 }, () => {
+  type Question = { summary: string; detail?: string; note?: string; owner?: Owner; changes?: MergeChanges };
+
+  // A project with a.txt, and a writer's kit merging into it through the lead's gate in `mode`, the lead's own
+  // workspace given each kept copy's work/ and conflicts/ to read, as cli.tsx gives it. `onAsk` answers each question
+  // (yes when not given; with -p the gate reports a refusal). `refreshed` counts the kit's call that tells the lead's
+  // session files changed; `stages` each task's W76 states in order, one said again not repeated.
+  async function merging(o: {
+    worker: Provider | (() => Provider);
+    mode?: Mode;
+    headless?: boolean;
+    onAsk?: (q: Question) => boolean | Promise<boolean>;
+    wrap?: (merge: Kit["merge"]) => Kit["merge"];
+  }) {
+    const top = tempDir("tachi-merge-");
+    const data = path.join(top, "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    const project = path.join(top, "project");
+    mkdirSync(project);
+    writeFileSync(path.join(project, "a.txt"), "one\ntwo\nthree\nfour\nfive\n");
+    const headless = o.headless ?? false;
+    const asked: Question[] = [];
+    const ask: Ask = async (summary, detail, owner, _plain, _warnings, note, _oneRow, _tool, _uncalled, changes) => {
+      const q = { summary, ...(detail === undefined ? {} : { detail }), ...(note ? { note } : {}), ...(owner ? { owner } : {}), ...(changes ? { changes } : {}) };
+      asked.push(q);
+      if (headless) return false;
+      return o.onAsk ? o.onAsk(q) : true;
+    };
+    const gate = new PermissionGate(o.mode ?? "project", ask, headless ? "Not allowed in -p mode" : undefined, { root: project, headless });
+    const places: Place[] = [];
+    const lead = new LocalWorkspace(project, places);
+    let refreshed = 0;
+    const bus = new Bus();
+    const notes: string[] = [];
+    bus.on("note", (line) => void notes.push(line));
+    const merge: Kit["merge"] = (copy, answer, w) =>
+      mergeCopy(copy, answer, w, { gate, folder: project, data, where: WHERE.project, filesChanged: () => void refreshed++, say: (line) => bus.emit("note", line) });
+    const kit: Kit = {
+      folder: project,
+      data,
+      session: () => "s1",
+      tools: WRITER_TOOLS,
+      instructions: "",
+      merge: o.wrap ? o.wrap(merge) : merge,
+      kept: (copy) => void places.push(...keptPlaces(copy)),
+    };
+    const worker = o.worker;
+    const tasks = new Tasks({
+      bus,
+      max: 8,
+      worker: typeof worker === "function" ? worker : () => worker,
+      system: "sub",
+      tools: SUBAGENT_TOOLS,
+      ctx: { root: project, executor: new LocalExecutor(), workspace: lead, gate },
+      kit,
+    });
+    const stages = new Map<string, (string | undefined)[]>();
+    bus.on("tasks", () => {
+      for (const t of tasks.all) {
+        if (t.kind !== "subagent") continue;
+        const seen = stages.get(t.id) ?? [];
+        if (seen.length === 0 || seen.at(-1) !== t.stage) seen.push(t.stage);
+        stages.set(t.id, seen);
+      }
+    });
+    const write = (description = "edit") => tasks.start("change things", { description, background: false, writes: true });
+    const copyOf = (id = "t1") => path.join(data, "writers", "s1", id);
+    // The lead's own file tools, over its workspace, its merge lock the project's, as cli.tsx gives them.
+    const ctx = {
+      root: project,
+      executor: new LocalExecutor(),
+      workspace: lead,
+      gate,
+      locked: <T,>(fn: () => Promise<T>, signal?: AbortSignal) => inMergeLock(project, fn, { data, ...(signal && { signal }) }),
+    };
+    const read = (p: string) => readFileTool.run({ path: p }, ctx);
+    const leadWrite = (p: string, content: string) => writeFileTool.run({ path: p, content }, ctx);
+    const merges = () => asked.filter((q) => q.summary.startsWith("merge "));
+    return { top, data, project, asked, merges, gate, bus, tasks, write, copyOf, refreshed: () => refreshed, stages, notes, read, leadWrite };
+  }
+  const file = (root: string, rel: string) => readFileSync(path.join(root, ...rel.split("/")), "utf8");
+  const writing = (rel: string, content: string, answer = "done") =>
+    new FakeProvider("w", turns(callTool("c1", "write_file", { path: rel, content }), reply(answer)));
+  // Holds the project's merge lock, as another merge would, until `free` is called.
+  async function holdLock(project: string, data: string) {
+    let free!: () => void;
+    const held = inMergeLock(project, () => new Promise<void>((r) => (free = r)), { data });
+    await vi.waitFor(() => expect(free).toBeTypeOf("function"));
+    return { free: () => free(), held };
+  }
+
+  it("merges a clean change into the project, the lead getting the answer then W66, the copy removed and the lead told once", async () => {
+    const worker = new FakeProvider("w", turns(
+      callTool("c1", "write_file", { path: "new.txt", content: "hi\n" }),
+      callTool("c2", "edit_file", { path: "a.txt", old_text: "two", new_text: "TWO" }),
+      reply("I added new.txt and changed a.txt."),
+    ));
+    const w = await merging({ worker });
+    expect(await w.write().done).toEqual({ state: "done", text: "I added new.txt and changed a.txt.\n\nMerged 2 files from t1: a.txt, new.txt (added)." });
+    expect(file(w.project, "new.txt")).toBe("hi\n");
+    expect(file(w.project, "a.txt")).toBe("one\nTWO\nthree\nfour\nfive\n");
+    expect(existsSync(w.copyOf())).toBe(false);
+    expect(w.refreshed()).toBe(1);
+    expect(w.merges()).toEqual([]);
+  });
+
+  it("says W68 and removes the copy when the writer changed nothing, the lead not told", async () => {
+    const w = await merging({ worker: new FakeProvider("w", [reply("nothing to do")]) });
+    expect((await w.write().done).text).toBe("nothing to do\n\nt1 changed no file, so there was nothing to merge.");
+    expect(existsSync(w.copyOf())).toBe(false);
+    expect(w.refreshed()).toBe(0);
+  });
+
+  it("merges the writer's change with one made in the project since its copy was taken (a three-way merge)", async () => {
+    const worker = new Held();
+    const w = await merging({ worker });
+    const t = w.write();
+    await asked(worker, 1);
+    writeFileSync(path.join(w.project, "a.txt"), "ONE\ntwo\nthree\nfour\nfive\n");
+    worker.answer(callTool("c1", "edit_file", { path: "a.txt", old_text: "five", new_text: "FIVE" }));
+    await asked(worker, 2);
+    worker.answer("done");
+    expect(await t.done).toEqual({ state: "done", text: "done\n\nMerged 1 file from t1: a.txt." });
+    expect(file(w.project, "a.txt")).toBe("ONE\ntwo\nthree\nfour\nFIVE\n");
+    expect(w.refreshed()).toBe(1);
+  });
+
+  it("leaves the project untouched on a conflict, W69 naming folders the lead can then read and not write, the copy kept", async () => {
+    const worker = new Held();
+    const w = await merging({ worker });
+    const t = w.write();
+    await asked(worker, 1);
+    const work = path.join(w.copyOf(), "work");
+    // While the writer runs its copy is no place of the lead's.
+    await expect(w.read(path.join(work, "a.txt"))).rejects.toThrow(DATA_WORDS);
+    writeFileSync(path.join(w.project, "a.txt"), "one\nthe project's\nthree\nfour\nfive\n");
+    worker.answer(callTool("c1", "edit_file", { path: "a.txt", old_text: "two", new_text: "the writer's" }));
+    await asked(worker, 2);
+    worker.answer("done");
+    const conflicts = path.join(w.copyOf(), "conflicts");
+    expect(await t.done).toEqual({ state: "done", text: `done\n\n${conflictOff("t1", [{ path: "a.txt" }], work, conflicts)}` });
+    expect(file(w.project, "a.txt")).toBe("one\nthe project's\nthree\nfour\nfive\n");
+    expect(w.refreshed()).toBe(0);
+    expect((await keptCopies("s1", w.data)).map((k) => k.record.id)).toEqual(["t1"]);
+    expect(await w.read(path.join(work, "a.txt"))).toContain("the writer's");
+    expect(await w.read(path.join(conflicts, "a.txt"))).toContain("<<<<<<< your folder");
+    for (const p of [path.join(work, "a.txt"), path.join(conflicts, "a.txt")]) await expect(w.leadWrite(p, "x")).rejects.toThrow(inKeptCopy(p));
+    expect(file(work, "a.txt")).toContain("the writer's");
+  });
+
+  it("keeps a writer's copy from the lead while its merge question is open", async () => {
+    let read: Promise<string> | undefined;
+    let w!: Awaited<ReturnType<typeof merging>>;
+    w = await merging({
+      worker: writing("new.txt", "hi\n"),
+      mode: "ask",
+      onAsk: () => {
+        read = w.read(path.join(w.copyOf(), "work", "new.txt"));
+        read.catch(() => undefined);
+        return true;
+      },
+    });
+    expect((await w.write().done).text).toBe("done\n\nMerged 1 file from t1: new.txt (added).");
+    await expect(read).rejects.toThrow(DATA_WORDS);
+  });
+
+  it("asks W73 in ask mode: a yes merges, a no merges nothing and keeps the copy, and -p's refusal merges nothing", async () => {
+    const run = async (o: { onAsk?: () => boolean; headless?: boolean }) => {
+      const w = await merging({ worker: writing("new.txt", "hi\n"), mode: "ask", ...o });
+      return { w, r: await w.write().done };
+    };
+    const yes = await run({});
+    expect(yes.r.text).toBe("done\n\nMerged 1 file from t1: new.txt (added).");
+    expect(yes.w.merges().map((q) => [q.summary, q.detail, q.note, q.owner?.name])).toEqual([
+      ["merge t1 (edit)'s changes into your project: 1 file", "added new.txt", undefined, "t1 (edit)"],
+    ]);
+    expect(yes.w.merges()[0]!.changes).toMatchObject({ session: "s1", folder: yes.w.copyOf(), protection: yes.w.gate.protection });
+    const no = await run({ onAsk: () => false });
+    expect(no.r.text).toBe(`done\n\n${nothingMerged("t1", NOT_MERGED.userNo, true)}`);
+    expect(existsSync(path.join(no.w.project, "new.txt"))).toBe(false);
+    expect((await keptCopies("s1", no.w.data)).map((k) => k.record.id)).toEqual(["t1"]);
+    expect(no.w.refreshed()).toBe(0);
+    const print = await run({ headless: true });
+    expect(print.r.text).toBe(`done\n\n${nothingMerged("t1", NOT_MERGED.print, true)}`);
+    expect(print.w.merges()).toHaveLength(1);
+    expect(existsSync(path.join(print.w.project, "new.txt"))).toBe(false);
+  });
+
+  it("says each of W76's states in order: copying, the answer, waiting to merge, checking, writing", async () => {
+    const w = await merging({ worker: writing("new.txt", "hi\n"), mode: "ask" });
+    await w.write().done;
+    expect(w.stages.get("t1")).toEqual([undefined, "copying", undefined, "answer", undefined, "toMerge", "checking", "writing", undefined]);
+  });
+
+  it("merges two writers finishing together one after the other, never both under the lock", async () => {
+    const workers = [writing("one.txt", "1\n", "one"), writing("two.txt", "2\n", "two")];
+    let next = 0;
+    const w = await merging({ worker: () => workers[next++ % 2]! });
+    const inside = new Set<string>();
+    let most = 0;
+    w.bus.on("tasks", () => {
+      for (const t of w.tasks.all) {
+        if (t.kind !== "subagent") continue;
+        if (t.stage === "checking" || t.stage === "writing") inside.add(t.id);
+        else inside.delete(t.id);
+        most = Math.max(most, inside.size);
+      }
+    });
+    const [a, b] = [w.write("one"), w.write("two")];
+    expect((await a.done).text).toBe("one\n\nMerged 1 file from t1: one.txt (added).");
+    expect((await b.done).text).toBe("two\n\nMerged 1 file from t2: two.txt (added).");
+    expect([file(w.project, "one.txt"), file(w.project, "two.txt")]).toEqual(["1\n", "2\n"]);
+    expect(most).toBe(1);
+    expect(w.refreshed()).toBe(2);
+  });
+
+  it("decides again a merge queued behind another while the mode changes from project to ask, asking with the lock let go", async () => {
+    let lockFree: boolean | undefined;
+    let w!: Awaited<ReturnType<typeof merging>>;
+    w = await merging({
+      worker: writing("new.txt", "hi\n"),
+      onAsk: () => {
+        lockFree = !existsSync(mergeLockFile(w.project, w.data));
+        return true;
+      },
+    });
+    const lock = await holdLock(w.project, w.data);
+    const t = w.write();
+    await vi.waitFor(() => expect(w.stages.get("t1")?.at(-1)).toBe("toMerge"));
+    expect(w.merges()).toEqual([]);
+    w.gate.mode = "ask";
+    lock.free();
+    await lock.held;
+    expect((await t.done).text).toBe("done\n\nMerged 1 file from t1: new.txt (added).");
+    expect(w.merges().map((q) => q.summary)).toEqual(["merge t1 (edit)'s changes into your project: 1 file"]);
+    expect(lockFree).toBe(true);
+    expect(w.stages.get("t1")!.slice(3)).toEqual(["toMerge", "checking", undefined, "answer", undefined, "toMerge", "checking", "writing", undefined]);
+  });
+
+  it("decides again when a target file changes between the decisions and the lock", async () => {
+    const w = await merging({ worker: new FakeProvider("w", turns(callTool("c1", "edit_file", { path: "a.txt", old_text: "five", new_text: "FIVE" }), reply("done"))) });
+    const lock = await holdLock(w.project, w.data);
+    const t = w.write();
+    await vi.waitFor(() => expect(w.stages.get("t1")?.at(-1)).toBe("toMerge"));
+    writeFileSync(path.join(w.project, "a.txt"), "ONE\ntwo\nthree\nfour\nfive\n");
+    lock.free();
+    await lock.held;
+    expect((await t.done).text).toBe("done\n\nMerged 1 file from t1: a.txt.");
+    expect(file(w.project, "a.txt")).toBe("ONE\ntwo\nthree\nfour\nFIVE\n");
+    expect(w.stages.get("t1")!.slice(3)).toEqual(["toMerge", "checking", undefined, "toMerge", "checking", "writing", undefined]);
+  });
+
+  it("does not hold up the lead's write_file while a merge question waits, and makes it wait while a merge writes", async () => {
+    let w!: Awaited<ReturnType<typeof merging>>;
+    let during: string | undefined;
+    w = await merging({
+      worker: writing(".vscode/settings.json", "{}\n"),
+      onAsk: async (q) => {
+        if (q.summary.startsWith("merge ")) during = await w.leadWrite("lead.txt", "lead\n");
+        return true;
+      },
+    });
+    expect((await w.write().done).text).toBe("done\n\nMerged 1 file from t1: .vscode/settings.json (added).");
+    expect(during).toMatch(/^Wrote 5 characters to lead\.txt/);
+    expect(w.merges().map((q) => q.summary)).toEqual(["merge t1 (edit)'s changes to protected files into your project: 1 file"]);
+
+    const v = await merging({ worker: writing("new.txt", "hi\n") });
+    let waited: Promise<boolean> | undefined;
+    v.bus.on("tasks", () => {
+      const t = v.tasks.all[0];
+      if (!waited && t?.kind === "subagent" && t.stage === "writing") {
+        waited = v.leadWrite("lead.txt", "lead\n").then(() => existsSync(path.join(v.project, "new.txt")) && t.stage !== "writing");
+      }
+    });
+    await v.write().done;
+    expect(await waited).toBe(true);
+  });
+
+  it("gives W71 'it failed' when the check itself fails, keeping the copy", async () => {
+    const w = await merging({
+      worker: writing("new.txt", "hi\n"),
+      wrap: (merge) => (copy, answer, writer) =>
+        merge({ ...copy, manifest: new Proxy(copy.manifest, { get: () => { throw new Error("unreadable"); } }) }, answer, writer),
+    });
+    expect((await w.write().done).text).toBe(`done\n\n${nothingMerged("t1", NOT_MERGED.failed, true)}`);
+    expect(existsSync(path.join(w.project, "new.txt"))).toBe(false);
+    expect((await keptCopies("s1", w.data)).map((k) => k.record.id)).toEqual(["t1"]);
+  });
+
+  it("gives W71 when writing is refused (a backups' place that cannot be made), keeping the copy, nothing written", async () => {
+    const w = await merging({ worker: writing("new.txt", "hi\n") });
+    writeFileSync(path.join(w.project, ".tachikoma"), "not a folder\n");
+    const r = await w.write().done;
+    expect(r.text).toMatch(/^done\n\nNothing was merged from t1: writing failed and every change was undone \(.+\)\. Its copy is kept for the user's tachi review\.$/);
+    expect(existsSync(path.join(w.project, "new.txt"))).toBe(false);
+    expect((await keptCopies("s1", w.data)).map((k) => k.record.id)).toEqual(["t1"]);
+    expect(w.refreshed()).toBe(0);
+  });
+
+  it("leaves out a protected file the user says no to and merges the rest, the answer then W66 then W67", async () => {
+    const worker = new FakeProvider("w", turns(
+      callTool("c1", "write_file", { path: "new.txt", content: "hi\n" }),
+      callTool("c2", "write_file", { path: ".vscode/settings.json", content: "{}\n" }),
+      reply("done"),
+    ));
+    const w = await merging({ worker, onAsk: (q) => !q.summary.startsWith("merge ") });
+    expect((await w.write().done).text).toBe(
+      "done\n\nMerged 1 file from t1: new.txt (added).\nNot merged: .vscode/settings.json (protected, and the user said no).",
+    );
+    expect(existsSync(path.join(w.project, ".vscode"))).toBe(false);
+    expect(existsSync(w.copyOf())).toBe(false);
+  });
+});
+
+// Step 20 (answers.md, answer 53): every changed file left out, nothing is written; the copy is kept and the lead told so
+// after W67, with W71's sentence, which goes when keeping it fails.
+describe("a merge with every file left out", { timeout: 30_000 }, () => {
+  it("keeps the copy and tells the lead after W67 when every changed file is left out", async () => {
+    const top = tempDir("tachi-merge-out-");
+    const data = path.join(top, "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    const project = path.join(top, "project");
+    mkdirSync(project);
+    const gate = new PermissionGate("project", async (summary) => !summary.startsWith("merge "), undefined, { root: project });
+    const run = async (breakKeep: boolean) => {
+      const worker = new FakeProvider("w", turns(callTool("c1", "write_file", { path: ".vscode/settings.json", content: "{}\n" }), reply("done")));
+      const merge: Kit["merge"] = async (copy, answer, w) => {
+        const got = await mergeCopy(copy, answer, w, { gate, folder: project, data, where: WHERE.project, filesChanged: () => {}, say: () => {} });
+        if (breakKeep) rmSync(path.join(copy.folder, "manifest.pending.json"));
+        return got;
+      };
+      const kit: Kit = { folder: project, data, session: () => (breakKeep ? "s2" : "s1"), tools: WRITER_TOOLS, instructions: "", merge };
+      const tasks = new Tasks({ bus: new Bus(), max: 8, worker: () => worker, system: "sub", tools: SUBAGENT_TOOLS, ctx: { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate }, kit });
+      return (await tasks.start("change things", { description: "edit", background: false, writes: true }).done).text;
+    };
+    const left = "Not merged: .vscode/settings.json (protected, and the user said no).";
+    expect(await run(false)).toBe(`done\n\n${left} Its copy is kept for the user's tachi review.`);
+    expect(existsSync(path.join(project, ".vscode"))).toBe(false);
+    expect((await keptCopies("s1", data)).map((k) => k.record.id)).toEqual(["t1"]);
+    expect(await run(true)).toBe(`done\n\n${left}`);
+  });
+});
+
+// Step 20 (step 18's review, F3): a merge's text that says whether the copy is kept is given whether it really was.
+describe("a merge's text and the copy's real end", () => {
+  it("tells the merge's text the copy was not kept when keeping it fails", async () => {
+    const worker = new FakeProvider("w", turns(callTool("c1", "write_file", { path: "new.txt", content: "hi" }), reply("done")));
+    const merge: Kit["merge"] = async (copy) => {
+      rmSync(path.join(copy.folder, "manifest.pending.json"));
+      return { text: (kept) => `kept: ${kept}`, keep: true };
+    };
+    const w = await world({ worker, merge });
+    expect((await w.write().done).text).toBe("kept: false");
+    const fine = await world({ worker: new FakeProvider("w", turns(callTool("c1", "write_file", { path: "new.txt", content: "hi" }), reply("done"))), merge: async () => ({ text: (kept) => `kept: ${kept}`, keep: true }) });
+    expect((await fine.write().done).text).toBe("kept: true");
+  });
+});
+
+// Step 20 (step 19's re-check): a real checkMerge's case-only rename pair, on a folder that ignores letter case, decided
+// as one: a no to its protected half leaves both halves out, the other as its other half. Only the old spelling is
+// marked protected (a stand-in for protectedOf, as a real protected path marks both spellings), so the pairing shows.
+describe.runIf(process.platform === "win32" || process.platform === "darwin")("a real case-only rename through decide", () => {
+  it("leaves both halves of a real checkMerge rename pair out when its protected half is refused", async () => {
+    const worker = new Held();
+    let w!: Awaited<ReturnType<typeof world>>;
+    let seen: Decided | undefined;
+    const merge: Kit["merge"] = async (copy) => {
+      const plan = await checkMerge(copy, { host: w.project }, { protectedOf: (rel) => (rel === "Notes.txt" ? "Notes.txt" : undefined) });
+      const gate = new PermissionGate("project", async () => false, undefined, { root: w.project });
+      const stop = new AbortController();
+      seen = await decide(plan, { gate, owner: { name: "t1 (edit)", signal: stop.signal, stop: () => stop.abort() }, writer: { id: "t1", description: "edit" }, where: WHERE.project });
+      return { text: "seen", keep: false };
+    };
+    w = await world({ worker, merge });
+    writeFileSync(path.join(w.project, "Notes.txt"), "notes\n");
+    const t = w.write();
+    await asked(worker, 1);
+    renameSync(path.join(w.work(), "Notes.txt"), path.join(w.work(), "notes.txt"));
+    worker.answer("done");
+    await t.done;
+    expect(seen).toMatchObject({
+      kind: "merge",
+      write: [],
+      leftOut: [
+        { path: "Notes.txt", why: LEFT_OUT.userNo },
+        { path: "notes.txt", why: otherHalf("Notes.txt") },
+      ],
+    });
   });
 });

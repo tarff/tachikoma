@@ -2,6 +2,7 @@ import { Text } from "ink";
 import { useContext } from "react";
 import { visible } from "../core/permissions.js";
 import type { CommandTask, Task, TaskState } from "../core/tasks.js";
+import { WRITER_STATES } from "../core/writerText.js";
 import { type McpNames, shownName, target } from "./describe.js";
 import { costText, k } from "./StatusLine.js";
 import { type Role, ThemeContext } from "./theme.js";
@@ -47,6 +48,8 @@ export function taskRow(t: Task, now: number, names?: McpNames, root?: string): 
   const head = { ...MARKS[t.state], text: `${t.id} ${visible(t.description.split(/\r?\n/)[0] ?? "")}` };
   const model = visible(t.model.slice(t.model.indexOf(":") + 1));
   if (t.state === "waiting") return [head, { mark: " ", text: `⎿ ${model} · waiting`, color: "muted" }];
+  // A writer's state, W76, in the same place, while it does more than run its session (release 12b plan, step 20).
+  if (t.state === "running" && t.stage) return [head, { mark: " ", text: `⎿ ${model} · ${WRITER_STATES[t.stage]}`, color: "muted" }];
   const tool = t.state === "running" && t.lastTool ? ` · ${visible([shownName(t.lastTool.name, names), target(t.lastTool.name, t.lastTool.input, root)].filter(Boolean).join(" "))}` : "";
   return [head, { mark: " ", text: `⎿ ${model} · ${elapsed(Math.max(0, (t.ended ?? now) - t.started))} · ↓ ${k(t.output)} tokens · ${costText(t.model, t.cost, t.costUnknown)}${tool}`, color: "muted" }];
 }

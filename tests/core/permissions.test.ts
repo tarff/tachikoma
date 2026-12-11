@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Bus } from "../../src/core/bus.js";
-import { type Action, type Ask, type Decider, type Decision, Declined, type Judge, type Mode, needsApproval, type Own, type Owner, PermissionGate, StartAgain, StoppedFirst, visible } from "../../src/core/permissions.js";
+import { type Action, type Ask, type Decider, type Decision, Declined, type Judge, type MergeChanges, type Mode, needsApproval, type Own, type Owner, PermissionGate, StartAgain, StoppedFirst, visible } from "../../src/core/permissions.js";
 import { outsideCopy } from "../../src/core/writerText.js";
 
 const act = (kind: Action["kind"], outside = false): Action => ({ kind, outside, summary: `${kind}${outside ? " outside" : ""}` });
@@ -1101,6 +1101,19 @@ describe("a merge's question and its judge", () => {
     expect(asked).toEqual([{ summary: "merge t2 (a\\u001bb)'s changes into your project: 1 file", detail: question.detail, owner: "t2 (fix it)", note: question.note }]);
     const no = gateIn("project", () => false);
     await expect(no.gate.for(merging()).mergeAsks(question, new AbortController().signal)).resolves.toBe("no");
+  });
+
+  // Step 20: the copy a merge question's changes key shows reaches the window's asker through every gate made from the
+  // lead's, as the rest of the question does.
+  it("hands the asker the copy the merge question's changes key shows, through the gates made from the lead's", async () => {
+    const seen: unknown[] = [];
+    const gate = new PermissionGate("ask", async (...args) => (seen.push(args[9]), true));
+    const changes = { session: "s1", folder: "/made/up/t2", manifest: {} as MergeChanges["manifest"], protection: { hooks: [], files: [] } };
+    await gate.for(merging()).mergeAsks(question, new AbortController().signal, changes);
+    await gate.for(merging()).for(merging()).mergeAsks(question, new AbortController().signal, changes);
+    await gate.noting(() => undefined).mergeAsks(question, new AbortController().signal, changes);
+    await gate.for(merging()).mergeAsks(question, new AbortController().signal);
+    expect(seen).toEqual([changes, changes, changes, undefined]);
   });
 
   it("gives auto's pause line as the note while paused, and a yes lifts the pause as a yes to the gate's own question does", async () => {

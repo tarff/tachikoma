@@ -96,7 +96,7 @@ const base: FrameIn = {
   askedText: null,
   askedShort: null,
   askedWarnings: [],
-  askedNote: false,
+  askedNote: 0,
 };
 const subagent = (id: string): Task => ({
   kind: "subagent",
@@ -136,7 +136,7 @@ describe("frame", () => {
       asked: [],
       askedLinks: [],
       warned: [],
-      noted: false,
+      noted: 0,
       viewHeight: 14, // with the prompt, its two lines, the hint and the status line, 19 rows
       promptFirst: 15,
     });
@@ -328,34 +328,45 @@ describe("frame", () => {
     const reds = (n: number) => Array.from({ length: n }, (_, i) => red(i + 1));
     // Twelve rows: the frame's row short, the conversation's one, the box's two, the grey row, the question's and the
     // status line's.
-    const asked: FrameIn = { ...base, rows: 12, columns: inner + 4, hint: false, question: true, askedText: fitting, askedShort: short, askedNote: true };
-    expect(frame(asked)).toMatchObject({ questionFits: true, noted: true, warned: [], asked: [fitting], viewHeight: 6 });
-    expect(frame({ ...asked, askedWarnings: reds(7) })).toMatchObject({ noted: true, warned: [...reds(4), "…and 3 more dangers"], viewHeight: 1 });
+    const asked: FrameIn = { ...base, rows: 12, columns: inner + 4, hint: false, question: true, askedText: fitting, askedShort: short, askedNote: 1 };
+    expect(frame(asked)).toMatchObject({ questionFits: true, noted: 1, warned: [], asked: [fitting], viewHeight: 6 });
+    expect(frame({ ...asked, askedWarnings: reds(7) })).toMatchObject({ noted: 1, warned: [...reds(4), "…and 3 more dangers"], viewHeight: 1 });
     // Seven rows fit without the grey row (above) and not with it, so the question moves to its short line.
     const seven = "x".repeat(7 * inner);
-    expect(frame({ ...asked, askedText: seven })).toMatchObject({ questionFits: false, noted: true, asked: [short] });
-    expect(frame({ ...asked, askedText: seven, askedNote: false })).toMatchObject({ questionFits: true, noted: false });
+    expect(frame({ ...asked, askedText: seven })).toMatchObject({ questionFits: false, noted: 1, asked: [short] });
+    expect(frame({ ...asked, askedText: seven, askedNote: 0 })).toMatchObject({ questionFits: true, noted: 0 });
     // Forty inside the box by nine, a moved question of two rows with a red line, the hint and the tool line: the grey row
     // is the question's own, so the tool line and the hint give way, and the red row keeps its row. The frame is a row
     // short.
-    const small: FrameIn = { ...base, rows: 9, columns: 44, working: true, hint: true, toolLine: true, question: true, askedText: short, askedShort: null, askedNote: true };
+    const small: FrameIn = { ...base, rows: 9, columns: 44, working: true, hint: true, toolLine: true, question: true, askedText: short, askedShort: null, askedNote: 1 };
     const f = frame({ ...small, askedWarnings: [red(1)] });
-    expect(f).toMatchObject({ tooled: false, hinted: false, noted: true, asked: { length: 2 }, warned: [red(1)], viewHeight: 1 });
+    expect(f).toMatchObject({ tooled: false, hinted: false, noted: 1, asked: { length: 2 }, warned: [red(1)], viewHeight: 1 });
     // The conversation, the box's top, grey, red, question, the box's foot, status.
     expect(f.viewHeight + 1 + 1 + f.warned.length + f.asked.length + 1 + 1).toBe(8);
     // With no question drawn, as in classic mode or under the model list, there is no grey row.
-    expect(frame({ ...asked, askedText: null })).toMatchObject({ noted: false });
+    expect(frame({ ...asked, askedText: null })).toMatchObject({ noted: 0 });
     // Six rows and a one-line question that cannot move: the frame's row short, the conversation's, the box's two, the
     // question's and the status line's leave none, so the grey row is left out, as a red row would be, and the frame stays
     // a row short.
     const six = frame({ ...asked, rows: 6, askedShort: null });
-    expect(six).toMatchObject({ noted: false, asked: [fitting], warned: [], viewHeight: 1 });
+    expect(six).toMatchObject({ noted: 0, asked: [fitting], warned: [], viewHeight: 1 });
     expect(six.viewHeight + 2 + six.asked.length + 1).toBe(5);
     // Seven rows, a red line too, and the question moved to its one-row short line: one row is free, and the red row
     // takes it; the grey row gives way.
     const sevenRows = frame({ ...asked, rows: 7, askedWarnings: [red(1)] });
-    expect(sevenRows).toMatchObject({ questionFits: false, asked: [short], noted: false, warned: [red(1)], viewHeight: 1 });
+    expect(sevenRows).toMatchObject({ questionFits: false, asked: [short], noted: 0, warned: [red(1)], viewHeight: 1 });
     expect(sevenRows.viewHeight + 2 + sevenRows.warned.length + sevenRows.asked.length + 1).toBe(6);
+  });
+
+  // Release 12b plan, step 20: a merge question has two grey rows, its note and the changes key's line, each drawn while
+  // there is a row for it, the note first.
+  it("draws a question's two grey rows while there are rows for them, the first before the second", () => {
+    const fitting = "Allow read /made/up/notes.txt? [y/n] · Esc to decline";
+    const two: FrameIn = { ...base, rows: 12, columns: 64, hint: false, question: true, askedText: fitting, askedShort: null, askedNote: 2 };
+    expect(frame(two)).toMatchObject({ noted: 2, asked: [fitting], viewHeight: 5 });
+    // Seven rows: the frame's row short, the conversation's, the box's two, the question's and the status line's leave one.
+    expect(frame({ ...two, rows: 7 })).toMatchObject({ noted: 1, viewHeight: 1 });
+    expect(frame({ ...two, rows: 6 })).toMatchObject({ noted: 0, viewHeight: 1 });
   });
 
   // TUI design pass, Task 9: the question in a rounded box. Inside it text has the terminal's columns less 4, a border and

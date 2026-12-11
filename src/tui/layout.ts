@@ -110,7 +110,9 @@ export interface FrameIn {
   askedText: string | null; // in full screen, the question's line, unless the model list is open
   askedShort: string | null; // the line it would show instead if too long to fit, while it can still move into the conversation
   askedWarnings: string[]; // the question's red lines, drawn above its line wherever askedText is (release 7 plan, Task 8)
-  askedNote: boolean; // whether it has a grey line, auto mode's pause (Task 10), drawn above any red lines
+  // Its grey lines, drawn above any red lines: auto mode's pause (Task 10) or a merge's note, and a merge question's
+  // changes key (release 12b plan, step 20), a row each.
+  askedNote: number;
 }
 
 export interface FrameOut {
@@ -130,7 +132,7 @@ export interface FrameOut {
   asked: string[]; // the rows of the question's line drawn: its short line's, when it does not fit and can move
   askedLinks: { start: number; end: number; link: string; id: string }[][]; // each row's links (rowLinks, below)
   warned: string[]; // the red lines drawn above it, a row each, the last saying how many more when they do not all fit
-  noted: boolean; // its grey line drawn, a row above any red lines, when there is a row for it
+  noted: number; // its grey lines drawn, the first first, a row each above any red lines, while there is a row for one
   viewHeight: number; // the conversation's rows, in full screen
   promptFirst: number; // the prompt's first row, under its upper line when that is drawn
 }
@@ -217,7 +219,7 @@ export function frame(i: FrameIn): FrameOut {
 // The frame as frame() lays it out first, with no lines around the prompt.
 function frameWithoutLines(i: FrameIn): FrameOut {
   const reds = i.askedText === null ? [] : i.askedWarnings;
-  const note = i.askedText !== null && i.askedNote ? 1 : 0;
+  const note = i.askedText !== null ? i.askedNote : 0;
   // The question is drawn in a rounded box (TUI design pass, Task 9): its text in the terminal's columns less a border
   // and a space of padding each side, and the box's top and foot count as two more of the question's own rows.
   const linesOf = (text: string | null) => (text === null ? [] : wrap(text, i.columns - 4, false).map((r) => r.text));
@@ -255,7 +257,7 @@ function frameWithoutLines(i: FrameIn): FrameOut {
   const line = questionFits || i.askedShort === null ? i.askedText : i.askedShort;
   const wrapped = line === null ? [] : wrap(line, i.columns - 4, false);
   const asked = wrapped.map((r) => r.text);
-  const noted = note === 1 && i.rows - 1 - live(box + asked.length + Math.min(1, reds.length)) - 1 >= 1 ? 1 : 0; // 1: the conversation's least row
+  const noted = Math.max(0, Math.min(note, i.rows - 1 - live(box + asked.length + Math.min(1, reds.length)) - 1)); // 1: the conversation's least row
   const warned = fewest(reds, Math.max(0, i.rows - 1 - live(box + noted + asked.length) - 1));
   const viewHeight = Math.max(1, i.rows - 1 - live(box + noted + warned.length + asked.length));
   return {
@@ -275,7 +277,7 @@ function frameWithoutLines(i: FrameIn): FrameOut {
     asked,
     askedLinks: line === null ? [] : rowLinks(line, wrapped, i.columns - 4),
     warned,
-    noted: noted === 1,
+    noted,
     viewHeight,
     promptFirst: (i.full ? viewHeight : 0) + abovePrompt,
   };

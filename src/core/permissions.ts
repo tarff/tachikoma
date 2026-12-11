@@ -2,6 +2,7 @@ import os from "node:os";
 import type { Verdict } from "../safety/judge.js";
 import { type Context, type Danger, dangers, NO_RULES, shown as named, type UserRules } from "../safety/rules.js";
 import { type Shell, shellOf } from "../safety/split.js";
+import type { Manifest } from "../sandbox/snapshot.js";
 import type { Bus } from "./bus.js";
 import { outsideCopy } from "./writerText.js";
 
@@ -138,11 +139,22 @@ export interface Owner {
 // (release 8c plan, choice 47); another wraps outside full screen, as before. `tool`: a question about a tool call, its
 // tool's name as hooks see it, Claude Code's (Bash), for the window's Notification (release 8e plan, step 17; Q17).
 // `uncalled`: a question that belongs to no tool call, a skill's command line's (fresh), which the window ties to no
-// call's row (Codex's fourth final review, the user's choice).
+// call's row (Codex's fourth final review, the user's choice). `changes`: a merge question's copy, which the window's
+// changes key shows read-only (release 12b plan, step 20; MergeChanges).
 export type Ask = (
   summary: string, detail?: string, owner?: Owner, plain?: boolean, warnings?: string[], note?: string,
-  oneRow?: boolean, tool?: string, uncalled?: boolean,
+  oneRow?: boolean, tool?: string, uncalled?: boolean, changes?: MergeChanges,
 ) => Promise<boolean>;
+
+// What a merge question carries for its changes key (release 12b plan, step 20; answers.md, answers 49 to 51): the
+// writer's copy as the review screen reads one (its session, its folder, its manifest) and the lead's protection, which
+// marks a protected file there. The screen shows it and applies nothing.
+export interface MergeChanges {
+  session: string;
+  folder: string;
+  manifest: Manifest;
+  protection: Protection;
+}
 
 // Auto mode's judge, which cli.tsx gives the gate (release 7 plan, Task 10; safety/judge.ts, judgeOf). `own` is what a
 // subagent's gate adds: its own session's calls, which follow the lead's, and its bus, so the judge's spend and errors
@@ -284,8 +296,8 @@ export class PermissionGate {
   // the way up to the window's asker; and the judge is handed the calls of the gate it was made from, then its own.
   // `writes`: a writer's gate (#copy); a gate made from a writer's without it is a reader's in the writer's copy.
   for(owner: Owner, own?: Own, writes?: boolean): PermissionGate {
-    const ask: Ask = (summary, detail, given, plain, warnings, note, oneRow, tool, uncalled) =>
-      this.ask(summary, detail, given ?? owner, plain, warnings, note, oneRow, tool, uncalled);
+    const ask: Ask = (summary, detail, given, plain, warnings, note, oneRow, tool, uncalled, changes) =>
+      this.ask(summary, detail, given ?? owner, plain, warnings, note, oneRow, tool, uncalled, changes);
     const gate = new PermissionGate(this.#mode, ask, this.refusal, this.options);
     gate.#parent = this.#parent ?? this;
     gate.#owner = owner;
@@ -346,9 +358,9 @@ export class PermissionGate {
   // otherwise this gate (release 8c plan, Task 15). Not in -p, where the ask only reports a refusal and nobody is asked.
   // Each of its questions carries `tool`, the call's tool's name as hooks see it (Ask; release 8e plan, step 17).
   noting(asked: () => void, tool?: string): PermissionGate {
-    const ask: Ask = (summary, detail, owner, plain, warnings, note, oneRow, _tool, uncalled) => {
+    const ask: Ask = (summary, detail, owner, plain, warnings, note, oneRow, _tool, uncalled, changes) => {
       if (!this.options.headless) asked();
-      return this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool, uncalled);
+      return this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool, uncalled, changes);
     };
     const gate = new PermissionGate(this.#mode, ask, this.refusal, this.options);
     gate.#parent = this.#parent ?? this;
@@ -568,11 +580,13 @@ export class PermissionGate {
   // its summary escaped, with the owner this gate was made for (for), the merge's, so a stop of the writer's model work
   // does not withdraw it. While auto is paused, the pause's line is its grey row in place of `note`, and a yes lifts the
   // pause as a yes to require's question does. -p's ask is the launch's report of a refusal, so there the answer is
-  // "nobody". A yes after `signal`, the merge's stop, throws StoppedFirst.
-  async mergeAsks(q: { summary: string; detail: string; note: string }, signal: AbortSignal): Promise<"yes" | "no" | "nobody"> {
+  // "nobody". A yes after `signal`, the merge's stop, throws StoppedFirst. `changes`: the copy its changes key shows
+  // (step 20).
+  async mergeAsks(q: { summary: string; detail: string; note?: string }, signal: AbortSignal, changes?: MergeChanges): Promise<"yes" | "no" | "nobody"> {
     const top = this.#parent ?? this;
     const pause = this.paused ? top.#pause : null;
-    const yes = await this.ask(visible(q.summary), q.detail, undefined, undefined, [], pause === null ? q.note : pauseNote(pause.count));
+    const note = pause === null ? q.note : pauseNote(pause.count);
+    const yes = await this.ask(visible(q.summary), q.detail, undefined, undefined, [], note, undefined, undefined, undefined, changes);
     if (this.options.headless) return "nobody";
     if (!yes) return "no";
     if (signal.aborted) throw new StoppedFirst();

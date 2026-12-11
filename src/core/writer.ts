@@ -3,17 +3,43 @@
 // copy of a finished writer to the kit's merge, and keeps or removes the copy after; the steps after it add the merge
 // itself (step 20), its stops (step 21) and a writer's container (step 26). Tasks (tasks.ts) holds the writer's place and
 // runs its session.
+import { realpathSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
+import path from "node:path";
 import { withLock } from "../auth/lock.js";
+import { protectedPart } from "../safety/protected.js";
 import { changes } from "../sandbox/changes.js";
 import { isBinary } from "../sandbox/diff.js";
-import type { MergePlan, Planned } from "../sandbox/merge.js";
+import { backupsPlace, checkMerge, type MergePlan, type Planned, writeMerge, type Written } from "../sandbox/merge.js";
+import { inMergeLock } from "../sandbox/mergeLock.js";
 import type { Manifest } from "../sandbox/snapshot.js";
 import { keep, removeWriter, writerCopy, writerLock, type WriterRecord } from "../sandbox/writerCopy.js";
+import type { Place } from "../tools/files.js";
 import type { Tool } from "../tools/tool.js";
-import { type Action, Declined, type Own, type Owner, type PermissionGate, StoppedFirst, visible } from "./permissions.js";
+import { type Action, Declined, type MergeChanges, type Own, type Owner, type PermissionGate, StoppedFirst, visible } from "./permissions.js";
 import { errorText } from "./types.js";
-import { copyWhy, judgeRefused, judgeSummary, LEFT_OUT, type Merging, mergeQuestion, NOT_MERGED, notReadForJudge, otherHalf, protectedQuestion } from "./writerText.js";
+import {
+  conflictOff,
+  COPY_KEPT,
+  copyWhy,
+  judgeRefused,
+  judgeSummary,
+  LEFT_OUT,
+  merged,
+  mergeNotUndone,
+  type Merging,
+  mergeQuestion,
+  NOT_MERGED,
+  notMerged,
+  nothingChanged,
+  nothingMerged,
+  notReadForJudge,
+  notUndoneWhy,
+  otherHalf,
+  protectedQuestion,
+  undoneWhy,
+  type WRITER_STATES,
+} from "./writerText.js";
 
 // A writer's copy, as writerCopy made it: its folder `writers/<session>/<tN>/`, the manifest still under its holding
 // name, base/, work/ and its record.
@@ -24,15 +50,34 @@ export interface WriterCopy { folder: string; manifest: Manifest; base: string; 
 // in; `session`, read at each writer's start, naming `writers/<session>/`; `tools`, a writer's own tools (WRITER_TOOLS,
 // and memory_search while memory is on), and `instructions`, the instruction files' text that follows W63 in its prompt;
 // and `merge`, what happens to a finished writer's copy, given the writer's answer: the text the lead gets, and whether
-// the copy is kept for `tachi review` (A13). Steps 20 to 26 add the rest the plan names.
+// the copy is kept for `tachi review` (A13). Steps 20 to 26 add the rest the plan names. Step 20: `merge` is given the
+// writer too (Merger), and its text may depend on whether the copy really was kept (finish); `kept`, told of a copy
+// kept for review, whose work/ and conflicts/ the lead may then read (keptPlaces).
 export interface Kit {
   folder: string;
   data: string;
   session: () => string;
   tools: Tool[];
   instructions: string;
-  merge(copy: WriterCopy, answer: string): Promise<{ text: string; keep: boolean }>;
+  merge(copy: WriterCopy, answer: string, writer: Merger): Promise<{ text: string | ((kept: boolean) => string); keep: boolean }>;
+  kept?(copy: WriterCopy): void;
 }
+
+// The writer a merge is for (step 20): its id and description, its W76 state to set (none: its session's own line),
+// and what the judge is handed after the lead's calls, its session's own calls (Own).
+export interface Merger {
+  id: string;
+  description: string;
+  stage(state?: keyof typeof WRITER_STATES): void;
+  own?: Own;
+}
+
+// A kept copy's folders the lead's file tools may read and never write (step 6's places; step 20): its work/ and its
+// conflicts/, both inside the data folder.
+export const keptPlaces = (copy: { folder: string }): Place[] => [
+  { path: path.join(copy.folder, "work"), write: false },
+  { path: path.join(copy.folder, "conflicts"), write: false },
+];
 
 // The writer's copy, once it has its place, or why it could not be made, in W72's words. The data folder is made first,
 // as writerCopy reads its free space and refuses when it is not there yet (step 10's note); one that cannot be made is a
@@ -52,13 +97,116 @@ export async function copyFor(kit: Kit, writer: { id: string; description: strin
 // (A13). Then, under the copy's own lock (writerLock, so a writer merging into this copy finishes first, A24), a kept copy
 // gets its final name, from when `tachi review` lists it (A19), and any other is removed. Either failing leaves the copy
 // under its holding name, never listed, for a later launch to settle (step 31), as writerCopy leaves a failed removal.
-export async function finish(kit: Kit, copy: WriterCopy, answer: string | undefined): Promise<string | undefined> {
-  let text: string | undefined;
+// A merge's text that says whether the copy is kept is given whether it really was (step 18's review, F3); a copy meant
+// to be kept is the kit's to tell (kept), its folders there whatever its name.
+export async function finish(kit: Kit, copy: WriterCopy, answer: string | undefined, writer: Merger): Promise<string | undefined> {
+  let text: string | ((kept: boolean) => string) | undefined;
   let kept: boolean;
   if (answer === undefined) kept = await holdsChanges(copy);
-  else ({ text, keep: kept } = await kit.merge(copy, answer));
-  await withLock(writerLock(copy.folder), () => (kept ? keep(copy.folder) : removeWriter(copy.folder))).catch(() => {});
-  return text;
+  else ({ text, keep: kept } = await kit.merge(copy, answer, writer));
+  const ended = await withLock(writerLock(copy.folder), () => (kept ? keep(copy.folder) : removeWriter(copy.folder))).then(
+    () => true,
+    () => false,
+  );
+  if (kept) kit.kept?.(copy);
+  return typeof text === "function" ? text(kept && ended) : text;
+}
+
+// What the real merge needs from the launch (step 20; cli.tsx gives it with the sandbox off): the lead's gate, the folder
+// merged into on the host and the data folder its lock is kept in, W73's and W74's `where`, the call that tells the
+// lead's session files changed (its index and file-change hooks; Session.filesMayHaveChanged), and `say`, a grey line to
+// the user (W78 while another process holds the lock, W80).
+export interface MergeInto {
+  gate: PermissionGate;
+  folder: string;
+  data: string;
+  where: string;
+  filesChanged: () => void;
+  say: (line: string) => void;
+}
+
+// Release 12b plan, step 20: the real merge of a finished writer's copy into the folder it was taken from, on the host.
+// With no change, W68, and the copy removed. Otherwise the copy is checked (step 15), each changed file's protected part
+// from the gate's protection as it is at that check; decided (step 19) with no lock held, the writer's W76 state saying
+// a question is open, under an owner of the merge's own; then, under the folder's merge lock (`waiting to merge`), the
+// gate's version is compared with the one decided under and the copy checked again (`checking the merge`): a change of
+// either lets the lock go and decides again from the fresh check, so nothing is asked with the lock held; else it is
+// written (`writing the merge`, step 16) in the same hold of the lock. The lead gets the answer, then W66 and W67, and
+// its session is told files changed; a conflict keeps the copy (W69); a refusal, a cancelled merge, a failed write or a
+// failed check gives W71, the copy kept while it holds changes. Nothing thrown: any failure is W71's `it failed`.
+export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: MergeInto): Promise<{ text: string | ((kept: boolean) => string); keep: boolean }> {
+  const { id, description } = w;
+  const after = (line: string) => `${answer}\n\n${line}`;
+  const notAt = async (why: string) => ({ text: (kept: boolean) => after(nothingMerged(id, why, kept)), keep: await holdsChanges(copy) });
+  const stop = new AbortController();
+  const owner: Owner = { name: `${id} (${description})`, signal: stop.signal, stop: () => stop.abort(), id };
+  try {
+    if ((await changes(copy.manifest, copy.work)).changes.length === 0) return { text: after(nothingChanged(id)), keep: false };
+    const root = realpathSync.native(m.folder);
+    const target = { host: m.folder };
+    const protectedOf = (rel: string) => {
+      const { hooks, files } = m.gate.protection;
+      return protectedPart(root, path.join(root, ...rel.split("/")), hooks, files, process.platform, copy.manifest.ignoresCase);
+    };
+    const check = () => checkMerge(copy, target, { protectedOf });
+    const session = path.basename(path.dirname(copy.folder));
+    const shown: MergeChanges = { session, folder: copy.folder, manifest: copy.manifest, protection: m.gate.protection };
+    let plan = await check();
+    for (;;) {
+      const decided = await decide(plan, {
+        gate: m.gate,
+        ...(w.own ? { own: w.own } : {}),
+        owner,
+        writer: { id, description },
+        where: m.where,
+        changes: shown,
+        asking: (open) => w.stage(open ? "answer" : undefined),
+      });
+      if (decided.kind === "conflict") {
+        const list = decided.conflicts.map((c) => ({ path: c.path, ...(c.mark ? { mark: c.mark } : {}) }));
+        return { text: after(conflictOff(id, list, copy.work, path.join(copy.folder, "conflicts"))), keep: true };
+      }
+      if (decided.kind === "none") return await notAt(decided.why);
+      // Every changed file left out: nothing written, the copy kept and the lead told so after W67 (answer 53).
+      if (decided.write.length === 0) return { text: (kept: boolean) => after(`${notMerged(decided.leftOut)}${kept ? COPY_KEPT : ""}`), keep: true };
+      w.stage("toMerge");
+      const got = await inMergeLock(
+        m.folder,
+        async (): Promise<{ again: MergePlan } | { written: Written }> => {
+          w.stage("checking");
+          const fresh = await check();
+          if (m.gate.version !== decided.version || fresh.stamp !== decided.stamp || fresh.conflicts.length) return { again: fresh };
+          w.stage("writing");
+          const backups = backupsPlace({ kind: "project", project: m.folder }, session, id);
+          return { written: await writeMerge(copy, target, m.folder, { ...fresh, write: decided.write }, { backups }) };
+        },
+        { data: m.data, say: m.say, signal: stop.signal },
+      );
+      w.stage(undefined);
+      if ("again" in got) {
+        plan = got.again;
+        continue;
+      }
+      const written = got.written;
+      if (written.kind === "done") {
+        m.filesChanged();
+        const left = decided.leftOut.length ? `\n${notMerged(decided.leftOut)}` : "";
+        const files = decided.write.map((f) => ({ path: f.path, how: f.how }));
+        return { text: after(`${merged(id, files)}${left}`), keep: false };
+      }
+      if (written.kind === "refused") return await notAt(undoneWhy(written.why));
+      if (written.kind === "undone") {
+        return await notAt(undoneWhy(written.error));
+      }
+      m.filesChanged();
+      m.say(mergeNotUndone(id, m.folder, written.notPut));
+      return await notAt(notUndoneWhy(written.undoError));
+    }
+  } catch (err) {
+    w.stage(undefined);
+    if (stop.signal.aborted) return await notAt(NOT_MERGED.cancelled);
+    return await notAt(NOT_MERGED.failed);
+  }
 }
 
 // The merge's decisions (release 12b plan, step 19; design, section 2, "Merging back", step 1's table), from a checked
@@ -82,14 +230,16 @@ export type Decided =
   | { kind: "none"; why: string }
   | { kind: "merge"; write: Planned[]; leftOut: { path: string; why: string }[]; version: number; stamp: string };
 
-// `where`: W73's and W74's; `key`: the key W73 says shows the changes (step 20's).
+// `where`: W73's and W74's; `changes`: the copy each question's changes key shows (step 20); `asking`: told when a
+// question opens (true) and when it is answered (false), for W76's `waiting for your answer to merge` (step 20).
 export interface Deciding {
   gate: PermissionGate;
   own?: Own;
   owner: Owner;
   writer: { id: string; description: string };
   where: string;
-  key: string;
+  changes?: MergeChanges;
+  asking?: (open: boolean) => void;
 }
 
 export async function decide(plan: MergePlan, o: Deciding): Promise<Decided> {
@@ -133,8 +283,16 @@ async function decideOnce(plan: MergePlan, gate: PermissionGate, o: Deciding): P
     for (const f of unit) refused.push({ path: f.path, why: own(f) ?? otherHalf(first.path) });
   };
   // One W74 question about the protected halves of `decisions`; a no, or -p's refusal, leaves those decisions out.
+  const asked = async (q: { summary: string; detail: string; note?: string }) => {
+    o.asking?.(true);
+    try {
+      return await gate.mergeAsks(q, stop, o.changes);
+    } finally {
+      o.asking?.(false);
+    }
+  };
   const ask = async (decisions: Planned[][]) => {
-    const said = await gate.mergeAsks(protectedQuestion(id, description, o.where, listed(decisions.flatMap(shielded))), stop);
+    const said = await asked(protectedQuestion(id, description, o.where, listed(decisions.flatMap(shielded))));
     if (said === "yes") return;
     const why = said === "nobody" ? LEFT_OUT.print : LEFT_OUT.userNo;
     for (const unit of decisions) leave(unit, (f) => (f.part === undefined ? undefined : why));
@@ -143,7 +301,7 @@ async function decideOnce(plan: MergePlan, gate: PermissionGate, o: Deciding): P
     if (stop.aborted) return cancelled;
     const mode = gate.mode;
     if (mode === "ask" && plan.write.length) {
-      const said = await gate.mergeAsks(mergeQuestion(id, description, o.where, listed(plan.write), o.key), stop);
+      const said = await asked(mergeQuestion(id, description, o.where, listed(plan.write)));
       if (stop.aborted) return cancelled;
       if (said !== "yes") return { kind: "none", why: said === "nobody" ? NOT_MERGED.print : NOT_MERGED.userNo };
     } else if (mode === "never") for (const unit of marked) leave(unit, (f) => (f.part === undefined ? undefined : LEFT_OUT.never));

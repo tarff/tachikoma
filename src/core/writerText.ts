@@ -139,8 +139,11 @@ export const NOT_MERGED = {
 } as const;
 export const undoneWhy = (error: string) => `writing failed and every change was undone (${error})`;
 export const notUndoneWhy = (error: string) => `writing failed, and not every change could be undone (${error}); the user was told which files`;
+// W71's kept-copy sentence, said too after W67 when every changed file was left out and the copy is kept (step 20;
+// answers.md, answer 53).
+export const COPY_KEPT = " Its copy is kept for the user's tachi review.";
 export const nothingMerged = (id: string, why: string, kept: boolean) =>
-  `Nothing was merged from ${id}: ${why}.${kept && why !== NOT_MERGED.unconfirmed ? " Its copy is kept for the user's tachi review." : ""}`;
+  `Nothing was merged from ${id}: ${why}.${kept && why !== NOT_MERGED.unconfirmed ? COPY_KEPT : ""}`;
 
 // W72: a writer that could not start, as its failed result. Sizes are in GB of 2^30 bytes, as Docker reads g
 // (src/sandbox/executor.ts, UNIT.g), with one decimal: what is needed rounded up, what is free rounded down (the plan's
@@ -156,16 +159,18 @@ export const networkWhy = (words: string) => `its container's network could not 
 
 // W75: auto mode's judge's summary for one protected file of a merge.
 export const judgeSummary = (id: string, p: string, deleted: boolean) => `merge ${id}'s ${deleted ? "deletion of" : "change to"} ${p}`;
+
 // W73, W74: the merge questions, as the gate's summary, detail and the note under them. `where`: WHERE's two, or
-// parentCopy for a nested writer. W73's key that shows the changes is step 20's decision, so it is given.
+// parentCopy for a nested writer. W73's "<key> shows the changes" is the window's own line under either question,
+// naming the key bound to confirm:changes (showsChanges; step 20, answers.md answers 49 to 51), so W73 has no note.
 export const WHERE = { project: "your project", copy: "this session's copy of your project" } as const;
 export const parentCopy = (parent: string) => `${parent}'s copy`;
 const detailOf = (files: Merging[]) => files.map((f) => `${f.how} ${f.path}${f.part === undefined ? "" : ` (protected: ${f.part})`}`).join("\n");
-export const mergeQuestion = (id: string, description: string, where: string, files: Merging[], key: string) => ({
+export const mergeQuestion = (id: string, description: string, where: string, files: Merging[]) => ({
   summary: `merge ${id} (${description})'s changes into ${where}: ${count(files.length, "file")}`,
   detail: detailOf(files),
-  note: `${key} shows the changes`,
 });
+export const showsChanges = (key: string) => `${key} shows the changes`;
 export const protectedQuestion = (id: string, description: string, where: string, files: Merging[]) => ({
   summary: `merge ${id} (${description})'s changes to protected files into ${where}: ${count(files.length, "file")}`,
   detail: detailOf(files),
@@ -191,9 +196,11 @@ export const mergeUnderWay = (folder: string) => `A merge into ${folder} is unde
 // W79, W80: a merge cut short, at the next launch or tachi review.
 export const mergeUndone = (id: string, folder: string) => `A merge of ${id}'s changes into ${folder} was cut short and has been undone.`;
 export const changedSince = (list: string[]) => `Changed since it began, so left as they are: ${paths(list)}.`;
-export const mergeNotUndone = (id: string, folder: string, left: { path: string; backup: string }[]) =>
+// A file the merge added has no backup: one the undo could not remove is named in the same list with its own words
+// (step 20; answers.md, answer 52).
+export const mergeNotUndone = (id: string, folder: string, left: { path: string; backup?: string }[]) =>
   `A merge of ${id}'s changes into ${folder} was cut short and could not be fully undone. Not put back: ` +
-  `${left.map((l) => `${l.path} (its backup: ${l.backup})`).join("; ")}. The README's "If a merge cannot be undone" says ` +
+  `${left.map((l) => `${l.path} (${l.backup === undefined ? "added by the merge; the undo could not remove it" : `its backup: ${l.backup}`})`).join("; ")}. The README's "If a merge cannot be undone" says ` +
   "how to put them back by hand.";
 
 // W88: in the window's last lines, and on stderr with -p.

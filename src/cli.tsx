@@ -72,6 +72,8 @@ import { sessionsDir, sweep } from "./core/sessions.js";
 import { localDate } from "./core/setup.js";
 import { Stats } from "./core/stats.js";
 import { Tasks } from "./core/tasks.js";
+import { type Kit, keptPlaces, mergeCopy } from "./core/writer.js";
+import { WHERE } from "./core/writerText.js";
 import { errorText, type Message, type Provider, type Setup } from "./core/types.js";
 import { gitBash } from "./exec/env.js";
 import { LocalExecutor, LocalWorkspace, shellFor } from "./exec/local.js";
@@ -97,6 +99,7 @@ import { sandboxCommand } from "./sandbox/image.js";
 import { ignoresCase } from "./sandbox/mounts.js";
 import { inMergeLock } from "./sandbox/mergeLock.js";
 import { copyLock } from "./sandbox/snapshot.js";
+import { keptCopies } from "./sandbox/writerCopy.js";
 import { answerFor, saveAnswer } from "./search/asked.js";
 import { findCard, isInstalled } from "./search/install.js";
 import { launch as searchLaunch, needsCard } from "./search/launch.js";
@@ -115,7 +118,8 @@ import { sessionStart } from "./skills/start.js";
 import { DEFAULT_TIMEOUT, HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "./tools/commands.js";
 import { delegateTool } from "./tools/delegate.js";
 import { editFileTool } from "./tools/files.js";
-import { SUBAGENT_TOOLS, TOOLS } from "./tools/index.js";
+import type { Place } from "./tools/files.js";
+import { SUBAGENT_TOOLS, TOOLS, WRITER_TOOLS } from "./tools/index.js";
 import { memoryTools } from "./tools/memory.js";
 import { searchCodeTool } from "./tools/searchCode.js";
 import { skillTool } from "./tools/skill.js";
@@ -782,7 +786,10 @@ if (ready) {
   keepCopy?.(); // the session starts: from here the copy is kept, for the review or `tachi review`
   if (!interactive) for (const line of box.lines) console.error(line);
 }
-const where = box ?? { root, executor: new LocalExecutor(), workspace: new LocalWorkspace(root) };
+// With the sandbox off, the lead's host workspace may read, never write, the work/ and conflicts/ folders of its own
+// session's kept writer copies (release 12b plan, steps 6 and 20): filled in at the launch and as each copy is kept.
+const leadPlaces: Place[] = [];
+const where = box ?? { root, executor: new LocalExecutor(), workspace: new LocalWorkspace(root, leadPlaces) };
 // The store of the lead's file copies and the place they are taken in: the window's, with the setting as the launch
 // read it (release 9 plan, step 12).
 const checkpoints = checkpointsOf({
@@ -892,6 +899,30 @@ const filesChanged = () => {
 };
 const closedTasks = () =>
   tasks.all.some((t) => t.kind === "command" && t.state === "stopped" && t.stoppedBy === undefined);
+// A writer's kit (release 12b plan, steps 18 and 20), with the sandbox off: delegate's `write` starts a subagent that
+// writes in its own copy of the project, merged back into the project when it ends (writer.ts, mergeCopy), through the
+// lead's gate; the lead's session is told files changed, so its index and file-change hooks see the merge; a kept copy's
+// folders become places the lead may read.
+const kit: Kit | undefined =
+  sandbox === "off"
+    ? {
+        folder: root,
+        data,
+        session: () => session.id,
+        tools: remembering ? [...WRITER_TOOLS, remembering.search] : WRITER_TOOLS,
+        instructions: instructions.text,
+        merge: (copy, answer, writer) =>
+          mergeCopy(copy, answer, writer, {
+            gate,
+            folder: root,
+            data,
+            where: WHERE.project,
+            filesChanged: () => session.filesMayHaveChanged(),
+            say: (line) => bus.emit("note", line),
+          }),
+        kept: (copy) => void leadPlaces.push(...keptPlaces(copy)),
+      }
+    : undefined;
 const tasks = new Tasks({
   bus,
   max: maxTasks,
@@ -914,6 +945,7 @@ const tasks = new Tasks({
   }),
   budget, // asked before each subagent and command starts (release 12a plan, steps 16 and 17)
   interactive, // how each subagent tells its model the limits (release 12a plan, step 25)
+  ...(kit && { kit }),
 });
 // The launch's stopper (release 12a plan, step 18): at a hard stop the budget stops every subagent and background
 // command through Tasks, each recorded with the limit (W31, W32). The promise of that stop is kept here, undefined until
@@ -1051,6 +1083,11 @@ const said = [...opened.lines, ...opened.interrupted.map((text) => ({ text })), 
   ...l,
   text: visible(l.text),
 }));
+// The writer copies the session kept before this launch, a resumed one's, are places the lead may read too (step 20),
+// listed by the opened conversation's id, as the session takes its id only when that is loaded, below. Listed here,
+// before the lead can act and before the launch's clean-up starts (below), whose W78 a pause after its start would leave
+// unheard with -p. A listing that cannot be read gives none.
+if (kit) for (const k of await keptCopies(opened.conversation.id, data).catch(() => [])) leadPlaces.push(...keptPlaces(k));
 // The subagents a crash cut short, and the background commands that had not ended (background commands plan, choice 15),
 // reach the model with its next request, as waiting answers do (release 8a design, "Resuming"), and are marked reported
 // once handed out: the window's session's, which /clear, /resume and /branch switch (release 8a plan, Task 7).

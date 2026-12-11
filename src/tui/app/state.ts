@@ -152,6 +152,9 @@ export function useAppState({
   // 20's review; queue.ts, leave).
   const budgetWait = useRef<(() => void) | null>(null);
   const [reviewing, setReviewing] = useState<{ protection: Protection; onEnd: (end: ReviewEnd) => void; read?: ToReview } | null>(null);
+  // The merge question whose changes the review screen shows, read-only, from its changes key until that is left, or the
+  // question is answered or cancelled (release 12b plan, step 20).
+  const showing = useRef<Question | null>(null);
   // Who has the terminal (owner.ts): how many hand-overs hold the keyboard, and whether Ink is suspended.
   const [owner] = useState(
     () =>
@@ -372,7 +375,7 @@ export function useAppState({
   // this drawing's values: Ink's root is non-concurrent (above), so React draws and commits in one go, and useInput's and
   // usePaste's handler is the committed drawing's (useEffectEvent). Only the keys and the wheel ask for the menu, where
   // it was found before: finding an `@` menu can list a folder (menuFor). A paste asks pasteTo() of the same inputs.
-  const phaseRefs = { ended, leaving, printed, drawn: frame, listOpen, questions, detail, search, working, queue, rewinding };
+  const phaseRefs = { ended, leaving, showing, printed, drawn: frame, listOpen, questions, detail, search, working, queue, rewinding };
   const happening = (findMenu?: () => boolean) => nowOf(phaseInputs(phaseRefs, findMenu));
   // Filled in by this drawing once it has worked them out, after making the functions that read them (App.tsx): the
   // conversation's height, and `latest`, through which newPicture's settle calls the latest drawing's functions.
@@ -390,7 +393,7 @@ export function useAppState({
     picker, setPicker, listOpen, announced, rerender, board, clearCopied, started, now, setNow, branch, setBranch,
     abort, nextId, printUpTo, lookups, shownSegments, setSegments, speed, setSpeed, fileNow, warned, effortNow, waiting,
     leadFromFile, rules, keysWarned, keysRead, launchKeys, launched, asked, notes, newEdit, typed, history, running, phaseRefs,
-    happening, late, toolLine, answered, run, copy, leaving, leavingLine, reviewing, setReviewing, saved, sessions, setSessions,
+    happening, late, toolLine, answered, run, copy, leaving, leavingLine, reviewing, setReviewing, showing, saved, sessions, setSessions,
     editingBack, leftLines, closeMemory, searchService, searchData, refreshWait, budgetWait, memory,
     hooks, hookStatus, mcp, mcpList, setMcpList, form, setForm, palette, lastSaid, command, skills,
     formOpen, notifyWait, waitOn, keyed, idleWait, settingsStop, rewindList, setRewindList, rewinding, offers,

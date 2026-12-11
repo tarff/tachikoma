@@ -1410,6 +1410,105 @@ describe("App", () => {
     });
   });
 
+  // Release 12b plan, step 20 (answers.md, answers 49 to 51): a merge question carries its writer's copy, and its changes
+  // key, v by default, named in a grey row under the question's note, opens the copy on the review screen read-only.
+  // Nothing applies from there; leaving it draws the same question again, unanswered, which a yes then answers. The App's
+  // ask is called directly, as the gate's mergeAsks calls it.
+  const merging = () => {
+    const dir = tempDir("tachi-merge-q-");
+    const root = path.join(dir, "project");
+    const folder = path.join(dir, "data", "writers", "s1", "t1");
+    for (const at of [root, path.join(folder, "base"), path.join(folder, "work")]) mkdirSync(at, { recursive: true });
+    for (const at of [root, path.join(folder, "base")]) writeFileSync(path.join(at, "a.txt"), "one\ntwo\n");
+    writeFileSync(path.join(folder, "work", "a.txt"), "one\nTWO\n");
+    const st = statSync(path.join(folder, "base", "a.txt"));
+    const sha = createHash("sha256").update("one\ntwo\n").digest("hex");
+    const manifest = { session: "s1", pid: process.pid, root, at: new Date().toISOString(), entries: { "a.txt": { type: "file" as const, sha256: sha, exec: false, size: st.size, mtimeMs: st.mtimeMs } }, leftOut: [] };
+    const stop = new AbortController();
+    const owner: Owner = { name: "t1 (edit)", signal: stop.signal, stop: () => stop.abort(), id: "t1" };
+    return { root, folder, owner, changes: { session: "s1", folder, manifest, protection: { hooks: [], files: [] } } };
+  };
+  const MERGE = "merge t1 (edit)'s changes into your project: 1 file";
+  const W74_NOTE = "A no leaves these out; its other changes merge either way.";
+
+  it.each([true, false])("names the changes key under a merge question's note, opens the changes read-only, and comes back to it (full screen: %s)", async (full) => {
+    await inColour(1, async () => {
+      const m = merging();
+      const { app, ask } = await mount([], { full });
+      const asking = ask(MERGE, "changed a.txt", m.owner, undefined, [], W74_NOTE, undefined, undefined, undefined, m.changes);
+      let answered: boolean | undefined;
+      void asking.then((ok) => (answered = ok));
+      await untilOnScreen(app, `Allow t1 (edit) to ${MERGE}?`, full);
+      const frame = app.lastFrame()!;
+      expect(frame).toContain(`\u001b[90m${W74_NOTE}`);
+      expect(frame).toContain("\u001b[90mv shows the changes");
+      expect(frame.indexOf(W74_NOTE)).toBeLessThan(frame.indexOf("v shows the changes"));
+      expect(frame.indexOf("v shows the changes")).toBeLessThan(frame.indexOf("\u001b[33mAllow t1 (edit)"));
+      await press(app, "v");
+      await until(app, "Review the copy's changes: 1 file. Enter diff · q Esc back");
+      expect(app.lastFrame()).not.toContain("Allow t1 (edit)");
+      // Nothing applies, keeps, skips or discards from here, and no key answers the question.
+      await press(app, "a", " ", "l", "d", "y", "n");
+      expect(app.lastFrame()).toContain("Review the copy's changes: 1 file.");
+      expect(readFileSync(path.join(m.root, "a.txt"), "utf8")).toBe("one\ntwo\n");
+      expect(existsSync(m.folder)).toBe(true);
+      await press(app, "\r");
+      await until(app, "+TWO");
+      await press(app, "q");
+      await until(app, "Review the copy's changes: 1 file.");
+      await press(app, "q");
+      await untilOnScreen(app, `Allow t1 (edit) to ${MERGE}?`, full);
+      expect(app.lastFrame()).toContain("v shows the changes");
+      expect(answered).toBeUndefined();
+      await press(app, "y");
+      expect(await asking).toBe(true);
+      expect(readFileSync(path.join(m.root, "a.txt"), "utf8")).toBe("one\ntwo\n");
+    });
+  });
+
+  it("names the key a rebinding gives confirm:changes, and draws no changes line for a question without a copy or with no key bound", async () => {
+    await inColour(1, async () => {
+      const m = merging();
+      const rebound = new Bindings(tableOf({ ...DEFAULTS, Confirmation: { ...DEFAULTS.Confirmation, v: null, c: "confirm:changes" } }));
+      const { app, ask } = await mount([], { full: true, bindings: rebound });
+      const asking = ask(MERGE, "changed a.txt", m.owner, undefined, [], undefined, undefined, undefined, undefined, m.changes);
+      await until(app, "c shows the changes");
+      expect(app.lastFrame()).not.toContain("v shows the changes");
+      await press(app, "c");
+      await until(app, "Review the copy's changes: 1 file.");
+      await press(app, "\u0003"); // Ctrl-C leaves the screen, as q does, the question still open
+      await until(app, "c shows the changes");
+      await press(app, "n");
+      expect(await asking).toBe(false);
+      const plain = ask("read /made/up/notes.txt", undefined, undefined, undefined, [], W74_NOTE);
+      await until(app, "Allow read /made/up/notes.txt?");
+      expect(app.lastFrame()).not.toContain("shows the changes");
+      await press(app, "c");
+      expect(app.lastFrame()).not.toContain("Review the copy's changes");
+      await press(app, "n");
+      expect(await plain).toBe(false);
+      const unbound = await mount([], { full: true, bindings: new Bindings(tableOf({ ...DEFAULTS, Confirmation: { ...DEFAULTS.Confirmation, v: null } })) });
+      const none = unbound.ask(MERGE, "changed a.txt", m.owner, undefined, [], undefined, undefined, undefined, undefined, m.changes);
+      await until(unbound.app, "Allow t1 (edit)");
+      expect(unbound.app.lastFrame()).not.toContain("shows the changes");
+      await press(unbound.app, "y");
+      expect(await none).toBe(true);
+    });
+  });
+
+  it("closes the changes screen when its question is cancelled meanwhile", async () => {
+    const m = merging();
+    const { app, ask } = await mount([], { full: true });
+    const asking = ask(MERGE, "changed a.txt", m.owner, undefined, [], undefined, undefined, undefined, undefined, m.changes);
+    await until(app, "v shows the changes");
+    await press(app, "v");
+    await until(app, "Review the copy's changes: 1 file.");
+    m.owner.stop();
+    expect(await asking).toBe(false);
+    await waitFor(() => !app.lastFrame()!.includes("Review the copy's changes"));
+  });
+
+
   // Release 7 plan, Task 8's code review: a question too long to fit moves into the conversation, its red lines with it,
   // in red, under its heading and above its text, so its short line's "shown above" shows the dangers too.
   it("puts a moved question's red lines in the conversation, above its text", async () => {

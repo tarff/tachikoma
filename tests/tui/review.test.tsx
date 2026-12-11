@@ -126,7 +126,7 @@ function needGit(t: TestContext, w: World) {
 }
 
 // The review of the world's copy, drawn in `height` rows, and how it ended once it has.
-type Opts = { height?: number; bindings?: Bindings; step?: ApplyOptions["step"]; remove?: (folder: string) => Promise<void>; protection?: Protection; theme?: Theme };
+type Opts = { height?: number; bindings?: Bindings; step?: ApplyOptions["step"]; remove?: (folder: string) => Promise<void>; protection?: Protection; theme?: Theme; readOnly?: boolean };
 function open(w: World, opts: Opts = {}) {
   w.save();
   const ended: ReviewEnd[] = [];
@@ -139,6 +139,7 @@ function open(w: World, opts: Opts = {}) {
       options={{ env: w.env, ...(opts.step ? { step: opts.step } : {}) }}
       {...(opts.remove ? { remove: opts.remove } : {})}
       protection={opts.protection ?? { hooks: [], files: [] }}
+      {...(opts.readOnly ? { readOnly: true } : {})}
     />
   );
   const app = render(opts.theme ? <ThemeContext value={opts.theme}>{review}</ThemeContext> : review);
@@ -824,5 +825,64 @@ describe("Review's apply inside the project's merge lock", SLOW, () => {
     await gone;
     await until(app, "Up/Down scroll · any other key closes");
     expect(w.read("a.txt")).toBe("a box\n");
+  });
+});
+
+// Release 12b plan, step 20: a merge question's changes key shows a writer's copy on this screen, read-only (answers.md,
+// answers 49 to 51). The list and each diff as the review shows them, a protected file marked, and nothing that applies,
+// skips, keeps or discards: its keys are Up and Down, Enter for a diff, and the detail view's back keys, q and Esc, or
+// Ctrl-C, which leave it, ending as later with nothing to say.
+describe("Review read-only, for a merge question", SLOW, () => {
+  const RO_KEYS = "Enter diff · q Esc back";
+
+  it("lists the changes with no choices, a protected file marked, its keys only Enter's diff and back", async () => {
+    const w = world({ "a.txt": "a\n", ".npmrc": "x=1\n" });
+    w.box("a.txt", "a2\n");
+    w.box(".npmrc", "x=2\n");
+    w.box("new.txt", "new\n");
+    const { app } = open(w, { readOnly: true });
+    await until(app, TOP);
+    expect(rowsOf(app)[0]).toBe(`${TOP}3 files. ${RO_KEYS}`);
+    expect(rowWith(app, "a.txt")).toMatch(/^changed +a\.txt$/);
+    expect(rowWith(app, "new.txt")).toMatch(/^added +new\.txt$/);
+    expect(rowWith(app, ".npmrc")).toMatch(/^changed +\.npmrc +\(protected\)$/);
+  });
+
+  it("applies, skips, discards and leaves for later nothing: Space, a, l and d do nothing, the project and the copy as they were", async () => {
+    const w = world({ "a.txt": "a\n" });
+    w.box("a.txt", "a2\n");
+    const { app, ended } = open(w, { readOnly: true });
+    await until(app, TOP);
+    const before = app.lastFrame();
+    await press(app, " ", "a", "l", "d", "y", "m", "s");
+    expect(app.lastFrame()).toBe(before);
+    expect(ended).toEqual([]);
+    expect(w.read("a.txt")).toBe("a\n");
+    expect(readFileSync(path.join(w.work, "a.txt"), "utf8")).toBe("a2\n");
+  });
+
+  it("opens a diff with Enter and comes back with q, then leaves with q, Esc or Ctrl-C, ending as later with no lines", async () => {
+    for (const leave of ["q", ESC, CTRL_C]) {
+      const w = world({ "a.txt": "one\ntwo\n" });
+      w.box("a.txt", "one\nTWO\n");
+      const { app, ended } = open(w, { readOnly: true });
+      await until(app, TOP);
+      await press(app, "\r");
+      await until(app, "@@ -1,2 +1,2 @@");
+      await press(app, "q");
+      await until(app, TOP);
+      expect(ended).toEqual([]);
+      await press(app, leave);
+      expect(ended).toEqual([{ how: "later", outcomes: [], removed: false, lines: [] }]);
+      expect(existsSync(w.folder)).toBe(true);
+    }
+  });
+
+  it("says only the back keys when the changes cannot be read", async () => {
+    const w = world({ "a.txt": "a\n" });
+    w.manifest.entries = null as never; // a manifest that cannot be read through
+    const { app } = open(w, { readOnly: true });
+    await until(app, "could not be read");
+    expect(rowsOf(app).at(-1)).toBe("q Esc back");
   });
 });

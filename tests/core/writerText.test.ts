@@ -211,18 +211,24 @@ describe("writerText: what the user reads in the window and with -p (W73, W74, W
   ];
   const detail = ["added src/b.ts", "changed src/a.ts", "changed .github/workflows/ci.yml (protected: .github)", "deleted old.txt"].join("\n");
 
+  // Step 20 (answers.md, answers 49 and 50): W73's "<key> shows the changes" is the window's line under either merge
+  // question, naming the key bound there, so the question itself has no note.
   it("asks the merge question in ask mode, for each place (W73)", () => {
-    expect(T.mergeQuestion("t2", "fix the parser", T.WHERE.project, files, "Ctrl+D")).toEqual({
+    expect(T.mergeQuestion("t2", "fix the parser", T.WHERE.project, files)).toEqual({
       summary: "merge t2 (fix the parser)'s changes into your project: 4 files",
       detail,
-      note: "Ctrl+D shows the changes",
     });
-    expect(T.mergeQuestion("t2", "fix the parser", T.WHERE.copy, files, "Ctrl+D").summary).toBe(
+    expect(T.mergeQuestion("t2", "fix the parser", T.WHERE.copy, files).summary).toBe(
       "merge t2 (fix the parser)'s changes into this session's copy of your project: 4 files",
     );
-    expect(T.mergeQuestion("t3", "rename", T.parentCopy("t1"), [{ path: "a.ts", how: "changed" }], "Ctrl+D").summary).toBe(
+    expect(T.mergeQuestion("t3", "rename", T.parentCopy("t1"), [{ path: "a.ts", how: "changed" }]).summary).toBe(
       "merge t3 (rename)'s changes into t1's copy: 1 file",
     );
+  });
+
+  it("names the key that shows a merge's changes, under W73 and W74 alike", () => {
+    expect(T.showsChanges("v")).toBe("v shows the changes");
+    expect(T.showsChanges("Ctrl+D")).toBe("Ctrl+D shows the changes");
   });
 
   it("asks the question for protected files alone (W74)", () => {
@@ -268,6 +274,19 @@ describe("writerText: what the user reads in the window and with -p (W73, W74, W
       ]),
     ).toBe(
       'A merge of t2\'s changes into /home/me/project was cut short and could not be fully undone. Not put back: src/a.ts (its backup: /home/me/project/.tachikoma/backups/s1/t2/1/src/a.ts); src/b.ts (its backup: /home/me/project/.tachikoma/backups/s1/t2/1/src/b.ts). The README\'s "If a merge cannot be undone" says how to put them back by hand.',
+    );
+  });
+
+  // Step 20 (answers.md, answer 52): a file the merge added, which the failed undo could not remove, has no backup; it is
+  // named in the same list with its own words.
+  it("names in W80 a file the merge added that the undo could not remove, which has no backup", () => {
+    expect(
+      T.mergeNotUndone("t2", "/home/me/project", [
+        { path: "src/a.ts", backup: "/home/me/project/.tachikoma/backups/s1/t2/1/src/a.ts" },
+        { path: "src/new.ts" },
+      ]),
+    ).toBe(
+      'A merge of t2\'s changes into /home/me/project was cut short and could not be fully undone. Not put back: src/a.ts (its backup: /home/me/project/.tachikoma/backups/s1/t2/1/src/a.ts); src/new.ts (added by the merge; the undo could not remove it). The README\'s "If a merge cannot be undone" says how to put them back by hand.',
     );
   });
 
@@ -335,7 +354,7 @@ describe("writerText: no raw escape character", () => {
       T.conflictOff("t2", [{ path: "a" }], "/w", "/c"),
       T.conflictOn("t2", [{ path: "a" }], [{ path: "a", markers: "<<<<<<< x\n>>>>>>> y" }]),
       T.nothingMerged("t2", T.NOT_MERGED.stopped, true),
-      T.mergeNotUndone("t2", "/f", [{ path: "a", backup: "/b" }]),
+      T.mergeNotUndone("t2", "/f", [{ path: "a", backup: "/b" }, { path: "c" }]),
       ...Object.values(T.WRITER_STATES),
       ...Object.values(T.LEFT_OUT),
       ...Object.values(T.NOT_MERGED),

@@ -12,7 +12,7 @@ import type { Tool, ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
 import { backgroundKillFailed, backgroundStopped, subagentNotStarted, subagentStopped } from "./budgetText.js";
 import { Bus, type ErrorEvent } from "./bus.js";
-import type { Owner, PermissionGate } from "./permissions.js";
+import type { Own, Owner, PermissionGate } from "./permissions.js";
 import { writerSubagentPrompt } from "./prompt.js";
 import { type Ended, Session, truncate } from "./session.js";
 import { pathsOf, Transcript } from "./transcript.js";
@@ -174,6 +174,12 @@ export class Tasks {
     this.#free += max - this.#max;
     this.#max = max;
     this.#wake();
+  }
+
+  // Whether a subagent that writes can be started: the launch gave a writer's kit (release 12b plan, step 20; delegate's
+  // `write`).
+  get writes(): boolean {
+    return this.opts.kit !== undefined;
   }
 
   get running(): number {
@@ -510,12 +516,25 @@ export class Tasks {
       }
       if ("refused" in copy) return { state: "failed", text: writerNotStarted(t.id, copy.refused) };
       let r: (Result & { hook?: string }) | null;
+      const seen: { own?: Own } = {};
       try {
-        r = await this.#session(t, provider, fallback, signal, own, takenAway, copy);
+        r = await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen);
       } catch (err) {
         r = { state: "failed", text: errorText(err) };
       }
-      const text = await finish(kit, copy, r?.state === "done" && !signal.aborted ? r.text : undefined);
+      // Its merge sets its W76 state (step 20) and hands the judge its session's calls after the lead's.
+      const stage = (state?: keyof typeof WRITER_STATES) => {
+        if (state) t.stage = state;
+        else delete t.stage;
+        this.#changed();
+      };
+      const writer = { id: t.id, description: t.description, stage, ...(seen.own ? { own: seen.own } : {}) };
+      let text: string | undefined;
+      try {
+        text = await finish(kit, copy, r?.state === "done" && !signal.aborted ? r.text : undefined, writer);
+      } finally {
+        if (t.stage) stage(undefined);
+      }
       return r && text !== undefined ? { ...r, text } : r;
     } finally {
       this.#release();
@@ -534,6 +553,7 @@ export class Tasks {
     own: Transcript | undefined,
     takenAway: readonly string[] | undefined,
     copy?: WriterCopy,
+    seen?: { own?: Own },
   ): Promise<(Result & { hook?: string }) | null> {
     const bus = new Bus();
     let failure: ErrorEvent | undefined;
@@ -579,13 +599,16 @@ export class Tasks {
             inMergeLock(work, fn, { data: kit.data, say: (line) => this.opts.bus.emit("note", line), ...(s && { signal: s }) }),
         }
       : {};
-    // The judge sees the subagent's own calls after the lead's, and reports to its bus (release 7 plan, Task 10).
+    // The judge sees the subagent's own calls after the lead's, and reports to its bus (release 7 plan, Task 10); a
+    // writer's merge hands it the same (`seen`, step 20).
+    const calls: Own = { calls: () => session.calls, bus };
+    if (seen) seen.own = calls;
     const session: Session = new Session({
       lead: provider,
       ...(fallback ? { fallback } : {}),
       tools,
       system,
-      ctx: { ...ctx, ...inCopy, gate: ctx.gate.for(owner, { calls: () => session.calls, bus }, work !== undefined) },
+      ctx: { ...ctx, ...inCopy, gate: ctx.gate.for(owner, calls, work !== undefined) },
       bus,
       subagent: true,
       id: t.id, // names it in its saving line

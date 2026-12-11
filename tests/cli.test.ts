@@ -955,6 +955,56 @@ process.stdin.resume().on("end", () => {
     });
   });
 
+  // Release 12b plan, step 20: with the sandbox off, delegate offers `write`, and -p waits for a writer as for any
+  // subagent. The stand-in answers the lead with a delegate call with write: true, then "done"; the writer writes new.txt
+  // in its copy, then answers. In project mode the ordinary file merges unasked into the project, the lead's tool result
+  // is the writer's answer then W66, and no copy is left in the data folder.
+  it("with -p and the sandbox off, a delegate call with write merges the writer's file into the project", async () => {
+    const top = tempDir("tachi-cli-write-");
+    const proj = path.join(top, "proj");
+    const data = path.join(top, "data");
+    mkdirSync(proj);
+    const results: string[] = [];
+    let offered: unknown;
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        const { messages, tools } = JSON.parse(body) as { messages: { role: string; content?: unknown }[]; tools?: { function: { name: string; parameters: { properties: object } } }[] };
+        const writer = messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("add the file"));
+        const first = !messages.some((m) => m.role === "tool");
+        if (!writer) {
+          offered ??= tools?.find((t) => t.function.name === "delegate")?.function.parameters.properties;
+          for (const m of messages) if (m.role === "tool") results.push(String(m.content));
+        }
+        const call = (name: string, args: object) => ({ id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } });
+        const message = first
+          ? { role: "assistant", content: null, tool_calls: [writer ? call("write_file", { path: "new.txt", content: "hi\n" }) : call("delegate", { description: "add", task: "add the file", write: true })] }
+          : { role: "assistant", content: writer ? "added" : "done" };
+        const choice = { index: 0, finish_reason: first ? "tool_calls" : "stop", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const answer = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const env = { cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, ...homeWith("{}") };
+    const r = await tachiLater("--lead", "openai:lead", "--mode", "project", "-p", "add a file", env);
+    expect(r).toEqual({ code: 0, stdout: "done\n", stderr: "" });
+    expect(Object.keys(offered as object)).toEqual(["description", "task", "background", "write"]);
+    expect(readFileSync(path.join(proj, "new.txt"), "utf8")).toBe("hi\n");
+    expect(results).toEqual(["added\n\nMerged 1 file from t1: new.txt (added)."]);
+    // Only the session's folder is left in writers/, no copy in it (a lock file beside a copy aside).
+    const left = readdirSync(path.join(data, "writers"), { recursive: true }).map(String);
+    expect(left.filter((p) => p.includes(path.sep) && !p.endsWith(".lock"))).toEqual([]);
+  });
+
   // Port 9, as above: the run gets as far as asking the model and fails there, with nothing sent anywhere.
   it("with -p, runs on the settings file's lead", () => {
     const r = tachi("-p", "hi", { ...homeWith('{"lead": "openai:none"}'), OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" });
@@ -1447,6 +1497,54 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     expect([existsSync(made), readdirSync(proj)]).toEqual([false, ["b.txt.tachikoma-restore.1.0123abcd.tmp"]]);
     expect(readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t)).toEqual(["start", "end"]);
     expect(readFileSync(file, "utf8")).toContain('"t":"restore-reported"');
+  });
+
+  // Release 12b plan, step 20: with the sandbox off, a resumed session's writer copies kept before this launch are places
+  // the lead may read and never write, as one kept during the launch is (writers.test.ts). The stand-in answers with a
+  // read_file of the kept copy's work/ file, then a write_file to it, then "done". The data folder is inside the project
+  // here, as -p refuses any read outside it, a kept copy's too, before a place is looked at.
+  it("with -p and -r, lets the lead read a writer copy the resumed session kept earlier, and never write it", async () => {
+    const { proj } = place();
+    const data = path.join(proj, "data");
+    write(sessionsDir(proj, data), "kept", [start("kept"), message("user", "first"), message("assistant", "one")]);
+    const copy = path.join(data, "writers", "kept", "t1");
+    mkdirSync(path.join(copy, "work"), { recursive: true });
+    writeFileSync(path.join(copy, "manifest.json"), "{}");
+    writeFileSync(path.join(copy, "record.json"), JSON.stringify({ id: "t1", description: "edit", pid: 1, to: proj }));
+    const file = path.join(copy, "work", "x.txt");
+    writeFileSync(file, "from the writer\n");
+    const results: string[] = [];
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        const { messages } = JSON.parse(body) as { messages: { role: string; content?: unknown }[] };
+        const done = messages.filter((m) => m.role === "tool");
+        results.splice(0, results.length, ...done.map((m) => String(m.content)));
+        const call = (name: string, args: object) => ({ id: `c${done.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } });
+        const message =
+          done.length === 0
+            ? { role: "assistant", content: null, tool_calls: [call("read_file", { path: file })] }
+            : done.length === 1
+              ? { role: "assistant", content: null, tool_calls: [call("write_file", { path: file, content: "x" })] }
+              : { role: "assistant", content: "done" };
+        const choice = { index: 0, finish_reason: done.length < 2 ? "tool_calls" : "stop", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const r = await tachiLater("--mode", "project", "-p", "next", "-r", "kept", where(proj, data, url));
+    expect(r.code).toBe(0);
+    expect(results[0]).toContain("from the writer");
+    expect(results[1]).toContain("is in a subagent's kept copy, which the file tools read but never write.");
+    expect(readFileSync(file, "utf8")).toBe("from the writer\n");
   });
 
   // Release 12b plan, step 17's review (answers 36 and 38): the launch's clean-up runs inside the project's merge lock,

@@ -143,6 +143,10 @@ export const keyRouting = (ui: UI, fns: Fns) => {
       } else if (action === "confirm:yes" || action === "confirm:no") {
         // Esc, as n: that action only; the turn goes on
         ui.question!.answer(action === "confirm:yes", action === "confirm:yes" ? yes : no);
+      } else if (action === "confirm:changes") {
+        // A merge question's changes, read-only, in the App's place until left; the question stays open (release 12b
+        // plan, step 20). Any other question has none to show.
+        if (ui.question!.changes) ui.showing.current = ui.question!;
       } else if (action) fns.everywhere(action, h);
     } else if (kind === "detail") fns.detailKey(ui.detail.current!, h, got, ch, key);
     else if (kind === "search") fns.searchKey(h, got, ch, key);
