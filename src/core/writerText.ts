@@ -73,6 +73,8 @@ export const LEFT_OUT = {
   // An entry of work/ that is not a file, folder or link (a socket or pipe), in copy mode's own words (answers.md,
   // answer 30).
   notCopied: NOT_COPIED,
+  // A binary protected file in auto mode, never shown to the judge (step 19's security review, answers.md answer 48).
+  binary: "protected, and binary, so the judge could not read it",
 } as const;
 export const judgeRefused = (reason: string) => `protected, and the judge refused it: ${reason}`;
 // A protected file whose new text could not be read for the judge, with the system's own words; and the half of a
@@ -154,9 +156,6 @@ export const networkWhy = (words: string) => `its container's network could not 
 
 // W75: auto mode's judge's summary for one protected file of a merge.
 export const judgeSummary = (id: string, p: string, deleted: boolean) => `merge ${id}'s ${deleted ? "deletion of" : "change to"} ${p}`;
-// W75's detail for a binary file, in place of its text (step 19's review, answers.md answer 46).
-export const binaryForJudge = (n: number) => `A binary file of ${n} bytes; its contents are not shown.`;
-
 // W73, W74: the merge questions, as the gate's summary, detail and the note under them. `where`: WHERE's two, or
 // parentCopy for a nested writer. W73's key that shows the changes is step 20's decision, so it is given.
 export const WHERE = { project: "your project", copy: "this session's copy of your project" } as const;

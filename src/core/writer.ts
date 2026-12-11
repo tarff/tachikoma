@@ -13,7 +13,7 @@ import { keep, removeWriter, writerCopy, writerLock, type WriterRecord } from ".
 import type { Tool } from "../tools/tool.js";
 import { type Action, Declined, type Own, type Owner, type PermissionGate, StoppedFirst, visible } from "./permissions.js";
 import { errorText } from "./types.js";
-import { binaryForJudge, copyWhy, judgeRefused, judgeSummary, LEFT_OUT, type Merging, mergeQuestion, NOT_MERGED, notReadForJudge, otherHalf, protectedQuestion } from "./writerText.js";
+import { copyWhy, judgeRefused, judgeSummary, LEFT_OUT, type Merging, mergeQuestion, NOT_MERGED, notReadForJudge, otherHalf, protectedQuestion } from "./writerText.js";
 
 // A writer's copy, as writerCopy made it: its folder `writers/<session>/<tN>/`, the manifest still under its holding
 // name, base/, work/ and its record.
@@ -150,15 +150,18 @@ async function decideOnce(plan: MergePlan, gate: PermissionGate, o: Deciding): P
     else if (mode === "project" && marked.length) await ask(marked);
     else if (mode === "auto") {
       // Each protected half of a decision is judged; the first refused, or whose new text cannot be read for the judge
-      // (answer 45), leaves out the whole decision. A binary file is judged by its size (answer 46). Once paused, the
-      // decisions left, this one whole, are put to the user.
+      // (answer 45), leaves out the whole decision. Once paused, the decisions left, this one whole, are put to the user.
+      // A binary file is never shown to the judge, as a writer can make any text file read as binary with one zero byte
+      // (diff.ts): it leaves out the whole decision too (step 19's security review, answer 48).
       units: for (const [u, unit] of marked.entries()) {
         for (const f of shielded(unit)) {
           let detail: string | undefined;
+          let binary = false;
           if (f.source) {
             try {
               const bytes = await readFile(f.source.file);
-              detail = isBinary(bytes) ? binaryForJudge(bytes.length) : bytes.toString("utf8");
+              binary = isBinary(bytes);
+              if (!binary) detail = bytes.toString("utf8");
             } catch (err) {
               const why = notReadForJudge(errorText(err));
               leave(unit, (h) => (h === f ? why : undefined));
@@ -177,6 +180,10 @@ async function decideOnce(plan: MergePlan, gate: PermissionGate, o: Deciding): P
           if (gate.paused) {
             await ask(marked.slice(u));
             break units;
+          }
+          if (binary) {
+            leave(unit, (h) => (h === f ? LEFT_OUT.binary : undefined));
+            break;
           }
           try {
             if (!(await gate.mergeJudged(action, stop))) return undefined;
