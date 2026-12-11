@@ -1,0 +1,197 @@
+// A writer's merge log and the fingerprint its rows carry (release 12b plan, step 11; design, section 2, "The log",
+// "Undoing" and "After a crash"). A fingerprint is whether a path holds anything, what kind of entry, a file's bytes'
+// hash and its owner's executable bit, the one mode bit a merge carries; the other mode bits are not compared. It is read
+// on the host, or taken from a workspace's look for a folder a box runs over (the host never opens such a folder). A side
+// with no executable bit, a Windows host, records none and never compares it, also against a row a box wrote with one,
+// so a merge written through a box can be recovered by a Windows host.
+//
+// One log per attempt (the plan's A20): `merge-<n>.jsonl` in the writer's folder, numbered from 1; a later try starts a
+// new one and never adds to an old one. Each row is appended and flushed to disk before the step it names, as copy
+// mode's apply log is (apply.ts, logRow). The rows, in order (the plan, section 5): the first, naming the folder the
+// merge writes into and where its backups go; for each file, a row before anything is made for it, with its fingerprint
+// before the merge and the topmost folder above it that is missing then, so a crash while missing folders are made
+// still leaves a row that finds them; a row naming its staged file before any byte is staged (a delete stages none); a
+// row with the staged file's fingerprint as read back, the "after", before it is moved; undo rows; and a last row, done
+// or undone. A file's row is written only once the file before it was moved into place, so a later file's row, or the
+// done row, says the one before was moved.
+import { open, readdir, readFile, rename } from "node:fs/promises";
+import path from "node:path";
+import type { Looked } from "../exec/local.js";
+import { stateOf } from "./apply.js";
+
+export type Fingerprint = { kind: "none" } | { kind: "file"; sha256: string; exec?: boolean } | { kind: "other" };
+
+// One row of a log. `missing`: the topmost folder above the file that did not exist when its row was written, from the
+// target, as the path is. `staged` (an undo row's): the file the undo stages to put a file back, named before it is made.
+export type Row =
+  | { row: "merge"; target: string; backups: string }
+  | { row: "file"; path: string; before: Fingerprint; missing?: string }
+  | { row: "staged"; path: string; staged: string }
+  | { row: "after"; path: string; after: Fingerprint }
+  | { row: "undo"; path: string; staged?: string }
+  | { row: "done" }
+  | { row: "undone" };
+
+// One file of a log, in the order begun: announced (its row only), named (its staged file named), staged (its "after"
+// read back), moved (a later row says so).
+export interface FileStep {
+  path: string;
+  before: Fingerprint;
+  missing?: string;
+  stage: "announced" | "named" | "staged" | "moved";
+  staged?: string;
+  after?: Fingerprint;
+}
+
+// What a log says: the target and backups' place from its first row (never from the manifest), each file's stage, the
+// folders the attempt may have made (each file's `missing`), the undo steps so far, and how it ended, if it did.
+export interface MergeLog {
+  file: string;
+  attempt: number;
+  target: string;
+  backups: string;
+  files: FileStep[];
+  made: string[];
+  undo: { path: string; staged?: string }[];
+  ended?: "done" | "undone";
+}
+
+const windows = process.platform === "win32";
+const NAME = /^merge-(\d+)\.jsonl$/;
+const logName = (attempt: number) => `merge-${attempt}.jsonl`;
+
+// The fingerprint of a path on the host, following no link.
+export async function fingerprintOf(file: string): Promise<Fingerprint> {
+  const now = await stateOf(file);
+  if (now.kind !== "file") return { kind: now.kind };
+  return windows ? { kind: "file", sha256: now.sha256 } : { kind: "file", sha256: now.sha256, exec: now.exec };
+}
+
+// The same four facts from a workspace's look (a box's helper is a Linux one, and has the bit): a link or anything else
+// that is not a plain file is "other", as the host's read has it.
+export function fromLook(looked: Looked): Fingerprint {
+  if (looked.kind === "file") return { kind: "file", sha256: looked.sha256, exec: (looked.mode & 0o100) !== 0 };
+  return looked.kind === "absent" ? { kind: "none" } : { kind: "other" };
+}
+
+// Whether two fingerprints are the same; the executable bit only when both sides have it.
+export function sameFingerprint(a: Fingerprint, b: Fingerprint): boolean {
+  if (a.kind !== "file" || b.kind !== "file") return a.kind === b.kind;
+  return a.sha256 === b.sha256 && (a.exec === undefined || b.exec === undefined || a.exec === b.exec);
+}
+
+// The number of the next attempt in a writer's folder: one past the newest log's, from 1.
+export async function nextAttempt(folder: string): Promise<number> {
+  return Math.max(0, ...(await attempts(folder))) + 1;
+}
+
+// Starts attempt `attempt`'s log with its first row, and gives its path. The row is written and flushed under another
+// name and then renamed into place, so a log is never there without its first row.
+export async function startLog(folder: string, attempt: number, first: { target: string; backups: string }): Promise<string> {
+  const file = path.join(folder, logName(attempt));
+  const temp = `${file}.tmp`;
+  const out = await open(temp, "w", 0o600);
+  try {
+    await out.writeFile(line({ row: "merge", ...first }), "utf8");
+    await out.sync();
+  } finally {
+    await out.close();
+  }
+  await rename(temp, file);
+  return file;
+}
+
+// One row appended to a log and flushed to disk, before the step it names goes on.
+export async function addRow(file: string, row: Exclude<Row, { row: "merge" }>): Promise<void> {
+  const out = await open(file, "a", 0o600);
+  try {
+    await out.appendFile(line(row), "utf8");
+    await out.sync();
+  } finally {
+    await out.close();
+  }
+}
+
+// A writer's folder's newest log, read; undefined when it has none.
+export async function newestLog(folder: string): Promise<MergeLog | undefined> {
+  const all = await attempts(folder);
+  return all.length === 0 ? undefined : readLog(path.join(folder, logName(Math.max(...all))));
+}
+
+// A log, read. A torn last line, as a crash leaves it, is ignored; any other line that is not a row, or a log whose
+// first row does not name its target, is refused.
+export async function readLog(file: string): Promise<MergeLog> {
+  const lines = (await readFile(file, "utf8")).split("\n");
+  while (lines.length > 0 && lines.at(-1) === "") lines.pop();
+  const rows = lines.map(parse);
+  if (rows.length > 0 && rows.at(-1) === undefined) rows.pop();
+  if (rows.includes(undefined)) throw new Error(`${file} has a line that is not a merge log row`);
+  const [head, ...rest] = rows as Row[];
+  if (head?.row !== "merge") throw new Error(`${file} has no first row naming the folder it writes into`);
+  const log: MergeLog = { file, attempt: Number(NAME.exec(path.basename(file))?.[1]), target: head.target, backups: head.backups, files: [], made: [], undo: [] };
+  const stepOf = (rel: string) => {
+    const step = log.files.find((f) => f.path === rel);
+    if (!step) throw new Error(`${file} names ${rel} before its row`);
+    return step;
+  };
+  for (const row of rest) {
+    if (row.row === "file") {
+      const last = log.files.at(-1);
+      if (last) last.stage = "moved";
+      log.files.push({ path: row.path, before: row.before, ...(row.missing === undefined ? {} : { missing: row.missing }), stage: "announced" });
+      if (row.missing !== undefined) log.made.push(row.missing);
+    } else if (row.row === "staged") Object.assign(stepOf(row.path), { stage: "named", staged: row.staged });
+    else if (row.row === "after") Object.assign(stepOf(row.path), { stage: "staged", after: row.after });
+    else if (row.row === "undo") log.undo.push(row.staged === undefined ? { path: row.path } : { path: row.path, staged: row.staged });
+    else if (row.row === "done" || row.row === "undone") {
+      const last = log.files.at(-1);
+      if (row.row === "done" && last) last.stage = "moved";
+      log.ended = row.row;
+      break;
+    }
+  }
+  return log;
+}
+
+const line = (row: Row) => `${JSON.stringify(row)}\n`;
+
+// The numbers of the logs in a writer's folder; none when the folder is not there.
+async function attempts(folder: string): Promise<number[]> {
+  const names = await readdir(folder).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return [] as string[];
+    throw err;
+  });
+  return names.flatMap((name) => {
+    const m = NAME.exec(name);
+    return m ? [Number(m[1])] : [];
+  });
+}
+
+function parse(text: string): Row | undefined {
+  try {
+    const r = JSON.parse(text);
+    const str = (v: unknown) => typeof v === "string";
+    switch (r?.row) {
+      case "merge":
+        return str(r.target) && str(r.backups) ? r : undefined;
+      case "file":
+        return str(r.path) && print(r.before) && (r.missing === undefined || str(r.missing)) ? r : undefined;
+      case "staged":
+        return str(r.path) && str(r.staged) ? r : undefined;
+      case "after":
+        return str(r.path) && print(r.after) ? r : undefined;
+      case "undo":
+        return str(r.path) && (r.staged === undefined || str(r.staged)) ? r : undefined;
+      case "done":
+      case "undone":
+        return r;
+    }
+  } catch {}
+  return undefined;
+}
+
+function print(v: unknown): v is Fingerprint {
+  const f = v as Fingerprint | undefined;
+  if (f?.kind === "none" || f?.kind === "other") return true;
+  return f?.kind === "file" && typeof f.sha256 === "string" && (f.exec === undefined || typeof f.exec === "boolean");
+}

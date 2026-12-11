@@ -244,8 +244,9 @@ async function placeOf(root: string, rel: string, make: boolean, folds: boolean,
   return { file };
 }
 
-// What the real path holds now. hashFile follows links, so the path is read with lstat first.
-async function stateOf(file: string | undefined): Promise<Now> {
+// What the real path holds now. hashFile follows links, so the path is read with lstat first. Exported for a writer's
+// merge log, which reads its fingerprint with it (release 12b plan, step 11).
+export async function stateOf(file: string | undefined): Promise<Now> {
   const st = file ? await lstat(file).catch(missing) : undefined;
   if (!file || !st) return { kind: "none" };
   if (!st.isFile()) return { kind: "other" };
