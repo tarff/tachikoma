@@ -205,8 +205,10 @@ export class BoxWorkspace implements Workspace {
       if (signal?.aborted) throw new Error("Cancelled");
     } catch (err) {
       // A box that has stopped can remove neither; its failure must not hide the one that got here, and keeps the
-      // swap's record open.
-      await this.#call({ op: "swapDrop", staged: ours ? start.staged : undefined, made: start.made }).then(() => flight?.ended(), () => undefined);
+      // swap's record open. Once the finish's first request has given back the new file's identity, only that file is
+      // removed (step 13's review).
+      const drop = { op: "swapDrop", staged: ours ? start.staged : undefined, ...(staged && { file: staged.file }), made: start.made } as const;
+      await this.#call(drop).then(() => flight?.ended(), () => undefined);
       throw err;
     }
     const end = { op: "swapEnd", path: start.abs, expect, folder: start.folder, staged, made: start.made } as const;

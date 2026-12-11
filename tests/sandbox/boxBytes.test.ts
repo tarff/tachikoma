@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, linkSync, readFileSync, realpathSync } from "node:fs";
-import { mkdir, open, readdir, readFile, readlink, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readdir, readFile, readlink, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { LocalWorkspace, type Looked, type Seen, type Skipped } from "../../src/exec/local.js";
@@ -1118,5 +1118,43 @@ describe("the box's swap in two halves", () => {
       "The file tool stopped in the box before it answered: Error response from daemon: container box1 is not running.",
     );
     expect([await readFile(at("b.txt"), "utf8"), await leftovers(root)]).toEqual(["the lead's", []]);
+  });
+
+  // Step 13's review: the second request moves in only the new file the first gave back, its bytes and bits as read
+  // then. A change to either in place, at the "read" point, is refused, the target left whole.
+  for (const change of ["bits", "bytes, at the same size,"] as const) {
+    it(`refuses a new file whose ${change} changed in place between the finish's two requests`, async () => {
+      const { root, store, at } = await project({ "a.txt": "the lead's" });
+      const box = new BoxWorkspace("box1", standIn().run, root);
+      const seen = await box.look(at("a.txt"));
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      let staged = "";
+      const named = async (name: string | undefined) => void (staged = name!);
+      // On Windows a mode change is the read-only flag (0o444); it is set back after, so the test's folder can go.
+      const read = async () => (change === "bits" ? chmod(staged, 0o444) : writeFile(staged, "MERGED", { flag: "r+" }));
+      onTestFinished(() => chmod(staged, 0o644).catch(() => undefined));
+      const got = await box.swapIn(at("a.txt"), await copyOf(store, "new", "merged"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, { named, read });
+      expect([got, await readFile(at("a.txt"), "utf8")]).toEqual([{ kind: "skipped", why: "staged" }, "the lead's"]);
+    });
+  }
+
+  // Step 13's review: once the first request has given back the new file's identity, a stop or failure at the "read"
+  // point removes that file only while it is still that one, as every other clean-up does; another put at its name is
+  // left.
+  it("leaves another file put at the new file's name when the caller fails at \"read\"", async () => {
+    const { root, store, at } = await project({ "a.txt": "the lead's" });
+    const box = new BoxWorkspace("box1", standIn().run, root);
+    const seen = await box.look(at("a.txt"));
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    let staged = "";
+    const named = async (name: string | undefined) => void (staged = name!);
+    const read = async () => {
+      await writeFile(at("other.tmp"), "someone else's");
+      await rename(at("other.tmp"), staged);
+      throw new Error("the log row could not be written");
+    };
+    const swapping = box.swapIn(at("a.txt"), await copyOf(store, "new", "merged"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, { named, read });
+    await expect(swapping).rejects.toThrow("the log row could not be written");
+    expect([await readFile(at("a.txt"), "utf8"), await readFile(staged, "utf8")]).toEqual(["the lead's", "someone else's"]);
   });
 });

@@ -42,7 +42,7 @@ export type Request = { root: string } & (
   | { op: "swapStart"; path: string; bytes?: { mode: number; exec?: boolean }; expect: Expect }
   | { op: "swapCheck"; path: string; expect: Expect; folder?: string; staged: { path: string; file: string; sha256: string }; mode?: number; made: Made[] }
   | { op: "swapEnd"; path: string; expect: Expect; folder?: string; staged?: { path: string; file: string; sha256: string; mode: number }; made: Made[] }
-  | { op: "swapDrop"; staged?: string; made: Made[] }
+  | { op: "swapDrop"; staged?: string; file?: string; made: Made[] }
   | { op: "unstage"; staged?: string; file?: string; made: Made[] }
   | { op: "tree" }
 );
@@ -543,11 +543,17 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     case "swapEnd":
       return swapEnd(request);
     // A swap that went no further than its start, or whose raw write failed: the new file, when the raw program may
-    // have made it, and the folders the start made, removed as a skip removes them.
+    // have made it, and the folders the start made, removed as a skip removes them. Once the finish's first request
+    // has given back the new file's identity (`file`), that file only, as `dropped` removes it: another put at its
+    // name is left (step 13's review).
     case "swapDrop":
       return (async () => {
-        if (request.staged) await fsp.unlink(request.staged).catch(() => undefined);
-        await unmake(request.made);
+        const { staged, file } = request;
+        if (staged !== undefined && file !== undefined) await dropped({ path: staged, file }, request.made);
+        else {
+          if (staged) await fsp.unlink(staged).catch(() => undefined);
+          await unmake(request.made);
+        }
         return null;
       })();
     // local.ts's unstage: what a record of a swap in flight holds removed, the new file only by its exact name as its
