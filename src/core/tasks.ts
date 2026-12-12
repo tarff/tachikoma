@@ -656,6 +656,8 @@ export class Tasks {
           delete t.stage;
         }
         if ("refused" in started) {
+          // A box that started and was not confirmed gone keeps its room (answer 92).
+          if (!started.gone) left = true;
           if (started.gone) await dropCopy(copy, t.parent === undefined ? undefined : this.#writers.get(t.parent)?.copy?.folder).catch(() => {});
           return { state: "failed", text: writerNotStarted(t.id, started.refused) };
         }

@@ -680,7 +680,10 @@ export const queue = (ui: UI, fns: Fns) => {
       t.state === "done"
         ? [gray("Answer:"), { text: "" }, ...markdownLines(t.answer ?? "", width, palette)]
         : [gray(t.state === "failed" ? `Failed: ${t.answer}` : t.answer ?? "(still running)")];
-    return [gray(`${t.id} (${t.description}), ${t.state}: ${calls.length} tool call${calls.length === 1 ? "" : "s"}`), ...calls, ...end];
+    // A writer waiting in line for a container is `running` to show W76's words (Tasks, #shown), but has not started:
+    // `waiting`, as one waiting for a place (release 12b plan, step 27's review).
+    const state = t.stage === "container" ? "waiting" : t.state;
+    return [gray(`${t.id} (${t.description}), ${state}: ${calls.length} tool call${calls.length === 1 ? "" : "s"}`), ...calls, ...end];
   };
   // The record as `[` prints it (handover.tsx, printOut), which draws each line's text and colour only: its answer laid
   // out as with no colour, inline code keeping its backticks and a code block its fence lines, at the same width (the

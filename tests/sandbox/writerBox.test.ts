@@ -121,14 +121,17 @@ const asked = (worker: Held, n: number) => vi.waitFor(() => expect(worker.asked.
 // A launch with the sandbox on, as the kit sees it: the user's folder (`project`, where hooks run), the folder the
 // lead's box runs over (`lead`, holding `tree`), a data folder, the lead's gate in `mode` (its asker and judge record
 // and say no), and Tasks with a kit whose writers' boxes are `boxes`' stand-ins, each stop saying `gone`. `refused`: the
-// words a box's start refuses with, for every writer or, as a function, for those it names. `fits`: the kit's rule for
-// when one more writer's box may start (step 27), every time when none is given; `max`, --max-tasks.
+// words a box's start refuses with, for every writer or, as a function, for those it names, and `refusedGone`, whether
+// that refusal says no box is left (false: the box started and its stop was not confirmed, as startWriterBox can say).
+// `fits`: the kit's rule for when one more writer's box may start (step 27), every time when none is given; `max`,
+// --max-tasks.
 async function world(o: {
   worker: Provider | ((n: number) => Provider);
   mode?: Mode;
   tree?: Record<string, string>;
   gone?: boolean;
   refused?: string | ((id: string) => string | undefined);
+  refusedGone?: boolean;
   hooks?: Hook[];
   fits?: (running: number) => boolean;
   max?: number;
@@ -157,7 +160,7 @@ async function world(o: {
   const start = async (copy: WriterCopy, id: string): Promise<WriterBox | { refused: string; gone: boolean }> => {
     started.push({ id, work: copy.work });
     const refused = typeof o.refused === "function" ? o.refused(id) : o.refused;
-    if (refused !== undefined) return { refused, gone: true };
+    if (refused !== undefined) return { refused, gone: o.refusedGone ?? true };
     const shell = shellOf(order);
     shells.set(id, shell);
     return { executor: shell.executor, workspace: mapped(copy.work), stop: async () => (order.push(`box ${id}`), o.gone ?? true) };
@@ -591,6 +594,41 @@ describe("when a writer's container may start (release 12b plan, step 27)", { ti
     expect(w.started.map((s) => s.id)).toEqual(["t1", "t2"]);
     second.answer("done");
     expect((await ts[1]!.done).state).toBe("done");
+  });
+
+  // Answer 92 ("Keep it counted"): a box whose removal is not confirmed may still be there, so its room stays taken for
+  // the rest of the session, and a writer waiting for room does not start; checked as the first writer's `done` settles,
+  // since a room given back lets the next one through in that same step (#unroom, #wake).
+  it("keeps the room of a writer whose box was not confirmed gone at its end, so a writer waiting for room does not start", async () => {
+    const room = roomOf(8);
+    const first = new Held();
+    const w = await world({ mode: "never", gone: false, worker: (n) => (n === 0 ? first : new Held()), fits: writerFits({ limits: limitsOf(room), room, network: "off" }) });
+    const ts = [w.write(), w.write()];
+    expect(containers(ts)).toEqual(["t2"]);
+    await asked(first, 1);
+    first.answer("done");
+    expect(await ts[0]!.done).toEqual({ state: "done", text: `done\n\n${nothingMerged("t1", NOT_MERGED.unconfirmed, false)}` });
+    expect(containers(ts)).toEqual(["t2"]);
+    expect(w.started.map((s) => s.id)).toEqual(["t1"]);
+    await ending(w, ts);
+    expect(w.started.map((s) => s.id)).toEqual(["t1"]);
+  });
+
+  it("keeps the room of a writer whose box started but could not be set up and was not confirmed gone", async () => {
+    const room = roomOf(8);
+    const w = await world({
+      worker: () => new Held(),
+      refused: (id) => (id === "t1" ? containerWhy("made-up git failure") : undefined),
+      refusedGone: false,
+      fits: writerFits({ limits: limitsOf(room), room, network: "off" }),
+    });
+    const ts = [w.write(), w.write()];
+    expect(containers(ts)).toEqual(["t2"]);
+    expect(await ts[0]!.done).toEqual({ state: "failed", text: writerNotStarted("t1", containerWhy("made-up git failure")) });
+    expect(containers(ts)).toEqual(["t2"]);
+    expect(w.started.map((s) => s.id)).toEqual(["t1"]);
+    await ending(w, ts);
+    expect(w.started.map((s) => s.id)).toEqual(["t1"]);
   });
 
   it("gives back the room of a writer stopped while its copy is made", async () => {

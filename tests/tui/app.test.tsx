@@ -2278,6 +2278,19 @@ describe("App's background subagents", () => {
     await until(app, "No task t9. /tasks lists them.");
   });
 
+  // Release 12b plan, step 27's review: a writer waiting in line for a container shows W76's words with the state
+  // `running`, as every W76 state is shown (Tasks, #shown); its record says `waiting`, as one waiting for a place says.
+  it("says waiting in /tasks t1's record for a writer waiting for a container", async () => {
+    const { app, tasks } = await mount([]);
+    tasks.all.push({
+      kind: "subagent", id: "t1", description: "edit", task: "edit", model: "fake:w", background: true, state: "running", stage: "container",
+      started: Date.now(), output: 0, cost: 0, costUnknown: false, lastTool: null, shown: true, messages: [], writes: true,
+      done: new Promise<never>(() => {}),
+    });
+    await type(app, "/tasks t1");
+    await until(app, "t1 (edit), waiting: 0 tool calls");
+  });
+
   it("stops one subagent with /tasks stop t1, or all with /tasks stop", async () => {
     const lead = new FakeProvider("a", [{ parts: [...bg("c1", "a").parts, ...bg("c2", "b").parts], usage }, reply("started")]);
     const { app, tasks } = await mount([], { lead, worker: new Held("fake:w") });
