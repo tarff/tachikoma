@@ -12,7 +12,7 @@ import type { WriterBox } from "../core/writer.js";
 import { containerWhy } from "../core/writerText.js";
 import { BoxWorkspace } from "./boxWorkspace.js";
 import { docker, type DockerRun } from "./docker.js";
-import { type BoxState, DockerExecutor, type Limits, NO_DOCKER, type Room, type SitesNet } from "./executor.js";
+import { type BoxState, DockerExecutor, FREE, type Limits, NO_DOCKER, type Room, type SitesNet } from "./executor.js";
 
 // What a writer's box needs from the launch (sandboxStart, clilib.ts): the image's tag, the limits in force, Docker's
 // room (its limits Docker cannot apply among it), the user, the environment (copy mode's git settings: a writer's box
@@ -28,6 +28,17 @@ export interface WriterBoxInfo {
 }
 
 const ROOT = "/work";
+
+// When one more writer's box may start beside `running` writers' boxes (release 12b plan, step 27; the design's choice
+// 15): the first always, beside the lead's box; another only while every box's memory ceiling, the lead's, the allowed
+// sites' proxy's (which gets the box's own limits) and each writer's, its own included, fits in Docker's memory less
+// what a default leaves Docker itself (FREE). Every box has the limits in force (boxLimits). Where Docker cannot limit
+// memory there are no ceilings to add up, so always: writers start up to --max-tasks.
+export const writerFits = (info: Pick<WriterBoxInfo, "limits" | "room" | "network">) => (running: number): boolean => {
+  if (running === 0 || info.room.unlimited.includes("memory")) return true;
+  const boxes = (typeof info.network === "object" ? 2 : 1) + running + 1;
+  return boxes * info.limits.memory <= info.room.memory - FREE.memory;
+};
 
 // The writer's box over `copy.work`, or why it could not start, in W72's words (containerWhy) with Docker's or git's own,
 // one full stop dropped as writerNotStarted adds its own; `gone` says whether no box is left, so the copy may be removed.

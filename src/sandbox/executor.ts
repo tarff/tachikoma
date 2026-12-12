@@ -91,8 +91,9 @@ const BASE = { memory: 4 * UNIT.g, cpus: 4, pids: 1024 };
 const MEASURED = { memory: 33_518_923_776, cpus: 24 };
 // What a default leaves free for Docker itself (choice 76): 1 GiB of memory, Docker's own use while idle read in three
 // boxes on 2026-11-02 (MemTotal less MemAvailable, at most 972,532 kB) rounded up, and 1 CPU when it has more than one,
-// the user's choice.
-const FREE = { memory: UNIT.g, cpus: 1 };
+// the user's choice. Writers' boxes start while every box's memory fits beside it (release 12b plan, step 27;
+// writerBox.ts, writerFits).
+export const FREE = { memory: UNIT.g, cpus: 1 };
 // Docker's least --memory (choice 86): on this PC, 2026-11-02, `docker run --memory 6291455b` gave "Minimum memory limit
 // allowed is 6MB", and 6291456b ran.
 const DOCKER_MIN_MEMORY = 6 * UNIT.m;

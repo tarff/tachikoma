@@ -99,7 +99,7 @@ import { sandboxCommand } from "./sandbox/image.js";
 import { ignoresCase } from "./sandbox/mounts.js";
 import { inMergeLock } from "./sandbox/mergeLock.js";
 import { copyLock } from "./sandbox/snapshot.js";
-import { startWriterBox } from "./sandbox/writerBox.js";
+import { startWriterBox, writerFits } from "./sandbox/writerBox.js";
 import { keptCopies } from "./sandbox/writerCopy.js";
 import { answerFor, saveAnswer } from "./search/asked.js";
 import { findCard, isInstalled } from "./search/install.js";
@@ -918,7 +918,7 @@ const kit: Kit | undefined =
         session: () => session.id,
         tools: remembering ? [...WRITER_TOOLS, remembering.search] : WRITER_TOOLS,
         instructions: instructions.text,
-        box: { lead: boxed.workspace, shell: "bash", start: (copy, id) => startWriterBox(boxed.writer, copy, id, session.id) },
+        box: { lead: boxed.workspace, shell: "bash", start: (copy, id) => startWriterBox(boxed.writer, copy, id, session.id), fits: writerFits(boxed.writer) },
         merge: (copy, answer, writer) =>
           mergeCopy(copy, answer, writer, {
             gate,

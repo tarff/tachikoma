@@ -149,7 +149,12 @@ export class Tasks {
   #free: number; // below 0 while more run than a lowered max allows
   #worker: () => Provider;
   #fallback: Provider | undefined;
-  #line: (() => void)[] = []; // subagents waiting for a free place, in order
+  // Subagents waiting for a free place, in order; `writer`, one whose container needs room too (release 12b plan, step
+  // 27; A7), which a subagent behind it may pass while it waits for room alone.
+  #line: { go: () => void; writer?: SubagentTask }[] = [];
+  // The writers whose containers' room is taken (step 27): from when each was let through until its container is gone or
+  // could not start.
+  #roomed = new Set<string>();
   // `by` is who stopped it through stop(), for its words (choice 27); none when the lead's turn stopped it. `limit`: the
   // limit the budget's stop named, when that stopped it (release 12a plan, step 16). `merge`: a writer's stop of its merge
   // (release 12b plan, step 21; A22), apart from `stop`, its model work's: stop(), close(), cancelMerges() and the lead's
@@ -501,7 +506,8 @@ export class Tasks {
     lead?.write({ t: "subagent", id: t.id, description: t.description, file: `${t.id}.jsonl` });
     const file = (l: Transcript) => path.join(pathsOf(l.file).subagents, `${t.id}.jsonl`);
     const own = lead && !lead.failed ? new Transcript(file(lead), pathsOf(file(lead)).pictures, { inherits: true }) : undefined;
-    const placed = await this.#place(signal);
+    // A writer with its own container takes its room with its place (release 12b plan, step 27).
+    const placed = await this.#place(signal, t.writes && this.opts.kit?.box ? t : undefined);
     // Anything #work throws, its place and time report already ended (a controller that fails at the second ask, a
     // SubagentStart hook's error), ends it as failed with the error's message, as any failure does (answers.md item 36).
     // Awaited directly, not through .catch: its extra step put a failure's note to the lead before the tool result of the
@@ -575,6 +581,7 @@ export class Tasks {
     try {
       this.opts.budget?.admit("subagent");
     } catch (err) {
+      this.#unroom(t.id);
       this.#release();
       if (err instanceof BudgetRefusal) return Promise.resolve({ state: "failed", text: subagentNotStarted(t.id, err.reason) });
       throw err;
@@ -617,6 +624,8 @@ export class Tasks {
     // waits for its own subagents (children(), and its delegate calls through its session's `ownWaiting`; answer 75)
     // are the budget's to leave out.
     let working = this.opts.budget?.subagent(t.id);
+    // Whether a box of its may still be there, its stop not confirmed: its room is then not given back (step 27).
+    let left = false;
     try {
       // Should that record or its copy be missing all the same, it fails with W72, never copied from the project in its
       // parent's place (answers 71 and 72).
@@ -719,6 +728,7 @@ export class Tasks {
       // box, which must be known gone; if that cannot be confirmed its copy is not read, here or at the session's end:
       // nothing merges, the copy keeps its holding name, unlisted (A19), and the lead gets W71's last reason.
       if (!(await this.#unbox(t.id, mine))) {
+        left = true;
         this.#unmerged.set(t.id, nothingMerged(t.id, NOT_MERGED.unconfirmed, false));
         return r;
       }
@@ -749,8 +759,11 @@ export class Tasks {
       }
       return { ...r!, text };
     } finally {
-      // A box still up after a failure on the way is stopped all the same (step 26).
-      if (mine.box) await mine.box.stop().catch(() => false);
+      // A box still up after a failure on the way is stopped all the same (step 26). Its room is given back here when its
+      // box could not start or it ended before one, before its place, so a writer waiting for both sees both (step 27),
+      // unless a box of its may still be there.
+      if (mine.box && !(await mine.box.stop().catch(() => false))) left = true;
+      if (!left) this.#unroom(t.id);
       working?.();
       if (mine.holds) this.#release();
       this.#writers.delete(t.id);
@@ -761,7 +774,8 @@ export class Tasks {
 
   // Release 12b plan, step 26 (choice 19; A16): a writer's own background commands are stopped, unrecorded as a close
   // stops them, as nothing of theirs will be read, and waited for to their real end, a kill in its box included; then its
-  // box. True once its box is known gone (DockerExecutor.stop), or it has none.
+  // box. True once its box is known gone (DockerExecutor.stop), or it has none; known gone, its room is given back at once,
+  // before its merge (step 27).
   async #unbox(id: string, mine: { box?: WriterBox }): Promise<boolean> {
     const own = this.all.filter((c): c is CommandTask => c.kind === "command" && c.parent === id && c.state === "running");
     for (const c of own) {
@@ -773,7 +787,9 @@ export class Tasks {
     const box = mine.box;
     if (!box) return true;
     delete mine.box;
-    return box.stop().catch(() => false);
+    const gone = await box.stop().catch(() => false);
+    if (gone) this.#unroom(id);
+    return gone;
   }
 
   // A nested writer's merge (release 12b plan, step 24): into its parent's copy, with the steps a merge into the project
@@ -1068,24 +1084,33 @@ export class Tasks {
     this.opts.commandEnded?.();
   }
 
-  // Resolves true once a place is free, taking it; false if the subagent is stopped first.
-  #place(signal: AbortSignal): Promise<boolean> {
+  // Resolves true once a place is free, taking it; false if the subagent is stopped first. `writer`: one whose container
+  // needs room too (release 12b plan, step 27; choice 15, A7), which takes both in this same synchronous step, before its
+  // copy or its container is started, so writers started together never both take the last room; it waits in line
+  // holding neither, shown as W76's `waiting for a container` while a place is free and room is not.
+  #place(signal: AbortSignal, writer?: SubagentTask): Promise<boolean> {
     if (signal.aborted) return Promise.resolve(false);
-    if (this.#free > 0) {
-      this.#free--;
+    if (this.#free > 0 && this.#fits(writer)) {
+      this.#take(writer);
+      this.#shown();
       return Promise.resolve(true);
     }
     return new Promise((resolve) => {
-      const go = () => {
-        signal.removeEventListener("abort", leave);
-        resolve(true);
+      const entry: { go: () => void; writer?: SubagentTask } = {
+        go: () => {
+          signal.removeEventListener("abort", leave);
+          resolve(true);
+        },
+        ...(writer ? { writer } : {}),
       };
       const leave = () => {
-        this.#line = this.#line.filter((g) => g !== go);
+        this.#line = this.#line.filter((e) => e !== entry);
+        if (writer?.stage === "container") delete writer.stage;
         resolve(false);
       };
-      this.#line.push(go);
+      this.#line.push(entry);
       signal.addEventListener("abort", leave, { once: true });
+      this.#shown();
     });
   }
 
@@ -1094,16 +1119,57 @@ export class Tasks {
     this.#wake();
   }
 
+  // Step 27: whether a writer's container has room now: none needed, or the kit's rule for one more beside those whose
+  // room is taken (writerFits), or past it, a writer's own subagent whose parent waits for it (choice 16): in the
+  // foreground, where its parent's delegate call waits, or at its parent's finish, `waiting for its subagents`.
+  #fits(writer: SubagentTask | undefined): boolean {
+    if (!writer) return true;
+    const parent = writer.parent === undefined ? undefined : this.get(writer.parent);
+    if (parent?.kind === "subagent" && (!writer.background || parent.stage === "subagents")) return true;
+    return this.opts.kit!.box!.fits(this.#roomed.size);
+  }
+
+  #take(writer: SubagentTask | undefined): void {
+    this.#free--;
+    if (!writer) return;
+    this.#roomed.add(writer.id);
+    if (writer.stage === "container") delete writer.stage;
+  }
+
+  // A writer's room given back, its container gone or never started; a writer in line may then start (step 27).
+  #unroom(id: string): void {
+    if (this.#roomed.delete(id)) this.#wake();
+  }
+
+  // Each writer in line waits for a container while a place is free (it was passed for room alone), and for a place
+  // otherwise, as W76 has it: `waiting` stays for a --max-tasks place (step 27). Its state is `running` while it shows a
+  // W76 state, as each of a writer's states is shown (TaskPanel).
+  #shown(): void {
+    const container = this.#free > 0;
+    let changed = false;
+    for (const { writer } of this.#line) {
+      if (!writer || (writer.stage === "container") === container) continue;
+      writer.state = container ? "running" : "waiting";
+      if (container) writer.stage = "container";
+      else delete writer.stage;
+      changed = true;
+    }
+    if (changed) this.#changed();
+  }
+
   // A writer's waits for its own subagents (release 12b plan, step 24; choice 16, A8, read literally): the first of them
   // gives its place back, however many run at once; the last to end takes one again if one is free, and otherwise it
   // waits in line for one before its next request or its merge (#writer; answer 70, in place of A8's going on without).
+  // Its first wait also lets its own subagents waiting for a container past the rule (#fits; step 27), so the line is
+  // looked at again then, a place given back or not.
   #lend(id: string): void {
     const w = this.#writers.get(id);
-    if (!w) return;
-    if (w.waits++ === 0 && w.holds) {
+    if (!w || w.waits++ > 0) return;
+    if (w.holds) {
       w.holds = false;
-      this.#release();
+      this.#free++;
     }
+    this.#wake();
   }
 
   #back(id: string): void {
@@ -1111,13 +1177,19 @@ export class Tasks {
     if (!w || --w.waits > 0 || w.holds || this.#free <= 0) return;
     this.#free--;
     w.holds = true;
+    this.#shown();
   }
 
+  // In order; a writer whose container has no room is passed, keeping its turn, by any after it that may start (A7).
   #wake(): void {
-    while (this.#free > 0 && this.#line.length) {
-      this.#free--;
-      this.#line.shift()!();
+    for (const entry of [...this.#line]) {
+      if (this.#free <= 0) break;
+      if (!this.#fits(entry.writer)) continue;
+      this.#line = this.#line.filter((e) => e !== entry);
+      this.#take(entry.writer);
+      entry.go();
     }
+    this.#shown();
   }
 
   #changed(): void {

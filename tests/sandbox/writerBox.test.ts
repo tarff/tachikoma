@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { Budget } from "../../src/core/budget.js";
 import { type Mode, PermissionGate } from "../../src/core/permissions.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import type { Message, Provider, Turn } from "../../src/core/types.js";
@@ -14,10 +15,11 @@ import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { pathsFor } from "../../src/hooks/tools.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
+import { inMergeLock } from "../../src/sandbox/mergeLock.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
-import type { Room } from "../../src/sandbox/executor.js";
+import { boxLimits, FREE, type Limits, type Room, type SitesNet, type Unlimited } from "../../src/sandbox/executor.js";
 import { heldCopies, keptCopies } from "../../src/sandbox/writerCopy.js";
-import { startWriterBox, type WriterBoxInfo, WriterWorkspace } from "../../src/sandbox/writerBox.js";
+import { startWriterBox, type WriterBoxInfo, writerFits, WriterWorkspace } from "../../src/sandbox/writerBox.js";
 import { WRITER_TOOLS } from "../../src/tools/index.js";
 import { Bus, callTool, FakeProvider, Held, reply, tempDir } from "../helpers.js";
 
@@ -118,8 +120,20 @@ const asked = (worker: Held, n: number) => vi.waitFor(() => expect(worker.asked.
 
 // A launch with the sandbox on, as the kit sees it: the user's folder (`project`, where hooks run), the folder the
 // lead's box runs over (`lead`, holding `tree`), a data folder, the lead's gate in `mode` (its asker and judge record
-// and say no), and Tasks with a kit whose writers' boxes are `boxes`' stand-ins, each stop saying `gone`.
-async function world(o: { worker: Provider | ((n: number) => Provider); mode?: Mode; tree?: Record<string, string>; gone?: boolean; refused?: string; hooks?: Hook[] }) {
+// and say no), and Tasks with a kit whose writers' boxes are `boxes`' stand-ins, each stop saying `gone`. `refused`: the
+// words a box's start refuses with, for every writer or, as a function, for those it names. `fits`: the kit's rule for
+// when one more writer's box may start (step 27), every time when none is given; `max`, --max-tasks.
+async function world(o: {
+  worker: Provider | ((n: number) => Provider);
+  mode?: Mode;
+  tree?: Record<string, string>;
+  gone?: boolean;
+  refused?: string | ((id: string) => string | undefined);
+  hooks?: Hook[];
+  fits?: (running: number) => boolean;
+  max?: number;
+  budget?: Budget;
+}) {
   const dir = realpathSync.native(tempDir("tachi-writerbox-"));
   const project = path.join(dir, "project");
   const lead = path.join(dir, "lead");
@@ -142,7 +156,8 @@ async function world(o: { worker: Provider | ((n: number) => Provider); mode?: M
   const started: { id: string; work: string }[] = [];
   const start = async (copy: WriterCopy, id: string): Promise<WriterBox | { refused: string; gone: boolean }> => {
     started.push({ id, work: copy.work });
-    if (o.refused !== undefined) return { refused: o.refused, gone: true };
+    const refused = typeof o.refused === "function" ? o.refused(id) : o.refused;
+    if (refused !== undefined) return { refused, gone: true };
     const shell = shellOf(order);
     shells.set(id, shell);
     return { executor: shell.executor, workspace: mapped(copy.work), stop: async () => (order.push(`box ${id}`), o.gone ?? true) };
@@ -153,7 +168,7 @@ async function world(o: { worker: Provider | ((n: number) => Provider); mode?: M
     session: () => "s1",
     tools: WRITER_TOOLS,
     instructions: "",
-    box: { lead: box.workspace, shell: "bash", start },
+    box: { lead: box.workspace, shell: "bash", start, fits: o.fits ?? (() => true) },
     merge: (copy, answer, writer) => {
       order.push(`merge ${writer.id}`);
       return mergeCopy(copy, answer, writer, { gate, folder: lead, box: box.workspace, data, where: WHERE.copy, filesChanged: () => {}, say: () => {}, backups: { kind: "session", data } });
@@ -164,12 +179,13 @@ async function world(o: { worker: Provider | ((n: number) => Provider); mode?: M
   let made = 0;
   const tasks = new Tasks({
     bus,
-    max: 8,
+    max: o.max ?? 8,
     worker: () => (typeof o.worker === "function" ? o.worker(made++) : o.worker),
     system: "sub",
     tools: WRITER_TOOLS,
     ctx: { root: lead, executor: shellOf(order).executor, workspace: box.workspace, gate },
     kit,
+    ...(o.budget ? { budget: o.budget } : {}),
     ...(o.hooks ? { hooks: new Hooks({ hooks: o.hooks, off: false, leftOut: [] }, where, bus), paths: pathsFor(project, { mode: "copy" }) } : {}),
   });
   const write = (task = "change things") => tasks.start(task, { description: "edit", background: false, writes: true });
@@ -426,6 +442,261 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect((await t.done).state).toBe("done");
     expect(w.order).toEqual(["box t2", "box t1", "merge t1"]);
     expect(readFileSync(path.join(w.lead, "sub", "b.txt"), "utf8")).toBe("child\n");
+  });
+});
+
+// Release 12b plan, step 27 (choice 15, A7): one writer's container always runs beside the lead's box; another starts
+// only while every running box's memory ceiling, the lead's and the allowed sites' proxy's included, and its own fit in
+// Docker's memory less FREE.memory; otherwise it waits in line, shown as W76's "waiting for a container". The room is
+// taken with its --max-tasks place, before its copy, and given back once its container is gone or could not start.
+describe("when a writer's container may start (release 12b plan, step 27)", { timeout: 30_000 }, () => {
+  const GiB = 2 ** 30;
+  const roomOf = (gib: number, unlimited: Unlimited[] = []): Room => ({ cpus: 8, memory: gib * GiB, rootless: false, unlimited });
+  const SITES: SitesNet = { network: "tachikoma-sites-s1", proxy: "proxy", address: "172.30.0.2", port: 3128, folder: "proxy-folder", check: "check" };
+  const limitsOf = (room: Room, memory?: string): Limits => {
+    const got = boxLimits(memory === undefined ? undefined : { memory }, room);
+    if ("problem" in got) throw new Error(got.problem);
+    return got.limits;
+  };
+  // The rule, worked here from the limits boxLimits gives: the first writer always; each more while the lead's box, the
+  // proxy with the allowed sites, and every writer's box, its own included, each at the limits' memory, fit in Docker's
+  // memory less FREE.memory.
+  const worked = (room: Room, limits: Limits, sites: boolean) => {
+    let n = 1;
+    while (((sites ? 2 : 1) + n + 1) * limits.memory <= room.memory - FREE.memory) n++;
+    return n;
+  };
+  // The checks file's section 1.5 table, rows by Docker's memory in GiB: the writers with the network off or on, and with
+  // the allowed sites, read from the file so the figures worked here are compared with it, none typed in.
+  const table = () => {
+    const text = readFileSync(path.resolve(import.meta.dirname, "../../docs/plans/2026-12-11-tachikoma-release-12b-checks.md"), "utf8");
+    const section = text.slice(text.indexOf("### 1.5 The table"), text.indexOf("### 1.6"));
+    const rows = new Map<number, { off: number; sites: number }>();
+    for (const m of section.matchAll(/^\| (\d+) GiB \|[^|]+\|[^|]+\| (\d+)[^|]*\| (\d+)[^|]*\|/gm)) rows.set(Number(m[1]), { off: Number(m[2]), sites: Number(m[3]) });
+    return rows;
+  };
+  const containers = (ts: SubagentTask[]) => ts.filter((t) => t.stage === "container").map((t) => t.id);
+  const ending = async (w: Awaited<ReturnType<typeof world>>, ts: SubagentTask[]) => {
+    w.tasks.stop();
+    await Promise.all(ts.map((t) => t.done));
+  };
+
+  it("reads the checks file's table: 8, 16 and 31 GiB", () => {
+    expect([...table().keys()]).toEqual([8, 16, 31]);
+  });
+
+  it("starts the first writer on a Docker of 8 GiB", async () => {
+    const room = roomOf(8);
+    const worker = new Held();
+    const w = await world({ worker, fits: writerFits({ limits: limitsOf(room), room, network: "off" }) });
+    const t = w.write();
+    expect(t.stage).not.toBe("container");
+    await asked(worker, 1);
+    expect(w.started.map((s) => s.id)).toEqual(["t1"]);
+    worker.answer("done");
+    expect((await t.done).state).toBe("done");
+  });
+
+  it.each([
+    [8, "off"], [16, "off"], [31, "off"],
+    [8, "sites"], [16, "sites"], [31, "sites"],
+  ] as const)("on a Docker of %i GiB with the network %s, lets through at once, in the same tick, exactly the writers that fit, while their copies are still being made", async (gib, network) => {
+    const room = roomOf(gib);
+    const limits = limitsOf(room);
+    const sites = network === "sites";
+    const want = worked(room, limits, sites);
+    const row = table().get(gib)!;
+    expect(want).toBe(sites ? row.sites : row.off);
+    const w = await world({ worker: () => new Held(), fits: writerFits({ limits, room, network: sites ? SITES : "off" }) });
+    const ts = Array.from({ length: 8 }, () => w.write());
+    // In the same tick: the room is taken with the place, before any copy is made.
+    expect(w.started).toEqual([]);
+    expect(containers(ts)).toEqual(ts.slice(want).map((t) => t.id));
+    expect(ts.slice(want).every((t) => t.state === "running")).toBe(true);
+    // Their copies end in any order.
+    await vi.waitFor(() => expect(w.started.map((s) => s.id).sort()).toEqual(ts.slice(0, want).map((t) => t.id).sort()), { timeout: 20_000 });
+    expect(containers(ts)).toEqual(ts.slice(want).map((t) => t.id));
+    await ending(w, ts);
+    expect(w.started).toHaveLength(want);
+  });
+
+  it("counts the user's own sandboxLimits memory", async () => {
+    const room = roomOf(16);
+    const limits = limitsOf(room, "2g");
+    const want = worked(room, limits, false);
+    expect(limits.memory).toBe(2 * GiB);
+    const w = await world({ worker: () => new Held(), fits: writerFits({ limits, room, network: "off" }) });
+    const ts = Array.from({ length: 8 }, () => w.write());
+    expect(containers(ts)).toEqual(ts.slice(want).map((t) => t.id));
+    await vi.waitFor(() => expect(w.started).toHaveLength(want), { timeout: 20_000 });
+    await ending(w, ts);
+  });
+
+  it("where Docker cannot limit memory, starts writers up to --max-tasks, the others waiting for a place", async () => {
+    const room = roomOf(8, ["memory"]);
+    const w = await world({ max: 3, worker: () => new Held(), fits: writerFits({ limits: limitsOf(room), room, network: SITES }) });
+    const ts = Array.from({ length: 4 }, () => w.write());
+    expect(containers(ts)).toEqual([]);
+    expect(ts[3]!.state).toBe("waiting");
+    await vi.waitFor(() => expect(w.started).toHaveLength(3), { timeout: 20_000 });
+    await ending(w, ts);
+  });
+
+  // The test holds the lead's folder's merge lock, so the first writer, its container gone, still waits to merge when the
+  // third starts: the room comes back with the container, not at the writer's end.
+  it("starts a writer waiting for a container once another's container has gone, before that one's merge", async () => {
+    const room = roomOf(16);
+    const workers = [new Held(), new Held(), new Held()];
+    const w = await world({ mode: "never", worker: (n) => workers[n]!, fits: writerFits({ limits: limitsOf(room), room, network: "off" }) });
+    let free!: () => void;
+    let taken = false;
+    const holding = inMergeLock(w.lead, async () => {
+      taken = true;
+      await new Promise<void>((resolve) => (free = resolve));
+    }, { data: w.data });
+    await vi.waitFor(() => expect(taken).toBe(true));
+    const ts = [w.write(), w.write(), w.write()];
+    expect(containers(ts)).toEqual(["t3"]);
+    await asked(workers[0]!, 1);
+    await asked(workers[1]!, 1);
+    expect(w.started.map((s) => s.id).sort()).toEqual(["t1", "t2"]);
+    workers[0]!.answer(callTool("c1", "write_file", { path: "a.txt", content: "new\n" }));
+    await asked(workers[0]!, 2);
+    workers[0]!.answer("done");
+    await asked(workers[2]!, 1);
+    expect(w.order).toContain("box t1");
+    expect([ts[0]!.state, ts[0]!.stage]).toEqual(["running", "toMerge"]);
+    expect(w.started.map((s) => s.id).at(-1)).toBe("t3");
+    expect(containers(ts)).toEqual([]);
+    free();
+    await holding;
+    workers[1]!.answer("done");
+    workers[2]!.answer("done");
+    expect((await Promise.all(ts.map((t) => t.done))).map((r) => r.state)).toEqual(["done", "done", "done"]);
+    expect(w.tasks.free).toBe(8);
+  });
+
+  it("gives back the room of a writer whose container could not start", async () => {
+    const room = roomOf(8);
+    const second = new Held();
+    const w = await world({
+      worker: (n) => (n === 0 ? new Held() : second),
+      refused: (id) => (id === "t1" ? containerWhy("made-up words") : undefined),
+      fits: writerFits({ limits: limitsOf(room), room, network: "off" }),
+    });
+    const ts = [w.write(), w.write()];
+    expect(containers(ts)).toEqual(["t2"]);
+    expect(await ts[0]!.done).toEqual({ state: "failed", text: writerNotStarted("t1", containerWhy("made-up words")) });
+    await asked(second, 1);
+    expect(w.started.map((s) => s.id)).toEqual(["t1", "t2"]);
+    second.answer("done");
+    expect((await ts[1]!.done).state).toBe("done");
+  });
+
+  it("gives back the room of a writer stopped while its copy is made", async () => {
+    const room = roomOf(8);
+    const second = new Held();
+    const w = await world({ worker: (n) => (n === 0 ? new Held() : second), fits: writerFits({ limits: limitsOf(room), room, network: "off" }) });
+    const ts = [w.write(), w.write()];
+    expect(containers(ts)).toEqual(["t2"]);
+    w.tasks.stop("t1");
+    expect((await ts[0]!.done).state).toBe("stopped");
+    await asked(second, 1);
+    expect(w.started.map((s) => s.id)).toEqual(["t2"]);
+    second.answer("done");
+    expect((await ts[1]!.done).state).toBe("done");
+  });
+
+  // The budget's second ask, once a writer has its place and its room, failing (as a clock that cannot be read does,
+  // tasks.test.ts): its room is given back with its place.
+  it("gives back the room of a writer whose second ask of the budget fails", async () => {
+    const room = roomOf(8);
+    const budget = new Budget();
+    const admit = budget.admit.bind(budget);
+    let refuse = false;
+    budget.admit = (what) => {
+      if (refuse) {
+        refuse = false;
+        throw new Error("the clock could not be read");
+      }
+      admit(what);
+    };
+    const second = new Held();
+    const w = await world({ budget, worker: (n) => (n === 0 ? new Held() : second), fits: writerFits({ limits: limitsOf(room), room, network: "off" }) });
+    const ts = [w.write(), w.write()];
+    refuse = true; // the first writer's second ask comes next
+    expect(containers(ts)).toEqual(["t2"]);
+    expect(await ts[0]!.done).toEqual({ state: "failed", text: "the clock could not be read" });
+    await asked(second, 1);
+    expect(w.started.map((s) => s.id)).toEqual(["t2"]);
+    second.answer("done");
+    expect((await ts[1]!.done).state).toBe("done");
+  });
+
+  it("lets a reader pass a writer that waits only for a container", async () => {
+    const room = roomOf(8);
+    const workers = [new Held(), new Held(), new Held()];
+    const w = await world({ mode: "never", max: 2, worker: (n) => workers[n]!, fits: writerFits({ limits: limitsOf(room), room, network: "off" }) });
+    const first = w.write();
+    const second = w.write();
+    expect(containers([first, second])).toEqual(["t2"]);
+    const reader = w.tasks.start("find things", { description: "look", background: false });
+    await asked(workers[2]!, 1);
+    expect(reader.state).toBe("running");
+    // The last place is the reader's now, so the writer waits for one again.
+    expect([second.state, second.stage]).toEqual(["waiting", undefined]);
+    workers[2]!.answer("found");
+    expect((await reader.done).state).toBe("done");
+    expect([second.state, second.stage]).toEqual(["running", "container"]);
+    await asked(workers[0]!, 1);
+    workers[0]!.answer("done");
+    await asked(workers[1]!, 1);
+    expect(w.started.map((s) => s.id)).toEqual(["t1", "t2"]);
+    workers[1]!.answer("done");
+    expect([(await first.done).state, (await second.done).state]).toEqual(["done", "done"]);
+  });
+
+  it("starts the container of a writer's child past the rule while its parent waits for it, in the foreground and at its finish", async () => {
+    const room = roomOf(8);
+    const parent = new Held();
+    const foreground = new FakeProvider("c", turns(reply("child done")));
+    const background = new Held();
+    const w = await world({ mode: "never", worker: (n) => [parent, foreground, background][n]!, fits: writerFits({ limits: limitsOf(room), room, network: "off" }) });
+    const t = w.write();
+    await asked(parent, 1);
+    parent.answer(callTool("p1", "delegate", { description: "deeper", task: "look", write: true }));
+    await asked(parent, 2);
+    expect(w.started.map((s) => s.id)).toEqual(["t1", "t2"]);
+    parent.answer(callTool("p2", "delegate", { description: "later", task: "look", write: true, background: true }));
+    await asked(parent, 3);
+    const late = w.tasks.get("t3") as SubagentTask;
+    expect([late.state, late.stage]).toEqual(["running", "container"]);
+    // Its parent's turn ends, so it waits for its child, whose container then starts past the rule.
+    parent.answer("parent done");
+    await asked(background, 1);
+    expect(w.started.map((s) => s.id)).toEqual(["t1", "t2", "t3"]);
+    background.answer("late done");
+    await asked(parent, 4);
+    parent.answer("read it");
+    expect((await t.done).state).toBe("done");
+    expect(w.tasks.free).toBe(8);
+  });
+
+  it("finishes a full set of parents, each waiting for a child whose container starts past the rule", async () => {
+    const room = roomOf(16);
+    const parents = [new Held(), new Held()];
+    const child = () => new FakeProvider("c", turns(reply("child done")));
+    const w = await world({ mode: "never", max: 2, worker: (n) => (n < 2 ? parents[n]! : child()), fits: writerFits({ limits: limitsOf(room), room, network: "off" }) });
+    const ts = [w.write(), w.write()];
+    await asked(parents[0]!, 1);
+    await asked(parents[1]!, 1);
+    for (const [i, p] of parents.entries()) p.answer(callTool(`p${i}`, "delegate", { description: "deeper", task: "look", write: true }));
+    await asked(parents[0]!, 2);
+    await asked(parents[1]!, 2);
+    expect(w.started.map((s) => s.id).sort()).toEqual(["t1", "t2", "t3", "t4"]);
+    for (const p of parents) p.answer("done");
+    expect((await Promise.all(ts.map((t) => t.done))).map((r) => r.state)).toEqual(["done", "done"]);
+    expect(w.tasks.free).toBe(2);
   });
 });
 
