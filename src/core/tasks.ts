@@ -647,9 +647,9 @@ export class Tasks {
         return this.#inbox.some((i) => i.to === t.id && i.wake);
       };
       // Before each request, one that lent its place and could not take it back waits in line for one, shown waiting, so
-      // the limit always holds (answer 70); never while a wait of its own is on, so it never blocks its own subagents.
+      // the limit always holds (answer 70): the lend and take-back count alone decides (answer 73).
       const placed = async () => {
-        if (mine.holds || mine.waits > 0) return;
+        if (mine.holds) return;
         t.state = "waiting";
         this.#changed();
         mine.holds = await this.#place(signal);

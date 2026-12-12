@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { withLock } from "../../src/auth/lock.js";
+import { tryLock, withLock } from "../../src/auth/lock.js";
 import { type Ask, type Judge, type Mode, type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { subagentPrompt } from "../../src/core/prompt.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
@@ -459,21 +459,25 @@ describe("a writer's finish, children first", { timeout: 30_000 }, () => {
     const w = await nest({ router });
     const parent = w.write("PARENT");
     await until(() => expect(router.asked("CHILD")).toHaveLength(1));
+    // The test holds the child's own lock, so the child's removal (it has nothing to merge) waits for it there.
     let free!: () => void;
-    const held = withLock(writerLock(w.copyOf("t1")), () => new Promise<void>((resolve) => (free = resolve)));
+    const held = withLock(writerLock(w.copyOf("t2")), () => new Promise<void>((resolve) => (free = resolve)));
     await until(() => expect(free).toBeTypeOf("function"));
     child.settle(reply("child done"));
-    // The child has nothing to merge, so only its removal is left, and that waits for the parent's lock: once its
-    // session is over, the event loop's turns its finish takes leave it unsettled and its copy there (answer 71, no timer).
-    await until(() => expect(w.sub("t2").messages.at(-1)?.role).toBe("assistant"));
-    let settled = false;
-    void w.sub("t2").done.then(() => (settled = true));
-    for (let i = 0; i < 200; i++) await new Promise((resolve) => setImmediate(resolve));
-    expect([settled, w.sub("t2").state, existsSync(w.copyOf("t2"))]).toEqual([false, "running", true]);
+    // The order itself (answer 73): by then the child holds its parent's lock, which cannot be taken, and its copy is
+    // there; let go of its own, and the removal follows, the parent's lock let go after it.
+    const parentLock = writerLock(w.copyOf("t1"));
+    await until(() => {
+      const release = tryLock(parentLock);
+      release?.();
+      expect(release).toBeNull();
+    });
+    expect([w.sub("t2").state, existsSync(w.copyOf("t2"))]).toEqual(["running", true]);
     free();
     await held;
-    await parent.done;
+    await w.sub("t2").done;
     expect([w.sub("t2").state, existsSync(w.copyOf("t2"))]).toEqual(["done", false]);
+    await parent.done;
   });
 
   it("stops a writer's background child when the lead's turn that waits for the writer is stopped", async () => {
