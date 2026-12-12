@@ -119,6 +119,8 @@ export class Budget {
   #subagents = new Set<string>(); // subagents with a place, by id
   #questions = new Map<string | undefined, number>(); // questions open for the user, by subagent id (the lead's: undefined)
   #ownWaits = new Map<string, number>(); // a subagent's own waits for its own subagents, by its id (release 12b)
+  #lockHolders = new Map<string, string>(); // the subagent holding each folder's merge lock, by folder (answer 78)
+  #lockWaits = new Map<string, string>(); // the folder whose merge lock each subagent waits for, by its id
   #worked = 0;
   #since: number | undefined; // when the working-time clock last started, while it runs
   #stopping = false; // a hard stop's stoppers and abort are running
@@ -188,6 +190,18 @@ export class Budget {
       else this.#ownWaits.delete(subagent);
     };
     return this.#begin(() => add(1), () => add(-1));
+  }
+
+  // A folder's merge lock, held by the subagent given (release 12b plan, step 25; answer 78), and a subagent waiting for
+  // one. The waiter does not count while the holder has a question open, a guard, as nothing asks with a merge lock held.
+  holdsLock(folder: string, subagent: string): () => void {
+    return this.#begin(() => this.#lockHolders.set(folder, subagent), () => {
+      if (this.#lockHolders.get(folder) === subagent) this.#lockHolders.delete(folder);
+    });
+  }
+
+  waitsForLock(subagent: string, folder: string): () => void {
+    return this.#begin(() => this.#lockWaits.set(subagent, folder), () => this.#lockWaits.delete(subagent));
   }
 
   // Whether the time clock runs now: wall-clock time always does, working time while something works (A14). The
@@ -351,8 +365,15 @@ export class Budget {
   // Whether the working-time clock runs now (A14); overlaps count once.
   #working(): boolean {
     if (this.#works > 0) return true;
-    for (const id of this.#subagents) if (!this.#questions.has(id) && !this.#ownWaits.has(id)) return true;
+    for (const id of this.#subagents) if (!this.#questions.has(id) && !this.#ownWaits.has(id) && !this.#heldUp(id)) return true;
     return this.#turns > 0 && this.#waits === 0 && !this.#questions.has(undefined);
+  }
+
+  // Whether a subagent waits for a merge lock whose holder has a question open (answer 78).
+  #heldUp(id: string): boolean {
+    const folder = this.#lockWaits.get(id);
+    const holder = folder === undefined ? undefined : this.#lockHolders.get(folder);
+    return holder !== undefined && this.#questions.has(holder);
   }
 
   // Whether anything is running at all, working or not (a turn with a question open is still running).

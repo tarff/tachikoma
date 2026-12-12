@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { tryLock, withLock } from "../../src/auth/lock.js";
 import { Budget } from "../../src/core/budget.js";
 import { limitsText } from "../../src/core/budgetText.js";
@@ -15,9 +16,11 @@ import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { pathsFor } from "../../src/hooks/tools.js";
 import { judgeOf } from "../../src/safety/judge.js";
+import { inMergeLock } from "../../src/sandbox/mergeLock.js";
 import { keptCopies, writerLock } from "../../src/sandbox/writerCopy.js";
 import type { Place } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
+import { defineTool, type Tool } from "../../src/tools/tool.js";
 import { taskRow } from "../../src/tui/TaskPanel.js";
 import { Bus, callTool, reply, tempDir } from "../helpers.js";
 
@@ -91,6 +94,7 @@ async function nest(o: {
   judge?: Judge;
   hooks?: Hook[];
   budget?: Budget;
+  tools?: Tool[];
 }) {
   const top = tempDir("tachi-nested-");
   const data = path.join(top, "data");
@@ -109,7 +113,7 @@ async function nest(o: {
   const bus = new Bus();
   const merge: Kit["merge"] = (copy, answer, w) =>
     mergeCopy(copy, answer, w, { gate, folder: project, data, where: WHERE.project, filesChanged: () => {}, say: (line) => bus.emit("note", line) });
-  const kit: Kit = { folder: project, data, session: () => "s1", tools: WRITER_TOOLS, instructions: "", merge, kept: (copy) => void places.push(...keptPlaces(copy)) };
+  const kit: Kit = { folder: project, data, session: () => "s1", tools: [...WRITER_TOOLS, ...(o.tools ?? [])], instructions: "", merge, kept: (copy) => void places.push(...keptPlaces(copy)) };
   const where: Where = { sessionId: () => "s1", transcript: () => undefined, root: project, mode: () => o.mode ?? "project", effort: () => undefined, lead: () => "fake:lead" };
   const tasks = new Tasks({
     bus,
@@ -688,6 +692,24 @@ function timed(limits?: { cost: number }) {
 // A turn whose reply reported its cost, in dollars.
 const priced = (turn: Turn, cost: number): Turn => ({ ...turn, cost });
 
+// Each working-time span the controller is told of, `start <id>` and `end <id>` in order, each end said once.
+function spans(budget: Budget): string[] {
+  const said: string[] = [];
+  const subagent = budget.subagent.bind(budget);
+  budget.subagent = (id) => {
+    said.push(`start ${id}`);
+    const end = subagent(id);
+    let open = true;
+    return () => {
+      if (open) said.push(`end ${id}`);
+      open = false;
+      end();
+    };
+  };
+  return said;
+}
+const of = (said: string[], id: string) => said.filter((s) => s.endsWith(` ${id}`));
+
 describe("a writer's working time and cost (release 12b plan, step 25)", { timeout: 30_000 }, () => {
   it("counts a background writer with the lead idle, from taking its copy through its session to checking and " +
     "writing its merge, and nothing after", async () => {
@@ -907,5 +929,211 @@ describe("a writer's working time and cost (release 12b plan, step 25)", { timeo
     const last = (key: string, n: number) => router.asked(key)[n]!.messages.at(-1)!.parts.at(-1);
     expect([last("WRITE", 0), last("WRITE", 1)]).toEqual([told(1), told(2)]);
     expect([last("READ", 0), last("READ", 1)]).toEqual([told(3), told(4)]);
+  });
+
+  // Answer 75: only while every call a writer has in flight only waits does it not count itself.
+  it("keeps counting a writer's own call beside its delegate call while its child waits for the user", async () => {
+    const child = later();
+    const hold = later<string>();
+    const holding = defineTool("hold", "Holds until the test lets go.", z.object({}), () => hold.promise);
+    const router = new Router({ PARENT: [both(delegate("p1", "CHILD"), callTool("h1", "hold", {})), reply("parent done")], CHILD: [() => child.promise] });
+    const { budget, tick } = timed();
+    const w = await nest({ router, budget, tools: [holding] });
+    const parent = w.write("PARENT");
+    await until(() => expect(router.asked("CHILD")).toHaveLength(1));
+    const answered = budget.question("t2");
+    expect(tick()).toBe(1000); // its own call still runs
+    hold.settle("held");
+    await until(() => expect(budget.clockRunning).toBe(false)); // only its delegate call is left, waiting
+    expect(tick()).toBe(0);
+    answered();
+    expect(tick()).toBe(1000);
+    child.settle(reply("found"));
+    expect((await parent.done).state).toBe("done");
+    expect(results(router.asked("PARENT")[1]!.messages)).toEqual(["found", "held"]);
+  });
+
+  // Answer 77: a writer stopped while it waits in line has no place, and its span stays closed for its clean-up.
+  it("does not open a writer's span again when it is stopped while it waits in line before its next request", async () => {
+    const child = later();
+    const other = later();
+    const router = new Router({ PARENT: [delegate("p1", "CHILD"), reply("parent done")], CHILD: [() => child.promise], OTHER: [() => other.promise] });
+    const { budget, tick } = timed();
+    const said = spans(budget);
+    const w = await nest({ router, max: 1, budget });
+    const parent = w.write("PARENT");
+    await until(() => expect(router.asked("CHILD")).toHaveLength(1));
+    const reader = w.tasks.start("OTHER", { description: "other", background: true });
+    child.settle(reply("found"));
+    await until(() => expect(w.sub("t1").state).toBe("waiting"));
+    w.tasks.stop("t1");
+    expect((await parent.done).state).toBe("stopped");
+    expect(of(said, "t1")).toEqual(["start t1", "end t1"]);
+    const answered = budget.question("t3");
+    expect(tick()).toBe(0);
+    answered();
+    other.settle(reply("other done"));
+    await reader.done;
+  });
+
+  it("does not open a writer's span again when it is stopped while it waits in line before its merge", async () => {
+    const child = later();
+    const other = later();
+    const router = new Router({
+      PARENT: [delegate("p1", "CHILD", { background: true }), reply("parent done")],
+      CHILD: [() => child.promise],
+      OTHER: [() => other.promise],
+    });
+    const { budget, tick } = timed();
+    const said = spans(budget);
+    const w = await nest({ router, max: 1, budget });
+    const parent = w.write("PARENT");
+    await until(() => expect(router.asked("CHILD")).toHaveLength(1));
+    const reader = w.tasks.start("OTHER", { description: "other", background: true });
+    w.tasks.stop("t2");
+    await until(() => expect(w.sub("t1").state).toBe("waiting"));
+    expect(router.asked("PARENT")).toHaveLength(2);
+    w.tasks.stop("t1");
+    await parent.done;
+    expect(of(said, "t1")).toEqual(["start t1", "end t1"]);
+    const answered = budget.question("t3");
+    expect(tick()).toBe(0);
+    answered();
+    other.settle(reply("other done"));
+    await reader.done;
+  });
+
+  // Answer 78: a guard, as nothing asks with a merge lock held today. The test holds the project's merge lock as a writer
+  // t9 would, with a question open.
+  it("does not count a writer waiting for the merge lock while the writer holding it has a question open", async () => {
+    const router = new Router({ WRITE: [callTool("w1", "write_file", { path: "w.txt", content: "w\n" }), reply("written")] });
+    const { budget, tick } = timed();
+    const w = await nest({ router, budget });
+    const free = later<void>();
+    let taken = false;
+    const holding = inMergeLock(w.project, async () => {
+      const letGo = budget.holdsLock(w.project, "t9");
+      taken = true;
+      await free.promise;
+      letGo();
+    }, { data: w.data });
+    await until(() => expect(taken).toBe(true));
+    const writer = w.write("WRITE", true);
+    await until(() => expect(w.sub("t1").stage).toBe("toMerge"));
+    const answered = budget.question("t9");
+    expect(tick()).toBe(0);
+    answered();
+    expect(tick()).toBe(1000);
+    const again = budget.question("t9");
+    expect(tick()).toBe(0);
+    free.settle(); // the holder lets go, its question still open
+    await holding;
+    expect((await writer.done).text).toBe("written\n\nMerged 1 file from t1: w.txt (added).");
+    expect(tick()).toBe(0);
+    again();
+  });
+
+  it("counts a writer waiting for the merge lock behind a working holder once", async () => {
+    const router = new Router({ WRITE: [callTool("w1", "write_file", { path: "w.txt", content: "w\n" }), reply("written")] });
+    const { budget, tick } = timed();
+    const w = await nest({ router, budget });
+    const free = later<void>();
+    let taken = false;
+    const holding = inMergeLock(w.project, async () => {
+      const letGo = budget.holdsLock(w.project, "t9");
+      taken = true;
+      await free.promise;
+      letGo();
+    }, { data: w.data });
+    await until(() => expect(taken).toBe(true));
+    const working = budget.subagent("t9"); // the holder works, as every holder does today
+    const writer = w.write("WRITE", true);
+    await until(() => expect(w.sub("t1").stage).toBe("toMerge"));
+    expect(tick()).toBe(1000);
+    working();
+    expect(tick()).toBe(1000); // the waiter alone
+    free.settle();
+    await holding;
+    expect((await writer.done).state).toBe("done");
+  });
+
+  it("names a writer its copy's lock holder while it writes there, and the project's while it checks and writes its merge", async () => {
+    const router = new Router({ WRITE: [callTool("w1", "write_file", { path: "w.txt", content: "w\n" }), reply("written")] });
+    const { budget } = timed();
+    const held: string[] = [];
+    const holdsLock = budget.holdsLock.bind(budget);
+    budget.holdsLock = (folder, id) => {
+      held.push(`${id} ${folder === w.project ? "project" : folder === w.work("t1") ? "copy" : folder}`);
+      return holdsLock(folder, id);
+    };
+    const w = await nest({ router, budget });
+    await w.write("WRITE", true).done;
+    expect(held).toEqual(["t1 copy", "t1 project"]);
+  });
+
+  // Answer 77: however a writer ends, its span closes with it, and the clock does not move after.
+  it("closes a writer's span when it fails", async () => {
+    const router = new Router({ FAIL: [() => Promise.reject(new Error("the model broke"))] });
+    const { budget, tick } = timed();
+    const said = spans(budget);
+    const w = await nest({ router, budget });
+    expect((await w.write("FAIL", true).done).state).toBe("failed");
+    expect(of(said, "t1")).toEqual(["start t1", "end t1"]);
+    expect(tick()).toBe(0);
+  });
+
+  it("closes a writer's span when its copy is refused with W72", async () => {
+    const router = new Router({ WRITE: [reply("never asked")] });
+    const { budget, tick } = timed();
+    const said = spans(budget);
+    const w = await nest({ router, budget });
+    writeFileSync(w.data, ""); // the data folder cannot be made
+    const r = await w.write("WRITE", true).done;
+    expect([r.state, r.text.startsWith("t1 was not started: the project could not be copied: ")]).toEqual(["failed", true]);
+    expect(router.asked("WRITE")).toEqual([]);
+    expect(of(said, "t1")).toEqual(["start t1", "end t1"]);
+    expect(tick()).toBe(0);
+  });
+
+  it("closes a writer's span when its parent's copy is gone (answer 72)", async () => {
+    const router = new Router({ LOST: [reply("never asked")] });
+    const { budget, tick } = timed();
+    const said = spans(budget);
+    const w = await nest({ router, budget });
+    const r = await w.tasks.start("LOST", { description: "lost", background: true, writes: true, parent: "t9" }).done;
+    expect(r).toEqual({ state: "failed", text: "t1 was not started: t9's copy is gone." });
+    expect(of(said, "t1")).toEqual(["start t1", "end t1"]);
+    expect(tick()).toBe(0);
+  });
+
+  it("closes a writer's span when it is stopped", async () => {
+    const held = later();
+    const router = new Router({ WRITE: [callTool("w1", "write_file", { path: "w.txt", content: "w\n" }), () => held.promise] });
+    const { budget, tick } = timed();
+    const said = spans(budget);
+    const w = await nest({ router, budget });
+    const writer = w.write("WRITE", true);
+    await until(() => expect(router.asked("WRITE")).toHaveLength(2));
+    w.tasks.stop("t1");
+    expect((await writer.done).state).toBe("stopped");
+    expect(of(said, "t1")).toEqual(["start t1", "end t1"]);
+    expect(tick()).toBe(0);
+  });
+
+  it("closes a writer's span when its merge conflicts", async () => {
+    const held = later();
+    const router = new Router({ WRITE: [callTool("w1", "write_file", { path: "a.txt", content: "copy\n" }), () => held.promise] });
+    const { budget, tick } = timed();
+    const said = spans(budget);
+    const w = await nest({ router, budget });
+    const writer = w.write("WRITE", true);
+    await until(() => expect(router.asked("WRITE")).toHaveLength(2));
+    writeFileSync(path.join(w.project, "a.txt"), "project\n");
+    held.settle(reply("written"));
+    expect((await writer.done).state).toBe("done");
+    expect(await keptCopies("s1", w.data)).toHaveLength(1);
+    expect(file(w.project, "a.txt")).toBe("project\n");
+    expect(of(said, "t1")).toEqual(["start t1", "end t1"]);
+    expect(tick()).toBe(0);
   });
 });

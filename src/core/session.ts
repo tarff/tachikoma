@@ -313,6 +313,10 @@ export interface SessionOptions {
   // Waited for before each request: a writer that lent its place to its own subagents and could not take it back waits
   // in line for one, so the subagents' limit always holds (release 12b plan, step 24; answer 70).
   placed?: () => Promise<void>;
+  // A writer's own form of the budget's `waiting` (release 12b plan, step 25; answer 75): its calls in flight are tracked
+  // as the lead's are (#flying), so it is told it only waits while every call it has in flight only waits for a
+  // subagent, and its own calls beside a delegate call keep counting. No other subagent's session has it.
+  ownWaiting?: () => () => void;
   // The permission question's path, for asking whether to send a refused request again without its pictures (release 6
   // plan, Task 18). Subagents have none: they are never sent pictures.
   ask?: Ask;
@@ -1367,7 +1371,7 @@ export class Session {
 
   #onlyWaits(): void {
     const all = this.#flight.size > 0 && [...this.#flight].every((i) => i.waits > 0);
-    if (all && !this.#onlyWaiting) this.#onlyWaiting = this.opts.budget?.waiting();
+    if (all && !this.#onlyWaiting) this.#onlyWaiting = this.opts.subagent ? this.opts.ownWaiting?.() : this.opts.budget?.waiting();
     else if (!all && this.#onlyWaiting) {
       const end = this.#onlyWaiting;
       this.#onlyWaiting = undefined;
@@ -2400,8 +2404,9 @@ export class Session {
   async #runTool(call: ToolCall, called: Called, round: Round): Promise<ToolResult> {
     const { bus } = this.opts;
     bus.emit("tool-start", { id: call.id, name: call.name, input: call.input });
-    // A call of the lead's is in flight until it ends, for working time (release 12a plan, step 15; A14).
-    const flying = this.opts.subagent ? undefined : this.#flying();
+    // A call of the lead's is in flight until it ends, for working time (release 12a plan, step 15; A14); a writer's too
+    // (`ownWaiting`; release 12b plan, step 25).
+    const flying = this.opts.subagent && !this.opts.ownWaiting ? undefined : this.#flying();
     let res: ToolResult;
     let outcome: ToolOutcome;
     try {

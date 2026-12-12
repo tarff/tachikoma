@@ -759,6 +759,28 @@ describe("Budget: time", () => {
     expect(counted(t, b)).toBe(1000); // its wait over, it works again
   });
 
+  // Answer 78: a guard, as nothing asks with a merge lock held today. A subagent waiting for a folder's merge lock does
+  // not count while the subagent holding it has a question open; it counts again once that is answered, or the holder
+  // lets go.
+  it("stops for a subagent waiting for a merge lock while its holder has a question open, until it is answered or let go", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    b.subagent("t1");
+    b.waitsForLock("t1", "/project");
+    const letGo = b.holdsLock("/project", "t2");
+    expect(counted(t, b)).toBe(1000);
+    const answered = b.question("t2");
+    expect(counted(t, b)).toBe(0);
+    answered();
+    expect(counted(t, b)).toBe(1000);
+    b.question("t2");
+    expect(counted(t, b)).toBe(0);
+    letGo();
+    expect(counted(t, b)).toBe(1000);
+    b.holdsLock("/elsewhere", "t2"); // another folder's lock holds nothing up
+    expect(counted(t, b)).toBe(1000);
+  });
+
   it("keeps the lead's turn counting while a subagent waits for its own subagents", () => {
     const t = fakeTime();
     const b = new Budget(clock(t));

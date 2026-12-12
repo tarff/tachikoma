@@ -158,9 +158,8 @@ export class Tasks {
   #next = 1; // the next id's number: from(n) raises it past a loaded conversation's subagents (release 8a plan, choice 4)
   // Each writer still running (release 12b plan, step 24): whether it holds a place now, how many of its waits for its own
   // subagents are on (A8), and, for those subagents, its copy and its session's gate; and its file tools' places in the
-  // data folder, which gain its kept children's folders (answer 66). `waited`: while those waits are on, the end of its
-  // budget's `waiting` (step 25).
-  #writers = new Map<string, { holds: boolean; waits: number; copy?: WriterCopy; gate?: PermissionGate; places?: Place[]; waited?: () => void }>();
+  // data folder, which gain its kept children's folders (answer 66).
+  #writers = new Map<string, { holds: boolean; waits: number; copy?: WriterCopy; gate?: PermissionGate; places?: Place[] }>();
 
   constructor(private readonly opts: TasksOptions) {
     this.#max = opts.max;
@@ -602,7 +601,8 @@ export class Tasks {
     const from = t.parent === undefined ? undefined : this.#writers.get(t.parent)?.copy?.work;
     // Its working time (release 12b plan, step 25; the design, section 6): from now, with its place, until its merge has
     // ended, but not while it waits in line for a place again; a question it has open, its merge's among them, and its
-    // waits for its own subagents (#lend) are the budget's to leave out.
+    // waits for its own subagents (children(), and its delegate calls through its session's `ownWaiting`; answer 75)
+    // are the budget's to leave out.
     let working = this.opts.budget?.subagent(t.id);
     try {
       // Should that record or its copy be missing all the same, it fails with W72, never copied from the project in its
@@ -624,7 +624,18 @@ export class Tasks {
       mine.copy = copy;
       // Its merge sets its W76 state (step 20), hands the judge its session's calls after the lead's, and is cancelled by
       // its merge's own stop (step 21).
+      // Its merge's lock, of the folder it merges into, for working time (answer 78): `waiting to merge` waits for it,
+      // and checking and writing the merge hold it, until the next state.
+      const into = from ?? kit.folder;
+      let lock: (() => void) | undefined;
       const stage = (state?: keyof typeof WRITER_STATES) => {
+        const holds = state === "checking" || state === "writing";
+        if (!holds || state === "checking") {
+          lock?.();
+          lock = undefined;
+        }
+        if (state === "toMerge") lock = this.opts.budget?.waitsForLock(t.id, into);
+        if (state === "checking") lock = this.opts.budget?.holdsLock(into, t.id);
         if (state) t.stage = state;
         else delete t.stage;
         this.#changed();
@@ -634,9 +645,12 @@ export class Tasks {
         if (!all.some((c) => c.state === "running" || c.state === "waiting")) return;
         stage("subagents");
         this.#lend(t.id);
+        // It only waits meanwhile: its subagents count as any subagent does (step 25; Budget.waiting).
+        const waited = this.opts.budget?.waiting(t.id);
         try {
           await Promise.allSettled(all.map((c) => c.done));
         } finally {
+          waited?.();
           this.#back(t.id);
           stage(undefined);
         }
@@ -659,7 +673,7 @@ export class Tasks {
         this.#changed();
         working?.();
         mine.holds = await this.#place(signal);
-        working = this.opts.budget?.subagent(t.id);
+        if (mine.holds) working = this.opts.budget?.subagent(t.id); // stopped first, it has none (answer 77)
         t.state = "running";
         this.#changed();
       };
@@ -680,7 +694,7 @@ export class Tasks {
         this.#changed();
         working?.();
         mine.holds = await this.#place(signal);
-        working = this.opts.budget?.subagent(t.id);
+        if (mine.holds) working = this.opts.budget?.subagent(t.id);
         t.state = "running";
         this.#changed();
         if (!mine.holds) answer = undefined; // stopped while it waited
@@ -799,8 +813,8 @@ export class Tasks {
       ? [writerSubagentPrompt(work, tools.map((tool) => tool.spec.name), takenAway), kit.instructions].filter(Boolean).join("\n\n")
       : root && kit ? [subagentPrompt(root, memory), kit.instructions].filter(Boolean).join("\n\n")
       : this.opts.system;
-    // A writer's merge lock is its own work/ folder's, waiting with W78 on the lead's bus, as the lead's does (cli.tsx).
-    // Its places gain its kept children's folders (#nested; answer 66).
+    // A writer's merge lock is its own work/ folder's, waiting with W78 on the lead's bus, as the lead's does (cli.tsx),
+    // held in its name for working time (answer 78). Its places gain its kept children's folders (#nested; answer 66).
     const places: Place[] = work ? [{ path: work, write: true }] : [];
     const mine = this.#writers.get(t.id);
     if (mine) mine.places = places;
@@ -809,7 +823,18 @@ export class Tasks {
           root: work,
           workspace: new LocalWorkspace(work, places),
           locked: <T>(fn: () => Promise<T>, s?: AbortSignal) =>
-            inMergeLock(work, fn, { data: kit.data, say: (line) => this.opts.bus.emit("note", line), ...(s && { signal: s }) }),
+            inMergeLock(
+              work,
+              async () => {
+                const held = this.opts.budget?.holdsLock(work, t.id);
+                try {
+                  return await fn();
+                } finally {
+                  held?.();
+                }
+              },
+              { data: kit.data, say: (line) => this.opts.bus.emit("note", line), ...(s && { signal: s }) },
+            ),
         }
       : root ? { root, workspace: new LocalWorkspace(root, [{ path: root, write: false }]) }
       : {};
@@ -833,10 +858,12 @@ export class Tasks {
       ...(paths ? { paths } : {}),
       // A writer the lead started takes what its own subagents left for it with each request (step 24; A16), and, as its
       // turn would end with no failure, its words or none, what was still to come, once (#writer; answers 67 to 69 and
-      // 71); before each request it has its place (answer 70).
+      // 71); before each request it has its place (answer 70). While every call it has in flight only waits for its own
+      // subagents, it does not count itself (`ownWaiting`; step 25, answer 75).
       ...(work && t.parent === undefined
         ? {
             inbox: () => this.take(t.id),
+            ...(this.opts.budget ? { ownWaiting: () => this.opts.budget!.waiting(t.id) } : {}),
             ...(lent ? { late: () => (failure ? Promise.resolve(false) : lent.late()), placed: lent.placed } : {}),
           }
         : {}),
@@ -1002,12 +1029,10 @@ export class Tasks {
   // A writer's waits for its own subagents (release 12b plan, step 24; choice 16, A8, read literally): the first of them
   // gives its place back, however many run at once; the last to end takes one again if one is free, and otherwise it
   // waits in line for one before its next request or its merge (#writer; answer 70, in place of A8's going on without).
-  // Meanwhile it only waits, for working time: its subagents count as any subagent does (step 25; Budget.waiting).
   #lend(id: string): void {
     const w = this.#writers.get(id);
-    if (!w || w.waits++ > 0) return;
-    w.waited = this.opts.budget?.waiting(id);
-    if (w.holds) {
+    if (!w) return;
+    if (w.waits++ === 0 && w.holds) {
       w.holds = false;
       this.#release();
     }
@@ -1015,10 +1040,7 @@ export class Tasks {
 
   #back(id: string): void {
     const w = this.#writers.get(id);
-    if (!w || --w.waits > 0) return;
-    w.waited?.();
-    delete w.waited;
-    if (w.holds || this.#free <= 0) return;
+    if (!w || --w.waits > 0 || w.holds || this.#free <= 0) return;
     this.#free--;
     w.holds = true;
   }
