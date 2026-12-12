@@ -251,9 +251,11 @@ describe("fromClaude: a rewrite Tachikoma cannot take", () => {
     ["Grep's -i", "search_files", { pattern: "x", "-i": true }, '"-i" must be false, as Tachikoma\'s search_files matches letter case exactly'],
     ["Grep's multiline", "search_files", { pattern: "x", multiline: true }, '"multiline" must be false, as Tachikoma\'s search_files matches within one line'],
     ["Glob's path", "find_files", { pattern: "*.ts", path: "/proj/src" }, '"path" cannot be set, as Tachikoma\'s find_files searches the whole project'],
-    // Release 12b plan, step 23: W90.
+    // Release 12b plan, step 23: W90, in the frame of answers.md, answer 64.
     ["Agent's subagent_type other than Tachikoma's two", "delegate", { description: "d", prompt: "p", subagent_type: "Plan" },
-      `"subagent_type" must be "Explore" or "general-purpose", as ${SUBAGENT_TYPES}`],
+      `"subagent_type" cannot be "Plan": ${SUBAGENT_TYPES}`],
+    ["Agent's subagent_type that is not text", "delegate", { description: "d", prompt: "p", subagent_type: 3 },
+      `"subagent_type" cannot be 3: ${SUBAGENT_TYPES}`],
     ["Agent's model", "delegate", { description: "d", prompt: "p", model: "opus" },
       '"model" cannot be set, as a subagent runs on the model --worker names, or else the lead\'s'],
   ])("%s", (_, name, input, problem) => {
@@ -281,6 +283,8 @@ describe("fromClaude: a rewrite Tachikoma cannot take", () => {
     const reader = fromClaude("delegate", { description: "d", prompt: "p", run_in_background: true, subagent_type: "Explore" }, HOST);
     expect(reader).toEqual({ input: { description: "d", task: "p", background: true } });
     expect("write" in (reader as { input: object }).input).toBe(false);
+    // One that leaves subagent_type out runs a reader too: no write (answers.md, answer 65 (b)).
+    expect(fromClaude("delegate", { description: "d", prompt: "p" }, HOST)).toEqual({ input: { description: "d", task: "p" } });
   });
 
   // Background commands plan, choice 16: the shell's own fields now, so the tool's schema and its rules run on them (Task 5).

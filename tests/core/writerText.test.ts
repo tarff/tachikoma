@@ -302,6 +302,9 @@ describe("writerText: what the user reads in the window and with -p (W73, W74, W
   it("notes an agent name Tachikoma does not know, and the hooks rule (W89, W90)", () => {
     expect(T.agentNotRead("reviewer")).toBe("agent reviewer is not read; runs as a reader");
     expect(T.SUBAGENT_TYPES).toBe("Tachikoma's subagents are Explore or general-purpose");
+    // The hook-rewrite refusal around W90, the name quoted as JSON writes it (answers.md, answer 64).
+    expect(T.notSubagentType("Plan")).toBe('"subagent_type" cannot be "Plan": Tachikoma\'s subagents are Explore or general-purpose');
+    expect(T.notSubagentType('a"b')).toBe('"subagent_type" cannot be "a\\"b": Tachikoma\'s subagents are Explore or general-purpose');
   });
 });
 

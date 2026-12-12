@@ -211,6 +211,9 @@ export const keptCopies = (n: number) => `Changes of ${count(n, "subagent")} are
 // W89: the skill list's note; W90: the hooks rule for subagent_type.
 export const agentNotRead = (name: string) => `agent ${name} is not read; runs as a reader`;
 export const SUBAGENT_TYPES = "Tachikoma's subagents are Explore or general-purpose";
+// A hook's rewrite of the Agent call to another subagent_type, refused around W90, the name quoted as JSON writes it,
+// as the hook rules quote a value (src/hooks/tools.ts; answers.md, answer 64).
+export const notSubagentType = (value: unknown) => `"subagent_type" cannot be ${JSON.stringify(value)}: ${SUBAGENT_TYPES}`;
 
 // W81: a writer's row in tachi review's list, under today's head; a nested writer's two more spaces in.
 export const writerRow = (name: string, description: string, folder: string, when: string, n: number, nested = false) =>

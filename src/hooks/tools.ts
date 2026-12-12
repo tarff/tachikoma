@@ -1,5 +1,5 @@
 import path from "node:path";
-import { SUBAGENT_TYPES } from "../core/writerText.js";
+import { notSubagentType } from "../core/writerText.js";
 import { MOST_TIMEOUT } from "../tools/commands.js";
 import { shellText } from "../tools/shell.js";
 
@@ -272,7 +272,7 @@ function take(f: Field, v: unknown, paths: Paths): { value: unknown } | { proble
     case "agent":
       if (v === WRITER) return { value: true };
       if (v === READER) return { value: undefined };
-      return { problem: `"${f.theirs}" must be "${READER}" or "${WRITER}", as ${SUBAGENT_TYPES}` };
+      return { problem: notSubagentType(v) };
   }
 }
 

@@ -24,6 +24,7 @@ import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { heldCopies, keptCopies } from "../../src/sandbox/writerCopy.js";
 import { editFileTool, type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
+import { delegateTool } from "../../src/tools/delegate.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
 import { Bus, callTool, FakeProvider, fileTempDir, Held, reply, tempDir } from "../helpers.js";
 
@@ -84,6 +85,7 @@ async function world(o: {
   folder?: string;
   hooks?: Hook[];
   transcript?: () => Transcript | undefined;
+  kit?: false; // no writer's kit, as a launch with the sandbox on has none until step 26
 }) {
   const top = tempDir("tachi-writers-");
   const data = path.join(top, "data");
@@ -128,7 +130,7 @@ async function world(o: {
       system: "sub",
       tools: SUBAGENT_TOOLS,
       ctx: { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate },
-      kit,
+      ...(o.kit === false ? {} : { kit }),
       ...(o.hooks ? { hooks: new Hooks({ hooks: o.hooks, off: false, leftOut: [] }, where, bus), paths: pathsFor(project, null) } : {}),
       ...(o.transcript ? { transcript: o.transcript } : {}),
     });
@@ -555,7 +557,8 @@ describe("a writer's hooks", { timeout: 15_000 }, () => {
   // One script for every hook: it appends what it was sent, the folder it runs in and its CLAUDE_PROJECT_DIR to the
   // file named by its first argument, then does what its second says. "format" writes the file just written over, as a
   // formatter would; "header" rewrites the call's content and keeps the rest of the input it was sent; "path" rewrites
-  // its file_path to the third argument.
+  // its file_path to the third argument; "drop" rewrites an Agent call without its subagent_type, and "type" sets that
+  // to the third argument.
   const SCRIPT = `const fs = require("fs");
 const [out, then, to] = process.argv.slice(2);
 let text = "";
@@ -566,6 +569,9 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
   if (then === "format") fs.writeFileSync(input.tool_input.file_path, "formatted\\n");
   if (then === "header") rewrite({ ...input.tool_input, content: "header\\n" + input.tool_input.content });
   if (then === "path") rewrite({ ...input.tool_input, file_path: to });
+  const { subagent_type, ...rest } = input.tool_input;
+  if (then === "drop") rewrite(rest);
+  if (then === "type") rewrite({ ...rest, subagent_type: to });
 });`;
   interface Seen { input: Record<string, any>; cwd: string; dir: string }
 
@@ -628,6 +634,57 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect(results(worker.seen[1]!)).toEqual([outsideCopy(target)]);
     expect(readFileSync(target, "utf8")).toBe("old\n");
     expect([w.asked, w.judged]).toEqual([[], []]);
+  });
+
+  // Step 23's review (answers.md, answer 65 (a)): a relative path in the rewrite that climbs out of the copy, to the
+  // project's a.txt, is refused so too.
+  it("refuses with W64 a PreToolUse hook's rewrite to a relative path climbing out of the copy, asking nobody", async () => {
+    const r = recorder();
+    const worker = new FakeProvider("w", turns(callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("done")));
+    const hooks = [r.hook("pre", "PreToolUse", { then: "path", names: ["Write"] })];
+    const w = await world({ worker, hooks });
+    const target = path.join(w.project, "a.txt");
+    const climb = path.relative(w.work(), target);
+    expect(climb.startsWith("..")).toBe(true);
+    hooks[0]!.args![3] = climb;
+    await w.write().done;
+    expect(results(worker.seen[1]!)).toEqual([outsideCopy(target)]);
+    expect(readFileSync(target, "utf8")).toBe("old\n");
+    expect([w.asked, w.judged]).toEqual([[], []]);
+  });
+
+  // Step 23's review (answers.md, answer 65 (b) and (c)): the lead's delegate call, under a PreToolUse hook that
+  // rewrites it, runs a reader when the rewrite leaves subagent_type out, and when the launch has no writers (the
+  // sandbox on, no kit) and the rewrite asks for general-purpose: delegate's schema there has no write, so it is
+  // dropped unsaid.
+  it.each([
+    ["leaves subagent_type out", "drop", true, "general-purpose"],
+    ["asks for general-purpose in a launch with no writers", "type", false, "Explore"],
+  ] as const)("runs a reader when a PreToolUse hook's rewrite of delegate %s", async (_, then, writes, sent) => {
+    const r = recorder();
+    const worker = new Held();
+    const w = await world({ worker, ...(writes ? {} : { kit: false }) });
+    expect(w.tasks.writes).toBe(writes);
+    const bus = new Bus();
+    const where: Where = { sessionId: () => "s1", transcript: () => undefined, root: w.project, mode: () => "never", effort: () => undefined, lead: () => "fake:lead" };
+    const gate = new PermissionGate("never", async () => false, undefined, { root: w.project });
+    const lead = new Session({
+      lead: new FakeProvider("a", turns(callTool("c1", "delegate", { description: "edit", task: "change things", ...(writes ? { write: true } : {}) }), reply("ok"))),
+      tools: [delegateTool(w.tasks, { headless: false })],
+      system: "lead",
+      ctx: { root: w.project, executor: new LocalExecutor(), workspace: new LocalWorkspace(w.project), gate },
+      bus,
+      tasks: w.tasks,
+      hooks: new Hooks({ hooks: [r.hook("pre", "PreToolUse", { then, to: "general-purpose", names: ["Agent"] })], off: false, leftOut: [] }, where, bus),
+    });
+    const sent$ = lead.send("go");
+    await asked(worker, 1);
+    expect(r.seen("pre").map((s) => s.input.tool_input.subagent_type)).toEqual([sent]);
+    expect(worker.asked[0]!.tools.map((s) => s.name)).toEqual(SUBAGENT_TOOLS.map((t) => t.spec.name));
+    expect(existsSync(path.join(w.data, "writers"))).toBe(false);
+    worker.answer("found");
+    await sent$;
+    expect(w.tasks.all.map((t) => [t.id, t.state, (t as SubagentTask).writes])).toEqual([["t1", "done", undefined]]);
   });
 
   it("names a writer general-purpose on every event it fires and a reader Explore, SubagentStart and SubagentStop matching by that name", async () => {
