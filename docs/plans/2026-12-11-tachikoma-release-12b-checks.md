@@ -543,3 +543,71 @@ There is no target. Nothing in the code or in step 10's data supports a time tha
 enough, so the user sees the measured number and the full-project estimate, and decides whether
 the time is usable (Q3) and whether the full project is copied through the box once before step
 26 (Q4). Both answers are recorded in 3.7 before step 26 starts.
+
+### 3.6 The copy time after step 25b: the result (measured)
+
+In plain words: through the box the copy now took 76.4 s for 819 files, about 0.09 s a file,
+against 0.463 s a file in step 10, so about five times faster per file. The same files on the
+host took 11.5 s, so the box is still about 6.6 times slower than the host. The four calls into
+the box were most of the time: the take and the look at all files took about 32 s and 37 s.
+
+- Run on 2026-12-12 (08:29:51 to 08:31:23 UTC), once, as 3.5 says, at commit 24a4e3f3 (the code
+  of f84bce7d; 24a4e3f3 adds only 3.5). Docker engine 29.9.3, Node 24.22.1. The run did not stop
+  early and was not run a second time.
+- The sample folder held 915 entries: 821 files, 94 folders, no links. Each copy, by its manifest:
+  912 entries, 819 files, 19,859,479 bytes, none left out. (3.5 counted 19.9 MB before it was
+  written; the sample is a little larger by 3.5's own lines, which it holds.)
+
+| | Through the box | On the host |
+|---|---|---|
+| Copy of 819 files, 19,859,479 bytes | 76.4 s | 11.5 s |
+| Per file | 0.0933 s | 0.0140 s |
+| Per megabyte (1,000,000 bytes) | 3.849 s | 0.578 s |
+| Container start, not in the copy's time | 0.6 s | none |
+| Container removal, confirmed | 0.3 s | none |
+
+- Against step 10, seconds per file only: through the box 0.463 s then and 0.0933 s now; on the
+  host 0.013 s then and 0.0140 s now. Step 10 recorded no byte total and its sample was not the
+  same files (808 files then), so this compares per file and nothing more.
+- Calls into the box while the copy ran, by kind (count, time): the walk 1 (5.6 s); single looks
+  1 (0.2 s, the letter-case look); the take 1 (31.8 s); the look at all files 1 (37.3 s);
+  single-file takes 0. In total 4 calls, 74.9 s of the 76.4 s. Files taken again: none.
+- Peak memory of the host's Node process only (not Docker's client programs, not the box): 84 MB
+  after the copy through the box, 86 MB over the whole run.
+- The two manifests hold the same entries, kinds and hashes, link destinations compared too (the
+  sample had no links, so there were none to compare).
+- Clean-up: the container was removed and the query for containers with the run's label listed
+  none; the run's own folder, the sample and both data folders were each checked gone.
+
+The checks from 3.5:
+
+1. The script ended with exit code 0.
+2. Its output says: "the two manifests hold the same entries, hashes and link destinations:
+   true".
+3. The query for containers with the run's label succeeded and listed none, in the script's
+   output ("containers with this run's label left: none") and by hand afterwards (exit 0, no
+   ids). `docker ps -a --filter label=tachikoma.test` listed no containers.
+4. The run's own folder does not exist, and so neither do the sample and the two data folders
+   in it (checked by the script and by hand).
+5. `git status --short` showed only the user's own untracked files (the checks file had no
+   change since 3.5's commit).
+6. The count's self-check passed: over the sample it counted 819 files and 19,859,479 bytes,
+   equal to the host manifest's.
+7. 3.5 was committed (24a4e3f3) before the run started and is unchanged; the script that ran has
+   the SHA-256 3.5 gives; this part holds every figure 3.5 lists; this file is CRLF and ASCII
+   with no line over 100 characters.
+
+The full project: an ESTIMATE, not measured.
+
+- Counted on the host during the run, read-only, by the copy's rules: 15,766 files, 199,233,282
+  bytes (about 199 MB).
+- Through the box: by files, 0.0933 s x 15,766 = about 1,471 s (about 25 minutes); by bytes,
+  3.849 s per MB x 199.2 MB = about 767 s (about 13 minutes).
+- On the host: by files about 221 s; by bytes about 115 s.
+- A full run would write about 797 MB of file data (four times the bytes: two copies, each
+  holding the project twice). The free space on the scratch disk, read by the script during the
+  run: 282,812 MB.
+- A project with large folders may do worse than either estimate: the take and the look list
+  each folder on the way to every file, so that work grows faster than the number of files in a
+  folder, and `node_modules` holds large folders that the sample does not. Not measured either:
+  the walk's one reply for about 16,500 entries, held whole in memory.
