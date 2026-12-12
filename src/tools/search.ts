@@ -102,8 +102,10 @@ async function* walk(
 // The search tools' start, checked as read_file checks a path: refused in the data folder, and outside the project
 // only once the user allows it. The Workspace's find and search take it after this (release 7 plan, Task 14).
 async function allowed(start: string, ctx: ToolContext, verb: string): Promise<void> {
-  const { outside, shown } = await ctx.workspace.resolve(start);
-  await ctx.gate.require({ kind: "read", outside, summary: `${verb} ${shown}` }, ctx.signal);
+  const { outside, shown, readOnly } = await ctx.workspace.resolve(start);
+  // A kept copy's folder, a place for reading only, with no question, as read_file reads it (release 12b plan, step 20's
+  // review, F1).
+  await ctx.gate.require({ kind: "read", outside: outside && !readOnly, summary: `${verb} ${shown}` }, ctx.signal);
 }
 
 // The files under `abs`, a folder or one file, once checked, with the project's .gitignore rules from the root down

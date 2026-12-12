@@ -102,8 +102,12 @@ describe("writerText: what the model reads (W62 to W72, W75)", () => {
       { path: "src/c", mark: "notFile" },
       { path: "node_modules/x.js", mark: "otherName" },
     ];
-    expect(T.conflictOff("t2", conflicts, "/data/writers/s1/t2/work", "/data/writers/s1/t2/conflicts")).toBe(
+    expect(T.conflictOff("t2", conflicts, "/data/writers/s1/t2/work", "/data/writers/s1/t2/conflicts", true)).toBe(
       "Nothing was merged from t2: these files were also changed in the folder since its copy was taken and could not be merged: src/a.ts, img.png (binary), src/b.ts (deleted on one side), src/c (not an ordinary file there), node_modules/x.js (has another name there). Its versions are kept in /data/writers/s1/t2/work, and each text conflict's markers in /data/writers/s1/t2/conflicts; you can read both, not write them. The copy is kept for the user's tachi review.",
+    );
+    // Step 20's review (F4): when keeping the copy failed.
+    expect(T.conflictOff("t2", [{ path: "src/a.ts" }], "/w", "/c", false)).toBe(
+      "Nothing was merged from t2: these files were also changed in the folder since its copy was taken and could not be merged: src/a.ts. Its versions are kept in /w, and each text conflict's markers in /c; you can read both, not write them. The copy could not be kept for the user's tachi review.",
     );
   });
 
@@ -351,7 +355,8 @@ describe("writerText: no raw escape character", () => {
     const words = [
       T.DELEGATE_DESCRIPTION,
       T.writerPrompt("/w", ["read_file", "delegate"]),
-      T.conflictOff("t2", [{ path: "a" }], "/w", "/c"),
+      T.conflictOff("t2", [{ path: "a" }], "/w", "/c", true),
+      T.conflictOff("t2", [{ path: "a" }], "/w", "/c", false),
       T.conflictOn("t2", [{ path: "a" }], [{ path: "a", markers: "<<<<<<< x\n>>>>>>> y" }]),
       T.nothingMerged("t2", T.NOT_MERGED.stopped, true),
       T.mergeNotUndone("t2", "/f", [{ path: "a", backup: "/b" }, { path: "c" }]),

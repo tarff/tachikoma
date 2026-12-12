@@ -466,7 +466,10 @@ export class Tasks {
   }
 
   // Null when it was stopped, by the user or the lead's turn; a hook's stop has its own result, with `hook` its stopReason.
-  async #work(
+  // Not async, so the caller awaits #session's (or #writer's) own promise: an async #work returning it would resolve its
+  // own promise with another, which takes more steps, and put a failure's note to the lead past the tool result of the
+  // call that started it (step 20's review, F3). A throw here reaches the caller's catch as a rejection would.
+  #work(
     t: SubagentTask,
     provider: Provider,
     fallback: Provider | undefined,
@@ -480,7 +483,7 @@ export class Tasks {
       this.opts.budget?.admit("subagent");
     } catch (err) {
       this.#release();
-      if (err instanceof BudgetRefusal) return { state: "failed", text: subagentNotStarted(t.id, err.reason) };
+      if (err instanceof BudgetRefusal) return Promise.resolve({ state: "failed", text: subagentNotStarted(t.id, err.reason) });
       throw err;
     }
     if (t.writes) return this.#writer(t, provider, fallback, signal, own, takenAway);

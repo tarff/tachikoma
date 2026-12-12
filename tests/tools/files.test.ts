@@ -15,6 +15,7 @@ import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import type { Changing, ToolContext } from "../../src/tools/tool.js";
 import { editFileTool, programEnvironment, readFileTool, inData, inSettings, type Place, resolveIn, sameIgnoringCase, writeFileTool } from "../../src/tools/files.js";
+import { searchFilesTool } from "../../src/tools/search.js";
 import { fakeWorkspace, shortName, tempContext, tempDir } from "../helpers.js";
 
 const onShare = (abs: string) =>
@@ -288,7 +289,8 @@ describe("a place in the data folder", () => {
   });
 
   // The user's choice, "Refuse first": W65 comes before the gate, so a kept copy outside the project, whose write would
-  // be asked or judged, is refused with nobody asked and no judge called; its read is asked or judged as any outside one.
+  // be asked or judged, is refused with nobody asked and no judge called; its read and search are never asked nor judged,
+  // as a place of the lead's, though it stays outside the project for the `paths` skills (step 20's review, F1).
   it.each(["ask", "project", "auto"] as const)("refuses a write or an edit into a place for reading only before the gate in %s mode", async (mode) => {
     const { work } = await world();
     const project = tempDir("tachi-");
@@ -298,14 +300,23 @@ describe("a place in the data folder", () => {
       root: project,
       judge: async (action) => (judged.push(action.summary), { allow: true }),
     });
-    const ctx = { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project, [{ path: work, write: false }]), gate };
+    const touched: boolean[] = [];
+    const ctx = {
+      root: project,
+      executor: new LocalExecutor(),
+      workspace: new LocalWorkspace(project, [{ path: work, write: false }]),
+      gate,
+      touched: (_abs: string, outside: boolean) => void touched.push(outside),
+    };
     const file = path.join(work, "a.txt");
     expect(await readFileTool.run({ path: file }, ctx)).toBe("     1\twork");
-    expect([...asked, ...judged]).toEqual([`read ${file}`]);
+    expect(touched).toEqual([true]);
+    expect(await searchFilesTool.run({ pattern: "work", path: work }, ctx)).toContain("a.txt:1: work");
+    expect([...asked, ...judged]).toEqual([]);
     await expect(writeFileTool.run({ path: file, content: "x" }, ctx)).rejects.toThrow(inKeptCopy(file));
     await expect(writeFileTool.run({ path: path.join(work, "new.txt"), content: "x" }, ctx)).rejects.toThrow(inKeptCopy(path.join(work, "new.txt")));
     await expect(editFileTool.run({ path: file, old_text: "work", new_text: "x" }, ctx)).rejects.toThrow(inKeptCopy(file));
-    expect([...asked, ...judged]).toEqual([`read ${file}`]);
+    expect([...asked, ...judged]).toEqual([]);
     expect(await readFile(file, "utf8")).toBe("work");
     expect(existsSync(path.join(work, "new.txt"))).toBe(false);
   });

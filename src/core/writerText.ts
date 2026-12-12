@@ -105,11 +105,13 @@ const conflicting = (id: string, list: Conflict[]) =>
   `Nothing was merged from ${id}: these files were also changed in the folder since its copy was taken and could not be merged: ` +
   `${paths(list.map((c) => `${c.path}${c.mark ? MARKS[c.mark] : ""}`))}.`;
 const KEPT = "The copy is kept for the user's tachi review.";
+const NOT_KEPT = "The copy could not be kept for the user's tachi review.";
 
-// W69: a conflict with the sandbox off, naming the copy's work and conflicts folders, which the lead may read.
-export const conflictOff = (id: string, list: Conflict[], work: string, conflicts: string) =>
+// W69: a conflict with the sandbox off, naming the copy's work and conflicts folders, which the lead may read. `kept`
+// false, keeping the copy failed, its folders still there under its holding name (step 20's review, F4).
+export const conflictOff = (id: string, list: Conflict[], work: string, conflicts: string, kept: boolean) =>
   `${conflicting(id, list)} Its versions are kept in ${work}, and each text conflict's markers in ${conflicts}; you can ` +
-  `read both, not write them. ${KEPT}`;
+  `read both, not write them. ${kept ? KEPT : NOT_KEPT}`;
 
 // W70: a conflict with the sandbox on, each text conflict's markers numbered as read_file numbers a file's lines
 // (src/tools/files.ts, `row`), all within the tool output limit with the last line kept: the text before it is cut as

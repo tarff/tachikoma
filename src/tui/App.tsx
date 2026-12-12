@@ -366,8 +366,9 @@ export function App(props: AppProps) {
         // A server's page request it withdraws goes the same way, saying nothing here: the forms code says so.
         const withdraw = () => q.answer(false, "");
         // A subagent's plain question, only an MCP server's visit request (release 8c plan, Task 12's re-check), names the
-        // subagent itself, its id first, so it is not named again here; its owner still stops and cancels it.
-        const named = owner && !plain;
+        // subagent itself, its id first, so it is not named again here; its owner still stops and cancels it. A merge's
+        // question (`changes`, W73 and W74) names its subagent too (step 20's review, F2).
+        const named = owner && !plain && !changes;
         const who = named ? `${visible(owner.name)} to ` : "";
         const q: Question = {
           text: `${who}${text}`,

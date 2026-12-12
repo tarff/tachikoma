@@ -164,7 +164,7 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
       });
       if (decided.kind === "conflict") {
         const list = decided.conflicts.map((c) => ({ path: c.path, ...(c.mark ? { mark: c.mark } : {}) }));
-        return { text: after(conflictOff(id, list, copy.work, path.join(copy.folder, "conflicts"))), keep: true };
+        return { text: (kept: boolean) => after(conflictOff(id, list, copy.work, path.join(copy.folder, "conflicts"), kept)), keep: true };
       }
       if (decided.kind === "none") return await notAt(decided.why);
       // Every changed file left out: nothing written, the copy kept and the lead told so after W67 (answer 53).

@@ -1438,15 +1438,15 @@ describe("App", () => {
       const asking = ask(MERGE, "changed a.txt", m.owner, undefined, [], W74_NOTE, undefined, undefined, undefined, m.changes);
       let answered: boolean | undefined;
       void asking.then((ok) => (answered = ok));
-      await untilOnScreen(app, `Allow t1 (edit) to ${MERGE}?`, full);
+      await untilOnScreen(app, `Allow ${MERGE}?`, full);
       const frame = app.lastFrame()!;
       expect(frame).toContain(`\u001b[90m${W74_NOTE}`);
       expect(frame).toContain("\u001b[90mv shows the changes");
       expect(frame.indexOf(W74_NOTE)).toBeLessThan(frame.indexOf("v shows the changes"));
-      expect(frame.indexOf("v shows the changes")).toBeLessThan(frame.indexOf("\u001b[33mAllow t1 (edit)"));
+      expect(frame.indexOf("v shows the changes")).toBeLessThan(frame.indexOf(`\u001b[33mAllow ${MERGE}`));
       await press(app, "v");
       await until(app, "Review the copy's changes: 1 file. Enter diff · q Esc back");
-      expect(app.lastFrame()).not.toContain("Allow t1 (edit)");
+      expect(app.lastFrame()).not.toContain(`Allow ${MERGE}`);
       // Nothing applies, keeps, skips or discards from here, and no key answers the question.
       await press(app, "a", " ", "l", "d", "y", "n");
       expect(app.lastFrame()).toContain("Review the copy's changes: 1 file.");
@@ -1457,7 +1457,7 @@ describe("App", () => {
       await press(app, "q");
       await until(app, "Review the copy's changes: 1 file.");
       await press(app, "q");
-      await untilOnScreen(app, `Allow t1 (edit) to ${MERGE}?`, full);
+      await untilOnScreen(app, `Allow ${MERGE}?`, full);
       expect(app.lastFrame()).toContain("v shows the changes");
       expect(answered).toBeUndefined();
       await press(app, "y");
@@ -1489,11 +1489,27 @@ describe("App", () => {
       expect(await plain).toBe(false);
       const unbound = await mount([], { full: true, bindings: new Bindings(tableOf({ ...DEFAULTS, Confirmation: { ...DEFAULTS.Confirmation, v: null } })) });
       const none = unbound.ask(MERGE, "changed a.txt", m.owner, undefined, [], undefined, undefined, undefined, undefined, m.changes);
-      await until(unbound.app, "Allow t1 (edit)");
+      await until(unbound.app, `Allow ${MERGE}`);
       expect(unbound.app.lastFrame()).not.toContain("shows the changes");
       await press(unbound.app, "y");
       expect(await none).toBe(true);
     });
+  });
+
+  // Step 20's review (F2): a merge question's words name its subagent already, so the App does not name it again.
+  it.each([
+    ["W73", undefined],
+    ["W74", W74_NOTE],
+  ])("names the subagent once in a merge question (%s)", async (_w, note) => {
+    const m = merging();
+    const { app, ask } = await mount([], { full: true });
+    const asking = ask(MERGE, "changed a.txt", m.owner, undefined, [], note, undefined, undefined, undefined, m.changes);
+    await until(app, "v shows the changes");
+    const frame = app.lastFrame()!;
+    expect(frame).toContain(`Allow ${MERGE}?`);
+    expect(frame.split("\n").find((l) => l.includes("Allow "))!.split("t1 (edit)")).toHaveLength(2);
+    await press(app, "n");
+    expect(await asking).toBe(false);
   });
 
   it("closes the changes screen when its question is cancelled meanwhile", async () => {

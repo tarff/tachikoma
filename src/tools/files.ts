@@ -343,8 +343,10 @@ export const readFileTool = defineTool(
   `Read a text file. Paths are relative to the project root. Shows up to ${READ_LINES} lines, each after its line number and a tab; offset (the first line, from 1) and limit read other parts. The numbers are not part of the file.`,
   z.object({ path: z.string(), offset: z.number().int().min(1).optional(), limit: z.number().int().min(1).optional() }),
   async ({ path: p, offset = 1, limit = READ_LINES }, ctx) => {
-    const { abs, outside, shown } = await ctx.workspace.resolve(p);
-    await ctx.gate.require({ kind: "read", outside, summary: `read ${shown}` }, ctx.signal);
+    const { abs, outside, shown, readOnly } = await ctx.workspace.resolve(p);
+    // A place for reading only, a session's kept copy, is read with no question in any mode, as a place of the lead's; it
+    // stays outside the project for all else, the `paths` skills included (release 12b plan, step 20's review, F1).
+    await ctx.gate.require({ kind: "read", outside: outside && !readOnly, summary: `read ${shown}` }, ctx.signal);
     const text = await ctx.workspace.readText(abs);
     ctx.touched?.(abs, outside); // for the `paths` skills (release 10 plan, step 14)
     if (!text) return `(${p} is empty)`;

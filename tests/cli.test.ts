@@ -1503,9 +1503,9 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
   // the lead may read and never write, as one kept during the launch is (writers.test.ts). The stand-in answers with a
   // read_file of the kept copy's work/ file, then a write_file to it, then "done". The data folder is inside the project
   // here, as -p refuses any read outside it, a kept copy's too, before a place is looked at.
+  // The data folder outside the project, so the read is one -p would refuse outside the project (step 20's review, F1).
   it("with -p and -r, lets the lead read a writer copy the resumed session kept earlier, and never write it", async () => {
-    const { proj } = place();
-    const data = path.join(proj, "data");
+    const { proj, data } = place();
     write(sessionsDir(proj, data), "kept", [start("kept"), message("user", "first"), message("assistant", "one")]);
     const copy = path.join(data, "writers", "kept", "t1");
     mkdirSync(path.join(copy, "work"), { recursive: true });

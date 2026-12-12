@@ -1127,7 +1127,7 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
     await asked(worker, 2);
     worker.answer("done");
     const conflicts = path.join(w.copyOf(), "conflicts");
-    expect(await t.done).toEqual({ state: "done", text: `done\n\n${conflictOff("t1", [{ path: "a.txt" }], work, conflicts)}` });
+    expect(await t.done).toEqual({ state: "done", text: `done\n\n${conflictOff("t1", [{ path: "a.txt" }], work, conflicts, true)}` });
     expect(file(w.project, "a.txt")).toBe("one\nthe project's\nthree\nfour\nfive\n");
     expect(w.refreshed()).toBe(0);
     expect((await keptCopies("s1", w.data)).map((k) => k.record.id)).toEqual(["t1"]);
@@ -1135,6 +1135,59 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
     expect(await w.read(path.join(conflicts, "a.txt"))).toContain("<<<<<<< your folder");
     for (const p of [path.join(work, "a.txt"), path.join(conflicts, "a.txt")]) await expect(w.leadWrite(p, "x")).rejects.toThrow(inKeptCopy(p));
     expect(file(work, "a.txt")).toContain("the writer's");
+  });
+
+  // Step 20's review (F1): a kept copy's folders are read with no question in ask mode and under -p, as places of the
+  // lead's (step 6), and a write there is still refused (W65) before the gate; the rest of the data folder stays refused.
+  it.each([
+    ["ask mode", { mode: "ask" as Mode }],
+    ["-p", { headless: true }],
+  ])("lets the lead read a kept copy's folders with no question in %s, never write them, and nothing else in the data folder", async (_name, o) => {
+    const worker = new Held();
+    const w = await merging({ worker, ...o });
+    const t = w.write();
+    await asked(worker, 1);
+    writeFileSync(path.join(w.project, "a.txt"), "one\nthe project's\nthree\nfour\nfive\n");
+    worker.answer(callTool("c1", "edit_file", { path: "a.txt", old_text: "two", new_text: "the writer's" }));
+    await asked(worker, 2);
+    worker.answer("done");
+    const work = path.join(w.copyOf(), "work");
+    const conflicts = path.join(w.copyOf(), "conflicts");
+    expect(await t.done).toEqual({ state: "done", text: `done\n\n${conflictOff("t1", [{ path: "a.txt" }], work, conflicts, true)}` });
+    expect(await w.read(path.join(work, "a.txt"))).toContain("the writer's");
+    expect(await w.read(path.join(conflicts, "a.txt"))).toContain("<<<<<<< your folder");
+    for (const p of [path.join(work, "a.txt"), path.join(conflicts, "a.txt"), path.join(work, "b.txt")]) await expect(w.leadWrite(p, "x")).rejects.toThrow(inKeptCopy(p));
+    expect(w.asked).toEqual([]);
+    for (const p of [path.join(w.copyOf(), "record.json"), path.join(w.copyOf(), "manifest.json")]) await expect(w.read(p)).rejects.toThrow(DATA_WORDS);
+    expect(w.asked).toEqual([]);
+  });
+
+  // Step 20's review (F4): a conflicted copy whose keep fails is not said to be kept, and the folders W69 names, there
+  // under the copy's holding name, are still the lead's to read.
+  it("says W69 with the copy not kept when keeping it fails, the folders it names still readable", async () => {
+    const worker = new Held();
+    const w = await merging({
+      worker,
+      wrap: (merge) => async (copy, answer, writer) => {
+        const r = await merge(copy, answer, writer);
+        rmSync(path.join(copy.folder, "manifest.pending.json"));
+        return r;
+      },
+    });
+    const t = w.write();
+    await asked(worker, 1);
+    writeFileSync(path.join(w.project, "a.txt"), "one\nthe project's\nthree\nfour\nfive\n");
+    worker.answer(callTool("c1", "edit_file", { path: "a.txt", old_text: "two", new_text: "the writer's" }));
+    await asked(worker, 2);
+    worker.answer("done");
+    const work = path.join(w.copyOf(), "work");
+    const conflicts = path.join(w.copyOf(), "conflicts");
+    const text = (await t.done).text;
+    expect(text).toBe(`done\n\n${conflictOff("t1", [{ path: "a.txt" }], work, conflicts, false)}`);
+    expect(text.endsWith(" The copy could not be kept for the user's tachi review.")).toBe(true);
+    expect(await keptCopies("s1", w.data)).toEqual([]);
+    expect(await w.read(path.join(work, "a.txt"))).toContain("the writer's");
+    expect(await w.read(path.join(conflicts, "a.txt"))).toContain("<<<<<<< your folder");
   });
 
   it("keeps a writer's copy from the lead while its merge question is open", async () => {
