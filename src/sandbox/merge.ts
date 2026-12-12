@@ -96,12 +96,16 @@ type Now = { fp: Fingerprint; file?: string } | { mark: NonNullable<Conflict["ma
 // (Review.tsx). A target path that is not an ordinary file or is reached through a link, and a target file with more
 // than one name, are conflicts (A21), found by the reads the writers refuse them by: placeOf on the host, the box's look.
 // A host folder is read on the host; a folder under a box only through its workspace, a file copied out into the
-// writer's own folder. `protectedOf` gives a path's protected part; `env` and `git` are as apply takes them.
+// writer's own folder. `protectedOf` gives a path's protected part; `env` and `git` are as apply takes them. `signal`:
+// the merge's stop (release 12b plan, step 21's review), looked at before each look at the target, each copy and each
+// write under conflicts/, so a check stopped there throws with nothing more written into a copy that may be kept by
+// then, its scratch removed as ever, and what an earlier check kept there left as it was.
 export async function checkMerge(
   copy: { folder: string; manifest: Manifest },
   target: Target,
-  opts: Pick<ApplyOptions, "env" | "git"> & { protectedOf: (rel: string) => string | undefined },
+  opts: Pick<ApplyOptions, "env" | "git"> & { protectedOf: (rel: string) => string | undefined; signal?: AbortSignal },
 ): Promise<MergePlan> {
+  const stopped = () => opts.signal?.throwIfAborted();
   const { folder, manifest } = copy;
   const work = path.join(folder, "work");
   const base = path.join(folder, "base");
@@ -147,6 +151,7 @@ export async function checkMerge(
       write.push(await plan(c, NONE, undefined, undefined, pair));
       continue;
     }
+    stopped();
     const now = await reads.look(c.path);
     if ("why" in now) {
       leftOut.push({ path: c.path, why: now.why });
@@ -168,24 +173,30 @@ export async function checkMerge(
     else if (c.binary) conflicts.push({ path: c.path, mark: "binary" });
     else if (!run) conflicts.push({ path: c.path });
     else {
+      stopped();
       await mkdir(kept, { recursive: true, mode: 0o700 });
       const scratch = await mkdtemp(path.join(kept, ".merge-"));
       const [yours, snap, theirs] = MERGE_FILES.map((name) => path.join(scratch, name)) as [string, string, string];
       try {
+        stopped();
         const got = await reads.take(c.path, now, yours);
         if ("mark" in got) {
           conflicts.push({ path: c.path, mark: got.mark });
           continue;
         }
+        stopped();
         if (c.kind === "changed") await copyPlain(at(base, c.path), snap);
         else await (await open(snap, "wx")).close();
+        stopped();
         await copyPlain(at(work, c.path), theirs);
+        stopped();
         const ran = await threeWay(run, scratch, got.fp.sha256, MARKER_LABELS);
         if (typeof ran === "object") {
           conflicts.push({ path: c.path });
           continue;
         }
         // Kept at the file's own path, in place of what an earlier check of the copy kept there.
+        stopped();
         const keep = at(kept, c.path);
         await mkdir(path.dirname(keep), { recursive: true });
         await rename(yours, keep);
@@ -200,6 +211,7 @@ export async function checkMerge(
     }
   }
 
+  stopped();
   await clearStale(kept, fresh);
   const byPath = (a: { path: string }, b: { path: string }) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   const stamp = JSON.stringify(write.map((f) => ({ path: f.path, how: f.how, expected: f.expected, sha256: f.source?.sha256, exec: f.source?.exec, part: f.part, pair: f.pair })));

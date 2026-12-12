@@ -142,9 +142,10 @@ export interface MergeInto {
 // failed check gives W71, the copy kept while it holds changes. Nothing thrown: any failure is W71's `it failed`.
 // Step 21 (the design, "When a merge can no longer be stopped"; A22): the writer's stop (`w.signal`) stops the merge's
 // own owner, so while it decides, waits for the lock or checks, the merge is cancelled with nothing written (W71's
-// `the merge was cancelled before anything was written`) and the copy kept; a check under way is not waited for, as
-// the check takes no stop of its own (merge.ts): it only reads the target, and writes only in the writer's own
-// conflicts/. Once writing has begun nothing cancels it: it finishes, or undoes itself.
+// `the merge was cancelled before anything was written`) and the copy kept; a check under way is handed the stop and
+// waited for to its next look, copy or write (merge.ts, checkMerge), so it writes nothing more into the writer's
+// conflicts/ and its scratch is gone before the copy is kept (step 21's review). Once writing has begun nothing
+// cancels it: it finishes, or undoes itself.
 export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: MergeInto): Promise<{ text: string | ((kept: boolean) => string); keep: boolean }> {
   const { id, description } = w;
   const after = (line: string) => `${answer}\n\n${line}`;
@@ -163,7 +164,7 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
       const { hooks, files } = m.gate.protection;
       return protectedPart(root, path.join(root, ...rel.split("/")), hooks, files, process.platform, copy.manifest.ignoresCase);
     };
-    const check = () => stoppable(checkMerge(copy, target, { protectedOf }), stop.signal);
+    const check = () => checkMerge(copy, target, { protectedOf, signal: stop.signal });
     const session = path.basename(path.dirname(copy.folder));
     const shown: MergeChanges = { session, folder: copy.folder, manifest: copy.manifest, protection: m.gate.protection };
     let plan = await check();
@@ -226,26 +227,6 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
   } finally {
     w.signal?.removeEventListener("abort", cancel);
   }
-}
-
-// Release 12b plan, step 21: `work`'s result, or the stop's as soon as `signal` is aborted, `work` then let run out with
-// its end taken here, so none goes unhandled.
-function stoppable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const stopped = () => reject(signal.reason);
-    if (signal.aborted) stopped();
-    else signal.addEventListener("abort", stopped, { once: true });
-    work.then(
-      (value) => {
-        signal.removeEventListener("abort", stopped);
-        resolve(value);
-      },
-      (err: unknown) => {
-        signal.removeEventListener("abort", stopped);
-        reject(err);
-      },
-    );
-  });
 }
 
 // The merge's decisions (release 12b plan, step 19; design, section 2, "Merging back", step 1's table), from a checked

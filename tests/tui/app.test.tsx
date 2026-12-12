@@ -21463,6 +21463,12 @@ describe("stopping a writer and its merge in the window", () => {
     expect(existsSync(path.join(m.ctx.root, ...m.rel.split("/")))).toBe(false);
     expect((await keptCopies("s1", m.data!)).map((k) => k.record.id)).toEqual(["t1"]);
   };
+  // The held check is waited for: `ended` stays false until it is let on, the stop then ending it (step 21's review).
+  const checkWaitedFor = async (m: Awaited<ReturnType<typeof heldAt>>, ended: () => boolean) => {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(ended()).toBe(false);
+    await m.go();
+  };
   const written = (m: Awaited<ReturnType<typeof heldAt>>) => {
     expect(readFileSync(path.join(m.ctx.root, "new.txt"), "utf8")).toBe("hi\n");
     expect(existsSync(path.join(m.data!, "writers", "s1", "t1"))).toBe(false);
@@ -21480,9 +21486,11 @@ describe("stopping a writer and its merge in the window", () => {
       written(m);
       return;
     }
-    // Cancelled at once, the judge's answer, the lock or the held check still to come.
+    // A check under way is waited for to its next look, which the stop ends, so it writes nothing more into the copy
+    // (step 21's review); otherwise cancelled at once, the judge's answer or the lock still to come.
+    if (state === "checking") await checkWaitedFor(m, () => writer(m.tasks).state !== "running");
     expect(await writer(m.tasks).done).toEqual({ state: "done", text: CANCELLED });
-    await m.go();
+    if (state !== "checking") await m.go();
     await nothingWritten(m);
   });
 
@@ -21503,12 +21511,44 @@ describe("stopping a writer and its merge in the window", () => {
       written(m);
       return;
     }
+    if (state === "checking") await checkWaitedFor(m, () => m.closed.mock.calls.length > 0); // as Esc's, above
     await waitFor(() => m.closed.mock.calls.length === 1);
     expect(m.atClose.state).toBe("done"); // cancelled, and its copy kept, before the window left
     expect(await writer(m.tasks).done).toEqual({ state: "done", text: CANCELLED });
     expect(m.app.lastFrame()).not.toContain(finishingMerge("t1"));
-    await m.go();
+    if (state !== "checking") await m.go();
     await nothingWritten(m);
+  });
+
+  // Release 12b plan, step 21's review (answers.md, answer 60): a second close, Ctrl-C, the one key read while the window
+  // is leaving, quits without waiting for a merge being written, as -p's second Ctrl-C does; the write cut off so is
+  // found and undone at the next launch, as a crash's is (recoverMerge). Here the stand-in's write goes on, and ends.
+  it("closes the window on a second close while a background writer's merge is written, not waiting for it", async () => {
+    const m = await heldAt("writing", true);
+    await until(m.app, "lead done");
+    await type(m.app, "/exit");
+    await until(m.app, finishingMerge("t1"));
+    await press(m.app, "\u0003");
+    await waitFor(() => m.closed.mock.calls.length === 1);
+    expect(m.atClose.state).toBe("running");
+    await m.go();
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: MERGED });
+  });
+
+  // Release 12b plan, step 21's review: the window torn down without its close (an Ink unmount) leaves its session
+  // only once every writer still ending has ended, so another window cannot take that session up while a merge is
+  // still being written into the project; the teardown itself returns at once.
+  it("leaves its session on teardown only once a writer writing its merge has ended", async () => {
+    const release = vi.spyOn(WindowSessions.prototype, "release");
+    onTestFinished(() => void release.mockRestore());
+    const m = await heldAt("writing", true);
+    await until(m.app, "lead done");
+    m.app.unmount();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(release).not.toHaveBeenCalled();
+    await m.go();
+    await waitFor(() => release.mock.calls.length === 1);
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: MERGED });
   });
 
   it("answers no to the open merge question on Esc, the lead's turn going on, nothing written and the copy kept", async () => {
@@ -21549,13 +21589,13 @@ describe("stopping a writer and its merge in the window", () => {
   // A hard stop (the time limit run out) leaves a background writer's merge question open, as a spending stop cancels no
   // merge; the budget's stop of the tasks waits for that writer. Closing the window then, Ctrl-D twice at the question,
   // cancels the merge's decisions first, so the window closes, nothing written and the copy kept; tearing the window down
-  // another way closes the tasks the same way.
-  async function questionAtHardStop() {
+  // another way closes the tasks the same way. With `background` false the writer is the lead's turn's own.
+  async function questionAtHardStop(background = true) {
     let at = 0;
     let fire = () => {};
     const budget = new Budget({ limits: { time: 60_000 }, counts: "wall", start: 0, now: () => at, setTimer: (fn) => (fire = fn), clearTimer: () => {} });
     const closed = vi.fn(async () => {});
-    const lead = new FakeProvider("a", [delegating(true), reply("lead done"), reply("more")]);
+    const lead = new FakeProvider("a", [delegating(background), reply("lead done"), reply("more")]);
     const m = await mount([], { lead, worker: writing("new.txt"), writes: true, mode: "ask", budget, closeMemory: closed });
     await type(m.app, "go");
     await until(m.app, `Allow ${QUESTION}?`);
@@ -21566,6 +21606,15 @@ describe("stopping a writer and its merge in the window", () => {
     expect(m.app.lastFrame()).toContain(`Allow ${QUESTION}?`);
     return { ...m, closed };
   }
+
+  // Step 21's review: the turn the hard stop ends is the one that waits for the writer, and still its merge is not
+  // cancelled (A22): its question stays open and, answered yes, the merge is written.
+  it("leaves a foreground writer's merge question open through a hard stop, the merge written after yes", async () => {
+    const m = await questionAtHardStop(false);
+    await press(m.app, "y");
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: MERGED });
+    expect(readFileSync(path.join(m.ctx.root, "new.txt"), "utf8")).toBe("hi\n");
+  });
 
   it("closes the window during a spending stop with a merge question open, nothing written and the copy kept", async () => {
     const m = await questionAtHardStop();

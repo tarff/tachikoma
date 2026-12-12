@@ -90,7 +90,8 @@ export const keyRouting = (ui: UI, fns: Fns) => {
   // hides the others. In copy mode's review the review reads every key itself (Review.tsx; release 7 plan, Task 21).
   // While leaving, Ctrl-C, reserved, does one thing: it cuts the wait for search's refresh, if there is one (queue.ts,
   // refreshed; release 11 plan, step 17), or, earlier, the close's wait for the budget's stop of the tasks, as a second
-  // close (queue.ts, leave; release 12a plan, step 20's review).
+  // close (queue.ts, leave; release 12a plan, step 20's review), or its wait for writers still ending, a merge being
+  // written among them, the same way (queue.ts, closeAll; release 12b plan, step 21's review).
   const onInput = (ch: string, key: Key) => {
     const h = ui.happening(() => fns.menuFor(ui.editor.current) !== null);
     if (h.phase.kind === "review" && key.ctrl && ch === "c") {

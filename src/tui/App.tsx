@@ -731,7 +731,14 @@ export function App(props: AppProps) {
         void stopping.catch(() => {}).then(() => ui.tasks.close());
       } else ui.tasks.close();
       ui.abort.current?.abort();
-      ui.saved.release(); // the window leaves its session (release 8a plan, choice 8)
+      // The window leaves its session (release 8a plan, choice 8), at once when no writer is still ending, as when the
+      // close has waited for them (queue.ts, closeAll); otherwise once each has (Tasks, finishing), so another window
+      // cannot take the session up while a merge is still being written into the project (release 12b plan, step 21's
+      // review). The teardown itself never waits: a write that never ends holds only the session, as long as this
+      // process lives.
+      const ending = ui.tasks.all.some((t) => t.kind === "subagent" && t.writes && (t.state === "running" || t.state === "waiting"));
+      if (!ending) ui.saved.release();
+      else void ui.tasks.finishing().finally(() => ui.saved.release());
     };
   }, []);
 

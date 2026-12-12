@@ -371,14 +371,12 @@ export class Tasks {
   }
 
   // Release 12b plan, step 21: after close(), the window's close and -p's end wait for every writer still ending, so its
-  // copy is kept or removed before the exit; one writing its merge, which no stop cancels, is said first with W77 on the
-  // bus's grey line. The rest end at once, stopped.
+  // copy is kept or removed before the exit; each writing its merge, which no stop cancels, is said first, all of them
+  // before any is waited for (step 21's review), with W77 on the bus's grey line. The rest end at once, stopped.
   async finishing(): Promise<void> {
-    for (const t of this.all) {
-      if (t.kind !== "subagent" || !t.writes || (t.state !== "running" && t.state !== "waiting")) continue;
-      if (t.stage === "writing") this.opts.bus.emit("note", finishingMerge(t.id));
-      await t.done;
-    }
+    const ending = this.all.filter((t) => t.kind === "subagent" && t.writes && (t.state === "running" || t.state === "waiting"));
+    for (const t of ending) if (t.kind === "subagent" && t.stage === "writing") this.opts.bus.emit("note", finishingMerge(t.id));
+    await Promise.all(ending.map((t) => t.done));
   }
 
   // Ctrl+B: the foreground command moves to the background (choice 9). False when none runs.
@@ -498,10 +496,11 @@ export class Tasks {
     if (t.background && r.state === "failed") this.#inbox.push({ id, kind, text: `${name} failed: ${r.text}`, wake: !limit });
     // Waking the lead, as a failure does; after an answer, the answer as a finished one's, then the stop's line (the user's
     // choices, 2026-11-09).
+    // A writer's W71 after either: r.stop.line holds it already (above).
     if (t.background && hook !== undefined) {
       const text = r.stop
         ? `${name} finished:\n${truncate(r.stop.answer)}\n${r.stop.line}`
-        : `${name} was stopped by a hook${hook ? `: ${hook}` : "."}`;
+        : noted(`${name} was stopped by a hook${hook ? `: ${hook}` : "."}`);
       this.#inbox.push({ id, kind, text, wake: true });
     }
     if (t.background && r.state === "stopped" && stopped.by) {
@@ -565,7 +564,7 @@ export class Tasks {
       }
       if ("refused" in copy) return { state: "failed", text: writerNotStarted(t.id, copy.refused) };
       let r: (Result & { hook?: string }) | null;
-      const seen: { own?: Own } = {};
+      const seen: { own?: Own; limited?: boolean } = {};
       try {
         r = await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen);
       } catch (err) {
@@ -580,9 +579,9 @@ export class Tasks {
       };
       const merge = this.#stops.get(t.id)!.merge.signal;
       const writer = { id: t.id, description: t.description, stage, signal: merge, ...(seen.own ? { own: seen.own } : {}) };
-      // Stopped, by any stop, or failed: never merged, W71 said after its words (#run).
+      // Stopped, by any stop or a spending limit's ending (W31), or failed: never merged, W71 said after its words (#run).
       const answer = r?.state === "done" && !signal.aborted ? r.text : undefined;
-      const why = r?.state === "failed" && !signal.aborted ? NOT_MERGED.failed : NOT_MERGED.stopped;
+      const why = r?.state === "failed" && !signal.aborted && !seen.limited ? NOT_MERGED.failed : NOT_MERGED.stopped;
       let text: string;
       try {
         text = await finish(kit, copy, answer, writer, why);
@@ -611,7 +610,7 @@ export class Tasks {
     own: Transcript | undefined,
     takenAway: readonly string[] | undefined,
     copy?: WriterCopy,
-    seen?: { own?: Own },
+    seen?: { own?: Own; limited?: boolean },
   ): Promise<(Result & { hook?: string }) | null> {
     const bus = new Bus();
     let failure: ErrorEvent | undefined;
@@ -705,7 +704,10 @@ export class Tasks {
     if (signal.aborted) return null;
     // Its own request refused, or its turn ended by the budget's stop before stop() reached it: failed with W31 (release
     // 12a plan, step 16).
-    if (ended && "limit" in ended) return { state: "failed", text: subagentStopped(t.id, ended.limit) };
+    if (ended && "limit" in ended) {
+      if (seen) seen.limited = true; // a writer's W71 says it was stopped (#writer; step 21's review)
+      return { state: "failed", text: subagentStopped(t.id, ended.limit) };
+    }
     const last = session.messages.at(-1);
     const text = last?.role === "assistant" ? last.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n") : "";
     // A hook's continue: false in its session, at any of its events, ends it as stopped, never the lead's turn (release 8b

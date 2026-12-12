@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, expect, it, type TestContext, vi } from "vitest";
 import { LEFT_OUT } from "../../src/core/writerText.js";
 import { onPath } from "../../src/exec/env.js";
-import type { StagedStep } from "../../src/sandbox/apply.js";
+import { type GitRun, gitRun, type StagedStep } from "../../src/sandbox/apply.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { NEVER_APPLIED } from "../../src/sandbox/changes.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
@@ -391,6 +391,28 @@ describe.each(["host", "box"] as const)("checking a merge through the %s, with n
     expect(state(w.target)).toEqual(was);
     // Git's own scratch files are gone.
     expect(readdirSync(path.join(w.folder, "conflicts"))).toEqual(["m.txt"]);
+  });
+
+  // Release 12b plan, step 21's review: a check its merge's stop cancels writes nothing more into the writer's
+  // conflicts/, as its copy may be kept by then, and removes its own scratch. Stopped here as git's merge ends.
+  it("writes nothing into conflicts/ when stopped during a three-way merge, its scratch removed", async (t) => {
+    const w = copyWorld({ "m.txt": "one\ntwo\nthree\nfour\nfive\n" });
+    needGit(t, w);
+    w.writer("m.txt", "one\ntwo\nthree\nfour\nFIVE\n");
+    w.user("m.txt", "ONE\ntwo\nthree\nfour\nfive\n");
+    // What an earlier check kept there, which a whole check would clear as stale.
+    mkdirSync(path.join(w.folder, "conflicts"));
+    writeFileSync(w.conflicts("old.txt"), "earlier\n");
+    const was = state(path.join(w.folder, "conflicts"));
+    const stop = new AbortController();
+    const real = gitRun({ env: w.env })!;
+    const git: GitRun = async (args, cwd) => {
+      const ran = await real(args, cwd);
+      stop.abort();
+      return ran;
+    };
+    await expect(check(w, via, { git, signal: stop.signal })).rejects.toThrow();
+    expect(state(path.join(w.folder, "conflicts"))).toEqual(was);
   });
 
   it("leaves a text conflict's markers in conflicts/, the target's bytes and listing as they were", async (t) => {

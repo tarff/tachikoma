@@ -1063,7 +1063,10 @@ export const queue = (ui: UI, fns: Fns) => {
   // A writer's merge (release 12b plan, step 21): a spending stop cancels none, so the budget's stop waits for each; the
   // close cancels every merge still deciding, waiting for its lock or checking before it waits for that stop, so an open
   // merge question cannot hold the window open. Once the tasks are closed, every writer still ending is waited for, one
-  // writing its merge said with W77 (Tasks, finishing), before copy mode's review or the exit.
+  // writing its merge said with W77 (Tasks, finishing), before copy mode's review or the exit. A second close meanwhile,
+  // Ctrl-C, cuts that wait too, through the same cut as the budget's (step 21's review; answers.md, answer 60): the
+  // window leaves as -p's second Ctrl-C does, and a write cut off so is found and undone at the next launch, as a
+  // crash's is (recoverMerge).
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;
@@ -1083,9 +1086,12 @@ export const queue = (ui: UI, fns: Fns) => {
     ui.tasks.close(); // commands too, unrecorded, so a resume reports them (background commands plan, choice 29, the user's)
     ui.rerender((n) => n + 1);
     const c = ui.copy;
-    void ui.tasks
-      .finishing()
-      .then(() => (c ? review(c) : false))
+    const cut = new Promise<void>((resolve) => (ui.budgetWait.current = resolve));
+    void Promise.race([ui.tasks.finishing(), cut])
+      .then(() => {
+        ui.budgetWait.current = null;
+        return c ? review(c) : false;
+      })
       .then(async (applied) => {
         await endSession();
         if (applied) await refreshed();

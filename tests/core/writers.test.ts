@@ -5,13 +5,13 @@ import { z } from "zod";
 import { withLock } from "../../src/auth/lock.js";
 import { privateDir } from "../../src/auth/private.js";
 import { BudgetRefusal } from "../../src/core/budget.js";
-import { judgeNotAsked } from "../../src/core/budgetText.js";
+import { judgeNotAsked, subagentStopped } from "../../src/core/budgetText.js";
 import { type Action, type Ask, type Judge, type MergeChanges, type Mode, type Own, type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message, Provider, Turn } from "../../src/core/types.js";
 import { decide, type Decided, keptPlaces, type Kit, mergeCopy, type WriterCopy } from "../../src/core/writer.js";
-import { conflictOff, inKeptCopy, judgeRefused, LEFT_OUT, NOT_MERGED, nothingMerged, notReadForJudge, otherHalf, outsideCopy, WHERE, writerPrompt } from "../../src/core/writerText.js";
+import { conflictOff, finishingMerge, inKeptCopy, judgeRefused, LEFT_OUT, NOT_MERGED, nothingMerged, notReadForJudge, otherHalf, outsideCopy, WHERE, writerPrompt } from "../../src/core/writerText.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
@@ -404,6 +404,52 @@ describe("a writer runs in its copy", () => {
     expect(w.tasks.take()).toEqual([
       `Background task t1 (edit) was stopped by the user before it finished.\n\n${nothingMerged("t1", NOT_MERGED.stopped, true)}`,
     ]);
+  });
+
+  // Step 21's review: a writer a spending limit ended (W31) was stopped, not failed, so W71 says so too.
+  it("tells the lead nothing merged from a writer a spending limit refused, as one stopped", async () => {
+    const w = await world({ worker: new FakeProvider("w", [callTool("c1", "write_file", { path: "new.txt", content: "hi" }), new BudgetRefusal("cost", "request")]) });
+    expect(await w.write().done).toEqual({ state: "failed", text: `${subagentStopped("t1", "cost")}\n\n${nothingMerged("t1", NOT_MERGED.stopped, true)}` });
+    expect(w.merges).toEqual([]);
+  });
+
+  // Step 21's review: a background writer a hook stopped, with no answer, tells the lead nothing merged too.
+  it("tells the lead of a background writer a hook stopped that nothing merged and its copy is kept", async () => {
+    const own = tempDir("tachi-writers-hook-");
+    const script = path.join(own, "stop.cjs");
+    const answer = JSON.stringify({ continue: false, stopReason: "enough" });
+    writeFileSync(script, `process.stdin.resume().on("end", () => process.stdout.write(${JSON.stringify(answer)}));`);
+    const hooks: Hook[] = [{ event: "PostToolUse", matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" }];
+    const w = await world({ worker: new FakeProvider("w", [callTool("c1", "write_file", { path: "new.txt", content: "hi" }), reply("done")]), hooks });
+    const t = w.tasks.start("change things", { description: "edit", background: true, writes: true });
+    const note = nothingMerged("t1", NOT_MERGED.stopped, true);
+    expect(await t.done).toEqual({ state: "stopped", text: `t1 was stopped by a hook: enough\n\n${note}` });
+    expect(w.tasks.take()).toEqual([`Background task t1 (edit) was stopped by a hook: enough\n\n${note}`]);
+  });
+
+  // Step 21's review: the close's wait (Tasks, finishing) says W77 for every writer writing its merge before it waits
+  // for any of them.
+  it("says W77 for every writer writing its merge before waiting for any", async () => {
+    let free!: () => void;
+    const freed = new Promise<void>((resolve) => (free = resolve));
+    let writing = 0;
+    const merge: Kit["merge"] = async (_copy, answer, writer) => {
+      writer.stage("writing");
+      writing++;
+      await freed;
+      return { text: answer, keep: false };
+    };
+    const w = await world({ worker: new FakeProvider("w", [reply("done"), reply("done")]), merge });
+    const notes: string[] = [];
+    w.bus.on("note", (line: string) => void notes.push(line));
+    for (let i = 0; i < 2; i++) w.tasks.start("change things", { description: "edit", background: true, writes: true });
+    await vi.waitFor(() => expect(writing).toBe(2), { timeout: 10_000 }); // two copies made first
+    w.tasks.close();
+    const finished = w.tasks.finishing();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(notes).toEqual([finishingMerge("t1"), finishingMerge("t2")]);
+    free();
+    await finished;
   });
 
   it("never merges a failed writer, keeping its copy only when it holds changes", async () => {
@@ -1445,9 +1491,19 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
         expect(existsSync(w.copyOf())).toBe(false);
         return;
       }
-      // Cancelled at once, the held check or the lock still held.
+      if (state === "checking") {
+        // A check under way is waited for, to its next look, which its stop ends (merge.ts, checkMerge), so it writes
+        // nothing more into the copy and its scratch is gone before the copy is kept (step 21's review).
+        let ended = false;
+        void t.done.then(() => (ended = true));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(ended).toBe(false);
+        go();
+        expect(vi.mocked(checkMerge).mock.calls.at(-1)?.[2].signal?.aborted).toBe(true);
+      }
+      // Cancelled at once otherwise, the lock still held.
       expect(await t.done).toEqual({ state: "done", text: CANCELLED });
-      go();
+      if (state !== "checking") go();
       await lock?.held;
       expect(existsSync(path.join(w.project, "new.txt"))).toBe(false);
       expect((await keptCopies("s1", w.data)).map((k) => k.record.id)).toEqual(["t1"]);
