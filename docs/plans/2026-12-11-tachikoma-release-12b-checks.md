@@ -458,3 +458,88 @@ script then made the data folders first and ran once more; the figures below are
 The user's decision, 2026-12-11: too slow as it is; the full repo was not run. Steps 11 to 25 go
 ahead. Before step 26, a faster copy through the box (for example, many files per `docker` call)
 is proposed, approved by the user and measured again.
+
+### 3.5 The copy time after step 25b: the plan of the run, written before it ran
+
+Step 25b changed the copy through a box: it now takes every file out in one call and looks at
+them all in one more call, so a copy of a folder nothing is writing to makes four calls into the
+box (the walk, the letter-case look, the take, the look at all files), where step 9 made three per
+file. This part says how that copy is timed. It was written and committed before the run and is
+not edited afterwards; the result goes in 3.6 and the user's two decisions in 3.7.
+
+- The question: how long does one writer's copy through a running box take after step 25b,
+  against the same copy on the host?
+- What is copied: a temporary copy, made for the run, of everything at the repo's top level except
+  the top-level `node_modules` and `.git`, so files git does not track and files git ignores are
+  in it. The copy then leaves out `.tachikoma`, and any `.git` or `.tachikoma` further down.
+  Counted on the host by the copy's own rules while this part was written, with nothing copied:
+  about 819 files and 19.9 MB. The figures in 3.6 are the run's own, from the copy's manifest.
+- Through the box: one container from `tachikoma-sandbox:5879e9863c31` (built here, never
+  pulled), started by Tachikoma's own box start (`DockerExecutor.start`) with the network off and
+  the sandbox's usual limits, over that temporary folder, labelled `tachikoma.test` and with a
+  label holding the run's own name. One `writerCopy` through it (`box` set), into a temporary data
+  folder.
+- On the host: the container removed first, then one `writerCopy` of the same folder without
+  `box`, into a second temporary data folder.
+- One run of each copy, on this PC, with nothing else heavy running beside it. Docker's and Node's
+  versions are filled into 3.6.
+- The script: kept outside the repo and never committed, as in step 10, and changed for this step
+  before anything was timed. Its SHA-256 is
+  `1ca65f45459edd58b27f5b3f7d5b96882917aea33e84f275035c441071b8048b`, so the result is tied to
+  the exact script that ran. Run as `node --import <repo>/node_modules/tsx/dist/esm/index.mjs
+  copy-time.mjs <repo> <scratch folder>`. Before it makes anything, it checks that its scratch
+  folder, with every link resolved, is not inside the repo and does not hold it, that Docker
+  answers and is ready, and that the image is built here. It makes one folder of its own by a
+  create that fails if anything is already at that name, makes the temporary folders inside it,
+  and removes only what it made. Its `full` mode, for Q4, is not used in this run.
+- A run that stops before the copy through the box has started measured nothing, and may be
+  started again once the cause is fixed; 3.6 says that it happened and why. Once the copy through
+  the box has started there is no second run without asking the user, and a second run is
+  recorded as a second run.
+
+What 3.6 will report, with no folder paths:
+
+- the date and commit; Docker's and Node's versions;
+- the file count and bytes, from the box copy's manifest;
+- both times; for the run's two copies of the same files, seconds per file and per megabyte
+  (1,000,000 bytes), through the box and on the host;
+- against step 10, seconds per file only (0.463 s through the box and 0.013 s on the host then),
+  since step 10 recorded no byte total and its sample was not the same files;
+- the calls into the box while the copy ran, by kind (the walk, single looks, the take, the look
+  at all files, single-file takes), and how many files were taken again;
+- the peak memory of the host's Node process only (not Docker's client programs, not the box);
+- that the two manifests agree, link destinations included; each clean-up check;
+- then the full project, headed as an ESTIMATE and not measured: its file count and bytes as the
+  script counts them in this run; the estimate by files and the estimate by bytes, both given;
+  four times the bytes as the file data a full run would write, beside the free space the script
+  read; and the note that a project with large folders may do worse than either estimate.
+
+The checks, each stated on its own in 3.6:
+
+1. the script ended with exit code 0;
+2. its output says the two manifests hold the same entries, hashes and link destinations;
+3. the Docker query for containers with the run's label succeeded and listed none, in the
+   script's output and once more by hand; `docker ps -a --filter label=tachikoma.test` is also
+   shown, for anything left by something else;
+4. the run's own folder, and so the sample and the two data folders in it, does not exist;
+5. `git status --short` in the repo shows only this file and the user's own untracked files;
+6. the count's self-check passed: counted over the sample by the copy's rules, it gives the host
+   manifest's file count and byte sum;
+7. 3.5 was committed before the run and is unchanged; 3.6 holds every figure listed above; this
+   file is CRLF and ASCII with no line over 100 characters.
+
+Known limits:
+
+- One run of each copy, so there is no spread; one machine.
+- The sample is the repo's top level without `node_modules`, so it has few deep folders and few
+  large folders.
+- Old against new is per file only, on different files.
+- The full-project figure is an estimate unless the full run is made (Q4).
+- What step 25b left slow: for every file, the walk to it lists each folder on the way, once in
+  the take and once in the look, so that work grows faster than the number of files in a folder;
+  and the look reads every file a second time. The sample's number includes both.
+
+There is no target. Nothing in the code or in step 10's data supports a time that counts as fast
+enough, so the user sees the measured number and the full-project estimate, and decides whether
+the time is usable (Q3) and whether the full project is copied through the box once before step
+26 (Q4). Both answers are recorded in 3.7 before step 26 starts.
