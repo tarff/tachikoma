@@ -262,7 +262,10 @@ export function proxy(r: SitesRules, settings: ProxySettings, require: NodeJS.Re
     });
   });
 
-  // Lookups (decision 8): every question refused (RCODE 5, RFC 1035 section 4.1.1); a line only for the check's name.
+  // Lookups (decision 8): every question refused (RCODE 5, RFC 1035 section 4.1.1); a line only for the check's name,
+  // and for a name of one label in front of it, holding the whole name asked in small letters, as the check's name is
+  // matched: a writer's check looks up a name made fresh for it, so its line says whose lookup arrived (release 12b
+  // plan, step 28).
   function refusal(q: Buffer): Buffer | undefined {
     if (q.length < 12 || q.readUInt16BE(4) !== 1) return undefined;
     const labels: string[] = [];
@@ -274,6 +277,7 @@ export function proxy(r: SitesRules, settings: ProxySettings, require: NodeJS.Re
     }
     if (i + 5 > q.length) return undefined;
     if (labels.join(".").toLowerCase() === check) say({ lookup: settings.check });
+    else if (labels.length > 1 && labels.slice(1).join(".").toLowerCase() === check) say({ lookup: labels.join(".").toLowerCase() });
     const a = Buffer.from(q.subarray(0, i + 5)); // the header and the one question
     a[2] = 0x80 | (q[2]! & 0x79); // an answer, with the question's opcode and recursion flag
     a[3] = 5;

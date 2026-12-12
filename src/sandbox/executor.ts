@@ -36,6 +36,9 @@ export interface BoxOptions {
   // A writer's box (release 12b plan, step 26; A9): the writer's id, as its label; its stop removes that box alone,
   // never the launch's proxy, its folder or the lead's network.
   writer?: string;
+  // A writer's box with the network on joins a network of its own in place of Docker's `bridge`, where boxes reach each
+  // other (release 12b plan, step 28; writerBox.ts makes and removes it).
+  ownNetwork?: string;
 }
 // The launch's own network and its proxy (8c-2b plan, Step 5; sitesNet.ts made them): the network's and the proxy's
 // names, the proxy's address on the network and its port, its folder on this computer and the check's made-up name.
@@ -332,7 +335,7 @@ export class DockerExecutor implements Executor {
           ...["NO_PROXY", "no_proxy"].flatMap((name) => ["-e", `${name}=${loopback}`]),
         ]
       : [];
-    const network = sites ? [sites.network, "--dns", sites.address] : [opts.network === "on" ? "bridge" : "none"];
+    const network = sites ? [sites.network, "--dns", sites.address] : [opts.network === "on" ? (opts.ownNetwork ?? "bridge") : "none"];
     const got = await run([
       "run", "-d", "--pull", "never", "--init", "--user", opts.user, "-e", `HOME=${BOX_HOME}`,
       ...proxyEnv, ...(sites ? ["-e", "NODE_USE_ENV_PROXY=1"] : []),

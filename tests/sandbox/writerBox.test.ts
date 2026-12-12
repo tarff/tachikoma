@@ -17,7 +17,8 @@ import { pathsFor } from "../../src/hooks/tools.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { inMergeLock } from "../../src/sandbox/mergeLock.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
-import { boxLimits, FREE, type Limits, type Room, type SitesNet, type Unlimited } from "../../src/sandbox/executor.js";
+import { atExit, boxLimits, FREE, type Limits, type Room, type SitesNet, type Unlimited } from "../../src/sandbox/executor.js";
+import { leftLine } from "../../src/sandbox/sitesNet.js";
 import { heldCopies, keptCopies } from "../../src/sandbox/writerCopy.js";
 import { startWriterBox, type WriterBoxInfo, writerFits, WriterWorkspace } from "../../src/sandbox/writerBox.js";
 import { WRITER_TOOLS } from "../../src/tools/index.js";
@@ -785,6 +786,16 @@ describe("startWriterBox", () => {
     const d = fake((a) => (a.includes("init") ? "fatal: made-up git failure" : undefined));
     expect(await startWriterBox(INFO, { work }, "t3", "s1", d.run)).toEqual({ refused: containerWhy("fatal: made-up git failure"), gone: true });
     expect(d.calls.at(-1)).toEqual(["rm", "-f", "w0x"]);
+  });
+
+  // Step 28 (answers.md, answer 94): a box its removal could not confirm gone is named with W15's sentence after W72's.
+  it("names the box it could not remove after its git repository could not be made", async () => {
+    const work = path.join(tempDir("tachi-writerbox-start-"), "work");
+    const d = fake((a) => (a.includes("init") || a[0] === "rm" ? "fatal: made-up failure" : undefined));
+    const run: DockerRun = async (args, o) => (args[0] === "inspect" ? { code: 0, out: "true\n", err: "" } : d.run(args, o));
+    const why = `${containerWhy("fatal: made-up failure")}. ${leftLine(["w0x"]).replace(/\.$/, "")}`;
+    expect(await startWriterBox(INFO, { work }, "t3", "s1", run)).toEqual({ refused: why, gone: false });
+    atExit.boxes.delete("w0x");
   });
 
   it("takes a path that leaves /work by its text as outside, for the gate's W64, before the box is asked", async () => {

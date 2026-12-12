@@ -261,6 +261,15 @@ describe("DockerExecutor with a stand-in Docker", () => {
     expect(fake.calls[0]!.slice(fake.calls[0]!.indexOf("--network"), fake.calls[0]!.indexOf("--network") + 2)).toEqual(["--network", "bridge"]);
   });
 
+  // Release 12b plan, step 28: a writer's box with the network on joins a network of its own in place of bridge.
+  it("starts a box given a network of its own on that network, not bridge", async () => {
+    const fake = answering(() => ok());
+    await (await DockerExecutor.start({ ...OPTS, network: "on", ownNetwork: "tachikoma-writer-aaa", writer: "t3" }, fake.run)).stop();
+    const run = fake.calls[0]!;
+    expect(run.slice(run.indexOf("--network"), run.indexOf("--network") + 2)).toEqual(["--network", "tachikoma-writer-aaa"]);
+    expect(run).not.toContain("bridge");
+  });
+
   // 8c-2b plan, Step 5: the launch's own network, its proxy as the lookup server, and the proxy variables by address,
   // with Node's own (decision 11, measured at Step 1).
   const SITES = { network: "tachikoma-sites-aaa", proxy: "tachikoma-proxy-aaa", address: "172.23.0.2", port: 40103 };
