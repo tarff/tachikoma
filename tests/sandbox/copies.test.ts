@@ -87,12 +87,16 @@ function liveSession(): number {
 }
 
 // A stand-in Docker holding the boxes `boxes` (id: running?) of the session given, removed by `rm -f` unless `stuck`.
-function dockerWith(boxes: Record<string, boolean>, stuck = false) {
+// `writers`: which of them are writers' boxes, by the id each is labelled with (release 12b plan, step 26; A9), which a
+// listing filtered on that label gives alone.
+function dockerWith(boxes: Record<string, boolean>, stuck = false, writers: Record<string, string> = {}) {
   const calls: string[][] = [];
   const run: DockerRun = async (args) => {
     calls.push(args);
     const ids = Object.keys(boxes);
-    if (args[0] === "ps") return ok(ids.filter((id) => args.includes("-a") || boxes[id]).map((id) => `${id}\n`).join(""));
+    const one = args.find((a) => a.startsWith("label=tachikoma.subagent="))?.slice("label=tachikoma.subagent=".length);
+    const labelled = (id: string) => (one !== undefined ? writers[id] === one : !args.includes("label=tachikoma.subagent") || id in writers);
+    if (args[0] === "ps") return ok(ids.filter((id) => (args.includes("-a") || boxes[id]) && labelled(id)).map((id) => `${id}\n`).join(""));
     if (args[0] === "rm" && !stuck) for (const id of args.slice(2)) delete boxes[id];
     return ok();
   };
@@ -168,7 +172,8 @@ describe("tachi review's list", () => {
     const stuck = w.copy("s-stuck", { "a.txt": "made-up a\n" }, { at: "2026-11-04T02:02:00.000Z", pid: await deadPid() });
     const free = w.copy("s-free", { "a.txt": "made-up a\n" }, { at: "2026-11-05T01:02:00.000Z", changed: { "a.txt": "edited\n" } });
     for (const c of [busy, stuck]) await removeTree(path.join(c.folder, "work"));
-    const run: DockerRun = async (args) => (args[0] === "ps" && !args.includes("label=tachikoma.session=s-free") ? ok("b0x\n") : ok());
+    const run: DockerRun = async (args) =>
+      args[0] === "ps" && !args.includes("label=tachikoma.session=s-free") && !args.includes("label=tachikoma.subagent") ? ok("b0x\n") : ok();
     const r = io(w.data, { run });
     expect(await reviewCommand([], r.io)).toBe(0);
     expect(r.out.slice(1)).toEqual([
@@ -596,6 +601,27 @@ describe("the box check before a review", () => {
     const docker = dockerWith({ b0x: true });
     expect(await boxCheck(c.manifest, docker.run)).toBe("free");
     expect(docker.calls).toContainEqual(["rm", "-f", "b0x"]);
+  });
+
+  // Release 12b plan, step 26: the session's copy is the lead's box's alone, so its check ignores the session's writers'
+  // boxes, running or stuck: a live session whose only running box is a writer's is not busy, and only the lead's box is
+  // removed; a writer's box can be checked alone, by its id.
+  it("for the session's copy ignores writers' boxes, and can check one writer's alone", async () => {
+    const w = world();
+    const live = w.copy("s1", { "a.txt": "made-up a\n" }, { pid: liveSession() });
+    const docker = dockerWith({ lead: false, w3: true, w4: false }, false, { w3: "t3", w4: "t4" });
+    expect(await boxCheck(live.manifest, docker.run)).toBe("free");
+    expect(docker.calls.filter((c) => c[0] === "rm")).toEqual([["rm", "-f", "lead"]]);
+    const stuck = dockerWith({ w3: true }, true, { w3: "t3" });
+    expect(await boxCheck(live.manifest, stuck.run)).toBe("free");
+    expect(stuck.calls.some((c) => c[0] === "rm")).toBe(false);
+    // One writer's: t3's box runs while the session lives (busy); t4's, stopped, is removed (free); t3's, its session
+    // gone and Docker still listing it, is stuck.
+    expect(await boxCheck(live.manifest, docker.run, "t3")).toBe("busy");
+    expect(await boxCheck(live.manifest, docker.run, "t4")).toBe("free");
+    expect(docker.calls.filter((c) => c[0] === "rm").at(-1)).toEqual(["rm", "-f", "w4"]);
+    const dead = w.copy("s2", { "a.txt": "made-up a\n" }, { pid: await deadPid() });
+    expect(await boxCheck(dead.manifest, dockerWith({ w3: true }, true, { w3: "t3" }).run, "t3")).toBe("stuck");
   });
 });
 

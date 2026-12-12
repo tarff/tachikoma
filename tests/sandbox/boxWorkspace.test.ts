@@ -4,9 +4,12 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
 import { Checkpoints } from "../../src/core/checkpoints.js";
+import { PermissionGate } from "../../src/core/permissions.js";
 import { restoreCode } from "../../src/core/restore.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
+import { outsideCopy } from "../../src/core/writerText.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
+import { pathsFor } from "../../src/hooks/tools.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
 import { BoxWorkspace, TAKE } from "../../src/sandbox/boxWorkspace.js";
 import { changes } from "../../src/sandbox/changes.js";
@@ -15,10 +18,12 @@ import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbo
 import { imageFor } from "../../src/sandbox/image.js";
 import { backupsPlace, checkMerge, type MergePlan, recoverMerge, writeMerge } from "../../src/sandbox/merge.js";
 import { fromLook, readLog } from "../../src/sandbox/mergeLog.js";
-import { CASE_REFUSED, ignoresCase, liveMounts, type Mount } from "../../src/sandbox/mounts.js";
+import { CASE_REFUSED, ignoresCase, liveMounts, type Mount, sessionSettings } from "../../src/sandbox/mounts.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
+import { startWriterBox } from "../../src/sandbox/writerBox.js";
 import { writerCopy } from "../../src/sandbox/writerCopy.js";
-import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, TREE } from "../helpers.js";
+import { readFileTool } from "../../src/tools/files.js";
+import { Bus, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, TREE } from "../helpers.js";
 import { cleanUp } from "./cleanUp.js";
 
 const TEST_LABEL = { "tachikoma.test": "1" }; // the plan's rule for every container a test starts
@@ -605,3 +610,59 @@ async function expectOf(ws: BoxWorkspace, abs: string) {
   if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
   return { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256, exec: (seen.mode & 0o100) !== 0 } };
 }
+
+// Release 12b plan, step 26 (answer 90): a writer's own box, started as a launch starts one (startWriterBox), over a
+// writer's copy's work/ on the host. A path as the Windows host names it and the same file's /work path map to each
+// other both ways (pathsFor's "writer" form): a file the host wrote into work/ before the box started is read in the box
+// at the /work path the host path maps to; a file the box writes at a /work path is read on the host at the path under
+// work/ that maps to it, only once the box is stopped and known gone, as nothing on the host opens a path in a folder a
+// box runs over. And a path outside /work in the box is refused with W64 before the box is asked.
+describe("a writer's box in real Docker", { timeout: 0 }, () => {
+  it.runIf(process.platform === "win32")("maps a host path in the writer's copy and its /work path both ways, and refuses a path outside /work with W64", async (ctx) => {
+    const state = await dockerState();
+    if (state !== "ready") ctx.skip(`Docker is ${state}`);
+    const work = path.join(tempDir("tachi-boxws-writer-"), "work");
+    await mkdir(work, { recursive: true });
+    const hostFile = path.join(work, "sub", "from-host.txt");
+    await mkdir(path.dirname(hostFile), { recursive: true });
+    await writeFile(hostFile, "written on the host\n");
+    const info = await imageFor(work);
+    if (!info.built) ctx.skip(`the sandbox's image (${info.tag}) is not built`);
+    const room = await dockerRoom();
+    const got = boxLimits(undefined, room);
+    if (!("limits" in got)) return ctx.skip(got.problem);
+    const { limits } = got;
+    const session = `test-${randomUUID()}`;
+    const wb = await cleanUp(session).launch(
+      async (run) => {
+        const started = await startWriterBox(
+          { image: info.tag, limits, room, user: boxUser(room), env: sessionSettings({ "safe.directory": "/work" }), network: "off", labels: TEST_LABEL },
+          { work },
+          "t9",
+          session,
+          run,
+        );
+        if ("refused" in started) throw new Error(started.refused);
+        return started;
+      },
+      (started) => started.stop(),
+    );
+    const paths = pathsFor(work, { mode: "writer" });
+    const inBox = paths.fromHost(hostFile);
+    expect(inBox).toBe("/work/sub/from-host.txt");
+    expect(await wb.workspace.readText(inBox!)).toBe("written on the host\n");
+    await wb.workspace.writeText("/work/sub/from-box.txt", "written in the box\n");
+    const hostPlace = path.join(work, "sub", "from-box.txt");
+    expect(paths.fromHost(hostPlace)).toBe("/work/sub/from-box.txt");
+    // W64 for a path outside /work, through read_file and the writer's copy gate, asking nobody.
+    const gate = new PermissionGate("ask", async () => {
+      throw new Error("nobody is asked");
+    }, undefined, { root: "/work" });
+    const owner = { name: "t9 (test)", signal: new AbortController().signal, stop: () => {}, id: "t9" };
+    const ctxOf = { root: "/work", executor: wb.executor, workspace: wb.workspace, gate: gate.for(owner, { calls: () => [], bus: new Bus() }, true) };
+    await expect(readFileTool.run({ path: "/etc/hostname" }, ctxOf)).rejects.toThrow(outsideCopy("/etc/hostname"));
+    // The host reads the box's file only once the box is known gone.
+    await expect(wb.stop()).resolves.toBe(true);
+    expect(await readFile(hostPlace, "utf8")).toBe("written in the box\n");
+  });
+});

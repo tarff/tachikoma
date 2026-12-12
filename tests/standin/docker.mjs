@@ -125,6 +125,7 @@ export const docker = async (args, opts = {}) => {
     return launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], { ...opts, input });
   }
   if (verb === "inspect") return ok("true\n");
-  if (verb === "ps" && args.includes("-q") && process.env.TACHI_TEST_STANDIN_DOCKER === "stuck") return ok("b0x\n"); // never removed
+  // never removed; the lead's box, so a listing of writers' boxes (release 12b plan, step 26) gives none
+  if (verb === "ps" && args.includes("-q") && !args.includes("label=tachikoma.subagent") && process.env.TACHI_TEST_STANDIN_DOCKER === "stuck") return ok("b0x\n");
   return ok();
 };

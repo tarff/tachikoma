@@ -10,6 +10,7 @@ import { Budget } from "../../src/core/budget.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { docker, type DockerRun, dockerState, ReaderStopped } from "../../src/sandbox/docker.js";
 import {
+  atExit,
   type BoxOptions,
   boxLimits,
   boxOver,
@@ -305,6 +306,33 @@ describe("DockerExecutor with a stand-in Docker", () => {
     ]);
     expect(existsSync(folder)).toBe(false);
     expect(box.state.removed).toBe(true);
+  });
+
+  // Release 12b plan, step 26 (A9): a writer's box carries its id as a label beside the three every box has and its own
+  // folder's, and its stop removes that box alone: never the launch's proxy, its folder or the lead's network. Until it
+  // stops, the exit's removal holds it, as it holds every box.
+  it("labels a writer's box with its id, and its stop removes that box alone, leaving the sites launch's proxy, folder and network", async () => {
+    const fake = answering(() => ok());
+    const folder = tempDir("tachi-sites-test-");
+    for (const f of ["proxy.cjs", "settings.json"]) await writeFile(path.join(folder, f), "");
+    const work = path.join(os.tmpdir(), "writers", "s1", "t3", "work");
+    const box = await DockerExecutor.start({ ...OPTS, folder: work, network: { ...SITES, folder, check: "c.invalid" }, writer: "t3" }, fake.run);
+    const run = fake.calls[0]!;
+    const at = run.indexOf(`tachikoma.folder=${lockHash(work)}`);
+    expect(run.slice(at - 1, at + 3)).toEqual(["--label", `tachikoma.folder=${lockHash(work)}`, "--label", "tachikoma.subagent=t3"]);
+    expect(run[run.indexOf("-v") + 1]).toBe(`${work}:/work`);
+    expect(atExit.boxes.has("b0x")).toBe(true);
+    const before = fake.calls.length;
+    await expect(box.stop()).resolves.toBe(true);
+    expect(fake.calls.slice(before)).toEqual([["rm", "-f", "b0x"]]);
+    expect(existsSync(path.join(folder, "proxy.cjs"))).toBe(true);
+    expect(atExit.boxes.has("b0x")).toBe(false);
+  });
+
+  it("gives the lead's box no writer's label", async () => {
+    const fake = answering(() => ok());
+    await (await DockerExecutor.start(OPTS, fake.run)).stop();
+    expect(fake.calls[0]!.some((a) => a.startsWith("tachikoma.subagent"))).toBe(false);
   });
 
   it("a stop whose network removal fails leaves it to the sweep", async () => {

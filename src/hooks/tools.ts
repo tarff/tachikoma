@@ -20,8 +20,10 @@ const BOX = "/work";
 const leaves = (rel: string, rules: path.PlatformPath) => rel === ".." || rel.startsWith(`..${rules.sep}`) || rules.isAbsolute(rel);
 
 // `root` is the project's folder on the host as the launch found it; `box` the sandbox's mode, or null without one.
-// `platform` is the system's, which a test gives as another's.
-export function pathsFor(root: string, box: { mode: "live" | "copy" } | null, platform: NodeJS.Platform = process.platform): Paths {
+// `platform` is the system's, which a test gives as another's. Release 12b plan, step 26 (answer 90): "writer", a
+// writer's own box, `root` its copy's work/: as copy mode, but a whole host path outside the copy is left as it is, so
+// the tool refuses it outside the copy (W64), as with the sandbox off (step 23).
+export function pathsFor(root: string, box: { mode: "live" | "copy" | "writer" } | null, platform: NodeJS.Platform = process.platform): Paths {
   const host = platform === "win32" ? path.win32 : path.posix;
   if (!box) return { toHost: (p) => host.resolve(root, p), fromHost: (p) => p };
   const inBox = (p: string) => path.posix.resolve(BOX, p);
@@ -32,10 +34,11 @@ export function pathsFor(root: string, box: { mode: "live" | "copy" } | null, pl
   // Copy mode: hooks are sent the box's paths, so off Windows a whole path is the box's too. On Windows the box would take
   // a host path (C:\..., \\server\...) as a name in /work, so one in the project becomes its place in the copy, the file
   // the tool works on, and one outside it is refused (the user's choices, 2026-11-09).
-  if (box.mode === "copy") {
+  if (box.mode !== "live") {
+    const away = box.mode === "writer" ? (p: string) => p : () => null;
     return {
       toHost: inBox,
-      fromHost: (p) => (platform !== "win32" || !host.isAbsolute(p) || boxOwn(p) ? p : outside(p) ? null : toBox(p)),
+      fromHost: (p) => (platform !== "win32" || !host.isAbsolute(p) || boxOwn(p) ? p : outside(p) ? away(p) : toBox(p)),
     };
   }
   return {

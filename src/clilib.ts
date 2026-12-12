@@ -45,6 +45,7 @@ import { CASE_REFUSED, ignoresCase, liveMounts, type Mount, sessionSettings } fr
 import type { Site } from "./sandbox/sites.js";
 import { checkSites, holdLine, leftLine, removeSitesNet, startSitesNet } from "./sandbox/sitesNet.js";
 import { MANIFEST, type Manifest, PENDING, removeCopySync, snapshot } from "./sandbox/snapshot.js";
+import type { WriterBoxInfo } from "./sandbox/writerBox.js";
 import type { SandboxLimits, Settings } from "./settings.js";
 import type { Skill } from "./skills/load.js";
 import type { ToolContext } from "./tools/tool.js";
@@ -546,13 +547,16 @@ export interface Started {
   protection: Protection;
   lines: string[];
   copy?: Copied;
+  // What a writer's own box needs (release 12b plan, step 26; writerBox.ts): the image, the limits in force, Docker's
+  // room, the user, copy mode's git settings, the network kind (the launch's sites network itself) and a test's labels.
+  writer: WriterBoxInfo;
 }
 
 // Choice 24: the box makes /work a new git repository and commits the snapshot as one commit, by Tachikoma, each git run
 // a docker exec of its own, given as words, never as shell text. Files git's ignore rules cover are left out of the
 // commit, as `git add` leaves them, though they are in the copy. The repository takes the host's branch, if any (the
-// user's choice; boxBranch).
-const commitArgs = (branch: string | undefined) => [
+// user's choice; boxBranch). A writer's box makes its own the same way (release 12b plan, step 26; writerBox.ts).
+export const commitArgs = (branch: string | undefined) => [
   ["init", "-q", ...(branch ? [`--initial-branch=${branch}`] : [])],
   ["add", "-A"],
   ["-c", "user.name=Tachikoma", "-c", "user.email=tachikoma@localhost", "commit", "-q", "--allow-empty", "-m", "The project as Tachikoma copied it"],
@@ -766,6 +770,15 @@ export async function sandboxStart(
       ...(ready.gitOutside ? ["Git does not work in the box here: .git points to a git folder outside the project. Commit on this computer."] : []),
     ],
     ...(copy ? { copy } : {}),
+    writer: {
+      image: ready.tag,
+      limits,
+      room,
+      user: boxUser(room),
+      env: sessionSettings({ "safe.directory": BOX_ROOT }),
+      network: net ?? (opts.network as "off" | "on"),
+      ...(opts.labels ? { labels: opts.labels } : {}),
+    },
   };
 }
 

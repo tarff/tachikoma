@@ -33,6 +33,9 @@ export interface BoxOptions {
   env?: Record<string, string>;
   labels?: Record<string, string>;
   unlimited?: Unlimited[];
+  // A writer's box (release 12b plan, step 26; A9): the writer's id, as its label; its stop removes that box alone,
+  // never the launch's proxy, its folder or the lead's network.
+  writer?: string;
 }
 // The launch's own network and its proxy (8c-2b plan, Step 5; sitesNet.ts made them): the network's and the proxy's
 // names, the proxy's address on the network and its port, its folder on this computer and the check's made-up name.
@@ -173,6 +176,9 @@ const HOST = [os.hostname(), process.platform, ...(process.platform === "linux" 
 // a box over a folder is found by the folder alone, whatever spelling started it.
 const FOLDER_LABEL = "tachikoma.folder";
 const folderHash = (folder: string) => path.basename(projectFile("", folder, ""), ".jsonl");
+// The label a writer's box carries beside those (release 12b plan, step 26; A9): `tachikoma.subagent=<tN>`. The lead's
+// box has none.
+export const SUBAGENT_LABEL = "tachikoma.subagent";
 // The box's three labels, for what a sites launch makes beside it (8c-2b plan, Step 5), so the sweep finds those too.
 export const tachiLabels = (session: string) => [
   "--label", `tachikoma.session=${session}`, "--label", `tachikoma.host=${HOST}`,
@@ -335,12 +341,13 @@ export class DockerExecutor implements Executor {
       ...limit("processes", ["--pids-limit", String(pids)]),
       "-v", `${opts.folder}:/work`, ...mounts, "-w", "/work",
       "--label", `tachikoma.session=${opts.session}`, "--label", `tachikoma.host=${HOST}`, "--label", `tachikoma.pid=${process.pid}`,
-      "--label", `${FOLDER_LABEL}=${folderHash(opts.folder)}`,
+      "--label", `${FOLDER_LABEL}=${folderHash(opts.folder)}`, ...(opts.writer === undefined ? [] : ["--label", `${SUBAGENT_LABEL}=${opts.writer}`]),
       ...Object.entries(opts.labels ?? {}).flatMap(([name, value]) => ["--label", `${name}=${value}`]),
       opts.image, "sleep", "infinity",
     ]);
     if (got === "missing" || got.code !== 0) throw new Error(`The sandbox could not start: ${got === "missing" ? NO_DOCKER : got.err.trim()}`);
-    const box = new DockerExecutor(got.out.trim(), opts.limits, run, sites);
+    // A writer's box joins the launch's network but holds none of it, so its stop removes the box alone (step 26).
+    const box = new DockerExecutor(got.out.trim(), opts.limits, run, opts.writer === undefined ? sites : undefined);
     boxes.add(box.id);
     box.state.oomKills = await box.state.oomKillCount();
     return box;
@@ -599,13 +606,6 @@ export async function sweepBoxes(run: DockerRun = docker, limitMs = SETUP_LIMIT_
   } catch {
     // Cut by the limit, or docker could not be started: given up, as above.
   }
-}
-
-// Whether Docker lists no box of this session any more, by its label (DockerExecutor.start): a copy is reviewed only once
-// its box has stopped (release 7 plan, Task 21). With Docker not reachable, no box can be running.
-export async function sessionGone(session: string, run: DockerRun = docker): Promise<boolean> {
-  const got = await run(["ps", "-a", "-q", "--filter", `label=tachikoma.session=${session}`]).catch(() => "missing" as const);
-  return got === "missing" || got.code !== 0 || got.out.trim() === "";
 }
 
 // Release 12b plan, step 17 (Q1's answer, (a)): whether a box runs over `folder`, asked of Docker by the folder's label

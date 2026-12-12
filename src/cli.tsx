@@ -99,6 +99,7 @@ import { sandboxCommand } from "./sandbox/image.js";
 import { ignoresCase } from "./sandbox/mounts.js";
 import { inMergeLock } from "./sandbox/mergeLock.js";
 import { copyLock } from "./sandbox/snapshot.js";
+import { startWriterBox } from "./sandbox/writerBox.js";
 import { keptCopies } from "./sandbox/writerCopy.js";
 import { answerFor, saveAnswer } from "./search/asked.js";
 import { findCard, isInstalled } from "./search/install.js";
@@ -903,8 +904,35 @@ const closedTasks = () =>
 // writes in its own copy of the project, merged back into the project when it ends (writer.ts, mergeCopy), through the
 // lead's gate; the lead's session is told files changed, so its index and file-change hooks see the merge, and records the
 // merge's files for Restore code as its own writes are (step 22); a kept copy's folders become places the lead may read.
+// Step 26: with the sandbox live or copy, a writer's copy is taken through the lead's box from the folder that box runs
+// over, it runs in a box of its own (writerBox.ts), and its merge goes into that folder through the lead's box, with the
+// backups where A4 says: the project's .tachikoma in live mode, the session copy's own in copy mode. Its kept copy's
+// folders are not places the lead may read, as its file tools work in its box; W70 gives a conflict's markers instead.
+const boxed = box;
+const boxFolder = boxed?.copy ? path.join(boxed.copy.folder, "work") : root;
 const kit: Kit | undefined =
-  sandbox === "off"
+  boxed
+    ? {
+        folder: boxFolder,
+        data,
+        session: () => session.id,
+        tools: remembering ? [...WRITER_TOOLS, remembering.search] : WRITER_TOOLS,
+        instructions: instructions.text,
+        box: { lead: boxed.workspace, shell: "bash", start: (copy, id) => startWriterBox(boxed.writer, copy, id, session.id) },
+        merge: (copy, answer, writer) =>
+          mergeCopy(copy, answer, writer, {
+            gate,
+            folder: boxFolder,
+            box: boxed.workspace,
+            data,
+            where: copyMode ? WHERE.copy : WHERE.project,
+            filesChanged: () => session.filesMayHaveChanged(),
+            say: (line) => bus.emit("note", line),
+            record: () => session.recordMerge(),
+            ...(copyMode ? { backups: { kind: "session", data } as const } : {}),
+          }),
+      }
+  : sandbox === "off"
     ? {
         folder: root,
         data,

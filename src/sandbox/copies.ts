@@ -16,7 +16,7 @@ import type { Done, ReviewCopy, ReviewEnd } from "../tui/Review.js";
 import { DISCARDED, discardAsked, kept, notRemoved, removing } from "../tui/reviewWords.js";
 import { appliedSoFar, type ToReview, toReview } from "./apply.js";
 import { docker, type DockerRun } from "./docker.js";
-import { alive, sessionGone } from "./executor.js";
+import { alive, SUBAGENT_LABEL } from "./executor.js";
 import { copyLock, fileCount, MANIFEST, type Manifest, removeCopy } from "./snapshot.js";
 
 // The plan's words (Task 21).
@@ -171,12 +171,21 @@ async function manifestIn(folder: string): Promise<Manifest | undefined> {
 // process is the manifest's pid: this process's own is never alive here, as leave() checks its own copy as it ends
 // (cli.tsx), and `tachi review` can only have that pid once the session's process is gone. A pid the system has since
 // given to another program reads as alive, so a crash's still-running box then refuses the review until that program
-// ends or the box is removed by hand, as the launch's sweep leaves such a box (sweepBoxes).
-export async function boxCheck(manifest: Manifest, run: DockerRun = docker): Promise<"free" | "busy" | "stuck"> {
+// ends or the box is removed by hand, as the launch's sweep leaves such a box (sweepBoxes). Release 12b plan, step 26:
+// the session's copy is the lead's box's alone, so its check leaves the session's writers' boxes out (A9's label, which
+// Docker's filters cannot leave out, so they are listed apart and taken away); `writer` checks that writer's box alone.
+export async function boxCheck(manifest: Manifest, run: DockerRun = docker, writer?: string): Promise<"free" | "busy" | "stuck"> {
   const label = `label=tachikoma.session=${manifest.session}`;
-  const ids = async (all: boolean) => {
-    const got = await run(["ps", ...(all ? ["-a"] : []), "-q", "--filter", label]).catch(() => "missing" as const);
+  const list = async (all: boolean, more: string[]) => {
+    const got = await run(["ps", ...(all ? ["-a"] : []), "-q", "--filter", label, ...more]).catch(() => "missing" as const);
     return got === "missing" || got.code !== 0 ? undefined : got.out.split("\n").map((l) => l.trim()).filter(Boolean);
+  };
+  const ids = async (all: boolean) => {
+    if (writer !== undefined) return list(all, ["--filter", `label=${SUBAGENT_LABEL}=${writer}`]);
+    const every = await list(all, []);
+    if (!every?.length) return every;
+    const writers = await list(all, ["--filter", `label=${SUBAGENT_LABEL}`]);
+    return writers && every.filter((id) => !writers.includes(id));
   };
   const running = await ids(false);
   if (running === undefined) return "free";
@@ -185,7 +194,7 @@ export async function boxCheck(manifest: Manifest, run: DockerRun = docker): Pro
   const listed = await ids(true);
   if (!listed?.length) return "free";
   await run(["rm", "-f", ...listed]).catch(() => {});
-  return (await sessionGone(manifest.session, run)) ? "free" : "stuck";
+  return (await ids(true))?.length ? "stuck" : "free";
 }
 
 // The half-done apply's report first, then the review, with the protection git's settings name on the host (as leave()

@@ -7,10 +7,12 @@ import { realpathSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { withLock } from "../auth/lock.js";
+import type { Executor } from "../exec/executor.js";
+import type { Workspace } from "../exec/workspace.js";
 import { protectedPart } from "../safety/protected.js";
 import { changes } from "../sandbox/changes.js";
 import { isBinary } from "../sandbox/diff.js";
-import { type BackupsFor, backupsPlace, checkMerge, type MergePlan, type Planned, writeMerge, type Written } from "../sandbox/merge.js";
+import { type BackupsFor, backupsPlace, checkMerge, type MergePlan, type Planned, type Target, writeMerge, type Written } from "../sandbox/merge.js";
 import { inMergeLock } from "../sandbox/mergeLock.js";
 import type { Manifest } from "../sandbox/snapshot.js";
 import { keep, removeWriter, writerCopy, writerLock, type WriterRecord } from "../sandbox/writerCopy.js";
@@ -21,6 +23,7 @@ import type { Recording } from "./session.js";
 import { errorText } from "./types.js";
 import {
   conflictOff,
+  conflictOn,
   COPY_KEPT,
   copyWhy,
   judgeRefused,
@@ -62,6 +65,25 @@ export interface Kit {
   instructions: string;
   merge(copy: WriterCopy, answer: string, writer: Merger): Promise<{ text: string | ((kept: boolean) => string); keep: boolean }>;
   kept?(copy: WriterCopy): void;
+  box?: BoxKit;
+}
+
+// Release 12b plan, step 26: with the sandbox live or copy, what a writer's container needs (cli.tsx gives it): `lead`, the
+// lead's box's workspace, through which a writer's copy is taken (step 9, in step 25b's batched form), as `folder` is the
+// folder that box runs over; `shell`, the shell the shell tool names; `start`, a writer's own box over its copy's work/
+// (writerBox.ts), or why it could not start, in W72's words, and whether no box is left.
+export interface BoxKit {
+  lead: Workspace;
+  shell: string;
+  start(copy: WriterCopy, id: string): Promise<WriterBox | { refused: string; gone: boolean }>;
+}
+
+// A writer's running box: its commands' executor, its workspace on /work, and its stop, which gives whether the box is known
+// gone (DockerExecutor.stop; step 17).
+export interface WriterBox {
+  executor: Executor;
+  workspace: Workspace;
+  stop(): Promise<boolean>;
 }
 
 // The writer a merge is for (step 20): its id and description, its W76 state to set (none: its session's own line),
@@ -87,12 +109,14 @@ export const keptPlaces = (copy: { folder: string }): Place[] => [
 // as writerCopy reads its free space and refuses when it is not there yet (step 10's note); one that cannot be made is a
 // copy that cannot be made, in W72's words with its error's, one full stop dropped as writerCopy drops it (step 18's
 // review). A stop is thrown on. Release 12b plan, step 24: a nested writer's (`writer.parent`, its parent's id) is taken
-// from `from`, its parent's copy's work/, and its record names its parent.
+// from `from`, its parent's copy's work/, and its record names its parent. Step 26: `box`, the box running over `from`
+// (the lead's, or a nested writer's parent's), through which alone the copy is taken.
 export async function copyFor(
   kit: Kit,
   writer: { id: string; description: string; parent?: string },
   signal: AbortSignal,
   from = kit.folder,
+  box?: Workspace,
 ): Promise<WriterCopy | { refused: string }> {
   try {
     await mkdir(kit.data, { recursive: true, mode: 0o700 });
@@ -100,7 +124,7 @@ export async function copyFor(
     return { refused: copyWhy(errorText(err).replace(/\.$/, "")) };
   }
   const { id, description, parent } = writer;
-  return writerCopy(from, { session: kit.session(), id, description, ...(parent === undefined ? {} : { parent }) }, kit.data, { signal });
+  return writerCopy(from, { session: kit.session(), id, description, ...(parent === undefined ? {} : { parent }) }, kit.data, { signal, ...(box ? { box } : {}) });
 }
 
 // The end of a writer, its session over: a finished one's copy (`answer` given) goes to the kit's merge, whose text the
@@ -138,13 +162,21 @@ export async function finish(
   return typeof text === "function" ? text(kept && ended) : text;
 }
 
+// Release 12b plan, step 26: a copy whose writer's box could not start, nothing left running over it, removed as finish
+// removes one: under its own lock, a nested writer's parent's first (`parent`, that copy's folder; A24).
+export function dropCopy(copy: WriterCopy, parent?: string): Promise<void> {
+  const own = () => withLock(writerLock(copy.folder), () => removeWriter(copy.folder));
+  return parent === undefined ? own() : withLock(writerLock(parent), own);
+}
+
 // What the real merge needs from the launch (step 20; cli.tsx gives it with the sandbox off): the lead's gate, the folder
 // merged into on the host and the data folder its lock is kept in, W73's and W74's `where`, the call that tells the
 // lead's session files changed (its index and file-change hooks; Session.filesMayHaveChanged), and `say`, a grey line to
 // the user (W78 while another process holds the lock, W80). `record` (step 22; Session.recordMerge), asked as the merge
 // is written: each file's record for Restore code, as the lead's own writes are recorded, or none. `backups` (step 24):
 // where the backups go when `folder` is not the project (A4), a parent writer's copy's beside that copy; by default the
-// project's own .tachikoma.
+// project's own .tachikoma. `box` (step 26): the box running over `folder` (the lead's, or a nested writer's parent's),
+// through which alone the merge reads and writes it (step 16's box target), its files recorded by their paths there.
 export interface MergeInto {
   gate: PermissionGate;
   folder: string;
@@ -154,6 +186,7 @@ export interface MergeInto {
   say: (line: string) => void;
   record?: () => ((abs: string) => Promise<Recording>) | undefined;
   backups?: BackupsFor;
+  box?: Workspace;
 }
 
 // Release 12b plan, step 20: the real merge of a finished writer's copy into the folder it was taken from, on the host.
@@ -171,7 +204,10 @@ export interface MergeInto {
 // waited for to its next look, copy or write (merge.ts, checkMerge), so it writes nothing more into the writer's
 // conflicts/ and its scratch is gone before the copy is kept (step 21's review). Once writing has begun nothing
 // cancels it: it finishes, or undoes itself. Step 22: as writing begins, under the lock, its files are recorded for
-// Restore code (recorded), and told after how the write ended.
+// Restore code (recorded), and told after how the write ended. Step 26: with `m.box`, the target is that box's folder,
+// read and written only through it (no host read of `m.folder`), its files' protected parts and records by their /work
+// paths; a conflict gives W70, each text conflict's markers read from the writer's own conflicts/ (its box gone by then),
+// as the lead cannot read the copy's folders through its box.
 export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: MergeInto): Promise<{ text: string | ((kept: boolean) => string); keep: boolean }> {
   const { id, description } = w;
   const after = (line: string) => `${answer}\n\n${line}`;
@@ -184,11 +220,13 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
   let writing = false;
   try {
     if ((await changes(copy.manifest, copy.work)).changes.length === 0) return { text: after(nothingChanged(id)), keep: false };
-    const root = realpathSync.native(m.folder);
-    const target = { host: m.folder };
+    const box = m.box;
+    const root = box ? box.root : realpathSync.native(m.folder);
+    const join = (rel: string) => (box ? path.posix.join(root, rel) : path.join(root, ...rel.split("/")));
+    const target: Target = box ? { box } : { host: m.folder };
     const protectedOf = (rel: string) => {
       const { hooks, files } = m.gate.protection;
-      return protectedPart(root, path.join(root, ...rel.split("/")), hooks, files, process.platform, copy.manifest.ignoresCase);
+      return protectedPart(root, join(rel), hooks, files, process.platform, copy.manifest.ignoresCase);
     };
     const check = () => checkMerge(copy, target, { protectedOf, signal: stop.signal });
     const session = path.basename(path.dirname(copy.folder));
@@ -206,6 +244,11 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
       });
       if (decided.kind === "conflict") {
         const list = decided.conflicts.map((c) => ({ path: c.path, ...(c.mark ? { mark: c.mark } : {}) }));
+        if (box) {
+          const texts: { path: string; markers: string }[] = [];
+          for (const c of decided.conflicts) if (c.markers !== undefined) texts.push({ path: c.path, markers: await readFile(c.markers, "utf8") });
+          return { text: after(conflictOn(id, list, texts)), keep: true };
+        }
         return { text: (kept: boolean) => after(conflictOff(id, list, copy.work, path.join(copy.folder, "conflicts"), kept)), keep: true };
       }
       if (decided.kind === "none") return await notAt(decided.why);
@@ -221,7 +264,7 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
           stop.signal.throwIfAborted(); // the last point a stop cancels it (step 21)
           writing = true;
           w.stage("writing");
-          const told = await recorded(m.record?.(), m.folder, decided.write);
+          const told = await recorded(m.record?.(), join, decided.write);
           if ("refused" in told) return { written: { kind: "refused", why: told.refused } };
           const backups = backupsPlace(m.backups ?? { kind: "project", project: m.folder }, session, id);
           const written = await writeMerge(copy, target, m.folder, { ...fresh, write: decided.write }, { backups });
@@ -269,12 +312,12 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
 // threw. Nothing is recorded without `record`.
 async function recorded(
   record: ((abs: string) => Promise<Recording>) | undefined,
-  folder: string,
+  join: (rel: string) => string,
   files: Planned[],
 ): Promise<{ refused: string } | { ended(written: Written): void }> {
   const told: { f: Planned; r: Recording }[] = [];
   for (const f of record ? files : []) {
-    const r = await record!(path.join(folder, ...f.path.split("/")));
+    const r = await record!(join(f.path));
     if (r.refused !== undefined) {
       for (const t of told) t.r.ended("never");
       return { refused: r.refused };
