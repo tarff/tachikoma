@@ -3,7 +3,7 @@ import type { ExecResult, Running } from "../exec/executor.js";
 import { LocalWorkspace } from "../exec/local.js";
 import { deliver, headCommand } from "../exec/log.js";
 import type { Hooks } from "../hooks/hooks.js";
-import type { Paths } from "../hooks/tools.js";
+import { type Paths, pathsFor } from "../hooks/tools.js";
 import type { Servers } from "../mcp/servers.js";
 import { approveOf, mcpTools } from "../mcp/tools.js";
 import { charged } from "../providers/pricing.js";
@@ -98,7 +98,8 @@ export interface TasksOptions {
   // (release 8a plan, Task 5).
   transcript?: () => Transcript | undefined;
   // The window's hooks, and the paths they are sent, as the lead's session has them; each subagent's session fires them
-  // through hooks.for(itself), so its input carries its agent_id (release 8b plan, Task 6).
+  // through hooks.for(itself), so its input carries its agent_id (release 8b plan, Task 6). A writer's are sent its
+  // copy's paths in place of these (#session; release 12b plan, step 23).
   hooks?: Hooks;
   paths?: Paths;
   // The servers each subagent's own MCP tools are made from here: its trusted read-only ones only, so no caller can give a
@@ -640,9 +641,12 @@ export class Tasks {
     });
     const owner: Owner = { name: `${t.id} (${t.description})`, signal, stop: () => this.stop(t.id), id: t.id };
     const { ctx } = this.opts;
-    const hooks = this.opts.hooks?.for({ id: t.id, ...(own ? { transcript: own.file } : {}) }, bus);
     const kit = this.opts.kit;
     const work = copy?.work;
+    // A writer's hooks see its copy, never the project (release 12b plan, step 23, choice 17): with the sandbox off
+    // they run in its work/ folder and are sent its paths, and it is named general-purpose; a reader's are the lead's.
+    const hooks = this.opts.hooks?.for({ id: t.id, ...(own ? { transcript: own.file } : {}), ...(work ? { writes: true } : {}) }, bus, work);
+    const paths = work ? pathsFor(work, null) : this.opts.paths;
     const tools = work && kit ? kit.tools : this.opts.tools;
     const system = work && kit
       ? [writerSubagentPrompt(work, kit.tools.map((tool) => tool.spec.name), takenAway), kit.instructions].filter(Boolean).join("\n\n")
@@ -671,7 +675,7 @@ export class Tasks {
       id: t.id, // names it in its saving line
       ...(own ? { transcript: own } : {}),
       ...(hooks ? { hooks } : {}),
-      ...(this.opts.paths ? { paths: this.opts.paths } : {}),
+      ...(paths ? { paths } : {}),
       // A reconnect's grey line goes to the lead's bus, which shows it, as the servers' own lines do.
       ...(this.opts.mcp ? { mcp: mcpTools(this.opts.mcp, this.opts.bus, approveOf(this.opts.mcp), { trustedOnly: true }) } : {}),
       ...(takenAway ? { takenAway } : {}),
@@ -685,12 +689,12 @@ export class Tasks {
     const working = this.opts.budget?.subagent(t.id);
     let ended: Ended | void;
     try {
-      // SubagentStart before its first request, matched on Claude Code's name for it (release 8b plan, Task 9), its text for
-      // the model at the start of its first message (choice 6). A stop while its hooks run ends them (run.ts), and the
-      // subagent as any stop does.
+      // SubagentStart before its first request, matched on Claude Code's name for it (release 8b plan, Task 9; a
+      // writer's, general-purpose, release 12b plan, step 23), its text for the model at the start of its first message
+      // (choice 6). A stop while its hooks run ends them (run.ts), and the subagent as any stop does.
       if (hooks) {
         try {
-          session.waitForNext((await hooks.fire("SubagentStart", {}, { match: "Explore", signal })).context);
+          session.waitForNext((await hooks.fire("SubagentStart", {}, { match: hooks.agentType, signal })).context);
         } catch (err) {
           if (!signal.aborted) throw err;
         }

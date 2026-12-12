@@ -185,6 +185,22 @@ describe("Hooks", { timeout: 15_000 }, () => {
     expect([sub.runs.length, hooks.runs.length]).toEqual([1, 0]);
   });
 
+  // Release 12b plan, step 23 (choice 17): a writer's hooks are named general-purpose, sent its copy's folder as cwd,
+  // and started there, which runHook names in CLAUDE_PROJECT_DIR; a reader's keep Explore and the lead's folder.
+  it("names a writer's hooks general-purpose and runs them in its copy's folder, a reader's Explore in the lead's", async () => {
+    const p = await place();
+    const work = await folder();
+    const { hooks } = setup(p, [p.hook("h")]);
+    const writer = hooks.for({ id: "t1", writes: true }, new Bus(), work);
+    const reader = hooks.for({ id: "t2" }, new Bus());
+    expect([writer.agentType, reader.agentType, hooks.agentType]).toEqual(["general-purpose", "Explore", undefined]);
+    vi.mocked(runHook).mockClear();
+    await writer.fire("PreToolUse", {});
+    await reader.fire("PreToolUse", {});
+    expect(p.inputs("h").map((i) => [i.agent_id, i.agent_type, i.cwd])).toEqual([["t1", "general-purpose", work], ["t2", "Explore", p.root]]);
+    expect(vi.mocked(runHook).mock.calls.map((c) => [c[2].cwd, c[2].projectDir])).toEqual([[work, undefined], [p.root, undefined]]);
+  });
+
   it("sends permission_mode as each mode's nearest Claude Code name", async () => {
     const p = await place();
     let mode: Mode = "ask";

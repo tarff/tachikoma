@@ -1,4 +1,5 @@
 import path from "node:path";
+import { SUBAGENT_TYPES } from "../core/writerText.js";
 import { MOST_TIMEOUT } from "../tools/commands.js";
 import { shellText } from "../tools/shell.js";
 
@@ -52,12 +53,19 @@ export function pathsFor(root: string, box: { mode: "live" | "copy" } | null, pl
   };
 }
 
-type Kind = "text" | "path" | "count" | "flag" | "ms" | "todos";
+// Claude Code's names for its read-only subagent and its writing one, by which hooks are told of Tachikoma's readers
+// and writers (release 8b design, "What a hook is sent"; release 12b plan, step 23, choice 17).
+const READER = "Explore";
+const WRITER = "general-purpose";
+export const agentType = (writes: boolean | undefined) => (writes ? WRITER : READER);
+
+// `agent`: the delegate's `write` as the Agent call's `subagent_type`, sent always, as it says which subagent runs.
+type Kind = "text" | "path" | "count" | "flag" | "ms" | "todos" | "agent";
 interface Field { ours: string; theirs: string; kind: Kind; required?: true }
 // A field Claude Code's tool has and Tachikoma's has not (choice 14): taken only at Tachikoma's own way (`only`), never
 // (`never`), or, for a label that changes nothing about the call, as any text, then left out.
 type Extra = { only: unknown; as: string } | { never: string } | "label";
-interface Spec { claude: string; fields: Field[]; sent?: Record<string, unknown>; extra?: Record<string, Extra> }
+interface Spec { claude: string; fields: Field[]; extra?: Record<string, Extra> }
 
 // The design's table ("Tool hooks"), with the fields of choice 14. Read's offset and limit are counted from 1, as both
 // tools count them (files.ts, read_file).
@@ -126,13 +134,11 @@ const TOOLS: Record<string, Spec> = {
       { ours: "description", theirs: "description", kind: "text", required: true },
       { ours: "task", theirs: "prompt", kind: "text", required: true },
       { ours: "background", theirs: "run_in_background", kind: "flag" },
+      // general-purpose for write: true and Explore without; a rewrite to either sets write to match, and any other
+      // name is refused with W90 (release 12b plan, step 23).
+      { ours: "write", theirs: "subagent_type", kind: "agent" },
     ],
-    // Claude Code's name for its read-only subagent, as Tachikoma's subagents only read (design, "What a hook is sent").
-    sent: { subagent_type: "Explore" },
-    extra: {
-      subagent_type: { only: "Explore", as: "Tachikoma's subagents only read" },
-      model: { never: "a subagent runs on the model --worker names, or else the lead's" },
-    },
+    extra: { model: { never: "a subagent runs on the model --worker names, or else the lead's" } },
   },
   todo: { claude: "TodoWrite", fields: [{ ours: "items", theirs: "todos", kind: "todos", required: true }] },
   // Its tool_response is its text, the default (release 8c plan, choice 44).
@@ -196,14 +202,15 @@ export function toClaude(call: { name: string; input: unknown }, paths: Paths): 
   const out: Record<string, unknown> = {};
   for (const f of spec.fields) {
     const v = input[f.ours];
-    if (v === undefined) continue;
-    if (f.kind === "path" && typeof v === "string") out[f.theirs] = paths.toHost(v);
+    if (f.kind === "agent") out[f.theirs] = agentType(v === true);
+    else if (v === undefined) continue;
+    else if (f.kind === "path" && typeof v === "string") out[f.theirs] = paths.toHost(v);
     else if (f.kind === "todos" && Array.isArray(v)) {
       out[f.theirs] = v.map((t) => (isObject(t) ? { content: t.text, status: own(TO_CLAUDE, String(t.status)) ?? t.status } : t));
     }
     else out[f.theirs] = v;
   }
-  return { tool_name: spec.claude, tool_input: { ...out, ...spec.sent } };
+  return { tool_name: spec.claude, tool_input: out };
 }
 
 // A hook's rewrite (`updatedInput`, already an object, answer.ts) turned back into the input of the tool `name`, or why it
@@ -224,7 +231,7 @@ export function fromClaude(name: string, input: unknown, paths: Paths): { input:
     }
     const taken = take(f, v, paths);
     if ("problem" in taken) return taken;
-    out[f.ours] = taken.value;
+    if (taken.value !== undefined) out[f.ours] = taken.value; // Explore: no write, a reader
   }
   const known = new Set(spec.fields.map((f) => f.theirs));
   for (const [key, v] of Object.entries(input)) {
@@ -262,6 +269,10 @@ function take(f: Field, v: unknown, paths: Paths): { value: unknown } | { proble
         : { problem: `"${f.theirs}" must be a whole number of milliseconds from 1 to ${MOST_TIMEOUT}` };
     case "todos":
       return todosOf(v);
+    case "agent":
+      if (v === WRITER) return { value: true };
+      if (v === READER) return { value: undefined };
+      return { problem: `"${f.theirs}" must be "${READER}" or "${WRITER}", as ${SUBAGENT_TYPES}` };
   }
 }
 

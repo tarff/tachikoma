@@ -4,6 +4,7 @@ import { describe, expect, it, onTestFinished } from "vitest";
 import { Bus } from "../../src/core/bus.js";
 import { PermissionGate } from "../../src/core/permissions.js";
 import { Tasks } from "../../src/core/tasks.js";
+import { SUBAGENT_TYPES } from "../../src/core/writerText.js";
 import {
   errorOf, fromClaude, outputFrom, pathsFor, responseOf, tachikomaName, toClaude,
 } from "../../src/hooks/tools.js";
@@ -29,6 +30,9 @@ const CASES: [string, Record<string, unknown>, string, Record<string, unknown>][
   ["search_files", { pattern: "max", path: "/proj/src", glob: "*.ts" }, "Grep", { pattern: "max", path: "/proj/src", glob: "*.ts" }],
   ["delegate", { description: "find x", task: "Find where x is set.", background: true }, "Agent", {
     description: "find x", prompt: "Find where x is set.", run_in_background: true, subagent_type: "Explore" }],
+  // Release 12b plan, step 23: a writer's call as Claude Code's writing agent.
+  ["delegate", { description: "fix x", task: "Fix x.", write: true }, "Agent", {
+    description: "fix x", prompt: "Fix x.", subagent_type: "general-purpose" }],
   ["todo", { items: [{ text: "one", status: "done" }, { text: "two", status: "in_progress" }] }, "TodoWrite", {
     todos: [{ content: "one", status: "completed" }, { content: "two", status: "in_progress" }] }],
   // Release 8c plan, choice 44.
@@ -247,8 +251,9 @@ describe("fromClaude: a rewrite Tachikoma cannot take", () => {
     ["Grep's -i", "search_files", { pattern: "x", "-i": true }, '"-i" must be false, as Tachikoma\'s search_files matches letter case exactly'],
     ["Grep's multiline", "search_files", { pattern: "x", multiline: true }, '"multiline" must be false, as Tachikoma\'s search_files matches within one line'],
     ["Glob's path", "find_files", { pattern: "*.ts", path: "/proj/src" }, '"path" cannot be set, as Tachikoma\'s find_files searches the whole project'],
-    ["Agent's subagent_type", "delegate", { description: "d", prompt: "p", subagent_type: "general-purpose" },
-      '"subagent_type" must be "Explore", as Tachikoma\'s subagents only read'],
+    // Release 12b plan, step 23: W90.
+    ["Agent's subagent_type other than Tachikoma's two", "delegate", { description: "d", prompt: "p", subagent_type: "Plan" },
+      `"subagent_type" must be "Explore" or "general-purpose", as ${SUBAGENT_TYPES}`],
     ["Agent's model", "delegate", { description: "d", prompt: "p", model: "opus" },
       '"model" cannot be set, as a subagent runs on the model --worker names, or else the lead\'s'],
   ])("%s", (_, name, input, problem) => {
@@ -263,6 +268,19 @@ describe("fromClaude: a rewrite Tachikoma cannot take", () => {
     expect(fromClaude("delegate", { description: "d", prompt: "p", subagent_type: "Explore" }, HOST)).toEqual({ input: { description: "d", task: "p" } });
     expect(fromClaude("todo", { todos: [{ content: "a", status: "completed", activeForm: "Doing a" }] }, HOST)).toEqual({
       input: { items: [{ text: "a", status: "done" }] } });
+  });
+
+  // Release 12b plan, step 23: the delegate call is sent `subagent_type` by its `write`, and a rewrite of it to either
+  // name sets `write` to match.
+  it("sends a delegate call general-purpose with write: true and Explore without, and a rewrite to either sets write to match", () => {
+    const sent = (input: Record<string, unknown>) => toClaude({ name: "delegate", input: { description: "d", task: "t", ...input } }, HOST).tool_input.subagent_type;
+    expect([sent({ write: true }), sent({ write: false }), sent({})]).toEqual(["general-purpose", "Explore", "Explore"]);
+    expect(fromClaude("delegate", { description: "d", prompt: "p", subagent_type: "general-purpose" }, HOST))
+      .toEqual({ input: { description: "d", task: "p", write: true } });
+    // A writer's call rewritten to Explore runs as a reader: no write.
+    const reader = fromClaude("delegate", { description: "d", prompt: "p", run_in_background: true, subagent_type: "Explore" }, HOST);
+    expect(reader).toEqual({ input: { description: "d", task: "p", background: true } });
+    expect("write" in (reader as { input: object }).input).toBe(false);
   });
 
   // Background commands plan, choice 16: the shell's own fields now, so the tool's schema and its rules run on them (Task 5).

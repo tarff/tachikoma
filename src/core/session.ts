@@ -6,7 +6,7 @@ import { HEAD_COMMAND, headCommand } from "../exec/log.js";
 import { type Combined, commandOf } from "../hooks/answer.js";
 import type { Event } from "../hooks/config.js";
 import type { Hooks } from "../hooks/hooks.js";
-import { errorOf, fromClaude, isMcp, outputFrom, type Paths, pathsFor, responseOf, toClaude } from "../hooks/tools.js";
+import { agentType, errorOf, fromClaude, isMcp, outputFrom, type Paths, pathsFor, responseOf, toClaude } from "../hooks/tools.js";
 import type { Offered, Servers } from "../mcp/servers.js";
 import type { McpTools } from "../mcp/tools.js";
 import type { Hit, Palace } from "../memory/client.js";
@@ -2828,7 +2828,8 @@ export class Session {
   async #stop(hooks: Hooks, reply: Part[], active: boolean, signal?: AbortSignal): Promise<Combined | undefined> {
     const last_assistant_message = reply.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
     // Each background subagent running or waiting, as choice 21 gives it: one waiting for a place is reported "running" on
-    // purpose, as that choice says. Crons Tachikoma has none of (design).
+    // purpose, as that choice says. Crons Tachikoma has none of (design). A writer is named general-purpose, as its own
+    // hooks name it (release 12b plan, step 23).
     // Each running command as Claude Code's shell task (background commands plan, choice 17): it has no description of its
     // own, so that is the command cut as the hooks reference says, with its marker, and `command` cut at the same length.
     const background_tasks = (this.opts.tasks?.all ?? []).flatMap((t): Record<string, string>[] => {
@@ -2837,12 +2838,12 @@ export class Session {
         return [{ id: t.id, type: "shell", status: "running", description: headCommand(t.command), command: t.command.slice(0, HEAD_COMMAND) }];
       }
       if (!t.background || (t.state !== "running" && t.state !== "waiting")) return [];
-      return [{ id: t.id, type: "agent", status: "running", description: t.description, agent_type: "Explore" }];
+      return [{ id: t.id, type: "agent", status: "running", description: t.description, agent_type: agentType(t.writes) }];
     });
     try {
       if (this.opts.subagent) {
         const fields = { agent_transcript_path: this.#transcript?.file, last_assistant_message, stop_hook_active: active };
-        return await hooks.fire("SubagentStop", fields, { match: "Explore", signal });
+        return await hooks.fire("SubagentStop", fields, { match: hooks.agentType, signal });
       }
       return await hooks.fire("Stop", { stop_hook_active: active, last_assistant_message, background_tasks, session_crons: [] }, { signal });
     } catch (err) {

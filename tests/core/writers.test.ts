@@ -17,6 +17,7 @@ import { conflictOff, finishingMerge, inKeptCopy, judgeRefused, LEFT_OUT, NOT_ME
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
+import { pathsFor } from "../../src/hooks/tools.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { checkMerge, type MergePlan, type Planned, writeMerge } from "../../src/sandbox/merge.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
@@ -116,7 +117,8 @@ async function world(o: {
     merge: o.merge ?? standIn,
   };
   const bus = new Bus();
-  const where: Where = { sessionId: () => "s1", transcript: () => undefined, root: top, mode: () => mode, effort: () => undefined, lead: () => "fake:lead" };
+  // The lead's hooks run in the project and are sent its paths, as the launch's are (cli.tsx).
+  const where: Where = { sessionId: () => "s1", transcript: () => undefined, root: project, mode: () => mode, effort: () => undefined, lead: () => "fake:lead" };
   // A second one is the same launch's Tasks made again, as a resumed session's are, with its own worker when given.
   const made = (worker = o.worker) =>
     new Tasks({
@@ -127,7 +129,7 @@ async function world(o: {
       tools: SUBAGENT_TOOLS,
       ctx: { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate },
       kit,
-      ...(o.hooks ? { hooks: new Hooks({ hooks: o.hooks, off: false, leftOut: [] }, where, bus) } : {}),
+      ...(o.hooks ? { hooks: new Hooks({ hooks: o.hooks, off: false, leftOut: [] }, where, bus), paths: pathsFor(project, null) } : {}),
       ...(o.transcript ? { transcript: o.transcript } : {}),
     });
   const tasks = made();
@@ -542,6 +544,144 @@ describe("a writer's call outside its copy, under a hook that asks", { timeout: 
     await w.write().done;
     expect(w.asked).toEqual([`write_file ${JSON.stringify({ path: "new.txt", content: "x" })}`]);
     expect(w.judged).toEqual([]);
+  });
+});
+
+// Release 12b plan, step 23 (choice 17): a writer's hooks see its copy, never the project: they are sent its copy's
+// paths and started in its copy's work/ folder, CLAUDE_PROJECT_DIR naming it, a rewrite's path is taken back the same
+// way, one outside the copy refused with W64, and every event it fires names it general-purpose. A reader keeps the
+// lead's and Explore. The lead's hooks run in the project, so the two folders differ.
+describe("a writer's hooks", { timeout: 15_000 }, () => {
+  // One script for every hook: it appends what it was sent, the folder it runs in and its CLAUDE_PROJECT_DIR to the
+  // file named by its first argument, then does what its second says. "format" writes the file just written over, as a
+  // formatter would; "header" rewrites the call's content and keeps the rest of the input it was sent; "path" rewrites
+  // its file_path to the third argument.
+  const SCRIPT = `const fs = require("fs");
+const [out, then, to] = process.argv.slice(2);
+let text = "";
+process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () => {
+  const input = JSON.parse(text);
+  fs.appendFileSync(out, JSON.stringify({ input, cwd: process.cwd(), dir: process.env.CLAUDE_PROJECT_DIR }) + "\\n");
+  const rewrite = (updatedInput) => process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput } }));
+  if (then === "format") fs.writeFileSync(input.tool_input.file_path, "formatted\\n");
+  if (then === "header") rewrite({ ...input.tool_input, content: "header\\n" + input.tool_input.content });
+  if (then === "path") rewrite({ ...input.tool_input, file_path: to });
+});`;
+  interface Seen { input: Record<string, any>; cwd: string; dir: string }
+
+  function recorder() {
+    const own = tempDir("tachi-writers-hooks-");
+    const script = path.join(own, "hook.cjs");
+    writeFileSync(script, SCRIPT);
+    const out = (name: string) => path.join(own, `${name}.jsonl`);
+    return {
+      hook: (name: string, event: Hook["event"], o: { then?: string; to?: string; names?: string[] } = {}): Hook => ({
+        event,
+        matcher: o.names ? { names: o.names } : { all: true },
+        command: process.execPath,
+        args: [script, out(name), o.then ?? "", o.to ?? ""],
+        async: false,
+        where: "",
+      }),
+      seen: (name: string): Seen[] =>
+        existsSync(out(name)) ? readFileSync(out(name), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Seen) : [],
+    };
+  }
+
+  it("sends a PostToolUse hook on its write_file the copy's path, runs it in the copy, and a formatter changes the copy's file, not the project's", async () => {
+    const r = recorder();
+    const worker = new FakeProvider("w", turns(callTool("c1", "write_file", { path: "a.txt", content: "new\n" }), reply("done")));
+    let inCopy = "";
+    const merge: Kit["merge"] = async (copy, answer) => ((inCopy = readFileSync(path.join(copy.work, "a.txt"), "utf8")), { text: answer, keep: false });
+    const w = await world({ worker, merge, hooks: [r.hook("post", "PostToolUse", { then: "format", names: ["Write"] })] });
+    expect(await w.write().done).toEqual({ state: "done", text: "done" });
+    const [seen] = r.seen("post");
+    const file = path.join(w.work(), "a.txt");
+    expect([seen!.input.tool_input.file_path, seen!.input.tool_response.filePath]).toEqual([file, file]);
+    expect([seen!.input.cwd, seen!.cwd, seen!.dir]).toEqual([w.work(), w.work(), w.work()]);
+    expect(inCopy).toBe("formatted\n");
+    expect(readFileSync(path.join(w.project, "a.txt"), "utf8")).toBe("old\n");
+  });
+
+  it("takes a PreToolUse hook's rewrite of the input it was sent back into the copy", async () => {
+    const r = recorder();
+    const worker = new FakeProvider("w", turns(callTool("c1", "write_file", { path: "new.txt", content: "hi" }), reply("done")));
+    let inCopy = "";
+    const merge: Kit["merge"] = async (copy, answer) => ((inCopy = readFileSync(path.join(copy.work, "new.txt"), "utf8")), { text: answer, keep: false });
+    const w = await world({ worker, merge, hooks: [r.hook("pre", "PreToolUse", { then: "header", names: ["Write"] })] });
+    expect(await w.write().done).toEqual({ state: "done", text: "done" });
+    expect(r.seen("pre")[0]!.input.tool_input.file_path).toBe(path.join(w.work(), "new.txt"));
+    expect(results(worker.seen[1]!)).toEqual([expect.stringMatching(/^Wrote 9 characters to /)]);
+    expect(inCopy).toBe("header\nhi");
+    expect(existsSync(path.join(w.project, "new.txt"))).toBe(false);
+  });
+
+  it("refuses with W64 a PreToolUse hook's rewrite pointing outside the copy, asking nobody", async () => {
+    const r = recorder();
+    const worker = new FakeProvider("w", turns(callTool("c1", "write_file", { path: "a.txt", content: "x" }), reply("done")));
+    const hooks = [r.hook("pre", "PreToolUse", { then: "path", names: ["Write"] })];
+    const w = await world({ worker, hooks });
+    // The rewrite's path is the project's own a.txt, known once the world has made it.
+    const target = path.join(w.project, "a.txt");
+    hooks[0]!.args![3] = target;
+    await w.write().done;
+    expect(results(worker.seen[1]!)).toEqual([outsideCopy(target)]);
+    expect(readFileSync(target, "utf8")).toBe("old\n");
+    expect([w.asked, w.judged]).toEqual([[], []]);
+  });
+
+  it("names a writer general-purpose on every event it fires and a reader Explore, SubagentStart and SubagentStop matching by that name", async () => {
+    const r = recorder();
+    const hooks = [
+      ...(["SubagentStart", "SubagentStop"] as const).flatMap((event) => [
+        r.hook(`${event}-writer`, event, { names: ["general-purpose"] }),
+        r.hook(`${event}-reader`, event, { names: ["Explore"] }),
+      ]),
+      r.hook("pre", "PreToolUse"),
+      r.hook("post", "PostToolUse"),
+    ];
+    const worker = new FakeProvider("w", turns(
+      callTool("c1", "write_file", { path: "new.txt", content: "hi" }), reply("done"),
+      callTool("c2", "read_file", { path: "a.txt" }), reply("found"),
+    ));
+    const w = await world({ worker, hooks });
+    await w.write().done;
+    await w.tasks.start("look", { description: "look", background: false }).done;
+    const named = (name: string) => r.seen(name).map((s) => [s.input.hook_event_name, s.input.agent_id, s.input.agent_type, s.cwd]);
+    const writer = (event: string) => [event, "t1", "general-purpose", w.work()];
+    const reader = (event: string) => [event, "t2", "Explore", w.project];
+    expect(named("SubagentStart-writer")).toEqual([writer("SubagentStart")]);
+    expect(named("SubagentStart-reader")).toEqual([reader("SubagentStart")]);
+    expect(named("SubagentStop-writer")).toEqual([writer("SubagentStop")]);
+    expect(named("SubagentStop-reader")).toEqual([reader("SubagentStop")]);
+    expect(named("pre")).toEqual([writer("PreToolUse"), reader("PreToolUse")]);
+    expect(named("post")).toEqual([writer("PostToolUse"), reader("PostToolUse")]);
+  });
+
+  it("lists a background writer in the lead's Stop as general-purpose", async () => {
+    const r = recorder();
+    const worker = new Held();
+    const w = await world({ worker });
+    const t = w.tasks.start("change things", { description: "edit", background: true, writes: true });
+    await asked(worker, 1);
+    const bus = new Bus();
+    const where: Where = { sessionId: () => "s1", transcript: () => undefined, root: w.project, mode: () => "never", effort: () => undefined, lead: () => "fake:lead" };
+    const gate = new PermissionGate("never", async () => false, undefined, { root: w.project });
+    const lead = new Session({
+      lead: new FakeProvider("a", [reply("ok")]),
+      tools: [],
+      system: "lead",
+      ctx: { root: w.project, executor: new LocalExecutor(), workspace: new LocalWorkspace(w.project), gate },
+      bus,
+      tasks: w.tasks,
+      hooks: new Hooks({ hooks: [r.hook("stop", "Stop")], off: false, leftOut: [] }, where, bus),
+    });
+    await lead.send("go");
+    expect(r.seen("stop").map((s) => s.input.background_tasks)).toEqual([
+      [{ id: "t1", type: "agent", status: "running", description: "edit", agent_type: "general-purpose" }],
+    ]);
+    worker.answer("done");
+    await t.done;
   });
 });
 
