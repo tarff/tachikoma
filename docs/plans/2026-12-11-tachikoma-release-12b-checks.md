@@ -611,3 +611,72 @@ The full project: an ESTIMATE, not measured.
   each folder on the way to every file, so that work grows faster than the number of files in a
   folder, and `node_modules` holds large folders that the sample does not. Not measured either:
   the walk's one reply for about 16,500 entries, held whole in memory.
+
+### 3.6.1 The full run: the plan, written before it ran
+
+The user's answers after 3.6: the time through the box is usable, with the slow part that is left
+(the per-file folder listing in the take and in the look at all files, and the second read of
+every file) noted as a later improvement; and yes, the full project is copied through the box
+once before step 26. This part says how that one run is made. It was written and committed before
+the run and is not edited afterwards; its result goes in 3.6.2, and both answers in 3.7.
+
+- The question: how long does one writer's copy of the whole project take through a running box,
+  against the same copy on the host?
+- What is copied: the repo itself, with no sample. The copy leaves out `.git` and `.tachikoma`
+  (and any `.git` or `.tachikoma` further down); `node_modules`, files git does not track and
+  files git ignores are in it. Counted on the host while this part was written, by the copy's own
+  rules, with nothing copied: 15,766 files and about 199 MB. The figures in 3.6.2 are the run's own.
+- Through the box: one container from `tachikoma-sandbox:5879e9863c31` (built here, never
+  pulled), started as in 3.5 but over the repo itself, labelled `tachikoma.test` and with a label
+  holding the run's own name. One `writerCopy` through it, into a temporary data folder.
+- **The repo is mounted read-only, by Docker** (the user's answer 82). Tachikoma's own box start
+  always mounts its folder so the box can write, and has no setting for this; no source file is
+  changed. The script's own runner, the one that counts the calls, adds Docker's read-only mark to
+  that one mount as the start command passes through it. Before any copy, the script asks Docker
+  how the folder is mounted in the started container, and stops if it is not read-only. This is
+  the one difference from live mode, where the box may write. Assumed, not measured: a read-only
+  mount reads at the same speed as a writable one.
+- On the host: the container removed first, then one `writerCopy` of the repo without `box`, into
+  a second temporary data folder.
+- One run of each copy, on this PC, with nothing else heavy running beside it, and nothing run in
+  the repo while it runs.
+- The script: the same one as 3.5, unchanged (SHA-256
+  `1ca65f45459edd58b27f5b3f7d5b96882917aea33e84f275035c441071b8048b`), run with `full` as its
+  third argument: `node --import <repo>/node_modules/tsx/dist/esm/index.mjs copy-time.mjs <repo>
+  <scratch folder> full`. In this mode it makes no sample: its own folder holds only the two data
+  folders.
+- Before the container starts, it lists every entry under the repo (`.git`, `node_modules`,
+  ignored and untracked files included) with its kind, size, modified time and, for a link, where
+  it points, and lists it again after the container is removed. A difference is printed path by
+  path for the user to judge. The list compares details, not contents, and cannot show that
+  nothing was written and put back: the read-only mount is what protects the repo, and the list is
+  a check alongside it. The user's own programs changing a file meanwhile would show up in it too.
+  Read once while this part was written: 17,801 entries, in about 1 s.
+- Disk: just before the container starts, the script reads the scratch disk's free space and
+  stops if it is less than four times the counted bytes. Four times (two copies, each holding the
+  project twice) is the size of the file data alone, not an exact figure for the disk used. While
+  this part was written: about 797 MB of file data against about 282,950 MB free.
+- The same rerun rule as 3.5: a run that stops before the copy through the box has started
+  measured nothing and may be started again once the cause is fixed, and 3.6.2 says so; after
+  that, no second run without asking the user.
+
+What 3.6.2 will report: the same figures as 3.6, for the whole project, as measured (not an
+estimate), with the read-only mount named beside them as the one difference from live mode; the
+two estimates in 3.6 beside the measured time; what Docker said about the mount; the free space
+the script read and four times the bytes; and the before-and-after list's result.
+
+The checks, each stated on its own in 3.6.2: 3.5's checks 1 to 7, with these changes.
+
+- Check 4: the run's own folder, and so the two data folders in it, does not exist.
+- Check 6: the full mode's own count check: the fresh count of the whole project, by the copy's
+  rules, gives the full host manifest's file count and byte sum. Check 2 still compares the host
+  and box manifests in full.
+- Check 7: 3.6.1 was committed before the run and is unchanged.
+- Three more: 8. Docker reported the folder mounted read-only before any copy; 9. the free space
+  was read just before the run and was enough; 10. the before-and-after list showed no
+  difference, or its differences are listed for the user.
+
+Known limits: one run, so no spread; one machine; the read-only mount, as above; the repo is read
+as it is, so a file changed between the two copies would make the manifests differ (check 2 would
+fail and say so, not hide it); and the box's walk of the whole project comes back as one reply
+held whole in memory, which this run measures only as the host process's peak memory.
