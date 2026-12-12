@@ -21634,3 +21634,56 @@ describe("stopping a writer and its merge in the window", () => {
     expect(existsSync(path.join(m.ctx.root, "new.txt"))).toBe(false);
   });
 });
+
+// Release 12b plan, step 22 (choices 24 and 25): every W76 state keeps a writer running, so /rewind, /clear and /resume
+// are refused with the usual line while it runs, while it waits for the user's answer to merge and while it waits to
+// merge. A merge question takes the keys and holds the queue (phase.ts), so the command for that state is typed during a
+// turn, waits in the queue while the question is open, and once it is answered is refused, the writer then waiting to
+// merge behind a lock the test holds.
+describe("no switching while a writer runs or merges", () => {
+  type State = "running" | "waiting for the answer" | "waiting to merge";
+  const cases = (["/rewind", "/clear", "/resume"] as const).flatMap((command) =>
+    (["running", "waiting for the answer", "waiting to merge"] as State[]).map((state) => [command, state] as const),
+  );
+  const writing = () => new FakeProvider("w", [callTool("w1", "write_file", { path: "new.txt", content: "hi\n" }), reply("done")]);
+  const writer = (tasks: Tasks) => tasks.all[0] as SubagentTask;
+
+  it.each(cases)("refuses %s while a writer is %s", async (command, state) => {
+    const refused = `${command} waits until no subagent or command is running: t1 still running. /tasks stop stops them.`;
+    const lead = new Held("fake:a");
+    const worker = state === "running" ? new Held("fake:w") : writing();
+    const asking = state === "waiting for the answer";
+    const m = await mount([], { lead, worker, writes: true, mode: asking ? "ask" : "project", save: true });
+    let free = () => {};
+    let lock: Promise<void> | undefined;
+    if (state !== "running") {
+      lock = inMergeLock(m.ctx.root, () => new Promise<void>((resolve) => (free = resolve)), { data: m.data! });
+      await waitFor(() => existsSync(mergeLockFile(m.ctx.root, m.data!)));
+    }
+    if (asking) {
+      await type(m.app, "go");
+      await waitFor(() => lead.asked.length === 1);
+      await type(m.app, command);
+    }
+    m.tasks.start("change things", { description: "edit", background: true, writes: true });
+    if (state === "running") await waitFor(() => (worker as Held).asked.length === 1);
+    if (asking) {
+      await waitFor(() => writer(m.tasks).stage === "answer");
+      lead.answer("lead done");
+      await until(m.app, "lead done");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(m.app.lastFrame()).not.toContain(refused); // held in the queue while the question is open
+      expect([writer(m.tasks).state, writer(m.tasks).stage]).toEqual(["running", "answer"]);
+      await press(m.app, "y");
+    }
+    if (state !== "running") await waitFor(() => writer(m.tasks).stage === "toMerge");
+    if (!asking) await type(m.app, command);
+    await until(m.app, refused);
+    expect(writer(m.tasks).state).toBe("running");
+    // Let it end.
+    if (state === "running") (worker as Held).answer("done");
+    free();
+    await lock;
+    await writer(m.tasks).done;
+  });
+});

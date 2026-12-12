@@ -23,7 +23,7 @@ import type { Invoked } from "../skills/invoke.js";
 import { askOffer, keptOf, offerRequest, type Tried } from "../skills/offer.js";
 import { fromRoot } from "../skills/paths.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
-import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
+import { InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
 import { limitsText, noSubagent, notRun, stoppedPartWay } from "./budgetText.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
@@ -267,6 +267,14 @@ export interface Rewindable {
   prompts: { n: number; words: string; files: number }[];
   kept?: Kept;
   place?: string;
+}
+
+// The lead's file copies' answer to "about to change this file" (tools/tool.ts, Changing), told after the write how it
+// ended; a writer's merge also gives the executable bit it wrote, or `sha256` null for a file it deleted (release 12b
+// plan, step 22).
+export interface Recording {
+  refused?: string;
+  ended(how: { sha256: string | null; exec?: boolean } | "threw" | "never"): void;
 }
 
 // A lead switch's PostModelSwitch hooks (Session.#switched; release 8e plan, step 14): `answered` once they have, and
@@ -2541,9 +2549,18 @@ export class Session {
     return [result(call, output === null ? text : truncate(output), false), "ok"];
   }
 
+  // A writer's merge into the lead's folder, recorded for Restore code as the lead's own write is (release 12b plan, step
+  // 22): asked as the merge is written, so its files go under the latest typed prompt then (the turn running, or between
+  // turns the last one so far), never the one the writer started under, each announced before it is written and told
+  // after how it ended, a merge's "after" holding the executable bit, or no file. None where the lead's writes take
+  // no copies.
+  recordMerge(): ((abs: string) => Promise<Recording>) | undefined {
+    return this.#changing();
+  }
+
   // The lead's file copies around one write (release 9 plan, step 12): only with a store and a saved session, never a
   // subagent's, under the latest typed prompt (assumption 9), none before the first.
-  #changing(): ToolContext["changing"] {
+  #changing(): ((abs: string) => Promise<Recording>) | undefined {
     const store = this.opts.checkpoints;
     const t = this.#transcript;
     const n = this.latestPrompt;
@@ -2556,7 +2573,7 @@ export class Session {
   // elsewhere (#recorded), and only when no record could be kept anywhere is the write refused, with nothing kept (Q20
   // (a)). After it: the fingerprint written, or the announcement taken back when the write never began, a row that
   // fails then recorded as any is; a write that threw gets no row, leaving the fingerprint not known (assumption 16).
-  async #change(store: Checkpoints, t: Transcript, n: number, abs: string): Promise<Changing> {
+  async #change(store: Checkpoints, t: Transcript, n: number, abs: string): Promise<Recording> {
     const folder = path.dirname(pathsOf(t.file).pictures);
     const a = await store.before(folder, n, abs);
     const lost = this.#recorded(store, t, folder, n, a.unwritten);
@@ -2575,7 +2592,7 @@ export class Session {
     return {
       ended: (how) => {
         if (how === "threw") return;
-        const failed = how === "never" ? store.never(folder, a.change) : store.ended(folder, a.change, how.sha256);
+        const failed = how === "never" ? store.never(folder, a.change) : store.ended(folder, a.change, how.sha256, how.exec);
         if (failed !== null) this.#recorded(store, t, folder, n, failed);
       },
     };

@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { Checkpoints } from "../../src/core/checkpoints.js";
+import { type RestoreHooks, restoreCode } from "../../src/core/restore.js";
+import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
@@ -325,6 +328,76 @@ describe("recovering a merge cut short, with the executable bit", () => {
     chmodSync(path.join(w.target, "run.sh"), 0o644);
     expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: ["run.sh"] });
     expect([bits(path.join(w.target, "run.sh")), readFileSync(path.join(w.target, "run.sh"), "utf8")]).toEqual([0o644, "echo bye\n"]);
+  });
+});
+
+// Release 12b plan, step 22: Restore code after a merge, whose record holds the executable bit it wrote (writer.ts,
+// recorded), on the host workspace; the same through a real box is in tests/sandbox/boxWorkspace.test.ts.
+describe("Restore code after a merge, with the executable bit", () => {
+  // A project and a session's folder of the test's own, the store of copies over the project in "off", and one prompt.
+  async function restoring() {
+    const dir = realpathSync.native(tempDir("tachi-restore-linux-"));
+    const root = path.join(dir, "project");
+    mkdirSync(root);
+    const folder = path.join(dir, "sessions", "s1");
+    const workspace = new LocalWorkspace(root);
+    const store = new Checkpoints(workspace, "off");
+    const at = (rel: string) => path.join(root, rel);
+    // A merge's record of `rel` under prompt 1, as the merge makes it: announced, written with `mode`, its after recorded.
+    const merged = async (rel: string, body: string, mode: number) => {
+      const a = await store.before(folder, 1, at(rel));
+      writeFileSync(at(rel), body);
+      chmodSync(at(rel), mode);
+      store.ended(folder, a.change, sha(body), (mode & 0o100) !== 0);
+    };
+    const restore = async (o: { answer?: boolean; hooks?: RestoreHooks } = {}) => {
+      const asked: string[][] = [];
+      const got = await restoreCode({
+        store,
+        workspace,
+        folder,
+        read: { accepted: [{ n: 1, words: "prompt 1", copies: "off", at: 1 }], incomplete: [] },
+        n: 1,
+        ask: async (names) => (asked.push(names), o.answer ?? true),
+        ...(o.hooks && { hooks: o.hooks }),
+      });
+      return { got, asked };
+    };
+    return { at, merged, restore };
+  }
+
+  it.skipIf(!linux)(`puts back a merged change to the executable bit alone ${ONLY}`, async () => {
+    const r = await restoring();
+    writeFileSync(r.at("run.sh"), "echo hi\n");
+    chmodSync(r.at("run.sh"), 0o644);
+    await r.merged("run.sh", "echo hi\n", 0o755);
+    const { got, asked } = await r.restore();
+    expect(got).toMatchObject({ kind: "done", put: 1, notPut: [] });
+    expect(asked).toEqual([]);
+    expect([bits(r.at("run.sh")), readFileSync(r.at("run.sh"), "utf8")]).toEqual([0o644, "echo hi\n"]);
+  });
+
+  it.skipIf(!linux)(`asks about a merged file whose executable bit was changed before the question, as about any file changed ${ONLY}`, async () => {
+    const r = await restoring();
+    writeFileSync(r.at("run.sh"), "echo hi\n");
+    chmodSync(r.at("run.sh"), 0o644);
+    await r.merged("run.sh", "echo bye\n", 0o755);
+    chmodSync(r.at("run.sh"), 0o644);
+    const { got, asked } = await r.restore({ answer: false });
+    expect(asked).toEqual([[r.at("run.sh")]]);
+    expect(got).toEqual({ kind: "declined" });
+    expect([bits(r.at("run.sh")), readFileSync(r.at("run.sh"), "utf8")]).toEqual([0o644, "echo bye\n"]);
+  });
+
+  it.skipIf(!linux)(`leaves a merged file whose executable bit is changed after the question as it is, saying it changed while asked ${ONLY}`, async () => {
+    const r = await restoring();
+    writeFileSync(r.at("run.sh"), "echo hi\n");
+    chmodSync(r.at("run.sh"), 0o644);
+    await r.merged("run.sh", "echo bye\n", 0o755);
+    const { got, asked } = await r.restore({ hooks: { begun: () => chmodSync(r.at("run.sh"), 0o644) } });
+    expect(asked).toEqual([]);
+    expect(got).toMatchObject({ kind: "done", put: 0, notPut: [{ path: r.at("run.sh"), reason: REWIND_WORDS.reasons.changedWhileAsked }] });
+    expect([bits(r.at("run.sh")), readFileSync(r.at("run.sh"), "utf8")]).toEqual([0o644, "echo bye\n"]);
   });
 });
 

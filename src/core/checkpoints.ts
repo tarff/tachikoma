@@ -26,10 +26,12 @@ const COPY_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 type Copy = { name: string; sha256: string; mode: number } | "absent" | "failed";
 // The rows, each about one file (`path`, its key: its real place, before) in one place: a change announced before the
 // write (`abs`: the path the file tool gave), its fingerprint after it, a write that never began (which takes the
-// announcement back), and a restore's result (`sha256` null: no file is there).
+// announcement back), and a restore's result (`sha256` null: no file is there). A merge's "after" (release 12b plan,
+// step 22) also holds the file's executable bit (`exec`), or `sha256` null for a file it deleted; the lead's own never
+// does, and rows written before 12b hold neither.
 type Row =
   | { t: "about"; id: string; n: number; place: string; path: string; abs: string; copy?: Copy }
-  | { t: "ended"; id: string; place: string; path: string; sha256: string }
+  | { t: "ended"; id: string; place: string; path: string; sha256: string | null; exec?: boolean }
   | { t: "never"; id: string; place: string; path: string }
   | { t: "restored"; place: string; path: string; sha256: string | null };
 type About = Extract<Row, { t: "about" }>;
@@ -50,14 +52,17 @@ export interface Announced {
 }
 
 // The fingerprint the lead, or a restore, last left on a file: none known after a change announced with no row after it
-// (assumption 16), "absent" after a restore deleted it.
-export type Last = { sha256: string } | "absent" | "unknown";
+// (assumption 16), "absent" after a restore deleted it. A merge's leaves the executable bit too (`exec`), or "absent"
+// for a file it deleted (release 12b plan, step 22).
+export type Last = { sha256: string; exec?: boolean } | "absent" | "unknown";
 
 // A file changed from a prompt on, and what to put back: the copy from the lowest-numbered prompt at or above it (as
-// swapIn takes it), "delete" (the lead made it), or "cannot" (that copy failed; no later one stands in for it).
+// swapIn takes it), "delete" (the lead made it), or "cannot" (that copy failed; no later one stands in for it). `exec`,
+// the copy's executable bit, which the swap sets, only when a merge changed the file from the prompt on, as a merge can
+// change the bit and the lead's own edits never do (release 12b plan, step 22).
 export interface PutBack {
   path: string;
-  put: { from: string; sha256: string; mode: number } | "delete" | "cannot";
+  put: { from: string; sha256: string; mode: number; exec?: boolean } | "delete" | "cannot";
   last: Last;
 }
 
@@ -147,9 +152,11 @@ export class Checkpoints {
   }
 
   // After a write that worked: the fingerprint of the bytes written, which makes the file trusted again. A write that
-  // threw gets no row. Answers the error, or null.
-  ended(folder: string, change: Change, sha256: string): string | null {
-    return append(path.join(folder, CHECKPOINTS), { t: "ended", id: change.id, place: this.place, path: change.path, sha256 });
+  // threw gets no row. A merge's (release 12b plan, step 22) gives the executable bit it wrote too, or null for a file it
+  // deleted. Answers the error, or null.
+  ended(folder: string, change: Change, sha256: string | null, exec?: boolean): string | null {
+    const row: Row = { t: "ended", id: change.id, place: this.place, path: change.path, sha256, ...(exec !== undefined && { exec }) };
+    return append(path.join(folder, CHECKPOINTS), row);
   }
 
   // A write that never began (the stop came while the copy was being taken, release 9 plan, rev 3): the announcement
@@ -215,7 +222,7 @@ export class Checkpoints {
         if (r.t === "about") {
           before.set(r.id, state);
           state = "unknown";
-        } else if (r.t === "ended") state = { sha256: r.sha256 };
+        } else if (r.t === "ended") state = r.sha256 === null ? "absent" : { sha256: r.sha256, ...(r.exec !== undefined && { exec: r.exec }) };
         else if (r.t === "never") state = before.get(r.id) ?? state;
         else state = r.sha256 === null ? "absent" : { sha256: r.sha256 };
       }
@@ -265,6 +272,14 @@ export class Checkpoints {
           const was = firsts.get(r.path);
           if (was === undefined || r.n < was.n) firsts.set(r.path, r as About & { copy: Copy });
         }
+        // The files a merge changed from the prompt on: its "after" holds a bit, or no file (step 22).
+        const at = new Map(changes.map((r) => [r.id, r]));
+        const merged = new Set(
+          rows.flatMap((r) => {
+            const about = r.t === "ended" && (r.exec !== undefined || r.sha256 === null) ? at.get(r.id) : undefined;
+            return about !== undefined && about.place === this.place && about.n >= n ? [about.path] : [];
+          }),
+        );
         return [...firsts.values()].map(({ path: file, copy }) => ({
           path: file,
           put:
@@ -272,7 +287,12 @@ export class Checkpoints {
               ? "delete"
               : copy === "failed"
                 ? "cannot"
-                : { from: path.join(folder, CHECKPOINTS, copy.name), sha256: copy.sha256, mode: copy.mode },
+                : {
+                    from: path.join(folder, CHECKPOINTS, copy.name),
+                    sha256: copy.sha256,
+                    mode: copy.mode,
+                    ...(merged.has(file) && { exec: (copy.mode & 0o100) !== 0 }),
+                  },
           last: last(file),
         }));
       },
@@ -312,7 +332,7 @@ function valid(r: unknown): r is Row {
   const sha = (v: unknown) => typeof v === "string";
   if (o.t === "restored") return o.sha256 === null || sha(o.sha256);
   if (typeof o.id !== "string") return false;
-  if (o.t === "ended") return sha(o.sha256);
+  if (o.t === "ended") return (o.sha256 === null || sha(o.sha256)) && (o.exec === undefined || typeof o.exec === "boolean");
   if (o.t === "never") return true;
   if (o.t !== "about" || !Number.isSafeInteger(o.n) || typeof o.abs !== "string") return false;
   const c = o.copy as Record<string, unknown> | string | undefined | null;

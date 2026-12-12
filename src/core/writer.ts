@@ -17,6 +17,7 @@ import { keep, removeWriter, writerCopy, writerLock, type WriterRecord } from ".
 import type { Place } from "../tools/files.js";
 import type { Tool } from "../tools/tool.js";
 import { type Action, Declined, type MergeChanges, type Own, type Owner, type PermissionGate, StoppedFirst, visible } from "./permissions.js";
+import type { Recording } from "./session.js";
 import { errorText } from "./types.js";
 import {
   conflictOff,
@@ -121,7 +122,8 @@ export async function finish(kit: Kit, copy: WriterCopy, answer: string | undefi
 // What the real merge needs from the launch (step 20; cli.tsx gives it with the sandbox off): the lead's gate, the folder
 // merged into on the host and the data folder its lock is kept in, W73's and W74's `where`, the call that tells the
 // lead's session files changed (its index and file-change hooks; Session.filesMayHaveChanged), and `say`, a grey line to
-// the user (W78 while another process holds the lock, W80).
+// the user (W78 while another process holds the lock, W80). `record` (step 22; Session.recordMerge), asked as the merge
+// is written: each file's record for Restore code, as the lead's own writes are recorded, or none.
 export interface MergeInto {
   gate: PermissionGate;
   folder: string;
@@ -129,6 +131,7 @@ export interface MergeInto {
   where: string;
   filesChanged: () => void;
   say: (line: string) => void;
+  record?: () => ((abs: string) => Promise<Recording>) | undefined;
 }
 
 // Release 12b plan, step 20: the real merge of a finished writer's copy into the folder it was taken from, on the host.
@@ -145,7 +148,8 @@ export interface MergeInto {
 // `the merge was cancelled before anything was written`) and the copy kept; a check under way is handed the stop and
 // waited for to its next look, copy or write (merge.ts, checkMerge), so it writes nothing more into the writer's
 // conflicts/ and its scratch is gone before the copy is kept (step 21's review). Once writing has begun nothing
-// cancels it: it finishes, or undoes itself.
+// cancels it: it finishes, or undoes itself. Step 22: as writing begins, under the lock, its files are recorded for
+// Restore code (recorded), and told after how the write ended.
 export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: MergeInto): Promise<{ text: string | ((kept: boolean) => string); keep: boolean }> {
   const { id, description } = w;
   const after = (line: string) => `${answer}\n\n${line}`;
@@ -195,8 +199,12 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
           stop.signal.throwIfAborted(); // the last point a stop cancels it (step 21)
           writing = true;
           w.stage("writing");
+          const told = await recorded(m.record?.(), m.folder, decided.write);
+          if ("refused" in told) return { written: { kind: "refused", why: told.refused } };
           const backups = backupsPlace({ kind: "project", project: m.folder }, session, id);
-          return { written: await writeMerge(copy, target, m.folder, { ...fresh, write: decided.write }, { backups }) };
+          const written = await writeMerge(copy, target, m.folder, { ...fresh, write: decided.write }, { backups });
+          told.ended(written);
+          return { written };
         },
         { data: m.data, say: m.say, signal: stop.signal },
       );
@@ -227,6 +235,39 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
   } finally {
     w.signal?.removeEventListener("abort", cancel);
   }
+}
+
+// Release 12b plan, step 22: a merge's files recorded for Restore code as the lead's own writes are (`record`,
+// Session.recordMerge), each announced, with its copy from before as the lead's first change of a file under a prompt
+// takes one, before anything is written. A record refused, as no record could be kept anywhere (release 9's Q20 (a)),
+// takes back those already announced and refuses the merge with nothing written, as the lead's own write is refused.
+// Once written (`ended`): each file's "after", its hash and executable bit, or no file for a delete; for a merge undone,
+// a file the undo put back as it was is taken back, as a write that never began is, and a file the undo had to leave
+// alone, or every file when the undo itself failed, gets no "after", its fingerprint not known, as after a write that
+// threw. Nothing is recorded without `record`.
+async function recorded(
+  record: ((abs: string) => Promise<Recording>) | undefined,
+  folder: string,
+  files: Planned[],
+): Promise<{ refused: string } | { ended(written: Written): void }> {
+  const told: { f: Planned; r: Recording }[] = [];
+  for (const f of record ? files : []) {
+    const r = await record!(path.join(folder, ...f.path.split("/")));
+    if (r.refused !== undefined) {
+      for (const t of told) t.r.ended("never");
+      return { refused: r.refused };
+    }
+    told.push({ f, r });
+  }
+  return {
+    ended: (written) => {
+      for (const { f, r } of told) {
+        if (written.kind === "done") r.ended(f.source ? { sha256: f.source.sha256, exec: f.source.exec } : { sha256: null });
+        else if (written.kind === "refused" || (written.kind === "undone" && !written.changed.includes(f.path))) r.ended("never");
+        else r.ended("threw");
+      }
+    },
+  };
 }
 
 // The merge's decisions (release 12b plan, step 19; design, section 2, "Merging back", step 1's table), from a checked

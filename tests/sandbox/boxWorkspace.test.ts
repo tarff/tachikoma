@@ -3,6 +3,9 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, type TestContext } from "vitest";
+import { Checkpoints } from "../../src/core/checkpoints.js";
+import { restoreCode } from "../../src/core/restore.js";
+import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
@@ -234,6 +237,44 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     const swap = async () => sh(`cp ${staged} ${staged}.x && mv -f ${staged}.x ${staged}`);
     expect(await ws.swapIn(b, await copies.copy("echo bye\n", 0o644), await expectOf(ws, b), { named, read: swap })).toEqual({ kind: "skipped", why: "staged" });
     expect(await ws.readText(b)).toBe("echo hi\n");
+  });
+
+  // Release 12b plan, step 22: Restore code through the box's swap after a merge whose record holds the executable bit it
+  // wrote (writer.ts, recorded), in a folder shown to hold the bit: a merged change to the bit alone is put back, and a
+  // merged file whose bit is changed after the question is refused, keeping the bit then set.
+  it("puts a merged file's old executable bit back through the box's swap, and refuses one whose bit changed after the question", async (ctx) => {
+    const { box } = await realBox(ctx, {});
+    const folder = await bitFolder(ctx, box);
+    const ws = new BoxWorkspace(box.id, docker, folder);
+    const sh = async (command: string) => expect(await box.exec(command, folder)).toMatchObject({ code: 0 });
+    const modeOf = async (name: string) => (await box.exec(`stat -c %a ${name}`, folder)).stdout.trim();
+    const sessions = tempDir("tachi-boxws-session-");
+    const store = new Checkpoints(ws, "live");
+    // A merge's record under prompt 1, as the merge makes it: announced, written in the box with `mode`, its after recorded.
+    const merged = async (name: string, body: string, mode: "644" | "755") => {
+      const a = await store.before(sessions, 1, `${folder}/${name}`);
+      await ws.writeText(`${folder}/${name}`, body);
+      await sh(`chmod ${mode} ${name}`);
+      store.ended(sessions, a.change, createHash("sha256").update(body).digest("hex"), mode === "755");
+    };
+    await ws.writeText(`${folder}/a.sh`, "echo hi\n");
+    await ws.writeText(`${folder}/b.sh`, "echo hi\n");
+    await sh("chmod 644 a.sh b.sh");
+    await merged("a.sh", "echo hi\n", "755");
+    await merged("b.sh", "echo bye\n", "755");
+    const asked: string[][] = [];
+    const got = await restoreCode({
+      store,
+      workspace: ws,
+      folder: sessions,
+      read: { accepted: [{ n: 1, words: "prompt 1", copies: "live", at: 1 }], incomplete: [] },
+      n: 1,
+      ask: async (names) => (asked.push(names), true),
+      hooks: { begun: () => sh("chmod 644 b.sh") },
+    });
+    expect(asked).toEqual([]);
+    expect(got).toMatchObject({ kind: "done", put: 1, notPut: [{ path: `${folder}/b.sh`, reason: REWIND_WORDS.reasons.changedWhileAsked }] });
+    expect([await modeOf("a.sh"), await ws.readText(`${folder}/a.sh`), await modeOf("b.sh"), await ws.readText(`${folder}/b.sh`)]).toEqual(["644", "echo hi\n", "644", "echo bye\n"]);
   });
 
   // Release 12b plan, step 16: a writer's merge written through a real box, each copy taken through it (step 9), and one

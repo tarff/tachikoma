@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
@@ -580,5 +580,59 @@ describe("the store of file copies", () => {
         [at("new.txt"), "absent"],
       ]);
     }
+  });
+
+  // Release 12b plan, step 22: a merge's record of each file it writes, kept as the lead's own is, its "after" holding the
+  // file's executable bit beside its hash, or that no file is there for a file it deleted; the copy's bit is then given
+  // to put back for a file a merge changed from the prompt on, and for no other.
+  it("records a merge's after, a deleted file as no file there and a written one with its executable bit, and gives the copy's bit to put back", async () => {
+    const { folder, ws, at } = setup();
+    const store = new Checkpoints(ws, "A");
+    writeFileSync(at("a.txt"), "v0");
+    writeFileSync(at("gone.txt"), "bye");
+    writeFileSync(at("lead.txt"), "l0");
+    const a = await store.before(folder, 1, at("a.txt"));
+    writeFileSync(at("a.txt"), "v1");
+    expect(store.ended(folder, a.change, sha("v1"), true)).toBeNull();
+    const g = await store.before(folder, 1, at("gone.txt"));
+    unlinkSync(at("gone.txt"));
+    expect(store.ended(folder, g.change, null)).toBeNull();
+    const n = await store.before(folder, 1, at("new.txt"));
+    writeFileSync(at("new.txt"), "made");
+    expect(store.ended(folder, n.change, sha("made"), false)).toBeNull();
+    await write(store, folder, 1, at("lead.txt"), "l1");
+    for (const s of [store, new Checkpoints(ws, "A")]) {
+      expect(s.open(folder, { accepted: all("A", 1), incomplete: [] }).list(1)).toEqual([
+        { path: at("a.txt"), put: { from: expect.any(String), sha256: sha("v0"), mode: expect.any(Number), exec: false }, last: { sha256: sha("v1"), exec: true } },
+        { path: at("gone.txt"), put: { from: expect.any(String), sha256: sha("bye"), mode: expect.any(Number), exec: false }, last: "absent" },
+        { path: at("new.txt"), put: "delete", last: { sha256: sha("made"), exec: false } },
+        { path: at("lead.txt"), put: { from: expect.any(String), sha256: sha("l0"), mode: expect.any(Number) }, last: { sha256: sha("l1") } },
+      ]);
+    }
+  });
+
+  it("gives the copy's bit for a file a merge changed at or after the prompt, whoever changed it last, and skips a merge's row whose bit is not true or false", async () => {
+    const { folder, ws, at } = setup();
+    const store = new Checkpoints(ws, "A");
+    writeFileSync(at("x.txt"), "x0");
+    writeFileSync(at("y.txt"), "y0");
+    // x: the lead's edit at prompt 1, a merge's at prompt 2; y: a merge's at prompt 1, the lead's at prompt 2.
+    await write(store, folder, 1, at("x.txt"), "x1");
+    const x = await store.before(folder, 2, at("x.txt"));
+    writeFileSync(at("x.txt"), "x2");
+    store.ended(folder, x.change, sha("x2"), false);
+    const y = await store.before(folder, 1, at("y.txt"));
+    writeFileSync(at("y.txt"), "y1");
+    store.ended(folder, y.change, sha("y1"), false);
+    await write(store, folder, 2, at("y.txt"), "y2");
+    const kept = store.open(folder, { accepted: all("A", 2), incomplete: [] });
+    const bits = (n: number) => kept.list(n).map((e) => [path.basename(e.path), typeof e.put === "object" && "exec" in e.put]);
+    expect(bits(1)).toEqual([["x.txt", true], ["y.txt", true]]);
+    expect(bits(2)).toEqual([["x.txt", true], ["y.txt", false]]);
+    // A row naming a bit that is neither: skipped, so the fingerprint after the change is not known.
+    const z = await store.before(folder, 3, at("z.txt"));
+    writeFileSync(at("z.txt"), "z");
+    appendFileSync(path.join(folder, CHECKPOINTS, LIST), `${JSON.stringify({ t: "ended", id: z.change.id, place: "A", path: z.change.path, sha256: sha("z"), exec: "yes" })}\n`);
+    expect(store.open(folder, { accepted: all("A", 3), incomplete: [] }).list(3)).toEqual([{ path: at("z.txt"), put: "delete", last: "unknown" }]);
   });
 });

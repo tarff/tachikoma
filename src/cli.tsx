@@ -901,8 +901,8 @@ const closedTasks = () =>
   tasks.all.some((t) => t.kind === "command" && t.state === "stopped" && t.stoppedBy === undefined);
 // A writer's kit (release 12b plan, steps 18 and 20), with the sandbox off: delegate's `write` starts a subagent that
 // writes in its own copy of the project, merged back into the project when it ends (writer.ts, mergeCopy), through the
-// lead's gate; the lead's session is told files changed, so its index and file-change hooks see the merge; a kept copy's
-// folders become places the lead may read.
+// lead's gate; the lead's session is told files changed, so its index and file-change hooks see the merge, and records the
+// merge's files for Restore code as its own writes are (step 22); a kept copy's folders become places the lead may read.
 const kit: Kit | undefined =
   sandbox === "off"
     ? {
@@ -919,6 +919,7 @@ const kit: Kit | undefined =
             where: WHERE.project,
             filesChanged: () => session.filesMayHaveChanged(),
             say: (line) => bus.emit("note", line),
+            record: () => session.recordMerge(),
           }),
         kept: (copy) => void leadPlaces.push(...keptPlaces(copy)),
       }

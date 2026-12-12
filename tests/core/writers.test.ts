@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, type Mock, onTestFinished, vi } from "vitest";
 import { z } from "zod";
@@ -6,7 +6,9 @@ import { withLock } from "../../src/auth/lock.js";
 import { privateDir } from "../../src/auth/private.js";
 import { BudgetRefusal } from "../../src/core/budget.js";
 import { judgeNotAsked, subagentStopped } from "../../src/core/budgetText.js";
+import { Checkpoints } from "../../src/core/checkpoints.js";
 import { type Action, type Ask, type Judge, type MergeChanges, type Mode, type Own, type Owner, PermissionGate } from "../../src/core/permissions.js";
+import { Session } from "../../src/core/session.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message, Provider, Turn } from "../../src/core/types.js";
@@ -19,7 +21,7 @@ import { judgeOf } from "../../src/safety/judge.js";
 import { checkMerge, type MergePlan, type Planned, writeMerge } from "../../src/sandbox/merge.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { heldCopies, keptCopies } from "../../src/sandbox/writerCopy.js";
-import { type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
+import { editFileTool, type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
 import { Bus, callTool, FakeProvider, fileTempDir, Held, reply, tempDir } from "../helpers.js";
@@ -1095,6 +1097,7 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
     headless?: boolean;
     onAsk?: (q: Question) => boolean | Promise<boolean>;
     wrap?: (merge: Kit["merge"]) => Kit["merge"];
+    lead?: Provider;
   }) {
     const top = tempDir("tachi-merge-");
     const data = path.join(top, "data");
@@ -1117,8 +1120,12 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
     const bus = new Bus();
     const notes: string[] = [];
     bus.on("note", (line) => void notes.push(line));
+    // Step 22: with `lead`, the lead's own session (below), whose record of a merge's files the merge is given, as cli.tsx
+    // gives it.
+    let session: Session | undefined;
+    const record = o.lead ? { record: () => session?.recordMerge() } : {};
     const merge: Kit["merge"] = (copy, answer, w) =>
-      mergeCopy(copy, answer, w, { gate, folder: project, data, where: WHERE.project, filesChanged: () => void refreshed++, say: (line) => bus.emit("note", line) });
+      mergeCopy(copy, answer, w, { gate, folder: project, data, where: WHERE.project, filesChanged: () => void refreshed++, say: (line) => bus.emit("note", line), ...record });
     const kit: Kit = {
       folder: project,
       data,
@@ -1160,7 +1167,18 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
     const read = (p: string) => readFileTool.run({ path: p }, ctx);
     const leadWrite = (p: string, content: string) => writeFileTool.run({ path: p, content }, ctx);
     const merges = () => asked.filter((q) => q.summary.startsWith("merge "));
-    return { top, data, project, asked, merges, gate, bus, tasks, write, copyOf, refreshed: () => refreshed, stages, notes, read, leadWrite };
+    // The lead's session, saved in a sessions folder of the test's own and taking file copies in "off" through the lead's
+    // workspace, as the window's lead does (release 9 plan, step 12).
+    let folder = "";
+    if (o.lead) {
+      const sessions = path.join(top, "sessions");
+      privateDir(sessions);
+      folder = path.join(sessions, "s1");
+      const transcript = new Transcript(`${folder}.jsonl`, path.join(folder, "pictures"));
+      transcript.write({ t: "start", v: 1, id: "s1", project, lead: o.lead.id, version: "0.8.0", print: false, system: "t", tools: [] });
+      session = new Session({ lead: o.lead, tools: [writeFileTool, editFileTool], system: "t", ctx, bus, id: "s1", transcript, copies: "off", checkpoints: new Checkpoints(lead, "off") });
+    }
+    return { top, data, project, asked, merges, gate, bus, tasks, write, copyOf, refreshed: () => refreshed, stages, notes, read, leadWrite, session, folder };
   }
   const file = (root: string, rel: string) => readFileSync(path.join(root, ...rel.split("/")), "utf8");
   const writing = (rel: string, content: string, answer = "done") =>
@@ -1523,6 +1541,142 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       expect(file(w.project, "new.txt")).toBe("hi\n");
       expect(existsSync(w.copyOf())).toBe(false);
       expect(w.refreshed()).toBe(1);
+    });
+  });
+
+  // Release 12b plan, step 22: each file a merge writes into the lead's folder is recorded for Restore code as the lead's
+  // own edit is, under the session's latest prompt as the merge is written, in write order among the lead's own records;
+  // a merge undone takes its records back. Choices 24 and 25: every W76 state keeps the writer running, so /rewind, /clear,
+  // /resume and /branch are refused until its merge has ended (the window's own test is in tests/tui/app.test.tsx).
+  describe("Restore code after a merge, and a writer running through its merge", () => {
+    const ORIGINAL = "one\ntwo\nthree\nfour\nfive\n";
+    const edit = (id: string, from: string, to: string) => callTool(id, "edit_file", { path: "a.txt", old_text: from, new_text: to });
+    // The list of the lead's file copies, row by row.
+    const listed = (folder: string) =>
+      readFileSync(path.join(folder, "checkpoints", "list.jsonl"), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { t: string; n?: number; path: string; exec?: boolean });
+    // Restore code to before prompt `n` through the lead's session; the question's lists.
+    const restoring = async (w: Awaited<ReturnType<typeof merging>>, n: number) => {
+      const asked: string[][] = [];
+      const got = await w.session!.restoreCode(n, async (names) => (asked.push(names), true));
+      return { got, asked };
+    };
+
+    it("files a writer started at prompt 1 and merged during prompt 2 under prompt 2, so a rewind to before either gives the right text", async () => {
+      const lead = new Held("fake:a");
+      const worker = new Held();
+      const w = await merging({ worker, lead });
+      const first = w.session!.send("first");
+      await vi.waitFor(() => expect(lead.asked).toHaveLength(1));
+      lead.answer("ok");
+      await first;
+      const t = w.write();
+      await asked(worker, 1);
+      const second = w.session!.send("second");
+      await vi.waitFor(() => expect(lead.asked).toHaveLength(2));
+      lead.answer(edit("c1", "one", "ONE"));
+      await vi.waitFor(() => expect(lead.asked).toHaveLength(3));
+      worker.answer(edit("w1", "five", "FIVE"));
+      await asked(worker, 2);
+      worker.answer("done");
+      expect(await t.done).toEqual({ state: "done", text: "done\n\nMerged 1 file from t1: a.txt." });
+      lead.answer("edited");
+      await second;
+      expect(file(w.project, "a.txt")).toBe("ONE\ntwo\nthree\nfour\nFIVE\n");
+      expect(listed(w.folder).filter((r) => r.t === "about").map((r) => r.n)).toEqual([2, 2]);
+      for (const n of [2, 1]) {
+        const { got, asked: questions } = await restoring(w, n);
+        expect(got).toMatchObject({ kind: "done", notPut: [] });
+        expect(questions).toEqual([]);
+        expect(file(w.project, "a.txt")).toBe(ORIGINAL);
+      }
+    });
+
+    it("files a merge between prompts under the last prompt so far, after the lead's own edits of that prompt", async () => {
+      const lead = new FakeProvider("a", turns(edit("c1", "one", "ONE"), reply("edited")));
+      const worker = new Held();
+      const w = await merging({ worker, lead });
+      const t = w.write();
+      await asked(worker, 1);
+      await w.session!.send("first");
+      worker.answer(callTool("w1", "write_file", { path: "new.txt", content: "hi\n" }));
+      await asked(worker, 2);
+      worker.answer("done");
+      await t.done;
+      const real = (rel: string) => path.join(realpathSync.native(w.project), rel);
+      expect(listed(w.folder).map((r) => [r.t, r.n, r.path, "exec" in r])).toEqual([
+        ["about", 1, real("a.txt"), false],
+        ["ended", undefined, real("a.txt"), false],
+        ["about", 1, real("new.txt"), false],
+        ["ended", undefined, real("new.txt"), true],
+      ]);
+      const { got, asked: questions } = await restoring(w, 1);
+      expect(got).toMatchObject({ kind: "done", put: 2, notPut: [] });
+      expect(questions).toEqual([]);
+      expect([file(w.project, "a.txt"), existsSync(path.join(w.project, "new.txt"))]).toEqual([ORIGINAL, false]);
+    });
+
+    it("takes back the records of a merge that failed and was undone after the lead's edit of the same file, so Restore code gives the right text for both prompts", async () => {
+      const lead = new FakeProvider("a", turns(edit("c1", "one", "ONE"), reply("edited"), edit("c2", "two", "TWO"), reply("edited again")));
+      const worker = new FakeProvider("w", turns(edit("w1", "five", "FIVE"), callTool("w2", "write_file", { path: "b.txt", content: "b\n" }), reply("done")));
+      const w = await merging({ worker, lead });
+      await w.session!.send("first");
+      const real = vi.mocked(writeMerge).getMockImplementation()!;
+      vi.mocked(writeMerge).mockImplementationOnce((copy, target, folder, plan, opts) =>
+        real(copy, target, folder, plan, {
+          ...opts,
+          step: (at, rel) => {
+            if (at === "read" && rel === "b.txt") throw new Error("the disk is full");
+          },
+        }),
+      );
+      expect(await w.write().done).toEqual({ state: "done", text: `done\n\n${nothingMerged("t1", "writing failed and every change was undone (the disk is full)", true)}` });
+      expect([file(w.project, "a.txt"), existsSync(path.join(w.project, "b.txt"))]).toEqual(["ONE\ntwo\nthree\nfour\nfive\n", false]);
+      await w.session!.send("second");
+      const two = await restoring(w, 2);
+      expect([two.got.kind, two.asked, file(w.project, "a.txt")]).toEqual(["done", [], "ONE\ntwo\nthree\nfour\nfive\n"]);
+      const one = await restoring(w, 1);
+      expect(one.got).toMatchObject({ kind: "done", put: 1, notPut: [] });
+      expect([one.asked, file(w.project, "a.txt")]).toEqual([[], ORIGINAL]);
+    });
+
+    // As the lead's own write is refused when no record of it can be kept anywhere (release 9's Q20 (a)).
+    it("refuses a merge with nothing written when a file's record cannot be kept anywhere, taking back those already announced", async () => {
+      const top = tempDir("tachi-merge-record-");
+      const data = path.join(top, "data");
+      vi.stubEnv("TACHI_DATA_DIR", data);
+      const project = path.join(top, "project");
+      mkdirSync(project);
+      writeFileSync(path.join(project, "a.txt"), ORIGINAL);
+      const gate = new PermissionGate("project", async () => true, undefined, { root: project });
+      const told: [string, unknown][] = [];
+      const record = () => async (abs: string) => {
+        const name = path.basename(abs);
+        return { ...(name === "b.txt" && { refused: "no record of b.txt could be kept" }), ended: (how: unknown) => void told.push([name, how]) };
+      };
+      const worker = new FakeProvider("w", turns(edit("w1", "five", "FIVE"), callTool("w2", "write_file", { path: "b.txt", content: "b\n" }), reply("done")));
+      const merge: Kit["merge"] = (copy, answer, w) =>
+        mergeCopy(copy, answer, w, { gate, folder: project, data, where: WHERE.project, filesChanged: () => {}, say: () => {}, record });
+      const kit: Kit = { folder: project, data, session: () => "s1", tools: WRITER_TOOLS, instructions: "", merge };
+      const tasks = new Tasks({ bus: new Bus(), max: 8, worker: () => worker, system: "sub", tools: SUBAGENT_TOOLS, ctx: { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate }, kit });
+      const got = await tasks.start("change things", { description: "edit", background: false, writes: true }).done;
+      expect(got.text).toBe(`done\n\n${nothingMerged("t1", "writing failed and every change was undone (no record of b.txt could be kept)", true)}`);
+      expect([file(project, "a.txt"), existsSync(path.join(project, "b.txt"))]).toEqual([ORIGINAL, false]);
+      expect(told).toEqual([["a.txt", "never"]]);
+    });
+
+    it("keeps the writer running or waiting in every W76 state through its merge", async () => {
+      const seen: [string, string][] = [];
+      const w = await merging({ worker: writing("new.txt", "hi\n"), mode: "ask" });
+      w.bus.on("tasks", () => {
+        const t = w.tasks.all[0] as SubagentTask | undefined;
+        if (t?.stage) seen.push([t.stage, t.state]);
+      });
+      expect((await w.write().done).state).toBe("done");
+      expect([...new Set(seen.map(([stage]) => stage))]).toEqual(["copying", "answer", "toMerge", "checking", "writing"]);
+      expect(seen.filter(([, state]) => state !== "running" && state !== "waiting")).toEqual([]);
     });
   });
 });
