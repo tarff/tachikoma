@@ -2,6 +2,8 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { tryLock, withLock } from "../../src/auth/lock.js";
+import { Budget } from "../../src/core/budget.js";
+import { limitsText } from "../../src/core/budgetText.js";
 import { type Ask, type Judge, type Mode, type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { subagentPrompt } from "../../src/core/prompt.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
@@ -16,6 +18,7 @@ import { judgeOf } from "../../src/safety/judge.js";
 import { keptCopies, writerLock } from "../../src/sandbox/writerCopy.js";
 import type { Place } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
+import { taskRow } from "../../src/tui/TaskPanel.js";
 import { Bus, callTool, reply, tempDir } from "../helpers.js";
 
 // Release 12b plan, step 24: a writer's own subagents (choices 5, 16 and 19; A8, A16). A writer the lead started gets
@@ -79,8 +82,16 @@ const texts = (messages: Message[]) => messages.at(-1)!.parts.flatMap((p) => (p.
 type Question = { summary: string; owner?: Owner };
 
 // A project with a.txt, and a writer's kit that merges into it for real through the lead's gate in `mode`, as cli.tsx
-// gives it with the sandbox off. `onAsk` answers each question (yes when not given).
-async function nest(o: { router: Router; mode?: Mode; max?: number; onAsk?: (q: Question) => boolean; judge?: Judge; hooks?: Hook[] }) {
+// gives it with the sandbox off. `onAsk` answers each question (yes when not given). `budget`: the run's controller.
+async function nest(o: {
+  router: Router;
+  mode?: Mode;
+  max?: number;
+  onAsk?: (q: Question) => boolean | Promise<boolean>;
+  judge?: Judge;
+  hooks?: Hook[];
+  budget?: Budget;
+}) {
   const top = tempDir("tachi-nested-");
   const data = path.join(top, "data");
   vi.stubEnv("TACHI_DATA_DIR", data);
@@ -109,6 +120,7 @@ async function nest(o: { router: Router; mode?: Mode; max?: number; onAsk?: (q: 
     ctx: { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project, places), gate },
     kit,
     ...(o.hooks ? { hooks: new Hooks({ hooks: o.hooks, off: false, leftOut: [] }, where, bus), paths: pathsFor(project, null) } : {}),
+    ...(o.budget ? { budget: o.budget } : {}),
   });
   const stages = new Map<string, (string | undefined)[]>();
   bus.on("tasks", () => {
@@ -122,7 +134,7 @@ async function nest(o: { router: Router; mode?: Mode; max?: number; onAsk?: (q: 
   const write = (task: string, background = false) => tasks.start(task, { description: task.toLowerCase(), background, writes: true });
   const copyOf = (id: string) => path.join(data, "writers", "s1", id);
   const sub = (id: string) => tasks.get(id) as SubagentTask;
-  return { top, data, project, gate, asked, tasks, stages, write, copyOf, work: (id: string) => path.join(copyOf(id), "work"), sub };
+  return { top, data, project, gate, asked, tasks, stages, write, copyOf, work: (id: string) => path.join(copyOf(id), "work"), sub, bus };
 }
 
 const file = (root: string, rel: string) => readFileSync(path.join(root, ...rel.split("/")), "utf8");
@@ -655,5 +667,245 @@ describe("a nested writer's merge through the lead's gate", { timeout: 30_000 },
     expect(w.gate.paused).toBe(false);
     await w.write("PARENT").done;
     expect(w.gate.paused).toBe(true);
+  });
+});
+
+// Release 12b plan, step 25 (the design, section 6): a writer's working time runs from when it has its place until its
+// merge has ended, except while it waits for a place or has a question open, and while it only waits for its own
+// subagents, who count as any subagent does. A fake clock: `tick` moves it on a second and says how much of that second
+// the controller counted.
+function timed(limits?: { cost: number }) {
+  let now = 0;
+  const budget = new Budget({ ...(limits ? { limits } : {}), now: () => now, setTimer: () => 0, clearTimer: () => {} });
+  const tick = () => {
+    const before = budget.snapshot().time.used;
+    now += 1000;
+    return budget.snapshot().time.used - before;
+  };
+  return { budget, tick };
+}
+
+// A turn whose reply reported its cost, in dollars.
+const priced = (turn: Turn, cost: number): Turn => ({ ...turn, cost });
+
+describe("a writer's working time and cost (release 12b plan, step 25)", { timeout: 30_000 }, () => {
+  it("counts a background writer with the lead idle, from taking its copy through its session to checking and " +
+    "writing its merge, and nothing after", async () => {
+    const held = later();
+    const router = new Router({ WORK: [callTool("w1", "write_file", { path: "w.txt", content: "w\n" }), () => held.promise] });
+    const { budget, tick } = timed();
+    const w = await nest({ router, budget });
+    const seen: Record<string, number> = {};
+    w.bus.on("tasks", () => {
+      const stage = (w.tasks.get("t1") as SubagentTask | undefined)?.stage;
+      if (stage !== undefined && !(stage in seen)) seen[stage] = tick();
+    });
+    const writer = w.write("WORK", true);
+    await until(() => expect(router.asked("WORK")).toHaveLength(2));
+    seen.session = tick();
+    held.settle(reply("written"));
+    expect((await writer.done).text).toBe("written\n\nMerged 1 file from t1: w.txt (added).");
+    expect(seen).toEqual({ copying: 1000, session: 1000, toMerge: 1000, checking: 1000, writing: 1000 });
+    expect(tick()).toBe(0);
+    expect(budget.snapshot().time.used).toBe(5000);
+  });
+
+  it("does not count a writer waiting in line for a place to start", async () => {
+    const held = later();
+    const router = new Router({ OTHER: [() => held.promise], WRITE: [reply("nothing to do")] });
+    const { budget, tick } = timed();
+    const w = await nest({ router, max: 1, budget });
+    const reader = w.tasks.start("OTHER", { description: "other", background: true });
+    await until(() => expect(router.asked("OTHER")).toHaveLength(1));
+    const writer = w.write("WRITE", true);
+    expect(writer.state).toBe("waiting");
+    const answered = budget.question("t1"); // the reader holding the place waits for the user
+    expect(tick()).toBe(0);
+    answered();
+    expect(tick()).toBe(1000);
+    held.settle(reply("x"));
+    await reader.done;
+    expect((await writer.done).state).toBe("done");
+  });
+
+  // Answer 70's wait: a writer whose lent place went to a task in line waits in line before its next request.
+  it("does not count a writer waiting in line for a place before its next request", async () => {
+    const child = later();
+    const other = later();
+    const router = new Router({ PARENT: [delegate("p1", "CHILD"), reply("parent done")], CHILD: [() => child.promise], OTHER: [() => other.promise] });
+    const { budget, tick } = timed();
+    const w = await nest({ router, max: 1, budget });
+    const parent = w.write("PARENT");
+    await until(() => expect(router.asked("CHILD")).toHaveLength(1));
+    const reader = w.tasks.start("OTHER", { description: "other", background: true });
+    child.settle(reply("found"));
+    await until(() => expect(router.asked("OTHER")).toHaveLength(1));
+    await until(() => expect(w.sub("t1").state).toBe("waiting"));
+    const answered = budget.question("t3"); // the reader that took the place waits for the user
+    expect(tick()).toBe(0);
+    answered();
+    expect(tick()).toBe(1000);
+    other.settle(reply("other done"));
+    await reader.done;
+    expect((await parent.done).state).toBe("done");
+  });
+
+  it("does not count a writer waiting in line for a place before its merge", async () => {
+    const child = later();
+    const other = later();
+    const router = new Router({
+      PARENT: [delegate("p1", "CHILD", { background: true }), reply("parent done")],
+      CHILD: [() => child.promise],
+      OTHER: [() => other.promise],
+    });
+    const { budget, tick } = timed();
+    const w = await nest({ router, max: 1, budget });
+    const parent = w.write("PARENT");
+    // The parent's wait for its child at its finish lent its place to the child.
+    await until(() => expect(router.asked("CHILD")).toHaveLength(1));
+    const reader = w.tasks.start("OTHER", { description: "other", background: true });
+    // Stopped, the child leaves its parent nothing that wakes it, so no more turn: its place went to the reader in line.
+    w.tasks.stop("t2");
+    await until(() => expect(router.asked("OTHER")).toHaveLength(1));
+    await until(() => expect(w.sub("t1").state).toBe("waiting"));
+    expect(router.asked("PARENT")).toHaveLength(2);
+    const answered = budget.question("t3");
+    expect(tick()).toBe(0);
+    answered();
+    other.settle(reply("other done"));
+    await reader.done;
+    expect((await parent.done).state).toBe("done");
+  });
+
+  it("does not count a writer's merge question while it is open, also after a spending stop ended its model work, " +
+    "and counts its merge after it", async () => {
+    const router = new Router({ WRITE: [callTool("w1", "write_file", { path: "w.txt", content: "w\n" }), reply("written")] });
+    const { budget, tick } = timed({ cost: 100 });
+    const open: number[] = [];
+    let stopping: Promise<void> | undefined;
+    const w = await nest({
+      router,
+      mode: "ask",
+      budget,
+      onAsk: async (q) => {
+        const answered = budget.question(q.owner?.id); // as the window opens it (App.tsx)
+        open.push(tick());
+        budget.settle({ units: 100 }); // the cost limit runs out while the question is open
+        open.push(tick());
+        answered();
+        return true;
+      },
+    });
+    budget.addStopper(() => (stopping = w.tasks.budgetStop(budget.snapshot().blocked!)));
+    let checking: number | undefined;
+    w.bus.on("tasks", () => {
+      if (checking === undefined && w.tasks.get("t1") && w.sub("t1").stage === "checking") checking = tick();
+    });
+    const writer = w.write("WRITE", true);
+    expect((await writer.done).text).toBe("written\n\nMerged 1 file from t1: w.txt (added).");
+    await stopping;
+    expect(open).toEqual([0, 0]);
+    expect(checking).toBe(1000);
+    expect(tick()).toBe(0);
+  });
+
+  it("does not count a parent waiting for a child that waits for the user, and counts again once it is answered", async () => {
+    const child = later();
+    const router = new Router({ PARENT: [delegate("p1", "CHILD"), reply("parent done")], CHILD: [() => child.promise] });
+    const { budget, tick } = timed();
+    const w = await nest({ router, budget });
+    const parent = w.write("PARENT");
+    await until(() => expect(router.asked("CHILD")).toHaveLength(1));
+    expect(tick()).toBe(1000); // the child works
+    const answered = budget.question("t2");
+    expect(tick()).toBe(0);
+    answered();
+    expect(tick()).toBe(1000);
+    child.settle(reply("found"));
+    expect((await parent.done).state).toBe("done");
+    expect(tick()).toBe(0);
+  });
+
+  it("does not count a parent waiting at its finish for a background child that waits for the user", async () => {
+    const child = later();
+    const router = new Router({
+      PARENT: [delegate("p1", "CHILD", { background: true }), reply("parent done"), reply("parent read it")],
+      CHILD: [() => child.promise],
+    });
+    const { budget, tick } = timed();
+    const w = await nest({ router, budget });
+    const parent = w.write("PARENT");
+    await until(() => expect(w.sub("t1").stage).toBe("subagents"));
+    const answered = budget.question("t2");
+    expect(tick()).toBe(0);
+    answered();
+    expect(tick()).toBe(1000);
+    child.settle(reply("found"));
+    expect((await parent.done).state).toBe("done");
+  });
+
+  it("counts overlapping writers and the lead's turn once", async () => {
+    const one = later();
+    const two = later();
+    const router = new Router({ ONE: [() => one.promise], TWO: [() => two.promise] });
+    const { budget, tick } = timed();
+    const w = await nest({ router, budget });
+    const endTurn = budget.turn();
+    const a = w.write("ONE", true);
+    const b = w.write("TWO", true);
+    await until(() => expect([router.asked("ONE").length, router.asked("TWO").length]).toEqual([1, 1]));
+    expect(tick()).toBe(1000);
+    endTurn();
+    expect(tick()).toBe(1000);
+    one.settle(reply("one"));
+    two.settle(reply("two"));
+    await Promise.all([a.done, b.done]);
+    expect(tick()).toBe(0);
+  });
+
+  it("shows a parent's cost as its own and its subagents' together, and each subagent's as its own", async () => {
+    const router = new Router({
+      PARENT: [priced(delegate("p1", "CHILD", { write: true }), 0.25), priced(reply("parent done"), 0.5)],
+      CHILD: [priced(callTool("c1", "write_file", { path: "c.txt", content: "c\n" }), 0.125), priced(reply("child done"), 0.125)],
+    });
+    const w = await nest({ router });
+    await w.write("PARENT").done;
+    expect([w.sub("t1").cost, w.sub("t1").costUnknown, w.sub("t2").cost]).toEqual([1, false, 0.25]);
+    expect(taskRow(w.sub("t1"), 0)[1]!.text).toMatch(/ \$1\.00$/);
+    expect(taskRow(w.sub("t2"), 0)[1]!.text).toMatch(/ \$0\.25$/);
+    // A subagent's cost not known leaves its parent's not known in full either.
+    const unpriced = new Router({ PARENT: [priced(delegate("p1", "CHILD"), 0.25), priced(reply("parent done"), 0.5)], CHILD: [reply("found")] });
+    const v = await nest({ router: unpriced });
+    await v.write("PARENT").done;
+    expect([v.sub("t1").cost, v.sub("t1").costUnknown]).toEqual([0.75, true]);
+    expect(taskRow(v.sub("t1"), 0)[1]!.text).toMatch(/ \$0\.75\+$/);
+  });
+
+  it("tells a writer's requests the run's limits as a reader's are told", async () => {
+    // Each request counted with the controller, as a metered model's is.
+    class Metered extends Router {
+      constructor(scripts: Router["scripts"], private readonly budget: Budget) {
+        super(scripts);
+      }
+      override async complete(req: CompletionRequest): Promise<Turn> {
+        this.budget.takeRequest();
+        return super.complete(req);
+      }
+    }
+    const budget = new Budget({ limits: { requests: 9 } });
+    budget.takeRequest(); // the lead's
+    const told = (used: number) => ({
+      type: "text",
+      text: limitsText({ time: { used: 0, max: undefined }, requests: { used, max: 9 }, cost: { used: 0, max: undefined }, unknown: 0, blocked: undefined }, "working")!,
+      from: "limits",
+    });
+    const look = () => [callTool("l1", "read_file", { path: "a.txt" }), reply("found it")];
+    const router = new Metered({ WRITE: look(), READ: look() }, budget);
+    const w = await nest({ router, budget });
+    await w.write("WRITE").done;
+    await w.tasks.start("READ", { description: "read", background: false }).done;
+    const last = (key: string, n: number) => router.asked(key)[n]!.messages.at(-1)!.parts.at(-1);
+    expect([last("WRITE", 0), last("WRITE", 1)]).toEqual([told(1), told(2)]);
+    expect([last("READ", 0), last("READ", 1)]).toEqual([told(3), told(4)]);
   });
 });

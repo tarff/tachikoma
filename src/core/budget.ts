@@ -118,6 +118,7 @@ export class Budget {
   #works = 0; // background commands, hooks' commands and requests' attempts
   #subagents = new Set<string>(); // subagents with a place, by id
   #questions = new Map<string | undefined, number>(); // questions open for the user, by subagent id (the lead's: undefined)
+  #ownWaits = new Map<string, number>(); // a subagent's own waits for its own subagents, by its id (release 12b)
   #worked = 0;
   #since: number | undefined; // when the working-time clock last started, while it runs
   #stopping = false; // a hard stop's stoppers and abort are running
@@ -159,7 +160,8 @@ export class Budget {
     return this.#begin(() => this.#turns++, () => this.#turns--);
   }
 
-  // A subagent, by its id, from when it has a place until it ends; it does not count while it has a question open.
+  // A subagent, by its id, from when it has a place until it ends; it does not count while it has a question open, or
+  // while it only waits for subagents of its own (`waiting` with its id).
   subagent(id: string): () => void {
     return this.#begin(() => this.#subagents.add(id), () => this.#subagents.delete(id));
   }
@@ -174,9 +176,18 @@ export class Budget {
     return this.#begin(() => add(1), () => add(-1));
   }
 
-  // Something of the lead's that does nothing but wait for a subagent: a `delegate` call's wait, or a fork skill's.
-  waiting(): () => void {
-    return this.#begin(() => this.#waits++, () => this.#waits--);
+  // Something of the lead's that does nothing but wait for a subagent: a `delegate` call's wait, or a fork skill's. With
+  // an id, that subagent's own form (release 12b plan, step 25; the design, section 6): a writer that does nothing but
+  // wait for subagents of its own. It does not count meanwhile, and they count as any subagent does, so its wait counts
+  // unless each of them has a question open or still waits for a place.
+  waiting(subagent?: string): () => void {
+    if (subagent === undefined) return this.#begin(() => this.#waits++, () => this.#waits--);
+    const add = (n: number) => {
+      const left = (this.#ownWaits.get(subagent) ?? 0) + n;
+      if (left > 0) this.#ownWaits.set(subagent, left);
+      else this.#ownWaits.delete(subagent);
+    };
+    return this.#begin(() => add(1), () => add(-1));
   }
 
   // Whether the time clock runs now: wall-clock time always does, working time while something works (A14). The
@@ -340,7 +351,7 @@ export class Budget {
   // Whether the working-time clock runs now (A14); overlaps count once.
   #working(): boolean {
     if (this.#works > 0) return true;
-    for (const id of this.#subagents) if (!this.#questions.has(id)) return true;
+    for (const id of this.#subagents) if (!this.#questions.has(id) && !this.#ownWaits.has(id)) return true;
     return this.#turns > 0 && this.#waits === 0 && !this.#questions.has(undefined);
   }
 

@@ -45,7 +45,7 @@ export interface SubagentTask {
   started: number;
   ended?: number;
   output: number; // tokens written
-  cost: number; // USD, for requests whose price is known
+  cost: number; // USD, for requests whose price is known; a writer's holds its own subagents' too (release 12b, step 25)
   costUnknown: boolean;
   lastTool: { name: string; input: unknown } | null;
   answer?: string; // once it ended: its answer, why it failed, or that it was stopped
@@ -158,8 +158,9 @@ export class Tasks {
   #next = 1; // the next id's number: from(n) raises it past a loaded conversation's subagents (release 8a plan, choice 4)
   // Each writer still running (release 12b plan, step 24): whether it holds a place now, how many of its waits for its own
   // subagents are on (A8), and, for those subagents, its copy and its session's gate; and its file tools' places in the
-  // data folder, which gain its kept children's folders (answer 66).
-  #writers = new Map<string, { holds: boolean; waits: number; copy?: WriterCopy; gate?: PermissionGate; places?: Place[] }>();
+  // data folder, which gain its kept children's folders (answer 66). `waited`: while those waits are on, the end of its
+  // budget's `waiting` (step 25).
+  #writers = new Map<string, { holds: boolean; waits: number; copy?: WriterCopy; gate?: PermissionGate; places?: Place[]; waited?: () => void }>();
 
   constructor(private readonly opts: TasksOptions) {
     this.#max = opts.max;
@@ -599,6 +600,10 @@ export class Tasks {
     this.#writers.set(t.id, mine);
     // A writer waits for its own subagents, so its record, its copy among it, is there while they run.
     const from = t.parent === undefined ? undefined : this.#writers.get(t.parent)?.copy?.work;
+    // Its working time (release 12b plan, step 25; the design, section 6): from now, with its place, until its merge has
+    // ended, but not while it waits in line for a place again; a question it has open, its merge's among them, and its
+    // waits for its own subagents (#lend) are the budget's to leave out.
+    let working = this.opts.budget?.subagent(t.id);
     try {
       // Should that record or its copy be missing all the same, it fails with W72, never copied from the project in its
       // parent's place (answers 71 and 72).
@@ -652,7 +657,9 @@ export class Tasks {
         if (mine.holds) return;
         t.state = "waiting";
         this.#changed();
+        working?.();
         mine.holds = await this.#place(signal);
+        working = this.opts.budget?.subagent(t.id);
         t.state = "running";
         this.#changed();
       };
@@ -671,7 +678,9 @@ export class Tasks {
       if (answer !== undefined && !mine.holds) {
         t.state = "waiting";
         this.#changed();
+        working?.();
         mine.holds = await this.#place(signal);
+        working = this.opts.budget?.subagent(t.id);
         t.state = "running";
         this.#changed();
         if (!mine.holds) answer = undefined; // stopped while it waited
@@ -689,6 +698,7 @@ export class Tasks {
       }
       return { ...r!, text };
     } finally {
+      working?.();
       if (mine.holds) this.#release();
       this.#writers.delete(t.id);
       // What its own subagents left for it after its one more turn is never read: it has none to come (answer 68).
@@ -738,11 +748,15 @@ export class Tasks {
   ): Promise<(Result & { hook?: string }) | null> {
     const bus = new Bus();
     let failure: ErrorEvent | undefined;
+    // A writer's figure holds its own subagents' too, as /tasks and the panel show it (release 12b plan, step 25).
+    const figures = [t, ...this.all.filter((p): p is SubagentTask => p.kind === "subagent" && p.id === t.parent)];
     bus.on("usage", (u) => {
       t.output += u.usage.output;
       const c = charged(u); // the reply's reported cost when it has one (release 12a plan, step 11, A5)
-      if (c === null) t.costUnknown = true;
-      else t.cost += c;
+      for (const f of figures) {
+        if (c === null) f.costUnknown = true;
+        else f.cost += c;
+      }
       this.opts.bus.emit("usage", { ...u, task: t.id });
       this.#changed();
     });
@@ -835,8 +849,9 @@ export class Tasks {
     t.messages = session.messages;
     t.state = "running";
     this.#changed();
-    // Its working time, from its place until it ends (release 12a plan, step 16; A14).
-    const working = this.opts.budget?.subagent(t.id);
+    // Its working time, from its place until it ends (release 12a plan, step 16; A14); a writer's is #writer's, until its
+    // merge has ended (release 12b plan, step 25).
+    const working = copy ? undefined : this.opts.budget?.subagent(t.id);
     let ended: Ended | void;
     try {
       // SubagentStart before its first request, matched on Claude Code's name for it (release 8b plan, Task 9; a
@@ -987,10 +1002,12 @@ export class Tasks {
   // A writer's waits for its own subagents (release 12b plan, step 24; choice 16, A8, read literally): the first of them
   // gives its place back, however many run at once; the last to end takes one again if one is free, and otherwise it
   // waits in line for one before its next request or its merge (#writer; answer 70, in place of A8's going on without).
+  // Meanwhile it only waits, for working time: its subagents count as any subagent does (step 25; Budget.waiting).
   #lend(id: string): void {
     const w = this.#writers.get(id);
-    if (!w) return;
-    if (w.waits++ === 0 && w.holds) {
+    if (!w || w.waits++ > 0) return;
+    w.waited = this.opts.budget?.waiting(id);
+    if (w.holds) {
       w.holds = false;
       this.#release();
     }
@@ -998,7 +1015,10 @@ export class Tasks {
 
   #back(id: string): void {
     const w = this.#writers.get(id);
-    if (!w || --w.waits > 0 || w.holds || this.#free <= 0) return;
+    if (!w || --w.waits > 0) return;
+    w.waited?.();
+    delete w.waited;
+    if (w.holds || this.#free <= 0) return;
     this.#free--;
     w.holds = true;
   }
