@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, linkSync, readFileSync, realpathSync } from "node:fs";
+import { createReadStream, existsSync, linkSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { chmod, mkdir, open, readdir, readFile, readlink, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { LocalWorkspace, type Looked, type Seen, type Skipped } from "../../src/exec/local.js";
 import type { Flight, Made, Unknown } from "../../src/exec/workspace.js";
-import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
+import { BoxWorkspace, LOADER, RAW, TAKE, TakeReader } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, HostFileError, launch } from "../../src/sandbox/docker.js";
 import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
@@ -22,16 +22,22 @@ const stopped = (words: string) => `The sandbox stopped working: ${words}. Shell
 
 // One call into the box, as the stand-in saw it: its arguments, the bytes given for its input pipe, the bytes that came
 // down that pipe into a raw run's program (empty when nothing came), and the bytes its output pipe wrote into a host
-// file.
+// file, or handed to the batched take's reader (release 12b plan, step 25b).
 type Call = { args: string[]; input?: Buffer; sent?: Buffer; got?: Buffer };
 
 // The host's Node in Docker's place. A call into the box (`exec -i`) runs what follows the wrapper's "_" as `node -e`
-// (the helper's loader, or the raw-byte program and its arguments), through the runner's own pipes (docker.ts, launch),
-// and is recorded. `raw` is told each raw run's arguments before it starts, and may give another program to run in its
-// place. A raw run's program first gets a line of the stand-in's own that writes every piece reaching its stdin into a
-// file of the test's, so `sent` is what really came down the pipe, not the host file it was read from. Any other docker
-// command (Esc's kill) is answered with exit 0, and the box is said to run.
-function standIn(opts: { raw?: (args: string[]) => Promise<string | void> | string | void } = {}) {
+// (the helper's loader, the raw-byte program and its arguments, or the batched take's program), through the runner's own
+// pipes (docker.ts, launch), and is recorded. `raw` is told each raw run's arguments, or the batched take's (none),
+// with the program, before it starts, and may give another program to run in its place. Such a run's program first
+// gets a line of the stand-in's own that writes every piece reaching its stdin into a file of the test's, so `sent` is
+// what really came down the pipe, not the host file it was read from. `answer` may change what the helper answered. Any
+// other docker command (Esc's kill) is answered with exit 0, and the box is said to run.
+function standIn(
+  opts: {
+    raw?: (args: string[], program: string) => Promise<string | void> | string | void;
+    answer?: (request: { op: string; paths?: string[] }, out: string) => string;
+  } = {},
+) {
   const calls: Call[] = [];
   const pipes = tempDir("tachi-boxbytes-pipe-");
   const run: DockerRun = async (args, o = {}) => {
@@ -41,16 +47,20 @@ function standIn(opts: { raw?: (args: string[]) => Promise<string | void> | stri
     if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
     const rest = args.slice(args.indexOf("_") + 1);
     const tee = path.join(pipes, `${calls.length}.bin`);
-    if (rest[0] === RAW) {
-      const program = (await opts.raw?.(rest.slice(1))) || RAW;
+    if (rest[0] === RAW || rest[0] === TAKE) {
+      const program = (await opts.raw?.(rest.slice(1), rest[0])) || rest[0];
       rest[0] = `process.stdin.on("data",(d)=>require("node:fs").appendFileSync(${JSON.stringify(tee)},d));${program}`;
     }
-    const got = await launch(process.execPath, ["-e", ...rest], o);
+    const stream: Buffer[] = [];
+    const read = o.read;
+    const got = await launch(process.execPath, ["-e", ...rest], read ? { ...o, read: (p) => (stream.push(Buffer.from(p)), read(p)) } : o);
     if (args.includes(RAW)) call.sent = existsSync(tee) ? readFileSync(tee) : Buffer.alloc(0);
     if (o.to !== undefined) call.got = readFileSync(o.to);
+    if (read) call.got = Buffer.concat(stream);
+    if (opts.answer && rest[0] === LOADER) return { ...got, out: opts.answer((JSON.parse(o.input!.toString("utf8")) as { request: { op: string } }).request, got.out) };
     return got;
   };
-  return { run, calls, raws: () => calls.filter((c) => c.args.includes(RAW)) };
+  return { run, calls, raws: () => calls.filter((c) => c.args.includes(RAW)), takes: () => calls.filter((c) => c.args.includes(TAKE)) };
 }
 
 // A test project holding `tree`, a folder of the test's own for copies (`store`), and `at`, a project path's place.
@@ -1156,5 +1166,419 @@ describe("the box's swap in two halves", () => {
     const swapping = box.swapIn(at("a.txt"), await copyOf(store, "new", "merged"), { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } }, { named, read });
     await expect(swapping).rejects.toThrow("the log row could not be written");
     expect([await readFile(at("a.txt"), "utf8"), await readFile(staged, "utf8")]).toEqual(["the lead's", "someone else's"]);
+  });
+});
+
+// Release 12b plan, step 25b: the batched take's stream (helper.ts, takeMany), as the tests below write one: each file
+// a record in the list's order, its position first; a mark is one byte, some with a four-byte length after it.
+const mark = (m: string) => Buffer.from(m, "latin1");
+const sized = (m: string, n: number) => {
+  const b = Buffer.alloc(5);
+  b.write(m, 0, "latin1");
+  b.writeUInt32BE(n, 1);
+  return b;
+};
+const footer = (m: "F" | "X" | "E", value: unknown) => {
+  const text = Buffer.from(JSON.stringify(value), "utf8");
+  return Buffer.concat([sized(m, text.length), text]);
+};
+const piecesOf = (body: Buffer, size: number) => {
+  const out: Buffer[] = [];
+  for (let o = 0; o < body.length; o += size) out.push(sized("P", Math.min(size, body.length - o)), body.subarray(o, o + size));
+  return out;
+};
+// A file's record, its bytes in pieces of `size`, and its footer (by default a made-up identity and the bytes' hash).
+const fileRecord = (at: number, body: Buffer | string, foot: object = { file: `1:${at + 1}`, sha256: sha(body) }, size = 128) =>
+  Buffer.concat([sized("R", at), ...piecesOf(Buffer.from(body), size), mark("Z"), footer("F", foot)]);
+const skipRecord = (at: number) => Buffer.concat([sized("R", at), mark("S")]);
+const END = mark("Q");
+// The pieces each record of a stream holds, by position, read back from the stream.
+function piecesIn(stream: Buffer): Map<number, number[]> {
+  const out = new Map<number, number[]>();
+  let i = 0;
+  let at = -1;
+  while (i < stream.length) {
+    const m = String.fromCharCode(stream[i]!);
+    i += 1;
+    if (m === "Q" || m === "S" || m === "Z") continue;
+    const n = stream.readUInt32BE(i);
+    i += 4;
+    if (m === "R") out.set((at = n), []);
+    else if (m === "P") out.get(at)!.push(n);
+    if (m !== "R") i += n;
+  }
+  return out;
+}
+// A take program of the test's own in the real one's place: it reads its input to the end, writes `stream`, then its
+// answer when given one, and ends with `code`; with `hang` it is left running after the stream, as one the box never
+// ended, until it is killed.
+const fakeTake = (stream: Buffer, answer: object | undefined, code: number, hang = false) =>
+  `process.stdin.resume().on("end",()=>process.stdout.write(Buffer.from(${JSON.stringify(stream.toString("base64"))},"base64"),()=>{` +
+  (answer ? `process.stderr.write(${JSON.stringify(`${JSON.stringify(answer)}\n`)});` : "") +
+  `process.exitCode=${code};${hang ? "setInterval(()=>{},1000);" : ""}}))`;
+const idOf = (file: string) => {
+  const st = statSync(file, { bigint: true });
+  return `${st.dev}:${st.ino}`;
+};
+// Node's own size for a file read stream's pieces, as the host reads it for the take's limit (boxWorkspace.ts).
+const ownSize = (() => {
+  const probe = createReadStream(import.meta.filename);
+  const n = probe.readableHighWaterMark;
+  probe.destroy();
+  return n;
+})();
+const NOT_WHOLE = "the copy did not arrive whole";
+const NOT_RUNNING = "Error response from daemon: container box1 is not running";
+// Whether a call is the group kill (executor.ts, killLine).
+const isKill = (args: string[]) => args[0] === "exec" && args[1] !== "-i" && args.at(-1)!.startsWith("touch /tmp/tachikoma-");
+// Waits, within the suite's own retry figures (tests/helpers.ts), until `ready` holds.
+async function until(ready: () => boolean | Promise<boolean>, what: string): Promise<void> {
+  const limit = Date.now() + RETRY_LIMIT_MS;
+  while (!(await ready())) {
+    if (Date.now() > limit) throw new Error(`${what} did not happen`);
+    await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+  }
+}
+
+// The host's reader of that stream, fed directly: what it finds, and what it leaves in the folder it writes into.
+describe("the batched take's stream reader (release 12b plan, step 25b)", () => {
+  const LIMIT = 128;
+  async function feed(parts: Buffer[], count = 3) {
+    const dir = tempDir("tachi-boxbytes-take-");
+    const to = Array.from({ length: count }, (_, i) => path.join(dir, `f${i}`));
+    const reader = new TakeReader(to, LIMIT);
+    const said: string[] = [];
+    for (const p of parts) said.push(await reader.add(p));
+    const found = await reader.end();
+    return { found, said, left: (await readdir(dir)).sort(), to };
+  }
+  const body = "x".repeat(LIMIT + 3); // two pieces
+  const whole = Buffer.concat([fileRecord(0, ""), skipRecord(1), fileRecord(2, body), END]);
+
+  it("gives the same files however the stream is cut, one byte at a time included", async () => {
+    const want = { kind: "whole", taken: [{ kind: "file", file: "1:1", sha256: sha("") }, { kind: "skipped" }, { kind: "file", file: "1:3", sha256: sha(body) }] };
+    const cuts = Array.from({ length: whole.length - 1 }, (_, k) => [whole.subarray(0, k + 1), whole.subarray(k + 1)]);
+    cuts.push(Array.from(whole, (b) => Buffer.from([b])));
+    for (const parts of cuts) {
+      const got = await feed(parts);
+      expect(got.found).toEqual(want);
+      expect(got.left).toEqual(["f0", "f2"]);
+      expect([await readFile(got.to[0]!, "utf8"), await readFile(got.to[2]!, "utf8")]).toEqual(["", body]);
+    }
+  });
+
+  const broken: [string, Buffer[]][] = [
+    ["one whole record left out though the end marker is there", [fileRecord(0, "a"), fileRecord(2, "c"), END]],
+    ["a record sent twice", [fileRecord(0, "a"), fileRecord(0, "a"), fileRecord(1, "b"), fileRecord(2, "c"), END]],
+    ["two records swapped", [fileRecord(1, "b"), fileRecord(0, "a"), fileRecord(2, "c"), END]],
+    ["a footer whose hash differs from the bytes", [fileRecord(0, "a", { file: "1:1", sha256: sha("b") })]],
+    ["a normal footer with no identity", [fileRecord(0, "a", { sha256: sha("a") })]],
+    ["a normal footer with no hash", [fileRecord(0, "a", { file: "1:1" })]],
+    ["a normal footer with a hash of the wrong form", [fileRecord(0, "a", { file: "1:1", sha256: sha("a").toUpperCase() })]],
+    ["a byte after the end marker", [fileRecord(0, "a"), fileRecord(1, "b"), fileRecord(2, "c"), END, mark("Q")]],
+  ];
+  for (const [what, parts] of broken) {
+    it(`reports ${what} as a broken stream, and leaves no file of the call`, async () => {
+      const got = await feed([Buffer.concat(parts)]);
+      expect(got.found).toEqual({ kind: "broken" });
+      expect(got.said).toEqual(["stop"]);
+      expect(got.left).toEqual([]);
+    });
+  }
+
+  // Each is only the head of its part: the bytes it declares never come, so the reader must refuse it from the head.
+  const tooLong: [string, Buffer][] = [
+    ["a piece", Buffer.concat([sized("R", 0), sized("P", LIMIT + 1)])],
+    ["a footer", Buffer.concat([sized("R", 0), mark("Z"), sized("F", LIMIT + 1)])],
+    ["an error footer after the pieces", Buffer.concat([sized("R", 0), mark("Z"), sized("X", LIMIT + 1)])],
+    ["an error footer in place of the pieces", Buffer.concat([sized("R", 0), sized("E", LIMIT + 1)])],
+  ];
+  for (const [what, head] of tooLong) {
+    it(`refuses ${what} declared longer than the limit before reading that many bytes`, async () => {
+      const got = await feed([head]);
+      expect(got.said).toEqual(["stop"]);
+      expect(got.found).toEqual({ kind: "broken" });
+      expect(got.left).toEqual([]);
+    });
+  }
+
+  it("reports a stream that stops in the middle of a record, and one that stops between records, as short", async () => {
+    const two = Buffer.concat([fileRecord(0, "a"), fileRecord(1, body)]);
+    for (const parts of [[two.subarray(0, two.length - 10)], [fileRecord(0, "a")]]) {
+      const got = await feed(parts);
+      expect(got.found).toEqual({ kind: "short" });
+      expect(got.said).toEqual(["more"]);
+      expect(got.left).toEqual([]);
+    }
+  });
+
+  it("removes a record's part-written file as soon as its error footer arrives", async () => {
+    const dir = tempDir("tachi-boxbytes-take-");
+    const to = [path.join(dir, "f0"), path.join(dir, "f1")];
+    const reader = new TakeReader(to, LIMIT);
+    expect(await reader.add(Buffer.concat([sized("R", 0), ...piecesOf(Buffer.from("part"), LIMIT), mark("Z")]))).toBe("more");
+    expect(existsSync(to[0]!)).toBe(true);
+    expect(await reader.add(footer("X", { error: "EIO: made up", code: "EIO" }))).toBe("more");
+    expect(existsSync(to[0]!)).toBe(false);
+    expect(await reader.end()).toEqual({ kind: "short" });
+    expect(await readdir(dir)).toEqual([]);
+  });
+});
+
+// Release 12b plan, step 25b: the batched take and look through the stand-in. What the stand-in cannot show: it answers
+// the kill command without running it, so these prove the kill is sent, to the right group, and waited for, not that a
+// program in a box died. That is proved by launch's test (tests/sandbox/docker.test.ts: the local program really ends)
+// and the real-Docker stop test (tests/sandbox/boxWorkspace.test.ts: the program in the box really ends). A host file
+// failure and a broken stream use that very same kill, so they get no real-Docker test of their own.
+describe("the box's batched take and look (release 12b plan, step 25b)", () => {
+  const LIMITS = { memory: 512 * 2 ** 20, cpus: 1, pids: 64 };
+  const stopped = (words: string) => `The sandbox stopped working: ${words}. Shell and file tools are off until Tachikoma is launched again.`;
+  // Three small files and where the take is to put them.
+  async function three() {
+    const p = await project({ "a.txt": "aa", "b.txt": "bb", "c.txt": "cc" });
+    const names = ["a.txt", "b.txt", "c.txt"];
+    return { ...p, paths: names.map(p.at), to: names.map((n) => path.join(p.store, n)) };
+  }
+  // A run whose kill commands wait until `release` is called, or fail when `fails`; every other call goes to `inner`.
+  function heldKills(inner: DockerRun, fails = false) {
+    const kills: string[][] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const run: DockerRun = async (args, o) => {
+      if (!isKill(args)) return inner(args, o);
+      kills.push(args);
+      if (fails) return { code: 1, out: "", err: `${NOT_RUNNING}\n` };
+      await held;
+      return { code: 0, out: "", err: "" };
+    };
+    return { run, kills, release };
+  }
+  const settledFlag = (p: Promise<unknown>) => {
+    const s = { done: false };
+    p.then(
+      () => (s.done = true),
+      () => (s.done = true),
+    );
+    return s;
+  };
+
+  it("writes N files with one call into the box, each byte for byte, one of them in more than one piece", async () => {
+    const bodies: Record<string, Buffer | string> = {
+      "empty.txt": "",
+      "endings.txt": "one\r\ntwo\nthree\r\n",
+      "every.bin": Buffer.from(Array.from({ length: 256 }, (_, i) => i)),
+      "big.bin": Buffer.alloc(ownSize * 2 + 7, 5),
+    };
+    const { root, store, at } = await project(bodies);
+    const fake = standIn();
+    const names = Object.keys(bodies);
+    const to = names.map((n) => path.join(store, n));
+    const taken = await new BoxWorkspace("box1", fake.run, root).takeMany(names.map(at), to);
+    expect(taken).toEqual(names.map((n) => ({ kind: "file", file: idOf(at(n)), sha256: sha(bodies[n]!) })));
+    for (const [i, n] of names.entries()) expect(await readFile(to[i]!)).toEqual(Buffer.from(bodies[n]!));
+    expect(fake.calls.filter((c) => c.args[1] === "-i")).toHaveLength(1);
+    expect(fake.takes()).toHaveLength(1);
+    expect(piecesIn(fake.takes()[0]!.got!).get(3)!.length).toBeGreaterThan(1);
+  });
+
+  it("gives today's words for a program that stops part way with no answer, and leaves none of the call's files", async () => {
+    const { root, store, paths, to } = await three();
+    const part = Buffer.concat([fileRecord(0, "aa"), sized("R", 1), ...piecesOf(Buffer.from("b"), 128)]);
+    const box = new BoxWorkspace("box1", standIn({ raw: () => fakeTake(part, undefined, 1) }).run, root);
+    await expect(box.takeMany(paths, to)).rejects.toThrow(/^The file tool stopped in the box before it answered: exit code 1\.$/);
+    expect(await readdir(store)).toEqual([]);
+  });
+
+  it("gives the sandbox-off words for a program that stops part way when the box is gone", async () => {
+    const { root, store, paths, to } = await three();
+    const inner = standIn({ raw: () => fakeTake(fileRecord(0, "aa"), undefined, 1) });
+    const run: DockerRun = async (args, o) => (args.includes("{{.State.Running}}") ? { code: 0, out: "false\n", err: "" } : inner.run(args, o));
+    const state = new BoxState("box1", run);
+    const err = (await new BoxWorkspace("box1", run, root, state).takeMany(paths, to).catch((e: Error) => e)) as Error;
+    expect(err.message).toBe(stopped("the box stopped"));
+    expect(state.broken).toBeDefined();
+    expect(await readdir(store)).toEqual([]);
+  });
+
+  it("names the memory limit for a program that stops part way when the box's memory-kill count rose", async () => {
+    const { root, store, paths, to } = await three();
+    const inner = standIn({ raw: () => fakeTake(fileRecord(0, "aa"), undefined, 137) });
+    const run: DockerRun = async (args, o) => (args.includes("/sys/fs/cgroup/memory.events") ? { code: 0, out: "oom_kill 1\n", err: "" } : inner.run(args, o));
+    const state = new BoxState("box1", run, LIMITS);
+    state.oomKills = 0;
+    const err = (await new BoxWorkspace("box1", run, root, state).takeMany(paths, to).catch((e: Error) => e)) as Error;
+    expect(err.message).toBe(
+      'The file tool stopped in the box before it answered: it used more than the box\'s memory limit of 512m. "sandboxLimits" in settings.json changes it.',
+    );
+    expect(err.message).not.toContain(NOT_WHOLE);
+    expect(state.broken).toBeUndefined();
+    expect(await readdir(store)).toEqual([]);
+  });
+
+  it("gives the not-whole words for a program that says done after a short stream, or with a record left out", async () => {
+    const { root, store, paths, to } = await three();
+    const short = Buffer.concat([fileRecord(0, "aa"), fileRecord(1, "bb")]);
+    const leftOut = Buffer.concat([fileRecord(0, "aa"), fileRecord(1, "bb"), END]);
+    for (const stream of [short, leftOut]) {
+      const box = new BoxWorkspace("box1", standIn({ raw: () => fakeTake(stream, { done: true }, 0) }).run, root);
+      await expect(box.takeMany(paths, to)).rejects.toThrow(/^the copy did not arrive whole$/);
+      expect(await readdir(store)).toEqual([]);
+    }
+  });
+
+  it("gives the not-whole words for a broken stream though the program was then killed and never answered", async () => {
+    const { root, store, paths, to } = await three();
+    const fake = standIn({ raw: () => fakeTake(Buffer.concat([fileRecord(1, "bb"), fileRecord(0, "aa")]), undefined, 0, true) });
+    await expect(new BoxWorkspace("box1", fake.run, root).takeMany(paths, to)).rejects.toThrow(/^the copy did not arrive whole$/);
+    expect(fake.calls.filter((c) => isKill(c.args))).toHaveLength(1);
+    expect(await readdir(store)).toEqual([]);
+  });
+
+  it("gives a read error the program reported, before any byte and after some, with its code", async () => {
+    const { root, store, paths, to } = await three();
+    const failure = { error: "EIO: i/o error, read", code: "EIO" };
+    const before = Buffer.concat([fileRecord(0, "aa"), sized("R", 1), footer("E", failure)]);
+    const after = Buffer.concat([fileRecord(0, "aa"), sized("R", 1), ...piecesOf(Buffer.from("b"), 128), mark("Z"), footer("X", failure)]);
+    for (const stream of [before, after]) {
+      const box = new BoxWorkspace("box1", standIn({ raw: () => fakeTake(stream, failure, 1) }).run, root);
+      await expect(box.takeMany(paths, to)).rejects.toMatchObject({ message: failure.error, code: "EIO" });
+      expect(await readdir(store)).toEqual([]);
+    }
+  });
+
+  it("waits for the kill after a host file fails part way, gives the host's error, removes what it wrote, and leaves the box on", async () => {
+    const { root, store, paths, to } = await three();
+    await writeFile(to[2]!, "already here");
+    const kill = heldKills(standIn().run);
+    const state = new BoxState("box1", kill.run);
+    const taking = new BoxWorkspace("box1", kill.run, root, state).takeMany(paths, to);
+    const flag = settledFlag(taking);
+    await until(() => kill.kills.length === 1, "the kill");
+    expect(flag.done).toBe(false);
+    kill.release();
+    await expect(taking).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await readdir(store)).toEqual(["c.txt"]);
+    expect(await readFile(to[2]!, "utf8")).toBe("already here");
+    expect(state.broken).toBeUndefined();
+  });
+
+  describe("when the kill cannot reach the box", () => {
+    it("after a stop, says the stop could not reach the box and turns the sandbox off", async () => {
+      const { root, store, paths, to } = await three();
+      let begin!: () => void;
+      const begun = new Promise<void>((resolve) => (begin = resolve));
+      const kill = heldKills(standIn({ raw: () => (begin(), fakeTake(fileRecord(0, "aa"), undefined, 0, true)) }).run, true);
+      const state = new BoxState("box1", kill.run);
+      const stop = new AbortController();
+      onTestFinished(() => stop.abort());
+      const taking = new BoxWorkspace("box1", kill.run, root, state).takeMany(paths, to, stop.signal);
+      await begun;
+      stop.abort();
+      await expect(taking).rejects.toThrow(stopped(`The stop could not reach the box (${NOT_RUNNING})`));
+      expect(state.broken).toBeDefined();
+      expect(await readdir(store)).toEqual([]);
+    });
+
+    it("after a host file failure, adds that to the host's error and leaves the box on", async () => {
+      const { root, store, paths, to } = await three();
+      await writeFile(to[2]!, "already here");
+      const kill = heldKills(standIn().run, true);
+      const state = new BoxState("box1", kill.run);
+      const err = (await new BoxWorkspace("box1", kill.run, root, state).takeMany(paths, to).catch((e: NodeJS.ErrnoException) => e)) as NodeJS.ErrnoException;
+      expect(err.code).toBe("EEXIST");
+      expect(err.message).toMatch(new RegExp(`^EEXIST: .*\\. The stop could not reach the box \\(${NOT_RUNNING}\\)$`));
+      expect(state.broken).toBeUndefined();
+      expect(await readdir(store)).toEqual(["c.txt"]);
+    });
+
+    it("after a broken stream, adds that to the not-whole words and leaves the box on", async () => {
+      const { root, store, paths, to } = await three();
+      const kill = heldKills(standIn({ raw: () => fakeTake(Buffer.concat([fileRecord(1, "bb")]), undefined, 0, true) }).run, true);
+      const state = new BoxState("box1", kill.run);
+      await expect(new BoxWorkspace("box1", kill.run, root, state).takeMany(paths, to)).rejects.toThrow(
+        new RegExp(`^the copy did not arrive whole\\. The stop could not reach the box \\(${NOT_RUNNING}\\)$`),
+      );
+      expect(state.broken).toBeUndefined();
+      expect(await readdir(store)).toEqual([]);
+    });
+  });
+
+  it("ends as Cancelled on a stop during the stream, the kill sent, and leaves none of the call's files", async () => {
+    const { root, store, paths, to } = await three();
+    const fake = standIn({ raw: () => fakeTake(fileRecord(0, "aa"), undefined, 0, true) });
+    const stop = new AbortController();
+    onTestFinished(() => stop.abort());
+    const taking = new BoxWorkspace("box1", fake.run, root).takeMany(paths, to, stop.signal);
+    await until(() => existsSync(to[0]!), "the first file");
+    stop.abort();
+    await expect(taking).rejects.toThrow(/^Cancelled$/);
+    expect(fake.calls.filter((c) => isKill(c.args))).toHaveLength(1);
+    expect(await readdir(store)).toEqual([]);
+  });
+
+  it("waits for the kill of a stop that comes as the program ends, and ends as Cancelled with none of the call's files", async () => {
+    const { root, store, paths, to } = await three();
+    const stop = new AbortController();
+    const inner = standIn();
+    // The stop comes once the program has ended, before its result is handed back.
+    const atEnd: DockerRun = async (args, o) => {
+      const got = await inner.run(args, o);
+      if (args.includes(TAKE)) stop.abort();
+      return got;
+    };
+    const kill = heldKills(atEnd);
+    const taking = new BoxWorkspace("box1", kill.run, root).takeMany(paths, to, stop.signal);
+    const flag = settledFlag(taking);
+    await until(() => kill.kills.length === 1, "the kill");
+    expect(flag.done).toBe(false);
+    kill.release();
+    await expect(taking).rejects.toThrow(/^Cancelled$/);
+    expect(await readdir(store)).toEqual([]);
+  });
+
+  describe("the batched look's reply", () => {
+    // A reply changed by `change`, the box otherwise as the stand-in runs it.
+    const changed = (change: (answers: Record<string, unknown>[]) => unknown) =>
+      standIn({ answer: (r, out) => (r.op === "lookMany" ? JSON.stringify({ ok: change((JSON.parse(out) as { ok: Record<string, unknown>[] }).ok) }) : out) });
+    const replies: [string, (a: Record<string, unknown>[]) => unknown][] = [
+      ["not a list", (a) => ({ ...a })],
+      ["one answer short", (a) => a.slice(0, -1)],
+      ["positions that do not match the request", (a) => a.map((x, i) => ({ ...x, position: a.length - 1 - i }))],
+      ["a file with no hash", (a) => a.map((x, i) => (i === 0 ? { ...x, sha256: undefined } : x))],
+      ["a file whose permission bits are not a whole number", (a) => a.map((x, i) => (i === 0 ? { ...x, mode: 1.5 } : x))],
+      ["a file whose permission bits are out of range", (a) => a.map((x, i) => (i === 0 ? { ...x, mode: 0o1000 } : x))],
+      ["an error whose code is a number", (a) => a.map((x, i) => (i === 0 ? { position: 0, kind: "error", error: "ENOENT: made up", code: 2 } : x))],
+    ];
+    for (const [what, change] of replies) {
+      it(`takes a reply with ${what} as no answer, using nothing of it`, async () => {
+        const { root, paths } = await three();
+        await expect(new BoxWorkspace("box1", changed(change).run, root).lookMany(paths.slice(0, 2))).rejects.toThrow(
+          /^The file tool stopped in the box before it answered: exit code 0\.$/,
+        );
+      });
+    }
+
+    it("gives a well-formed error for its path only, the others their answers", async () => {
+      const { root, paths } = await three();
+      for (const code of ["ENOENT", "EACCES"]) {
+        const failed = { position: 1, kind: "error", error: `${code}: made up`, code };
+        const got = await new BoxWorkspace("box1", changed((a) => a.map((x, i) => (i === 1 ? failed : x))).run, root).lookMany(paths);
+        expect(got).toEqual([
+          { kind: "file", real: expect.any(String), folder: expect.any(String), file: idOf(paths[0]!), names: 1, sha256: sha("aa"), mode: expect.any(Number) },
+          { kind: "error", error: `${code}: made up`, code },
+          { kind: "file", real: expect.any(String), folder: expect.any(String), file: idOf(paths[2]!), names: 1, sha256: sha("cc"), mode: expect.any(Number) },
+        ]);
+      }
+    });
+
+    it("gives for each path what the single look gives it, in one call", async () => {
+      const { root, at } = await project({ "a.txt": "aa", "sub/b.txt": "b" });
+      const fake = standIn();
+      const box = new BoxWorkspace("box1", fake.run, root);
+      const paths = [at("a.txt"), at("none.txt"), at("sub"), at("sub/b.txt")];
+      const got = await box.lookMany(paths);
+      expect(fake.calls).toHaveLength(1);
+      expect(got).toEqual(await Promise.all(paths.map((p) => box.look(p))));
+    });
   });
 });

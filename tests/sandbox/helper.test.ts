@@ -1,9 +1,12 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { linkSync } from "node:fs";
+import * as nodeFs from "node:fs";
+import { createReadStream, linkSync, statSync } from "node:fs";
 import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
@@ -11,6 +14,7 @@ import { LocalWorkspace } from "../../src/exec/local.js";
 import { BoxWorkspace, helperCode, LOADER } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
+import { helper, type Request } from "../../src/sandbox/helper.js";
 import { tempDir, TREE } from "../helpers.js";
 
 // Runs `node -e <loader>` with its input on the host, as the call would in the box: what node writes, and how it ends.
@@ -392,5 +396,241 @@ describe("the helper's text", () => {
     expect(await ask(helperCode(String(helper)), root)).toEqual({ ok: ["a.txt", "sub/b.txt"] });
     expect(await ask(helperCode(String(helper)), root, { op: "tree" })).toEqual(walked(root));
     await checked(helperCode(String(helper)), await folderWith({ "a.txt": "a\n" }));
+  });
+});
+
+// Release 12b plan, step 25b: the helper's two batched jobs, run by this process itself, so a test can hand it a watched
+// node:fs and read the stream it writes. "Take many out" sends each listed file as one record, in the list's order:
+// its position, then its bytes in pieces, each with its length first, a mark that they are over and a footer with the
+// file's identity and hash; or a skip; or an error. "Look at many" gives each path what a look gives it alone.
+type TakeRecord =
+  | { at: number; kind: "file"; pieces: number[]; bytes: Buffer; footer: { file: string; sha256: string } }
+  | { at: number; kind: "skipped" }
+  | { at: number; kind: "error"; pieces: number[]; bytes: Buffer; footer: { error: string; code?: string }; size: number };
+// The records a stream holds, whether it ended with the end marker, and how many bytes came after that marker.
+function records(stream: Buffer): { taken: TakeRecord[]; end: boolean; after: number } {
+  const taken: TakeRecord[] = [];
+  let i = 0;
+  const mark = () => String.fromCharCode(stream[i++]!);
+  const length = () => ((i += 4), stream.readUInt32BE(i - 4));
+  const json = () => {
+    const size = length();
+    i += size;
+    return { value: JSON.parse(stream.subarray(i - size, i).toString("utf8")), size };
+  };
+  while (i < stream.length) {
+    const m = mark();
+    if (m === "Q") return { taken, end: true, after: stream.length - i };
+    if (m !== "R") throw new Error(`a record began with ${m}`);
+    const at = length();
+    let next = mark();
+    if (next === "S") {
+      taken.push({ at, kind: "skipped" });
+      continue;
+    }
+    if (next === "E") {
+      const { value, size } = json();
+      taken.push({ at, kind: "error", pieces: [], bytes: Buffer.alloc(0), footer: value, size });
+      continue;
+    }
+    const pieces: Buffer[] = [];
+    while (next === "P") {
+      const size = length();
+      pieces.push(stream.subarray(i, (i += size)));
+      next = mark();
+    }
+    if (next !== "Z") throw new Error(`pieces ended with ${next}`);
+    const kind = mark();
+    const { value, size } = json();
+    const bytes = Buffer.concat(pieces);
+    const sizes = pieces.map((p) => p.length);
+    taken.push(kind === "F" ? { at, kind: "file", pieces: sizes, bytes, footer: value } : { at, kind: "error", pieces: sizes, bytes, footer: value, size });
+  }
+  return { taken, end: false, after: 0 };
+}
+
+const localRequire = createRequire(import.meta.url);
+// The take reads no .gitignore file.
+const noIgnore = (() => {
+  throw new Error("the batched jobs read no .gitignore file");
+}) as Parameters<typeof helper>[1];
+const errno = (code: string, message = `${code}: made up`) => Object.assign(new Error(message), { code });
+// node:fs with its promise calls `readdir`, `lstat` and `open` watched: `fail` is told each call's name and path and may
+// give an error to fail it with; `opened` is given each file handle the take opens.
+function watched(fail: (call: string, at: string) => Error | undefined, opened?: (h: import("node:fs/promises").FileHandle) => void): typeof nodeFs {
+  const promises: Record<string, unknown> = { ...nodeFs.promises };
+  for (const name of ["readdir", "lstat", "open"] as const) {
+    const real = nodeFs.promises[name] as (...a: unknown[]) => Promise<unknown>;
+    promises[name] = async (...args: unknown[]) => {
+      const err = fail(name, String(args[0]));
+      if (err) throw err;
+      const got = await real(...args);
+      if (name === "open") opened?.(got as import("node:fs/promises").FileHandle);
+      return got;
+    };
+  }
+  return { ...nodeFs, promises } as unknown as typeof nodeFs;
+}
+// The take run here, with `limit` as sent: the records of its stream, the stream's length, and how the job ended.
+async function take(root: string, paths: string[], limit: unknown, fs: typeof nodeFs = nodeFs) {
+  const parts: Buffer[] = [];
+  const out = new Writable({
+    write(chunk: Buffer, _encoding, done) {
+      parts.push(chunk);
+      done();
+    },
+  });
+  const require = Object.assign((id: string) => (id === "node:fs" ? fs : localRequire(id)), localRequire) as NodeJS.Require;
+  const request = { op: "takeMany", root, paths, limit } as Request;
+  const result = await (helper(request, noIgnore, require, out) as Promise<unknown>).then(
+    () => "done",
+    (err: NodeJS.ErrnoException) => ({ error: err.message, code: err.code }),
+  );
+  const stream = Buffer.concat(parts);
+  return { ...records(stream), sent: stream.length, result };
+}
+
+describe("the helper's batched jobs (release 12b plan, step 25b)", () => {
+  // Node's own size for a file read stream's pieces, as the host reads it for the take's limit (boxWorkspace.ts).
+  const ownSize = (() => {
+    const probe = createReadStream(import.meta.filename);
+    const n = probe.readableHighWaterMark;
+    probe.destroy();
+    return n;
+  })();
+  const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+  const idOf = (file: string) => {
+    const st = statSync(file, { bigint: true });
+    return `${st.dev}:${st.ino}`;
+  };
+
+  it("takes the files out in the list's order, each whole, in pieces no longer than the limit, nor than Node's own size", async () => {
+    const big = Buffer.from(Array.from({ length: ownSize * 3 + 5 }, (_, i) => (i * 7) % 256));
+    const root = await folderWith({ "a.txt": "one\r\ntwo\n", "sub/big.bin": big, "empty.txt": "" });
+    const paths = ["sub/big.bin", "a.txt", "empty.txt"].map((p) => path.join(root, p));
+    const bodies = [big, Buffer.from("one\r\ntwo\n"), Buffer.alloc(0)];
+    const want = bodies.map((bytes, at) => ({ at, kind: "file", bytes, footer: { file: idOf(paths[at]!), sha256: sha(bytes) } }));
+    const small = await take(root, paths, 1000);
+    expect(small).toMatchObject({ end: true, after: 0, result: "done" });
+    expect(small.taken).toMatchObject(want);
+    const smallPieces = small.taken.flatMap((t) => (t.kind === "file" ? t.pieces : []));
+    expect(Math.max(...smallPieces)).toBe(1000);
+    const large = await take(root, paths, ownSize * 10);
+    expect(large).toMatchObject({ end: true, after: 0, result: "done" });
+    expect(large.taken).toMatchObject(want);
+    expect(Math.max(...large.taken.flatMap((t) => (t.kind === "file" ? t.pieces : [])))).toBe(ownSize);
+  });
+
+  it("refuses a limit that is zero, negative, not a whole number or not a number, and sends nothing", async () => {
+    const root = await folderWith({ "a.txt": "a" });
+    for (const limit of [0, -1, 1.5, "100", Number.NaN]) {
+      const got = await take(root, [path.join(root, "a.txt")], limit);
+      expect(got.result).toMatchObject({ error: expect.any(String) });
+      expect(got.sent).toBe(0);
+    }
+  });
+
+  it("skips a file reached through a link, a path that is now a link, a folder at the name and a file gone, and goes on", async (ctx) => {
+    const root = await folderWith({ "real/a.txt": "a", "folder/inner.txt": "i", "keep.txt": "kept" });
+    const at = (p: string) => path.join(root, p);
+    await folderLink(ctx, at("real"), at("through"));
+    await folderLink(ctx, at("real"), at("now-a-link"));
+    const got = await take(root, [at("through/a.txt"), at("now-a-link"), at("folder"), at("gone.txt"), at("keep.txt")], 1000);
+    expect(got.taken).toEqual([
+      ...[0, 1, 2, 3].map((n) => ({ at: n, kind: "skipped" })),
+      { at: 4, kind: "file", pieces: [4], bytes: Buffer.from("kept"), footer: { file: idOf(at("keep.txt")), sha256: sha("kept") } },
+    ]);
+    expect(got).toMatchObject({ end: true, result: "done" });
+  });
+
+  for (const code of ["ENOENT", "ENOTDIR"]) {
+    for (const [call, where] of [
+      ["readdir", "a folder on its way is listed"],
+      ["lstat", "its details are read"],
+    ] as const) {
+      it(`skips a file whose path is found gone part way (${code} when ${where}), and the next comes out whole`, async () => {
+        const root = await folderWith({ "sub/b.txt": "b", "c.txt": "c" });
+        const target = call === "readdir" ? path.join(root, "sub") : path.join(root, "sub", "b.txt");
+        let failed = 0;
+        const fs = watched((name, at) => (name === call && at === target && failed++ === 0 ? errno(code) : undefined));
+        const got = await take(root, [path.join(root, "sub", "b.txt"), path.join(root, "c.txt")], 1000, fs);
+        expect(failed).toBeGreaterThan(0);
+        expect(got.taken).toEqual([
+          { at: 0, kind: "skipped" },
+          { at: 1, kind: "file", pieces: [1], bytes: Buffer.from("c"), footer: { file: idOf(path.join(root, "c.txt")), sha256: sha("c") } },
+        ]);
+        expect(got).toMatchObject({ end: true, result: "done" });
+      });
+    }
+  }
+
+  it("refuses a path outside the root with an error record, and sends nothing after it", async () => {
+    const root = await folderWith({ "a.txt": "a", "b.txt": "b" });
+    const outside = path.resolve(root, "..", "other.txt");
+    const refused = `${outside} is outside the project, which the sandbox never opens`;
+    const got = await take(root, [path.join(root, "a.txt"), outside, path.join(root, "b.txt")], 1000);
+    expect(got.taken).toMatchObject([
+      { at: 0, kind: "file", bytes: Buffer.from("a") },
+      { at: 1, kind: "error", pieces: [], footer: { error: refused } },
+    ]);
+    expect(got.taken).toHaveLength(2);
+    expect(got).toMatchObject({ end: false, result: { error: refused } });
+  });
+
+  it("gives an error record with no bytes for a file that cannot be opened for another reason", async () => {
+    const root = await folderWith({ "a.txt": "a", "b.txt": "b" });
+    const denied = errno("EACCES", "EACCES: permission denied, open 'a.txt'");
+    const fs = watched((name, at) => (name === "open" && at === path.join(root, "a.txt") ? denied : undefined));
+    const got = await take(root, [path.join(root, "a.txt"), path.join(root, "b.txt")], 1000, fs);
+    expect(got.taken).toEqual([{ at: 0, kind: "error", pieces: [], bytes: Buffer.alloc(0), footer: { error: denied.message, code: "EACCES" }, size: expect.any(Number) }]);
+    expect(got).toMatchObject({ end: false, result: { error: denied.message, code: "EACCES" } });
+  });
+
+  it("closes the pieces, then sends an error footer and nothing more, when a read fails after some bytes", async () => {
+    const big = Buffer.alloc(ownSize * 2 + 1, 9);
+    const root = await folderWith({ "big.bin": big, "after.txt": "after" });
+    const fs = watched(
+      () => undefined,
+      (h) => {
+        let reads = 0;
+        const real = h.read.bind(h) as (...a: unknown[]) => Promise<unknown>;
+        (h as unknown as { read: (...a: unknown[]) => Promise<unknown> }).read = (...a: unknown[]) => (++reads === 2 ? Promise.reject(errno("EIO")) : real(...a));
+      },
+    );
+    const got = await take(root, [path.join(root, "big.bin"), path.join(root, "after.txt")], ownSize * 10, fs);
+    expect(got.taken).toEqual([{ at: 0, kind: "error", pieces: [ownSize], bytes: big.subarray(0, ownSize), footer: { error: "EIO: made up", code: "EIO" }, size: expect.any(Number) }]);
+    expect(got).toMatchObject({ end: false, result: { error: "EIO: made up", code: "EIO" } });
+  });
+
+  it("cuts an error message longer than the limit, so its footer fits", async () => {
+    const root = await folderWith({ "a.txt": "a" });
+    const long = errno("EACCES", `EACCES: permission denied, ${"x".repeat(5000)}`);
+    const fs = watched((name) => (name === "open" ? long : undefined));
+    const got = await take(root, [path.join(root, "a.txt")], 300, fs);
+    const [record] = got.taken;
+    if (record?.kind !== "error") throw new Error(`expected an error record, got ${record?.kind}`);
+    expect(record.size).toBeLessThanOrEqual(300);
+    expect(record.footer.code).toBe("EACCES");
+    expect(record.footer.error.length).toBeGreaterThan(100);
+    expect(long.message.startsWith(record.footer.error)).toBe(true);
+  });
+
+  it("looks at many paths, giving each with its position what a look gives it alone, and a failed one its own error", async (ctx) => {
+    const root = await folderWith({ "a.txt": "a", "sub/b.txt": "b" });
+    const at = (p: string) => path.join(root, p);
+    await folderLink(ctx, at("sub"), at("linked"));
+    const outside = path.resolve(root, "..", "other.txt");
+    const paths = [at("a.txt"), at("none.txt"), at("linked/b.txt"), at("linked"), at("sub"), outside, at("sub/b.txt")];
+    const alone = (p: string) =>
+      (helper({ op: "look", root, path: p }, noIgnore, localRequire) as Promise<object>).then(
+        (seen) => seen,
+        (err: Error) => ({ kind: "error", error: err.message }),
+      );
+    const many = await helper({ op: "lookMany", root, paths } as Request, noIgnore, localRequire);
+    expect(many).toEqual(await Promise.all(paths.map(async (p, n) => ({ position: n, ...(await alone(p)) }))));
+    expect((many as object[]).map((m) => (m as { kind: string }).kind)).toEqual(["file", "absent", "link", "link", "other", "error", "file"]);
+    // A link's and something else's own `at`, the path, kept beside the position.
+    expect((many as object[])[3]).toEqual({ position: 3, kind: "link", at: at("linked") });
+    expect((many as object[])[5]).toEqual({ position: 5, kind: "error", error: `${outside} is outside the project, which the sandbox never opens` });
   });
 });

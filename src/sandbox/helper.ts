@@ -45,6 +45,8 @@ export type Request = { root: string } & (
   | { op: "swapDrop"; staged?: string; file?: string; made: Made[] }
   | { op: "unstage"; staged?: string; file?: string; made: Made[] }
   | { op: "tree" }
+  | { op: "takeMany"; paths: string[]; limit: number }
+  | { op: "lookMany"; paths: string[] }
 );
 // Release 12b plan, step 8: workspace.ts's TreeEntry, written out again here, as above.
 export type TreeEntry =
@@ -63,7 +65,9 @@ export type Started = { kind: "started"; abs: string; folder?: string; staged?: 
 // its permission bits, read back once the bits are set (workspace.ts, Staged).
 export type Read = { kind: "read"; file: string; sha256: string; mode: number };
 
-export function helper(request: Request, ignore: Ignore, require: NodeJS.Require): unknown {
+// `out`: where the batched take writes its stream (release 12b plan, step 25b), the program's own output in the box; a
+// test gives its own.
+export function helper(request: Request, ignore: Ignore, require: NodeJS.Require, out: NodeJS.WritableStream = process.stdout): unknown {
   const fs: Fs = require("node:fs");
   const path: Path = require("node:path");
   const crypto: typeof import("node:crypto") = require("node:crypto");
@@ -216,10 +220,11 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       }
     }
   };
-  const opened = async (file: string): Promise<{ handle: import("node:fs/promises").FileHandle; st: import("node:fs").BigIntStats } | undefined> => {
+  // `flags`: how the file is opened; the batched take's open adds the no-follow flag (step 25b).
+  const opened = async (file: string, flags: string | number = "r"): Promise<{ handle: import("node:fs/promises").FileHandle; st: import("node:fs").BigIntStats } | undefined> => {
     const was = await fsp.lstat(file, { bigint: true }).catch(gone);
     if (!was?.isFile()) return undefined;
-    const handle = await fsp.open(file, "r").catch(gone);
+    const handle = await fsp.open(file, flags).catch(gone);
     if (!handle) return undefined;
     const st = await handle.stat({ bigint: true });
     if (st.dev === was.dev && st.ino === was.ino) return { handle, st };
@@ -460,6 +465,96 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     return out;
   };
 
+  // Release 12b plan, step 25b: the batched take. Each listed file is one record on `out`, in the list's order: "R" and
+  // its position; then "S", skipped; or "E" and an error footer, the file not opened or read for another reason; or its
+  // bytes, each piece "P" and its length first, then "Z", then "F" and a footer with the file's identity and the SHA-256
+  // of the bytes sent, or "X" and an error footer when a read failed after some bytes. Every length is four bytes, high
+  // byte first. After an error record nothing more is sent, and the job fails with that error; after the last record
+  // comes "Q". A file is walked to as copyOut walks to it, then opened with no link followed at its name and found the
+  // file walked to (opened), and its bytes come from that one handle. A link or something else on its way or at its
+  // name, and the path found gone at any point before its bytes start ("not there", "not a folder", or a link at the
+  // open), skip that file alone. No piece or footer is longer than `limit`, the host's own size for a file read stream's
+  // pieces, nor a piece longer than this Node's; an error message too long is cut to fit. Each write is waited for, so
+  // a file is read no faster than the host takes its bytes.
+  const takeMany = async (paths: string[], limit: unknown): Promise<null> => {
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) throw new Error("takeMany needs a size limit that is a whole number above zero");
+    const send = (b: Buffer) => new Promise<void>((done, fail) => out.write(b, (err) => (err ? fail(err) : done())));
+    const sized = (m: string, n: number) => {
+      const b = Buffer.alloc(5);
+      b.write(m, 0, "latin1");
+      b.writeUInt32BE(n, 1);
+      return b;
+    };
+    const footer = (m: string, value: object) => {
+      const text = Buffer.from(JSON.stringify(value), "utf8");
+      return Buffer.concat([sized(m, text.length), text]);
+    };
+    const failed = (m: string, err: NodeJS.ErrnoException) => {
+      const code = typeof err?.code === "string" ? { code: err.code } : {};
+      let error = String(err?.message ?? err);
+      let text = footer(m, { error, ...code });
+      while (text.length - 5 > limit && error.length > 0) {
+        error = error.slice(0, Math.max(0, error.length - Math.max(1, text.length - 5 - limit)));
+        text = footer(m, { error, ...code });
+      }
+      return text;
+    };
+    const noFollow = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    for (const [at, given] of paths.entries()) {
+      await send(sized("R", at));
+      let seen: Awaited<ReturnType<typeof opened>>;
+      try {
+        const w = await walkTo(path.resolve(given));
+        seen = w.kind === "here" && w.entry === "file" ? await opened(path.join(w.folder, w.name), noFollow) : undefined;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP") {
+          await send(failed("E", err as NodeJS.ErrnoException));
+          throw err;
+        }
+      }
+      if (!seen) {
+        await send(Buffer.from("S", "latin1"));
+        continue;
+      }
+      const { handle, st } = seen;
+      try {
+        const hash = crypto.createHash("sha256");
+        try {
+          for await (const chunk of handle.createReadStream({ autoClose: false, start: 0 }) as AsyncIterable<Buffer>) {
+            hash.update(chunk);
+            for (let o = 0; o < chunk.length; o += limit) {
+              const piece = chunk.subarray(o, o + limit);
+              await send(Buffer.concat([sized("P", piece.length), piece]));
+            }
+          }
+        } catch (err) {
+          await send(Buffer.concat([Buffer.from("Z", "latin1"), failed("X", err as NodeJS.ErrnoException)]));
+          throw err;
+        }
+        await send(Buffer.concat([Buffer.from("Z", "latin1"), footer("F", { file: id(st), sha256: hash.digest("hex") })]));
+      } finally {
+        await handle.close();
+      }
+    }
+    await send(Buffer.from("Q", "latin1"));
+    return null;
+  };
+  // The batched look: each path's look, with its position (`position`, as a look's own `at` is a path); a look that
+  // fails gives that path its error and code.
+  const lookMany = async (paths: string[]): Promise<object[]> => {
+    const answers: object[] = [];
+    for (const [position, given] of paths.entries()) {
+      try {
+        answers.push({ position, ...(await look(given)) });
+      } catch (err) {
+        const { message, code } = err as NodeJS.ErrnoException;
+        answers.push({ position, kind: "error", error: String(message ?? err), ...(typeof code === "string" ? { code } : {}) });
+      }
+    }
+    return answers;
+  };
+
   switch (request.op) {
     case "resolve": {
       const { abs, real } = place(request.path);
@@ -578,5 +673,9 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     }
     case "tree":
       return tree();
+    case "takeMany":
+      return takeMany(request.paths, request.limit);
+    case "lookMany":
+      return lookMany(request.paths);
   }
 }

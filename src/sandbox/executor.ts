@@ -12,7 +12,7 @@ import type { ExecResult, Executor, Running } from "../exec/executor.js";
 import { CommandLog } from "../exec/log.js";
 import type { Shell } from "../safety/split.js";
 import type { SandboxLimits } from "../settings.js";
-import { docker, type DockerRun, dockerState, HostFileError } from "./docker.js";
+import { docker, type DockerRun, dockerState, HostFileError, ReaderStopped } from "./docker.js";
 import type { Mount } from "./mounts.js";
 
 // Memory in bytes, as Docker takes --memory, and CPUs with decimals, as it takes --cpus (choice 75): a default is rounded
@@ -488,13 +488,24 @@ export async function inGroup(
 // (HostFileError), the system's error, given once the program in the box has been sent the group kill. inGroup and its
 // answer are left as they were, so the shell's caller, which reads the exit code after "unreached" and "cancelled"
 // alone, is never handed it.
+// The batched take (release 12b plan, step 25b) runs through it too, with `input` on its stdin and its stdout handed to
+// `read` (docker.ts). Its answer adds `broken`: the reader stopped the program, having seen enough to judge the stream,
+// given once the program in the box has been sent the same group kill, waited for, with the stop's own sentence as
+// `stop` when that kill could not reach the box. On that route a kill started by a stop is always waited for, even
+// when the run had already ended, and the outcome is the stop's.
 export async function rawInGroup(
   run: DockerRun,
   id: string,
   program: string,
   args: string[],
-  opts: { signal?: AbortSignal; from?: string; to?: string },
-): Promise<{ code: number; out: string; err: string; sha256?: string } | { cancelled: true } | { unreached: string } | { host: NodeJS.ErrnoException }> {
+  opts: { signal?: AbortSignal; from?: string; to?: string; input?: Buffer; read?: (piece: Buffer) => Promise<"more" | "stop"> },
+): Promise<
+  | { code: number; out: string; err: string; sha256?: string }
+  | { cancelled: true }
+  | { unreached: string }
+  | { host: NodeJS.ErrnoException }
+  | { broken: true; stop?: string }
+> {
   const { signal } = opts;
   const group = `/tmp/tachikoma-${randomUUID()}`;
   const wrapper =
@@ -525,9 +536,17 @@ export async function rawInGroup(
       const said = err.error.message;
       return { host: Object.assign(new Error(`${said}${said.endsWith(".") ? "" : "."} The stop could not reach the box (${unreached})`), { code: err.error.code }) };
     }
+    if (err instanceof ReaderStopped) {
+      const unreached = await killInBox(run, id, group);
+      return unreached === undefined ? { broken: true } : { broken: true, stop: `The stop could not reach the box (${unreached})` };
+    }
     return { unreached: (err as Error).message };
   } finally {
     signal?.removeEventListener("abort", onAbort);
+  }
+  if (opts.read && kill) {
+    const unreached = await kill;
+    return unreached !== undefined ? { unreached: `The stop could not reach the box (${unreached})` } : { cancelled: true };
   }
   return got === "missing" ? { unreached: NO_DOCKER } : got;
 }

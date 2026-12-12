@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
+import * as nodeFs from "node:fs";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { Writable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { type RestoreHooks, restoreCode } from "../../src/core/restore.js";
@@ -9,6 +12,7 @@ import { LocalWorkspace } from "../../src/exec/local.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { helper } from "../../src/sandbox/helper.js";
 import { backupsPlace, checkMerge, recoverMerge, writeHostFile, writeMerge } from "../../src/sandbox/merge.js";
 import { fingerprintOf, readLog, sameFingerprint, startLog } from "../../src/sandbox/mergeLog.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
@@ -402,17 +406,56 @@ describe("Restore code after a merge, with the executable bit", () => {
 });
 
 // The box's docker calls, run with this machine's Node as writerCopy.test.ts's stand-in runs them; a look at `file`
-// answers with `mode`, as a box holding the file with those bits would.
+// answers with `mode`, as a box holding the file with those bits would, alone or in the batched look (release 12b
+// plan, step 25b).
 function standIn(file: string, mode: number): DockerRun {
   return async (args, o = {}) => {
     if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
     if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
     const rest = args.slice(args.indexOf("_") + 1);
     const got = await launch(process.execPath, ["-e", ...rest], o);
-    const r = o.input ? (JSON.parse(o.input.toString("utf8")) as { request: { op: string; path?: string } }).request : undefined;
+    const r = o.input ? (JSON.parse(o.input.toString("utf8")) as { request: { op: string; path?: string; paths?: string[] } }).request : undefined;
+    if (r?.op === "lookMany") {
+      const answers = JSON.parse(got.out) as { ok: { mode: number }[] };
+      r.paths!.forEach((p, i) => {
+        if (p === file) answers.ok[i]!.mode = mode;
+      });
+      return { ...got, out: JSON.stringify(answers) };
+    }
     if (r?.op !== "look" || r.path !== file) return got;
     const answer = JSON.parse(got.out) as { ok: { mode: number } };
     answer.ok.mode = mode;
     return { ...got, out: JSON.stringify(answer) };
   };
 }
+
+// Release 12b plan, step 25b: the batched take opens each file with no link followed at its own name. The flag exists
+// only off Windows. The helper is run by this process, given a node:fs that records the flags each open asks for.
+describe("the batched take's open, with no link followed", () => {
+  it.skipIf(!linux)(`asks for the no-follow flag when it opens a file ${ONLY}`, async () => {
+    const root = realpathSync.native(tempDir("tachi-merge-linux-take-"));
+    const file = path.join(root, "a.txt");
+    writeFileSync(file, "a\n");
+    const flags: unknown[] = [];
+    const promises = {
+      ...nodeFs.promises,
+      open: (at: string, flag: unknown, ...rest: unknown[]) => {
+        if (at === file) flags.push(flag);
+        return (nodeFs.promises.open as (...a: unknown[]) => Promise<unknown>)(at, flag, ...rest);
+      },
+    };
+    const local = createRequire(import.meta.url);
+    const require = Object.assign((id: string) => (id === "node:fs" ? { ...nodeFs, promises } : local(id)), local) as NodeJS.Require;
+    const out = new Writable({
+      write(_chunk, _encoding, done) {
+        done();
+      },
+    });
+    const noIgnore = (() => {
+      throw new Error("the take reads no .gitignore file");
+    }) as Parameters<typeof helper>[1];
+    await helper({ op: "takeMany", root, paths: [file], limit: 65536 }, noIgnore, require, out);
+    expect(flags).toHaveLength(1);
+    expect(Number(flags[0]) & nodeFs.constants.O_NOFOLLOW).toBe(nodeFs.constants.O_NOFOLLOW);
+  });
+});

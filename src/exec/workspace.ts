@@ -28,7 +28,8 @@ export interface Workspace {
   find(start: string, pattern: string, signal?: AbortSignal): Promise<string[]>;
   search(start: string, pattern: string, glob: string | undefined, signal?: AbortSignal): Promise<{ matches: Match[]; beyond: number }>;
   branch(): Promise<string | null>;
-  look(abs: string): Promise<Looked>;
+  // `signal`: a stop, which the box's takes (release 12b plan, step 25b); the host's runs to its end.
+  look(abs: string, signal?: AbortSignal): Promise<Looked>;
   // `signal`: a stop, which the box's jobs take (step 10); the host's run each to its end.
   copyOut(abs: string, to: string, expect?: { folder: string; file: string }, signal?: AbortSignal): Promise<Seen | Skipped>;
   // Release 12b plan, step 13: `bytes.exec`, the executable bit the new file must have, set over the replaced file's
@@ -52,7 +53,19 @@ export interface Workspace {
   // Every entry under the root, following no link (release 12b plan, step 8; design, "No host access to a running box's
   // folder"), for a writer's copy taken from a folder a box runs over. `signal`: a stop.
   tree(signal?: AbortSignal): Promise<TreeEntry[]>;
+  // The box's alone (release 12b plan, step 25b), for a writer's copy taken through it: `takeMany` takes the files at
+  // `abs` out in one call, each into the new host file at the same place in `to`, giving each its identity and the
+  // SHA-256 of its bytes, or "skipped" (a link or something else on its way or at its name, or the path found gone
+  // before its bytes started); `lookMany` gives each path what `look` gives it, or the error its look failed with. A
+  // workspace without either is copied from file by file.
+  takeMany?(abs: string[], to: string[], signal?: AbortSignal): Promise<Taken[]>;
+  lookMany?(abs: string[], signal?: AbortSignal): Promise<(Looked | LookFailed)[]>;
 }
+
+// What the batched take gives for one file, and a path whose look failed in the batched look (release 12b plan, step
+// 25b).
+export type Taken = { kind: "file"; file: string; sha256: string } | { kind: "skipped" };
+export type LookFailed = { kind: "error"; error: string; code?: string };
 
 // One entry a tree walk gives (release 12b plan, step 8): its path, from the root as given (/work in the box); its
 // kind; a file's size and the owner's executable bit, as lstat gives them; a link's target as written, never followed.

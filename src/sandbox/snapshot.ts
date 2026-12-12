@@ -127,12 +127,16 @@ export async function snapshot(
   };
 
   // Release 12b plan, step 9: the same, for a folder a box runs over, read only through that box's workspace (design,
-  // "No host access to a running box's folder"): the walk's entries, sorted as walk sorts them; each file taken out
-  // with copyOut (copyThrough); folders and links made here, in the copy, which no box runs over. Where a link leads is
-  // worked out from the walk (placeIn), which gives a link's target only as written, and judged as remake judges it.
+  // "No host access to a running box's folder"): the walk's entries, sorted as walk sorts them; folders and links made
+  // here, in the copy, which no box runs over. Where a link leads is worked out from the walk (placeIn), which gives a
+  // link's target only as written, and judged as remake judges it. Release 12b plan, step 25b: the files are then taken
+  // out together (settle), and the manifest's rows are added only once every file is settled, in one pass in the walk's
+  // order, so the manifest's keys come out in the order adding them entry by entry gives.
   const fromBox = async ({ ws, tree }: BoxSource): Promise<void> => {
     const p = flavour(ws.root);
     const placeOf = placeIn(tree, ws.root, manifest.ignoresCase === true);
+    const rows: { rel: string; entry?: ManifestEntry; why?: string }[] = [];
+    const files: BoxFile[] = [];
     for (const { rel: r, entry: e } of boxEntries(tree, ws.root, manifest.ignoresCase === true)) {
       opts.signal?.throwIfAborted();
       const to = (copy: string) => path.join(copy, ...r.split("/"));
@@ -140,19 +144,26 @@ export async function snapshot(
         const led = placeOf(e);
         const climbs = !p.isAbsolute(e.target) && leavesIn(p, p.relative(ws.root, p.resolve(p.dirname(e.path), e.target)));
         if (led === "nowhere" || led === "outside" || leavesIn(p, p.relative(ws.root, led.at)) || climbs) {
-          manifest.leftOut.push({ path: r, why: led === "nowhere" ? LEADS_NOWHERE : LEADS_OUTSIDE });
+          rows.push({ rel: r, why: led === "nowhere" ? LEADS_NOWHERE : LEADS_OUTSIDE });
           continue;
         }
         const place = p.relative(ws.root, led.at).split(p.sep).join(path.sep);
         await Promise.all([base, work].map((copy) => linkIn(copy, to(copy), e.target, place, led.folder)));
-        manifest.entries[r] = { type: "link", target: e.target, inCopy: await readlink(to(work)) };
+        rows.push({ rel: r, entry: { type: "link", target: e.target, inCopy: await readlink(to(work)) } });
         links.push(r);
       } else if (e.kind === "folder") {
         await mkdir(to(base));
         await mkdir(to(work));
-        manifest.entries[r] = { type: "folder" };
-      } else if (e.kind === "file") manifest.entries[r] = await copyThrough(ws, e.path, r, { base: to(base), work: to(work) }, opts);
-      else manifest.leftOut.push({ path: r, why: NOT_COPIED });
+        rows.push({ rel: r, entry: { type: "folder" } });
+      } else if (e.kind === "file") {
+        rows.push({ rel: r });
+        files.push({ abs: e.path, rel: r, to: { base: to(base), work: to(work) } });
+      } else rows.push({ rel: r, why: NOT_COPIED });
+    }
+    const settled = await settle(ws, files, opts);
+    for (const { rel, entry, why } of rows) {
+      if (why !== undefined) manifest.leftOut.push({ path: rel, why });
+      else manifest.entries[rel] = entry ?? settled.get(rel)!;
     }
   };
 
@@ -171,6 +182,8 @@ export async function snapshot(
     }
     if (leaves(path.relative(realWork, place))) throw new SnapshotRefused(`The copy was refused: the link ${r} in it leads outside the copy.`);
   }
+  // The last stop check, so a copy stopped at any moment before is never kept (release 12b plan, step 25b).
+  opts.signal?.throwIfAborted();
   writePrivate(path.join(copies, PENDING), `${JSON.stringify(manifest, null, 2)}\n`);
   return { manifest, base, work };
 }
@@ -334,29 +347,84 @@ function placeIn(tree: TreeEntry[], root: string, folds: boolean): (link: TreeEn
 // Its entry (the plan's A25): the fingerprint copyOut gave, which the look confirmed; the size and modified time of
 // work/'s copy, as copyFile reads them; and the owner's executable bit as the look saw it in the box, where this system
 // has such a bit, when work/'s copy is given the box's permission bits, as copyOnce gives a copy the file's own. base/'s
-// copy is work/'s, copied.
+// copy is work/'s, copied. Release 12b plan, step 25b: `tries` is the try it starts at, 2 for a file the batched take
+// missed (settle), which is then taken this once more; its look takes the stop too.
 async function copyThrough(
   ws: Workspace,
   abs: string,
   rel: string,
   to: { base: string; work: string },
   opts: { copied?: (path: string) => void | Promise<void>; signal?: AbortSignal },
+  tries = 1,
 ): Promise<ManifestEntry> {
-  for (let tries = 1; ; tries++) {
+  for (; ; tries++) {
     const out = await ws.copyOut(abs, to.work, undefined, opts.signal).catch(moved);
     await opts.copied?.(rel);
-    const now = out?.kind === "file" ? await ws.look(abs).catch(moved) : undefined;
-    if (out?.kind === "file" && now?.kind === "file" && now.file === out.file && now.sha256 === out.sha256) {
-      // base/'s copy made first, while work/'s can still be read: the box's bits may deny the owner reading it (step
-      // 9's review); then both get them, as copyOnce leaves both.
-      await copyBytes(to.work, to.base, constants.COPYFILE_EXCL);
-      if (!windows) for (const copy of [to.base, to.work]) await chmod(copy, now.mode & 0o777 & ~process.umask());
-      const copy = await lstat(to.work);
-      return { type: "file", sha256: out.sha256, exec: !windows && (now.mode & 0o100) !== 0, size: copy.size, mtimeMs: copy.mtimeMs };
-    }
+    const now = out?.kind === "file" ? await ws.look(abs, opts.signal).catch(moved) : undefined;
+    if (out?.kind === "file" && now?.kind === "file" && now.file === out.file && now.sha256 === out.sha256) return accepted(to, out.sha256, now.mode);
     if (out?.kind === "file") await unlink(to.work);
     if (tries === 2) throw new SnapshotRefused(stillWords(rel));
   }
+}
+
+// A file taken out into work/ and confirmed by the look after: base/'s copy made first, while work/'s can still be
+// read: the box's bits may deny the owner reading it (step 9's review); then both get them, as copyOnce leaves both.
+// Its entry: the fingerprint given, the look's executable bit, work/'s size and modified time.
+async function accepted(to: { base: string; work: string }, sha256: string, mode: number): Promise<ManifestEntry> {
+  await copyBytes(to.work, to.base, constants.COPYFILE_EXCL);
+  if (!windows) for (const copy of [to.base, to.work]) await chmod(copy, mode & 0o777 & ~process.umask());
+  const copy = await lstat(to.work);
+  return { type: "file", sha256, exec: !windows && (mode & 0o100) !== 0, size: copy.size, mtimeMs: copy.mtimeMs };
+}
+
+// A file of a folder a box runs over, for the copy (fromBox): its path in the box, its path in the project, and where
+// its copies go.
+type BoxFile = { abs: string; rel: string; to: { base: string; work: string } };
+
+// Release 12b plan, step 25b: the files of a copy through a box, settled. All are taken out in one call (takeMany);
+// `copied` runs once for each, taken or skipped; the files taken are looked at in one call (lookMany), none when every
+// file was skipped. Then, in the walk's order, each file is accepted when its look shows a file with the identity and
+// the fingerprint the take gave; any other is a miss: skipped, or a look that shows anything else, or that failed with
+// "not there" or "not a folder", as `moved` counts those. Any other error a look gave fails the copy. A missed file has
+// the take's file removed, if one was written, and is taken once more by copyThrough, whose second miss refuses the
+// copy. A workspace without either batched job has every file copied by copyThrough, as before. The stop is checked
+// at each file.
+async function settle(
+  ws: Workspace,
+  files: BoxFile[],
+  opts: { copied?: (path: string) => void | Promise<void>; signal?: AbortSignal },
+): Promise<Map<string, ManifestEntry>> {
+  const settled = new Map<string, ManifestEntry>();
+  if (!ws.takeMany || !ws.lookMany) {
+    for (const f of files) {
+      opts.signal?.throwIfAborted();
+      settled.set(f.rel, await copyThrough(ws, f.abs, f.rel, f.to, opts));
+    }
+    return settled;
+  }
+  if (files.length === 0) return settled;
+  const taken = await ws.takeMany(
+    files.map((f) => f.abs),
+    files.map((f) => f.to.work),
+    opts.signal,
+  );
+  for (const f of files) await opts.copied?.(f.rel);
+  const took = files.flatMap((_, i) => (taken[i]!.kind === "file" ? [i] : []));
+  const looks = took.length ? await ws.lookMany(took.map((i) => files[i]!.abs), opts.signal) : [];
+  const lookOf = new Map(took.map((i, n) => [i, looks[n]!]));
+  for (const [i, f] of files.entries()) {
+    opts.signal?.throwIfAborted();
+    const out = taken[i]!;
+    const now = lookOf.get(i);
+    if (out.kind === "file" && now?.kind === "file" && now.file === out.file && now.sha256 === out.sha256) {
+      settled.set(f.rel, await accepted(f.to, out.sha256, now.mode));
+      continue;
+    }
+    if (now?.kind === "error") moved(Object.assign(new Error(now.error), now.code === undefined ? {} : { code: now.code }));
+    if (out.kind === "file") await unlink(f.to.work);
+    settled.set(f.rel, await copyThrough(ws, f.abs, f.rel, f.to, opts, 2));
+  }
+  return settled;
 }
 
 // A path the box's helper found gone, or whose folder is no longer one, between its walk and its read, counts as one

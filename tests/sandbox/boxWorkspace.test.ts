@@ -2,13 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it, type TestContext } from "vitest";
+import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { restoreCode } from "../../src/core/restore.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
-import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
+import { BoxWorkspace, TAKE } from "../../src/sandbox/boxWorkspace.js";
 import { changes } from "../../src/sandbox/changes.js";
 import { docker, type DockerRun, dockerState } from "../../src/sandbox/docker.js";
 import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbox/executor.js";
@@ -18,7 +18,7 @@ import { fromLook, readLog } from "../../src/sandbox/mergeLog.js";
 import { CASE_REFUSED, ignoresCase, liveMounts, type Mount } from "../../src/sandbox/mounts.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { writerCopy } from "../../src/sandbox/writerCopy.js";
-import { tempDir, TREE } from "../helpers.js";
+import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, TREE } from "../helpers.js";
 import { cleanUp } from "./cleanUp.js";
 
 const TEST_LABEL = { "tachikoma.test": "1" }; // the plan's rule for every container a test starts
@@ -158,12 +158,27 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     const { box, folder } = await realBox(ctx, tree);
     const inBox = "printf 'run\\n' > run.sh && chmod 755 run.sh && ln -s /work/sub inlink && ln -s /etc outlink && stat -c %a run.sh";
     expect(await box.exec(inBox, "/work")).toMatchObject({ code: 0, stdout: "755\n" });
-    const ws = new BoxWorkspace(box.id);
+    // Each call into the box, by what it asks (release 12b plan, step 25b): the batched take, the single-file raw
+    // program, or the helper's job.
+    const asked: string[] = [];
+    const counting: DockerRun = (args, o) => {
+      if (args[0] === "exec" && args[1] === "-i") {
+        asked.push(args.includes(TAKE) ? "take" : o?.input ? (JSON.parse(o.input.toString("utf8")) as { request: { op: string } }).request.op : "raw");
+      }
+      return docker(args, o);
+    };
+    const ws = new BoxWorkspace(box.id, counting);
     // The box shows the file as executable.
     expect(await ws.look("/work/run.sh")).toMatchObject({ kind: "file", mode: 0o755 });
     const data = tempDir("tachi-boxws-data-");
+    asked.length = 0;
     const got = await writerCopy(folder, { session: "s1", id: "t2", description: "a copy through the box" }, data, { box: ws });
     if ("refused" in got) throw new Error(got.refused);
+    // One take of every file and one batched look, no file taken or looked at alone.
+    expect(asked.filter((a) => a === "take")).toHaveLength(1);
+    expect(asked.filter((a) => a === "lookMany")).toHaveLength(1);
+    expect(asked.filter((a) => a === "copyOut")).toHaveLength(0);
+    ctx.annotate(`the copy's calls into the box: ${asked.join(", ")}`);
     const sha = (text: string) => createHash("sha256").update(text).digest("hex");
     const file = (text: string, exec = false) => ({ type: "file", sha256: sha(text), exec, size: Buffer.byteLength(text), mtimeMs: expect.any(Number) });
     expect(got.manifest.entries).toEqual({
@@ -184,6 +199,92 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     }
     ctx.annotate(`the box's folder ignores letter case: ${got.manifest.ignoresCase}`);
     expect(await changes(got.manifest, got.work)).toEqual({ changes: [], leftOut: [] });
+  });
+
+  // Release 12b plan, step 25b: the batched take on a real box.
+  it("takes a file holding every byte value and a CRLF text file out in one batch, with the hashes the box gives for them", async (ctx) => {
+    const { box, folder } = await realBox(ctx, {});
+    const every = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    const crlf = "one\r\ntwo\r\n\r\nend";
+    await writeFile(path.join(folder, "every.bin"), every);
+    await writeFile(path.join(folder, "crlf.txt"), crlf);
+    const sums = await box.exec("sha256sum every.bin crlf.txt", "/work");
+    expect(sums.code).toBe(0);
+    const inBox = sums.stdout.trim().split("\n").map((line) => line.split(/\s+/)[0]);
+    const store = tempDir("tachi-boxws-take-");
+    const to = [path.join(store, "every.bin"), path.join(store, "crlf.txt")];
+    const taken = await new BoxWorkspace(box.id).takeMany(["/work/every.bin", "/work/crlf.txt"], to);
+    expect(taken.map((t) => (t.kind === "file" ? t.sha256 : t.kind))).toEqual(inBox);
+    expect(await readFile(to[0]!)).toEqual(every);
+    expect(await readFile(to[1]!, "utf8")).toBe(crlf);
+  });
+
+  // The take's own program, by the process number its own group file holds: the file's existing pattern for "a helper
+  // is running" (HELPER) matches any Node helper, and the kill command says it worked even when it killed nothing
+  // (executor.ts, killLine), so the process itself is looked at.
+  it("stops a real take part way: its own program in the box ends, its group file goes, and the host keeps none of its files", async (ctx) => {
+    const { box } = await realBox(ctx, {});
+    // A file long enough to be still going when the stop comes, made in a folder of the container's own, not a mount.
+    const root = `/tmp/take-${randomUUID()}`;
+    expect((await box.exec(`mkdir ${root} && head -c 16777216 /dev/zero > ${root}/big.bin`, "/")).code).toBe(0);
+    let group = "";
+    let landed!: () => void;
+    const firstPiece = new Promise<void>((resolve) => (landed = resolve));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const store = tempDir("tachi-boxws-stop-");
+    const to = path.join(store, "big.bin");
+    const stop = new AbortController();
+    // Should the test fail part way, the take is not left held.
+    onTestFinished(() => {
+      stop.abort();
+      release();
+    });
+    // The take's own group file, named in the call it makes; its reader held once the first of the file's bytes have
+    // been written on the host.
+    const wrapped: DockerRun = (args, o = {}) => {
+      if (!args.includes(TAKE)) return docker(args, o);
+      group = /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5]!)![1]!;
+      const read = o.read!;
+      let first = true;
+      return docker(args, {
+        ...o,
+        read: async (p) => {
+          const said = await read(p);
+          if (first && existsSync(to) && statSync(to).size > 0) {
+            first = false;
+            landed();
+            await held;
+          }
+          return said;
+        },
+      });
+    };
+    const taking = new BoxWorkspace(box.id, wrapped, root).takeMany([`${root}/big.bin`], [to], stop.signal);
+    let finished = false;
+    taking.then(
+      () => (finished = true),
+      () => (finished = true),
+    );
+    await firstPiece;
+    const pid = (await box.exec(`cat ${group}`, "/")).stdout.trim();
+    expect(pid).toMatch(/^\d+$/);
+    expect((await box.exec(`tr "\\0" " " < /proc/${pid}/cmdline`, "/")).stdout).toMatch(/^node -e /);
+    expect(statSync(to).size).toBeGreaterThan(0);
+    expect(finished).toBe(false);
+    stop.abort();
+    release();
+    await expect(taking).rejects.toThrow(/^Cancelled$/);
+    // Within the suite's waiting limit, before the box is removed, that process and that group file are gone.
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    let left = "";
+    for (;;) {
+      left = (await box.exec(`[ -e /proc/${pid} ] && echo process; [ -e ${group} ] && echo group; true`, "/")).stdout;
+      if (left === "" || Date.now() > limit) break;
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+    expect(left).toBe("");
+    expect(existsSync(to)).toBe(false);
   });
 
   // Release 12b plan, step 13: the swap given the executable bit to set and the one to expect, for a merge through a

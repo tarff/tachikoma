@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { Budget } from "../../src/core/budget.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
-import { docker, type DockerRun, dockerState } from "../../src/sandbox/docker.js";
+import { docker, type DockerRun, dockerState, ReaderStopped } from "../../src/sandbox/docker.js";
 import {
   type BoxOptions,
   boxLimits,
@@ -18,7 +18,9 @@ import {
   DockerExecutor,
   dockerRoom,
   exitCalls,
+  killLine,
   type Limits,
+  rawInGroup,
   sweepBoxes,
   type Unlimited,
   unlimitedLine,
@@ -885,6 +887,73 @@ describe("exitCalls", () => {
 
   it("with nothing started gives no call", () => {
     expect(exitCalls([], [], [])).toEqual([]);
+  });
+});
+
+// Release 12b plan, step 25b: rawInGroup's route for the batched take, its output handed to a reader. A stand-in Docker
+// whose call into the box ends as `ends` says, and whose kill waits until `release` is called, or fails.
+describe("rawInGroup's reader route", () => {
+  function runner(ends: (opts: Parameters<DockerRun>[1]) => Promise<Answer>, killFails = false) {
+    const kills: string[][] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const run: DockerRun = async (args, opts) => {
+      if (args[1] === "-i") return ends(opts);
+      kills.push(args);
+      if (killFails) return { code: 1, out: "", err: "Error response from daemon: container box1 is not running\n" };
+      await held;
+      return ok();
+    };
+    return { run, kills, release };
+  }
+  const read = async () => "more" as const;
+  const settledFlag = (p: Promise<unknown>) => {
+    const s = { done: false };
+    void p.then(() => (s.done = true));
+    return s;
+  };
+  // Waits for the stand-in's pending calls to run: a few turns of the event loop, with no timer.
+  const turns = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  it("sends the kill to the program's own group when the reader stops it, and waits for that kill before giving a broken stream", async () => {
+    let group = "";
+    const fake = runner(async () => Promise.reject(new ReaderStopped()));
+    const named: DockerRun = (args, opts) => {
+      if (args[1] === "-i") group = /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5]!)![1]!;
+      return fake.run(args, opts);
+    };
+    const got = rawInGroup(named, "box1", "program", [], { read, input: Buffer.from("{}") });
+    const flag = settledFlag(got);
+    await turns();
+    expect(fake.kills).toEqual([["exec", "box1", "bash", "-c", killLine(group)]]);
+    expect(flag.done).toBe(false);
+    fake.release();
+    expect(await got).toEqual({ broken: true });
+  });
+
+  it("adds the stop's own sentence when that kill cannot reach the box", async () => {
+    const fake = runner(async () => Promise.reject(new ReaderStopped()), true);
+    expect(await rawInGroup(fake.run, "box1", "program", [], { read })).toEqual({
+      broken: true,
+      stop: "The stop could not reach the box (Error response from daemon: container box1 is not running)",
+    });
+  });
+
+  it("waits for a kill started as the run ends, and gives the stop's outcome, not the run's", async () => {
+    const stop = new AbortController();
+    const fake = runner(async () => {
+      stop.abort();
+      return ok();
+    });
+    const got = rawInGroup(fake.run, "box1", "program", [], { read, signal: stop.signal });
+    const flag = settledFlag(got);
+    await turns();
+    expect(fake.kills).toHaveLength(1);
+    expect(flag.done).toBe(false);
+    fake.release();
+    expect(await got).toEqual({ cancelled: true });
   });
 });
 

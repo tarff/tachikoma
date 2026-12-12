@@ -17,17 +17,24 @@ import { tempDir, TREE } from "../helpers.js";
 
 // Release 12b plan, step 9: every path this process hands node:fs while `spy.state.on`, for the test that a copy taken
 // through a box opens nothing in the source folder on the host. Each call is the real one. Step 18's review: `before`,
-// when set, runs ahead of each node:fs/promises call, to put another writer's step between two of this one's.
+// when set, runs ahead of each node:fs/promises call, to put another writer's step between two of this one's. Step
+// 25b: `sync`, when set, runs ahead of each other call, its own functions named after it (realpathSync.native).
 const spy = vi.hoisted(() => {
-  const state = { on: false, paths: [] as string[], before: undefined as ((name: string, args: unknown[]) => void) | undefined };
+  const state = {
+    on: false,
+    paths: [] as string[],
+    before: undefined as ((name: string, args: unknown[]) => void) | undefined,
+    sync: undefined as ((name: string, args: unknown[]) => void) | undefined,
+  };
   const wrap = (fn: (...a: unknown[]) => unknown, name = "", promises = false) => {
     const watched = function (this: unknown, ...args: unknown[]) {
       if (promises) state.before?.(name, args);
+      else state.sync?.(name, args);
       if (state.on) for (const a of args.slice(0, 2)) if (typeof a === "string") state.paths.push(a);
       return fn.apply(this, args);
     };
     // Its own functions too, realpathSync.native among them.
-    for (const [name, own] of Object.entries(fn)) (watched as unknown as Record<string, unknown>)[name] = typeof own === "function" ? wrap(own as (...a: unknown[]) => unknown) : own;
+    for (const [key, own] of Object.entries(fn)) (watched as unknown as Record<string, unknown>)[key] = typeof own === "function" ? wrap(own as (...a: unknown[]) => unknown, `${name}.${key}`) : own;
     return watched;
   };
   const watch = (mod: Record<string, unknown>, promises = false) => {
@@ -318,13 +325,23 @@ describe("writerCopy", () => {
 // the host's Node in Docker's place. What these cannot show (Linux paths, links made in a box, the executable bit) is
 // shown in real Docker (tests/sandbox/boxWorkspace.test.ts).
 
-type Asked = { op: string; path?: string };
+type Asked = { op: string; path?: string; paths?: string[] };
 // As tests/sandbox/boxBytes.test.ts's stand-in runs a call (choice 69): what follows the wrapper's "_" runs as `node
 // -e`, here over the test's own folder. Each call's request is recorded (the raw program's as op "raw", with the file it
-// is to open); `before` is told it before it runs, and `answer` may change what the helper answered. Anything else docker
-// is asked is answered with exit 0, and the box is said to run.
-function standIn(hooks: { before?: (r: Asked) => void | Promise<void>; answer?: (r: Asked, out: string) => string } = {}) {
+// is to open; the batched take's as op "takeMany", as its input holds it); `before` is told it before it runs, `after`
+// once it has run, and `answer` may change what the helper answered. `program` may give a program to run in the batched
+// take's place. Each batched take's stream, as its reader was handed it, is kept in `streams` (release 12b plan, step
+// 25b). Anything else docker is asked is answered with exit 0, and the box is said to run.
+function standIn(
+  hooks: {
+    before?: (r: Asked) => void | Promise<void>;
+    after?: (r: Asked) => void | Promise<void>;
+    answer?: (r: Asked, out: string) => string;
+    program?: (r: Asked) => string | undefined;
+  } = {},
+) {
   const asked: Asked[] = [];
+  const streams: Buffer[] = [];
   const run: DockerRun = async (args, o = {}) => {
     if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
     if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
@@ -332,11 +349,37 @@ function standIn(hooks: { before?: (r: Asked) => void | Promise<void>; answer?: 
     const r: Asked = o.input ? (JSON.parse(o.input.toString("utf8")) as { request: Asked }).request : { op: "raw", path: rest[2] };
     asked.push(r);
     await hooks.before?.(r);
-    const got = await launch(process.execPath, ["-e", ...rest], o);
+    rest[0] = (r.op === "takeMany" && hooks.program?.(r)) || rest[0]!;
+    const pieces: Buffer[] = [];
+    const read = o.read;
+    const got = await launch(process.execPath, ["-e", ...rest], read ? { ...o, read: (p) => (pieces.push(Buffer.from(p)), read(p)) } : o);
+    if (read) streams.push(Buffer.concat(pieces));
+    await hooks.after?.(r);
     return hooks.answer ? { ...got, out: hooks.answer(r, got.out) } : got;
   };
-  return { run, asked, calls: (op: string, file?: string) => asked.filter((r) => r.op === op && (file === undefined || r.path === file)).length };
+  return { run, asked, streams, calls: (op: string, file?: string) => asked.filter((r) => r.op === op && (file === undefined || r.path === file)).length };
 }
+// The batched take's stream as the tests here write one (boxBytes.test.ts says more): a mark of one byte, some with a
+// four-byte length after it.
+const sized = (m: string, n: number) => {
+  const b = Buffer.alloc(5);
+  b.write(m, 0, "latin1");
+  b.writeUInt32BE(n, 1);
+  return b;
+};
+// A take program of the test's own: it reads its input to the end, writes `stream`, then `answer`, and ends with `code`.
+const fakeTake = (stream: Buffer, answer: object, code: number) =>
+  `process.stdin.resume().on("end",()=>process.stdout.write(Buffer.from(${JSON.stringify(stream.toString("base64"))},"base64"),()=>{` +
+  `process.stderr.write(${JSON.stringify(`${JSON.stringify(answer)}\n`)});process.exitCode=${code}}))`;
+// `box` without the methods named, each other one bound to it, as a workspace that has none of those would be.
+const without = (box: BoxWorkspace, missing: string[]) =>
+  new Proxy(box, {
+    get: (target, key) => {
+      if (missing.includes(key as string)) return undefined;
+      const value: unknown = Reflect.get(target, key);
+      return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+    },
+  });
 // The walk's answer, changed by `change`.
 const walked = (out: string, change: (entries: TreeEntry[]) => TreeEntry[]) => JSON.stringify({ ok: change((JSON.parse(out) as { ok: TreeEntry[] }).ok) });
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -367,7 +410,7 @@ async function shape(folder: string) {
 }
 
 describe("writerCopy through a running box", () => {
-  it("gives the copy and the manifest a host copy of the same tree gives, taking each file out with copyOut", async () => {
+  it("gives the copy and the manifest a host copy of the same tree gives, taking the files out in one batch", async () => {
     const w = world(TREE);
     // A junction on Windows needs no special rights; elsewhere it is an ordinary symlink.
     symlinkSync(w.at("src"), w.at("joined"), "junction");
@@ -380,11 +423,8 @@ describe("writerCopy through a running box", () => {
     expect(await shape(box.work)).toEqual(await shape(host.work));
     expect(await shape(box.base)).toEqual(await shape(host.base));
     expect(box.manifest.leftOut.map((l) => l.path).sort()).toEqual(["gone", "out"]);
-    // One walk, and each file taken out once and looked at once after; nothing else asked of the box.
-    const files = Object.values(box.manifest.entries).filter((e) => e.type === "file").length;
-    expect(fake.calls("tree")).toBe(1);
-    expect(fake.calls("copyOut")).toBe(files);
-    expect(new Set(fake.asked.map((r) => r.op))).toEqual(new Set(["tree", "look", "copyOut", "raw"]));
+    // One walk, the letter-case look, one take of every file and one look at them all after; nothing else asked of the box.
+    expect(fake.asked.map((r) => r.op)).toEqual(["tree", "look", "takeMany", "lookMany"]);
   });
 
   it("opens nothing in the source folder on the host, nor uses the host's workspace there", async () => {
@@ -411,18 +451,38 @@ describe("writerCopy through a running box", () => {
     for (const m of host) expect(m).not.toHaveBeenCalled();
   });
 
-  it("takes a file again that changed between its copy out and the look after it, and keeps the second", async () => {
+  it("takes a file again on its own that changed between the batch's take and the look after it, and keeps the second", async () => {
     const w = world({ "a.txt": "one\n", "b.txt": "two\n" });
     const fake = standIn();
-    let edits = 0;
+    const hooked: string[] = [];
     // The same size, so only the fingerprint tells.
     const copied = (rel: string) => {
-      if (rel === "a.txt" && edits++ === 0) writeFileSync(w.at("a.txt"), "ONE\n");
+      hooked.push(rel);
+      if (rel === "a.txt" && hooked.length === 1) writeFileSync(w.at("a.txt"), "ONE\n");
     };
     const got = await made(w.root, t2, w.data, { ...roomy, copied, box: new BoxWorkspace("box1", fake.run, w.root) });
-    expect(fake.calls("copyOut", w.at("a.txt"))).toBe(2);
+    expect(fake.calls("takeMany")).toBe(1);
+    // The batch's file removed, the file taken once more by the single-file route, and the hook run again for it.
+    expect(fake.calls("copyOut")).toBe(1);
+    expect(fake.calls("copyOut", w.at("a.txt"))).toBe(1);
+    expect(hooked).toEqual(["a.txt", "b.txt", "a.txt"]);
     expect(got.manifest.entries["a.txt"]).toMatchObject({ type: "file", sha256: sha("ONE\n") });
     for (const copy of [got.work, got.base]) expect(readFileSync(path.join(copy, "a.txt"), "utf8")).toBe("ONE\n");
+  });
+
+  it("takes a file again on its own that was replaced after the take by a new file holding the very same bytes", async () => {
+    const w = world({ "a.txt": "one\n", "b.txt": "two\n" });
+    const fake = standIn();
+    let swaps = 0;
+    const copied = (rel: string) => {
+      if (rel !== "a.txt" || swaps++ > 0) return;
+      writeFileSync(w.at("a.new"), "one\n");
+      renameSync(w.at("a.new"), w.at("a.txt"));
+    };
+    const got = await made(w.root, t2, w.data, { ...roomy, copied, box: new BoxWorkspace("box1", fake.run, w.root) });
+    expect(fake.calls("copyOut")).toBe(1);
+    expect(fake.calls("copyOut", w.at("a.txt"))).toBe(1);
+    expect(got.manifest.entries["a.txt"]).toMatchObject({ type: "file", sha256: sha("one\n") });
   });
 
   it("refuses with the snapshot's words when the file changes again, leaving nothing behind", async () => {
@@ -436,25 +496,29 @@ describe("writerCopy through a running box", () => {
     expect(existsSync(w.writer("t2"))).toBe(false);
   });
 
-  it("holds the bytes of a file edited between the walk and its copy out, taken once", async () => {
+  it("holds the bytes of a file edited between the walk and the batch's take, taken once", async () => {
     const w = world({ "a.txt": "one\n", "b.txt": "two\n" });
     const fake = standIn({
       before: (r) => {
-        if (r.op === "copyOut" && r.path === w.at("a.txt") && !readFileSync(w.at("a.txt"), "utf8").startsWith("ONE")) writeFileSync(w.at("a.txt"), "ONE\n");
+        if (r.op === "takeMany") writeFileSync(w.at("a.txt"), "ONE\n");
       },
     });
     const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
-    expect(fake.calls("copyOut", w.at("a.txt"))).toBe(1);
+    expect(fake.calls("takeMany")).toBe(1);
+    expect(fake.calls("copyOut")).toBe(0);
     expect(got.manifest.entries["a.txt"]).toMatchObject({ type: "file", sha256: sha("ONE\n"), size: 4 });
     for (const copy of [got.work, got.base]) expect(readFileSync(path.join(copy, "a.txt"), "utf8")).toBe("ONE\n");
   });
 
-  it("fails the copy when a folder became a link between the walk and the copy, reading nothing through it", async () => {
+  // This covers a link that is there when the take's walk reaches it. A folder swapped for a link in the instant between
+  // that walk and the open is the limit the plan notes (plan-fastcopy.md, section 3.2), which no test here can hit on
+  // purpose.
+  it("fails the copy when a folder became a link between the walk and the take, reading nothing through it", async () => {
     const w = world({ "sub/b.txt": "b\n" });
     writeFileSync(path.join(w.outside, "b.txt"), "outside b\n");
     const fake = standIn({
       before: (r) => {
-        if (r.op === "copyOut" && r.path === w.at("sub/b.txt") && !existsSync(w.at("sub-was"))) {
+        if (r.op === "takeMany" && !existsSync(w.at("sub-was"))) {
           renameSync(w.at("sub"), w.at("sub-was"));
           symlinkSync(w.outside, w.at("sub"), "junction");
         }
@@ -463,7 +527,11 @@ describe("writerCopy through a running box", () => {
     const got = await writerCopy(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
     expect(got).toEqual({ refused: holdStill("sub/b.txt") });
     expect(existsSync(w.writer("t2"))).toBe(false);
-    expect(fake.calls("raw")).toBe(0); // no bytes were taken out
+    // The batch's own stream: that file's record a skip with no bytes at all, then the end marker.
+    expect(fake.streams).toEqual([Buffer.concat([sized("R", 0), Buffer.from("SQ", "latin1")])]);
+    // The single-file retake, refused by the helper's own walk: no raw program ran, no bytes were taken out.
+    expect(fake.calls("copyOut", w.at("sub/b.txt"))).toBe(1);
+    expect(fake.calls("raw")).toBe(0);
     expect(readFileSync(path.join(w.outside, "b.txt"), "utf8")).toBe("outside b\n");
   });
 
@@ -503,8 +571,9 @@ describe("writerCopy through a running box", () => {
       const fake = standIn();
       const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
       expect(got.manifest.ignoresCase).toBe(true);
-      // Only the look after each file's copy out.
-      expect(fake.calls("look")).toBe(Object.keys(tree).length);
+      // No single look at all, the letter-case check's included: the files are looked at in the one batched look.
+      expect(fake.calls("look")).toBe(0);
+      expect(fake.calls("lookMany")).toBe(Object.keys(tree).length > 0 ? 1 : 0);
     }
   });
 
@@ -558,5 +627,204 @@ describe("writerCopy through a running box", () => {
     expect(await writerCopy(w.root, { ...t2, id: "t3" }, w.data, { ...roomy, box: new BoxWorkspace("box1", twice.run, w.root) })).toEqual({ refused: holdStill("gone.txt") });
     expect(twice.calls("tree")).toBe(2);
     expect(existsSync(w.writer("t3"))).toBe(false);
+  });
+
+  // Release 12b plan, step 25b: the copy's calls into the box no longer grow with its files.
+  it("makes the same calls for a small tree and a larger one: one walk, one letter-case look, one take, one batched look", async () => {
+    for (const count of [2, 30]) {
+      const w = world(Object.fromEntries(Array.from({ length: count }, (_, i) => [`dir${i % 3}/file${i}.txt`, `${i}\n`])));
+      const fake = standIn();
+      const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
+      expect(Object.values(got.manifest.entries).filter((e) => e.type === "file")).toHaveLength(count);
+      expect(fake.asked.map((r) => r.op)).toEqual(["tree", "look", "takeMany", "lookMany"]);
+    }
+  });
+
+  it("makes neither batch call for a folder with no files, empty or holding only a folder and a link", async () => {
+    const empty = world();
+    const linked = world();
+    mkdirSync(linked.at("sub"));
+    symlinkSync(linked.at("sub"), linked.at("joined"), "junction");
+    for (const w of [empty, linked]) {
+      const fake = standIn();
+      await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
+      expect(fake.calls("takeMany") + fake.calls("lookMany")).toBe(0);
+    }
+  });
+
+  it("makes no batched look when the take skips every file, and takes each again on its own", async () => {
+    const w = world({ "a.txt": "a\n", "sub/b.txt": "b\n" });
+    const files = ["a.txt", "sub/b.txt"];
+    const away = (i: number) => path.join(w.dir, `away${i}`);
+    // Away for the length of the take, so the take skips each; back for the retakes.
+    const fake = standIn({
+      before: (r) => {
+        if (r.op === "takeMany") files.forEach((f, i) => renameSync(w.at(f), away(i)));
+      },
+      after: (r) => {
+        if (r.op === "takeMany") files.forEach((f, i) => renameSync(away(i), w.at(f)));
+      },
+    });
+    const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
+    expect(fake.calls("takeMany")).toBe(1);
+    expect(fake.calls("lookMany")).toBe(0);
+    for (const f of files) expect(fake.calls("copyOut", w.at(f))).toBe(1);
+    expect(readFileSync(path.join(got.work, "sub", "b.txt"), "utf8")).toBe("b\n");
+  });
+
+  it("takes again on its own, and alone, a file whose folder was gone for the length of the take, never sending it to the batched look", async () => {
+    const w = world({ "a.txt": "a\n", "sub/b.txt": "b\n", "c.txt": "c\n" });
+    const fake = standIn({
+      before: (r) => {
+        if (r.op === "takeMany") renameSync(w.at("sub"), w.at("sub-away"));
+      },
+      after: (r) => {
+        if (r.op === "takeMany") renameSync(w.at("sub-away"), w.at("sub"));
+      },
+    });
+    const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) });
+    expect(fake.asked.find((r) => r.op === "lookMany")!.paths).toEqual([w.at("a.txt"), w.at("c.txt")]);
+    expect(fake.calls("copyOut")).toBe(1);
+    expect(fake.calls("copyOut", w.at("sub/b.txt"))).toBe(1);
+    for (const [rel, text] of [["a.txt", "a\n"], ["sub/b.txt", "b\n"], ["c.txt", "c\n"]]) {
+      expect(got.manifest.entries[rel!]).toMatchObject({ type: "file", sha256: sha(text!) });
+      for (const copy of [got.work, got.base]) expect(readFileSync(path.join(copy, rel!), "utf8")).toBe(text);
+    }
+  });
+
+  it("takes a file again whose batched look failed with 'not there', and fails the copy with any other error that look gave", async () => {
+    const w = world({ "a.txt": "a\n", "b.txt": "b\n" });
+    const failing = (code: string) =>
+      standIn({
+        answer: (r, out) => {
+          if (r.op !== "lookMany") return out;
+          const answers = (JSON.parse(out) as { ok: object[] }).ok;
+          return JSON.stringify({ ok: answers.map((a, i) => (i === 0 ? { position: 0, kind: "error", error: `${code}: made up, open '${w.at("a.txt")}'`, code } : a)) });
+        },
+      });
+    const gone = failing("ENOENT");
+    const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", gone.run, w.root) });
+    expect(gone.calls("copyOut")).toBe(1);
+    expect(gone.calls("copyOut", w.at("a.txt"))).toBe(1);
+    expect(readFileSync(path.join(got.work, "a.txt"), "utf8")).toBe("a\n");
+    const denied = failing("EACCES");
+    const refused = await writerCopy(w.root, { ...t2, id: "t3" }, w.data, { ...roomy, box: new BoxWorkspace("box1", denied.run, w.root) });
+    expect(refused).toEqual({ refused: copyWhy(`EACCES: made up, open '${w.at("a.txt")}'`) });
+    expect(denied.calls("copyOut")).toBe(0);
+    expect(existsSync(w.writer("t3"))).toBe(false);
+  });
+
+  it("copies file by file, as before, from a workspace without the batched take, without the batched look, or without both", async () => {
+    const w = world(TREE);
+    symlinkSync(w.at("src"), w.at("joined"), "junction");
+    const host = await made(w.root, { ...t2, id: "t9" }, w.data, roomy);
+    const files = Object.values(host.manifest.entries).filter((e) => e.type === "file").length;
+    for (const [i, missing] of [["takeMany"], ["lookMany"], ["takeMany", "lookMany"]].entries()) {
+      const fake = standIn();
+      const got = await made(w.root, { ...t2, id: `t${i + 2}` }, w.data, { ...roomy, box: without(new BoxWorkspace("box1", fake.run, w.root), missing) });
+      expect(facts(got)).toEqual(facts(host));
+      expect(await shape(got.work)).toEqual(await shape(host.work));
+      expect(fake.calls("copyOut")).toBe(files);
+      expect(fake.calls("takeMany") + fake.calls("lookMany")).toBe(0);
+    }
+  });
+
+  it("removes the copy whole and throws the stop when stopped while folders are made, during the take, during the batched look, while files are settled, or during a retake's look", async () => {
+    for (const where of ["folders", "take", "look", "settle", "retake"] as const) {
+      const w = world({ "a.txt": "one\n", "b.txt": "two\n", "sub/c.txt": "c\n", "z.txt": "z\n" });
+      const stop = new AbortController();
+      let edits = 0;
+      // For the retake: a.txt changes after the take, so it is taken again on its own.
+      const copied = (rel: string) => {
+        if (where === "retake" && rel === "a.txt" && edits++ === 0) writeFileSync(w.at("a.txt"), "ONE\n");
+      };
+      const fake = standIn({
+        before: (r) => {
+          if (where === "take" && r.op === "takeMany") stop.abort();
+          if (where === "look" && r.op === "lookMany") stop.abort();
+          if (where === "retake" && r.op === "look" && r.path === w.at("a.txt")) stop.abort();
+        },
+      });
+      spy.state.before = (name, args) => {
+        if (where === "folders" && name === "mkdir" && args[0] === path.join(w.writer("t2"), "base", "sub")) stop.abort();
+        if (where === "settle" && name === "copyFile") stop.abort();
+      };
+      try {
+        const copying = writerCopy(w.root, t2, w.data, { ...roomy, copied, signal: stop.signal, box: new BoxWorkspace("box1", fake.run, w.root) });
+        await expect(copying, where).rejects.toThrow(/aborted|^Cancelled$/i);
+      } finally {
+        spy.state.before = undefined;
+      }
+      expect(stop.signal.aborted, where).toBe(true);
+      expect(existsSync(w.writer("t2")), where).toBe(false);
+    }
+  });
+
+  it("stops a copy whose stop comes while its links are checked, after every file is settled, and writes no manifest", async () => {
+    const w = world({ "sub/a.txt": "a\n" });
+    symlinkSync(w.at("sub"), w.at("joined"), "junction");
+    const stop = new AbortController();
+    const link = path.join(w.writer("t2"), "work", "joined");
+    spy.state.sync = (name, args) => {
+      if (name === "realpathSync.native" && args[0] === link) stop.abort();
+    };
+    spy.state.paths = [];
+    spy.state.on = true;
+    try {
+      const copying = writerCopy(w.root, t2, w.data, { ...roomy, signal: stop.signal, box: new BoxWorkspace("box1", standIn().run, w.root) });
+      await expect(copying).rejects.toThrow(/aborted/i);
+    } finally {
+      spy.state.sync = undefined;
+      spy.state.on = false;
+    }
+    expect(stop.signal.aborted).toBe(true);
+    expect(spy.state.paths.some((p) => p.includes("manifest.pending.json"))).toBe(false);
+    expect(existsSync(w.writer("t2"))).toBe(false);
+  });
+
+  it("leaves a stopped copy through a box under its holding name when its removal fails", async () => {
+    const w = world({ "a.txt": "a\n" });
+    const stop = new AbortController();
+    const fake = standIn({
+      before: (r) => {
+        if (r.op === "takeMany") stop.abort();
+      },
+    });
+    const remove = async () => {
+      throw new Error("made-up removal failure");
+    };
+    const copying = writerCopy(w.root, t2, w.data, { ...roomy, remove, signal: stop.signal, box: new BoxWorkspace("box1", fake.run, w.root) });
+    await expect(copying).rejects.toThrow(/^Cancelled$/);
+    expect(existsSync(w.writer("t2"))).toBe(true);
+    for (const name of ["manifest.json", "manifest.pending.json"]) expect(existsSync(path.join(w.writer("t2"), name))).toBe(false);
+  });
+
+  it("refuses the copy with the system's error inside W72's words when the box cannot read a file", async () => {
+    const w = world({ "a.txt": "a\n", "b.txt": "b\n" });
+    const denied = { error: `EACCES: permission denied, open '${w.at("a.txt")}'`, code: "EACCES" };
+    const text = Buffer.from(JSON.stringify(denied), "utf8");
+    const stream = Buffer.concat([sized("R", 0), sized("E", text.length), text]);
+    const fake = standIn({ program: () => fakeTake(stream, denied, 1) });
+    expect(await writerCopy(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", fake.run, w.root) })).toEqual({ refused: copyWhy(denied.error) });
+    expect(existsSync(w.writer("t2"))).toBe(false);
+  });
+
+  // JavaScript lists number-like keys first, in number order, whatever order they were added in; so the manifest file's
+  // key order is compared with the order the same rows give when added one by one in the walk's order, as the copy
+  // always added them.
+  it("writes the manifest's rows in the order rows added one by one in the walk's order give, number-like names among them", async () => {
+    const w = world({ "3": "three\n", "10/x.txt": "x\n", "a.txt": "a\n", "sub/b.txt": "b\n", "z.txt": "z\n" });
+    symlinkSync(w.at("sub"), w.at("joined"), "junction");
+    symlinkSync(w.outside, w.at("out"), "junction");
+    const got = await made(w.root, t2, w.data, { ...roomy, box: new BoxWorkspace("box1", standIn().run, w.root) });
+    const written = JSON.parse(readFileSync(path.join(got.folder, "manifest.pending.json"), "utf8")) as Manifest;
+    const oneByOne: Record<string, true> = Object.create(null);
+    for (const e of await new LocalWorkspace(w.root).tree()) {
+      const rel = path.relative(w.root, e.path).split(path.sep).join("/");
+      if (rel in written.entries) oneByOne[rel] = true;
+    }
+    expect(Object.keys(oneByOne)).toEqual(["3", "10", "10/x.txt", "a.txt", "joined", "sub", "sub/b.txt", "z.txt"]);
+    expect(Object.keys(written.entries)).toEqual(Object.keys(oneByOne));
+    expect(written.leftOut).toEqual([{ path: "out", why: "a link that leads outside the project" }]);
   });
 });
