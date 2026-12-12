@@ -555,8 +555,9 @@ the box were most of the time: the take and the look at all files took about 32 
   of f84bce7d; 24a4e3f3 adds only 3.5). Docker engine 29.9.3, Node 24.22.1. The run did not stop
   early and was not run a second time.
 - The sample folder held 915 entries: 821 files, 94 folders, no links. Each copy, by its manifest:
-  912 entries, 819 files, 19,859,479 bytes, none left out. (3.5 counted 19.9 MB before it was
-  written; the sample is a little larger by 3.5's own lines, which it holds.)
+  912 entries, 819 files, 19,859,479 bytes, none left out. The sample is 6,042 bytes larger than
+  3.5's count (19,859,479 against 19,853,437), because the checks file, which is inside the
+  sample, grew by 3.5's own text (24,485 to 30,527 bytes).
 
 | | Through the box | On the host |
 |---|---|---|
@@ -691,8 +692,7 @@ route was about 2 hours. One difference from live mode: Docker mounted the repo 
 
 - Run on 2026-12-12 (08:44:56 to 09:19:19 UTC), once, as 3.6.1 says, at commit 24dac266 (the
   code of f84bce7d; the commits after it add only this file's parts). Docker engine 29.9.3, Node
-  24.22.1. The run did not stop early and was not run a second time. Nothing was run in the repo
-  while it ran.
+  24.22.1. The run did not stop early and was not run a second time.
 - **The repo was mounted read-only by Docker, the one difference from live mode.** Docker said
   `/work` was mounted with `RW=false` before any copy. Assumed, not measured: a read-only mount
   reads at the same speed as a writable one.
@@ -724,9 +724,11 @@ route was about 2 hours. One difference from live mode: Docker mounted the repo 
   The `.git` folder's own modified time moved from 08:44:46 to 08:45:05 UTC, during the copy
   through the box, with no entry under it added, removed or changed. Looked at afterwards, no
   entry in `.git` or one level below it has a time within the run, so something made a
-  short-lived entry directly in `.git` and removed it. It was not this run: the box saw the repo
-  read-only, the script writes nothing there, and nothing was run in the repo. `.git` is left out
-  of both copies.
+  short-lived entry directly in `.git` and removed it. What made it was not identified. The box
+  did not: Docker mounted the repo read-only (`RW=false`), and the script writes nothing there.
+  This session's own hooks write files directly into `.git`, so the session's own activity is
+  the likeliest source; that was not checked further. The difference does not affect the
+  timing, the two copies agree, and `.git` is left out of both copies.
 - Clean-up: the container was removed and the query for containers with the run's label listed
   none; the run's own folder and both data folders were each checked gone.
 
