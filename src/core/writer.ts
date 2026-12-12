@@ -9,6 +9,7 @@ import path from "node:path";
 import { withLock } from "../auth/lock.js";
 import type { Executor } from "../exec/executor.js";
 import type { Workspace } from "../exec/workspace.js";
+import type { McpBox } from "../mcp/box.js";
 import { protectedPart } from "../safety/protected.js";
 import { changes } from "../sandbox/changes.js";
 import { isBinary } from "../sandbox/diff.js";
@@ -81,11 +82,13 @@ export interface BoxKit {
 }
 
 // A writer's running box: its commands' executor, its workspace on /work, and its stop, which gives whether the box is known
-// gone (DockerExecutor.stop; step 17).
+// gone (DockerExecutor.stop; step 17). Step 29: `mcp`, the box as its own MCP servers are started in it (Servers.writer):
+// its id, its state and Docker, and a test's stand-in docker program; none in a test's stand-in box that starts none.
 export interface WriterBox {
   executor: Executor;
   workspace: Workspace;
   stop(): Promise<boolean>;
+  mcp?: Omit<McpBox, "kind">;
 }
 
 // The writer a merge is for (step 20): its id and description, its W76 state to set (none: its session's own line),

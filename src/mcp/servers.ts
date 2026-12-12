@@ -79,6 +79,10 @@ interface Slot {
   // edit's restart is a new slot, which says its own (Task 5's code review).
   said: Set<string>;
   offered?: number; // how many of its tools the table last offered, for /mcp's row (Task 10), read without building it
+  // In a writer's servers (writer()), an entry that is not started again in its box: the lead's own server, or the state
+  // the lead's slot was fixed in, never started or stopped here, its trusted read-only tools only offered (release 12b
+  // plan, step 29; choice 6).
+  lent?: true;
 }
 
 export class Servers {
@@ -113,6 +117,9 @@ export class Servers {
   #prepared = new WeakMap<Tool, Prepared>();
   #ids = new WeakMap<Server, Map<number, number>>();
   #lastId = 0;
+  // A writer's servers' lead's (writer()), whose trust they read and whose changes wake their waiters until stopAll.
+  readonly #from: Servers | undefined;
+  #unwatch: (() => void) | undefined;
   // The servers' forms (Task 12): the hooks they fire, which cli.tsx gives, and the window's questions, which the App binds.
   readonly forms: Forms;
 
@@ -129,14 +136,14 @@ export class Servers {
   // `sites`: the entries in force with the network "sites" (8c-2b plan, Step 9), each remote server's requests then
   // going through a checked fetch of its own (sitesFetch.ts) against this computer's addresses, read here, at the
   // launch. `checked`: a test's own addresses, lookup, connect and certificates for those (decision 12), never set
-  // otherwise.
+  // otherwise. `from`: given by writer() alone, the lead's servers a writer's are made from.
   constructor(
     configs: ServerConfig[],
     opts: {
       root: string; env: NodeJS.ProcessEnv; bus: Bus; answers: () => Answers; unread?: Answers;
       network: "on" | "off" | "sites" | "none"; lead: () => string; startMs?: number;
       auth?: AuthStore; openBrowser?: (url: string) => void; headless?: boolean; box?: McpBox; settingsDir?: string;
-      sites?: Site[]; checked?: Partial<Omit<SitesFetchOptions, "sites" | "refused">>;
+      sites?: Site[]; checked?: Partial<Omit<SitesFetchOptions, "sites" | "refused">>; from?: Servers;
     },
   ) {
     this.#root = opts.root;
@@ -165,8 +172,31 @@ export class Servers {
     this.#headless = opts.headless ?? false;
     this.#box = opts.box;
     this.#settingsDir = opts.settingsDir ?? settingsDir();
-    this.forms = new Forms({ bus: this.#bus, headless: this.#headless, openBrowser: this.#openBrowser, lead: this.#lead });
+    // A writer's servers share the lead's forms, so their forms reach the window as the lead's do, and the lead's answers
+    // as read, so each server started in the lead's box on a yes starts again (writer()).
+    this.#from = opts.from;
+    this.forms = opts.from?.forms ?? new Forms({ bus: this.#bus, headless: this.#headless, openBrowser: this.#openBrowser, lead: this.#lead });
+    if (opts.from) {
+      this.#answers = opts.from.#answers;
+      this.#unwatch = opts.from.watch(() => this.#wake());
+    }
     this.#slots = configs.map((c) => this.#slot(c));
+  }
+
+  // Release 12b plan, step 29 (choices 6 and 21; the design, section 3): a writer's own servers, in its container `box`
+  // (its id, state and Docker; the lead's kind), with the lead's network and entries. Each box server the launch started
+  // in the lead's box, whatever its state now (answers.md, answer 97), starts again in the writer's box at startAll,
+  // working in its /work, the writer's copy, with all of its tools offered. Every other entry is lent (Slot.lent): a
+  // host or remote server is the lead's own, offering its trusted read-only tools only, as a reader's view does; one
+  // that never started stays as the lead's slot is. Trust is read from the lead's entries in force (trust). Their red
+  // lines and grey lines go to `bus` (Tasks names the writer on the first and drops the second; answers 96 and 98).
+  writer(box: Omit<McpBox, "kind">, bus: Bus): Servers {
+    const s = this.#sandbox!; // a writer has a box only with the sandbox on
+    return new Servers(this.#slots.map((slot) => slot.config), {
+      root: this.#root, env: this.#env, bus, answers: this.#makeAnswers, network: s.network, lead: this.#lead,
+      ...(s.network === "sites" && { sites: s.sites }), ...(this.#startMs !== undefined && { startMs: this.#startMs }),
+      headless: this.#headless, box: { ...box, kind: s.kind }, settingsDir: this.#settingsDir, from: this,
+    });
   }
 
   // Every server at once, in the background (design, "Starting and stopping servers"). The answers' line is said here, once
@@ -233,7 +263,9 @@ export class Servers {
     this.#offered = new Map(rows.map(({ offered: o }) => [o.spec.name, { server: o.server, tool: o.tool }]));
     const offer: Offer = { defined: [], named: [], notReady: [] };
     for (const row of rows) {
-      const [o] = opts.trustedOnly ? this.#trusted([row.offered]) : [row.offered];
+      // A writer's lent entry's tools are its trusted ones only, in every view (writer()).
+      const lent = this.#slots.find((s) => s.config.name === row.offered.server)?.lent;
+      const [o] = opts.trustedOnly || lent ? this.#trusted([row.offered]) : [row.offered];
       if (!o) continue;
       if (row.upfront) {
         offer.defined.push(o);
@@ -301,7 +333,9 @@ export class Servers {
   }
 
   // Read from the entry in force, which a live edit's set() replaces (choice 16). A project's entry never carries trust.
+  // A writer's servers read the lead's entries in force, so a live edit reaches its copies too (writer()).
   trust(server: string, tool: string): boolean {
+    if (this.#from) return this.#from.trust(server, tool);
     const config = this.#slots.find((s) => s.config.name === server)?.config;
     return config !== undefined && (config.trusted === "read-only" || config.trustedTools.includes(tool));
   }
@@ -439,12 +473,18 @@ export class Servers {
     return this.#slots.find((s) => s.config.name === name)?.server;
   }
 
+  // Whether `name` is a writer's own copy of a server, which /mcp does not list (writer(); answers.md, answer 95).
+  ownCopy(name: string): boolean {
+    return this.#from !== undefined && this.#slots.some((s) => s.config.name === name && !s.lent);
+  }
+
   // A dropped remote server's one new connection (choices 13, 33), for Task 6's run: through here, not the Server's own,
   // as a Server tells nothing of how a reconnect ended, and a failed one is when its stop is said. Only a server stopped
   // with retry has one to try, so any other is answered false with nothing said (Task 5's code review); a caller while it
   // tries gets the same answer, as the Server's own callers do.
   reconnect(name: string): Promise<boolean> {
     const slot = this.#slots.find((s) => s.config.name === name);
+    if (slot?.lent) return this.#from!.reconnect(name); // the lead's own server, its lines the lead's (writer())
     const server = slot?.server;
     if (!slot || !server) return Promise.resolve(false);
     if (slot.reconnecting) return slot.reconnecting;
@@ -462,12 +502,14 @@ export class Servers {
 
   // At Tachikoma's exit: every server stopped (choice 3), all forgotten, and those a live edit removed waited for too,
   // as on Windows a running server holds the folder it works in (CI on PR #18's merge). A box server's `docker exec` is
-  // ended at once, as removing the box ends the server (8c-2a plan, decision 6).
+  // ended at once, as removing the box ends the server (8c-2a plan, decision 6). A writer's servers stop their own copies
+  // so, just before its box is removed, never a lent one, the lead's (writer(); release 12b plan, step 29).
   async stopAll(): Promise<void> {
     const slots = this.#slots;
     this.#slots = [];
+    this.#unwatch?.();
     this.#wake();
-    await Promise.all([...slots.map((s) => s.server?.stop({ exit: true })), ...this.#stopping]);
+    await Promise.all([...slots.map((s) => (s.lent ? undefined : s.server?.stop({ exit: true }))), ...this.#stopping]);
   }
 
   // A project's server starts only on the user's yes for its entry as written (choice 24; Task 9 asks), in this
@@ -476,8 +518,13 @@ export class Servers {
   // or remote copy can try a failed in-box stop of its name again; only a box server runs in it (Server). A remote
   // entry's headersHelper that runs (helperRuns) does so in the settings folder for the user's entry, and in the
   // project's for a project's (8c-2a plan, Task 10).
+  // A writer's servers (writer()) start again only the box servers the lead's started, and lend every other entry.
   #slot(config: ServerConfig): Slot {
     const slot: Slot = { config, said: new Set() };
+    const lead = this.#from && this.#from.#slots.find((s) => s.config.name === config.name);
+    if (lead && !(lead.server && placeOf(config, this.#sandbox) === "box")) {
+      return { ...slot, lent: true, ...(lead.server ? { server: lead.server } : { fixed: lead.fixed! }) };
+    }
     // With the reason /mcp says, none when the box's network is off (8c-2b plan, Step 9).
     const off = offReason(config, this.#sandbox);
     if (off !== undefined) return { ...slot, fixed: off === NETWORK_OFF ? { is: "off" } : { is: "off", reason: off } };
@@ -527,7 +574,7 @@ export class Servers {
   // starts: a Reconnect starts no new slot, and a live edit's restart does (8c-2a plan, Task 10; choice 9).
   #begin(slot: Slot): void {
     const server = slot.server;
-    if (!server) return;
+    if (!server || slot.lent) return; // a lent one is the lead's, started there
     const { config } = slot;
     const helper = config.entry.kind !== "stdio" && config.entry.headersHelper !== undefined;
     if (helper && !helperRuns(config, this.#sandbox)) {
@@ -549,7 +596,10 @@ export class Servers {
     // when that new connection fails, with its reason (the user's choice, plan commit 25eca39, "A server stopped").
     else if (state.is === "stopped" && !state.retry && slot.stopSaid !== server.connection) {
       slot.stopSaid = server.connection;
-      this.#fail(`MCP server ${name}`, `MCP server ${name} stopped: ${visible(state.reason, { tabs: true })}; reconnect it from /mcp.`);
+      // A writer's own copy is not in /mcp, so its line ends at the reason (answers.md, answer 95); only its own copies
+      // come here, as a lent server's changes are the lead's.
+      const reason = visible(state.reason, { tabs: true });
+      this.#fail(`MCP server ${name}`, this.#from ? `MCP server ${name} stopped: ${reason}.` : `MCP server ${name} stopped: ${reason}; reconnect it from /mcp.`);
     } else if (state.is === "ready" && slot.late) {
       const n = rows.filter((r) => r.offered.server === slot.config.name).length;
       this.#bus.emit("mcp-note", `MCP server ${name} is ready: ${n} ${n === 1 ? "tool" : "tools"}.`);

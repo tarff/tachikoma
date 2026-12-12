@@ -104,6 +104,8 @@ export class Hooks {
   #runs: Run[] = [];
   #next: Next = { runs: [] };
   #began?: Next; // the outside runs the list now shown began with, at beginTurn
+  // A writer's own servers, which its mcp_tool hooks call in place of the lead's (for; release 12b plan, step 29).
+  #servers?: Servers;
 
   constructor(config: HooksConfig, where: Where, bus: Bus, budget?: Budget) {
     this.#shared = { config, left: new AbortController(), async: new Set(), ...(budget && { budget }) };
@@ -194,10 +196,13 @@ export class Hooks {
   }
 
   // A subagent's: the same hooks, its own fields and bus. `root`: the folder its hooks run in and are sent as cwd, a
-  // writer's copy's work/ with the sandbox off, or else the lead's (release 12b plan, step 23, choice 17).
-  for(agent: Agent, bus: Bus, root = this.#where.root): Hooks {
+  // writer's copy's work/ with the sandbox off, or else the lead's (release 12b plan, step 23, choice 17). `servers`: a
+  // writer's own, with the sandbox on, which its mcp_tool hooks call: its own copy of each box server, and the lead's host
+  // and remote servers through them (Servers.writer; release 12b plan, step 29); without them, the lead's.
+  for(agent: Agent, bus: Bus, root = this.#where.root, servers?: Servers): Hooks {
     const hooks = new Hooks(this.#shared.config, { ...this.#where, root, agent }, bus);
     hooks.#shared = this.#shared;
+    hooks.#servers = servers;
     return hooks;
   }
 
@@ -298,7 +303,7 @@ export class Hooks {
         // An mcp_tool hook calls its server under the same limit (release 8c plan, Task 8), waiting for one still
         // starting only where its hooks can block (choice 21).
         ran = hook.mcp
-          ? await callHook(hook.mcp, input, { servers: this.#shared.servers, limit, signal, wait: canBlock(event) })
+          ? await callHook(hook.mcp, input, { servers: this.#servers ?? this.#shared.servers, limit, signal, wait: canBlock(event) })
           : await runHook(hook, input, { cwd: this.#where.root, env: process.env, limit, signal });
       } finally {
         working?.();

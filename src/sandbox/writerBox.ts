@@ -158,7 +158,8 @@ export async function startWriterBox(
     if (own) await dropNetwork(own);
     return gone;
   };
-  return { executor, workspace: new WriterWorkspace(box.id, run, ROOT, box.state, copy.work), stop };
+  // Its own MCP servers start in it (release 12b plan, step 29; Servers.writer).
+  return { executor, workspace: new WriterWorkspace(box.id, run, ROOT, box.state, copy.work), stop, mcp: { id: box.id, state: box.state, run } };
 }
 
 // A writer's box's workspace: a path that leaves /work by its text is handed to the gate as outside, so the writer's

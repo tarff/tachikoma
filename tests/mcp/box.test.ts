@@ -17,9 +17,10 @@ import {
 } from "../../src/mcp/box.js";
 import type { ServerConfig, ServerEntry } from "../../src/mcp/config.js";
 import { Server } from "../../src/mcp/server.js";
+import { Servers } from "../../src/mcp/servers.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import { killInBox, killLine } from "../../src/sandbox/executor.js";
-import { tempDir } from "../helpers.js";
+import { Bus, collectErrors, tempDir } from "../helpers.js";
 import { type FakeOptions, fakeServer, readLog, standinBox } from "./fake.js";
 
 const NUL = String.fromCharCode(0);
@@ -483,5 +484,97 @@ describe.runIf(process.platform === "win32")("killAll", () => {
     const lines = await stderrOf(() => fake.killAll());
     expect(lines).toEqual([]);
     await Promise.all(two.map((s) => s.exited));
+  });
+});
+
+// Release 12b plan, step 29 (choices 6 and 21; answers.md, answers 95-98): a writer's own servers, made from the lead's
+// (Servers.writer). Each box server the launch started in the lead's box starts again in the writer's box, whatever its
+// state now; every other entry is lent: the lead's own server, its trusted read-only tools only, never started again.
+describe("a writer's own servers", { timeout: 15_000 }, () => {
+  // The lead's servers in the lead's stand-in box ("b0x"), the network on; each fake logs to its own file, kept by name.
+  async function writerSetup(entries: { name: string; host?: true; trustedTools?: string[]; command?: string }[]) {
+    const dir = tempDir("tachi-mcp-writer-");
+    const leadBox = standinBox(dir, { kind: "copy" });
+    const writerBox = standinBox(dir, { kind: "copy", id: "w0x" });
+    const logs = new Map<string, string>();
+    const configs: ServerConfig[] = [];
+    for (const e of entries) {
+      const log = path.join(dir, `${e.name}.jsonl`);
+      logs.set(e.name, log);
+      const config = local([await fakeServer(dir, { log })], e.command ? { command: e.command } : {});
+      configs.push({ ...config, name: e.name, safe: e.name, alwaysLoad: true, trustedTools: e.trustedTools ?? [], ...(e.host && { host: e.host }) });
+    }
+    const answers = () => {
+      throw new Error("no project server here, so no answers are read");
+    };
+    const bus = new Bus();
+    const lead = new Servers(configs, { root: dir, env: process.env, bus, answers, network: "on", lead: () => "fake:a", box: leadBox.box });
+    const own = new Bus();
+    const errors = collectErrors(own);
+    const notes: string[] = [];
+    own.on("mcp-note", (line) => notes.push(line));
+    const { kind: _, ...box } = writerBox.box;
+    let writer: Servers | undefined;
+    onTestFinished(async () => {
+      await writer?.stopAll();
+      await lead.stopAll();
+      await leadBox.killAll();
+      await writerBox.killAll();
+    });
+    lead.startAll();
+    await lead.ready();
+    const make = () => (writer = lead.writer(box, own));
+    const initialized = (name: string) => readLog(logs.get(name)!).filter((m) => m.method === "initialize").length;
+    return { dir, lead, leadBox, writerBox, make, errors, notes, initialized, bus };
+  }
+  const names = (s: Servers) => s.offer({ loaded: new Set() }).defined.map((o) => [o.spec.name, o.trustedOnly ?? false]);
+
+  it("starts a box server again in the writer's box, in /work, all its tools offered; lends a host one, its trusted tools only, starting no second copy", async () => {
+    const t = await writerSetup([{ name: "s" }, { name: "h", host: true, trustedTools: ["echo"] }]);
+    const writer = t.make();
+    writer.startAll();
+    await writer.ready();
+    expect(t.leadBox.started()).toHaveLength(1);
+    const [start, ...more] = t.writerBox.started();
+    expect(more).toEqual([]);
+    expect(start!.args.slice(0, 5)).toEqual(["exec", "-i", "-w", "/work", "w0x"]);
+    expect([t.initialized("s"), t.initialized("h")]).toEqual([2, 1]);
+    const own = names(writer).filter(([n]) => String(n).startsWith("mcp__s__"));
+    expect(own).toHaveLength(11);
+    expect(own.every(([, trustedOnly]) => trustedOnly === false)).toBe(true);
+    expect(names(writer).filter(([n]) => String(n).startsWith("mcp__h__"))).toEqual([["mcp__h__echo", true]]);
+    expect(writer.server("h")).toBe(t.lead.server("h"));
+    expect(writer.server("s")).not.toBe(t.lead.server("s"));
+    await writer.stopAll();
+    // The lead's copies still answer: the writer's stop ended its own copy alone.
+    for (const name of ["s", "h"]) expect(textOf(await t.lead.server(name)!.callTool("echo", { text: name }, {}))).toBe(name);
+  });
+
+  it("reads trust from the lead's entries in force, so a live edit of trust reaches the writer's copies", async () => {
+    const t = await writerSetup([{ name: "s" }]);
+    const writer = t.make();
+    expect(writer.trust("s", "echo")).toBe(false);
+    t.lead.set([{ ...t.lead.server("s")!.config, trustedTools: ["echo"] }]);
+    expect(writer.trust("s", "echo")).toBe(true);
+  });
+
+  it("starts a box server whose start failed in the lead's box again, its failure said on the writer's own bus", async () => {
+    const t = await writerSetup([{ name: "x", command: "tachi-no-such-server" }]);
+    expect(t.lead.server("x")!.state.is).toBe("failed");
+    const writer = t.make();
+    writer.startAll();
+    await writer.ready();
+    expect(t.writerBox.started()).toHaveLength(1);
+    expect(t.errors.map((e) => e.message)).toEqual([`MCP server x failed to start: ${notFoundLine("tachi-no-such-server")}`]);
+  });
+
+  it("says its own copy's stop without the /mcp clause, which the lead's servers keep", async () => {
+    const t = await writerSetup([{ name: "s" }]);
+    const writer = t.make();
+    writer.startAll();
+    await writer.ready();
+    await writer.server("s")!.callTool("exit", { code: 3, stderr: "x" }, {}).catch(() => {});
+    await vi.waitFor(() => expect(t.errors.map((e) => e.message)).toEqual(["MCP server s stopped: it exited with code 3: x."]), WAIT);
+    expect(t.lead.server("s")!.state.is).toBe("ready");
   });
 });

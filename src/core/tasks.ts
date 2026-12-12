@@ -112,7 +112,8 @@ export interface TasksOptions {
   paths?: Paths;
   // The servers each subagent's own MCP tools are made from here: its trusted read-only ones only, so no caller can give a
   // subagent more (release 8c plan, Task 7 and choice 17), with a tool_search and a loaded set of its own, starting with
-  // none, never the lead's (choice 43).
+  // none, never the lead's (choice 43). A writer in its own box gets its own servers made from these (Servers.writer;
+  // release 12b plan, step 29).
   mcp?: Servers;
   // Under -p only, a background command's time limit in milliseconds: `started` for one started without a timeout,
   // `moved` for one moved from the foreground, `most` the most a timeout can ask for (background commands plan, choice 8;
@@ -169,7 +170,8 @@ export class Tasks {
   // subagents are on (A8), and, for those subagents, its copy and its session's gate; and its file tools' places in the
   // data folder, which gain its kept children's folders (answer 66).
   // Step 26: its own box, with the sandbox live or copy, which its own subagents' copies are taken through and merged by.
-  #writers = new Map<string, { holds: boolean; waits: number; copy?: WriterCopy; gate?: PermissionGate; places?: Place[]; box?: WriterBox }>();
+  // Step 29: its own MCP servers, started in that box.
+  #writers = new Map<string, { holds: boolean; waits: number; copy?: WriterCopy; gate?: PermissionGate; places?: Place[]; box?: WriterBox; servers?: Servers }>();
 
   constructor(private readonly opts: TasksOptions) {
     this.#max = opts.max;
@@ -612,7 +614,7 @@ export class Tasks {
     takenAway: readonly string[] | undefined,
   ): Promise<(Result & { hook?: string }) | null> {
     const kit = this.opts.kit!; // start is given `writes` only with a kit
-    const mine: { holds: boolean; waits: number; copy?: WriterCopy; gate?: PermissionGate; box?: WriterBox } = { holds: true, waits: 0 };
+    const mine: { holds: boolean; waits: number; copy?: WriterCopy; gate?: PermissionGate; box?: WriterBox; servers?: Servers } = { holds: true, waits: 0 };
     this.#writers.set(t.id, mine);
     // A writer waits for its own subagents, so its record, its copy among it, is there while they run.
     const from = t.parent === undefined ? undefined : this.#writers.get(t.parent)?.copy?.work;
@@ -646,12 +648,23 @@ export class Tasks {
       mine.copy = copy;
       // Step 26: with the sandbox live or copy, its own box over its copy's work/, shown starting (W76); one that cannot
       // start ends it as failed with W72, its copy removed once no box of its is left, else kept under its holding name.
+      // Step 29 (choices 6 and 21): then its own MCP servers in that box (Servers.writer), waited for before its first
+      // request as the lead's are at the launch, still shown starting, until a stop. Their red lines reach the lead's bus
+      // named with it, as `t1: <line>` (answers.md, answer 98), and fail nothing, so it goes on without one that failed;
+      // their grey lines are not passed on (answer 96).
       if (kit.box) {
         t.stage = "starting";
         this.#changed();
         let started: WriterBox | { refused: string; gone: boolean };
         try {
           started = await kit.box.start(copy, t.id);
+          if (!("refused" in started) && started.mcp && this.opts.mcp) {
+            const told = new Bus();
+            told.on("error", (e) => this.opts.bus.emit("error", { ...e, attempted: `${t.id}: ${e.attempted}`, message: `${t.id}: ${e.message}` }));
+            mine.servers = this.opts.mcp.writer(started.mcp, told);
+            mine.servers.startAll();
+            await mine.servers.ready(signal);
+          }
         } finally {
           delete t.stage;
         }
@@ -761,9 +774,10 @@ export class Tasks {
       }
       return { ...r!, text };
     } finally {
-      // A box still up after a failure on the way is stopped all the same (step 26). Its room is given back here when its
-      // box could not start or it ended before one, before its place, so a writer waiting for both sees both (step 27),
-      // unless a box of its may still be there.
+      // A box still up after a failure on the way is stopped all the same (step 26), its MCP servers first (step 29). Its
+      // room is given back here when its box could not start or it ended before one, before its place, so a writer
+      // waiting for both sees both (step 27), unless a box of its may still be there.
+      await mine.servers?.stopAll();
       if (mine.box && !(await mine.box.stop().catch(() => false))) left = true;
       if (!left) this.#unroom(t.id);
       working?.();
@@ -776,9 +790,9 @@ export class Tasks {
 
   // Release 12b plan, step 26 (choice 19; A16): a writer's own background commands are stopped, unrecorded as a close
   // stops them, as nothing of theirs will be read, and waited for to their real end, a kill in its box included; then its
-  // box. True once its box is known gone (DockerExecutor.stop), or it has none; known gone, its room is given back at once,
-  // before its merge (step 27).
-  async #unbox(id: string, mine: { box?: WriterBox }): Promise<boolean> {
+  // MCP servers, just before its box, whose removal ends them (step 29); then its box. True once its box is known gone
+  // (DockerExecutor.stop), or it has none; known gone, its room is given back at once, before its merge (step 27).
+  async #unbox(id: string, mine: { box?: WriterBox; servers?: Servers }): Promise<boolean> {
     const own = this.all.filter((c): c is CommandTask => c.kind === "command" && c.parent === id && c.state === "running");
     for (const c of own) {
       if (c.stopping) continue;
@@ -786,6 +800,9 @@ export class Tasks {
       this.#ended(c, "stopped");
     }
     await Promise.allSettled(own.map((c) => c.done));
+    const servers = mine.servers;
+    delete mine.servers;
+    await servers?.stopAll();
     const box = mine.box;
     if (!box) return true;
     delete mine.box;
@@ -879,11 +896,14 @@ export class Tasks {
     // writer's, at its /work.
     const boxed = work ? this.#writers.get(t.id)?.box : parent?.box;
     const at = boxed ? boxed.workspace.root : root;
+    // Step 29: a writer's own MCP servers in its box, which hold the lead's host and remote ones too (Servers.writer).
+    const servers = work ? this.#writers.get(t.id)?.servers : undefined;
     // A writer's hooks see its copy, never the project (release 12b plan, step 23, choice 17): with the sandbox off
     // they run in its work/ folder and are sent its paths, and it is named general-purpose; a reader's are the lead's,
     // and a reader a writer started has that writer's copy (step 24). In a box (step 26; answer 90) they are sent its
-    // /work paths and start in the user's own folder, as copy mode's do, mapped against its copy's work/.
-    const hooks = this.opts.hooks?.for({ id: t.id, ...(own ? { transcript: own.file } : {}), ...(work ? { writes: true } : {}) }, bus, boxed ? undefined : root);
+    // /work paths and start in the user's own folder, as copy mode's do, mapped against its copy's work/. Its mcp_tool
+    // hooks call its own servers where it has them (step 29).
+    const hooks = this.opts.hooks?.for({ id: t.id, ...(own ? { transcript: own.file } : {}), ...(work ? { writes: true } : {}) }, bus, boxed ? undefined : root, servers);
     const paths = root ? pathsFor(root, boxed ? { mode: "writer" } : null) : this.opts.paths;
     // A writer the lead started has delegate too, whose subagents are its own; one a writer started has none, so nothing
     // goes deeper (step 24).
@@ -953,8 +973,12 @@ export class Tasks {
             ...(lent ? { late: () => (failure ? Promise.resolve(false) : lent.late()), placed: lent.placed } : {}),
           }
         : {}),
-      // A reconnect's grey line goes to the lead's bus, which shows it, as the servers' own lines do.
-      ...(this.opts.mcp ? { mcp: mcpTools(this.opts.mcp, this.opts.bus, approveOf(this.opts.mcp), { trustedOnly: true }) } : {}),
+      // A reconnect's grey line goes to the lead's bus, which shows it, as the servers' own lines do. A writer with its
+      // own servers gets all of their tools, its calls through its gate as the lead's are, a lent server's trusted ones
+      // only (step 29; choices 6 and 21).
+      ...(servers
+        ? { mcp: mcpTools(servers, this.opts.bus, approveOf(servers)) }
+        : this.opts.mcp ? { mcp: mcpTools(this.opts.mcp, this.opts.bus, approveOf(this.opts.mcp), { trustedOnly: true }) } : {}),
       ...(takenAway ? { takenAway } : {}),
       ...(this.opts.budget ? { budget: this.opts.budget } : {}),
       ...(this.opts.interactive !== undefined ? { interactive: this.opts.interactive } : {}),
