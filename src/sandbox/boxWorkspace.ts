@@ -573,9 +573,13 @@ export class TakeReader {
       }
       const sha256 = file.hash.digest("hex");
       if (!isText(said.file) || !IDENTITY.test(said.file as string) || !isText(said.sha256) || !SHA256.test(said.sha256 as string) || said.sha256 !== sha256) return false;
+      // Closed even when the flush fails, so `end` can remove it (step 25b's review).
       this.#file = undefined;
-      await file.handle.sync();
-      await file.handle.close();
+      try {
+        await file.handle.sync();
+      } finally {
+        await file.handle.close();
+      }
       this.#taken.push({ kind: "file", file: said.file as string, sha256 });
       this.#next++;
       this.#part = "record";

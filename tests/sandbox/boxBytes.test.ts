@@ -1276,6 +1276,13 @@ describe("the batched take's stream reader (release 12b plan, step 25b)", () => 
     ["a normal footer with no hash", [fileRecord(0, "a", { file: "1:1" })]],
     ["a normal footer with a hash of the wrong form", [fileRecord(0, "a", { file: "1:1", sha256: sha("a").toUpperCase() })]],
     ["a byte after the end marker", [fileRecord(0, "a"), fileRecord(1, "b"), fileRecord(2, "c"), END, mark("Q")]],
+    // Step 25b's review: a code that is not text never makes an error record a skip or a retake.
+    ["an error footer in place of the pieces whose code is a number", [fileRecord(0, "a"), sized("R", 1), footer("E", { error: "ENOENT: made up", code: 2 })]],
+    [
+      "an error footer after the pieces whose code is a number",
+      [fileRecord(0, "a"), sized("R", 1), ...piecesOf(Buffer.from("b"), 128), mark("Z"), footer("X", { error: "ENOENT: made up", code: 2 })],
+    ],
+    ["a record whose position is past the end of the list", [fileRecord(0, "a"), fileRecord(1, "b"), fileRecord(2, "c"), fileRecord(3, "d"), END]],
   ];
   for (const [what, parts] of broken) {
     it(`reports ${what} as a broken stream, and leaves no file of the call`, async () => {
@@ -1321,6 +1328,33 @@ describe("the batched take's stream reader (release 12b plan, step 25b)", () => 
     expect(await reader.add(footer("X", { error: "EIO: made up", code: "EIO" }))).toBe("more");
     expect(existsSync(to[0]!)).toBe(false);
     expect(await reader.end()).toEqual({ kind: "short" });
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  // Step 25b's review: a file whose flush to disk fails (a full disk, say) is still closed, and then removed.
+  it("closes and removes a file whose flush to disk fails, and gives that failure as the host's own", async () => {
+    const dir = tempDir("tachi-boxbytes-take-");
+    const to = [path.join(dir, "f0")];
+    // The file handles' own sync, from one opened on a file of the test's own.
+    const probe = await open(path.join(tempDir("tachi-boxbytes-probe-"), "probe"), "w");
+    const handles = Object.getPrototypeOf(probe) as { sync: () => Promise<void> };
+    await probe.close();
+    const full = Object.assign(new Error("ENOSPC: no space left on device, fsync"), { code: "ENOSPC" });
+    const closed: unknown[] = [];
+    const synced: unknown[] = [];
+    // Each handle's close is its own: the one whose sync fails is watched from then on.
+    const sync = vi.spyOn(handles, "sync").mockImplementation(async function (this: { close: () => Promise<void> }) {
+      synced.push(this);
+      const close = this.close;
+      this.close = () => (closed.push(this), close());
+      throw full;
+    });
+    onTestFinished(() => sync.mockRestore());
+    const reader = new TakeReader(to, LIMIT);
+    await expect(reader.add(Buffer.concat([fileRecord(0, "a"), END]))).rejects.toBe(full);
+    expect(await reader.end()).toEqual({ kind: "failed" });
+    expect(synced).toHaveLength(1);
+    expect(closed).toEqual(synced);
     expect(await readdir(dir)).toEqual([]);
   });
 });

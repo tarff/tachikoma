@@ -27,7 +27,7 @@ import {
 } from "../../src/sandbox/executor.js";
 import { imageFor } from "../../src/sandbox/image.js";
 import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
-import { tempDir } from "../helpers.js";
+import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 import { cleanUp } from "./cleanUp.js";
 
 type Answer = Awaited<ReturnType<DockerRun>>;
@@ -912,10 +912,14 @@ describe("rawInGroup's reader route", () => {
     void p.then(() => (s.done = true));
     return s;
   };
-  // Waits for the stand-in's pending calls to run: a few turns of the event loop, with no timer.
-  const turns = async () => {
-    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
-  };
+  // Waits, within the suite's own retry figures (tests/helpers.ts), until `ready` holds.
+  async function until(ready: () => boolean, what: string) {
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (!ready()) {
+      if (Date.now() > limit) throw new Error(`${what} did not happen`);
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+  }
 
   it("sends the kill to the program's own group when the reader stops it, and waits for that kill before giving a broken stream", async () => {
     let group = "";
@@ -926,7 +930,7 @@ describe("rawInGroup's reader route", () => {
     };
     const got = rawInGroup(named, "box1", "program", [], { read, input: Buffer.from("{}") });
     const flag = settledFlag(got);
-    await turns();
+    await until(() => fake.kills.length === 1, "the kill");
     expect(fake.kills).toEqual([["exec", "box1", "bash", "-c", killLine(group)]]);
     expect(flag.done).toBe(false);
     fake.release();
@@ -949,7 +953,7 @@ describe("rawInGroup's reader route", () => {
     });
     const got = rawInGroup(fake.run, "box1", "program", [], { read, signal: stop.signal });
     const flag = settledFlag(got);
-    await turns();
+    await until(() => fake.kills.length === 1, "the kill");
     expect(fake.kills).toHaveLength(1);
     expect(flag.done).toBe(false);
     fake.release();
