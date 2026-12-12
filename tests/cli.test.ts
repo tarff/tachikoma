@@ -120,6 +120,12 @@ function stopAtEnd(child: ChildProcess) {
   });
 }
 
+// What a start is not given of this test's own variables (the test-env fix before release 12b plan step 30): the user's
+// Tachikoma settings, their provider keys and the providers' other variables, which the providers' libraries read on
+// their own, and their AppData folders, which launch() names inside the pretend home instead. A case still gives any of
+// them on purpose. Git Bash is still found, by git.exe's folder on PATH and Program Files (src/exec/env.ts, gitBash).
+const USERS = /^(tachi_|anthropic_|openai_|openrouter_|moonshot_|appdata$|localappdata$)/i;
+
 function launch(args: (string | Record<string, string>)[]) {
   const env = args.find((a) => typeof a === "object") ?? {};
   const words = args.filter((a) => typeof a === "string");
@@ -147,7 +153,9 @@ function launch(args: (string | Record<string, string>)[]) {
       cwd: env.cwd ?? top,
       // TACHI_TEST_BUILD: the build's address, for the stand-ins (tests/standin/hooks.mjs).
       env: {
-        ...process.env, TACHI_LEAD: "", ANTHROPIC_API_KEY: "", TACHI_INSTRUCTIONS_TOP: top, USERPROFILE: home, HOME: home, CODEX_HOME: "",
+        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !USERS.test(name))),
+        TACHI_LEAD: "", ANTHROPIC_API_KEY: "", TACHI_INSTRUCTIONS_TOP: top, USERPROFILE: home, HOME: home, CODEX_HOME: "",
+        APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"),
         TACHI_DATA_DIR: data, TACHI_TEST_BUILD: BUILD_URL, ...git, ...env,
       },
     },
@@ -335,6 +343,34 @@ describe("tachi", { timeout: 15_000 }, () => {
     const rows = readFileSync(projectFile("errors", options.cwd, data), "utf8").trim().split("\n");
     expect(rows).toHaveLength(1);
     expect(JSON.parse(rows[0]!).message).toContain("Could not reach http://127.0.0.1:9/v1");
+  });
+
+  // The test-env fix before release 12b plan step 30: a start is given the pretend home's AppData folders, and none of
+  // the user's own Tachikoma settings or provider variables. This test's process is given made-up ones, as a user's
+  // would be, and a module of the test's own, loaded first in the real start, writes down its home folder, its AppData
+  // folders and the names of the Tachikoma and provider variables it was given with a value.
+  it("starts with the pretend home's AppData folders, and none of the user's own Tachikoma or provider variables", () => {
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const made = ["TACHI_WORKER", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+    for (const name of made) vi.stubEnv(name, "made-up");
+    const { argv, options } = launch(["--help"]);
+    const home = path.join(options.cwd, "home");
+    const seen = path.join(options.cwd, "seen.json");
+    const probe = `import { writeFileSync } from "node:fs"; import { homedir } from "node:os"; ` +
+      "const names = Object.keys(process.env)" +
+      ".filter((n) => /^(tachi|anthropic|openai|openrouter|moonshot)_/i.test(n) && process.env[n]); " +
+      `writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ home: homedir(), ` +
+      "appData: process.env.APPDATA ?? null, localAppData: process.env.LOCALAPPDATA ?? null, names: names.sort() }));";
+    argv.splice(0, 0, "--import", `data:text/javascript,${encodeURIComponent(probe)}`);
+    expect(spawnSync(process.execPath, argv, { ...options, encoding: "utf8" }).status).toBe(0);
+    expect(JSON.parse(readFileSync(seen, "utf8"))).toEqual({
+      home,
+      appData: path.join(home, "AppData", "Roaming"),
+      localAppData: path.join(home, "AppData", "Local"),
+      names: ["TACHI_DATA_DIR", "TACHI_INSTRUCTIONS_TOP", "TACHI_TEST_BUILD"],
+    });
   });
 
   it("refuses interactive mode without a terminal, before starting the interface", () => {

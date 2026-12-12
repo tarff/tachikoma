@@ -104,6 +104,9 @@ const folders = (dir: string) =>
     .filter((e) => e.isDirectory())
     .map((e) => e.name);
 const blankEnds = (text: string) => text.replace(/^(\r?\n)+|(\r?\n)+$/g, "");
+// What the unpacked program is not given of this test's own variables, as tests/cli.test.ts's USERS: the user's
+// Tachikoma settings, provider variables and AppData folders (the test-env fix before release 12b plan step 30).
+const USERS = /^(tachi_|anthropic_|openai_|openrouter_|moonshot_|appdata$|localappdata$)/i;
 
 describe("the packed program", () => {
   it("ships LICENSE, the superpowers copy's LICENSE and manifest, and the tool map", () => {
@@ -171,8 +174,10 @@ describe("the packed program", () => {
         server.closeAllConnections();
       });
       const env = {
-        ...process.env, TACHI_LEAD: "", ANTHROPIC_API_KEY: "", CODEX_HOME: "", TACHI_INSTRUCTIONS_TOP: top,
+        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !USERS.test(name))),
+        TACHI_LEAD: "", ANTHROPIC_API_KEY: "", CODEX_HOME: "", TACHI_INSTRUCTIONS_TOP: top,
         HOME: home, USERPROFILE: home, HOMEDRIVE: home.slice(0, 2), HOMEPATH: home.slice(2),
+        APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"),
         XDG_CONFIG_HOME: path.join(home, ".config"), GIT_CONFIG_SYSTEM: system, GIT_CONFIG_GLOBAL: global,
         TACHI_DATA_DIR: path.join(top, "data", "tachikoma"), TEMP: temp, TMP: temp, TMPDIR: temp,
         OPENAI_API_KEY: "x", OPENAI_BASE_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
