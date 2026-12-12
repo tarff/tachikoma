@@ -22,7 +22,7 @@ import { CASE_REFUSED, ignoresCase, liveMounts, type Mount, sessionSettings } fr
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { startWriterBox } from "../../src/sandbox/writerBox.js";
 import { writerCopy } from "../../src/sandbox/writerCopy.js";
-import { readFileTool } from "../../src/tools/files.js";
+import { readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { Bus, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, TREE } from "../helpers.js";
 import { cleanUp } from "./cleanUp.js";
 
@@ -661,8 +661,17 @@ describe("a writer's box in real Docker", { timeout: 0 }, () => {
     const owner = { name: "t9 (test)", signal: new AbortController().signal, stop: () => {}, id: "t9" };
     const ctxOf = { root: "/work", executor: wb.executor, workspace: wb.workspace, gate: gate.for(owner, { calls: () => [], bus: new Bus() }, true) };
     await expect(readFileTool.run({ path: "/etc/hostname" }, ctxOf)).rejects.toThrow(outsideCopy("/etc/hostname"));
+    // Step 26's review (answer 91, fix 1): a Windows path outside the copy, as a hook's rewrite into the user's project
+    // gives one, is refused with W64 for a read and a write, never taken as a name in /work; one inside the copy, by
+    // its Windows path, reaches the copy's own file.
+    const elsewhere = path.join(path.dirname(work), "project", "a.txt");
+    await expect(readFileTool.run({ path: elsewhere }, ctxOf)).rejects.toThrow(outsideCopy(elsewhere));
+    await expect(writeFileTool.run({ path: elsewhere, content: "x" }, ctxOf)).rejects.toThrow(outsideCopy(elsewhere));
+    expect(await readFileTool.run({ path: hostFile }, ctxOf)).toContain("written on the host");
     // The host reads the box's file only once the box is known gone.
     await expect(wb.stop()).resolves.toBe(true);
     expect(await readFile(hostPlace, "utf8")).toBe("written in the box\n");
+    // Nothing named after the Windows path was made in the copy: only its folder and the box's own repository.
+    expect(readdirSync(work).sort()).toEqual([".git", "sub"]);
   });
 });

@@ -12,7 +12,7 @@ import type { WriterBox } from "../core/writer.js";
 import { containerWhy } from "../core/writerText.js";
 import { BoxWorkspace } from "./boxWorkspace.js";
 import { docker, type DockerRun } from "./docker.js";
-import { DockerExecutor, type Limits, NO_DOCKER, type Room, type SitesNet } from "./executor.js";
+import { type BoxState, DockerExecutor, type Limits, NO_DOCKER, type Room, type SitesNet } from "./executor.js";
 
 // What a writer's box needs from the launch (sandboxStart, clilib.ts): the image's tag, the limits in force, Docker's
 // room (its limits Docker cannot apply among it), the user, the environment (copy mode's git settings: a writer's box
@@ -69,14 +69,25 @@ export async function startWriterBox(
   }
   // A failed command gets the line saying why the network may be the cause, as the lead's does (clilib.ts).
   const executor = info.network === "off" ? networkNoted(box) : typeof info.network === "object" ? networkNoted(box, SITES_NOTE) : box;
-  return { executor, workspace: new WriterWorkspace(box.id, run, ROOT, box.state), stop: () => box.stop() };
+  return { executor, workspace: new WriterWorkspace(box.id, run, ROOT, box.state, copy.work), stop: () => box.stop() };
 }
 
 // A writer's box's workspace: a path that leaves /work by its text is handed to the gate as outside, so the writer's
 // copy gate refuses it with W64 before the box's helper is asked (which would refuse it in its own words). A link
 // inside /work that leads out still gets the helper's own words: a known limit, as the box's "no link on the way".
+// On Windows a whole Windows path (a drive letter, or \\server) names the host's file, never one in /work: one in the
+// copy's work/ folder (`host`) is taken to its /work path, and any other is outside, so W64 (step 26's review).
 export class WriterWorkspace extends BoxWorkspace {
+  constructor(id: string, run?: DockerRun, root?: string, state?: BoxState, private readonly host?: string) {
+    super(id, run, root, state);
+  }
+
   override async resolve(p: string, opts?: { trusted?: boolean }) {
+    if (process.platform === "win32" && /^([A-Za-z]:|\\\\)/.test(p)) {
+      const rel = this.host === undefined ? ".." : path.win32.relative(this.host, p);
+      if (rel === ".." || rel.startsWith("..\\") || path.win32.isAbsolute(rel)) return { abs: p, outside: true, shown: p, real: p, linked: false };
+      p = path.posix.join(this.root, ...rel.split("\\"));
+    }
     const rules = path.posix.isAbsolute(this.root) ? path.posix : path;
     const abs = rules.resolve(this.root, p);
     const rel = rules.relative(this.root, abs);

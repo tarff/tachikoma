@@ -487,6 +487,26 @@ describe("startWriterBox", () => {
     }
     expect(calls).toEqual([]);
   });
+
+  // Step 26's review (answer 91, fix 1): on Windows a whole host path (a drive letter, or \\server) is not a name in
+  // /work: one outside the writer's copy goes to the gate as outside, for W64, before the box is asked, and one inside
+  // it is taken to its /work path.
+  it.runIf(process.platform === "win32")("takes a Windows path outside the writer's copy as outside, and one inside it to its /work path", async () => {
+    const host = "C:\\data\\writers\\s1\\t1\\work";
+    const sent: string[] = [];
+    const answer = { abs: "/work/sub/a.txt", outside: false, shown: "/work/sub/a.txt", real: "/work/sub/a.txt", linked: false };
+    const run: DockerRun = async (_args, o = {}) => {
+      if (o.input) sent.push((JSON.parse(o.input.toString("utf8")) as { request: { path: string } }).request.path);
+      return { code: 0, out: JSON.stringify({ ok: answer }), err: "" };
+    };
+    const ws = new WriterWorkspace("w0x", run, "/work", undefined, host);
+    for (const p of ["C:\\project\\a.txt", "\\\\server\\share\\a.txt", "C:\\data\\writers\\s1\\t10\\work\\a.txt", "D:\\a.txt"]) {
+      expect(await ws.resolve(p)).toEqual({ abs: p, outside: true, shown: p, real: p, linked: false });
+    }
+    expect(sent).toEqual([]);
+    expect(await ws.resolve("c:\\DATA\\writers\\s1\\t1\\work\\sub\\a.txt")).toEqual(answer);
+    expect(sent).toEqual(["/work/sub/a.txt"]);
+  });
 });
 
 // Answer 90: a boxed writer's paths are mapped against its copy's work/ (pathsFor's "writer" form): a hook is sent
