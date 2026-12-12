@@ -64,12 +64,15 @@ export interface Kit {
 }
 
 // The writer a merge is for (step 20): its id and description, its W76 state to set (none: its session's own line),
-// and what the judge is handed after the lead's calls, its session's own calls (Own).
+// and what the judge is handed after the lead's calls, its session's own calls (Own). `signal`: the writer's stop that
+// cancels its merge (step 21; Tasks): its own stop, Esc in a turn that waits for it and the window's close, never a
+// spending limit's stop (A22).
 export interface Merger {
   id: string;
   description: string;
   stage(state?: keyof typeof WRITER_STATES): void;
   own?: Own;
+  signal?: AbortSignal;
 }
 
 // A kept copy's folders the lead's file tools may read and never write (step 6's places; step 20): its work/ and its
@@ -98,12 +101,15 @@ export async function copyFor(kit: Kit, writer: { id: string; description: strin
 // gets its final name, from when `tachi review` lists it (A19), and any other is removed. Either failing leaves the copy
 // under its holding name, never listed, for a later launch to settle (step 31), as writerCopy leaves a failed removal.
 // A merge's text that says whether the copy is kept is given whether it really was (step 18's review, F3); a copy meant
-// to be kept is the kit's to tell (kept), its folders there whatever its name.
-export async function finish(kit: Kit, copy: WriterCopy, answer: string | undefined, writer: Merger): Promise<string | undefined> {
-  let text: string | ((kept: boolean) => string) | undefined;
+// to be kept is the kit's to tell (kept), its folders there whatever its name. A stopped or failed writer's text is W71,
+// `why` saying which (step 21), for the lead after its own words.
+export async function finish(kit: Kit, copy: WriterCopy, answer: string | undefined, writer: Merger, why: string = NOT_MERGED.stopped): Promise<string> {
+  let text: string | ((kept: boolean) => string);
   let kept: boolean;
-  if (answer === undefined) kept = await holdsChanges(copy);
-  else ({ text, keep: kept } = await kit.merge(copy, answer, writer));
+  if (answer === undefined) {
+    kept = await holdsChanges(copy);
+    text = (kept: boolean) => nothingMerged(writer.id, why, kept);
+  } else ({ text, keep: kept } = await kit.merge(copy, answer, writer));
   const ended = await withLock(writerLock(copy.folder), () => (kept ? keep(copy.folder) : removeWriter(copy.folder))).then(
     () => true,
     () => false,
@@ -134,12 +140,21 @@ export interface MergeInto {
 // written (`writing the merge`, step 16) in the same hold of the lock. The lead gets the answer, then W66 and W67, and
 // its session is told files changed; a conflict keeps the copy (W69); a refusal, a cancelled merge, a failed write or a
 // failed check gives W71, the copy kept while it holds changes. Nothing thrown: any failure is W71's `it failed`.
+// Step 21 (the design, "When a merge can no longer be stopped"; A22): the writer's stop (`w.signal`) stops the merge's
+// own owner, so while it decides, waits for the lock or checks, the merge is cancelled with nothing written (W71's
+// `the merge was cancelled before anything was written`) and the copy kept; a check under way is not waited for, as
+// the check takes no stop of its own (merge.ts): it only reads the target, and writes only in the writer's own
+// conflicts/. Once writing has begun nothing cancels it: it finishes, or undoes itself.
 export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: MergeInto): Promise<{ text: string | ((kept: boolean) => string); keep: boolean }> {
   const { id, description } = w;
   const after = (line: string) => `${answer}\n\n${line}`;
   const notAt = async (why: string) => ({ text: (kept: boolean) => after(nothingMerged(id, why, kept)), keep: await holdsChanges(copy) });
   const stop = new AbortController();
   const owner: Owner = { name: `${id} (${description})`, signal: stop.signal, stop: () => stop.abort(), id };
+  const cancel = () => stop.abort();
+  if (w.signal?.aborted) cancel();
+  else w.signal?.addEventListener("abort", cancel, { once: true });
+  let writing = false;
   try {
     if ((await changes(copy.manifest, copy.work)).changes.length === 0) return { text: after(nothingChanged(id)), keep: false };
     const root = realpathSync.native(m.folder);
@@ -148,7 +163,7 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
       const { hooks, files } = m.gate.protection;
       return protectedPart(root, path.join(root, ...rel.split("/")), hooks, files, process.platform, copy.manifest.ignoresCase);
     };
-    const check = () => checkMerge(copy, target, { protectedOf });
+    const check = () => stoppable(checkMerge(copy, target, { protectedOf }), stop.signal);
     const session = path.basename(path.dirname(copy.folder));
     const shown: MergeChanges = { session, folder: copy.folder, manifest: copy.manifest, protection: m.gate.protection };
     let plan = await check();
@@ -176,6 +191,8 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
           w.stage("checking");
           const fresh = await check();
           if (m.gate.version !== decided.version || fresh.stamp !== decided.stamp || fresh.conflicts.length) return { again: fresh };
+          stop.signal.throwIfAborted(); // the last point a stop cancels it (step 21)
+          writing = true;
           w.stage("writing");
           const backups = backupsPlace({ kind: "project", project: m.folder }, session, id);
           return { written: await writeMerge(copy, target, m.folder, { ...fresh, write: decided.write }, { backups }) };
@@ -204,9 +221,31 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
     }
   } catch (err) {
     w.stage(undefined);
-    if (stop.signal.aborted) return await notAt(NOT_MERGED.cancelled);
+    if (stop.signal.aborted && !writing) return await notAt(NOT_MERGED.cancelled);
     return await notAt(NOT_MERGED.failed);
+  } finally {
+    w.signal?.removeEventListener("abort", cancel);
   }
+}
+
+// Release 12b plan, step 21: `work`'s result, or the stop's as soon as `signal` is aborted, `work` then let run out with
+// its end taken here, so none goes unhandled.
+function stoppable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stopped = () => reject(signal.reason);
+    if (signal.aborted) stopped();
+    else signal.addEventListener("abort", stopped, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", stopped);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", stopped);
+        reject(err);
+      },
+    );
+  });
 }
 
 // The merge's decisions (release 12b plan, step 19; design, section 2, "Merging back", step 1's table), from a checked

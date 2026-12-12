@@ -78,8 +78,11 @@ import { setupNote } from "../src/core/setup.js";
 import type { Skill } from "../src/skills/load.js";
 import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "../src/tools/commands.js";
 import { writeFileTool } from "../src/tools/files.js";
-import { mergeUnderWay } from "../src/core/writerText.js";
+import { finishingMerge, mergeUnderWay, NOT_MERGED, nothingMerged, WHERE } from "../src/core/writerText.js";
+import { type Kit, mergeCopy } from "../src/core/writer.js";
 import { inMergeLock, mergeLockFile } from "../src/sandbox/mergeLock.js";
+import { keptCopies } from "../src/sandbox/writerCopy.js";
+import { WRITER_TOOLS } from "../src/tools/index.js";
 import { SEGMENTS } from "../src/tui/segments.js";
 import { callTool, FakeProvider, fakeWorkspace, fileTempDir, reply, standInRun, tempContext, tempDir, usage } from "./helpers.js";
 import { standinBox } from "./mcp/fake.js";
@@ -483,9 +486,18 @@ describe("waitForBackground", () => {
   // `budget`: the launch's controller, given to the session and the tasks, each of the lead's requests taken from it as
   // the request meter takes it (release 12a plan, step 19); `box`: each command's stop only starts its kill, as in the
   // sandbox, the test ending it.
+  // `kit`: a writer's kit made for the project folder (release 12b plan, step 21), and `worker`, the subagents' model.
   async function setup(
     turns: (Turn | Error)[],
-    more: { limits?: boolean; stopWhen?: (root: string) => string; commandEnded?: () => void; budget?: Budget; box?: boolean } = {},
+    more: {
+      limits?: boolean;
+      stopWhen?: (root: string) => string;
+      commandEnded?: () => void;
+      budget?: Budget;
+      box?: boolean;
+      kit?: (root: string) => Kit;
+      worker?: Provider;
+    } = {},
   ) {
     const ctx = await tempContext();
     const runs: { command: string; log: CommandLog; end: (r: ExecResult) => void; stopped: boolean }[] = [];
@@ -519,8 +531,8 @@ describe("waitForBackground", () => {
     const { budget } = more;
     const metered: Provider = budget ? { id: lead.id, complete: async (req) => (budget.takeRequest(), lead.complete(req)) } : lead;
     const tasks = new Tasks({
-      bus, max: 8, worker: () => new FakeProvider("w", []), system: "sub", tools: [], ctx: { ...ctx, executor }, ...(more.limits ? { limits } : {}),
-      ...(more.commandEnded && { commandEnded: more.commandEnded }), ...(budget && { budget }),
+      bus, max: 8, worker: () => more.worker ?? new FakeProvider("w", []), system: "sub", tools: [], ctx: { ...ctx, executor }, ...(more.limits ? { limits } : {}),
+      ...(more.commandEnded && { commandEnded: more.commandEnded }), ...(budget && { budget }), ...(more.kit && { kit: more.kit(ctx.root) }),
     });
     onTestFinished(() => tasks.close());
     const tools = shellTools(tasks, { shell: "PowerShell", headless: true });
@@ -883,6 +895,81 @@ describe("waitForBackground", () => {
     expect([s.tasks.wakes(), hits]).toEqual([true, ["cost"]]);
     expect(await s.wait(first, stop.signal)).toBeUndefined();
     expect([s.lead.seen.length, hits]).toEqual([2, ["cost"]]);
+  });
+
+  // Release 12b plan, step 21: -p's end and a writer's merge. The writer is started here in the background, as -p's
+  // wait meets one; a data folder of the test's own, which TACHI_DATA_DIR names.
+  const writerData = () => {
+    const data = path.join(tempDir("tachi-p-merge-"), "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    onTestFinished(() => void vi.unstubAllEnvs());
+    return data;
+  };
+  const writes = (rel: string) => new FakeProvider("w", [callTool("w1", "write_file", { path: rel, content: "hi\n" }), reply("done")]);
+
+  it("waits at its end for a writer's merge being written, which nothing cancels, saying W77", async () => {
+    const data = writerData();
+    let free!: () => void;
+    const freed = new Promise<void>((resolve) => (free = resolve));
+    let writing = false;
+    // A stand-in merge, held while it says it writes.
+    const kit = (root: string): Kit => ({
+      folder: root, data, session: () => "s1", tools: WRITER_TOOLS, instructions: "",
+      merge: async (_copy, answer, w) => {
+        w.stage("writing");
+        writing = true;
+        await freed;
+        return { text: `${answer}, merged`, keep: false };
+      },
+    });
+    const s = await setup([reply("Started.")], { kit, worker: writes("new.txt") });
+    const notes: string[] = [];
+    s.bus.on("note", (line) => void notes.push(line));
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    const t = s.tasks.start("change things", { description: "edit", background: true, writes: true });
+    await vi.waitFor(() => expect(writing).toBe(true));
+    let resolved = false;
+    const waited = s.wait(first, stop.signal).then((e) => ((resolved = true), e));
+    await new Promise((r) => setTimeout(r, 50));
+    expect([resolved, notes]).toEqual([false, [finishingMerge("t1")]]);
+    free();
+    expect(await waited).toBeUndefined();
+    expect(await t.done).toEqual({ state: "done", text: "done, merged" });
+  });
+
+  it("writes nothing from a writer's merge still deciding when the run ends at a hard stop, keeping its copy", async () => {
+    const data = writerData();
+    const budget = new Budget({ limits: { cost: 100 } });
+    let judged = 0;
+    // The real merge through a headless auto gate, its judge out until the merge's stop.
+    const kit = (root: string): Kit => {
+      const gate = new PermissionGate("auto", async () => false, "Not allowed in -p mode", {
+        root,
+        headless: true,
+        judge: (_action, signal) => {
+          judged++;
+          return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+        },
+      });
+      return {
+        folder: root, data, session: () => "s1", tools: WRITER_TOOLS, instructions: "",
+        merge: (copy, answer, w) => mergeCopy(copy, answer, w, { gate, folder: root, data, where: WHERE.project, filesChanged: () => {}, say: () => {} }),
+      };
+    };
+    const s = await setup([reply("Started.")], { kit, worker: writes(".vscode/settings.json"), budget });
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = s.tasks.budgetStop(budget.snapshot().blocked!)));
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    const t = s.tasks.start("change things", { description: "edit", background: true, writes: true });
+    await vi.waitFor(() => expect(judged).toBe(1));
+    budget.settle({ units: 100 });
+    expect(budget.signal.aborted).toBe(true);
+    expect(await s.wait(first, stop.signal, undefined, () => stopping)).toBeUndefined();
+    expect(await t.done).toEqual({ state: "done", text: `done\n\n${nothingMerged("t1", NOT_MERGED.cancelled, true)}` });
+    expect(existsSync(path.join(s.ctx.root, ".vscode"))).toBe(false);
+    expect((await keptCopies("s1", data)).map((k) => k.record.id)).toEqual(["t1"]);
   });
 });
 

@@ -18,7 +18,7 @@ import { type Ended, Session, truncate } from "./session.js";
 import { pathsOf, Transcript } from "./transcript.js";
 import { errorText, type Message, type Provider } from "./types.js";
 import { copyFor, finish, type Kit, type WriterCopy } from "./writer.js";
-import { type WRITER_STATES, writerNotStarted } from "./writerText.js";
+import { finishingMerge, NOT_MERGED, type WRITER_STATES, writerNotStarted } from "./writerText.js";
 
 export type TaskState = "waiting" | "running" | "done" | "failed" | "stopped";
 
@@ -141,8 +141,12 @@ export class Tasks {
   #fallback: Provider | undefined;
   #line: (() => void)[] = []; // subagents waiting for a free place, in order
   // `by` is who stopped it through stop(), for its words (choice 27); none when the lead's turn stopped it. `limit`: the
-  // limit the budget's stop named, when that stopped it (release 12a plan, step 16).
-  #stops = new Map<string, { stop: AbortController; by?: "user" | "tool"; limit?: Reason }>();
+  // limit the budget's stop named, when that stopped it (release 12a plan, step 16). `merge`: a writer's stop of its merge
+  // (release 12b plan, step 21; A22), apart from `stop`, its model work's: stop(), close(), cancelMerges() and the lead's
+  // turn stop both, the budget's stop only the model work's.
+  #stops = new Map<string, { stop: AbortController; merge: AbortController; by?: "user" | "tool"; limit?: Reason }>();
+  // A writer's W71, when it ended without its changes merging, stopped or failed (step 21), said after its own words.
+  #unmerged = new Map<string, string>();
   #fallbacks = new Map<string, string>(); // each subagent's fallback, by its id, as it started with it (A18)
   #working = new Map<string, () => void>(); // each background command's working-time report, ended at its end (A14)
   #next = 1; // the next id's number: from(n) raises it past a loaded conversation's subagents (release 8a plan, choice 4)
@@ -222,8 +226,18 @@ export class Tasks {
     const provider = opts.model ?? this.#worker();
     const id = `t${this.#next++}`;
     const stop = new AbortController();
-    opts.signal?.addEventListener("abort", () => stop.abort(), { once: true });
-    this.#stops.set(id, { stop });
+    const merge = new AbortController();
+    // The lead's turn stopped by Esc stops a writer's merge too; stopped by a spending limit's stop, which a turn's
+    // signal follows (session.ts, #stoppable), it does not (step 21; A22).
+    opts.signal?.addEventListener(
+      "abort",
+      () => {
+        stop.abort();
+        if (!this.opts.budget?.signal.aborted) merge.abort();
+      },
+      { once: true },
+    );
+    this.#stops.set(id, { stop, merge });
     if (this.#fallback) this.#fallbacks.set(id, this.#fallback.id);
     // `done` is set just below, before anything reads it.
     const made = {
@@ -293,10 +307,17 @@ export class Tasks {
           this.#stop(t, by);
         } else {
           const s = this.#stops.get(t.id)!;
-          // Still ending after an earlier stop: that stop's words stand, and this one stops nothing (Task 6's code review).
-          if (s.stop.signal.aborted) continue;
+          // Still ending after an earlier stop: that stop's words stand, and this one stops nothing (Task 6's code review),
+          // but a writer's merge a spending stop left going (A22), which this stop cancels (release 12b plan, step 21).
+          if (s.stop.signal.aborted) {
+            if (!t.writes || s.merge.signal.aborted) continue;
+            s.merge.abort();
+            any = true;
+            continue;
+          }
           s.by = by;
           s.stop.abort();
+          s.merge.abort();
         }
         any = true;
       }
@@ -339,6 +360,25 @@ export class Tasks {
       ending.push(t.done);
     }
     return Promise.all(ending).then(() => {});
+  }
+
+  // Release 12b plan, step 21: every writer's merge still deciding, waiting for its lock or checking is cancelled, nothing
+  // else stopped, so the budget's stop's records stand: the window's close and -p's end, while that stop is under way,
+  // do this first, so an open merge question or a judge still out cannot hold them open. A merge being written goes on
+  // (writer.ts, mergeCopy).
+  cancelMerges(): void {
+    for (const t of this.all) if (t.kind === "subagent" && t.writes) this.#stops.get(t.id)!.merge.abort();
+  }
+
+  // Release 12b plan, step 21: after close(), the window's close and -p's end wait for every writer still ending, so its
+  // copy is kept or removed before the exit; one writing its merge, which no stop cancels, is said first with W77 on the
+  // bus's grey line. The rest end at once, stopped.
+  async finishing(): Promise<void> {
+    for (const t of this.all) {
+      if (t.kind !== "subagent" || !t.writes || (t.state !== "running" && t.state !== "waiting")) continue;
+      if (t.stage === "writing") this.opts.bus.emit("note", finishingMerge(t.id));
+      await t.done;
+    }
   }
 
   // Ctrl+B: the foreground command moves to the background (choice 9). False when none runs.
@@ -438,8 +478,14 @@ export class Tasks {
     // place, with W31b while it still waited for one (answers.md item 35).
     const limit = result ? undefined : stopped.limit;
     const limited = limit && (placed ? subagentStopped(t.id, limit) : subagentNotStarted(t.id, limit));
-    const { hook, ...r }: Result & { hook?: string } =
+    const ended: Result & { hook?: string } =
       result ?? (limited ? { state: "failed", text: limited } : { state: "stopped", text: `${t.id} was stopped${byWhom}.` });
+    // A writer that ended without merging: its words, then W71 (release 12b plan, step 21).
+    const unmerged = this.#unmerged.get(t.id);
+    this.#unmerged.delete(t.id);
+    const noted = (text: string) => (unmerged === undefined ? text : `${text}\n\n${unmerged}`);
+    const { hook, ...r }: Result & { hook?: string } =
+      unmerged === undefined ? ended : { ...ended, text: noted(ended.text), ...(ended.stop ? { stop: { ...ended.stop, line: noted(ended.stop.line) } } : {}) };
     // How it ended, when the lead was told it failed or was stopped, waiting or running, so a resumed session never
     // reports it lost (release 8a plan, choice 4). A finished one's answer, its last reply, says so already.
     if (r.state !== "done") own?.write({ t: "ended", state: r.state });
@@ -459,7 +505,7 @@ export class Tasks {
       this.#inbox.push({ id, kind, text, wake: true });
     }
     if (t.background && r.state === "stopped" && stopped.by) {
-      this.#inbox.push({ id, kind, text: `${name} was stopped${byWhom}.`, wake: false });
+      this.#inbox.push({ id, kind, text: noted(`${name} was stopped${byWhom}.`), wake: false });
     }
     this.#changed();
     return r;
@@ -525,20 +571,29 @@ export class Tasks {
       } catch (err) {
         r = { state: "failed", text: errorText(err) };
       }
-      // Its merge sets its W76 state (step 20) and hands the judge its session's calls after the lead's.
+      // Its merge sets its W76 state (step 20), hands the judge its session's calls after the lead's, and is cancelled by
+      // its merge's own stop (step 21).
       const stage = (state?: keyof typeof WRITER_STATES) => {
         if (state) t.stage = state;
         else delete t.stage;
         this.#changed();
       };
-      const writer = { id: t.id, description: t.description, stage, ...(seen.own ? { own: seen.own } : {}) };
-      let text: string | undefined;
+      const merge = this.#stops.get(t.id)!.merge.signal;
+      const writer = { id: t.id, description: t.description, stage, signal: merge, ...(seen.own ? { own: seen.own } : {}) };
+      // Stopped, by any stop, or failed: never merged, W71 said after its words (#run).
+      const answer = r?.state === "done" && !signal.aborted ? r.text : undefined;
+      const why = r?.state === "failed" && !signal.aborted ? NOT_MERGED.failed : NOT_MERGED.stopped;
+      let text: string;
       try {
-        text = await finish(kit, copy, r?.state === "done" && !signal.aborted ? r.text : undefined, writer);
+        text = await finish(kit, copy, answer, writer, why);
       } finally {
         if (t.stage) stage(undefined);
       }
-      return r && text !== undefined ? { ...r, text } : r;
+      if (answer === undefined) {
+        this.#unmerged.set(t.id, text);
+        return r;
+      }
+      return { ...r!, text };
     } finally {
       this.#release();
     }

@@ -392,9 +392,14 @@ export async function waitForBackground(
     }
     return limit;
   } finally {
+    // A writer's merge (release 12b plan, step 21), as the window's close has it (queue.ts, leave): one still deciding,
+    // waiting for its lock or checking is cancelled first, as a spending stop cancels none and the budget's stop waits for
+    // each; once the tasks are closed, every writer still ending is waited for, one writing its merge said with W77.
+    tasks.cancelMerges();
     // A failure of the budget's stop is the fault reporter's to say (W44); the close comes all the same.
     await opts.budgetStopped?.()?.catch(() => {});
     tasks.close();
+    await tasks.finishing();
   }
 }
 

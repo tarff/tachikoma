@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, type Mock, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import { withLock } from "../../src/auth/lock.js";
 import { privateDir } from "../../src/auth/private.js";
@@ -16,7 +16,7 @@ import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { judgeOf } from "../../src/safety/judge.js";
-import { checkMerge, type MergePlan, type Planned } from "../../src/sandbox/merge.js";
+import { checkMerge, type MergePlan, type Planned, writeMerge } from "../../src/sandbox/merge.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { heldCopies, keptCopies } from "../../src/sandbox/writerCopy.js";
 import { type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
@@ -30,6 +30,32 @@ vi.mock("../../src/auth/lock.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../src/auth/lock.js")>();
   return { ...real, withLock: vi.fn(real.withLock) };
 });
+// Step 21's holds (holdMerge): the merge's check and write, each run as it is unless a test holds it.
+vi.mock("../../src/sandbox/merge.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../src/sandbox/merge.js")>();
+  return { ...real, checkMerge: vi.fn(real.checkMerge), writeMerge: vi.fn(real.writeMerge) };
+});
+
+// Release 12b plan, step 21: the merge's check under the lock (checkMerge's second call: the first is the check before
+// the decisions) or its write, held until `free`, so a stop comes while the merge is in that state; put back as it was
+// when the test ends.
+function holdMerge(at: "check" | "write") {
+  let free!: () => void;
+  const freed = new Promise<void>((resolve) => (free = resolve));
+  let reached = false;
+  const fn = (at === "check" ? vi.mocked(checkMerge) : vi.mocked(writeMerge)) as unknown as Mock<(...a: unknown[]) => Promise<unknown>>;
+  const original = fn.getMockImplementation()!;
+  let calls = 0;
+  fn.mockImplementation(async (...a) => {
+    if (++calls === (at === "check" ? 2 : 1)) {
+      reached = true;
+      await freed;
+    }
+    return original(...a);
+  });
+  onTestFinished(() => void fn.mockImplementation(original));
+  return { reached: () => vi.waitFor(() => expect(reached).toBe(true)), free: () => free() };
+}
 
 // Release 12b plan, step 18: a writer runs in its copy. Fake models drive every writer; the project, the data folder and
 // the copies are real temporary folders, the data folder moved there with TACHI_DATA_DIR, so the file tools' narrow way
@@ -341,7 +367,11 @@ describe("a writer runs in its copy", () => {
     worker.answer(callTool("c1", "write_file", { path: "new.txt", content: "hi" }));
     await asked(worker, 2);
     w.tasks.stop("t1");
-    expect(await t.done).toEqual({ state: "stopped", text: "t1 was stopped by the user before it finished." });
+    // Today's words, then W71 (step 21): nothing merged, the copy kept.
+    expect(await t.done).toEqual({
+      state: "stopped",
+      text: `t1 was stopped by the user before it finished.\n\n${nothingMerged("t1", NOT_MERGED.stopped, true)}`,
+    });
     expect(w.merges).toEqual([]);
     expect((await keptCopies("s1", w.data)).map((k) => k.folder)).toEqual([w.copyOf()]);
   });
@@ -352,19 +382,38 @@ describe("a writer runs in its copy", () => {
     const t = w.write();
     await asked(worker, 1);
     w.tasks.stop("t1");
-    expect((await t.done).state).toBe("stopped");
+    expect(await t.done).toEqual({
+      state: "stopped",
+      text: `t1 was stopped by the user before it finished.\n\n${nothingMerged("t1", NOT_MERGED.stopped, false)}`,
+    });
     expect(w.merges).toEqual([]);
     expect(existsSync(w.copyOf())).toBe(false);
     expect(await keptCopies("s1", w.data)).toEqual([]);
   });
 
+  // Step 21: a stopped background writer's note to the lead says nothing merged too.
+  it("tells the lead of a stopped background writer that nothing merged and its copy is kept", async () => {
+    const worker = new Held();
+    const w = await world({ worker });
+    const t = w.tasks.start("change things", { description: "edit", background: true, writes: true });
+    await asked(worker, 1);
+    worker.answer(callTool("c1", "write_file", { path: "new.txt", content: "hi" }));
+    await asked(worker, 2);
+    w.tasks.stop("t1");
+    await t.done;
+    expect(w.tasks.take()).toEqual([
+      `Background task t1 (edit) was stopped by the user before it finished.\n\n${nothingMerged("t1", NOT_MERGED.stopped, true)}`,
+    ]);
+  });
+
   it("never merges a failed writer, keeping its copy only when it holds changes", async () => {
     const changed = await world({ worker: new FakeProvider("w", [callTool("c1", "write_file", { path: "new.txt", content: "hi" }), new Error("rate limited")]) });
-    expect(await changed.write().done).toEqual({ state: "failed", text: "rate limited" });
+    // The failure's text, then W71 (step 21; the design: "the failure text and a note that nothing merged").
+    expect(await changed.write().done).toEqual({ state: "failed", text: `rate limited\n\n${nothingMerged("t1", NOT_MERGED.failed, true)}` });
     expect(changed.merges).toEqual([]);
     expect((await keptCopies("s1", changed.data)).map((k) => k.folder)).toEqual([changed.copyOf()]);
     const unchanged = await world({ worker: new FakeProvider("w", [new Error("rate limited")]) });
-    expect((await unchanged.write().done).state).toBe("failed");
+    expect(await unchanged.write().done).toEqual({ state: "failed", text: `rate limited\n\n${nothingMerged("t1", NOT_MERGED.failed, false)}` });
     expect(unchanged.merges).toEqual([]);
     expect(existsSync(unchanged.copyOf())).toBe(false);
   });
@@ -1351,6 +1400,74 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
     );
     expect(existsSync(path.join(w.project, ".vscode"))).toBe(false);
     expect(existsSync(w.copyOf())).toBe(false);
+  });
+
+  // Release 12b plan, step 21 (the design, "When a merge can no longer be stopped"; A22): the writer's own stop
+  // (/tasks stop, stop_task) cancels its merge while it decides, waits for the lock or checks, with nothing written and
+  // the copy kept; once writing has begun it goes on. A spending limit's stop cancels none of it: the merge goes on, its
+  // ask-mode question still asked. Esc and the window's close are the window's keys (tests/tui/app.test.tsx).
+  describe("stopping a writer's merge, state by state", () => {
+    const MERGED = "done\n\nMerged 1 file from t1: new.txt (added).";
+    const CANCELLED = `done\n\n${nothingMerged("t1", NOT_MERGED.cancelled, true)}`;
+    type State = "deciding" | "waiting for the lock" | "checking" | "writing";
+    const STATES: State[] = ["deciding", "waiting for the lock", "checking", "writing"];
+    // A writer adding new.txt, its merge brought to `state` and held there: deciding, at ask mode's question, which is
+    // withdrawn when its owner stops, as the window withdraws it (App.tsx); waiting for the lock another merge holds; or
+    // checking or writing, held (holdMerge). `go` lets it on.
+    async function heldAt(state: State) {
+      let yes = () => {};
+      const w = await merging({
+        worker: writing("new.txt", "hi\n"),
+        mode: state === "deciding" ? "ask" : "project",
+        onAsk: (q) =>
+          new Promise<boolean>((resolve) => {
+            q.owner!.signal.addEventListener("abort", () => resolve(false), { once: true });
+            yes = () => resolve(true);
+          }),
+      });
+      const lock = state === "waiting for the lock" ? await holdLock(w.project, w.data) : undefined;
+      const held = state === "checking" ? holdMerge("check") : state === "writing" ? holdMerge("write") : undefined;
+      const t = w.write();
+      if (state === "deciding") await vi.waitFor(() => expect(w.merges()).toHaveLength(1));
+      if (lock) await vi.waitFor(() => expect(w.stages.get("t1")?.at(-1)).toBe("toMerge"));
+      await held?.reached();
+      const go = () => (state === "deciding" ? yes() : lock ? lock.free() : held!.free());
+      return { w, t, go, lock };
+    }
+
+    it.each(STATES)("the writer's stop while %s", async (state) => {
+      const { w, t, go, lock } = await heldAt(state);
+      expect(w.tasks.stop("t1")).toBe(true);
+      if (state === "writing") {
+        go();
+        expect(await t.done).toEqual({ state: "done", text: MERGED });
+        expect(file(w.project, "new.txt")).toBe("hi\n");
+        expect(existsSync(w.copyOf())).toBe(false);
+        return;
+      }
+      // Cancelled at once, the held check or the lock still held.
+      expect(await t.done).toEqual({ state: "done", text: CANCELLED });
+      go();
+      await lock?.held;
+      expect(existsSync(path.join(w.project, "new.txt"))).toBe(false);
+      expect((await keptCopies("s1", w.data)).map((k) => k.record.id)).toEqual(["t1"]);
+      expect(w.refreshed()).toBe(0);
+    });
+
+    it.each(STATES)("a spending stop while %s, which the merge goes on through", async (state) => {
+      const { w, t, go, lock } = await heldAt(state);
+      const stopped = w.tasks.budgetStop("time");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(w.tasks.get("t1")!.state).toBe("running");
+      if (state === "deciding") expect(w.merges()).toHaveLength(1); // its question still open, asked once
+      go();
+      expect(await t.done).toEqual({ state: "done", text: MERGED });
+      await stopped;
+      await lock?.held;
+      expect(file(w.project, "new.txt")).toBe("hi\n");
+      expect(existsSync(w.copyOf())).toBe(false);
+      expect(w.refreshed()).toBe(1);
+    });
   });
 });
 

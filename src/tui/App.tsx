@@ -722,10 +722,14 @@ export function App(props: AppProps) {
       // Ink ending on a drawing error would leave with nothing on screen. Commands stop unrecorded, so a resume reports
       // them (background commands plan, choice 29, the user's). A budget's stop of the tasks still under way is waited for
       // first, as the close waits for it (queue.ts, leave), so the tasks' close does not race its kill (release 12a plan,
-      // step 20's review, answers.md item 45).
+      // step 20's review, answers.md item 45). A writer's merge still deciding, waiting for its lock or checking is
+      // cancelled first, as the close cancels it, so its open question, which a spending stop leaves open, cannot hold the
+      // tasks' close back (release 12b plan, step 21).
       const stopping = ui.budget?.stopping();
-      if (stopping) void stopping.catch(() => {}).then(() => ui.tasks.close());
-      else ui.tasks.close();
+      if (stopping) {
+        ui.tasks.cancelMerges();
+        void stopping.catch(() => {}).then(() => ui.tasks.close());
+      } else ui.tasks.close();
       ui.abort.current?.abort();
       ui.saved.release(); // the window leaves its session (release 8a plan, choice 8)
     };

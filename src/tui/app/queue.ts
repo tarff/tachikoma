@@ -1060,6 +1060,10 @@ export const queue = (ui: UI, fns: Fns) => {
   // has said so (W44, App.tsx), and the close goes on. A second close meanwhile, Ctrl-C, the one key read while the
   // window is leaving, closes without waiting, saying nothing more, so a kill that never settles cannot hold the window
   // open (step 20's review, answers.md item 45; keyRouting.ts, onInput).
+  // A writer's merge (release 12b plan, step 21): a spending stop cancels none, so the budget's stop waits for each; the
+  // close cancels every merge still deciding, waiting for its lock or checking before it waits for that stop, so an open
+  // merge question cannot hold the window open. Once the tasks are closed, every writer still ending is waited for, one
+  // writing its merge said with W77 (Tasks, finishing), before copy mode's review or the exit.
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;
@@ -1067,6 +1071,7 @@ export const queue = (ui: UI, fns: Fns) => {
     ui.settingsStop.current?.(); // nor a settings change a ConfigChange hook decides, under way or later (liveEdits.ts)
     const stopping = ui.budget?.stopping();
     if (!stopping) return closeAll();
+    ui.tasks.cancelMerges();
     ui.rerender((n) => n + 1);
     const cut = new Promise<void>((resolve) => (ui.budgetWait.current = resolve));
     void Promise.race([stopping.catch(() => {}), cut]).then(() => {
@@ -1078,7 +1083,9 @@ export const queue = (ui: UI, fns: Fns) => {
     ui.tasks.close(); // commands too, unrecorded, so a resume reports them (background commands plan, choice 29, the user's)
     ui.rerender((n) => n + 1);
     const c = ui.copy;
-    void (c ? review(c) : Promise.resolve(false))
+    void ui.tasks
+      .finishing()
+      .then(() => (c ? review(c) : false))
       .then(async (applied) => {
         await endSession();
         if (applied) await refreshed();
