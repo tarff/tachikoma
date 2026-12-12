@@ -1,9 +1,11 @@
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { Budget } from "../../src/core/budget.js";
 import type { ErrorEvent } from "../../src/core/bus.js";
 import { type Mode, PermissionGate } from "../../src/core/permissions.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
+import { NOT_MERGED, nothingMerged } from "../../src/core/writerText.js";
 import type { CompletionRequest, Provider, Turn } from "../../src/core/types.js";
 import type { Kit, WriterBox } from "../../src/core/writer.js";
 import type { Executor } from "../../src/exec/executor.js";
@@ -37,12 +39,14 @@ const PAUSED = "Auto mode paused after 3 refusals; approving this resumes it.";
 // A stand-in model: its turns in order, each request's tool names kept.
 class Model implements Provider {
   readonly requests: string[][] = [];
+  readonly at: number[] = []; // when each request came
   constructor(
     readonly id: string,
     private readonly turns: Turn[],
   ) {}
   async complete(req: CompletionRequest): Promise<Turn> {
     this.requests.push(req.tools.map((t) => t.name));
+    this.at.push(Date.now());
     const next = this.turns.shift();
     if (!next) throw new Error("the stand-in model ran out of turns");
     return next;
@@ -97,6 +101,10 @@ type Entry = { name: string; host?: true; url?: string; trustedTools?: string[];
 // recording and saying no; the lead's servers, `entries`, started and ready, the box ones in the lead's stand-in box
 // ("b0x"); and Tasks with a kit whose writers' boxes are stand-ins of their own ("w-<tN>"), each recording its servers'
 // starts. Each local fake logs to its own file, kept by name; a remote one is an HTTP fake at its `url`.
+// The step's review fixes (answer 99): `startMs`, the servers' start limit; `budget`, Tasks' own; `fits`, whether one more
+// box fits beside those running; `gone: false`, a box stop that cannot confirm the box gone; `stopFails`, each writer's
+// servers' stop failing once it has stopped them; `readyFails`, each writer's wait for its servers failing, as an
+// unforeseen failure between its box's start and its end would.
 async function world(o: {
   worker: Provider | ((n: number) => Provider);
   entries: Entry[];
@@ -106,6 +114,12 @@ async function world(o: {
   network?: "on" | "off";
   boxed?: false;
   hooks?: Hook[];
+  startMs?: number;
+  budget?: Budget;
+  fits?: (running: number) => boolean;
+  gone?: false;
+  stopFails?: true;
+  readyFails?: true;
 }) {
   const dir = realpathSync.native(tempDir("tachi-writer-mcp-"));
   const lead = path.join(dir, "lead");
@@ -153,8 +167,21 @@ async function world(o: {
   };
   const servers = new Servers(configs, {
     root: dir, env: process.env, bus, answers, network: boxed ? (o.network ?? "on") : "none", lead: () => "fake:lead",
-    ...(boxed && { box: leadMcp.box }),
+    ...(boxed && { box: leadMcp.box }), ...(o.startMs !== undefined && { startMs: o.startMs }),
   });
+  if (o.stopFails || o.readyFails) {
+    const writer = servers.writer.bind(servers);
+    servers.writer = (box, own) => {
+      const made = writer(box, own);
+      const stopAll = made.stopAll.bind(made);
+      if (o.stopFails) made.stopAll = async () => {
+        await stopAll();
+        throw new Error("made-up failure of the servers' stop");
+      };
+      if (o.readyFails) made.ready = () => Promise.reject(new Error("made-up failure of the wait"));
+      return made;
+    };
+  }
   // The servers are stopped before the stand-ins are killed, then the folder is removed (tempDir's, registered first).
   onTestFinished(async () => {
     await servers.stopAll();
@@ -166,7 +193,9 @@ async function world(o: {
   const order: string[] = [];
   // What was still running of a writer's servers when its box was stopped: each stand-in Docker not yet killed.
   const runningAtStop = new Map<string, number>();
+  const startedAt = new Map<string, number>(); // when each writer's box was started
   const start = async (_copy: { work: string }, id: string): Promise<WriterBox> => {
+    startedAt.set(id, Date.now());
     const box = standinBox(dir, { kind: "copy", id: `w-${id}` });
     boxes.set(id, box);
     const { kind: _, ...mcp } = box.box;
@@ -174,7 +203,7 @@ async function world(o: {
       const live = box.started().filter((s) => [...running].some((c) => c.pid === s.self && !c.killed && c.exitCode === null && c.signalCode === null));
       runningAtStop.set(id, live.length);
       order.push(`box ${id}`);
-      return true;
+      return o.gone ?? true;
     };
     return { executor, workspace: mapped(_copy.work), stop, mcp };
   };
@@ -185,7 +214,7 @@ async function world(o: {
     session: () => "s1",
     tools: WRITER_TOOLS,
     instructions: "",
-    ...(boxed && { box: { lead: workspace, shell: "bash", start, fits: () => true } }),
+    ...(boxed && { box: { lead: workspace, shell: "bash", start, fits: o.fits ?? (() => true) } }),
     merge: async (_copy, answer, writer) => (order.push(`merge ${writer.id}`), { text: answer, keep: false }),
   };
   const where: Where = { sessionId: () => "s1", transcript: () => undefined, root: dir, mode: () => mode, effort: () => undefined, lead: () => "fake:lead" };
@@ -201,6 +230,7 @@ async function world(o: {
     ctx: { root: lead, executor, workspace, gate },
     kit,
     mcp: servers,
+    ...(o.budget && { budget: o.budget }),
     ...(hooks && { hooks, paths: pathsFor(dir, boxed ? { mode: "copy" } : null) }),
   });
   const write = (task = "change things") => tasks.start(task, { description: "edit", background: false, writes: true });
@@ -211,7 +241,7 @@ async function world(o: {
   const sent = (name: string) => readLog(logs.get(name)!).flatMap((e) => (e.http ? (e.body ? [e.body] : []) : e.method ? [e] : []));
   const calls = (name: string, tool: string) => sent(name).filter((m) => m.method === "tools/call" && m.params.name === tool).map((m) => m.params.arguments);
   const initialized = (name: string) => sent(name).filter((m) => m.method === "initialize").length;
-  return { dir, gate, questions, judged, servers, leadMcp, boxes, errors, notes, order, runningAtStop, tasks, write, read, results, calls, initialized };
+  return { dir, gate, questions, judged, servers, leadMcp, boxes, errors, notes, order, runningAtStop, startedAt, tasks, write, read, results, calls, initialized };
 }
 
 const hi = (name = "mcp__s__echo") => [callTool("c1", name, { text: "hi" }), reply("done")];
@@ -368,5 +398,93 @@ describe("a writer's own MCP servers (release 12b plan, step 29)", { timeout: 30
     expect(stopLine()).not.toContain("/mcp");
     expect(w.results(t)).toEqual([{ output: "The MCP server s has stopped.", isError: true }]);
     expect(w.servers.server("s")!.state.is).toBe("ready");
+  });
+});
+
+// The step's review fixes (answer 99): a failure of its servers' stop still stops its box, with its room as that stop
+// leaves it (step 27; answer 92); and its wait for its servers ends at their start limit or at a stop, counted as
+// working time.
+describe("a writer's own MCP servers: their stop and its wait for them", { timeout: 30_000 }, () => {
+  // A fake that answers nothing once `gate` exists, made after the lead's copy is ready, so only a writer's copy is quiet.
+  const quietOnce = (gate: string): FakeOptions => ({ start: `if (require("node:fs").existsSync(${JSON.stringify(gate)})) process.stdout.write = () => true;` });
+  const quietWorld = async (o: Omit<Parameters<typeof world>[0], "entries">) => {
+    const gate = path.join(tempDir("tachi-writer-mcp-gate-"), "quiet");
+    const w = await world({ ...o, entries: [{ name: "s", fake: quietOnce(gate) }] });
+    writeFileSync(gate, "");
+    return w;
+  };
+  const inItsWait = async (w: Awaited<ReturnType<typeof world>>, t: SubagentTask) => {
+    await vi.waitFor(() => expect(w.boxes.get(t.id)?.started()).toHaveLength(1), WAIT);
+    expect(t.stage).toBe("starting");
+  };
+
+  it("stops its box though its servers' stop fails, merges, and gives its room back to the writer waiting for it", async () => {
+    const models = [new Model("w1", [reply("done")]), new Model("w2", [reply("done")])];
+    const w = await world({ worker: (n) => models[n]!, entries: [{ name: "s" }], stopFails: true, fits: (running) => running < 1 });
+    const [a, b] = [w.write(), w.write()];
+    expect(await a.done).toEqual({ state: "done", text: "done" });
+    expect(await b.done).toEqual({ state: "done", text: "done" });
+    for (const id of ["t1", "t2"]) expect(w.order.filter((e) => e.endsWith(id))).toEqual([`box ${id}`, `merge ${id}`]);
+    expect(w.runningAtStop.get("t1")).toBe(0);
+  });
+
+  it("keeps the room of a writer whose servers' stop fails and whose box is not confirmed gone", async () => {
+    const w = await world({ worker: () => new Model("w", [reply("done")]), entries: [{ name: "s" }], stopFails: true, gone: false, fits: (running) => running < 1 });
+    const [a, b] = [w.write(), w.write()];
+    expect(await a.done).toEqual({ state: "done", text: `done\n\n${nothingMerged("t1", NOT_MERGED.unconfirmed, false)}` });
+    expect(w.order).toEqual(["box t1"]);
+    expect([...w.boxes.keys()]).toEqual(["t1"]);
+    w.tasks.stop(b.id);
+    expect((await b.done).state).toBe("stopped");
+    expect([...w.boxes.keys()]).toEqual(["t1"]);
+  });
+
+  it("stops its box when a failure on the way leaves its servers to its end, whose stop fails too", async () => {
+    const models = [new Model("w1", []), new Model("w2", [reply("done")])];
+    const w = await world({ worker: (n) => models[n]!, entries: [{ name: "s" }], stopFails: true, readyFails: true, fits: (running) => running < 1 });
+    const [a, b] = [w.write(), w.write()];
+    expect(await a.done).toMatchObject({ state: "failed" });
+    expect(w.order.filter((e) => e.endsWith("t1"))).toEqual(["box t1"]);
+    expect(w.runningAtStop.get("t1")).toBe(0);
+    expect(models[0]!.requests).toEqual([]);
+    expect((await b.done).state).toBe("failed"); // its room given back, it started, and its own wait failed the same
+    expect(w.order.filter((e) => e.endsWith("t2"))).toEqual(["box t2"]);
+  });
+
+  it("waits for its servers no longer than their start limit, then goes on without the one that did not answer", async () => {
+    const model = new Model("w", [reply("done")]);
+    const w = await quietWorld({ worker: model, startMs: 1_000 });
+    const t = w.write();
+    await inItsWait(w, t);
+    expect(model.requests).toEqual([]);
+    expect(await t.done).toEqual({ state: "done", text: "done" });
+    expect(model.at[0]! - w.startedAt.get("t1")!).toBeGreaterThanOrEqual(950);
+    expect(w.errors.map((e) => e.message)).toEqual(["t1: MCP server s failed to start: it did not answer within 1 s"]);
+  });
+
+  it("ends its wait for its servers at a stop, long before their start limit, and stops its box", async () => {
+    const model = new Model("w", [reply("done")]);
+    const w = await quietWorld({ worker: model });
+    const t = w.write();
+    await inItsWait(w, t);
+    const stopped = Date.now();
+    w.tasks.stop(t.id);
+    expect((await t.done).state).toBe("stopped");
+    expect(Date.now() - stopped).toBeLessThan(10_000); // the limit is 30 s
+    expect(model.requests).toEqual([]);
+    expect(w.order).toEqual(["box t1"]);
+    expect(w.runningAtStop.get("t1")).toBe(0);
+  });
+
+  it("counts its wait for its servers as working time", async () => {
+    const budget = new Budget();
+    const w = await quietWorld({ worker: new Model("w", [reply("done")]), budget });
+    expect(budget.clockRunning).toBe(false);
+    const t = w.write();
+    await inItsWait(w, t);
+    expect(budget.clockRunning).toBe(true);
+    w.tasks.stop(t.id);
+    await t.done;
+    expect(budget.clockRunning).toBe(false);
   });
 });

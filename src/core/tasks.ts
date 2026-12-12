@@ -651,7 +651,7 @@ export class Tasks {
       // Step 29 (choices 6 and 21): then its own MCP servers in that box (Servers.writer), waited for before its first
       // request as the lead's are at the launch, still shown starting, until a stop. Their red lines reach the lead's bus
       // named with it, as `t1: <line>` (answers.md, answer 98), and fail nothing, so it goes on without one that failed;
-      // their grey lines are not passed on (answer 96).
+      // their grey lines are not passed on (answer 96). Its box is kept from here, so a failure on the way still stops it.
       if (kit.box) {
         t.stage = "starting";
         this.#changed();
@@ -659,6 +659,7 @@ export class Tasks {
         try {
           started = await kit.box.start(copy, t.id);
           if (!("refused" in started) && started.mcp && this.opts.mcp) {
+            mine.box = started;
             const told = new Bus();
             told.on("error", (e) => this.opts.bus.emit("error", { ...e, attempted: `${t.id}: ${e.attempted}`, message: `${t.id}: ${e.message}` }));
             mine.servers = this.opts.mcp.writer(started.mcp, told);
@@ -776,8 +777,9 @@ export class Tasks {
     } finally {
       // A box still up after a failure on the way is stopped all the same (step 26), its MCP servers first (step 29). Its
       // room is given back here when its box could not start or it ended before one, before its place, so a writer
-      // waiting for both sees both (step 27), unless a box of its may still be there.
-      await mine.servers?.stopAll();
+      // waiting for both sees both (step 27), unless a box of its may still be there. A failure of its servers' stop does
+      // not keep its box from being stopped (answer 99).
+      await mine.servers?.stopAll().catch(() => {});
       if (mine.box && !(await mine.box.stop().catch(() => false))) left = true;
       if (!left) this.#unroom(t.id);
       working?.();
@@ -802,7 +804,7 @@ export class Tasks {
     await Promise.allSettled(own.map((c) => c.done));
     const servers = mine.servers;
     delete mine.servers;
-    await servers?.stopAll();
+    await servers?.stopAll().catch(() => {}); // its box is stopped all the same (answer 99)
     const box = mine.box;
     if (!box) return true;
     delete mine.box;
