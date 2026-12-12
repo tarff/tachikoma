@@ -146,6 +146,19 @@ describe("a writer's own subagents", { timeout: 30_000 }, () => {
     expect([existsSync(w.copyOf("t1")), existsSync(w.copyOf("t2"))]).toEqual([false, false]);
   });
 
+  // Answer 71 (3) and answer 72: a nested writer whose parent's record or copy is missing fails with W72, and is never
+  // copied from the project in its parent's place.
+  it("fails a nested writer whose parent's copy is missing with W72, making no copy of the project", async () => {
+    const router = new Router({ LOST: [callTool("l1", "write_file", { path: "l.txt", content: "l\n" }), reply("lost done")] });
+    const w = await nest({ router });
+    const r = await w.tasks.start("LOST", { description: "lost", background: true, writes: true, parent: "t9" }).done;
+    expect(r).toEqual({ state: "failed", text: "t1 was not started: t9's copy is gone." });
+    expect(router.asked("LOST")).toEqual([]);
+    expect([existsSync(w.copyOf("t1")), existsSync(path.join(w.project, "l.txt"))]).toEqual([false, false]);
+    expect(await keptCopies("s1", w.data)).toEqual([]);
+    expect(w.tasks.free).toBe(8);
+  });
+
   it("gives delegate to a writer the lead started and none to a subagent a writer started, reader or writer", async () => {
     const router = new Router({
       PARENT: [both(delegate("p1", "CHILD-W", { write: true }), delegate("p2", "CHILD-R")), reply("parent done")],
@@ -259,7 +272,9 @@ describe("a writer's place, lent while it waits for its own subagents", { timeou
     expect(w.tasks.free).toBe(1);
   });
 
-  it("waits in line for a place before its merge when none was free as its wait for its child ended", async () => {
+  // Answer 70: the limit always holds. A writer whose lent place went to a task in line waits in line for one before
+  // its next request, rather than going on without one.
+  it("waits in line for a place before its next request when none was free as its wait for its child ended", async () => {
     const child = later();
     const other = later();
     const router = new Router({
@@ -269,18 +284,42 @@ describe("a writer's place, lent while it waits for its own subagents", { timeou
     });
     const w = await nest({ router, max: 1 });
     const parent = w.write("PARENT");
-    let ended = false;
-    void parent.done.then(() => (ended = true));
     await until(() => expect(router.asked("CHILD")).toHaveLength(1));
     const reader = w.tasks.start("OTHER", { description: "other", background: true });
     child.settle(reply("found"));
-    // The child's place went to the reader in line, so the parent went on without one, and waits for one to merge.
+    // The child's place went to the reader in line, so the parent waits for one before asking its model again.
+    await until(() => expect(router.asked("OTHER")).toHaveLength(1));
     await until(() => expect(w.sub("t1").state).toBe("waiting"));
-    expect([ended, w.tasks.free, existsSync(path.join(w.project, "p.txt"))]).toEqual([false, 0, false]);
+    expect([router.asked("PARENT").length, w.tasks.free]).toEqual([2, 0]);
     other.settle(reply("other done"));
     await reader.done;
     expect((await parent.done).text).toBe("parent done\n\nMerged 1 file from t1: p.txt (added).");
+    expect(router.asked("PARENT")).toHaveLength(3);
     expect(w.tasks.free).toBe(1);
+  });
+
+  // Answer 70: with one place, a task the lead started in line, and a writer with a background and a foreground helper,
+  // everything finishes: the writer never blocks its own helpers, and none waits for ever.
+  it("never stalls with --max-tasks 1, a task in line, a writer and its background and foreground helpers", async () => {
+    const other = later();
+    const router = new Router({
+      PARENT: [delegate("p1", "BACK", { write: true, background: true }), delegate("p2", "FORE"), reply("parent done")],
+      BACK: [callTool("b1", "write_file", { path: "b.txt", content: "b\n" }), reply("back done")],
+      FORE: [reply("fore done")],
+      OTHER: [() => other.promise],
+    });
+    const w = await nest({ router, max: 1 });
+    const parent = w.write("PARENT");
+    const reader = w.tasks.start("OTHER", { description: "other", background: true });
+    expect(reader.state).toBe("waiting");
+    await until(() => expect(router.asked("OTHER")).toHaveLength(1));
+    // The parent's foreground call lent its place, which went to the reader first in line; both helpers wait behind it.
+    expect([w.sub("t3").state, w.sub("t4").state, w.tasks.free]).toEqual(["waiting", "waiting", 0]);
+    other.settle(reply("other done"));
+    expect((await parent.done).text).toBe("parent done\n\nMerged 1 file from t1: b.txt (added).");
+    await reader.done;
+    expect(w.tasks.free).toBe(1);
+    expect(texts(router.asked("PARENT")[2]!.messages)).toEqual(["Background task t3 (back) finished:\nback done\n\nMerged 1 file from t3: b.txt (added)."]);
   });
 
   it("finishes a full set of parents each waiting for a child", async () => {
@@ -336,6 +375,21 @@ describe("a writer's finish, children first", { timeout: 30_000 }, () => {
     expect(texts(router.asked("PARENT")[2]!.messages)[0]).toBe("Background task t2 (child) finished:\nchild done\n\nMerged 1 file from t2: c.txt (added).");
     expect(router.asked("PARENT")).toHaveLength(4);
     expect([file(w.project, "c.txt"), file(w.project, "p.txt")]).toEqual(["c\n", "p\n"]);
+  });
+
+  // Answer 71 (4): a late answer is not dropped after an empty last reply either: it gets the one more turn.
+  it("gives a writer one more turn for a late answer after an empty last reply", async () => {
+    const child = later();
+    const router = new Router({
+      PARENT: [delegate("p1", "CHILD", { background: true }), reply(""), reply("parent read it")],
+      CHILD: [() => child.promise],
+    });
+    const w = await nest({ router });
+    const parent = w.write("PARENT");
+    await until(() => expect(w.sub("t1").stage).toBe("subagents"));
+    child.settle(reply("found"));
+    expect(await parent.done).toEqual({ state: "done", text: "parent read it\n\nt1 changed no file, so there was nothing to merge." });
+    expect(texts(router.asked("PARENT")[2]!.messages)[0]).toBe("Background task t2 (child) finished:\nfound");
   });
 
   // Answer 68: one more turn, ever. A helper started in it is waited for and its change merges, but its answer is
@@ -409,9 +463,13 @@ describe("a writer's finish, children first", { timeout: 30_000 }, () => {
     const held = withLock(writerLock(w.copyOf("t1")), () => new Promise<void>((resolve) => (free = resolve)));
     await until(() => expect(free).toBeTypeOf("function"));
     child.settle(reply("child done"));
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    // The child has nothing to merge, so only its removal is left, and that waits for the parent's lock.
-    expect([w.sub("t2").state, existsSync(w.copyOf("t2"))]).toEqual(["running", true]);
+    // The child has nothing to merge, so only its removal is left, and that waits for the parent's lock: once its
+    // session is over, the event loop's turns its finish takes leave it unsettled and its copy there (answer 71, no timer).
+    await until(() => expect(w.sub("t2").messages.at(-1)?.role).toBe("assistant"));
+    let settled = false;
+    void w.sub("t2").done.then(() => (settled = true));
+    for (let i = 0; i < 200; i++) await new Promise((resolve) => setImmediate(resolve));
+    expect([settled, w.sub("t2").state, existsSync(w.copyOf("t2"))]).toEqual([false, "running", true]);
     free();
     await held;
     await parent.done;

@@ -20,7 +20,7 @@ import { type Ended, Session, truncate } from "./session.js";
 import { pathsOf, Transcript } from "./transcript.js";
 import { errorText, type Message, type Provider } from "./types.js";
 import { copyFor, finish, keptPlaces, type Kit, mergeCopy, type MergeInto, type WriterCopy } from "./writer.js";
-import { finishingMerge, NOT_MERGED, parentCopy, type WRITER_STATES, writerNotStarted } from "./writerText.js";
+import { finishingMerge, NOT_MERGED, parentCopy, parentCopyGone, type WRITER_STATES, writerNotStarted } from "./writerText.js";
 
 export type TaskState = "waiting" | "running" | "done" | "failed" | "stopped";
 
@@ -583,7 +583,8 @@ export class Tasks {
   // any of its own subagents still running end first, each merged into its copy
   // or kept, shown as W76's `waiting for its subagents`, whether it finished, failed or was stopped, as they use its copy
   // and its record; its place is lent meanwhile, as while its delegate calls wait (start), and taken back when no wait of
-  // its is left, if one is free; one that could not take it back waits in line for one before its merge. Its end gives
+  // its is left, if one is free; one that could not take it back waits in line for one before its next request or its
+  // merge (answer 70). Its end gives
   // a place back only when it holds one.
   async #writer(
     t: SubagentTask,
@@ -599,6 +600,9 @@ export class Tasks {
     // A writer waits for its own subagents, so its record, its copy among it, is there while they run.
     const from = t.parent === undefined ? undefined : this.#writers.get(t.parent)?.copy?.work;
     try {
+      // Should that record or its copy be missing all the same, it fails with W72, never copied from the project in its
+      // parent's place (answers 71 and 72).
+      if (t.parent !== undefined && from === undefined) return { state: "failed", text: writerNotStarted(t.id, parentCopyGone(t.parent)) };
       t.state = "running";
       t.stage = "copying";
       this.#changed();
@@ -642,10 +646,20 @@ export class Tasks {
         await children();
         return this.#inbox.some((i) => i.to === t.id && i.wake);
       };
+      // Before each request, one that lent its place and could not take it back waits in line for one, shown waiting, so
+      // the limit always holds (answer 70); never while a wait of its own is on, so it never blocks its own subagents.
+      const placed = async () => {
+        if (mine.holds || mine.waits > 0) return;
+        t.state = "waiting";
+        this.#changed();
+        mine.holds = await this.#place(signal);
+        t.state = "running";
+        this.#changed();
+      };
       let r: (Result & { hook?: string }) | null;
       const seen: { own?: Own; limited?: boolean } = {};
       try {
-        r = await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen, late);
+        r = await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen, { late, placed });
       } catch (err) {
         r = { state: "failed", text: errorText(err) };
       }
@@ -720,7 +734,7 @@ export class Tasks {
     takenAway: readonly string[] | undefined,
     copy?: WriterCopy,
     seen?: { own?: Own; limited?: boolean },
-    late?: () => Promise<boolean>,
+    lent?: { late: () => Promise<boolean>; placed: () => Promise<void> },
   ): Promise<(Result & { hook?: string }) | null> {
     const bus = new Bus();
     let failure: ErrorEvent | undefined;
@@ -804,9 +818,13 @@ export class Tasks {
       ...(hooks ? { hooks } : {}),
       ...(paths ? { paths } : {}),
       // A writer the lead started takes what its own subagents left for it with each request (step 24; A16), and, as its
-      // turn would end with an answer, what was still to come, once (#writer; answers 67 to 69).
+      // turn would end with no failure, its words or none, what was still to come, once (#writer; answers 67 to 69 and
+      // 71); before each request it has its place (answer 70).
       ...(work && t.parent === undefined
-        ? { inbox: () => this.take(t.id), ...(late ? { late: (reply: string) => (reply.trim() && !failure ? late() : Promise.resolve(false)) } : {}) }
+        ? {
+            inbox: () => this.take(t.id),
+            ...(lent ? { late: () => (failure ? Promise.resolve(false) : lent.late()), placed: lent.placed } : {}),
+          }
         : {}),
       // A reconnect's grey line goes to the lead's bus, which shows it, as the servers' own lines do.
       ...(this.opts.mcp ? { mcp: mcpTools(this.opts.mcp, this.opts.bus, approveOf(this.opts.mcp), { trustedOnly: true }) } : {}),
@@ -968,7 +986,7 @@ export class Tasks {
 
   // A writer's waits for its own subagents (release 12b plan, step 24; choice 16, A8, read literally): the first of them
   // gives its place back, however many run at once; the last to end takes one again if one is free, and otherwise it
-  // goes on without one (#writer waits in line for one before its merge).
+  // waits in line for one before its next request or its merge (#writer; answer 70, in place of A8's going on without).
   #lend(id: string): void {
     const w = this.#writers.get(id);
     if (!w) return;

@@ -156,6 +156,8 @@ export const writerNotStarted = (id: string, why: string) => `${id} was not star
 export const diskWhy = (needed: number, free: number) =>
   `its copy of the project needs ${tenths(Math.ceil((needed * 10) / GB))} of free disk space, and ${tenths(Math.floor((free * 10) / GB))} is free`;
 export const copyWhy = (words: string) => `the project could not be copied: ${words}`;
+// A nested writer whose parent's record or copy is missing at its start (answer 72; W82's "copy is gone").
+export const parentCopyGone = (parent: string) => `${parent}'s copy is gone`;
 export const containerWhy = (words: string) => `its container could not start: ${words}`;
 export const networkWhy = (words: string) => `its container's network could not be set up: ${words}`;
 
