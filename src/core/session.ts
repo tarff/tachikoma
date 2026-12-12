@@ -305,6 +305,11 @@ export interface SessionOptions {
   // Takes the text waiting for the lead, such as background subagents' answers, so each goes into
   // exactly one request (release 4 design, "Background subagents").
   inbox?: () => string[];
+  // Asked as a turn would end, given the reply's words, before Stop or SubagentStop: true when the inbox has something
+  // still to read, which keeps the turn going with it as the next message, as a Stop hook's feedback does. A writer's,
+  // which waits for its own subagents and says so once, so its one more turn comes before its one SubagentStop (release
+  // 12b plan, step 24; answers 67 to 69).
+  late?: (reply: string) => Promise<boolean>;
   // The permission question's path, for asking whether to send a refused request again without its pictures (release 6
   // plan, Task 18). Subagents have none: they are never sent pictures.
   ask?: Ask;
@@ -1834,7 +1839,15 @@ export class Session {
       }
       if (calls.length === 0) {
         // The turn's normal end (release 8b design, "The events"): a block, or text for the model, keeps it going, the
-        // model reading it next, as Claude Code's "Stop hook feedback" (choice 8), until the limit in a row.
+        // model reading it next, as Claude Code's "Stop hook feedback" (choice 8), until the limit in a row. Before them, what
+        // is still to come for the inbox (`late`), read the same way, so the hooks see the turn's real end once.
+        if (this.opts.late && (await this.opts.late(turn.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n")))) {
+          if (signal?.aborted) return;
+          this.#push({ role: "user", parts: [...this.#switchParts(), ...this.#waiting(), ...this.#notes(), ...this.#limits("going")] });
+          when = "during";
+          shortened = false;
+          continue;
+        }
         const c = hooks ? await this.#stop(hooks, turn.parts, kept, signal) : undefined;
         // A stop as they answered sends nothing more, as any stop does (Task 9's code review).
         if (!c || signal?.aborted) return;

@@ -189,7 +189,8 @@ describe("a writer runs in its copy", () => {
       const w = await world({ worker, tools: memory ? [...WRITER_TOOLS, search] : WRITER_TOOLS, instructions: "Use tabs." });
       const t = w.write();
       await asked(worker, 1);
-      const names = memory ? [...NAMES, "memory_search"] : NAMES;
+      // A writer the lead started has delegate too, after the kit's tools (step 24).
+      const names = [...(memory ? [...NAMES, "memory_search"] : NAMES), "delegate"];
       expect(worker.asked[0]!.tools.map((s) => s.name)).toEqual(names);
       expect(worker.asked[0]!.system).toBe(`${writerPrompt(w.work(), names)}\n\nUse tabs.`);
       expect(worker.asked[0]!.system).toContain(`Your tools include ${names.slice(0, -1).join(", ")} and ${names.at(-1)}.`);

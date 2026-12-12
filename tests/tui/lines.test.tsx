@@ -185,6 +185,23 @@ describe("taskRows", () => {
     expect(taskRows([task({ writes: true, state: "waiting" })], 10, now)[1]!.text).toBe("⎿ claude-haiku-5-5 · waiting");
   });
 
+  // Release 12b plan, step 24: a writer's own subagent is shown under it, indented two spaces, running ones first among
+  // them too, whatever order they started in among the lead's.
+  it("shows a writer's own subagents under it, indented, running ones first", () => {
+    const tasks = [
+      task({ id: "t1", writes: true }),
+      task({ id: "t2" }),
+      task({ id: "t3", parent: "t1", state: "done", ended: now }),
+      task({ id: "t4", parent: "t1" }),
+    ];
+    expect(shown(tasks).map((r) => r.replace(/ · .*/, ""))).toEqual([
+      "◐ t1 find the login code", "  ⎿ claude-haiku-5-5",
+      "  ◐ t4 find the login code", "    ⎿ claude-haiku-5-5",
+      "  ✓ t3 find the login code", "    ⎿ claude-haiku-5-5",
+      "◐ t2 find the login code", "  ⎿ claude-haiku-5-5",
+    ]);
+  });
+
   it("puts running ones first, leaves out those taken off the panel, and says how many more do not fit", () => {
     const tasks = [task({ id: "t1", state: "done", ended: now }), task({ id: "t2" }), task({ id: "t3" }), task({ id: "t4", shown: false, state: "done", ended: now })];
     expect(shown(tasks).filter((r) => !r.startsWith(" ")).map((r) => r.split(" ")[1])).toEqual(["t2", "t3", "t1"]);

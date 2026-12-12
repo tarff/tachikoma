@@ -10,7 +10,7 @@ import { withLock } from "../auth/lock.js";
 import { protectedPart } from "../safety/protected.js";
 import { changes } from "../sandbox/changes.js";
 import { isBinary } from "../sandbox/diff.js";
-import { backupsPlace, checkMerge, type MergePlan, type Planned, writeMerge, type Written } from "../sandbox/merge.js";
+import { type BackupsFor, backupsPlace, checkMerge, type MergePlan, type Planned, writeMerge, type Written } from "../sandbox/merge.js";
 import { inMergeLock } from "../sandbox/mergeLock.js";
 import type { Manifest } from "../sandbox/snapshot.js";
 import { keep, removeWriter, writerCopy, writerLock, type WriterRecord } from "../sandbox/writerCopy.js";
@@ -86,14 +86,21 @@ export const keptPlaces = (copy: { folder: string }): Place[] => [
 // The writer's copy, once it has its place, or why it could not be made, in W72's words. The data folder is made first,
 // as writerCopy reads its free space and refuses when it is not there yet (step 10's note); one that cannot be made is a
 // copy that cannot be made, in W72's words with its error's, one full stop dropped as writerCopy drops it (step 18's
-// review). A stop is thrown on.
-export async function copyFor(kit: Kit, writer: { id: string; description: string }, signal: AbortSignal): Promise<WriterCopy | { refused: string }> {
+// review). A stop is thrown on. Release 12b plan, step 24: a nested writer's (`writer.parent`, its parent's id) is taken
+// from `from`, its parent's copy's work/, and its record names its parent.
+export async function copyFor(
+  kit: Kit,
+  writer: { id: string; description: string; parent?: string },
+  signal: AbortSignal,
+  from = kit.folder,
+): Promise<WriterCopy | { refused: string }> {
   try {
     await mkdir(kit.data, { recursive: true, mode: 0o700 });
   } catch (err) {
     return { refused: copyWhy(errorText(err).replace(/\.$/, "")) };
   }
-  return writerCopy(kit.folder, { session: kit.session(), id: writer.id, description: writer.description }, kit.data, { signal });
+  const { id, description, parent } = writer;
+  return writerCopy(from, { session: kit.session(), id, description, ...(parent === undefined ? {} : { parent }) }, kit.data, { signal });
 }
 
 // The end of a writer, its session over: a finished one's copy (`answer` given) goes to the kit's merge, whose text the
@@ -103,19 +110,31 @@ export async function copyFor(kit: Kit, writer: { id: string; description: strin
 // under its holding name, never listed, for a later launch to settle (step 31), as writerCopy leaves a failed removal.
 // A merge's text that says whether the copy is kept is given whether it really was (step 18's review, F3); a copy meant
 // to be kept is the kit's to tell (kept), its folders there whatever its name. A stopped or failed writer's text is W71,
-// `why` saying which (step 21), for the lead after its own words.
-export async function finish(kit: Kit, copy: WriterCopy, answer: string | undefined, writer: Merger, why: string = NOT_MERGED.stopped): Promise<string> {
+// `why` saying which (step 21), for the lead after its own words. Release 12b plan, step 24: a nested writer's copy is
+// merged by `nested.merge`, into its parent's copy, and its keep or removal takes its parent's lock first (A24), whose
+// folder is `nested.parent`, so its parent's record, which keep reads, is there throughout; kept, its parent is told
+// too (`nested.kept`; answer 66).
+export async function finish(
+  kit: Kit,
+  copy: WriterCopy,
+  answer: string | undefined,
+  writer: Merger,
+  why: string = NOT_MERGED.stopped,
+  nested?: { merge: Kit["merge"]; parent: string; kept: (copy: WriterCopy) => void },
+): Promise<string> {
   let text: string | ((kept: boolean) => string);
   let kept: boolean;
   if (answer === undefined) {
     kept = await holdsChanges(copy);
     text = (kept: boolean) => nothingMerged(writer.id, why, kept);
-  } else ({ text, keep: kept } = await kit.merge(copy, answer, writer));
-  const ended = await withLock(writerLock(copy.folder), () => (kept ? keep(copy.folder) : removeWriter(copy.folder))).then(
+  } else ({ text, keep: kept } = await (nested ? nested.merge(copy, answer, writer) : kit.merge(copy, answer, writer)));
+  const own = () => withLock(writerLock(copy.folder), () => (kept ? keep(copy.folder) : removeWriter(copy.folder)));
+  const ended = await (nested ? withLock(writerLock(nested.parent), own) : own()).then(
     () => true,
     () => false,
   );
   if (kept) kit.kept?.(copy);
+  if (kept) nested?.kept(copy);
   return typeof text === "function" ? text(kept && ended) : text;
 }
 
@@ -123,7 +142,9 @@ export async function finish(kit: Kit, copy: WriterCopy, answer: string | undefi
 // merged into on the host and the data folder its lock is kept in, W73's and W74's `where`, the call that tells the
 // lead's session files changed (its index and file-change hooks; Session.filesMayHaveChanged), and `say`, a grey line to
 // the user (W78 while another process holds the lock, W80). `record` (step 22; Session.recordMerge), asked as the merge
-// is written: each file's record for Restore code, as the lead's own writes are recorded, or none.
+// is written: each file's record for Restore code, as the lead's own writes are recorded, or none. `backups` (step 24):
+// where the backups go when `folder` is not the project (A4), a parent writer's copy's beside that copy; by default the
+// project's own .tachikoma.
 export interface MergeInto {
   gate: PermissionGate;
   folder: string;
@@ -132,6 +153,7 @@ export interface MergeInto {
   filesChanged: () => void;
   say: (line: string) => void;
   record?: () => ((abs: string) => Promise<Recording>) | undefined;
+  backups?: BackupsFor;
 }
 
 // Release 12b plan, step 20: the real merge of a finished writer's copy into the folder it was taken from, on the host.
@@ -201,7 +223,7 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
           w.stage("writing");
           const told = await recorded(m.record?.(), m.folder, decided.write);
           if ("refused" in told) return { written: { kind: "refused", why: told.refused } };
-          const backups = backupsPlace({ kind: "project", project: m.folder }, session, id);
+          const backups = backupsPlace(m.backups ?? { kind: "project", project: m.folder }, session, id);
           const written = await writeMerge(copy, target, m.folder, { ...fresh, write: decided.write }, { backups });
           told.ended(written);
           return { written };
