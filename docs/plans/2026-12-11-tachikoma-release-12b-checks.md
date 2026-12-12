@@ -680,3 +680,88 @@ Known limits: one run, so no spread; one machine; the read-only mount, as above;
 as it is, so a file changed between the two copies would make the manifests differ (check 2 would
 fail and say so, not hide it); and the box's walk of the whole project comes back as one reply
 held whole in memory, which this run measures only as the host process's peak memory.
+
+### 3.6.2 The full run: the result (measured)
+
+In plain words: copying the whole project, 15,766 files, through the box took 1,973 s (about 33
+minutes), 0.125 s a file. That is slower than both estimates in 3.6 (about 25 minutes by files,
+about 13 minutes by bytes), as 3.6 warned it might be. The same copy on the host took 74 s, 0.005 s
+a file, so the box was about 26 times slower than the host here. Step 10's estimate for its old
+route was about 2 hours. One difference from live mode: Docker mounted the repo read-only.
+
+- Run on 2026-12-12 (08:44:56 to 09:19:19 UTC), once, as 3.6.1 says, at commit 24dac266 (the
+  code of f84bce7d; the commits after it add only this file's parts). Docker engine 29.9.3, Node
+  24.22.1. The run did not stop early and was not run a second time. Nothing was run in the repo
+  while it ran.
+- **The repo was mounted read-only by Docker, the one difference from live mode.** Docker said
+  `/work` was mounted with `RW=false` before any copy. Assumed, not measured: a read-only mount
+  reads at the same speed as a writable one.
+- The project, counted on the host just before the run: 15,766 files, 199,242,952 bytes. Each copy,
+  by its manifest: 16,554 entries, 15,766 files, 199,242,952 bytes, none left out.
+- Disk, read just before the container started: four times the bytes is about 797 MB of file
+  data, against 282,896 MB free.
+
+| | Through the box | On the host |
+|---|---|---|
+| Copy of 15,766 files, 199,242,952 bytes | 1,973.2 s | 74.4 s |
+| Per file | 0.1252 s | 0.0047 s |
+| Per megabyte (1,000,000 bytes) | 9.903 s | 0.373 s |
+| Container start, not in the copy's time | 0.7 s | none |
+| Container removal, confirmed | 0.4 s | none |
+
+- Against the estimates in 3.6: through the box, 1,973 s measured against 1,471 s by files and
+  767 s by bytes; on the host, 74 s measured against 221 s by files and 115 s by bytes.
+- Against the sample in 3.6, per file: through the box 0.0933 s there and 0.1252 s here; on the
+  host 0.0140 s there and 0.0047 s here.
+- Calls into the box while the copy ran, by kind (count, time): the walk 1 (157.9 s); single
+  looks 1 (0.3 s, the letter-case look); the take 1 (953.1 s); the look at all files 1 (832.5 s);
+  single-file takes 0. In total 4 calls, 1,943.8 s of the 1,973.2 s. Files taken again: none.
+- Peak memory of the host's Node process only (not Docker's client programs, not the box): 261 MB,
+  after the copy through the box and over the whole run.
+- The two manifests hold the same entries, kinds and hashes, link destinations compared too (the
+  project has no links, so there were none to compare).
+- The before-and-after list: 17,805 entries both times; one difference, listed here for the user.
+  The `.git` folder's own modified time moved from 08:44:46 to 08:45:05 UTC, during the copy
+  through the box, with no entry under it added, removed or changed. Looked at afterwards, no
+  entry in `.git` or one level below it has a time within the run, so something made a
+  short-lived entry directly in `.git` and removed it. It was not this run: the box saw the repo
+  read-only, the script writes nothing there, and nothing was run in the repo. `.git` is left out
+  of both copies.
+- Clean-up: the container was removed and the query for containers with the run's label listed
+  none; the run's own folder and both data folders were each checked gone.
+
+The checks from 3.6.1:
+
+1. The script ended with exit code 0.
+2. Its output says: "the two manifests hold the same entries, hashes and link destinations:
+   true".
+3. The query for containers with the run's label succeeded and listed none, in the script's
+   output and by hand afterwards (exit 0, no ids). `docker ps -a --filter label=tachikoma.test`
+   listed no containers.
+4. The run's own folder, and so the two data folders in it, does not exist (checked by the script
+   and by hand).
+5. `git status --short` showed only the user's own untracked files (the repo had no change since
+   3.6.1's commit).
+6. The full mode's count check passed: the fresh count of the whole project gave 15,766 files and
+   199,242,952 bytes, equal to the full host manifest's.
+7. 3.6.1 was committed (24dac266) before the run started and is unchanged; the script that ran has
+   the SHA-256 3.5 gives; this file is CRLF and ASCII with no line over 100 characters.
+8. Docker reported the folder mounted read-only (`RW=false`) before any copy.
+9. The free space was read just before the container started (282,896 MB) and was more than four
+   times the bytes (about 797 MB).
+10. The before-and-after list showed one difference, listed above (the `.git` folder's own
+    modified time).
+
+### 3.7 The user's decisions
+
+- **Is the time through the box usable (Q3)?** The user's answer, 2026-12-12, given on the
+  sample's figures in 3.6, before the full run: usable. The slow part that is left, the per-file
+  folder listing in the take and in the look at all files and the second read of every file, is
+  recorded as a later improvement. In the full run (3.6.2) those two calls took 1,786 s of the
+  1,973 s.
+- **Should the full project be copied through the box once before step 26 (Q4)?** The user's
+  answer, 2026-12-12: yes, one full run. It was made once (3.6.2), with the repo mounted read-only
+  by Docker: 1,973 s through the box and 74 s on the host for 15,766 files, the two copies alike,
+  every check passed, and one difference in the before-and-after list, listed there.
+
+Both decisions are recorded, so step 26 may start.
