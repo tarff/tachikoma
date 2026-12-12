@@ -21635,14 +21635,14 @@ describe("stopping a writer and its merge in the window", () => {
   });
 });
 
-// Release 12b plan, step 22 (choices 24 and 25): every W76 state keeps a writer running, so /rewind, /clear and /resume
-// are refused with the usual line while it runs, while it waits for the user's answer to merge and while it waits to
-// merge. A merge question takes the keys and holds the queue (phase.ts), so the command for that state is typed during a
-// turn, waits in the queue while the question is open, and once it is answered is refused, the writer then waiting to
-// merge behind a lock the test holds.
+// Release 12b plan, step 22 (choices 24 and 25): every W76 state keeps a writer running, so /rewind, /clear, /resume
+// and /branch are refused with the usual line while it runs, while it waits for the user's answer to merge and while it
+// waits to merge. A merge question takes the keys and holds the queue (phase.ts), so the command for that state is typed
+// during a turn, waits in the queue while the question is open, and once it is answered is refused, the writer then
+// waiting to merge behind a lock the test holds.
 describe("no switching while a writer runs or merges", () => {
   type State = "running" | "waiting for the answer" | "waiting to merge";
-  const cases = (["/rewind", "/clear", "/resume"] as const).flatMap((command) =>
+  const cases = (["/rewind", "/clear", "/resume", "/branch"] as const).flatMap((command) =>
     (["running", "waiting for the answer", "waiting to merge"] as State[]).map((state) => [command, state] as const),
   );
   const writing = () => new FakeProvider("w", [callTool("w1", "write_file", { path: "new.txt", content: "hi\n" }), reply("done")]);
