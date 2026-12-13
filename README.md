@@ -905,7 +905,7 @@ servers where it has them.
 When a merge cut short cannot be fully undone, Tachikoma tries nothing more and names each file and
 its backup: `A merge of t2's changes into <folder> was cut short and could not be fully undone. Not
 put back: <path> (its backup: <backup's path>).` Each file a merge replaces or deletes is copied
-first to the backup folder the message names. To put a file back, copy its backup over it; a file
+first to the backup paths the message names. To put a file back, copy its backup over it; a file
 the merge added has no backup and can be deleted.
 
 ## Saved sessions
@@ -1580,7 +1580,8 @@ It can also draft new ones from what a session taught it, and saves one only on 
   run, as the lead itself does not change.
 - **`context: fork`** gives the skill's filled-in text to a subagent, as its whole task, shown as
   `skill <name>` in `/tasks`. The subagent writes, in its own copy merged back, unless the skill says
-  `agent: Explore` or `agent: Plan`, which keep it reading; any other `agent` name is not read, and
+  `agent: Explore` or `agent: Plan`, which keep it reading; `agent: general-purpose` writes, as it
+  does by default; any other `agent` name is not read, and
   the skill runs as a reader. Commands the skill embeds run before the copy is made, in the lead's
   folder, asked or judged as the lead's own commands are. A grey line at launch names a skill whose
   `agent` is not read: `The skill in <folder>: agent <name> is not read; runs as a reader.` The
