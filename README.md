@@ -1,16 +1,19 @@
 # Tachikoma
 
-> **Work in progress.** Release 12a of 15 is done (spending limits, the first of release 12's three
-> parts), after 11 (search by meaning); the rest is being built.
+> **Work in progress.** Release 12b of 15 is done (subagents that write, the second of release 12's
+> three parts), after 12a (spending limits); the rest is being built.
 > Expect missing features and changes that break things, and don't rely on it for real work yet.
+
+**Changed in 12b: a fork skill that leaves out `agent` now writes.** To keep one reading, add
+`agent: Explore` to it.
 
 Tachikoma is a coding-agent harness written from scratch in TypeScript. Any of several model
 providers can lead a session. Later releases add handing work to other models and to the `claude`,
 `codex` and `kimi` command-line tools, long-term memory, search of the codebase by meaning, and
 lessons learned from its own error log.
 
-This is release 12a of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
-subagents that read, with a to-do list and your instruction files; a full screen with its own
+This is release 12b of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
+subagents that read and write, with a to-do list and your instruction files; a full screen with its own
 scrolling and mouse selection; a settings file, keys you can move, and Claude Code's external
 editor, stash, pictures and vim mode; a Docker sandbox, auto mode (a second model judging
 actions) and a check on dangerous commands; saved sessions you can reopen, with a conversation
@@ -93,16 +96,18 @@ So far it has been tested on Windows 11 only; release 14 adds testing on Linux a
 - **Search tools:** `find_files` lists files by a pattern such as `src/**/*.ts`, and `search_files`
   searches their contents with a regular expression. Both skip `.git` and what the project's
   `.gitignore` files list, follow no links, and run no program.
-- **Subagents that read:** the lead can hand searching and reading to subagents with its `delegate`
-  tool. Each has `read_file`, `find_files` and `search_files` and reports what it found with file
-  paths and line numbers. Several run side by side, or in the background while the lead goes on; a
+- **Subagents:** the lead can hand work to subagents with its `delegate` tool. One that reads has
+  `read_file`, `find_files` and `search_files` and reports what it found with file paths and line
+  numbers. One that writes (`write: true`) works in its own copy of the project, which is merged
+  back when it finishes; see [Subagents that write](#subagents-that-write). Several run side by
+  side, or in the background while the lead goes on; a
   background answer that arrives while the lead is idle starts a turn by itself. A panel under the
   prompt shows each one's short description, and under it its model, time, tokens, cost and latest
   tool call. `--worker <provider:model>` (or `TACHI_WORKER`) picks their model, the lead's by
   default, and `--max-tasks` how many run at once (8 by default; background commands do not
   count). `/tasks` lists them with the background commands, `/tasks t3` shows one in full and
-  `/tasks stop` stops them all. A subagent's read outside the project asks first, naming the
-  subagent.
+  `/tasks stop` stops them all. A reading subagent's read outside the project asks first, naming the
+  subagent; a writing one's, and that of a subagent a writer started, is refused.
 - **A to-do list** the lead keeps above the prompt while any item is unfinished. Ctrl+T hides or
   shows it.
 - **Your instruction files:** each session reads `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` (or
@@ -317,7 +322,11 @@ In `auto`, Tachikoma decides each action in this order, as Claude Code's auto mo
   dangerous-command check and your own `dangerousCommands` rules, which ask you instead.
 - **Which model:** `--judge <provider:model>`, or `"judge"` in the settings file. Unset, the lead's
   own model judges, through the same login. Its tokens and cost count in the session's totals, but
-  not in the context bar, which is the lead's.
+  not in the context bar, which is the lead's. On Anthropic models the judge's request is cached:
+  the instruction files' text, most of each request and the same on every check in a session, is
+  marked so later checks read it at the cache price. Replaying 35 checks from saved sessions put the
+  saving at about 32% of the judge's input cost; a session's only check costs about 23% more, as its
+  cache write is never read back.
 - **An answer that cannot be read counts as a no,** and so does a judge that cannot be reached; its
   error shows (`✗ judge: …` on screen, `judge: …` on stderr with `-p`).
 - **The judge has no time limit of its own,** only its provider's request time limit and
@@ -585,6 +594,9 @@ made and how many changes it holds. `tachi review <name>` opens one in the same 
 review <name> --discard` discards one after a y/n question. A copy whose session is still running is
 refused: `The copy <name> is still in use by a running Tachikoma session; review it after that
 session ends.` A crashed session's box is removed first, and two reviews of one copy take turns.
+It also lists the copies writing subagents left, as `<session>/t2 (description)`; opening one shows
+its changes and asks once whether to merge them all. See [Kept copies and `tachi
+review`](#kept-copies-and-tachi-review).
 
 ### The network
 
@@ -695,6 +707,206 @@ changes them, each one optional:
 - Where Docker cannot apply a limit (some Linux setups), a grey launch line says so, and the box
   runs without it.
 - There is no disk limit: Docker Desktop accepted one but did not hold to it (measured).
+
+Each writing subagent gets a container of its own with the same limits. One always starts beside the
+lead's box. More start only while every container's memory limit, the lead's box's and the
+allowed-sites proxy's included, fits in Docker's memory less the 1 GiB left for Docker; the others
+wait, shown as waiting for a container in /tasks. With the default limits that is 1 writing subagent
+at a time on a Docker with 8 GiB, 2 with 16 GiB and 6 with 31 GiB; with the allowed sites, whose
+proxy takes one share, 1, 1 and 5. Where Docker cannot limit memory, they start up to --max-tasks. A
+limit is a cap, not memory set aside (Tachikoma's own test suite peaked at 2.0 GB in its box), but
+on a small Docker the lead's box and the first writer's together can be capped above Docker's
+memory, so two heavy jobs at once could have Docker stop one.
+
+## Subagents that write
+
+With `write: true`, the lead's `delegate` tool starts a subagent that writes: it works in its own
+copy of the project, and when it finishes its changes are merged back into the folder the lead works
+in, all of them or none. Fork skills write too, unless their `agent` field says otherwise
+([what a skill can do](#what-a-skill-can-do)). Without `write`, a subagent reads, as before.
+
+- **Its copy** is taken before it starts, from the folder the lead works in: your project with the
+  sandbox off or in live link, the session's copy in copy mode. It is made as copy mode makes one:
+  files git ignores included, every `.git` and `.tachikoma` left out, links inside the project kept
+  as links, and a link leading outside the project or nowhere left out. It is kept in Tachikoma's
+  data folder, in `writers/<session>/<id>/`, never in your project. A copy holds the project twice,
+  so the disk must have twice the project's size free. When it has not, or the copy fails, the
+  subagent does not start, and the lead is told why: `t2 was not started: <why>.`
+- **What it gets:** with the sandbox off, `read_file`, `find_files`, `search_files`, `write_file`
+  and `edit_file`, all working in its copy, and no shell; with `--sandbox live` or `copy`, the same
+  and the shell tools, in a container of its own (below). Each gets `memory_search` when memory is
+  on, and one that no other writer started gets `delegate` too.
+- **Held to its copy:** a read or a write of any path outside its copy is refused in every mode,
+  never asked about or judged: `<path> is outside the copy of the project this subagent works in, so
+  it is refused.` Inside its copy it writes without asking, as nothing there reaches your folder
+  before the merge. Its shell commands and MCP calls go through the permission mode as the lead's
+  do, and each question names the subagent.
+- **Its own subagents:** a writer the lead started can start readers, which read its copy, and
+  writers, which copy from its copy and merge back into it. Those get no `delegate`, so nothing goes
+  deeper. While a writer waits for its own subagents it lends them its `--max-tasks` place, so a
+  parent never holds up its child, with `--max-tasks 1` too.
+- **In the panel and `/tasks`,** a writer's second line says what it is doing: `copying the
+  project`, `waiting for a container`, `starting its container`, `waiting for its subagents`,
+  `waiting for your answer to merge`, `waiting to merge`, `checking the merge` or `writing the
+  merge`; `waiting` is still a wait for a `--max-tasks` place. A writer's cost includes its own
+  subagents'.
+- **What the lead is told,** after the subagent's answer: `Merged <n> files from t2: <paths>.`, then
+  `Not merged: <path> (<why>).` for any file left out; `t2 changed no file, so there was nothing to
+  merge.`; or `Nothing was merged from t2: <why>.` A merge into your project reaches the search
+  index, as the lead's own edits do.
+- **Spending limits** cover writers as they cover every subagent
+  ([Spending limits](#spending-limits)). Working time counts a writer from when it has a place until
+  it ends, its copy, its container's start and its merge's check and write included; not while it
+  waits for a place or a container, nor while its merge question is open; and while it waits for
+  its own subagents, only theirs counts.
+- **`/clear`, `/resume`, `/branch` and `/rewind`** are refused while a writer runs or waits to
+  merge, as while any subagent runs.
+
+### Merging back
+
+When a writer has finished, and its own subagents have ended, its copy is compared with how it
+began. If nothing changed, nothing is merged and the copy is removed. Otherwise the merge goes
+through four steps, each shown in `/tasks`:
+
+1. **Deciding,** by the permission mode, as the lead's own writes are decided, before anything
+   waits:
+
+   | Mode | Files in the project | Protected files |
+   |---|---|---|
+   | `ask` | one question names the subagent and lists every file; a no merges nothing | marked in that question |
+   | `project` | merged without asking | one question lists them; a no leaves them out, and the rest merges |
+   | `auto` | merged without asking | the judge decides each; a paused auto mode asks you instead |
+   | `never` | merged without asking, into the session's copy | left out, and listed |
+
+   The question in `ask` reads `merge t2 (<description>)'s changes into your project: <n> files`
+   (or `this session's copy of your project`, or `t1's copy` for a nested writer), with a line for
+   each file below it, and `v` shows the changes, read-only, on a screen like copy mode's review
+   (`confirm:changes` in the keys file). With `-p` nobody can be asked: in `ask` nothing merges,
+   and a protected file that would be asked about is left out. A protected file the judge or you
+   refused is left out and listed, and the rest merges.
+2. **Waiting its turn:** one merge into a folder at a time. The lead's `write_file` and `edit_file`
+   calls into that folder wait for it, and so does `tachi review` applying to it from another
+   terminal, with `A merge into <folder> is under way; waiting for it to end...`. The lock is a file
+   in Tachikoma's data folder, never in your project. If the mode changed, or another merge changed
+   the folder, while it waited, the merge lets the lock go and decides again, so a question never
+   holds anyone up.
+3. **Checking,** with nothing written: each change is checked against the folder as it is now. A
+   file also changed there since the copy was taken is merged with git's three-way merge, in a
+   scratch file outside the folder; a clean result is merged, and anything else is a conflict
+   (below).
+4. **Writing,** in one go, deletes first. Each file the merge replaces or deletes is backed up first:
+   in your project's `.tachikoma/backups/<session>/<id>/` for a merge into your project, and beside
+   the copy in Tachikoma's data folder for a merge into a copy. Each step is logged, and a write that
+   fails undoes what it began; a file someone changed since is left as it is and named, never
+   overwritten. A merge cut off by a crash is undone at the next launch, or by `tachi review`: `A
+   merge of t2's changes into <folder> was cut short and has been undone.`
+
+A merge into the folder the lead works in is tracked by [Restore code](#restore-code), as the
+lead's own edits are.
+
+**Conflicts are all or nothing.** If any file conflicts, nothing merges: `Nothing was merged from
+t2: these files were also changed in the folder since its copy was taken and could not be merged:
+<paths>.` A conflict is a text change git cannot merge; a binary file changed on both sides; a
+delete on one side against a change on the other; any change on both sides when git is not on your
+PATH; a path that is no longer an ordinary file in the folder, marked `(not an ordinary file
+there)`; and a file that has another name there, a hard link, marked `(has another name there)`, as
+replacing it would leave its other name holding the old contents. The copy is kept for `tachi
+review` (below). With the sandbox off, the lead is told where the writer's versions and each text
+conflict's markers are kept, which its file tools may read but never write. With the sandbox on its
+file tools reach only its own box, so the result holds each text conflict's markers instead, as
+`read_file` would show them. The markers' parts are labelled `your folder`, `the snapshot` and `the
+writer's copy`.
+
+**What never merges:** files git ignores, so packages a writer installed never overwrite yours;
+links; a file changed to another kind, such as a file that became a folder; anything under `.git` or
+`.tachikoma`; and sockets and pipes. Each is named in the `Not merged:` line, with its reason.
+
+**Stopping.** Esc or Ctrl-C stops the writers a turn waits for, and `/tasks stop` every one;
+background writers go on, as readers do. Stopping a writer stops the subagents it started. A stopped
+writer's changes do not merge, and its copy is kept. A merge can be stopped while it decides, waits
+its turn or checks, and its copy is then kept; once it is writing it is not stopped: it finishes, or
+undoes itself if a write fails. Closing the window waits for it, with `Waiting for t2 to finish
+writing its merge...`; closing again quits at once, and the next launch undoes the cut-off merge. A
+spending limit stops a writer's work as any subagent's, but not a merge under way, and in `ask` its
+question is still asked.
+
+### Kept copies and `tachi review`
+
+A writer's copy is removed once its changes have merged, or when it changed nothing. It is kept when
+they did not merge: a conflict, a stop, a failure, a no, a cancelled merge, or changes that were all
+left out. When a session ends with copies kept, its last lines say so, on standard error with `-p`:
+`Changes of 2 subagents are kept for review; tachi review lists them.`
+
+`tachi review` lists them beside copy mode's copies, each as `<session>/t2 (<description>)` with the
+folder it applies to now, when it was made and how many changes it holds; a nested writer's copy
+follows its parent's while the parent's copy is kept. A copy is listed only once its writer, merge
+included, has ended. `tachi review <session>/t2` shows the changes on the review's screen, read-only,
+protected files marked, then asks once: `Merge these 3 changes into <folder>? [y/n]`. A yes merges
+all of them or none, with the steps above: `Merged 3 files into <folder>.`, or `Nothing was merged:
+these files were also changed in <folder> and could not be merged: <paths>. The copy is kept.`
+`tachi review <session>/t2 --discard` discards one after a y/n question; a copy whose own subagents
+left copies asks about all of them, `t2 has kept work of its own subagents: t3 (<description>).
+Discard all of it? [y/n]`, and a no discards nothing.
+
+**Where a kept copy applies:** to the folder it was taken from, while that is there. A copy-mode
+writer's applies to the session's copy while that is kept, and to your project once the session's
+copy has been applied or discarded; a nested writer's applies to its parent's copy while that is
+kept, and otherwise to the folder its parent merged into. Either way it says so first:
+`This session's copy is gone, so t2's changes apply to your project, <folder>.`, or `t3 was started
+by t2, whose copy is gone, so its changes apply to <folder>.`
+
+### With the sandbox on
+
+- **Each writer gets a container of its own,** from the lead's box's image, with the same network
+  setting, which sees only its copy, as `/work`; in live link it never sees your folder. Its `/work`
+  starts as a git repository of its own, as copy mode's box does, and its commits stay in its copy.
+  Each writing subagent gets a container of its own with the same limits. One always starts beside
+  the lead's box. More start only while every container's memory limit, the lead's box's and the
+  allowed-sites proxy's included, fits in Docker's memory less the 1 GiB left for Docker; the others
+  wait, shown as waiting for a container in /tasks. With the default limits that is 1 writing
+  subagent at a time on a Docker with 8 GiB, 2 with 16 GiB and 6 with 31 GiB; with the allowed
+  sites, whose proxy takes one share, 1, 1 and 5. Where Docker cannot limit memory, they start up to
+  --max-tasks. A limit is a cap, not memory set aside (Tachikoma's own test suite peaked at 2.0 GB
+  in its box), but on a small Docker the lead's box and the first writer's together can be capped
+  above Docker's memory, so two heavy jobs at once could have Docker stop one.
+- **No box reaches another.** With the network on, each writer's box gets a Docker network of its
+  own, where the lead's box keeps Docker's ordinary one, so it cannot reach a server the lead's box
+  or another writer's runs. With the allowed sites, each gets its own network with no way out,
+  which the launch's one proxy joins, and the launch's check runs on each. With the network off it
+  has none. A writer whose container or network cannot be set up does not start, `t2 was not
+  started: its container could not start: <Docker's words>.`, followed by anything left in Docker,
+  as at a launch.
+- **Its copy is taken through the lead's box, and its merge written through it,** so nothing on
+  your machine opens a folder a box works in. Its own container, commands and MCP servers are
+  stopped before its copy is read for the merge. Copying through a box is slower than on your
+  machine ([its limits](#writing-subagents-limits)).
+- **Its commands** are asked one by one in `ask` and `project`, judged in `auto` and run in `never`,
+  as the lead's are, the question naming the subagent.
+- **MCP servers:** each server that runs in the lead's box starts again in the writer's container,
+  on its copy, and the writer gets all of its tools; calls to them follow the lead's rules, so a tool
+  you trust runs without asking, and in `auto` the judge decides the rest, as for the lead's.
+  Servers marked `"host"` and remote servers are not started again, and the writer gets only their
+  tools you trust, as it does with the sandbox off. It waits for its servers before its first
+  request, within their 30 s start limit, shown as starting its container. One of its servers that
+  fails says so in red, named with the subagent: `t1: MCP server <name> failed to start: <reason>`.
+
+### Hooks and writing subagents
+
+A writer's tool calls fire your hooks as the lead's do, with `agent_type` `general-purpose`. A
+writing subagent's hooks are given its copy's paths, never your project's. With the sandbox on these
+are the box's /work paths, and the hook starts in your own folder, so it cannot open the copy's
+files, as in copy mode. With the sandbox off the hook starts in the copy's folder, with
+CLAUDE_PROJECT_DIR set to it. A hook's rewrite of a path is mapped back the same way, and one that
+leads outside the copy is refused. An `mcp_tool` hook on a writer's call calls the writer's own
+servers where it has them.
+
+### If a merge cannot be undone
+
+When a merge cut short cannot be fully undone, Tachikoma tries nothing more and names each file and
+its backup: `A merge of t2's changes into <folder> was cut short and could not be fully undone. Not
+put back: <path> (its backup: <backup's path>).` Each file a merge replaces or deletes is copied
+first to the backup folder the message names. To put a file back, copy its backup over it; a file
+the merge added has no backup and can be deleted.
 
 ## Saved sessions
 
@@ -920,7 +1132,9 @@ copy of its exact bytes, or notes that it did not exist; after each of those wri
 the file then holds, by a fingerprint of its contents. Restore code to before prompt N puts each
 file the lead's file tools changed from prompt N on back as it was just before they first changed
 it from prompt N on, the changes of turns an earlier Restore conversation took away included. A
-file the lead made is deleted; a folder it made stays. Subagents change no file.
+file the lead made is deleted; a folder it made stays. Files a writing subagent's merge changed are
+tracked the same way, under the prompt during which the merge was written. What a subagent edits in
+its own copy is not.
 
 - **Not tracked,** as in Claude Code: files that only a shell command, an MCP tool or a hook
   changed, and a shell command's change to a file made in a turn before the lead's first edit of
@@ -1364,14 +1578,18 @@ It can also draft new ones from what a session taught it, and saves one only on 
   of Tachikoma's own that Claude Code's hooks page does not name, and `requested_model` the skill's
   `model` as written. They can stop the switch, or ask, as for `/lead`. PostModelSwitch does not
   run, as the lead itself does not change.
-- **`context: fork`** gives the skill's filled-in text to a subagent that only reads, as its whole
-  task, shown as `skill <name>` in `/tasks`. The subagent does not see the conversation, and its
-  answer comes back when it is done: in the background, unless the skill says `background: false`,
-  and always waited for with `-p`. A fork you type in the background says
-  `/<name> started t1 in the background.`, and the lead is told it started, as after `delegate`. A
-  fork skill that needs changes made reports what to change, for the lead to do. Its commands run
-  before the subagent starts, through the ask and the hooks as above, and its `disallowed-tools`
-  are taken from the subagent for its whole run, not from the lead.
+- **`context: fork`** gives the skill's filled-in text to a subagent, as its whole task, shown as
+  `skill <name>` in `/tasks`. The subagent writes, in its own copy merged back, unless the skill says
+  `agent: Explore` or `agent: Plan`, which keep it reading; any other `agent` name is not read, and
+  the skill runs as a reader. Commands the skill embeds run before the copy is made, in the lead's
+  folder, asked or judged as the lead's own commands are. A grey line at launch names a skill whose
+  `agent` is not read: `The skill in <folder>: agent <name> is not read; runs as a reader.` The
+  subagent does not see the conversation, and its answer comes back when it is done: in the
+  background, unless the skill says `background: false`, and always waited for with `-p`. A fork
+  you type in the background says `/<name> started t1 in the background.`, and the lead is told it
+  started, as after `delegate`. Its commands run before the subagent starts, through the ask and the
+  hooks as above, and its `disallowed-tools` are taken from the subagent for its whole run, not from
+  the lead: `disallowed-tools: Bash` gives a writing skill no shell.
 - **A fork skill's `model` and `effort`** are its subagent's, however the skill was started, in
   place of the subagents' model (`--worker`). The question before another provider says what is
   sent: ``This skill runs on `<provider:model>`, which will be sent the skill's filled-in text and
@@ -1381,7 +1599,7 @@ It can also draft new ones from what a session taught it, and saves one only on 
   subagent.
 - **Read but not acted on:** `allowed-tools` and `hooks`, which would grant trust: a skill's
   `allowed-tools` never skips Tachikoma's ask, where Claude Code's can approve a command ahead of
-  time. `agent`, as Tachikoma has one kind of subagent. And `license`, `compatibility` and
+  time. And `license`, `compatibility` and
   `metadata`, which Claude Code does not act on either. Any other field is passed over.
 
 ### Built-in skills
@@ -1409,7 +1627,7 @@ It can also draft new ones from what a session taught it, and saves one only on 
   and how to use the lessons that come with an error; `reviewing-sandbox-work`, checking the work
   in the sandbox's copy before it is kept; `engineering-rules`, no assumptions without data, the
   simplest change that does the job, and only the changes the task needs; and `delegating`, handing
-  reading to subagents and switching the lead with `/lead`.
+  reading and writing to subagents and switching the lead with `/lead`.
 
 ### Skills from experience
 
@@ -1474,8 +1692,6 @@ It can also draft new ones from what a session taught it, and saves one only on 
 
 ### Not yet, for skills
 
-- **Planned for release 12b,** with subagents that write: fork skills that make changes themselves.
-  The `delegating` skill grows then too.
 - **Planned for release 14,** with `tachi setup`: copying skills from Claude Code's folders, after
   checking each one's licence.
 - **Not planned:** a count or a cap on offers; the lead's judgement alone decides.
@@ -1812,8 +2028,8 @@ a hook it runs names the folder as `$HOME`.
 | PostToolBatch | once every tool call of a reply has its result, before the results go back to the model; not once the turn has stopped | nothing: every hook runs |
 | Stop | when the lead's turn ends normally; not when you stop it, or a provider's error ends it | nothing: every hook runs |
 | StopFailure | in Stop's place, when a provider's error ends the lead's turn | `error` ([below](#what-a-hooks-answer-does)) |
-| SubagentStart | before a subagent's first request | `Explore` |
-| SubagentStop | when a subagent finishes normally | `Explore` |
+| SubagentStart | before a subagent's first request | its `agent_type`: `Explore`, or `general-purpose` for one that writes |
+| SubagentStop | when a subagent finishes normally | the same |
 | PreCompact | before each [shortening](#shortening-long-conversations): `manual` for `/compact` and [the rewind list's](#rewinding) two Summarize choices, `auto` for every other | `manual` or `auto` |
 | PostCompact | once the summary is made, before it is saved | `manual` or `auto` |
 | Elicitation | when an [MCP server](#forms) asks for a form, before it is shown | the server's name |
@@ -1837,7 +2053,8 @@ event gets `session_id`; `transcript_path`, Tachikoma's own session file; `cwd`,
 `default`, `project` as `acceptEdits`, `auto` as `auto`, `never` as `bypassPermissions`);
 `prompt_id`, new for each prompt you send (absent before the first); and `effort`,
 `{"level": ...}`, when the lead has one. In a subagent's session it also gets `agent_id` (`t1`) and
-`agent_type`, always `Explore`, Claude Code's name for its read-only subagent. Then the event's own:
+`agent_type`, `Explore` for a subagent that reads and `general-purpose` for one that writes, Claude
+Code's names for them. Then the event's own:
 
 | Event | Its own fields |
 |---|---|
@@ -1882,7 +2099,7 @@ every line still names the tool as Tachikoma does (`shell`, not `Bash`).
 | `edit_file` | `Edit` | `file_path`, `old_string`, `new_string` | the text the model reads |
 | `find_files` | `Glob` | `pattern` | the text the model reads |
 | `search_files` | `Grep` | `pattern`, `path`, `glob` | the text the model reads |
-| `delegate` | `Agent` | `description`, `prompt`, `run_in_background`, and `subagent_type`, always `"Explore"` | `{status: "completed", agentId, content: [{type: "text", text}]}`; for one started in the background, the text the model reads |
+| `delegate` | `Agent` | `description`, `prompt`, `run_in_background`, and `subagent_type`, `"Explore"` or, with `write: true`, `"general-purpose"`; a hook that rewrites it sets `write` to match | `{status: "completed", agentId, content: [{type: "text", text}]}`; for one started in the background, the text the model reads |
 | `todo` | `TodoWrite` | `todos: [{content, status}]`, `done` sent as `completed` | the text the model reads |
 | `tool_search` | `ToolSearch` | `query`, `max_results` | the text the model reads |
 | `skill` | `Skill` | `skill`, `args` | the text the model reads |
@@ -1891,7 +2108,9 @@ every line still names the tool as Tachikoma does (`shell`, not `Bash`).
 A failed command's `error`, at PostToolUseFailure, starts `Exit code <n>`, then its error output,
 then its output. Paths are given whole: on your machine and in live link, the real project's, with
 backslashes on Windows, as Claude Code sends them; in copy mode, the box's (`/work/...`), so a
-check on a name such as `.env` still works, but no hook can open the copy's files by them.
+check on a name such as `.env` still works, but no hook can open the copy's files by them. A
+writing subagent's hooks are given its copy's paths ([Hooks and writing
+subagents](#hooks-and-writing-subagents)).
 
 ### What a hook's answer does
 
@@ -2450,8 +2669,12 @@ Allow notes: search_notes {"query":"release plan"}? [y/n]
   which is not asked about there, so the call is refused: `Not allowed in never mode: a PreToolUse
   hook asked for this call to be approved (<reason>).` Neither trust nor a hook starts a server that
   [the sandbox's rule](#with-the-sandbox) keeps off.
-- **Subagents only read,** so they get only the tools you trust, under the same names, each with
-  its own tool search. A subagent's call to a tool no longer trusted is refused.
+- **Subagents that read get only the tools you trust,** under the same names, each with its own
+  tool search. A writing subagent with the sandbox on also gets its own copy of each server that
+  runs in the box, started in its container on its copy, with all of that server's tools under the
+  lead's rules; the tools you trust run unasked there too. From servers marked "host" and remote
+  servers, and with the sandbox off, it gets only the tools you trust. A subagent's call to a tool
+  it got only because you trust it is refused once the tool is no longer trusted.
 - **A call runs only on the tool the model was shown.** If the server restarted, or the tool
   changed or went away while the call waited for its question or its hooks, the call is not run,
   and the model is told to look again. A yes never runs another version of the tool.
@@ -2780,8 +3003,6 @@ project's .mcp.json.`
 
 ### Not yet, for MCP
 
-- **Planned for release 12b,** with subagents that write: each worker's own servers. Until then
-  subagents use the lead's servers, and only the tools you trust.
 - **Planned for release 14,** with `tachi setup`: importing the servers you set up for Claude Code.
 - **Not planned:** `ws` servers (MCP itself has no WebSocket transport), servers that need a client
   secret, and sampling, where a server asks Tachikoma's model to write for it, spending your
@@ -2858,7 +3079,7 @@ The default keys:
 | Global | `ctrl+c` app:interrupt, `ctrl+d` app:exit, `ctrl+t` app:toggleTodos, `ctrl+o` app:toggleTranscript |
 | Chat | `enter` chat:submit, `shift+enter` chat:newline, `ctrl+j` chat:newline, `shift+tab` chat:cycleMode, `alt+p` chat:modelPicker, `ctrl+z` chat:undo, `ctrl+_` chat:undo, `escape` chat:cancel, `ctrl+r` history:search, `up` history:previous, `ctrl+p` history:previous, `down` history:next, `ctrl+n` history:next, `ctrl+g` chat:externalEditor, `ctrl+x ctrl+e` chat:externalEditor, `ctrl+s` chat:stash, `alt+v` chat:imagePaste (Windows; `ctrl+v` on macOS and Linux, and both under WSL) |
 | Autocomplete | `tab` autocomplete:accept, `escape` autocomplete:dismiss, `up` autocomplete:previous, `down` autocomplete:next |
-| Confirmation | `y` confirm:yes, `n` confirm:no, `escape` confirm:no |
+| Confirmation | `y` confirm:yes, `n` confirm:no, `escape` confirm:no, `v` confirm:changes (at a [writing subagent's](#merging-back) merge question) |
 | HistorySearch | `ctrl+r` historySearch:next, `escape` historySearch:accept, `tab` historySearch:accept, `ctrl+c` historySearch:cancel, `enter` historySearch:execute |
 | Select | `down` select:next, `up` select:previous, `enter` select:accept, `escape` select:cancel |
 | Transcript | `q` transcript:exit, `ctrl+c` transcript:exit, `escape` transcript:exit, `[` transcript:print, `/` transcript:search, `n` transcript:nextMatch, `shift+n` transcript:previousMatch, `j` transcript:lineDown, `down` transcript:lineDown, `k` transcript:lineUp, `up` transcript:lineUp, `g` transcript:top, `home` transcript:top, `shift+g` transcript:bottom, `end` transcript:bottom |
@@ -3290,8 +3511,13 @@ Each is fixed in a later release, unless it says otherwise.
   and it says "Copied" before the system's tool has finished; a tool that then fails is reported.
   Where only the terminal copies, a terminal that ignores the copy leaves the clipboard unchanged,
   and Tachikoma cannot tell (no release is set).
-- **Subagents only read.** Ones that edit or run commands are planned for release 12b, each with its
-  own copy of the project.
+- **Subagents nest one level.** A writing subagent can start subagents of its own; those cannot start
+  more.
+- **A project holding a relative link cannot be copied on Windows** without Developer Mode or
+  administrator rights, so no writing subagent starts there, with the sandbox off too. Copy mode has
+  the same limit.
+- **A merge waits only for Tachikoma's own writes.** A command already running, or your own editor,
+  can change a file between a merge's check and its write.
 - **`find_files` patterns skip names that start with a dot** unless the pattern names the dot, as a
   shell's do: `**/*.yml` misses `.github/workflows/ci.yml`, and `.github/**/*.yml` finds it (not
   planned to change).
@@ -3626,6 +3852,51 @@ it says so.
 - **It draws in full screen wherever it can,** ignoring classic mode, and the report of an earlier
   apply and any keys-file problems print just before full screen covers them.
 - **Closing the terminal, or a SIGTERM, during a discard** can leave half the copy.
+- **While a copy-mode session still runs,** `tachi review` in another terminal applies a writing
+  subagent's kept copy straight to your project, saying the session's copy is gone; a nested
+  writer's kept copy whose parent's copy is still in use goes to the folder the parent merged into,
+  saying the parent's copy is gone.
+- **A kept copy whose merge finished, then crashed before the copy was removed,** is still listed,
+  and can be opened again.
+- **A copy whose last merge could not be fully undone** cannot be opened until the undo works, as
+  each opening tries it again and stops with its line. It can be discarded, and a discard goes on
+  after a merge log it cannot read or an undo that fails.
+- **A copy whose changes are all git-ignored** asks `Merge these 0 changes into <folder>? [y/n]`.
+- **A parent writer's copy reopened after a merge that finished and then crashed,** whose next merge
+  was undone, still takes a nested writer's changes into that kept copy, where they wait; and a
+  parent's copy whose newest merge log cannot be read counts as kept.
+- **Discarding a parent writer's copy first undoes its nested copies' cut-off merges,** even when
+  the question is then answered no.
+
+### Writing subagents' limits
+
+- **A copy taken through a running box is slow.** On the PC Tachikoma was built on, its own folder,
+  15,766 files and 199 MB with `node_modules`, took 1,973 s (about 33 minutes) through the box,
+  against 74 s on that machine with no box. Most of it goes to listing each folder on the way to
+  every file and reading every file a second time.
+- **A box started by a Tachikoma older than 12b** carries no label naming its folder, so a launch's
+  recovery of a cut-off merge, and `tachi review`, cannot see it running over that folder, and go
+  ahead as if no box ran there.
+- **A writer's container whose removal Docker cannot confirm** keeps its room counted for the rest
+  of the session, so where only one writer fits, as on an 8 GiB Docker, later writers wait until
+  they are stopped, and a `-p` run waits with them.
+- **Through a box, links are copied more strictly than on your machine:** a link leading outside the
+  project to nothing is left out as leading outside, not nowhere; and a link leading back in through
+  a link outside, or an absolute link spelled in other letter case, is left out where a copy on your
+  machine keeps it.
+- **In a writer's box, a link inside `/work` leading outside** is refused with the box's own words,
+  not the line naming the subagent's copy.
+- **Through a box, a merge leaves out any path part spelled `.git` or `.tachikoma` in any letter
+  case,** such as a real `.GIT` folder on a folder that minds case, which a merge on your machine
+  would keep.
+- **Closing the window while a merge is checked** waits for the one copy or `git merge-file` run
+  under way, which cannot be cut short. A merge whose write hangs while the window closes keeps the
+  terminal busy until Ctrl-C.
+- **Two writers refused at the same moment** can fail one with a raw `ENOENT` in its `was not
+  started` line, and leave an empty folder in `writers/` in the data folder; starting it again
+  works.
+- **In copy mode, a launch's recovery of a merge into the session's copy** does not take that copy's
+  own lock, and empty session folders in `writers/` are not removed.
 
 ### Shift+Enter's limits, in Windows Terminal
 
@@ -3730,6 +4001,12 @@ it says so.
   are named `<name>.tachikoma-restore.<pid>.<8 hex digits>.tmp` and are safe to delete.
 - **A file Docker stopped on** during its last step is `may or may not have been put back`; the
   next Restore code asks about it.
+- **After a crash during a writing subagent's merge,** Restore code may not know what some of its
+  files last held: those recorded just before the merge's log began, and those of a merge that
+  finished but crashed before their last record. It counts them as changed since, so the next
+  Restore code names them in its question first. A record cut short by a disk
+  error, while the session went on, can be written again at a later launch, which resets what
+  Restore code knows of that file's last state.
 - **Esc while Restore code is still looking at the files** is acted on only after the look: the
   question still comes if a file changed, and after a yes, or at once with no question, every file
   is named in `Restore code was stopped before these files were put back: <names>.` No file is
@@ -4023,7 +4300,9 @@ sessions](#saved-sessions)), leaves these open:
   remote one not listed or at a local address, or your entry was removed, uncovering a project's
   one that waits for a yes). With the sandbox's network off, or `sites`, `/mcp` may read a
   project's answers for the first time, so their notes, or the could-not-be-read line, can come
-  then or at a later edit.
+  then or at a later edit. A box server added, removed or changed by an edit does not reach a
+  writing subagent already started: it keeps the servers it started with until it ends, its calls
+  still checked as before. An edit of trust does reach it.
 - **Sign-in:** Sign out does not ask the service to cancel the tokens. Two windows renewing one
   token at once, where the service hands out a new one each time, may lose that sign-in. Esc after
   the browser sent the code back may still save the sign-in, which counts from the next launch.
@@ -4266,8 +4545,8 @@ sessions](#saved-sessions)), leaves these open:
   one must be, and how many are kept) from the search for a failed call's lessons; none was measured
   for drafts. A draft from `/new-skill` can be given a lesson the conversation already holds.
 - **Superpowers' skills that fetch a page or search the web** have no tool for it.
-- **Fork skills only read** until release 12b, and `allowed-tools`, `hooks` and `agent` are read but
-  not acted on ([what a skill can do](#what-a-skill-can-do)).
+- **`allowed-tools` and `hooks` in a skill are read but not acted on** ([what a skill can
+  do](#what-a-skill-can-do)).
 - **In the sandbox, a skill's commands run in bash only, and cannot reach any skill's own folder,**
   the project's included, as the box sees only the project and hides its `.tachikoma`. A command
   there that uses `${CLAUDE_SKILL_DIR}` fails as any failed command does, and superpowers' scripts
@@ -4356,8 +4635,8 @@ sessions](#saved-sessions)), leaves these open:
   dollars on hold: what is running finishes and nothing new starts until you add a time or request
   limit with /budget. With -p such a run ends with exit code 3 once it needs something more.
 - **The 80% warning colour is a display choice,** not a measured figure.
-- **The limits cover only subagents that read** in this release; subagents that write are planned
-  for release 12b.
+- The limits cover every subagent, reading or writing, and the subagents a writing one starts.
+  Merging spends no model money, so a spending stop does not cancel a merge.
 - **Working time leaves out some local work.** Work outside a turn that is not a model request, a
   command or a hook, such as /index or /export, is not counted.
 - **A dollar limit alone pauses at any Anthropic or OpenRouter error.** Neither documents any error
@@ -4433,9 +4712,10 @@ sessions](#saved-sessions)), leaves these open:
     [Search by meaning](#search-by-meaning)) (done).
 12. In three parts:
     - 12a: spending limits on a session's time, model requests and dollars, set by flags or
-      `/budget` (see [Spending limits](#spending-limits)) (this release);
+      `/budget` (see [Spending limits](#spending-limits)) (done);
     - 12b: subagents that write, each in its own copy of the project merged back, with fork skills
-      that write and each worker's own MCP servers;
+      that write and each worker's own MCP servers (see [Subagents that
+      write](#subagents-that-write)) (this release);
     - 12c: handing work to the `claude`, `codex` and `kimi` command-line tools.
 13. Loops: on a timer, and until a task is done; then workflows, saved routes of steps joined by
     checks.

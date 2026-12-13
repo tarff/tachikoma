@@ -973,7 +973,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     const subTurn = subagent.send("look");
     await untrust(sh.out, subGo);
     await subTurn;
-    const line = `Not run: s's "echo" is no longer trusted as read-only, and subagents only read.`;
+    const line = `Not run: s's "echo" is no longer trusted as read-only, and subagents get only this server's trusted tools.`;
     expect([t.results(subagent), sub.asked]).toEqual([[{ output: line, isError: true }], []]);
     expect(t.calls(t.logs.get("s")!, "echo").map((m) => m.params.arguments)).toEqual([{ text: "lead" }]);
   });
