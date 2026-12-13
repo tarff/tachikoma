@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, type Mock, onTestFinished, vi } from "vitest";
@@ -21,7 +22,7 @@ import { pathsFor } from "../../src/hooks/tools.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { checkMerge, type MergePlan, type Planned, writeMerge } from "../../src/sandbox/merge.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
-import { heldCopies, keptCopies } from "../../src/sandbox/writerCopy.js";
+import { heldCopies, keptCopies, recoverWriters } from "../../src/sandbox/writerCopy.js";
 import { editFileTool, type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { delegateTool } from "../../src/tools/delegate.js";
@@ -1860,6 +1861,32 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
           return { path: rel, record: { folder: w.folder, place: "off", id: r.id, path: r.path, ...(typeof r.copy === "object" && { copy: r.copy.name }) } };
         }),
       );
+    });
+
+    // Review of step 31 (answer 112, finding 2): the live undo's records, taken back as it ends, are marked so in its
+    // log, so a launch after the session has ended takes none of them back again.
+    it("leaves a later launch nothing to take back again of a merge undone while the session ran", async () => {
+      const lead = new FakeProvider("a", turns(reply("ok")));
+      const worker = new FakeProvider("w", turns(edit("w1", "five", "FIVE"), callTool("w2", "write_file", { path: "b.txt", content: "b\n" }), reply("done")));
+      const w = await merging({ worker, lead });
+      await w.session!.send("first");
+      const real = vi.mocked(writeMerge).getMockImplementation()!;
+      vi.mocked(writeMerge).mockImplementationOnce((copy, target, folder, plan, opts) =>
+        real(copy, target, folder, plan, {
+          ...opts,
+          step: (at, rel) => {
+            if (at === "read" && rel === "b.txt") throw new Error("the disk is full");
+          },
+        }),
+      );
+      await w.write().done;
+      const rows = readFileSync(path.join(w.folder, "checkpoints", "list.jsonl"), "utf8");
+      expect(rows.split("\n").filter((l) => l.includes('"never"'))).toHaveLength(2);
+      // The session's process gone, as after its end.
+      const record = path.join(w.copyOf(), "record.json");
+      writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")), pid: spawnSync(process.execPath, ["-e", ""]).pid }));
+      await recoverWriters({ data: w.data, run: async () => "missing" });
+      expect(readFileSync(path.join(w.folder, "checkpoints", "list.jsonl"), "utf8")).toBe(rows);
     });
 
     // As the lead's own write is refused when no record of it can be kept anywhere (release 9's Q20 (a)).

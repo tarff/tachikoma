@@ -454,7 +454,12 @@ async function undo(sides: Sides, log: string, backups: string, error: string, p
           await addRow(log, { row: "undo", path: f.path });
           await sides.drop(f.staged);
         }
-        if (!sameFingerprint(now, f.before)) changed.push(f.path);
+        // Logged, so a launch that finishes taking back the merge's records after its undone row knows the files whose
+        // records stay (release 12b plan, step 31; answer 112).
+        if (!sameFingerprint(now, f.before)) {
+          await addRow(log, { row: "left", path: f.path });
+          changed.push(f.path);
+        }
       }
     } catch (err) {
       // This file, and those still to undo that may have been written.

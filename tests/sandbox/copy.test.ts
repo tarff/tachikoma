@@ -80,7 +80,7 @@ async function launch(ctx: TestContext, w: ReturnType<typeof world>, session: st
   };
   const ready = await sandboxReady(w.root, io, { session });
   if ("exit" in ready) throw new Error(said.join("\n"));
-  const opts = { network: "off", limits: undefined, session, labels: TEST_LABEL } as const;
+  const opts = { network: "off", limits: undefined, session, labels: TEST_LABEL, data: w.data } as const;
   const started = await cleanUp(session).launch(
     (run) => sandboxStart(w.root, ready, opts, { ...io, run }),
     async (started) => void ("box" in started && (await started.box.stop())),

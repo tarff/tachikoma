@@ -1076,6 +1076,53 @@ process.stdin.resume().on("end", () => {
     expect((await keptCopies(session!, data)).map((k) => k.record.id)).toEqual(["t1"]);
   });
 
+  // Review of step 31 (answer 112, finding 5): the window's end says W88 too, after it has closed. The writer's file is
+  // also made in the project while it runs, so its merge holds a conflict, asks nothing, and its copy is kept.
+  it("in the window, says on stderr once it has closed that a writer's changes are kept for review (W88)", { timeout: 60_000 }, async () => {
+    const top = tempDir("tachi-cli-keptw-");
+    const proj = path.join(top, "proj");
+    const data = path.join(top, "data");
+    mkdirSync(proj);
+    let ended = false;
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        const { messages } = JSON.parse(body) as { messages: { role: string; content?: unknown }[] };
+        const writer = messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("add the file"));
+        const first = !messages.some((m) => m.role === "tool");
+        if (writer && !first) writeFileSync(path.join(proj, "new.txt"), "the project's own\n");
+        if (!writer && !first) ended = true;
+        const call = (name: string, args: object) => ({ id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } });
+        const message = first
+          ? { role: "assistant", content: null, tool_calls: [writer ? call("write_file", { path: "new.txt", content: "hi\n" }) : call("delegate", { description: "add", task: "add the file", write: true })] }
+          : { role: "assistant", content: writer ? "added" : "done" };
+        const choice = { index: 0, finish_reason: first ? "tool_calls" : "stop", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const answer = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const w = windowLater("--lead", "openai:lead", { cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, ...homeWith("{}") });
+    await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain("openai:lead"), { timeout: 15_000 });
+    w.write("add a file");
+    await sleep(200);
+    w.write("\r");
+    await vi.waitFor(() => expect(ended).toBe(true), { timeout: 30_000 });
+    expect(await w.exit()).toBe(0);
+    // The last line written, the terminal's own codes aside.
+    const lines = stripVTControlCharacters(w.stderr()).split("\n").map((l) => l.trim()).filter(Boolean);
+    expect(lines.at(-1)).toBe("Changes of 1 subagent are kept for review; tachi review lists them.");
+    expect(readFileSync(path.join(proj, "new.txt"), "utf8")).toBe("the project's own\n");
+  });
+
   // Port 9, as above: the run gets as far as asking the model and fails there, with nothing sent anywhere.
   it("with -p, runs on the settings file's lead", () => {
     const r = tachi("-p", "hi", { ...homeWith('{"lead": "openai:none"}'), OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" });
@@ -3261,7 +3308,8 @@ describe("live link's launch, with a stand-in Docker", () => {
     const root = path.join(top, "project");
     mkdirSync(root);
     made?.(top, root);
-    vi.stubEnv("TACHI_DATA_DIR", broken.has("home") ? path.join(root, "data") : path.join(top, "data"));
+    const data = broken.has("home") ? path.join(root, "data") : path.join(top, "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
     const fake = stand(broken, info);
     const lines: string[] = [];
     const io = {
@@ -3282,7 +3330,7 @@ describe("live link's launch, with a stand-in Docker", () => {
     const ready = await sandboxReady(root, io);
     if ("exit" in ready) return { root, exit: ready.exit, lines, calls: fake.calls, started: undefined };
     const limits = broken.has("limits") ? { cpus: 999 } : undefined;
-    const started = await sandboxStart(root, ready, { network, limits, session: "s1" }, io);
+    const started = await sandboxStart(root, ready, { network, limits, session: "s1", data }, io);
     return { root, lines, calls: fake.calls, ...("exit" in started ? { exit: started.exit, started: undefined } : { exit: undefined, started }) };
   }
 
@@ -3486,7 +3534,7 @@ describe("copy mode's launch, with a stand-in Docker", () => {
     const ready = await sandboxReady(root, io, { session: "s1" });
     if ("exit" in ready && !abortAtCopy) throw new Error(lines.join("\n"));
     if ("exit" in ready) return { top, root, data, lines, notes, calls, started: ready };
-    const started = await sandboxStart(root, ready, { network: "off", limits: undefined, session: "s1" }, io);
+    const started = await sandboxStart(root, ready, { network: "off", limits: undefined, session: "s1", data }, io);
     return { top, root, data, lines, notes, calls, started };
   }
 

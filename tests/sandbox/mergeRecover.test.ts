@@ -650,4 +650,92 @@ describe("a launch's undo of a cut-off merge and the merge's records for Restore
     expect([state(w.project), readFileSync(r.list).equals(list)]).toEqual([was, true]);
     expect([await keptIds(w), await heldIds(w)]).toEqual([["t2"], []]); // settled as any undone copy is
   });
+
+  // Review of step 31 (answer 112, finding 1, accepted): a file the merge announced but never reached was never written,
+  // so its record is taken back as one put back is, as the live undo takes it back (writer.ts, recorded).
+  it("takes back the records of the file put back and of the two the cut-off merge never reached, and no other", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n", "d.txt": "d\n" });
+    const t2 = await w.copyOf("t2", await gonePid());
+    for (const rel of ["a.txt", "b.txt", "c.txt"]) t2.change(rel, `${rel}, changed\n`);
+    const r = await announced(w, ["a.txt", "b.txt", "c.txt"]);
+    const lead = await r.store.before(r.folder, 1, w.at("d.txt")); // the lead's own write, not the merge's
+    await mergeInto(w, t2, "t2", { rel: "b.txt", at: "announced" }, r.records);
+    expect(readFileSync(w.at("a.txt"), "utf8")).toBe("a.txt, changed\n");
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeUndone("t2", w.project)]);
+    const [a, b, c] = r.records.map((x) => x.record);
+    expect(r.after()).toEqual({ [a!.id]: ["never"], [b!.id]: ["never"], [c!.id]: ["never"], [lead.change.id]: [] });
+  });
+
+  // Review of step 31 (answer 112, finding 2): a launch that dies once the undo has ended the log and before the records
+  // are taken back leaves what the next launch needs to finish it: that launch takes back each record once, the one of a
+  // file the undo left alone not at all, and a third launch takes back none again.
+  it("finishes, at the next launch, the take-back of a launch that died after the undo, once, never again", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    t2.change("z.txt", "z, changed\n");
+    const r = await announced(w, ["a.txt", "z.txt"]);
+    await mergeInto(w, t2, "t2", { rel: "z.txt", at: "read" }, r.records);
+    writeFileSync(w.at("z.txt"), "someone's z\n");
+    // The dying launch: its undo ends the log, and nothing after it is done.
+    expect(await recoverMerge(t2.folder, { data: w.data, run: NO_DOCKER })).toEqual({ kind: "undone", target: w.project, changed: ["z.txt"] });
+    const [a, z] = r.records.map((x) => x.record);
+    expect(r.after()).toEqual({ [a!.id]: [], [z!.id]: [] });
+    await recoverWriters({ data: w.data, run: NO_DOCKER });
+    expect(r.after()).toEqual({ [a!.id]: ["never"], [z!.id]: [] });
+    await recoverWriters({ data: w.data, run: NO_DOCKER });
+    expect(r.after()).toEqual({ [a!.id]: ["never"], [z!.id]: [] });
+  });
+
+  it("finishes nothing for an undone log from before its first row named the records, touching no record", async () => {
+    const w = writersWorld({ "a.txt": "a\n" });
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    const r = await announced(w, ["a.txt"]);
+    await mergeInto(w, t2, "t2", { rel: "a.txt", at: "moved" });
+    expect(await recoverMerge(t2.folder, { data: w.data, run: NO_DOCKER })).toMatchObject({ kind: "undone" });
+    const list = readFileSync(r.list);
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([]);
+    expect([readFileSync(r.list).equals(list), await keptIds(w)]).toEqual([true, ["t2"]]);
+  });
+
+  // Review of step 31 (answer 112, finding 5): a newest log that cannot be read is said in the reader's own words, nothing
+  // in the project is touched, and the copy, holding changes, is kept for tachi review.
+  it("says why a damaged newest log cannot be read, touches the project not at all, and keeps the copy holding changes", async () => {
+    const w = writersWorld({ "a.txt": "a\n" });
+    const was = state(w.project);
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    writeFileSync(path.join(t2.folder, "merge-1.jsonl"), "not a row\n{\"row\":\"done\"}\n");
+    const got = await recoverMerge(t2.folder, { run: NO_DOCKER });
+    expect(got.kind).toBe("unread");
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([(got as { error: string }).error]);
+    expect([state(w.project), await keptIds(w), await heldIds(w)]).toEqual([was, ["t2"], []]);
+  });
+});
+
+// Review of step 31 (answer 112, finding 3): a nested writer's copy left held, its box still listed, keeps its parent's
+// copy, holding no changes, from being removed, as the child's keep reads the parent's record; the launch after the box
+// is gone keeps the child, with where it applies, and then removes the parent.
+describe("a nested writer's copy held across launches (answer 112, finding 3)", () => {
+  it("keeps the parent's copy while its child's is held, then keeps the child and removes the parent", async () => {
+    const w = writersWorld({ "a.txt": "a\n" });
+    const gone = await gonePid();
+    const t2 = await w.copyOf("t2", gone);
+    const t3 = await w.copyOf("t3", gone, { from: t2.work, parent: "t2" });
+    t3.change("new.txt", "new\n");
+    const child = `label=tachikoma.folder=${path.basename(mergeLockFile(t3.work, w.data), ".lock")}`;
+    const docker =
+      (listed: boolean): DockerRun =>
+      async (args) => {
+        if (args[0] === "version") return ok("linux\n");
+        return ok(listed && args.includes(child) ? "b0x\n" : "");
+      };
+    expect(await recoverWriters({ data: w.data, run: docker(true) })).toEqual([]);
+    expect([await keptIds(w), (await heldIds(w)).sort()]).toEqual([[], ["t2", "t3"]]);
+    expect(await recoverWriters({ data: w.data, run: docker(false) })).toEqual([]);
+    const kept = await keptCopies("s1", w.data);
+    expect(kept.map((k) => [k.record.id, k.parent])).toEqual([["t3", { copy: t2.folder, to: w.project }]]);
+    expect([existsSync(t2.folder), await heldIds(w)]).toEqual([false, []]);
+  });
 });

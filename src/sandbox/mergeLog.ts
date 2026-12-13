@@ -29,14 +29,18 @@ export type LogRecord = { path: string; record: Recorded };
 
 // One row of a log. `missing`: the topmost folder above the file that did not exist when its row was written, from the
 // target, as the path is. `staged` (an undo row's): the file the undo stages to put a file back, named before it is made.
+// `left`: a file the undo leaves alone, changed by someone since; `taken`, after the undone row: the first row's records
+// taken back, so no later launch takes them back again (release 12b plan, step 31; answer 112).
 export type Row =
   | { row: "merge"; target: string; backups: string; records?: LogRecord[] }
   | { row: "file"; path: string; before: Fingerprint; missing?: string }
   | { row: "staged"; path: string; staged: string }
   | { row: "after"; path: string; after: Fingerprint }
   | { row: "undo"; path: string; staged?: string }
+  | { row: "left"; path: string }
   | { row: "done" }
-  | { row: "undone" };
+  | { row: "undone" }
+  | { row: "taken" };
 
 // One file of a log, in the order begun: announced (its row only), named (its staged file named), staged (its "after"
 // read back), moved (a later row says so).
@@ -50,7 +54,8 @@ export interface FileStep {
 }
 
 // What a log says: the target and backups' place from its first row (never from the manifest), each file's stage, the
-// folders the attempt may have made (each file's `missing`), the undo steps so far, and how it ended, if it did.
+// folders the attempt may have made (each file's `missing`), the undo steps so far, and how it ended, if it did. `left`:
+// the files the undo left alone; `taken`: the records were taken back after it ended (answer 112); each only when so.
 export interface MergeLog {
   file: string;
   attempt: number;
@@ -60,7 +65,9 @@ export interface MergeLog {
   files: FileStep[];
   made: string[];
   undo: { path: string; staged?: string }[];
+  left?: string[];
   ended?: "done" | "undone";
+  taken?: true;
 }
 
 const windows = process.platform === "win32";
@@ -184,6 +191,10 @@ export async function readLog(file: string): Promise<MergeLog> {
     return step;
   };
   for (const row of rest) {
+    if (log.ended) {
+      if (row.row === "taken") log.taken = true;
+      continue;
+    }
     if (row.row === "file") {
       const last = log.files.at(-1);
       if (last) last.stage = "moved";
@@ -192,11 +203,11 @@ export async function readLog(file: string): Promise<MergeLog> {
     } else if (row.row === "staged") Object.assign(stepOf(row.path), { stage: "named", staged: row.staged });
     else if (row.row === "after") Object.assign(stepOf(row.path), { stage: "staged", after: row.after });
     else if (row.row === "undo") log.undo.push(row.staged === undefined ? { path: row.path } : { path: row.path, staged: row.staged });
+    else if (row.row === "left") (log.left ??= []).push(row.path);
     else if (row.row === "done" || row.row === "undone") {
       const last = log.files.at(-1);
       if (row.row === "done" && last) last.stage = "moved";
       log.ended = row.row;
-      break;
     }
   }
   return log;
@@ -231,8 +242,11 @@ function parse(text: string): Row | undefined {
         return str(r.path) && print(r.after) ? r : undefined;
       case "undo":
         return str(r.path) && (r.staged === undefined || str(r.staged)) ? r : undefined;
+      case "left":
+        return str(r.path) ? r : undefined;
       case "done":
       case "undone":
+      case "taken":
         return r;
     }
   } catch {}

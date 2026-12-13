@@ -15,7 +15,7 @@ import { changes } from "../sandbox/changes.js";
 import { isBinary } from "../sandbox/diff.js";
 import { type BackupsFor, backupsPlace, checkMerge, type MergePlan, type Planned, type Target, writeMerge, type Written } from "../sandbox/merge.js";
 import { inMergeLock } from "../sandbox/mergeLock.js";
-import type { LogRecord } from "../sandbox/mergeLog.js";
+import { addRow, type LogRecord } from "../sandbox/mergeLog.js";
 import type { Manifest } from "../sandbox/snapshot.js";
 import { keep, removeWriter, writerCopy, writerLock, type WriterRecord } from "../sandbox/writerCopy.js";
 import type { Place } from "../tools/files.js";
@@ -275,6 +275,9 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
           const backups = backupsPlace(m.backups ?? { kind: "project", project: m.folder }, session, id);
           const written = await writeMerge(copy, target, m.folder, { ...fresh, write: decided.write }, { backups, records: told.records });
           told.ended(written);
+          // Its records taken back as it ended, so a launch after the session has ended takes none back again (release
+          // 12b plan, step 31; answer 112; writerCopy.ts, takeBackRecords).
+          if (written.kind === "undone" && told.records.length) await addRow(written.log, { row: "taken" }).catch(() => {});
           return { written };
         },
         { data: m.data, say: m.say, signal: stop.signal },
