@@ -11,7 +11,7 @@ import { lstat, mkdir, readdir, readFile, readlink, rename, rmdir, statfs } from
 import path from "node:path";
 import { withLock } from "../auth/lock.js";
 import { privateDir, writePrivate } from "../auth/private.js";
-import { takeBack } from "../core/checkpoints.js";
+import { takeBackOnce } from "../core/checkpoints.js";
 import { dataDir } from "../core/datadir.js";
 import { errorText } from "../core/types.js";
 import { changedSince, copyWhy, diskWhy, mergeNotUndone, mergeUndone } from "../core/writerText.js";
@@ -259,11 +259,12 @@ type Recorded = { folder: string; record: WriterRecord };
 // again; a launch that dies before it leaves the log as the next launch needs it to finish. Nothing for a log that did not
 // end undone, that names no records (one written before its first row named them: the undo stands, no record is
 // touched), or that has its "taken" row. A row that cannot be written leaves its record not known, which Restore code
-// asks about.
+// asks about. A record already taken back (its "taken" row failed, or a launch died before it) is not taken back again
+// (takeBackOnce; answer 113).
 async function takeBackRecords(folder: string): Promise<void> {
   const log = await newestLog(folder).catch(() => undefined);
   if (log?.ended !== "undone" || !log.records?.length || log.taken) return;
-  for (const r of log.records) if (!log.left?.includes(r.path)) takeBack(r.record);
+  for (const r of log.records) if (!log.left?.includes(r.path)) takeBackOnce(r.record);
   await addRow(log.file, { row: "taken" }).catch(() => {});
 }
 

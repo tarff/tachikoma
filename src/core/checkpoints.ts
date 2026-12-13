@@ -60,6 +60,16 @@ export function takeBack(r: Recorded): string | null {
   return failed;
 }
 
+// A launch's take-back of `r` (writerCopy.ts, takeBackRecords): nothing when the list already holds its never row, as a
+// never row written again after a later change of the file would set the file's last-known state back to before the
+// merge; nothing either when the list cannot be read, which leaves the record not known, as Restore code asks about. Else
+// as takeBack. Answers the error, or null (answer 113).
+export function takeBackOnce(r: Recorded): string | null {
+  const { rows, unread } = rowsOf(path.join(r.folder, CHECKPOINTS));
+  if (unread !== undefined) return unread;
+  return rows.some((row) => row.t === "never" && row.id === r.id) ? null : takeBack(r);
+}
+
 // `failed`: the first change's copy could not be kept (the system's error, or why the workspace refused it);
 // `unwritten`: the row could not be written, which the session records elsewhere (Q12 (a), Q20 (a)).
 export interface Announced {

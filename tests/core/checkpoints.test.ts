@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
+import { Checkpoints, LIST, takeBackOnce } from "../../src/core/checkpoints.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { CHECKPOINTS, INCOMPLETE } from "../../src/core/sessions.js";
 import type { Prompt } from "../../src/core/transcript.js";
@@ -609,6 +609,25 @@ describe("the store of file copies", () => {
         { path: at("lead.txt"), put: { from: expect.any(String), sha256: sha("l0"), mode: expect.any(Number) }, last: { sha256: sha("l1") } },
       ]);
     }
+  });
+
+  // Release 12b plan, step 31 (answer 113): a launch's take-back of a merge's record writes its never row and deletes the
+  // copy it took, as never does; one already taken back is left, so a take-back repeated after a later change of the file
+  // changes nothing.
+  it("takes back a record once: its never row and copy the first time, nothing again", async () => {
+    const { folder, ws, at } = setup();
+    const store = new Checkpoints(ws, "A");
+    writeFileSync(at("a.txt"), "v0");
+    const a = await store.before(folder, 1, at("a.txt"));
+    const list = path.join(folder, CHECKPOINTS, LIST);
+    const rows = () => readFileSync(list, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { t: string; id: string });
+    expect(takeBackOnce({ folder, place: "A", ...a.change })).toBeNull();
+    expect(rows().map((r) => [r.t, r.id])).toEqual([["about", a.change.id], ["never", a.change.id]]);
+    expect(existsSync(path.join(folder, CHECKPOINTS, a.change.copy!))).toBe(false);
+    await write(store, folder, 1, at("a.txt"), "v1");
+    const before = readFileSync(list, "utf8");
+    expect(takeBackOnce({ folder, place: "A", ...a.change })).toBeNull();
+    expect(readFileSync(list, "utf8")).toBe(before);
   });
 
   it("gives the copy's bit for a file a merge changed at or after the prompt, whoever changed it last, and skips a merge's row whose bit is not true or false", async () => {

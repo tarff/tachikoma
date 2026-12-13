@@ -1889,6 +1889,35 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       expect(readFileSync(path.join(w.folder, "checkpoints", "list.jsonl"), "utf8")).toBe(rows);
     });
 
+    // Review of step 31 (answer 113): the live undo's "taken" row could not be written, and the session then recorded a
+    // later edit of the same file; a launch after the session has ended finishes the take-back, and a record already
+    // taken back is not taken back again, so the file's last-known state stays the later edit's.
+    it("leaves the later edit's state when the live undo's taken row failed and a launch repeats the take-back", async () => {
+      const lead = new FakeProvider("a", turns(edit("c1", "one", "ONE"), reply("edited"), edit("c2", "two", "TWO"), reply("edited again")));
+      const worker = new FakeProvider("w", turns(edit("w1", "five", "FIVE"), callTool("w2", "write_file", { path: "b.txt", content: "b\n" }), reply("done")));
+      const w = await merging({ worker, lead });
+      await w.session!.send("first");
+      const real = vi.mocked(writeMerge).getMockImplementation()!;
+      vi.mocked(writeMerge).mockImplementationOnce(async (copy, target, folder, plan, opts) => {
+        const got = await real(copy, target, folder, plan, {
+          ...opts,
+          step: (at, rel) => {
+            if (at === "read" && rel === "b.txt") throw new Error("the disk is full");
+          },
+        });
+        // The log named where it is not, so the "taken" row cannot be written.
+        return got.kind === "undone" ? { ...got, log: `${got.log}.gone` } : got;
+      });
+      await w.write().done;
+      await w.session!.send("second");
+      expect(file(w.project, "a.txt")).toBe("ONE\nTWO\nthree\nfour\nfive\n");
+      const record = path.join(w.copyOf(), "record.json");
+      writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")), pid: spawnSync(process.execPath, ["-e", ""]).pid }));
+      await recoverWriters({ data: w.data, run: async () => "missing" });
+      const two = await restoring(w, 2);
+      expect([two.got.kind, two.asked, file(w.project, "a.txt")]).toEqual(["done", [], "ONE\ntwo\nthree\nfour\nfive\n"]);
+    });
+
     // As the lead's own write is refused when no record of it can be kept anywhere (release 9's Q20 (a)).
     it("refuses a merge with nothing written when a file's record cannot be kept anywhere, taking back those already announced", async () => {
       const top = tempDir("tachi-merge-record-");
