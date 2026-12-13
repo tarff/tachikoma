@@ -64,8 +64,15 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       # external.test.ts is left out, as on the user's PC. TACHI_TEST_SEARCH_PYTHON (set above) runs the tests that need
-      # search's real Python; TACHI_TEST_SEARCH_REQUIRED makes them fail, not skip, if it names no Python.
-      - run: node node_modules/vitest/vitest.mjs run --exclude tests/tui/external.test.ts
+      # search's real Python; TACHI_TEST_SEARCH_REQUIRED makes them fail, not skip, if it names no Python. Release 12b's
+      # four writer test files are left out here too and run in the next step (each --exclude adds to the config's).
+      - run: node node_modules/vitest/vitest.mjs run --exclude tests/tui/external.test.ts --exclude tests/core/writers.test.ts --exclude tests/sandbox/mergeRecover.test.ts --exclude tests/sandbox/writerBox.test.ts --exclude tests/sandbox/writerCopy.test.ts
+        env:
+          TACHI_TEST_SEARCH_REQUIRED: "1"
+      # Release 12b's writer test files, one file at a time (answers.md, answer 125): in the full parallel run on the
+      # user's PC 32 of their tests failed on waits that ran out, and each file passed alone. Their limits are not
+      # changed; any new one is to be sized from this step's CI log.
+      - run: node node_modules/vitest/vitest.mjs run --no-file-parallelism tests/core/writers.test.ts tests/sandbox/mergeRecover.test.ts tests/sandbox/writerBox.test.ts tests/sandbox/writerCopy.test.ts
         env:
           TACHI_TEST_SEARCH_REQUIRED: "1"
 

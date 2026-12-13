@@ -24,8 +24,8 @@ and figures, which depend on your run.
 4. **Some new tests are slow-sensitive.** In the one local run of the rest of the suite, 32 tests in four new files
    (`tests/core/writers.test.ts`, `tests/sandbox/mergeRecover.test.ts`, `tests/sandbox/writerBox.test.ts`,
    `tests/sandbox/writerCopy.test.ts`) failed while many files ran at once, and all four files passed when each was
-   run alone. Most of those failures were waits of one second that ran out. The pull request's Windows job runs
-   everything at once too, so it may show the same.
+   run alone. Most of those failures were waits of one second that ran out. So the pull request's Windows job runs
+   these four files in a step of their own, one file at a time; watch that step's times in its log.
 
 ## Known limits a tester should know
 
@@ -50,6 +50,8 @@ These are in the README; the headings say where. A check that runs into one of t
 - **`tachi review`'s rarer cases:** while a copy-mode session still runs, a writer's kept copy applies straight to
   your project; a copy whose changes are all git-ignored asks `Merge these 0 changes into <folder>? [y/n]` (see
   "`tachi review`'s limits").
+- **In copy mode, a launch's recovery of a merge into the session's copy** does not take that copy's own lock, and
+  empty session folders in `writers/` are not removed ("Writing subagents' limits"). Section 10 runs into this one.
 - **After a crash during a merge,** Restore code may not know what some files last held, and asks about them first
   ("Rewinding's limits").
 - **An MCP server added, removed or changed by a live edit** does not reach a writer already started ("MCP servers'
@@ -356,8 +358,8 @@ nothing reaches your folder before the review.
    600000, then reply done. Do nothing else yourself.` (Seven idle containers that only sleep; `--max-tasks` is 8 by
    default, so it does not hold any back.)
 4. Once they have started, in the second window,
-   `(docker ps -q --filter label=tachikoma.subagent | Measure-Object).Count` prints `6`, and `/tasks` in the first window shows one writer `waiting for a container`. When the first ones end,
-   the lead is told of each `t1 changed no file, so there was nothing to merge.` (with its own id), and the waiting
+   `(docker ps -q --filter label=tachikoma.subagent | Measure-Object).Count` prints `6`, and `/tasks` in the first
+   window shows one writer `waiting for a container`. When the first ones end, the lead is told of each `t1 changed no file, so there was nothing to merge.` (with its own id), and the waiting
    one starts.
 5. `/tasks stop` if any is still running, then `/exit`.
 6. Optional, with the allowed sites: add `"allowedSites": ["example.com"]` again and repeat steps 2 to 5 with
