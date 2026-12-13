@@ -47,7 +47,7 @@ import { ENCODER, indexFolder, lockFolder, searchPaths } from "../src/search/pat
 import { SearchProcess } from "../src/search/process.js";
 import { SEARCH_WORDS } from "../src/search/words.js";
 import { OFFER_REQUEST } from "../src/skills/offer.js";
-import { removeTree, tempDir } from "./helpers.js";
+import { removeTree, tempDir, USERS } from "./helpers.js";
 import { type FakeOptions, fakeHelper, fakeServer, httpFake, readLog, signInFake } from "./mcp/fake.js";
 
 // The build every start runs (cleanup plan, step 14d): each run of this file builds Tachikoma, once before its first
@@ -119,12 +119,6 @@ function stopAtEnd(child: ChildProcess) {
     await exited;
   });
 }
-
-// What a start is not given of this test's own variables (the test-env fix before release 12b plan step 30): the user's
-// Tachikoma settings, their provider keys and the providers' other variables, which the providers' libraries read on
-// their own, and their AppData folders, which launch() names inside the pretend home instead. A case still gives any of
-// them on purpose. Git Bash is still found, by git.exe's folder on PATH and Program Files (src/exec/env.ts, gitBash).
-const USERS = /^(tachi_|anthropic_|openai_|openrouter_|moonshot_|appdata$|localappdata$)/i;
 
 function launch(args: (string | Record<string, string>)[]) {
   const env = args.find((a) => typeof a === "object") ?? {};

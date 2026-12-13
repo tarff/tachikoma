@@ -241,6 +241,13 @@ export function fileTempDir(prefix: string): string {
   return dir;
 }
 
+// What a tachi child started by a test (tests/cli.test.ts's launch(), tests/skills/packed.test.ts's run) is not given of
+// the test's own variables (the test-env fix before release 12b plan step 30): the user's Tachikoma settings, their
+// provider keys and the providers' other variables, which the providers' libraries read on their own, and their AppData
+// folders, which the tests name inside the pretend home instead. A case still gives any of them on purpose. Git Bash is
+// still found, by git.exe's folder on PATH and Program Files (src/exec/env.ts, gitBash).
+export const USERS = /^(tachi_|anthropic_|openai_|openrouter_|moonshot_|appdata$|localappdata$)/i;
+
 export const ZERO = String.fromCharCode(0);
 // The sandbox's test project (tests/sandbox): .gitignore files at two levels (one bringing back with "!"), CRLF and
 // non-ASCII text, a binary file and a repository's HEAD.

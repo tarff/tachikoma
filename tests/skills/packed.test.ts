@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
-import { fileTempDir, removeTree, tempDir } from "../helpers.js";
+import { fileTempDir, removeTree, tempDir, USERS } from "../helpers.js";
 
 // The packed program from a fresh project (release 10 plan, step 34): what an installed copy holds is what
 // package.json's "files" list ships, so a build alone does not show that it finds its skills. Once for the file:
@@ -104,9 +104,6 @@ const folders = (dir: string) =>
     .filter((e) => e.isDirectory())
     .map((e) => e.name);
 const blankEnds = (text: string) => text.replace(/^(\r?\n)+|(\r?\n)+$/g, "");
-// What the unpacked program is not given of this test's own variables, as tests/cli.test.ts's USERS: the user's
-// Tachikoma settings, provider variables and AppData folders (the test-env fix before release 12b plan step 30).
-const USERS = /^(tachi_|anthropic_|openai_|openrouter_|moonshot_|appdata$|localappdata$)/i;
 
 describe("the packed program", () => {
   it("ships LICENSE, the superpowers copy's LICENSE and manifest, and the tool map", () => {
