@@ -188,7 +188,7 @@ describe("skillFrom", () => {
   // Release 12b plan, step 30 (choice 8; answers.md, answer 107): `agent` is a restriction, so one of the wrong kind or
   // empty skips the skill, as a fork it would otherwise run as a writer.
   it("skips the whole skill, with one line, when agent is of the wrong kind or empty", () => {
-    for (const yaml of ["agent: [Explore]", "agent: 3", "agent:", "agent: null"])
+    for (const yaml of ["agent: [Explore]", "agent: 3", "agent:", "agent: null", 'agent: ""', 'agent: " "'])
       expect(skillFrom(text(`description: d\ncontext: fork\n${yaml}`), folder, "builtin"), yaml).toEqual({
         lines: [`Skipped the skill in ${folder}: its "agent" field is not text, ` +
           `and a skill is not loaded without its restrictions.`],

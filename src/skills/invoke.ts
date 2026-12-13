@@ -84,8 +84,8 @@ async function expanded(i: Invoking): Promise<Expanded> {
 // from it for its whole run. The subagent writes, in its own copy, when `agent` is left out or is general-purpose and a
 // writer can be started, else it reads (release 12b plan, step 30; choice 8); its commands have run by then, on the
 // lead's side and through the lead's gate, before its copy is made (choice 18). In the background unless the skill
-// says otherwise or the caller
-// must wait; a subagent waited for stops with the caller's turn, and its answer is given as delegate gives one.
+// says otherwise or the caller must wait; a subagent waited for stops with the caller's turn, and its answer is given
+// as delegate gives one.
 async function forked(i: Invoking): Promise<Invoked> {
   const { tasks, wait } = i.fork!;
   const choosing = i.models && { lead: tasks.worker, make: i.models.make, unpriced: i.models.unpriced };

@@ -77,7 +77,8 @@ const FIELDS: [string, keyof Fields, string, (v: unknown) => unknown][] = [
   ["disallowed-tools", "disallowedTools", WORDS, (v) => words(v, byTools)],
   ["shell", "shell", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["context", "context", TEXT, (v) => (typeof v === "string" ? v : undefined)],
-  ["agent", "agent", TEXT, (v) => (typeof v === "string" ? v : undefined)],
+  // An empty or blank `agent` is of the wrong kind, as a restriction is never empty (answers.md, answer 108).
+  ["agent", "agent", TEXT, (v) => (typeof v === "string" && v.trim() !== "" ? v : undefined)],
   ["model", "model", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["effort", "effort", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["paths", "paths", WORDS, (v) => words(v, byCommas)],
