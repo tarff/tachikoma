@@ -21,7 +21,8 @@ edit files. With the sandbox on it can run commands too, in its own container. W
 off it has no shell, so it cannot run tests or builds; run them yourself after its changes merge.
 When it finishes, its changes are merged back into the folder you work in, after the user's yes
 where the permission mode asks for one, and the result says which files merged and which were
-left out and why.
+left out and why. Under `-p` nobody can say yes, so in the ask mode nothing merges; the result
+says so.
 
 - Files git ignores, links, and files changed to another kind are never merged, so a writer's
   build output or installed packages that git ignores do not come back.
@@ -39,7 +40,8 @@ Delegate when:
 - several questions are independent of each other: make several `delegate` calls in one reply,
   and they run at the same time;
 - several pieces of work are separate and do not touch the same files: give each to a subagent
-  with `write: true`, in one reply, and they run at the same time;
+  with `write: true`, in one reply, and they run at the same time, up to the `--max-tasks` limit;
+  with the sandbox on, a writer may wait for room for its container;
 - you have other work to do meanwhile: with `background: true` the call returns at once and the
   answer comes in a later message. With `-p` it runs in the foreground, and the result says so.
 
