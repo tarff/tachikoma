@@ -4084,6 +4084,34 @@ describe("tachi review", { timeout: 15_000 }, () => {
     expect(existsSync(path.join(w.folder, "manifest.json"))).toBe(true);
   });
 
+  // Release 12b plan, step 32 (answer 116, finding 3): a writer's kept copy opens on the read-only changes screen, drawn
+  // through cli.tsx's `open` and draw.tsx's drawReview, whose head names only the keys that work there; `a` (apply on copy
+  // mode's screen) applies nothing; q leaves it, and the merge question is asked after, on the normal screen.
+  it("draws a writer's kept copy read-only, applying nothing, then asks the merge question", { timeout: 60_000 }, async () => {
+    const top = realpathSync.native(tempDir("tachi-cli-review-"));
+    const data = path.join(top, "data");
+    const root = path.join(top, "project");
+    const folder = path.join(data, "writers", "s1", "t2");
+    for (const sub of ["base", "work"]) mkdirSync(path.join(folder, sub), { recursive: true });
+    mkdirSync(root);
+    const manifest = { session: "s1", pid: 0, root, at: "2026-11-05T03:04:00.000Z", entries: {}, leftOut: [] };
+    writeFileSync(path.join(folder, "manifest.json"), JSON.stringify(manifest));
+    writeFileSync(path.join(folder, "record.json"), JSON.stringify({ id: "t2", description: "fix it", pid: 0, to: root }));
+    writeFileSync(path.join(folder, "work", "new.txt"), "made-up text\n");
+    const s = screenLater(["review", "s1/t2", { TACHI_DATA_DIR: data }], ["tests/standin/register.mjs"]);
+    await vi.waitFor(() => expect(stripVTControlCharacters(s.stdout())).toContain("Review the copy's changes: 1 file. Enter diff · q Esc back"), { timeout: 15_000 });
+    expect(stripVTControlCharacters(s.stdout())).not.toContain("keep/skip");
+    s.write("a");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    s.write("q");
+    await vi.waitFor(() => expect(s.stdout()).toContain(`Merge this 1 change into ${root}? [y/n]`), { timeout: 15_000 });
+    s.write("n");
+    expect(await s.closed()).toBe(0);
+    expect(s.stdout()).toContain("The copy is kept; tachi review s1/t2 opens it again.\n");
+    expect(existsSync(path.join(root, "new.txt"))).toBe(false);
+    expect(existsSync(path.join(folder, "manifest.json"))).toBe(true);
+  });
+
   it("names a copy that is not waiting", () => {
     const w = dataWithCopy();
     const r = tachi("review", "s2", { TACHI_DATA_DIR: w.data });

@@ -297,16 +297,20 @@ describe("where a nested or copy-mode writer's copy applies", () => {
     expect(read(w.at("b.txt"))).toBe("t3's b\n");
   });
 
+  // The parent's merge done and the crash before its copy was removed: in the session (the parent's copy held), or in a
+  // review of the parent (its copy kept, its newest log ended done; answer 116, finding 1).
   it("applies it to its parent's destination after a crash between the parent's done row and its removal", async () => {
-    const w = world();
-    const t1 = await writer(w, w.root, "t1", { keep: false, change: { "a.txt": "t1's a\n" } });
-    await writer(w, t1.work, "t3", { parent: "t1", change: { "b.txt": "t3's b\n" } });
-    const log = await startLog(t1.folder, 1, { target: w.root, backups: path.join(w.dir, "backups") });
-    await addRow(log, { row: "done" });
-    const r = io(w, { answers: [true] });
-    expect(await reviewCommand(["s1/t3"], r.io)).toBe(0);
-    expect(r.out[0]).toBe(parentGone("t3", "t1", w.root));
-    expect([read(w.at("b.txt")), read(path.join(t1.work, "b.txt"))]).toEqual(["t3's b\n", "made-up b\n"]);
+    for (const kept of [true, false]) {
+      const w = world();
+      const t1 = await writer(w, w.root, "t1", { keep: kept, change: { "a.txt": "t1's a\n" } });
+      await writer(w, t1.work, "t3", { parent: "t1", change: { "b.txt": "t3's b\n" } });
+      const log = await startLog(t1.folder, 1, { target: w.root, backups: path.join(w.dir, "backups") });
+      await addRow(log, { row: "done" });
+      const r = io(w, { answers: [true] });
+      expect(await reviewCommand(["s1/t3"], r.io)).toBe(0);
+      expect(r.out[0]).toBe(parentGone("t3", "t1", w.root));
+      expect([read(w.at("b.txt")), read(path.join(t1.work, "b.txt"))]).toEqual(["t3's b\n", "made-up b\n"]);
+    }
   });
 
   it("applies a copy-mode writer's copy into the session's copy while that is kept, and to the real project after it is gone", async () => {
@@ -370,6 +374,28 @@ describe("discarding a parent's kept copy that has kept nested work (W86)", () =
     expect(yes.asked).toEqual([question]);
     expect(yes.out.at(-1)).toBe(DISCARDED);
     expect([t1, t3, t4].map((t) => existsSync(t.folder))).toEqual([false, false, false]);
+  });
+});
+
+// Answer 116, finding 5: each kept child's merge a crash cut short is undone before W86's yes removes its log with it.
+describe("discarding a parent whose kept child's merge was cut short", () => {
+  it("undoes the child's merge into the project, saying W79, before the question and the removal", async () => {
+    const w = world();
+    const t1 = await writer(w, w.root, "t1");
+    const t3 = await writer(w, t1.work, "t3", { parent: "t1", change: { "a.txt": "t3's a\n", "b.txt": "t3's b\n" } });
+    await removeWriter(t1.folder);
+    await cut(w, t3); // into its parent's destination, the project, while the parent's copy was gone
+    expect(read(w.at("a.txt"))).toBe("t3's a\n");
+    // The parent's copy back, kept, as it was before (a stand-in for a parent kept again, made by hand).
+    const again = await writer(w, w.root, "t1");
+    expect(again.folder).toBe(t1.folder);
+    let seen = "";
+    const r = io(w, { answers: [async () => ((seen = read(w.at("a.txt"))), true)] });
+    expect(await reviewCommand(["s1/t1", "--discard"], r.io)).toBe(0);
+    expect(r.out[0]).toBe(mergeUndone("t3", w.root));
+    expect(r.asked).toEqual([discardNested("t1", [{ id: "t3", description: "the t3" }])]);
+    expect(seen).toBe("made-up a\n");
+    expect([existsSync(t1.folder), existsSync(t3.folder), read(w.at("a.txt"))]).toEqual([false, false, "made-up a\n"]);
   });
 });
 
@@ -457,31 +483,46 @@ describe("the check after the yes", () => {
   });
 });
 
-describe("two commands on one family at once", { timeout: 15_000 }, () => {
-  it("lets one of an apply and a discard of the same copy happen, the other saying the unknown line, whichever is first", async () => {
+// Release 12b plan, step 32 (answer 116, finding 2): the other command is a real second process (review-child.ts, run with
+// tsx as tests/memory/oslock.test.ts runs its child), running the same reviewCommand on the same data folder. What keeps
+// the two apart is then the lock files alone, never this process's queue for withLock. While the second process holds a
+// lock at its question, the lock file names its pid and this process waits there, before any question of its own.
+const CHILD = path.resolve("tests/sandbox/review-child.ts");
+function secondProcess(w: World, args: string[]) {
+  const child = spawn(process.execPath, ["--import", "tsx", CHILD, w.data, ...args], { stdio: ["pipe", "pipe", "inherit"] });
+  onTestFinished(() => void child.kill());
+  const said: { kind: string; text: string }[] = [];
+  let rest = "";
+  child.stdout.setEncoding("utf8").on("data", (d: string) => {
+    const lines = (rest + d).split("\n");
+    rest = lines.pop()!;
+    for (const line of lines) if (line.trim()) said.push(JSON.parse(line) as { kind: string; text: string });
+  });
+  const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+  const lines = (kind: string) => said.filter((s) => s.kind === kind).map((s) => s.text);
+  return { pid: child.pid!, said, lines, exited, answer: (yes: boolean) => void child.stdin.write(yes ? "y\n" : "n\n") };
+}
+const pidIn = (lock: string) => (existsSync(lock) ? read(lock) : "");
+
+describe("two commands on one family at once", { timeout: 60_000 }, () => {
+  it("lets one of an apply and a discard of the same copy in two processes happen, the other saying the unknown line, whichever is first", async () => {
     for (const first of ["apply", "discard"] as const) {
       const w = world();
       const t2 = await writer(w, w.root, "t2", { change: { "a.txt": "t2's a\n" } });
-      // The first's question held open until the second is started, so the first holds the copy's lock meanwhile.
-      let answer!: (yes: boolean) => void;
-      const given = new Promise<boolean>((resolve) => (answer = resolve));
-      const a = io(w, { answers: [first === "apply" ? () => given : true] });
-      const d = io(w, { answers: [first === "discard" ? () => given : true] });
-      const run = (which: "apply" | "discard") => (which === "apply" ? reviewCommand(["s1/t2"], a.io) : reviewCommand(["s1/t2", "--discard"], d.io));
-      const one = run(first);
-      await until(() => (first === "apply" ? a : d).asked.length === 1);
-      const other = run(first === "apply" ? "discard" : "apply");
-      await tick();
-      answer(true);
-      await Promise.all([one, other]);
+      const other = secondProcess(w, first === "apply" ? ["s1/t2"] : ["s1/t2", "--discard"]);
+      await until(() => other.lines("ask").length === 1);
+      const r = io(w, { answers: [true] });
+      const here = reviewCommand(first === "apply" ? ["s1/t2", "--discard"] : ["s1/t2"], r.io);
+      await until(() => r.out.includes(WAITING));
+      expect(pidIn(`${t2.folder}.lock`)).toBe(String(other.pid));
+      expect([r.asked, r.opened]).toEqual([[], []]);
+      other.answer(true);
+      expect(await other.exited).toBe(0);
+      expect(await here).toBe(1);
+      expect(r.err).toEqual([UNKNOWN("s1/t2")]);
+      expect([r.asked, r.opened]).toEqual([[], []]);
       expect(existsSync(t2.folder)).toBe(false);
-      if (first === "apply") {
-        expect(read(w.at("a.txt"))).toBe("t2's a\n");
-        expect([d.err, d.asked]).toEqual([[UNKNOWN("s1/t2")], []]);
-      } else {
-        expect(read(w.at("a.txt"))).toBe("made-up a\n");
-        expect([a.err, a.opened]).toEqual([[UNKNOWN("s1/t2")], []]);
-      }
+      expect(read(w.at("a.txt"))).toBe(first === "apply" ? "t2's a\n" : "made-up a\n");
     }
   });
 
@@ -500,94 +541,93 @@ describe("two commands on one family at once", { timeout: 15_000 }, () => {
     expect(read(w.at("a.txt"))).toBe("made-up a\n");
   });
 
-  // Each side's question is held open until the test answers it, so the side started first holds the family's locks
-  // while the other is started. Both commands end in every case, and the child is never half applied.
+  // A parent t1 and its kept child t3. The side in the second process is started first and holds the family's locks at
+  // its question while this process's side is started. Both commands end in every case, and the child is never half
+  // applied.
   const family = async () => {
     const w = world();
     const t1 = await writer(w, w.root, "t1", { change: { "a.txt": "t1's a\n" } });
     const t3 = await writer(w, t1.work, "t3", { parent: "t1", change: { "a.txt": "t1's a, and t3's\n", "b.txt": "t3's b\n" } });
-    const held = () => {
-      let answer!: (yes: boolean) => void;
-      const given = new Promise<boolean>((resolve) => (answer = resolve));
-      return { answer, given };
-    };
-    return { w, t1, t3, held };
+    return { w, t1, t3 };
   };
 
   it("with the child's apply first: the child applies whole to the parent's copy, then the parent's discard goes on without it", async () => {
-    const { w, t1, t3, held } = await family();
-    const q = held();
-    const child = io(w, { answers: [() => q.given] });
+    const { w, t1, t3 } = await family();
+    const child = secondProcess(w, ["s1/t3"]);
+    await until(() => child.lines("ask").length === 1);
     const parent = io(w, { answers: [true] });
-    const c = reviewCommand(["s1/t3"], child.io);
-    await until(() => child.asked.length === 1);
     const p = reviewCommand(["s1/t1", "--discard"], parent.io);
-    await tick();
+    await until(() => parent.out.includes(WAITING));
+    expect([pidIn(`${t1.folder}.lock`), pidIn(`${t3.folder}.lock`)]).toEqual([String(child.pid), String(child.pid)]);
     expect(parent.asked).toEqual([]);
-    q.answer(true);
-    expect(await Promise.all([c, p])).toEqual([0, 0]);
-    expect(child.out[0]).toBe(mergedInto(2, t1.work));
+    child.answer(true);
+    expect(await child.exited).toBe(0);
+    expect(await p).toBe(0);
+    expect(child.lines("out")[0]).toBe(mergedInto(2, t1.work));
     expect(parent.asked).toEqual([ASKED]);
     expect([existsSync(t1.folder), existsSync(t3.folder)]).toEqual([false, false]);
   });
 
   it("with the parent's discard first and a yes: both are removed, and the child's command says the unknown line", async () => {
-    const { w, t1, t3, held } = await family();
-    const q = held();
-    const parent = io(w, { answers: [() => q.given] });
+    const { w, t1, t3 } = await family();
+    const parent = secondProcess(w, ["s1/t1", "--discard"]);
+    await until(() => parent.lines("ask").length === 1);
     const child = io(w, { answers: [true] });
-    const p = reviewCommand(["s1/t1", "--discard"], parent.io);
-    await until(() => parent.asked.length === 1);
     const c = reviewCommand(["s1/t3"], child.io);
     await tick();
-    expect(child.opened).toEqual([]);
-    q.answer(true);
-    expect(await Promise.all([p, c])).toEqual([0, 1]);
+    await tick();
+    expect(pidIn(`${t1.folder}.lock`)).toBe(String(parent.pid));
+    expect([child.opened, child.asked]).toEqual([[], []]);
+    parent.answer(true);
+    expect(await parent.exited).toBe(0);
+    expect(await c).toBe(1);
     expect(child.err).toEqual([UNKNOWN("s1/t3")]);
     expect([existsSync(t1.folder), existsSync(t3.folder)]).toEqual([false, false]);
     expect(read(w.at("b.txt"))).toBe("made-up b\n");
   });
 
   it("with the parent's discard first and a no: nothing is discarded, then the child's apply goes ahead whole", async () => {
-    const { w, t1, t3, held } = await family();
-    const q = held();
-    const parent = io(w, { answers: [() => q.given] });
+    const { w, t1, t3 } = await family();
+    const parent = secondProcess(w, ["s1/t1", "--discard"]);
+    await until(() => parent.lines("ask").length === 1);
     const child = io(w, { answers: [true] });
-    const p = reviewCommand(["s1/t1", "--discard"], parent.io);
-    await until(() => parent.asked.length === 1);
     const c = reviewCommand(["s1/t3"], child.io);
     await tick();
-    expect(child.opened).toEqual([]);
-    q.answer(false);
-    expect(await Promise.all([p, c])).toEqual([0, 0]);
-    expect(parent.out).toEqual([NOTHING_DISCARDED]);
+    await tick();
+    expect(pidIn(`${t1.folder}.lock`)).toBe(String(parent.pid));
+    expect([child.opened, child.asked]).toEqual([[], []]);
+    parent.answer(false);
+    expect(await parent.exited).toBe(0);
+    expect(await c).toBe(0);
+    expect(parent.lines("out")).toEqual([NOTHING_DISCARDED]);
     expect([read(path.join(t1.work, "a.txt")), read(path.join(t1.work, "b.txt"))]).toEqual(["t1's a, and t3's\n", "t3's b\n"]);
     expect([existsSync(t1.folder), existsSync(t3.folder)]).toEqual([true, false]);
   });
 });
 
-describe("a merge of the copy that a crash cut short", () => {
-  // A review's merge of t2's copy into the project, cut for good once a.txt is written, as a crash cuts it.
-  async function cut(w: World, t2: { folder: string }) {
-    const [kept] = await keptCopies("s1", w.data);
-    const copy = { folder: t2.folder, manifest: kept!.manifest };
-    const plan = await checkMerge(copy, { host: w.root }, { protectedOf: () => undefined });
-    let reach!: () => void;
-    const reached = new Promise<void>((resolve) => (reach = resolve));
-    const step = (s: StagedStep, p: string) => {
-      if (s !== "read" || p !== "b.txt") return;
-      reach();
-      return new Promise<void>(() => {});
-    };
-    void writeMerge(copy, { host: w.root }, w.root, plan, { backups: backupsPlace({ kind: "project", project: w.root }, "s1", "t2"), step });
-    await reached;
-    expect(read(w.at("a.txt"))).toBe("t2's a\n");
-  }
+// A review's merge of a kept copy into the project, cut for good once its a.txt is written, as a crash cuts it.
+async function cut(w: World, t: { folder: string }) {
+  const kept = (await keptCopies("s1", w.data)).find((k) => k.folder === t.folder);
+  const copy = { folder: t.folder, manifest: kept!.manifest };
+  const plan = await checkMerge(copy, { host: w.root }, { protectedOf: () => undefined });
+  let reach!: () => void;
+  const reached = new Promise<void>((resolve) => (reach = resolve));
+  const step = (s: StagedStep, p: string) => {
+    if (s !== "read" || p !== "b.txt") return;
+    reach();
+    return new Promise<void>(() => {});
+  };
+  const id = path.basename(t.folder);
+  void writeMerge(copy, { host: w.root }, w.root, plan, { backups: backupsPlace({ kind: "project", project: w.root }, "s1", id), step });
+  await reached;
+}
 
+describe("a merge of the copy that a crash cut short", () => {
   it("is undone before the screen opens, saying W79", async () => {
     const w = world();
     const t2 = await writer(w, w.root, "t2", { change: { "a.txt": "t2's a\n", "b.txt": "t2's b\n" } });
     await cut(w, t2);
+    expect(read(w.at("a.txt"))).toBe("t2's a\n");
     const seen: string[] = [];
     const r = io(w, { answers: [false], onOpen: () => void seen.push(read(w.at("a.txt"))) });
     expect(await reviewCommand(["s1/t2"], r.io)).toBe(0);

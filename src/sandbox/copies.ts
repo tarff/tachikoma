@@ -39,6 +39,7 @@ import { docker, type DockerRun } from "./docker.js";
 import { alive, boxOver, SUBAGENT_LABEL } from "./executor.js";
 import { type BackupsFor, backupsPlace, checkMerge, recoverMerge, writeMerge, type Written } from "./merge.js";
 import { inMergeLock } from "./mergeLock.js";
+import { newestLog } from "./mergeLog.js";
 import { copyLock, fileCount, MANIFEST, type Manifest, removeCopy } from "./snapshot.js";
 import { type KeptCopy, keptCopies, removeWriter, sessionWork, takeBackRecords, writerLock } from "./writerCopy.js";
 
@@ -354,8 +355,9 @@ const listedCount = async (w: { manifest: Manifest; folder: string }) =>
 // Where a writer's copy applies now (part 3; answer 115): the folder it was taken from; a nested one's parent's copy while
 // that is kept (its manifest under its final name), else the parent's destination; a destination that is copy mode's
 // session copy, that copy while it is kept, else the real project its record names. A copy kept or held is not gone: one
-// still under its holding name counts as not kept (answer 115, question 3). `gone`: W82, when that is not the folder it
-// was taken from. None for a copy-mode copy whose record names no project (one recorded before step 32) once the session's
+// still under its holding name counts as not kept (answer 115, question 3), and so does one whose newest merge log ended
+// done, whose merge finished before a crash cut its removal short (answer 116, finding 1): its changes are already where
+// it merged, and the copy is on its way out. `gone`: W82, when that is not the folder it was taken from. None for a copy-mode copy whose record names no project (one recorded before step 32) once the session's
 // copy is not kept.
 type Applies = { folder: string; backups: BackupsFor; gone?: string };
 async function appliesTo(w: WriterKept, data: string): Promise<Applies | undefined> {
@@ -363,17 +365,24 @@ async function appliesTo(w: WriterKept, data: string): Promise<Applies | undefin
   const sessionCopy = path.join(data, "copies", w.session);
   const destination = async (folder: string): Promise<Applies | undefined> => {
     if (!isSessionWork(folder, w.session, data)) return { folder, backups: { kind: "project", project: folder } };
-    if (await there(path.join(sessionCopy, MANIFEST))) return { folder, backups: { kind: "session", data } };
+    if (await keptNow(sessionCopy)) return { folder, backups: { kind: "session", data } };
     return project === undefined ? undefined : { folder: project, backups: { kind: "project", project } };
   };
   if (parent !== undefined) {
     const copy = path.join(path.dirname(w.folder), parent);
-    if (await there(path.join(copy, MANIFEST))) return { folder: path.join(copy, "work"), backups: { kind: "writer", data, parent } };
+    if (await keptNow(copy)) return { folder: path.join(copy, "work"), backups: { kind: "writer", data, parent } };
     const at = w.parent?.to === undefined ? undefined : await destination(w.parent.to);
     return at && { ...at, gone: parentGone(id, parent, at.folder) };
   }
   const at = await destination(to);
   return at && (at.folder === to ? at : { ...at, gone: sessionCopyGone(id, at.folder) });
+}
+
+// Whether a copy is kept and still to be merged: its manifest under its final name, and its newest merge log, if it has
+// one, not ended done. A log that cannot be read leaves it kept, so the changes go where they stay to be reviewed.
+async function keptNow(folder: string): Promise<boolean> {
+  if (!(await there(path.join(folder, MANIFEST)))) return false;
+  return (await newestLog(folder).catch(() => undefined))?.ended !== "done";
 }
 
 // Whether `folder` is copy mode's session copy's work/ of `session`, as a writer's record names it (by its real path).
@@ -441,7 +450,8 @@ async function inFamily<T>(name: string, data: string, waiting: () => void, fn: 
 // Opens or discards a writer's kept copy (part 1 to 6), under its family's locks. An open: where it applies is worked out
 // afresh; a box over that folder, or one that cannot be told, refuses it before anything is shown (part 4); its newest
 // log's recovery (part 5); then the read-only screen, W83 and, on a yes, the merge (openWriter). A discard: its newest
-// log's recovery too (answer 115, question 4), then the question and the removal (discardWriter).
+// log's recovery too (answer 115, question 4), and each kept child's (answer 116, finding 5), then the question and the
+// removal (discardWriter).
 async function reviewWriter(name: string, discard: boolean, data: string, io: ReviewIo): Promise<number> {
   const run = io.run ?? docker;
   const got = await inFamily(name, data, () => io.out(WAITING), async (w, family) => {
@@ -457,6 +467,11 @@ async function reviewWriter(name: string, discard: boolean, data: string, io: Re
     }
     const recovered = await recover(w, data, run, io, discard);
     if (recovered !== undefined) return recovered;
+    // Each kept child's too, before W86's yes removes its log with it (answer 116, finding 5).
+    for (const child of discard ? family.children : []) {
+      const got = await recover(child, data, run, io, true);
+      if (got !== undefined) return got;
+    }
     return discard ? discardWriter(w, family, io) : openWriter(w, at!, data, run, io);
   });
   if (got === GONE) {
