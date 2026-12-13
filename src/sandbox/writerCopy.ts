@@ -9,11 +9,19 @@
 import { realpathSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, readlink, rename, rmdir, statfs } from "node:fs/promises";
 import path from "node:path";
+import { withLock } from "../auth/lock.js";
 import { privateDir, writePrivate } from "../auth/private.js";
+import { takeBack } from "../core/checkpoints.js";
 import { dataDir } from "../core/datadir.js";
 import { errorText } from "../core/types.js";
-import { copyWhy, diskWhy } from "../core/writerText.js";
+import { changedSince, copyWhy, diskWhy, mergeNotUndone, mergeUndone } from "../core/writerText.js";
 import type { Workspace } from "../exec/workspace.js";
+import { changes } from "./changes.js";
+import { docker, type DockerRun } from "./docker.js";
+import { alive, boxOver, sweepBoxes } from "./executor.js";
+import { recoverMerge } from "./merge.js";
+import { newestLog } from "./mergeLog.js";
+import { inMergeLock } from "./mergeLock.js";
 import { ignoresCase } from "./mounts.js";
 import {
   boxEntries,
@@ -195,6 +203,139 @@ export async function heldCopies(session: string, data = dataDir()): Promise<{ f
 
 // Removes a writer's folder whole, as copy mode's copy is removed: the manifest first, no link followed.
 export const removeWriter = removeCopy;
+
+// Release 12b plan, step 31 (choice 10; design, "Leftovers" and "After a crash"): what a launch does, before its sandbox
+// is set up and before anything else writes to the project, with the writer copies of every session that has ended (A23:
+// the process its record names is gone, whether or not it had a sandbox). If there are any, the sweep that clears boxes
+// removes the leftover boxes and networks first, writers' among them. Then, under each copy's own lock, its parent's
+// taken first (A24), parents before children: a newest log that is neither done nor undone is recovered (recoverMerge,
+// which holds its target's lock and asks whether a box runs over the target); then its children's copies; then, its log
+// not left for later, a copy still under its holding name is settled (settle). Gives back what to say: W79 (with the files
+// changed since, in the same line), W80, or the reader's own words for a newest log it cannot read. `say` is told W78
+// while another process holds a lock waited for. A copy a step cannot get through is left as it is, for a later launch.
+export async function recoverWriters(o: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal } = {}): Promise<string[]> {
+  const data = o.data ?? dataDir();
+  const run = o.run ?? docker;
+  const dead = (await everyCopy(data)).filter((c) => !alive(c.record.pid));
+  if (!dead.length) return [];
+  await sweepBoxes(run);
+  const said: string[] = [];
+  const lock = { data, ...(o.say && { say: o.say }), ...(o.signal && { signal: o.signal }) };
+  const recover = async (c: Recorded) => {
+    const got = await recoverMerge(c.folder, { ...lock, run });
+    const { id } = c.record;
+    if (got.kind === "undone") {
+      said.push(got.changed.length ? `${mergeUndone(id, got.target)} ${changedSince(got.changed)}` : mergeUndone(id, got.target));
+      await takeBackRecords(c.folder, got.changed);
+    }
+    else if (got.kind === "notUndone") said.push(mergeNotUndone(id, got.target, got.notPut));
+    else if (got.kind === "unread") said.push(got.error);
+    return got.kind === "later" ? undefined : { done: got.kind === "done" };
+  };
+  await inTrees(dead, recover, (c, done) => settle(c.folder, { ...lock, done, run, boxes: true }));
+  return said;
+}
+
+// Release 12b plan, step 31: at a session's end, once every writer this process started has ended (Tasks, finishing), its
+// copies still under their holding name (a keep or removal that failed, a box not confirmed gone) are settled as a launch
+// settles an ended session's (settle), each newest log telling whether its merge was done. `boxes`: the sandbox is on, so
+// each copy's work/ may be read only once Docker says no box runs over it; with it off there never was one. Gives back how
+// many of this process's copies are kept, for W88. Another process's copies are left, for a later launch.
+export async function endWriters(o: { data?: string; run?: DockerRun; boxes: boolean }): Promise<number> {
+  const data = o.data ?? dataDir();
+  const run = o.run ?? docker;
+  const mine = (await everyCopy(data)).filter((c) => c.record.pid === process.pid);
+  const done = async (c: Recorded) => ({ done: (await newestLog(c.folder).catch(() => undefined))?.ended === "done" });
+  await inTrees(mine, done, (c, merged) => settle(c.folder, { data, run, boxes: o.boxes, done: merged }));
+  let kept = 0;
+  for (const c of mine) if (await there(path.join(c.folder, MANIFEST))) kept++;
+  return kept;
+}
+
+type Recorded = { folder: string; record: WriterRecord };
+
+// The records for Restore code of a merge just undone (answers 110 and 111), as its log's first row names them, each
+// taken back (a never row) unless the undo had to leave its file alone (`changed`), as the live undo takes them back
+// (writer.ts, recorded): a file put back as it was, or never begun. A log written before its first row named them names
+// none, and nothing is taken back; the undo stands. A row that cannot be written leaves its record not known, which
+// Restore code asks about.
+async function takeBackRecords(folder: string, changed: string[]): Promise<void> {
+  const log = await newestLog(folder).catch(() => undefined);
+  for (const r of log?.records ?? []) if (!changed.includes(r.path)) takeBack(r.record);
+}
+
+// Each copy's tree in turn: `first` under the copy's own lock, its parent's taken first (A24), then its children's trees,
+// brothers and sisters by their ids, then, unless `first` gave back nothing, `then` under the same locks. So a child's
+// copy is settled before its parent's, whose record is still there as the child is kept (keep). A step that fails leaves
+// the copy as it is. A copy whose parent is not among `copies` is a tree's top.
+async function inTrees(
+  copies: Recorded[],
+  first: (c: Recorded) => Promise<{ done: boolean } | undefined>,
+  then: (c: Recorded, done: boolean) => Promise<void>,
+): Promise<void> {
+  const byId = (a: Recorded, b: Recorded) => a.record.id.localeCompare(b.record.id, undefined, { numeric: true });
+  const session = (c: Recorded) => path.dirname(c.folder);
+  const parentOf = (c: Recorded) => copies.find((p) => session(p) === session(c) && p.record.id === c.record.parent);
+  const tree = async (c: Recorded, parent?: string): Promise<void> => {
+    const locked = <T>(fn: () => Promise<T>) => {
+      const own = () => withLock(writerLock(c.folder), fn);
+      return parent === undefined ? own() : withLock(writerLock(parent), own);
+    };
+    const got = await locked(() => first(c)).catch(() => undefined);
+    for (const child of copies.filter((k) => k !== c && parentOf(k) === c).sort(byId)) await tree(child, c.folder);
+    if (got) await locked(() => then(c, got.done)).catch(() => {});
+  };
+  const tops = copies.filter((c) => c.record.parent === undefined || parentOf(c) === undefined);
+  for (const c of tops.sort((a, b) => session(a).localeCompare(session(b)) || byId(a, b))) await tree(c);
+}
+
+// A writer's copy still under its holding name, its writer and its merge over, settled under its lock, which the caller
+// holds (release 12b plan, step 31): removed when its merge was done (`done`) or it holds no changes, else kept and given
+// its final name (keep). Its work/ is read only once no box can run over it: with `boxes`, step 17's question is asked of
+// Docker for it (boxOver), inside its merge lock, and any answer but "none" leaves it unread under its holding name, for a
+// later launch. A copy whose manifest is not there under its holding name (one cut short as it was taken, or half
+// removed) holds nothing a writer did, and is removed; one whose manifest cannot be read is kept, as a copy whose changes
+// cannot be read is (writer.ts). One already kept, or gone, is left. A keep or removal that fails leaves it held.
+async function settle(
+  folder: string,
+  o: { done: boolean; boxes: boolean; run: DockerRun; data: string; say?: (line: string) => void; signal?: AbortSignal },
+): Promise<void> {
+  if (!(await there(folder)) || (await there(path.join(folder, MANIFEST)))) return;
+  const work = path.join(folder, "work");
+  const lock = { data: o.data, ...(o.say && { say: o.say }), ...(o.signal && { signal: o.signal }) };
+  await inMergeLock(
+    work,
+    async () => {
+      if (o.boxes && (await boxOver(work, o.run)) !== "none") return;
+      const manifest = o.done
+        ? null
+        : await readJson<Manifest>(path.join(folder, PENDING)).catch((err: NodeJS.ErrnoException) => (err.code === "ENOENT" ? null : undefined));
+      const holds = manifest === undefined || (manifest !== null && (await changes(manifest, work).then((c) => c.changes.length > 0, () => true)));
+      await (holds ? keep(folder) : removeWriter(folder));
+    },
+    lock,
+  );
+}
+
+const there = (p: string) => lstat(p).then(() => true, () => false);
+
+// Every writer folder of every session under writers/ whose record reads and names a process; one whose does not is left
+// alone, as whether its session has ended cannot be told.
+async function everyCopy(data: string): Promise<Recorded[]> {
+  const sessions = await readdir(path.join(data, "writers"), { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return [];
+    throw err;
+  });
+  const found: Recorded[] = [];
+  for (const s of sessions) {
+    if (!s.isDirectory()) continue;
+    for (const folder of await foldersOf(s.name, data)) {
+      const record = await readJson<WriterRecord>(path.join(folder, RECORD)).catch(() => undefined);
+      if (typeof record?.id === "string" && Number.isInteger(record.pid) && record.pid > 0) found.push({ folder, record });
+    }
+  }
+  return found;
+}
 
 async function foldersOf(session: string, data: string): Promise<string[]> {
   const dir = writers(session, data);

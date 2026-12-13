@@ -15,6 +15,7 @@ import { changes } from "../sandbox/changes.js";
 import { isBinary } from "../sandbox/diff.js";
 import { type BackupsFor, backupsPlace, checkMerge, type MergePlan, type Planned, type Target, writeMerge, type Written } from "../sandbox/merge.js";
 import { inMergeLock } from "../sandbox/mergeLock.js";
+import type { LogRecord } from "../sandbox/mergeLog.js";
 import type { Manifest } from "../sandbox/snapshot.js";
 import { keep, removeWriter, writerCopy, writerLock, type WriterRecord } from "../sandbox/writerCopy.js";
 import type { Place } from "../tools/files.js";
@@ -272,7 +273,7 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
           const told = await recorded(m.record?.(), join, decided.write);
           if ("refused" in told) return { written: { kind: "refused", why: told.refused } };
           const backups = backupsPlace(m.backups ?? { kind: "project", project: m.folder }, session, id);
-          const written = await writeMerge(copy, target, m.folder, { ...fresh, write: decided.write }, { backups });
+          const written = await writeMerge(copy, target, m.folder, { ...fresh, write: decided.write }, { backups, records: told.records });
           told.ended(written);
           return { written };
         },
@@ -314,12 +315,13 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
 // Once written (`ended`): each file's "after", its hash and executable bit, or no file for a delete; for a merge undone,
 // a file the undo put back as it was is taken back, as a write that never began is, and a file the undo had to leave
 // alone, or every file when the undo itself failed, gets no "after", its fingerprint not known, as after a write that
-// threw. Nothing is recorded without `record`.
+// threw. Nothing is recorded without `record`. `records`: each file's record, as announced, for the merge's log to name
+// (release 12b plan, step 31; answers 110 and 111).
 async function recorded(
   record: ((abs: string) => Promise<Recording>) | undefined,
   join: (rel: string) => string,
   files: Planned[],
-): Promise<{ refused: string } | { ended(written: Written): void }> {
+): Promise<{ refused: string } | { records: LogRecord[]; ended(written: Written): void }> {
   const told: { f: Planned; r: Recording }[] = [];
   for (const f of record ? files : []) {
     const r = await record!(join(f.path));
@@ -330,6 +332,7 @@ async function recorded(
     told.push({ f, r });
   }
   return {
+    records: told.flatMap(({ f, r }) => (r.change ? [{ path: f.path, record: r.change }] : [])),
     ended: (written) => {
       for (const { f, r } of told) {
         if (written.kind === "done") r.ended(f.source ? { sha256: f.source.sha256, exec: f.source.exec } : { sha256: null });

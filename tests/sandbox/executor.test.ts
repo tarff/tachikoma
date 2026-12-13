@@ -849,6 +849,19 @@ describe("sweepBoxes (the boxes of sessions whose process is gone)", () => {
     expect(fake.calls.slice(1)).toEqual([["rm", "-f", "pr0xy"], LS, ["network", "rm", "n3t"]]);
   });
 
+  // Release 12b plan, step 31: a writer's box and its own network carry the session's three labels (steps 26 and 28;
+  // tests/sandbox/writerBox.test.ts and writerNet.test.ts), so the same sweep removes a dead session's, containers first,
+  // and leaves a live session's writer's.
+  it("removes a dead session's writer boxes and writer networks, and leaves a live one's", async () => {
+    const gone = await gonePid();
+    const containers = [`l3ad\t${HOST}\t${gone}`, `wr1ter\t${HOST}\t${gone}`, `l1vewr1ter\t${HOST}\t${process.pid}`];
+    const nets = [`tachikoma-writer-0123456789ab\t${HOST}\t${gone}`, `tachikoma-writer-ba9876543210\t${HOST}\t${process.pid}`];
+    const fake = fakeDocker((args) =>
+      args[0] === "ps" ? ok(`${containers.join("\n")}\n`) : args[1] === "ls" ? ok(`${nets.join("\n")}\n`) : ok());
+    await sweepBoxes(fake.run);
+    expect(fake.calls.slice(1)).toEqual([["rm", "-f", "l3ad"], ["rm", "-f", "wr1ter"], LS, ["network", "rm", "tachikoma-writer-0123456789ab"]]);
+  });
+
   it("gives its network commands the sweep's own signal, its container commands none, as today", async () => {
     const gone = await gonePid();
     const fake = fakeDocker((args) =>

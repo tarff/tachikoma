@@ -73,7 +73,7 @@ import { localDate } from "./core/setup.js";
 import { Stats } from "./core/stats.js";
 import { Tasks } from "./core/tasks.js";
 import { type Kit, keptPlaces, mergeCopy } from "./core/writer.js";
-import { WHERE } from "./core/writerText.js";
+import { keptCopies as keptLine, WHERE } from "./core/writerText.js";
 import { errorText, type Message, type Provider, type Setup } from "./core/types.js";
 import { gitBash } from "./exec/env.js";
 import { LocalExecutor, LocalWorkspace, shellFor } from "./exec/local.js";
@@ -100,7 +100,7 @@ import { ignoresCase } from "./sandbox/mounts.js";
 import { inMergeLock } from "./sandbox/mergeLock.js";
 import { copyLock } from "./sandbox/snapshot.js";
 import { startWriterBox, writerFits } from "./sandbox/writerBox.js";
-import { keptCopies } from "./sandbox/writerCopy.js";
+import { endWriters, keptCopies, recoverWriters } from "./sandbox/writerCopy.js";
 import { answerFor, saveAnswer } from "./search/asked.js";
 import { findCard, isInstalled } from "./search/install.js";
 import { launch as searchLaunch, needsCard } from "./search/launch.js";
@@ -547,6 +547,14 @@ for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, pro
 // is read as a key, and exits the same way (askAtStart).
 const keepCopy = sandbox === "copy" ? dropOnExit(path.join(dataDir(), "copies", sessionId)) : undefined;
 const quit = () => process.exit(128 + constants.signals.SIGINT);
+// Release 12b plan, step 31 (choice 10): before the sandbox is set up, whose set-up can already make the project's
+// .tachikoma, and before anything else writes to the project, the writer copies of sessions that have ended are settled,
+// a merge a crash cut short undone first (writerCopy.ts, recoverWriters), whether or not this launch has a sandbox. The
+// launch waits for it. W78, while another process holds a lock it waits for, is said at once, grey, as the launch's own
+// lines before the window are. What it did (W79, W80) is said on stderr with -p, and in the window under the start-up
+// box, as the sandbox's lines are. A recovery that fails says nothing, and leaves the copies for a later launch.
+const recovered = await recoverWriters({ data, say: (line) => console.error(gray(line)) }).catch(() => [] as string[]);
+if (!interactive) for (const line of recovered) console.error(gray(line));
 if (sandbox !== "off") {
   const stop = new AbortController();
   // `on`, not `once`: a second Ctrl-C during a long step, the copy among them, must not get Node's default exit, which
@@ -777,9 +785,12 @@ if (ready) {
     limits: loaded.settings.sandboxLimits,
     session: sessionId,
     memory: memoryOn,
+    data,
   };
+  // The box starts inside its folder's merge lock (release 12b plan, step 31): W78 grey while another process holds it.
   const started = await sandboxStart(root, ready, startOpts, {
     err: (line) => console.error(line),
+    note: (line) => console.error(gray(line)),
   });
   process.off("SIGINT", quit);
   if ("exit" in started) process.exit(started.exit);
@@ -1387,6 +1398,13 @@ if (parsed.print !== undefined) {
     }
     console.error(line ?? keptForReview(sessionId));
   }
+  // Release 12b plan, step 31: every writer has ended (waitForBackground waits for them), so this process's writer copies
+  // still under their holding name are settled (writerCopy.ts, endWriters), and W88 is said when any of its copies are
+  // kept.
+  if (kit) {
+    const kept = await endWriters({ data, boxes: sandbox !== "off" }).catch(() => 0);
+    if (kept) console.error(keptLine(kept));
+  }
   // The run's work is done, so an async hook still running is killed, or it would keep the run going up to its limit
   // (the user's choice, 2026-11-10; final review).
   hooks.stopAsync();
@@ -1499,8 +1517,10 @@ if (parsed.print !== undefined) {
       intro: [
         ...startLines,
         // Memory's line without uv after the sandbox's (8d plan, step 27), then the skills skipped or warned of at load
-        // (release 10 plan, step 12's review).
+        // (release 10 plan, step 12's review). The launch's recovery of ended sessions' writer copies first (release 12b
+        // plan, step 31).
         ...[
+          ...recovered.map((line) => visible(line)),
           instructionsLine(instructions, os.homedir()), ...(box?.lines ?? []), ...(noUv ? [noUv] : []),
           ...searchAtLaunch.say, // search's launch lines after memory's (release 11 plan, step 16)
           ...registry.lines,
@@ -1606,7 +1626,10 @@ if (parsed.print !== undefined) {
   // lines come escaped (Review.tsx, ReviewEnd). Then the window's exit is done, after SessionEnd (queue.ts, leave), so
   // an async hook still running is killed, as at the end of a -p run (the user's choice, 2026-11-10; final review), and
   // the MCP servers stop, after SessionEnd too, whose mcp_tool hooks call them (release 8c plan, Task 8's code review). A
-  // crash leaves them to the exit's kill (exec/local.ts, running).
+  // crash leaves them to the exit's kill (exec/local.ts, running). Then, once every writer has ended (at once, unless a
+  // second close cut the wait for one still writing its merge; queue.ts, closeAll), this process's writer copies still
+  // under their holding name are settled, and W88 is the last line when any of its copies are kept (release 12b plan,
+  // step 31; writerCopy.ts, endWriters).
   exited
     .then(
       () => {
@@ -1616,5 +1639,11 @@ if (parsed.print !== undefined) {
       () => {},
     )
     .then(() => hooks.stopAsync())
-    .then(() => servers.stopAll());
+    .then(() => servers.stopAll())
+    .then(async () => {
+      if (!kit) return;
+      await tasks.finishing();
+      const kept = await endWriters({ data, boxes: sandbox !== "off" }).catch(() => 0);
+      if (kept) console.error(keptLine(kept));
+    });
 }

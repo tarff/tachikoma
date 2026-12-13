@@ -41,6 +41,7 @@ import { memoryPaths, roomName } from "../src/memory/paths.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
 import { NOT_BUILT, NOT_INSTALLED, NOT_RUNNING } from "../src/sandbox/image.js";
 import { inMergeLock } from "../src/sandbox/mergeLock.js";
+import { keptCopies } from "../src/sandbox/writerCopy.js";
 import { answerFor } from "../src/search/asked.js";
 import { envPython, type Ready } from "../src/search/install.js";
 import { ENCODER, indexFolder, lockFolder, searchPaths } from "../src/search/paths.js";
@@ -1033,6 +1034,46 @@ process.stdin.resume().on("end", () => {
     // Only the session's folder is left in writers/, no copy in it (a lock file beside a copy aside).
     const left = readdirSync(path.join(data, "writers"), { recursive: true }).map(String);
     expect(left.filter((p) => p.includes(path.sep) && !p.endsWith(".lock"))).toEqual([]);
+  });
+
+  // Release 12b plan, step 31: in ask mode the merge needs the user's yes, which nobody can give in -p, so the writer's
+  // copy is kept, and the run's end says W88 on stderr; the copy is listed as kept.
+  it("with -p, says on stderr at the end that a writer's changes are kept for review (W88)", async () => {
+    const top = tempDir("tachi-cli-kept-");
+    const proj = path.join(top, "proj");
+    const data = path.join(top, "data");
+    mkdirSync(proj);
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        const { messages } = JSON.parse(body) as { messages: { role: string; content?: unknown }[] };
+        const writer = messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("add the file"));
+        const first = !messages.some((m) => m.role === "tool");
+        const call = (name: string, args: object) => ({ id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } });
+        const message = first
+          ? { role: "assistant", content: null, tool_calls: [writer ? call("write_file", { path: "new.txt", content: "hi\n" }) : call("delegate", { description: "add", task: "add the file", write: true })] }
+          : { role: "assistant", content: writer ? "added" : "done" };
+        const choice = { index: 0, finish_reason: first ? "tool_calls" : "stop", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const answer = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const env = { cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, ...homeWith("{}") };
+    const r = await tachiLater("--lead", "openai:lead", "--mode", "ask", "-p", "add a file", env);
+    expect(r.stdout).toBe("done\n");
+    expect(r.stderr.trimEnd().split("\n").at(-1)).toBe("Changes of 1 subagent are kept for review; tachi review lists them.");
+    expect(readdirSync(proj)).toEqual([]);
+    const [session] = readdirSync(path.join(data, "writers"));
+    expect((await keptCopies(session!, data)).map((k) => k.record.id)).toEqual(["t1"]);
   });
 
   // Port 9, as above: the run gets as far as asking the model and fails there, with nothing sent anywhere.
@@ -3699,6 +3740,31 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     const loaded = fromTheBuild(record);
     expect(loaded).toContain(pathToFileURL(path.resolve("tests/standin/docker.mjs")).href);
     expect(loaded).toContain(new URL("sandbox/docker.js", BUILD_URL).href);
+  });
+
+  // Release 12b plan, step 31: before the sandbox is set up, the launch settles the writer copies of sessions that have
+  // ended: here a copy a crash left under its holding name, holding a change, with no log, whose session's process is
+  // gone. Docker is asked whether a box runs over its work/ before any call of the sandbox's set-up, and it is kept.
+  it("settles a dead session's writer copy before the sandbox's set-up asks Docker anything", async () => {
+    const data = path.join(realpathSync.native(tempDir("tachi-cli-recover-")), "data");
+    const folder = path.join(data, "writers", "s0", "t1");
+    mkdirSync(path.join(folder, "base"), { recursive: true });
+    mkdirSync(path.join(folder, "work"));
+    writeFileSync(path.join(folder, "work", "new.txt"), "new\n");
+    const gone = spawnSync(process.execPath, ["-e", ""]).pid; // a process that ran and is gone
+    const to = path.join(path.dirname(data), "elsewhere");
+    writeFileSync(path.join(folder, "record.json"), JSON.stringify({ id: "t1", description: "add", pid: gone, to }));
+    const manifest = { session: "s0", pid: gone, root: to, at: new Date().toISOString(), entries: {}, leftOut: [] };
+    writeFileSync(path.join(folder, "manifest.pending.json"), JSON.stringify(manifest));
+    const log = path.join(path.dirname(data), "docker.log");
+    const r = await copyRun("ok", false, { TACHI_DATA_DIR: data, TACHI_TEST_STANDIN_LOG: log });
+    expect(r.code).toBe(0);
+    const calls = readFileSync(log, "utf8").trimEnd().split("\n").map((l) => JSON.parse(l) as string[]);
+    const asked = calls.findIndex((c) => c.some((a) => a.startsWith("label=tachikoma.folder=")));
+    const setUp = calls.findIndex((c) => ["version", "image", "info"].includes(c[0]!));
+    expect(asked).toBeGreaterThan(0); // after the sweep's listing
+    expect(asked).toBeLessThan(setUp);
+    expect([existsSync(path.join(folder, "manifest.json")), existsSync(path.join(folder, "manifest.pending.json"))]).toEqual([true, false]);
   });
 
   // Choice 121 (the user's): with nothing to review, the copy is removed, and said so in place of the kept line.

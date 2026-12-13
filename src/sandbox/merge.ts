@@ -13,7 +13,7 @@ import { type ApplyOptions, gitRun, hardLinked, MERGE_FILES, type Outcome, place
 import { type Change, changes, NEVER_APPLIED } from "./changes.js";
 import type { DockerRun } from "./docker.js";
 import { boxOver } from "./executor.js";
-import { addRow, type FileStep, type Fingerprint, fingerprintOf, fromLook, type MergeLog, newestLog, nextAttempt, readLog, sameFingerprint, startLog } from "./mergeLog.js";
+import { addRow, type FileStep, type Fingerprint, fingerprintOf, fromLook, type LogRecord, type MergeLog, newestLog, nextAttempt, readLog, sameFingerprint, startLog } from "./mergeLog.js";
 import { inMergeLock } from "./mergeLock.js";
 import { ignoresCase } from "./mounts.js";
 import { hashFile, type Manifest, reserved } from "./snapshot.js";
@@ -337,8 +337,9 @@ const OTHER: Fingerprint = { kind: "other" };
 // in one go, as a new attempt (the plan's A20). A plan that holds a conflict is never written. The backups' place
 // (`backups`, from backupsPlace) is found and checked first, as apply finds its own (placeOf: no part of it a link, each
 // missing folder made one at a time and read again), and the merge stops with nothing written if it is refused; then the
-// log's first row, naming `folder` (the target's folder on the host, which recovery opens once no box runs over it) and
-// the attempt's backups folder, which is made next; then each file in the plan's order, deletes first: backed up before it
+// log's first row, naming `folder` (the target's folder on the host, which recovery opens once no box runs over it), the
+// attempt's backups folder, which is made next, and the records for Restore code it is given (`records`; release 12b
+// plan, step 31, answers 110 and 111); then each file in the plan's order, deletes first: backed up before it
 // is touched, by the host, the bytes taken out through the box's workspace when a box runs over the target (A4); written
 // in step 12's logged steps on the host, or through step 13's split swap, with the merge's executable bit passed and the
 // check's fingerprint as what the target must still hold; the done row last. A write that fails is undone (undo). A
@@ -350,7 +351,7 @@ export async function writeMerge(
   target: Target,
   folder: string,
   plan: MergePlan,
-  opts: { backups: { root: string; rel: string }; step?: MergeStep },
+  opts: { backups: { root: string; rel: string }; step?: MergeStep; records?: LogRecord[] },
 ): Promise<Written> {
   if (plan.conflicts.length > 0) return { kind: "refused", why: HOLDS_CONFLICTS };
   const folds = copy.manifest.ignoresCase ?? false;
@@ -365,7 +366,7 @@ export async function writeMerge(
     const place = await placeOf(root, rel, true, folds, true);
     if ("why" in place) return { kind: "refused", why: place.why };
     backups = place.file!; // with `make`, every folder on the way is there
-    log = await startLog(copy.folder, attempt, { target: folder, backups });
+    log = await startLog(copy.folder, attempt, { target: folder, backups, ...(opts.records?.length && { records: opts.records }) });
   } catch (err) {
     return { kind: "refused", why: errorText(err) };
   }

@@ -1068,8 +1068,9 @@ export const queue = (ui: UI, fns: Fns) => {
   // merge question cannot hold the window open. Once the tasks are closed, every writer still ending is waited for, one
   // writing its merge said with W77 (Tasks, finishing), before copy mode's review or the exit. A second close meanwhile,
   // Ctrl-C, cuts that wait too, through the same cut as the budget's (step 21's review; answers.md, answer 60): the
-  // window leaves as -p's second Ctrl-C does, and a write cut off so is found and undone at the next launch, as a
-  // crash's is (recoverMerge).
+  // window leaves as -p's second Ctrl-C does, and a write cut off so is found and undone at the next launch, before its
+  // sandbox is set up, as a crash's is (release 12b plan, step 31; writerCopy.ts, recoverWriters). The writers' copies
+  // left are settled once the window has ended and every writer with it (cli.tsx, endWriters).
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;

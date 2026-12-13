@@ -41,6 +41,7 @@ import {
   SETUP_LIMIT_MS, type SitesNet, sweepBoxes, unlimitedLine,
 } from "./sandbox/executor.js";
 import { heldLine, type ImageIo, prepareImage } from "./sandbox/image.js";
+import { inMergeLock } from "./sandbox/mergeLock.js";
 import { CASE_REFUSED, ignoresCase, liveMounts, type Mount, sessionSettings } from "./sandbox/mounts.js";
 import type { Site } from "./sandbox/sites.js";
 import { checkSites, holdLine, leftLine, removeSitesNet, startSitesNet } from "./sandbox/sitesNet.js";
@@ -650,8 +651,10 @@ export async function sandboxStart(
     waits?: { setup: number; check: number };
     // Whether memory is on at the launch, which names memory_search in the subagents' line (8d plan, steps 23, 27).
     memory?: boolean;
+    // The data folder the folder's merge lock is kept in (a test's own; release 12b plan, step 31).
+    data?: string;
   },
-  io: Pick<SandboxIo, "err" | "run">,
+  io: Pick<SandboxIo, "err" | "run" | "note">,
 ): Promise<Started | { exit: number }> {
   const run = io.run ?? docker;
   const { copy } = ready;
@@ -695,7 +698,12 @@ export async function sandboxStart(
       net = made.net;
     }
     const network = net ?? (opts.network as "off" | "on");
-    box = await DockerExecutor.start({ image: ready.tag, folder, network, limits: got.limits, unlimited, mounts, env, session, user, ...labels }, run);
+    // Inside the folder's merge lock (release 12b plan, step 31), so a recovery of a merge into it, or a review's apply,
+    // under way there finishes first, and one that starts afterwards sees the box's label (boxOver). W78 is said, as a
+    // note, while another process holds it.
+    const lock = { ...(opts.data !== undefined && { data: opts.data }), ...(io.note && { say: io.note }) };
+    const spec = { image: ready.tag, folder, network, limits: got.limits, unlimited, mounts, env, session, user, ...labels };
+    box = await inMergeLock(folder, () => DockerExecutor.start(spec, run), lock);
   } catch (err) {
     return net ? dropSites(errorText(err), net) : refuse(errorText(err));
   }

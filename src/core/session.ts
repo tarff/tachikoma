@@ -27,7 +27,7 @@ import { InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
 import { limitsText, noSubagent, notRun, stoppedPartWay } from "./budgetText.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
-import { type Checkpoints, type Kept, LIST } from "./checkpoints.js";
+import { type Checkpoints, type Kept, LIST, type Recorded } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
 import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
@@ -271,9 +271,11 @@ export interface Rewindable {
 
 // The lead's file copies' answer to "about to change this file" (tools/tool.ts, Changing), told after the write how it
 // ended; a writer's merge also gives the executable bit it wrote, or `sha256` null for a file it deleted (release 12b
-// plan, step 22).
+// plan, step 22). `change`: the change announced, with the session's folder and the store's place, which a merge's log
+// names so a later launch's undo can take it back (release 12b plan, step 31; answers 110 and 111).
 export interface Recording {
   refused?: string;
+  change?: Recorded;
   ended(how: { sha256: string | null; exec?: boolean } | "threw" | "never"): void;
 }
 
@@ -2617,6 +2619,7 @@ export class Session {
       });
     }
     return {
+      change: { folder, place: store.place, ...a.change },
       ended: (how) => {
         if (how === "threw") return;
         const failed = how === "never" ? store.never(folder, a.change) : store.ended(folder, a.change, how.sha256, how.exec);

@@ -125,6 +125,28 @@ describe("the log", () => {
     });
   });
 
+  // Release 12b plan, step 31 (answers 110 and 111): the first row may name each file's record for Restore code; a log
+  // from before names none, and is read as it was.
+  it("reads back the records the first row names, and none from a first row without them", async () => {
+    const folder = tempDir("tachikoma-mergelog-");
+    const records = [
+      { path: "a.txt", record: { folder: "C:/sessions/s1", place: "off", id: "id-a", path: "C:/project/a.txt", copy: "copy-a" } },
+      { path: "new.txt", record: { folder: "C:/sessions/s1", place: "off", id: "id-n", path: "C:/project/new.txt" } },
+    ];
+    const file = await startLog(folder, 1, { ...first, records });
+    expect(JSON.parse(readFileSync(file, "utf8").split("\n")[0]!)).toEqual({ row: "merge", ...first, records });
+    expect((await readLog(file)).records).toEqual(records);
+    const old = await startLog(folder, 2, first);
+    expect("records" in (await readLog(old))).toBe(false);
+  });
+
+  it("refuses a first row whose records are not records", async () => {
+    const folder = tempDir("tachikoma-mergelog-");
+    const file = path.join(folder, "merge-1.jsonl");
+    writeFileSync(file, `${JSON.stringify({ row: "merge", ...first, records: [{ path: "a.txt", record: { id: 1 } }] })}\n`);
+    await expect(readLog(file)).rejects.toThrow(/first row/);
+  });
+
   it("refuses a log without its first row", async () => {
     const folder = tempDir("tachikoma-mergelog-");
     const file = path.join(folder, "merge-1.jsonl");

@@ -3079,13 +3079,37 @@ describe("a sites launch", () => {
     const lines: string[] = [];
     const io = { err: (l: string) => lines.push(l), run: s.run };
     const waits = { setup: 1000, check: 1000 }; // the test's own limits
-    const opts = { network: "sites" as const, sites, limits: undefined, session: "s1", waits };
+    // The box is started inside its folder's merge lock (release 12b plan, step 31), kept in a data folder of the test's own.
+    const opts = { network: "sites" as const, sites, limits: undefined, session: "s1", waits, data: tempDir("tachi-sites-data-") };
     const started = await sandboxStart(root, ready, opts, io);
     if (!("exit" in started)) onTestFinished(async () => void (await started.box.stop()));
     return { root, lines, started, calls: s.calls };
   }
   const removals = (calls: string[][]) => calls.filter((c) => c[0] === "rm" || (c[0] === "network" && c[1] === "rm"));
   const SITES = [{ name: "github.com", port: 443 }, { name: "pypi.org", port: 443 }];
+
+  // Release 12b plan, step 31: a launch starts a box over a folder inside that folder's merge lock, so a recovery or a
+  // review's apply holding it there finishes first; one that starts afterwards sees the box's label. W78 is said while
+  // it waits for another process, as a note.
+  it("starts the box only once the folder's merge lock another process holds is let go, saying W78 meanwhile", async () => {
+    const root = tempDir("tachi-box-lock-");
+    const data = tempDir("tachi-box-lock-data-");
+    const file = mergeLockFile(root, data);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, String(process.ppid)); // running, and not this process: a recovery in another launch
+    const s = stand();
+    const ready: Ready = { tag: "tachikoma-sandbox:0123456789ab", git: undefined, mounts: [], env: {}, gitOutside: false };
+    const notes: string[] = [];
+    const opts = { network: "off" as const, limits: undefined, session: "s1", waits: { setup: 1000, check: 1000 }, data };
+    const starting = sandboxStart(root, ready, opts, { err: () => {}, note: (line) => notes.push(line), run: s.run });
+    await vi.waitFor(() => expect(notes).toEqual([mergeUnderWay(root)]));
+    const before = s.calls.filter((c) => c[0] === "run").length;
+    unlinkSync(file);
+    const started = await starting;
+    if ("exit" in started) throw new Error("the launch ended");
+    onTestFinished(async () => void (await started.box.stop()));
+    expect([before, s.calls.filter((c) => c[0] === "run").length]).toEqual([0, 1]);
+  });
 
   it("the launch line says network sites (2)", async () => {
     const r = await launch(SITES);

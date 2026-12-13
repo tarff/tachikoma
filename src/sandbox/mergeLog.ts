@@ -16,15 +16,21 @@
 // done row, says the one before was moved.
 import { type FileHandle, lstat, open, readdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
+import type { Recorded } from "../core/checkpoints.js";
 import type { Looked } from "../exec/local.js";
 import { stateOf } from "./apply.js";
 
 export type Fingerprint = { kind: "none" } | { kind: "file"; sha256: string; exec?: boolean } | { kind: "other" };
 
+// A file of the merge (`path`, from the target) and its record for Restore code, as announced before the write
+// (Session.recordMerge), named in the first row so a launch's undo of a merge cut off can take it back (release 12b plan,
+// step 31; answers 110 and 111). A log written before then names none.
+export type LogRecord = { path: string; record: Recorded };
+
 // One row of a log. `missing`: the topmost folder above the file that did not exist when its row was written, from the
 // target, as the path is. `staged` (an undo row's): the file the undo stages to put a file back, named before it is made.
 export type Row =
-  | { row: "merge"; target: string; backups: string }
+  | { row: "merge"; target: string; backups: string; records?: LogRecord[] }
   | { row: "file"; path: string; before: Fingerprint; missing?: string }
   | { row: "staged"; path: string; staged: string }
   | { row: "after"; path: string; after: Fingerprint }
@@ -50,6 +56,7 @@ export interface MergeLog {
   attempt: number;
   target: string;
   backups: string;
+  records?: LogRecord[];
   files: FileStep[];
   made: string[];
   undo: { path: string; staged?: string }[];
@@ -91,7 +98,7 @@ export async function nextAttempt(folder: string): Promise<number> {
 // refused, as a later try never writes over an earlier one's (the plan's A20; step 11's review). A rename replaces
 // whatever has the name, so the name is looked at first; the writer's lock, held by whoever starts a try, keeps two
 // tries from starting in one folder at once.
-export async function startLog(folder: string, attempt: number, first: { target: string; backups: string }): Promise<string> {
+export async function startLog(folder: string, attempt: number, first: { target: string; backups: string; records?: LogRecord[] }): Promise<string> {
   const file = path.join(folder, logName(attempt));
   const there = await lstat(file).catch((err: NodeJS.ErrnoException) => {
     if (err.code === "ENOENT") return undefined;
@@ -170,7 +177,7 @@ export async function readLog(file: string): Promise<MergeLog> {
   if (rows.includes(undefined)) throw new Error(`${file} has a line that is not a merge log row`);
   const [head, ...rest] = rows as Row[];
   if (head?.row !== "merge") throw new Error(`${file} has no first row naming the folder it writes into`);
-  const log: MergeLog = { file, attempt: Number(NAME.exec(path.basename(file))?.[1]), target: head.target, backups: head.backups, files: [], made: [], undo: [] };
+  const log: MergeLog = { file, attempt: Number(NAME.exec(path.basename(file))?.[1]), target: head.target, backups: head.backups, ...(head.records && { records: head.records }), files: [], made: [], undo: [] };
   const stepOf = (rel: string) => {
     const step = log.files.find((f) => f.path === rel);
     if (!step) throw new Error(`${file} names ${rel} before its row`);
@@ -215,7 +222,7 @@ function parse(text: string): Row | undefined {
     const str = (v: unknown) => typeof v === "string";
     switch (r?.row) {
       case "merge":
-        return str(r.target) && str(r.backups) ? r : undefined;
+        return str(r.target) && str(r.backups) && (r.records === undefined || (Array.isArray(r.records) && r.records.every(recordOf))) ? r : undefined;
       case "file":
         return str(r.path) && print(r.before) && (r.missing === undefined || str(r.missing)) ? r : undefined;
       case "staged":
@@ -230,6 +237,12 @@ function parse(text: string): Row | undefined {
     }
   } catch {}
   return undefined;
+}
+
+function recordOf(v: unknown): v is LogRecord {
+  const r = (v as LogRecord | undefined)?.record;
+  const str = (s: unknown) => typeof s === "string";
+  return str((v as LogRecord).path) && str(r?.folder) && str(r?.place) && str(r?.id) && str(r?.path) && (r?.copy === undefined || str(r.copy));
 }
 
 function print(v: unknown): v is Fingerprint {

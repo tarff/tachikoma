@@ -1840,6 +1840,28 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       expect([one.asked, file(w.project, "a.txt")]).toEqual([[], ORIGINAL]);
     });
 
+    // Release 12b plan, step 31 (answers 110 and 111): the merge's log names each file's record (the session's folder,
+    // the store's place, the change's id, key and copy), so a launch's undo of a merge a crash cut off can take back the
+    // records of the files it put back (writerCopy.ts, recoverWriters).
+    it("gives the merge each file's record, as announced, for its log's first row", async () => {
+      const lead = new FakeProvider("a", turns(reply("ok")));
+      const worker = new FakeProvider("w", turns(edit("w1", "five", "FIVE"), callTool("w2", "write_file", { path: "b.txt", content: "b\n" }), reply("done")));
+      const w = await merging({ worker, lead });
+      await w.session!.send("first");
+      const real = vi.mocked(writeMerge).getMockImplementation()!;
+      let given: unknown;
+      vi.mocked(writeMerge).mockImplementationOnce((copy, target, folder, plan, opts) => ((given = opts.records), real(copy, target, folder, plan, opts)));
+      expect((await w.write().done).text).toBe("done\n\nMerged 2 files from t1: a.txt, b.txt (added).");
+      const about = listed(w.folder).filter((r) => r.t === "about") as unknown as { id: string; path: string; copy?: { name: string } }[];
+      const byPath = (rel: string) => about.find((r) => r.path === path.join(realpathSync.native(w.project), rel))!;
+      expect(given).toEqual(
+        ["a.txt", "b.txt"].map((rel) => {
+          const r = byPath(rel);
+          return { path: rel, record: { folder: w.folder, place: "off", id: r.id, path: r.path, ...(typeof r.copy === "object" && { copy: r.copy.name }) } };
+        }),
+      );
+    });
+
     // As the lead's own write is refused when no record of it can be kept anywhere (release 9's Q20 (a)).
     it("refuses a merge with nothing written when a file's record cannot be kept anywhere, taking back those already announced", async () => {
       const top = tempDir("tachi-merge-record-");

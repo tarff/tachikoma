@@ -8,8 +8,9 @@ import type { TreeEntry } from "../../src/exec/workspace.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { changes } from "../../src/sandbox/changes.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { addRow, startLog } from "../../src/sandbox/mergeLog.js";
 import { type Manifest, removeCopy, snapshot } from "../../src/sandbox/snapshot.js";
-import { heldCopies, keep, keptCopies, removeWriter, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
+import { endWriters, heldCopies, keep, keptCopies, removeWriter, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
 import { tempDir, TREE } from "../helpers.js";
 
 // Release 12b plan, step 7: a writer's copy folder, taken on the host, in Tachikoma's data folder at
@@ -826,5 +827,72 @@ describe("writerCopy through a running box", () => {
     expect(Object.keys(oneByOne)).toEqual(["3", "10", "10/x.txt", "a.txt", "joined", "sub", "sub/b.txt", "z.txt"]);
     expect(Object.keys(written.entries)).toEqual(Object.keys(oneByOne));
     expect(written.leftOut).toEqual([{ path: "out", why: "a link that leads outside the project" }]);
+  });
+});
+
+// Release 12b plan, step 31 (choice 10): at a session's end, once every writer of this process has ended, its copies
+// still under their holding name (a keep or removal that failed, a box not confirmed gone) are settled, and the kept
+// copies of this process are counted for W88. Another process's copies are a later launch's.
+describe("endWriters (a session's end)", () => {
+  // A copy as writerCopy makes it, its record's process `pid`; `change` writes into its work/ as the writer would.
+  async function copyOf(w: ReturnType<typeof world>, id: string, pid = process.pid) {
+    const got = await made(w.root, { session: "s1", id, description: `does ${id}` }, w.data, roomy);
+    if (pid !== process.pid) writeFileSync(path.join(got.folder, "record.json"), JSON.stringify({ ...got.record, pid }));
+    return { ...got, change: (rel: string, text: string) => writeFileSync(path.join(got.work, rel), text) };
+  }
+  const ids = async (w: ReturnType<typeof world>) => ({
+    kept: (await keptCopies("s1", w.data)).map((k) => k.record.id),
+    held: (await heldCopies("s1", w.data)).map((h) => h.record?.id),
+  });
+
+  it("removes this process's held copy holding no change and one whose merge was done, keeps one holding changes, " +
+    "counts the kept, and leaves another process's copy alone", async () => {
+    const w = world({ "a.txt": "a\n" });
+    await copyOf(w, "t1");
+    const t2 = await copyOf(w, "t2");
+    t2.change("a.txt", "a, merged\n");
+    await addRow(await startLog(t2.folder, 1, { target: w.root, backups: path.join(w.dir, "backups") }), { row: "done" });
+    const t3 = await copyOf(w, "t3");
+    t3.change("a.txt", "a, conflicting\n");
+    const t4 = await copyOf(w, "t4");
+    t4.change("b.txt", "b\n");
+    await keep(t4.folder); // kept by its writer's end already
+    const t5 = await copyOf(w, "t5", process.ppid); // a running process's, not this one's
+    const calls: string[][] = [];
+    expect(await endWriters({ data: w.data, boxes: false, run: async (args) => (calls.push(args), "missing") })).toBe(2);
+    expect(await ids(w)).toEqual({ kept: ["t3", "t4"], held: ["t5"] });
+    expect([existsSync(w.writer("t1")), existsSync(t2.folder), existsSync(t5.folder), calls]).toEqual([false, false, true, []]);
+  });
+
+  it("with the sandbox on, leaves a held copy unread and held while Docker lists a box over its work/ or cannot tell, " +
+    "and settles it once the box is gone", async () => {
+    const w = world({ "a.txt": "a\n" });
+    const t2 = await copyOf(w, "t2");
+    t2.change("a.txt", "a, changed\n");
+    const under = (p: string) => {
+      const rel = path.relative(t2.work, path.resolve(p));
+      return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    };
+    const docker =
+      (box: "running" | "fails" | "gone"): DockerRun =>
+      async (args) => {
+        if (args[0] === "version") return { code: 0, out: "linux\n", err: "" };
+        if (box === "fails") return { code: 1, out: "", err: "Error response from daemon: boom\n" };
+        return { code: 0, out: box === "running" && args.some((a) => a.startsWith("label=tachikoma.folder=")) ? "b0x\n" : "", err: "" };
+      };
+    for (const box of ["running", "fails"] as const) {
+      spy.state.paths = [];
+      spy.state.on = true;
+      let kept: number;
+      try {
+        kept = await endWriters({ data: w.data, boxes: true, run: docker(box) });
+      } finally {
+        spy.state.on = false;
+      }
+      expect([kept, spy.state.paths.filter(under)]).toEqual([0, []]);
+      expect(await ids(w)).toEqual({ kept: [], held: ["t2"] });
+    }
+    expect(await endWriters({ data: w.data, boxes: true, run: docker("gone") })).toBe(1);
+    expect(await ids(w)).toEqual({ kept: ["t2"], held: [] });
   });
 });

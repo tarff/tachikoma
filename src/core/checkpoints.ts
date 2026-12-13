@@ -43,6 +43,23 @@ export interface Change {
   copy?: string;
 }
 
+// One announced change with the session's folder and the store's place it was announced in: all a never row needs, so a
+// later launch's undo of a merge a crash cut off can take it back with no store of its own (release 12b plan, step 31;
+// answers 110 and 111; mergeLog.ts, LogRecord).
+export interface Recorded extends Change {
+  folder: string;
+  place: string;
+}
+
+// The announcement of `r` taken back, as Checkpoints.never takes it back: its never row, then the copy it took deleted
+// by its exact name once the row says so. Answers the error, or null.
+export function takeBack(r: Recorded): string | null {
+  const dir = path.join(r.folder, CHECKPOINTS);
+  const failed = append(dir, { t: "never", id: r.id, place: r.place, path: r.path });
+  if (failed === null) drop(dir, r.copy);
+  return failed;
+}
+
 // `failed`: the first change's copy could not be kept (the system's error, or why the workspace refused it);
 // `unwritten`: the row could not be written, which the session records elsewhere (Q12 (a), Q20 (a)).
 export interface Announced {
@@ -163,10 +180,7 @@ export class Checkpoints {
   // taken back, the earlier fingerprint trusted again, and the copy just taken deleted by its exact name once the row
   // says so, so the next real change under that prompt takes a fresh one. Answers the error, or null.
   never(folder: string, change: Change): string | null {
-    const dir = path.join(folder, CHECKPOINTS);
-    const failed = append(dir, { t: "never", id: change.id, place: this.place, path: change.path });
-    if (failed === null) drop(dir, change.copy);
-    return failed;
+    return takeBack({ folder, place: this.place, ...change });
   }
 
   // Each file's state after a restore: its new fingerprint, or null where none is there now. Answers the first error,
