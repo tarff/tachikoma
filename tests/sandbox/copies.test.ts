@@ -7,6 +7,7 @@ import { dropOnExit } from "../../src/clilib.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import { toReview } from "../../src/sandbox/apply.js";
 import { appliedSomething, boxCheck, dropIfNothing, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
+import { keep, writerCopy } from "../../src/sandbox/writerCopy.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import type { Done, ReviewEnd } from "../../src/tui/Review.js";
 import { removeTree, tempDir } from "../helpers.js";
@@ -61,8 +62,9 @@ function io(data: string, opts: { answer?: boolean; run?: DockerRun; terminal?: 
     ...(terminal
       ? {
           ask: async (q: string) => (asked.push(q), opts.answer === true),
-          open: async (copy): Promise<ReviewEnd> => {
-            opened.push(copy.session);
+          // A writer's copy, drawn read-only (release 12b plan, step 32), is marked so; copy mode's never is.
+          open: async (copy, _protection, readOnly): Promise<ReviewEnd> => {
+            opened.push(readOnly ? `${copy.session} (read-only)` : copy.session);
             return { how: "later", outcomes: [], removed: false, lines: [`The copy is kept; tachi review ${copy.session} opens it again.`] };
           },
         }
@@ -246,6 +248,22 @@ describe("tachi review <name>", () => {
     expect(await reviewCommand(["s1"], r.io)).toBe(0);
     expect(r.opened).toEqual(["s1"]);
     expect(r.out).toEqual(["The copy is kept; tachi review s1 opens it again."]);
+  });
+
+  // Release 12b plan, step 32: a writer's kept copy of the same session is listed after it, and changes nothing here.
+  it("lists and opens a copy-mode copy as before beside a writer's kept copy of its session", async () => {
+    const w = world();
+    const c = w.copy("s1", { "a.txt": "made-up a\n" }, { changed: { "a.txt": "changed a\n" } });
+    const t2 = await writerCopy(c.root, { session: "s1", id: "t2", description: "fix it" }, w.data, { free: async () => Number.MAX_SAFE_INTEGER });
+    if ("refused" in t2) throw new Error(t2.refused);
+    await keep(t2.folder);
+    const l = io(w.data);
+    expect(await reviewCommand([], l.io)).toBe(0);
+    expect(l.out.slice(0, 2)).toEqual(["Copies waiting for review (tachi review <name> opens one):", `  s1  ${c.root}  ${when(c.manifest.at)}  1 change`]);
+    expect(l.out[2]).toMatch(/^  s1\/t2 \(fix it\)  .+  0 changes$/);
+    const r = io(w.data, { terminal: true });
+    expect(await reviewCommand(["s1"], r.io)).toBe(0);
+    expect(r.opened).toEqual(["s1"]);
   });
 
   it("needs a terminal, opening nothing without one", async () => {

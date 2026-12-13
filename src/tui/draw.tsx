@@ -42,8 +42,9 @@ async function drawAlone(settings: Settings, draw: (bindings: Bindings, close: (
 
 // `tachi review` runs before the launch reads the settings, so it reads them here for their theme, quietly: a file that is
 // broken or cannot be read is the default look, and its warnings are not said, so the review says and stops for nothing it
-// did not before (Task 13).
-export async function drawReview(copy: ReviewCopy, protection: Protection): Promise<ReviewEnd> {
+// did not before (Task 13). `readOnly`: a writer's kept copy, its changes shown and nothing applied (release 12b plan,
+// step 32; Review.tsx, step 20).
+export async function drawReview(copy: ReviewCopy, protection: Protection, readOnly = false): Promise<ReviewEnd> {
   let end: ReviewEnd | undefined;
   const read = loadSettings();
   await drawAlone("problem" in read ? {} : read.settings, (bindings, close) => (
@@ -51,6 +52,7 @@ export async function drawReview(copy: ReviewCopy, protection: Protection): Prom
       copy={copy}
       bindings={bindings}
       protection={protection}
+      readOnly={readOnly}
       onEnd={(e) => {
         end = e;
         close();

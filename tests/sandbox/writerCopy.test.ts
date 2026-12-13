@@ -294,6 +294,22 @@ describe("writerCopy", () => {
     expect(child.record).toEqual({ id: "t3", description: "add a test", parent: "t2", pid: process.pid, to: got.work });
   });
 
+  // Release 12b plan, step 32 (answer 115, question 1): a copy taken from copy mode's session copy names the real project
+  // too, for when the session's copy is gone; a nested writer's takes its parent's.
+  it("names the real project in the record of a copy taken from copy mode's session copy, and in its nested writer's", async () => {
+    const w = world(TREE);
+    const session = path.join(w.data, "copies", "s1");
+    await snapshot(w.root, "s1", w.data);
+    expect(existsSync(path.join(session, "manifest.pending.json"))).toBe(true);
+    const got = await made(path.join(session, "work"), t2, w.data, roomy);
+    const to = realpathSync.native(path.join(session, "work"));
+    const record = { id: "t2", description: "fix the parser", pid: process.pid, to, project: w.root };
+    expect(got.record).toEqual(record);
+    expect(JSON.parse(readFileSync(path.join(got.folder, "record.json"), "utf8"))).toEqual(record);
+    const child = await made(got.work, { session: "s1", id: "t3", description: "add a test", parent: "t2" }, w.data, roomy);
+    expect(child.record).toEqual({ id: "t3", description: "add a test", parent: "t2", pid: process.pid, to: got.work, project: w.root });
+  });
+
   it("gives the manifest its final name when the copy is kept, and then lists it with its record", async () => {
     const w = world(TREE);
     const got = await made(w.root, t2, w.data, roomy);

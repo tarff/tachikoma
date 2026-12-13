@@ -3,21 +3,44 @@
 // of one copy take turns, and only once no box of its session is running for a live session (release 7 design: review and
 // apply "run on the host only after the box has stopped"). Docker is reached only through a DockerRun (choice 69), and the
 // terminal through `ask` and `open`, so tests touch neither.
-import { readdir, readFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { withLock } from "../auth/lock.js";
 import { protectionOf } from "../clilib.js";
 import { dataDir } from "../core/datadir.js";
 import { type Protection, visible } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
+import {
+  changedSince as undoneSince,
+  discardNested,
+  mergedInto,
+  mergeNotUndone,
+  mergeUndone,
+  NOT_MERGED,
+  NOTHING_DISCARDED,
+  notMerged,
+  nothingMerged,
+  parentGone,
+  reviewConflict,
+  reviewQuestion,
+  sessionCopyGone,
+  undoneWhy,
+  writerRow,
+} from "../core/writerText.js";
+import { protectedPart } from "../safety/protected.js";
 import { type GitSettings, gitSettings } from "../safety/gitconfig.js";
 import { NOT_GONE, reviewUnopened } from "../tui/app/constants.js";
 import type { Done, ReviewCopy, ReviewEnd } from "../tui/Review.js";
 import { DISCARDED, discardAsked, kept, notRemoved, removing } from "../tui/reviewWords.js";
 import { appliedSoFar, type ToReview, toReview } from "./apply.js";
+import { changes } from "./changes.js";
 import { docker, type DockerRun } from "./docker.js";
-import { alive, SUBAGENT_LABEL } from "./executor.js";
+import { alive, boxOver, SUBAGENT_LABEL } from "./executor.js";
+import { type BackupsFor, backupsPlace, checkMerge, recoverMerge, writeMerge, type Written } from "./merge.js";
+import { inMergeLock } from "./mergeLock.js";
 import { copyLock, fileCount, MANIFEST, type Manifest, removeCopy } from "./snapshot.js";
+import { type KeptCopy, keptCopies, removeWriter, sessionWork, takeBackRecords, writerLock } from "./writerCopy.js";
 
 // The plan's words (Task 21).
 const NONE = "No copies are waiting.";
@@ -42,11 +65,12 @@ const onlyIgnored = (n: number) => `Nothing to review (${counted(n)} only in pat
 
 // How the command reaches the user, Docker and git. `ask` and `open` only with a terminal: the discard's y/n question,
 // and the review drawn in full screen (cli.tsx), resolving once the screen is gone. `data` is a test's data folder.
+// `readOnly`: a writer's copy, drawn as the read-only changes screen (release 12b plan, step 32; Review.tsx).
 export interface ReviewIo {
   out: (line: string) => void;
   err: (line: string) => void;
   ask?: (question: string) => Promise<boolean>;
-  open?: (copy: ReviewCopy, protection: Protection) => Promise<ReviewEnd>;
+  open?: (copy: ReviewCopy, protection: Protection, readOnly?: boolean) => Promise<ReviewEnd>;
   run?: DockerRun;
   gitSettings?: (root: string) => Promise<GitSettings | undefined>;
   data?: string;
@@ -61,7 +85,8 @@ export const appliedSomething = (outcomes: Done[]) =>
   outcomes.some((o) => o.result === "applied" || (o.result === "conflict" && o.mergedTo !== undefined));
 
 // `tachi review` lists the copies waiting, `tachi review <name>` opens one, and `tachi review <name> --discard` discards
-// one after asking. The exit code: 0, or 1 when nothing was done.
+// one after asking. The exit code: 0, or 1 when nothing was done. Release 12b plan, step 32: a writer's kept copy, named
+// `<session>/<tN>` as listed, is opened or discarded by reviewWriter.
 export async function reviewCommand(args: string[], io: ReviewIo): Promise<number> {
   const data = io.data ?? dataDir();
   const [name, flag, ...rest] = args;
@@ -71,7 +96,9 @@ export async function reviewCommand(args: string[], io: ReviewIo): Promise<numbe
     return 1;
   }
   const discard = flag !== undefined;
-  if (!(await copyNamed(name, data))) {
+  const copyMode = (await copyNamed(name, data)) !== undefined;
+  const writer = !copyMode && (await writersWaiting(data)).some((w) => w.name === name);
+  if (!copyMode && !writer) {
     io.err(visible(unknown(name)));
     return 1;
   }
@@ -79,6 +106,7 @@ export async function reviewCommand(args: string[], io: ReviewIo): Promise<numbe
     io.err(visible(noTerminal(name)));
     return 1;
   }
+  if (writer) return reviewWriter(name, discard, data, io);
   return withLock(copyLock(path.join(data, "copies", name)), async () => {
     // Read again once the lock is held: the review waited for may have removed it.
     const copy = await copyNamed(name, data);
@@ -101,9 +129,13 @@ export async function reviewCommand(args: string[], io: ReviewIo): Promise<numbe
 // oldest first. Each row is said once counted, as a copy holding a large project takes a second or two (measured at Task
 // 21: 1.2-1.8 s on this repo's 15,336 entries). A copy whose box may still run (boxCheck) is listed without its changes,
 // as nothing on the host opens a path in the box's folder while the box runs (release 7 design).
+// Release 12b plan, step 32: then the writers' kept copies (W81), each session's in the order of its oldest copy, each
+// copy under its own name with the folder it applies to now and its changes as its read-only screen lists them; a nested
+// one right under its parent, two more spaces in, while the parent's copy is kept, and otherwise alone.
 async function list(data: string, io: ReviewIo): Promise<number> {
   const copies = await copiesWaiting(data);
-  if (!copies.length) {
+  const writers = await writersWaiting(data);
+  if (!copies.length && !writers.length) {
     io.out(NONE);
     return 0;
   }
@@ -120,7 +152,28 @@ async function list(data: string, io: ReviewIo): Promise<number> {
     }
     io.out(visible(`  ${c.session}  ${c.manifest.root}  ${when(c.manifest.at)}  ${n}`));
   }
+  const oldest = (session: string) => writers.filter((w) => w.session === session).map((w) => w.manifest.at).sort()[0]!;
+  const sessions = [...new Set(writers.map((w) => w.session))].sort((a, b) => oldest(a).localeCompare(oldest(b)) || a.localeCompare(b));
+  for (const session of sessions) {
+    const mine = writers.filter((w) => w.session === session).sort(byId);
+    const parentOf = (w: WriterKept) => mine.find((p) => p.record.id === w.record.parent);
+    for (const top of mine.filter((w) => parentOf(w) === undefined)) {
+      await writerLine(top, data, io, false);
+      for (const child of mine.filter((w) => parentOf(w) === top)) await writerLine(child, data, io, true);
+    }
+  }
   return 0;
+}
+
+// One writer's row (W81); with its changes unreadable, today's words for that in place of its count.
+async function writerLine(w: WriterKept, data: string, io: ReviewIo, nested: boolean): Promise<void> {
+  const folder = (await appliesTo(w, data))?.folder ?? w.record.to;
+  const at = when(w.manifest.at);
+  try {
+    io.out(visible(writerRow(w.name, w.record.description, folder, at, await listedCount(w), nested)));
+  } catch (err) {
+    io.out(visible(`${nested ? "  " : ""}  ${w.name} (${w.record.description})  ${folder}  ${at}  ${uncounted(errorText(err))}`));
+  }
 }
 
 // Local time, to the minute, the same on every system.
@@ -271,6 +324,268 @@ export async function dropIfNothing(copy: ReviewCopy, say: (line: string) => voi
     return visible(notRemoved(errorText(err), copy.folder));
   }
   return found.ignored ? onlyIgnored(found.ignored) : NOTHING_CHANGED;
+}
+
+// Release 12b plan, step 32 (A10; choices 10, 22, 26; design, "Leftovers"): writers' kept copies, each named
+// `<session>/<tN>`, matched against these names exactly and never read as a path. A copy still under its holding name (its
+// writer or its merge still running, or left so by a crash or an unconfirmed box) is not among them.
+interface WriterKept extends KeptCopy { session: string; name: string }
+
+async function writersWaiting(data: string): Promise<WriterKept[]> {
+  const sessions = await readdir(path.join(data, "writers"), { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return [];
+    throw err;
+  });
+  const found: WriterKept[] = [];
+  for (const s of sessions) {
+    if (!s.isDirectory()) continue;
+    for (const k of await keptCopies(s.name, data)) found.push({ ...k, session: s.name, name: `${s.name}/${path.basename(k.folder)}` });
+  }
+  return found;
+}
+
+const byId = (a: WriterKept, b: WriterKept) => a.record.id.localeCompare(b.record.id, undefined, { numeric: true });
+const there = (p: string) => lstat(p).then(() => true, () => false);
+
+// How many changes a writer's read-only screen lists (Review.tsx, shownOnly): its changes less what git ignores.
+const listedCount = async (w: { manifest: Manifest; folder: string }) =>
+  (await changes(w.manifest, path.join(w.folder, "work"))).changes.filter((c) => !c.ignored).length;
+
+// Where a writer's copy applies now (part 3; answer 115): the folder it was taken from; a nested one's parent's copy while
+// that is kept (its manifest under its final name), else the parent's destination; a destination that is copy mode's
+// session copy, that copy while it is kept, else the real project its record names. A copy kept or held is not gone: one
+// still under its holding name counts as not kept (answer 115, question 3). `gone`: W82, when that is not the folder it
+// was taken from. None for a copy-mode copy whose record names no project (one recorded before step 32) once the session's
+// copy is not kept.
+type Applies = { folder: string; backups: BackupsFor; gone?: string };
+async function appliesTo(w: WriterKept, data: string): Promise<Applies | undefined> {
+  const { id, parent, to, project } = w.record;
+  const sessionCopy = path.join(data, "copies", w.session);
+  const destination = async (folder: string): Promise<Applies | undefined> => {
+    if (!isSessionWork(folder, w.session, data)) return { folder, backups: { kind: "project", project: folder } };
+    if (await there(path.join(sessionCopy, MANIFEST))) return { folder, backups: { kind: "session", data } };
+    return project === undefined ? undefined : { folder: project, backups: { kind: "project", project } };
+  };
+  if (parent !== undefined) {
+    const copy = path.join(path.dirname(w.folder), parent);
+    if (await there(path.join(copy, MANIFEST))) return { folder: path.join(copy, "work"), backups: { kind: "writer", data, parent } };
+    const at = w.parent?.to === undefined ? undefined : await destination(w.parent.to);
+    return at && { ...at, gone: parentGone(id, parent, at.folder) };
+  }
+  const at = await destination(to);
+  return at && (at.folder === to ? at : { ...at, gone: sessionCopyGone(id, at.folder) });
+}
+
+// Whether `folder` is copy mode's session copy's work/ of `session`, as a writer's record names it (by its real path).
+function isSessionWork(folder: string, session: string, data: string): boolean {
+  try {
+    return folder === sessionWork(session, realpathSync.native(data));
+  } catch {
+    return false;
+  }
+}
+
+// A copy's family (A24), read with no lock held: the session's copy in copy mode, when it is there; its parent's copy,
+// kept or held, when it is there; the copy itself; and its kept children, by their ids.
+interface Family { session?: string; parent?: string; own: string; children: WriterKept[] }
+async function familyOf(name: string, data: string): Promise<{ w: WriterKept; family: Family } | undefined> {
+  const all = await writersWaiting(data);
+  const w = all.find((k) => k.name === name);
+  if (!w) return undefined;
+  const { parent, to, project } = w.record;
+  const copyMode = project !== undefined || isSessionWork(to, w.session, data) || (w.parent !== undefined && isSessionWork(w.parent.to, w.session, data));
+  const sessionCopy = path.join(data, "copies", w.session);
+  const parentCopy = parent === undefined ? undefined : path.join(path.dirname(w.folder), parent);
+  const children = all.filter((k) => k.session === w.session && k.record.parent === w.record.id).sort(byId);
+  return {
+    w,
+    family: {
+      ...(copyMode && (await there(sessionCopy)) ? { session: sessionCopy } : {}),
+      ...(parentCopy !== undefined && (await there(parentCopy)) ? { parent: parentCopy } : {}),
+      own: w.folder,
+      children,
+    },
+  };
+}
+const sameFamily = (a: Family, b: Family) =>
+  a.session === b.session && a.parent === b.parent && a.own === b.own && a.children.map((c) => c.folder).join("\n") === b.children.map((c) => c.folder).join("\n");
+
+// `fn` run under the family's locks, taken from the top down (A24): the session's copy's, the parent's, the copy's own,
+// then its kept children's by their ids, each held until `fn` returns (withLock). With them held everything is read again:
+// the copy gone (another command applied or discarded it meanwhile) gives GONE; a family that changed lets every lock go
+// and starts again. `waiting` is said while another process holds the copy's own lock.
+const GONE = Symbol("gone");
+async function inFamily<T>(name: string, data: string, waiting: () => void, fn: (w: WriterKept, family: Family) => Promise<T>): Promise<T | typeof GONE> {
+  for (;;) {
+    const first = await familyOf(name, data);
+    if (!first) return GONE;
+    const f = first.family;
+    const files = [...(f.session ? [copyLock(f.session)] : []), ...(f.parent ? [writerLock(f.parent)] : []), writerLock(f.own), ...f.children.map((c) => writerLock(c.folder))];
+    const own = writerLock(f.own);
+    const work = async (): Promise<{ done: T } | { again: true } | typeof GONE> => {
+      const now = await familyOf(name, data);
+      if (!now) return GONE;
+      if (!sameFamily(f, now.family)) return { again: true };
+      return { done: await fn(now.w, now.family) };
+    };
+    const locked = files.reduceRight<() => Promise<{ done: T } | { again: true } | typeof GONE>>(
+      (inner, file) => () => withLock(file, inner, file === own ? waiting : undefined),
+      work,
+    );
+    const got = await locked();
+    if (got === GONE) return GONE;
+    if ("done" in got) return got.done;
+  }
+}
+
+// Opens or discards a writer's kept copy (part 1 to 6), under its family's locks. An open: where it applies is worked out
+// afresh; a box over that folder, or one that cannot be told, refuses it before anything is shown (part 4); its newest
+// log's recovery (part 5); then the read-only screen, W83 and, on a yes, the merge (openWriter). A discard: its newest
+// log's recovery too (answer 115, question 4), then the question and the removal (discardWriter).
+async function reviewWriter(name: string, discard: boolean, data: string, io: ReviewIo): Promise<number> {
+  const run = io.run ?? docker;
+  const got = await inFamily(name, data, () => io.out(WAITING), async (w, family) => {
+    const at = await appliesTo(w, data);
+    if (!discard && at === undefined) {
+      io.err(visible(nothingMerged(w.record.id, NOT_MERGED.failed, false)));
+      io.err(visible(kept(name)));
+      return 1;
+    }
+    if (!discard && (await boxOver(at!.folder, run)) !== "none") {
+      io.err(visible(busy(name)));
+      return 1;
+    }
+    const recovered = await recover(w, data, run, io, discard);
+    if (recovered !== undefined) return recovered;
+    return discard ? discardWriter(w, family, io) : openWriter(w, at!, data, run, io);
+  });
+  if (got === GONE) {
+    io.err(visible(unknown(name)));
+    return 1;
+  }
+  return got;
+}
+
+// The recovery of the copy's newest log, when a merge of it was cut short (step 17's recoverMerge, which takes that log's
+// target's merge lock and asks Docker about that target itself), its records for Restore code taken back as a launch takes
+// them (takeBackRecords, takeBackOnce; step 31). W79 or W80 said. A box over the log's target, or one that cannot be told,
+// leaves the log for later and refuses with the busy line. A log that cannot be read, or an undo that failed, stops an open
+// with the kept line; a discard goes on to its question, the user told.
+async function recover(w: WriterKept, data: string, run: DockerRun, io: ReviewIo, discard: boolean): Promise<number | undefined> {
+  const { id } = w.record;
+  const got = await recoverMerge(w.folder, { data, run, say: (line) => io.out(visible(line)) });
+  if (got.kind === "undone" || got.kind === "none") await takeBackRecords(w.folder);
+  if (got.kind === "later") {
+    io.err(visible(busy(w.name)));
+    return 1;
+  }
+  if (got.kind === "undone") io.out(visible(got.changed.length ? `${mergeUndone(id, got.target)} ${undoneSince(got.changed)}` : mergeUndone(id, got.target)));
+  if (got.kind !== "notUndone" && got.kind !== "unread") return undefined;
+  io.err(visible(got.kind === "unread" ? got.error : mergeNotUndone(id, got.target, got.notPut)));
+  if (discard) return undefined;
+  io.err(visible(kept(w.name)));
+  return 1;
+}
+
+// The read-only screen of the copy's changes (W82 first when it applies elsewhere), with the protection git's settings
+// name for the folder it applies to; then W83; on a yes, the merge under that folder's merge lock, taken last of all, a box
+// over it asked about again inside it (part 6), checked and written as a merge in a session is (steps 15 and 16), with
+// nothing asked inside the lock. W84 (and W67's line) and the copy removed; W85 and the copy kept; or, when the merge
+// fails, W71's words and the kept line, W80 before them when an undo failed (answer 115, question 2).
+async function openWriter(w: WriterKept, at: Applies, data: string, run: DockerRun, io: ReviewIo): Promise<number> {
+  const { id } = w.record;
+  let protection: Protection;
+  try {
+    protection = protectionOf(await (io.gitSettings ?? gitSettings)(at.folder));
+  } catch (err) {
+    io.err(visible(reviewUnopened(errorText(err))));
+    io.err(visible(kept(w.name)));
+    return 1;
+  }
+  if (at.gone) io.out(visible(at.gone));
+  const n = await listedCount(w).catch(() => undefined);
+  await io.open!({ session: w.name, folder: w.folder, manifest: w.manifest }, protection, true);
+  // Changes that cannot be read: the screen said why.
+  if (n === undefined || !(await io.ask!(visible(reviewQuestion(n, at.folder))))) {
+    io.out(visible(kept(w.name)));
+    return n === undefined ? 1 : 0;
+  }
+  const failed = (why: string) => {
+    io.err(visible(nothingMerged(id, why, false)));
+    io.err(visible(kept(w.name)));
+    return 1;
+  };
+  type Merged = "busy" | "failed" | { conflicts: string[] } | { written: Written | undefined; count: number; leftOut: { path: string; why: string }[] };
+  const merged = await inMergeLock(
+    at.folder,
+    async (): Promise<Merged> => {
+      if ((await boxOver(at.folder, run)) !== "none") return "busy";
+      const copy = { folder: w.folder, manifest: w.manifest };
+      const root = realpathSync.native(at.folder);
+      const protectedOf = (rel: string) => protectedPart(root, path.join(root, ...rel.split("/")), protection.hooks, protection.files, process.platform, w.manifest.ignoresCase);
+      const plan = await checkMerge(copy, { host: at.folder }, { protectedOf }).catch(() => undefined);
+      if (!plan) return "failed";
+      if (plan.conflicts.length) return { conflicts: plan.conflicts.map((c) => c.path) };
+      // Every change left out (only git-ignored files, say): nothing to write.
+      if (!plan.write.length) return { written: undefined, count: 0, leftOut: plan.leftOut };
+      const backups = backupsPlace(at.backups, w.session, id);
+      return { written: await writeMerge(copy, { host: at.folder }, at.folder, plan, { backups }), count: plan.write.length, leftOut: plan.leftOut };
+    },
+    { data, say: (line) => io.out(visible(line)) },
+  ).catch((): Merged => "failed");
+  if (merged === "busy") {
+    io.err(visible(busy(w.name)));
+    return 1;
+  }
+  if (merged === "failed") return failed(NOT_MERGED.failed);
+  if ("conflicts" in merged) {
+    io.err(visible(reviewConflict(at.folder, merged.conflicts)));
+    return 1;
+  }
+  const { written } = merged;
+  if (written?.kind === "refused") return failed(undoneWhy(written.why));
+  if (written?.kind === "undone") return failed(undoneWhy(written.error));
+  if (written?.kind === "notUndone") {
+    io.err(visible(mergeNotUndone(id, at.folder, written.notPut)));
+    io.err(visible(kept(w.name)));
+    return 1;
+  }
+  io.out(visible(mergedInto(merged.count, at.folder)));
+  if (merged.leftOut.length) io.out(visible(notMerged(merged.leftOut)));
+  if (merged.count && at.backups.kind === "project") await io.applied?.(at.folder);
+  return (await removeAll([w], io)) ? 0 : 1;
+}
+
+// The question, today's or, with kept children, W86 naming them; then the children's copies removed and the copy's own.
+async function discardWriter(w: WriterKept, family: Family, io: ReviewIo): Promise<number> {
+  const children = family.children;
+  if (children.length) {
+    if (!(await io.ask!(visible(discardNested(w.record.id, children.map((c) => ({ id: c.record.id, description: c.record.description }))))))) {
+      io.out(NOTHING_DISCARDED);
+      return 0;
+    }
+  } else if (!(await io.ask!(discardAsked("y/n")))) {
+    io.out(visible(kept(w.name)));
+    return 0;
+  }
+  if (!(await removeAll([...children, w], io))) return 1;
+  io.out(DISCARDED);
+  return 0;
+}
+
+// Each copy removed in turn, as discard removes copy mode's (the removing line first; through Ctrl-C); false, its line
+// said, at the first that cannot be.
+async function removeAll(copies: WriterKept[], io: ReviewIo): Promise<boolean> {
+  for (const c of copies) {
+    io.out(removing(fileCount(c.manifest)));
+    try {
+      await uninterrupted(() => (io.remove ?? removeWriter)(c.folder));
+    } catch (err) {
+      io.err(visible(notRemoved(errorText(err), c.folder)));
+      return false;
+    }
+  }
+  return true;
 }
 
 // Runs `fn` with Ctrl-C set aside: removeCopy deletes the manifest first, so a copy stopped midway is never listed again,

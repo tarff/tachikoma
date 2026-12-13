@@ -40,8 +40,11 @@ import {
 
 // Who started the copy and where its changes go, written once as the copy is made and never changed: the writer's id
 // and few words, its parent's id for a nested writer, the session's process (the plan's A23, so a later launch can
-// tell the session has ended), and `to`, the folder it copied from, which its changes merge into.
-export interface WriterRecord { id: string; description: string; parent?: string; pid: number; to: string }
+// tell the session has ended), and `to`, the folder it copied from, which its changes merge into. Release 12b plan, step
+// 32 (answer 115): `project`, for a copy taken from copy mode's session copy, or from a nested writer's parent's that has
+// one, the real project, where `tachi review` merges it once the session's copy is gone. A record without it (from
+// before step 32, or when the session copy's manifest could not be read) has no such place.
+export interface WriterRecord { id: string; description: string; parent?: string; pid: number; to: string; project?: string }
 // Where a kept nested writer's copy applies, written into its own folder when it is kept (design, "Leftovers"): its
 // parent's copy (that writer's folder) while that is kept, else the parent's own destination.
 export interface Applies { copy: string; to: string }
@@ -100,7 +103,15 @@ export async function writerCopy(
     made = true;
     privateDir(folder);
     const { description, parent } = writer;
-    const record: WriterRecord = { id: writer.id, description, ...(parent === undefined ? {} : { parent }), pid: process.pid, to: real };
+    const project = await projectOf(real, writer.session, parent, data);
+    const record: WriterRecord = {
+      id: writer.id,
+      description,
+      ...(parent === undefined ? {} : { parent }),
+      pid: process.pid,
+      to: real,
+      ...(project === undefined ? {} : { project }),
+    };
     writePrivate(path.join(folder, RECORD), `${JSON.stringify(record, null, 2)}\n`);
     const got = await snapshot(real, writer.session, data, { folder, signal: opts.signal, copied: opts.copied, ignoresCase: () => folds, box });
     return { folder, ...got, record };
@@ -128,6 +139,25 @@ async function unmade(from: string, top: string): Promise<void> {
     }
     if (dir === top) return;
   }
+}
+
+// The real project a copy taken from `real` belongs to, when `real` is copy mode's session copy's work/ (release 12b plan,
+// step 32; answer 115): the root its manifest names, under its holding name while the session runs, else its final one;
+// for a nested writer, its parent's record's. None otherwise, or when that cannot be read.
+export const sessionWork = (session: string, data: string) => path.join(data, "copies", session, "work");
+async function projectOf(real: string, session: string, parent: string | undefined, data: string): Promise<string | undefined> {
+  if (parent !== undefined) return (await readJson<WriterRecord>(path.join(writers(session, data), parent, RECORD)).catch(() => undefined))?.project;
+  const work = sessionWork(session, data);
+  try {
+    if (realpathSync.native(work) !== real) return undefined;
+  } catch {
+    return undefined;
+  }
+  for (const name of [PENDING, MANIFEST]) {
+    const root = (await readJson<Manifest>(path.join(path.dirname(work), name)).catch(() => undefined))?.root;
+    if (typeof root === "string") return root;
+  }
+  return undefined;
 }
 
 // The bytes of the files the snapshot would copy from `root`: `.git` and `.tachikoma` left out, no link followed (a
@@ -261,7 +291,8 @@ type Recorded = { folder: string; record: WriterRecord };
 // touched), or that has its "taken" row. A row that cannot be written leaves its record not known, which Restore code
 // asks about. A record already taken back (its "taken" row failed, or a launch died before it) is not taken back again
 // (takeBackOnce; answer 113).
-async function takeBackRecords(folder: string): Promise<void> {
+// `tachi review` takes them back the same way after its own recovery (release 12b plan, step 32).
+export async function takeBackRecords(folder: string): Promise<void> {
   const log = await newestLog(folder).catch(() => undefined);
   if (log?.ended !== "undone" || !log.records?.length || log.taken) return;
   for (const r of log.records) if (!log.left?.includes(r.path)) takeBackOnce(r.record);

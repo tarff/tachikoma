@@ -315,13 +315,14 @@ if (verb === "sandbox") {
 // exit handler runs; in the review it is a key, and a discard's removal goes on through it (copies.ts, uninterrupted).
 // The signals that end a session end it the same way, the terminal put back. After a review that applied something, the
 // project's index is refreshed once (search/once.ts; release 11 plan, step 17), its wait said in grey as -p says it; a
-// Ctrl-C then ends the program, and its search process with it.
+// Ctrl-C then ends the program, and its search process with it. Release 12b plan, step 32: the copies writers kept too,
+// a writer's opened on the read-only changes screen, then merged after one yes-or-no question (copies.ts, reviewWriter).
 if (verb === "review") {
   process.on("SIGINT", () => process.exit(128 + constants.signals.SIGINT));
   for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning));
   try {
     const code = await reviewCommand(process.argv.slice(3), {
-      ...(process.stdin.isTTY ? { ask: askAtStart, open: async (copy, protection) => (await screens()).drawReview(copy, protection) } : {}),
+      ...(process.stdin.isTTY ? { ask: askAtStart, open: async (copy, protection, readOnly) => (await screens()).drawReview(copy, protection, readOnly) } : {}),
       out: (line) => console.log(line),
       err: (line) => console.error(line),
       applied: (root) =>
