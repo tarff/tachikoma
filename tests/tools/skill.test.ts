@@ -1,18 +1,25 @@
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import { Declined, PermissionGate } from "../../src/core/permissions.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { Declined, type Mode, PermissionGate } from "../../src/core/permissions.js";
 import { Session } from "../../src/core/session.js";
-import { Tasks } from "../../src/core/tasks.js";
-import type { Provider } from "../../src/core/types.js";
+import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
+import type { CompletionRequest, Provider, Turn } from "../../src/core/types.js";
+import { type Kit, mergeCopy } from "../../src/core/writer.js";
+import { WHERE } from "../../src/core/writerText.js";
 import type { ExecResult, Executor } from "../../src/exec/executor.js";
+import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import { combine } from "../../src/hooks/answer.js";
 import type { Hooks } from "../../src/hooks/hooks.js";
 import type { Invoking } from "../../src/skills/invoke.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
 import { type Kept, Registry, SUPERPOWERS } from "../../src/skills/registry.js";
 import { DEFAULT_TIMEOUT } from "../../src/tools/commands.js";
+import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { skillTool } from "../../src/tools/skill.js";
+import { defineTool } from "../../src/tools/tool.js";
 import { Bus, callTool, FakeProvider, reply, standInRun, tempContext, tempDir } from "../helpers.js";
 
 // The `skill` tool (release 10 plan, step 12; Q6 (a)): its description holds the list of skills the model may use
@@ -321,5 +328,117 @@ describe("skill tool, the skill's folder line", () => {
     const project = path.join(await realpath(root), ".tachikoma", "skills", "ours");
     expect(await begins("mine")).toBe(line(user).trimEnd());
     expect(await begins("ours")).toBe(line(project).trimEnd());
+  });
+});
+
+// Release 12b plan, step 30 (choices 8 and 18): a fork skill whose `agent` is left out or is general-purpose runs as a
+// writer, in its own copy, merged back as delegate's writers are (step 20); Explore, Plan or any other name as a
+// reader. Its commands run first, on the lead's side, through the lead's gate and in its folder, before any copy is
+// made, and their output is in the writer's task. Real temporary folders, the data folder moved there; fake models.
+describe("skill tool, a fork skill that writes", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  // A model that keeps each request's system prompt and tool names as well as its messages.
+  class Seeing extends FakeProvider {
+    readonly asked: { system: string; tools: string[] }[] = [];
+    override async complete(req: CompletionRequest): Promise<Turn> {
+      this.asked.push({ system: req.system, tools: req.tools.map((t) => t.name) });
+      return super.complete(req);
+    }
+  }
+  // A shell tool standing in for a writer's own in its box, so a skill can be seen to take it away.
+  const shellStandIn = defineTool("shell", "Runs a command.", z.object({ command: z.string() }), async () => "ran");
+
+  // A project holding a.txt, a writer's kit over it whose merge is the real one through the lead's gate in `mode`
+  // (answering `answer` to a merge question and yes to any other), and the skill tool over `skills` with that gate,
+  // Tasks and a stand-in for the commands that records where each ran and whether any copy existed by then.
+  async function world(skills: Skill[], o: { mode: Mode; worker: Provider; answer?: boolean; tools?: Kit["tools"]; wait?: boolean }) {
+    const top = tempDir("tachi-forkwrite-");
+    const data = path.join(top, "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    const project = path.join(top, "project");
+    await mkdir(project);
+    await writeFile(path.join(project, "a.txt"), "old\n");
+    const copies = () => existsSync(path.join(data, "writers"));
+    const asked: string[] = [];
+    const gate = new PermissionGate(o.mode, async (summary) => (asked.push(`${summary}${copies() ? " (a copy exists)" : ""}`), summary.startsWith("merge ") ? o.answer ?? true : true), undefined, { root: project });
+    const merge: Kit["merge"] = (copy, answer, w) =>
+      mergeCopy(copy, answer, w, { gate, folder: project, data, where: WHERE.project, filesChanged: () => {}, say: () => {} });
+    const kit: Kit = { folder: project, data, session: () => "s1", tools: o.tools ?? WRITER_TOOLS, instructions: "", merge };
+    const ctx = { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate };
+    const tasks = new Tasks({ bus: new Bus(), max: 8, worker: () => o.worker, system: "sub", tools: SUBAGENT_TOOLS, ctx, kit });
+    const ran: string[] = [];
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("not used")),
+      start: (handed, cwd) => {
+        const command = handed.replace(/^exec 2>&1\n/, "");
+        ran.push(`${command} in ${cwd}${copies() ? " (a copy exists)" : ""}`);
+        return standInRun(Promise.resolve({ code: 0, signal: null, stdout: `out of ${command}\n`, stderr: "" }));
+      },
+    };
+    const more = () => ({ gate, executor, cwd: project, projectDir: project, fork: { tasks, wait: o.wait ?? false } });
+    const s = setup(skills, [], { more });
+    const a = () => readFileSync(path.join(project, "a.txt"), "utf8");
+    return { ...s, project, data, asked, ran, tasks, ctx, a, copies };
+  }
+  const writes = () => [callTool("w1", "write_file", { path: "a.txt", content: "new\n" }), reply("changed a.txt")];
+
+  it("runs agent left out or general-purpose as a writer and Explore, Plan or another name as a reader, typed or " +
+    "called, its commands first through the lead's gate in its folder", async () => {
+    const cases: [string, boolean][] = [
+      ["", true], ["agent: general-purpose\n", true], ["agent: Explore\n", false], ["agent: Plan\n", false],
+      ["agent: reviewer\n", false],
+    ];
+    for (const [agent, writer] of cases)
+      for (const way of ["typed", "called"] as const) {
+        const said = `${agent}${way}`;
+        const forky = skillOf("forky", `context: fork\n${agent}`);
+        const worker = new Seeing("w", writer ? writes() : [reply("found it")]);
+        const w = await world([forky], { mode: "project", worker });
+        if (way === "called") expect(await w.tool.run({ skill: "forky" }, w.ctx), said).toMatch(/^Started t1 in the background/);
+        else {
+          const session = new Session({ lead: new FakeProvider("a", [reply("ok")]), tools: [w.tool], system: "t", ctx: w.ctx, bus: new Bus(), skills: w.tool });
+          await session.send("/forky", undefined, undefined, undefined, w.tool.typed(forky, ""));
+        }
+        expect(w.ran, said).toEqual([`echo forky in ${w.project}`]);
+        expect(w.asked.filter((q) => q.startsWith("run ")), said).toEqual(["run for /forky: echo forky"]);
+        const done = await (w.tasks.all[0] as SubagentTask).done;
+        expect(String(worker.seen[0]![0]!.parts[0]!.type === "text" && worker.seen[0]![0]!.parts[0]!.text), said)
+          .toContain("forky : out of echo forky\n");
+        expect([worker.asked[0]!.tools.includes("write_file"), worker.asked[0]!.system.startsWith("You are a Tachikoma subagent. The lead agent gave you one task, which may change files.")], said)
+          .toEqual([writer, writer]);
+        expect([w.a(), w.copies()], said).toEqual(writer ? ["new\n", true] : ["old\n", false]);
+        expect(done.text, said).toBe(writer ? "changed a.txt\n\nMerged 1 file from t1: a.txt." : "found it");
+      }
+  });
+
+  it("asks a typed writing fork's merge question in ask mode: a yes merges, a no leaves the project as it was",
+    async () => {
+      for (const answer of [true, false]) {
+        const forky = skillOf("forky", "context: fork\n");
+        const w = await world([forky], { mode: "ask", worker: new Seeing("w", writes()), answer });
+        const session = new Session({ lead: new FakeProvider("a", [reply("ok")]), tools: [w.tool], system: "t", ctx: w.ctx, bus: new Bus(), skills: w.tool });
+        await session.send("/forky", undefined, undefined, undefined, w.tool.typed(forky, ""));
+        const done = await (w.tasks.all[0] as SubagentTask).done;
+        expect(w.asked.filter((q) => !q.startsWith("write ")), String(answer)).toEqual([
+          "run for /forky: echo forky",
+          "merge t1 (skill forky)'s changes into your project: 1 file (a copy exists)",
+        ]);
+        expect(w.a(), String(answer)).toBe(answer ? "new\n" : "old\n");
+        expect(done.state).toBe("done");
+        expect(done.text).toContain(answer ? "Merged 1 file from t1: a.txt." : "Nothing was merged from t1: the user said no to the merge.");
+      }
+    });
+
+  it("takes a writing fork's shell away for disallowed-tools: Bash, from its tools and its prompt's names", async () => {
+    for (const [front, kept] of [["", true], ["disallowed-tools: Bash\n", false]] as const) {
+      const forky = skillOf("forky", `context: fork\n${front}`);
+      const worker = new Seeing("w", [reply("nothing to change")]);
+      const w = await world([forky], { mode: "project", worker, tools: [...WRITER_TOOLS, shellStandIn], wait: true });
+      expect(await w.tool.run({ skill: "forky" }, w.ctx)).toBe("nothing to change\n\nt1 changed no file, so there was nothing to merge.");
+      const names = worker.asked[0]!.system.split("\n").find((l) => l.startsWith("Your tools include "))!;
+      expect([worker.asked[0]!.tools.includes("shell"), /\bshell\b/.test(names), worker.asked[0]!.tools.includes("write_file")], front)
+        .toEqual([kept, kept, true]);
+    }
   });
 });

@@ -17,6 +17,7 @@ export interface Fields {
   disallowedTools?: string[];
   shell?: string;
   context?: string;
+  agent?: string;
   model?: string;
   effort?: string;
   paths?: string[];
@@ -39,7 +40,8 @@ export interface Frontmatter {
   unclosed?: string;
 }
 
-const NOT_ACTED_ON = ["allowed-tools", "hooks", "agent", "license", "compatibility", "metadata"];
+// `agent` left this list in release 12b (plan, step 30; choice 8): a fork skill's `agent` says whether it writes.
+const NOT_ACTED_ON = ["allowed-tools", "hooks", "license", "compatibility", "metadata"];
 
 const TEXT = "text";
 const FLAG = "true or false";
@@ -75,6 +77,7 @@ const FIELDS: [string, keyof Fields, string, (v: unknown) => unknown][] = [
   ["disallowed-tools", "disallowedTools", WORDS, (v) => words(v, byTools)],
   ["shell", "shell", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["context", "context", TEXT, (v) => (typeof v === "string" ? v : undefined)],
+  ["agent", "agent", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["model", "model", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["effort", "effort", TEXT, (v) => (typeof v === "string" ? v : undefined)],
   ["paths", "paths", WORDS, (v) => words(v, byCommas)],
@@ -82,8 +85,9 @@ const FIELDS: [string, keyof Fields, string, (v: unknown) => unknown][] = [
 ];
 
 // The fields that take something away from a skill (load.ts says what one of the wrong kind does). Empty or null is
-// of the wrong kind there, not left out, as a restriction is never lost without a word (Codex's final review).
-export const RESTRICTIONS = ["disable-model-invocation", "disallowed-tools"];
+// of the wrong kind there, not left out, as a restriction is never lost without a word (Codex's final review). `agent`
+// is one (release 12b plan, step 30; answers.md, answer 107): left out, a fork skill writes.
+export const RESTRICTIONS = ["disable-model-invocation", "disallowed-tools", "agent"];
 
 // `---` on the first line, then the YAML, then `---` on a line of its own; a file without them is all body.
 const FENCE = /^\uFEFF?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;

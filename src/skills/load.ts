@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { visible } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
+import { agentNotRead } from "../core/writerText.js";
 import { readFrontmatter, RESTRICTIONS } from "./frontmatter.js";
 import { walk } from "./walk.js";
 
@@ -27,6 +28,7 @@ export interface Skill {
   disallowedTools: string[];
   shell?: string;
   context?: string;
+  agent?: string;
   model?: string;
   effort?: string;
   paths: string[];
@@ -62,6 +64,12 @@ export { RESTRICTIONS };
 const NAMED_RESTRICTION = /^[ \t]*(["']?)(disable-model-invocation|disallowed-tools)\1[ \t]*:/m;
 
 export const skipped = (folder: string, why: string) => `Skipped the skill in ${visible(folder)}: ${why}.`;
+
+// A fork skill's `agent` (release 12b plan, step 30; choice 8): left out or `general-purpose`, the skill writes;
+// `Explore` and `Plan` read, and so does any other name, as Tachikoma does not read agent files, which its load line
+// says (W89). Names are matched as Claude Code writes them (answers.md, answer 107).
+const READERS = ["Explore", "Plan"];
+export const writes = (skill: Pick<Skill, "agent">) => skill.agent === undefined || skill.agent === "general-purpose";
 
 // The skill in `folder` whose SKILL.md holds `text`.
 export function skillFrom(text: string, folder: string, source: Source): Loaded {
@@ -99,6 +107,10 @@ export function skillFrom(text: string, folder: string, source: Source): Loaded 
       "so it loads with no settings, the whole file as its steps.");
   for (const i of f.ignored)
     lines.push(`The skill in ${visible(folder)}: its "${i.field}" field is not ${i.want}, so it is not used.`);
+  // W89, only for a skill that forks, the only kind `agent` decides anything for (answer 107).
+  const { agent } = f.fields;
+  if (f.fields.context === "fork" && !writes(f.fields) && !READERS.includes(agent!))
+    lines.push(`The skill in ${visible(folder)}: ${agentNotRead(visible(agent!))}.`);
   const { name: _, ...fields } = f.fields;
   const skill: Skill = {
     name,

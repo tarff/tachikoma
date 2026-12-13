@@ -185,6 +185,34 @@ describe("skillFrom", () => {
       .toBe(true);
   });
 
+  // Release 12b plan, step 30 (choice 8; answers.md, answer 107): `agent` is a restriction, so one of the wrong kind or
+  // empty skips the skill, as a fork it would otherwise run as a writer.
+  it("skips the whole skill, with one line, when agent is of the wrong kind or empty", () => {
+    for (const yaml of ["agent: [Explore]", "agent: 3", "agent:", "agent: null"])
+      expect(skillFrom(text(`description: d\ncontext: fork\n${yaml}`), folder, "builtin"), yaml).toEqual({
+        lines: [`Skipped the skill in ${folder}: its "agent" field is not text, ` +
+          `and a skill is not loaded without its restrictions.`],
+      });
+  });
+
+  // W89: a fork skill with an `agent` name Tachikoma does not know runs as a reader, and its load line says so; the
+  // names are matched exactly as Claude Code writes them, so any other spelling is unknown. Only a fork is noted.
+  it("notes a fork skill's unknown agent name in one line, and no other agent or a skill that does not fork", () => {
+    const fork = (agent: string) => skillFrom(text(`description: d\ncontext: fork${agent}`), folder, "builtin");
+    for (const agent of ["", "\nagent: general-purpose", "\nagent: Explore", "\nagent: Plan"]) {
+      const { skill, lines } = fork(agent);
+      expect([skill?.name, lines], agent).toEqual(["deploy-staging", []]);
+    }
+    for (const name of ["reviewer", "explore", "General-Purpose"]) {
+      const { skill, lines } = fork(`\nagent: ${name}`);
+      expect([skill?.agent, lines], name).toEqual([name, [
+        `The skill in ${folder}: agent ${name} is not read; runs as a reader.`,
+      ]]);
+    }
+    expect(skillFrom(text("description: d\nagent: reviewer"), folder, "builtin").lines).toEqual([]);
+    expect(skillFrom(text("description: d\ncontext: inline\nagent: reviewer"), folder, "builtin").lines).toEqual([]);
+  });
+
   it("loads any name that can be typed, and skips one that cannot, with one line", () => {
     expect(skillFrom(text("name: Deploy_Now.v2"), folder, "builtin").skill?.name).toBe("Deploy_Now.v2");
     for (const name of ["deploy now", "deploy/now", "deploy:now"]) {
@@ -341,5 +369,19 @@ describe("readPlace", () => {
       expect(crlf.lines).toEqual([]);
       expect([crlf.skill?.name, crlf.skill?.description]).toEqual([s.name, s.description]);
     }
+  });
+
+  // Release 12b plan, step 30: a fork skill that leaves out `agent` now writes, so none of the skills Tachikoma ships
+  // under skills/ may fork, superpowers' included, nor name an agent.
+  it("finds no skill under skills/ that forks or names an agent", async () => {
+    const forks: string[] = [];
+    let read = 0;
+    for (const dir of ["superpowers", "tachikoma"]) {
+      const r = await readPlace(fileURLToPath(new URL(`../../skills/${dir}`, import.meta.url)), "builtin");
+      read += r.skills.length;
+      for (const s of r.skills) if (s.context === "fork" || s.agent !== undefined) forks.push(s.name);
+    }
+    expect(read).toBeGreaterThan(4);
+    expect(forks).toEqual([]);
   });
 });
