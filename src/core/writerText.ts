@@ -5,7 +5,7 @@ import { NOT_COPIED } from "../sandbox/snapshot.js";
 // The words of subagents that write (release 12b plan, step 3): every line of the plan's section 3.1 to 3.3, W62 to
 // W90, approved by the user with the plan on 2026-12-11 (answers.md item 9), copied as written, with the formatters they
 // need: the file lists with their marks, the counts ("1 file", "2 files"), W72's sizes (the plan's A14) and W70 within
-// the tool output limit. Nothing uses them yet: the steps that build each part take them from here (the plan's A1).
+// the tool output limit.
 // W87 adds no line: a writer's copy that is unknown, or whose writer still runs, gets `tachi review`'s unknown line in
 // src/sandbox/copies.ts, unchanged.
 

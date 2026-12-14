@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { type FileHandle, open } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import {
   addRow,
@@ -202,6 +203,10 @@ describe("the log", () => {
     const file = await startLog(folder, 1, first);
     // Paths that make each row span more than one of the blocks the end is read back by.
     const long = (n: number) => `${String(n).repeat(5000)}.txt`;
+    // The file system's block size, by which the end is read back, is under a row's length, or this tests one block.
+    const { blksize } = statSync(file);
+    expect(blksize).toBeGreaterThan(0);
+    expect(blksize).toBeLessThan(5000);
     for (let n = 1; n <= 4; n++) await addRow(file, { row: "file", path: long(n), before });
     const whole = readFileSync(file, "utf8");
     for (const torn of [JSON.stringify({ row: "after", path: long(4), after }), `${String.fromCharCode(0).repeat(9000)}\n`]) {
@@ -211,6 +216,79 @@ describe("the log", () => {
       const log = await readLog(file);
       expect(log.files.map((f) => f.stage)).toEqual(["moved", "moved", "moved", "staged"]);
     }
+  });
+
+  // The final review (answers.md, answer 127; step 11's re-check, low point c).
+  it("adds a row to a log holding only its first row, also after a torn line that follows it", async () => {
+    const folder = tempDir("tachikoma-mergelog-");
+    const file = await startLog(folder, 1, first);
+    const whole = readFileSync(file, "utf8");
+    for (const torn of ["", '{"row":"file","pa', `${String.fromCharCode(0).repeat(8)}\n`]) {
+      writeFileSync(file, `${whole}${torn}`);
+      await addRow(file, { row: "done" });
+      expect(readFileSync(file, "utf8")).toBe(`${whole}${JSON.stringify({ row: "done" })}\n`);
+      expect((await readLog(file)).ended).toBe("done");
+    }
+  });
+
+  // The final review (answer 127): a log with no whole row, its first row torn by a crash, is refused with readLog's own
+  // words, never cut to nothing and written into.
+  it("refuses a row for a log with no whole row, as readLog refuses it, and leaves the log as it was", async () => {
+    const folder = tempDir("tachikoma-mergelog-");
+    const file = path.join(folder, "merge-1.jsonl");
+    const torn = JSON.stringify({ row: "merge", ...first }).slice(0, 20);
+    for (const text of [torn, `${String.fromCharCode(0).repeat(8)}\n`, ""]) {
+      writeFileSync(file, text);
+      const read = await readLog(file).then(
+        () => "",
+        (err: Error) => err.message,
+      );
+      expect(read).toBe(`${file} has no first row naming the folder it writes into`);
+      await expect(addRow(file, { row: "done" })).rejects.toThrow(new Error(read));
+      expect(readFileSync(file, "utf8")).toBe(text);
+    }
+  });
+
+  // The final review (answer 127): the end is found from the bytes each read gave, so none it never read is searched.
+  describe("with reads that give fewer bytes than asked", () => {
+    type Read = (this: FileHandle, buffer: Buffer, offset: number, length: number, position: number) => Promise<{ bytesRead: number; buffer: Buffer }>;
+    // FileHandle.read, made to give at most what `most` allows for a read at `position`, while `run` runs.
+    const shortReads = async (file: string, most: (position: number, length: number) => number, run: () => Promise<void>) => {
+      const handle = await open(file, "r");
+      const proto = Object.getPrototypeOf(handle) as { read: Read };
+      await handle.close();
+      const read = proto.read;
+      const spy = vi.spyOn(proto, "read").mockImplementation(function (this: FileHandle, buffer: Buffer, offset: number, length: number, position: number) {
+        return read.call(this, buffer, offset, most(position, length), position);
+      } as never);
+      try {
+        await run();
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    it("reads on from where a short read stopped", async () => {
+      const folder = tempDir("tachikoma-mergelog-");
+      const file = await startLog(folder, 1, first);
+      await addRow(file, { row: "file", path: "a.txt", before });
+      const whole = readFileSync(file, "utf8");
+      writeFileSync(file, `${whole}{"row":"after","pa`);
+      await shortReads(file, (_, length) => Math.min(length, 5), () => addRow(file, { row: "staged", path: "a.txt", staged: "a.tmp" }));
+      expect(readFileSync(file, "utf8")).toBe(`${whole}${JSON.stringify({ row: "staged", path: "a.txt", staged: "a.tmp" })}\n`);
+      expect((await readLog(file)).files).toEqual([{ path: "a.txt", before, stage: "named", staged: "a.tmp" }]);
+    });
+
+    it("takes a read that gives nothing as the file's end, and nothing read after it as there", async () => {
+      const folder = tempDir("tachikoma-mergelog-");
+      const file = await startLog(folder, 1, first);
+      const head = readFileSync(file, "utf8");
+      await addRow(file, { row: "file", path: "a.txt", before });
+      // The file ends, for each read, part way through its second row.
+      const end = Buffer.byteLength(head) + 10;
+      await shortReads(file, (position, length) => Math.max(0, Math.min(length, end - position)), () => addRow(file, { row: "done" }));
+      expect(readFileSync(file, "utf8")).toBe(`${head}${JSON.stringify({ row: "done" })}\n`);
+    });
   });
 
   // Step 11's review, finding 2: a later try never writes over an earlier try's log (the plan's A20).

@@ -206,7 +206,7 @@ describe("writing one file into a host folder", () => {
     expect(w.stagedIn("")).toEqual([]);
   });
 
-  it("refuses a path that is or passes through .git or .tachikoma, in any spelling where case is ignored, before any row", async () => {
+  it("refuses a path that is or passes through .git or .tachikoma, and .GIT or sub/.Tachikoma where case is ignored, before any row", async () => {
     const w = await world();
     const cases = [
       { rel: ".git", folds: false },

@@ -127,11 +127,13 @@ export async function startLog(folder: string, attempt: number, first: { target:
 // One row appended to a log and flushed to disk, before the step it names goes on. A log that is not there is refused,
 // never made, so none is without its first row. A torn last line a crash left is cut off first, and that cut flushed,
 // so the row starts a line of its own (step 11's review): a crash at any point here leaves a log readLog reads the same,
-// with or without the new row.
+// with or without the new row. A log with no whole row, its first row torn by a crash, is refused as readLog refuses it,
+// never cut to nothing (the final review, answer 127).
 export async function addRow(file: string, row: Exclude<Row, { row: "merge" }>): Promise<void> {
   const out = await open(file, "r+");
   try {
     const { end, size } = await wholeEnd(out);
+    if (end === 0) throw noFirstRow(file);
     if (end < size) {
       await out.truncate(end);
       await out.sync();
@@ -156,8 +158,10 @@ async function wholeEnd(out: FileHandle): Promise<{ end: number; size: number }>
   while (from > 0 && tail.indexOf(NL) === tail.lastIndexOf(NL)) {
     const start = Math.max(0, from - block);
     const chunk = Buffer.alloc(from - start);
-    await out.read(chunk, 0, chunk.length, start);
-    tail = Buffer.concat([chunk, tail]);
+    let got = 0;
+    for (let n = -1; n !== 0 && got < chunk.length; got += n) n = (await out.read(chunk, got, chunk.length - got, start + got)).bytesRead;
+    // A read that gives nothing ends where the file now ends, so nothing read after that point is still there.
+    tail = got < chunk.length ? chunk.subarray(0, got) : Buffer.concat([chunk, tail]);
     from = start;
   }
   const last = tail.lastIndexOf(NL);
@@ -183,7 +187,7 @@ export async function readLog(file: string): Promise<MergeLog> {
   if (rows.at(-1) === undefined) rows.pop();
   if (rows.includes(undefined)) throw new Error(`${file} has a line that is not a merge log row`);
   const [head, ...rest] = rows as Row[];
-  if (head?.row !== "merge") throw new Error(`${file} has no first row naming the folder it writes into`);
+  if (head?.row !== "merge") throw noFirstRow(file);
   const log: MergeLog = { file, attempt: Number(NAME.exec(path.basename(file))?.[1]), target: head.target, backups: head.backups, ...(head.records && { records: head.records }), files: [], made: [], undo: [] };
   const stepOf = (rel: string) => {
     const step = log.files.find((f) => f.path === rel);
@@ -214,6 +218,7 @@ export async function readLog(file: string): Promise<MergeLog> {
 }
 
 const line = (row: Row) => `${JSON.stringify(row)}\n`;
+const noFirstRow = (file: string) => new Error(`${file} has no first row naming the folder it writes into`);
 
 // The numbers of the logs in a writer's folder; none when the folder is not there.
 async function attempts(folder: string): Promise<number[]> {

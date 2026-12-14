@@ -71,14 +71,16 @@ jobs:
           TACHI_TEST_SEARCH_REQUIRED: "1"
       # Release 12b's writer test files, one file at a time (answers.md, answer 125): in the full parallel run on the
       # user's PC 32 of their tests failed on waits that ran out, and each file passed alone. Their limits are not
-      # changed; any new one is to be sized from this step's CI log.
-      - run: node node_modules/vitest/vitest.mjs run --no-file-parallelism tests/core/writers.test.ts tests/sandbox/mergeRecover.test.ts tests/sandbox/writerBox.test.ts tests/sandbox/writerCopy.test.ts
+      # changed; any new one is to be sized from this step's CI log. It runs and reports even when the step above fails,
+      # but not in a run that was cancelled.
+      - if: ${{ !cancelled() }}
+        run: node node_modules/vitest/vitest.mjs run --no-file-parallelism tests/core/writers.test.ts tests/sandbox/mergeRecover.test.ts tests/sandbox/writerBox.test.ts tests/sandbox/writerCopy.test.ts
         env:
           TACHI_TEST_SEARCH_REQUIRED: "1"
 
   # The script that brings in superpowers gives an executable file its mode on disk on Linux and macOS; Windows has no
-  # such bit, so the job above skips that test. This job runs the script's test file on Linux (user, 2026-12-09), until
-  # release 14 runs the whole suite there.
+  # such bit, so the job above skips that test. This job runs the script's test file on Linux (user, 2026-12-09), with
+  # release 12b's merge test files named in its last step, until release 14 runs the whole suite there.
   linux-mode:
     runs-on: ubuntu-latest
     # Not measured yet: the same limit as the job above.
