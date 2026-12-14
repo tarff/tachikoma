@@ -1551,6 +1551,34 @@ describe("App", () => {
     await waitFor(() => !app.lastFrame()!.includes("Review the copy's changes"));
   });
 
+  // A hand test: the one Esc that leaves the changes screen must not also reach the merge question, where Esc is no.
+  it.each([
+    ["after reading a diff", true],
+    ["straight from the list", false],
+  ])("leaves the changes screen with one Esc %s, the merge question still open and unanswered", async (_how, diff) => {
+    const m = merging();
+    const { app, ask } = await mount([], { full: true });
+    const asking = ask(MERGE, "changed a.txt", m.owner, undefined, [], undefined, undefined, undefined, undefined, m.changes);
+    let answered: boolean | undefined;
+    void asking.then((ok) => (answered = ok));
+    await until(app, "v shows the changes");
+    await press(app, "v");
+    await until(app, "Review the copy's changes: 1 file.");
+    if (diff) {
+      await press(app, "\r");
+      await until(app, "+TWO");
+      await press(app, "q");
+      await until(app, "Review the copy's changes: 1 file.");
+    }
+    await press(app, "\u001b");
+    await waitFor(() => !app.lastFrame()!.includes("Review the copy's changes"));
+    await tick();
+    expect(answered).toBeUndefined();
+    expect(app.lastFrame()).toContain(`Allow ${MERGE}?`);
+    await press(app, "y");
+    expect(await asking).toBe(true);
+  });
+
 
   // Release 7 plan, Task 8's code review: a question too long to fit moves into the conversation, its red lines with it,
   // in red, under its heading and above its text, so its short line's "shown above" shows the dangers too.
