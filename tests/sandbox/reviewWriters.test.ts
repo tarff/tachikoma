@@ -86,10 +86,11 @@ async function writer(w: World, from: string, id: string, o: { parent?: string; 
   return got;
 }
 
-// Copy mode's session copy of the project, kept (its manifest under its final name) unless `keep` is false.
-async function sessionCopy(w: World, keepIt = true) {
-  await snapshot(w.root, "s1", w.data);
-  const folder = path.join(w.data, "copies", "s1");
+// Copy mode's session copy of the project, kept (its manifest under its final name) unless `keep` is false; named
+// `name`, the launch's id, which is the conversation's unless the conversation was resumed.
+async function sessionCopy(w: World, keepIt = true, name = "s1") {
+  await snapshot(w.root, name, w.data);
+  const folder = path.join(w.data, "copies", name);
   if (keepIt) renameSync(path.join(folder, "manifest.pending.json"), path.join(folder, "manifest.json"));
   return { folder, work: realpathSync.native(path.join(folder, "work")) };
 }
@@ -338,6 +339,47 @@ describe("where a nested or copy-mode writer's copy applies", () => {
     expect(await reviewCommand(["s1/t2"], r.io)).toBe(0);
     expect(r.out[0]).toBe(sessionCopyGone("t2", w.root));
     expect([read(w.at("a.txt")), read(path.join(cm.work, "a.txt"))]).toEqual(["t2's a\n", "made-up a\n"]);
+  });
+
+  // Codex's review of release 12b (answers.md, answer 130): a resumed conversation keeps its own id, s1, while its launch's
+  // session copy is named by the launch's, L2; the writer's record names that copy, so its copy is found by it.
+  it("applies a resumed copy-mode session's writer copy into the launch's session copy while kept, and to the real project after it is gone", async () => {
+    const w = world();
+    const cm = await sessionCopy(w, true, "L2");
+    const take = async (id: string, change: Record<string, string>) => {
+      const got = await writerCopy(cm.work, { session: "s1", id, description: `the ${id}`, copy: "L2" }, w.data, roomy);
+      if ("refused" in got) throw new Error(got.refused);
+      for (const [rel, text] of Object.entries(change)) writeFileSync(path.join(got.work, rel), text);
+      await keep(got.folder);
+      return got;
+    };
+    const t2 = await take("t2", { "a.txt": "t2's a\n" });
+    expect(t2.record).toMatchObject({ to: cm.work, project: w.root, copy: "L2" });
+    await take("t4", { "b.txt": "t4's b\n" });
+    locks.asked.length = 0;
+    const before = io(w, { answers: [true] });
+    expect(await reviewCommand(["s1/t2"], before.io)).toBe(0);
+    expect(before.asked).toEqual([reviewQuestion(1, cm.work)]);
+    expect(locks.asked[0]).toBe(`${cm.folder}.lock`);
+    expect([read(path.join(cm.work, "a.txt")), read(w.at("a.txt"))]).toEqual(["t2's a\n", "made-up a\n"]);
+    // Its backups in that copy's own folder (the plan's A4), none in a folder named by the conversation's id.
+    expect(existsSync(path.join(cm.folder, "backups", "t2"))).toBe(true);
+    expect(existsSync(path.join(w.data, "copies", "s1"))).toBe(false);
+    await removeCopy(cm.folder);
+    const after = io(w, { answers: [true] });
+    expect(await reviewCommand(["s1/t4"], after.io)).toBe(0);
+    expect(after.out).toEqual([sessionCopyGone("t4", w.root), mergedInto(1, w.root), removing(2)]);
+    expect(read(w.at("b.txt"))).toBe("t4's b\n");
+  });
+
+  it("records a nested writer's copy in a resumed copy-mode session with its parent's session copy and project", async () => {
+    const w = world();
+    const cm = await sessionCopy(w, true, "L2");
+    const t1 = await writerCopy(cm.work, { session: "s1", id: "t1", description: "the t1", copy: "L2" }, w.data, roomy);
+    if ("refused" in t1) throw new Error(t1.refused);
+    const t3 = await writerCopy(t1.work, { session: "s1", id: "t3", description: "the t3", parent: "t1", copy: "L2" }, w.data, roomy);
+    if ("refused" in t3) throw new Error(t3.refused);
+    expect(t3.record).toMatchObject({ parent: "t1", project: w.root, copy: "L2" });
   });
 
   it("opens nothing of a copy-mode writer's copy recorded before step 32 once the session's copy is gone, and can still discard it", async () => {

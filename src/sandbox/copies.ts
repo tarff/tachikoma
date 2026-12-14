@@ -362,10 +362,11 @@ const listedCount = async (w: { manifest: Manifest; folder: string }) =>
 type Applies = { folder: string; backups: BackupsFor; gone?: string };
 async function appliesTo(w: WriterKept, data: string): Promise<Applies | undefined> {
   const { id, parent, to, project } = w.record;
-  const sessionCopy = path.join(data, "copies", w.session);
+  const named = copyName(w);
+  const sessionCopy = path.join(data, "copies", named);
   const destination = async (folder: string): Promise<Applies | undefined> => {
-    if (!isSessionWork(folder, w.session, data)) return { folder, backups: { kind: "project", project: folder } };
-    if (await keptNow(sessionCopy)) return { folder, backups: { kind: "session", data } };
+    if (!isSessionWork(folder, named, data)) return { folder, backups: { kind: "project", project: folder } };
+    if (await keptNow(sessionCopy)) return { folder, backups: { kind: "session", data, copy: named } };
     return project === undefined ? undefined : { folder: project, backups: { kind: "project", project } };
   };
   if (parent !== undefined) {
@@ -385,6 +386,10 @@ async function keptNow(folder: string): Promise<boolean> {
   return (await newestLog(folder).catch(() => undefined))?.ended !== "done";
 }
 
+// The name of copy mode's session copy a writer's copy may have been taken from: the one its record names, the launch's id
+// (Codex's review, answer 130), else its session's, as a record written before then names none.
+const copyName = (w: WriterKept) => w.record.copy ?? w.session;
+
 // Whether `folder` is copy mode's session copy's work/ of `session`, as a writer's record names it (by its real path).
 function isSessionWork(folder: string, session: string, data: string): boolean {
   try {
@@ -402,8 +407,9 @@ async function familyOf(name: string, data: string): Promise<{ w: WriterKept; fa
   const w = all.find((k) => k.name === name);
   if (!w) return undefined;
   const { parent, to, project } = w.record;
-  const copyMode = project !== undefined || isSessionWork(to, w.session, data) || (w.parent !== undefined && isSessionWork(w.parent.to, w.session, data));
-  const sessionCopy = path.join(data, "copies", w.session);
+  const named = copyName(w);
+  const copyMode = project !== undefined || isSessionWork(to, named, data) || (w.parent !== undefined && isSessionWork(w.parent.to, named, data));
+  const sessionCopy = path.join(data, "copies", named);
   const parentCopy = parent === undefined ? undefined : path.join(path.dirname(w.folder), parent);
   const children = all.filter((k) => k.session === w.session && k.record.parent === w.record.id).sort(byId);
   return {

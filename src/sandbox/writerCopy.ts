@@ -44,7 +44,7 @@ import {
 // 32 (answer 115): `project`, for a copy taken from copy mode's session copy, or from a nested writer's parent's that has
 // one, the real project, where `tachi review` merges it once the session's copy is gone. A record without it (from
 // before step 32, or when the session copy's manifest could not be read) has no such place.
-export interface WriterRecord { id: string; description: string; parent?: string; pid: number; to: string; project?: string }
+export interface WriterRecord { id: string; description: string; parent?: string; pid: number; to: string; project?: string; copy?: string }
 // Where a kept nested writer's copy applies, written into its own folder when it is kept (design, "Leftovers"): its
 // parent's copy (that writer's folder) while that is kept, else the parent's own destination.
 export interface Applies { copy: string; to: string }
@@ -65,10 +65,12 @@ export const writerLock = copyLock;
 // on. A folder already there is never copied into nor removed. `box`: `source` is a folder a box runs over, and this is
 // that box's workspace, through which alone it is read (release 12b plan, step 9): walked once, the walk's sizes giving
 // the disk check, and its files taken out by the snapshot (snapshot.ts, fromBox). `free` (the free-space read),
-// `copied`, `ignoresCase` and `remove` (the remover) are a test's, as the snapshot's are.
+// `copied`, `ignoresCase` and `remove` (the remover) are a test's, as the snapshot's are. `writer.copy`: the name of copy
+// mode's session copy, the launch's id, which is not the conversation's (`session`) once a conversation is resumed;
+// `session` when none is given.
 export async function writerCopy(
   source: string,
-  writer: { session: string; id: string; description: string; parent?: string },
+  writer: { session: string; id: string; description: string; parent?: string; copy?: string },
   data = dataDir(),
   opts: {
     signal?: AbortSignal;
@@ -103,14 +105,13 @@ export async function writerCopy(
     made = true;
     privateDir(folder);
     const { description, parent } = writer;
-    const project = await projectOf(real, writer.session, parent, data);
     const record: WriterRecord = {
       id: writer.id,
       description,
       ...(parent === undefined ? {} : { parent }),
       pid: process.pid,
       to: real,
-      ...(project === undefined ? {} : { project }),
+      ...(await projectOf(real, writer.copy ?? writer.session, writer.session, parent, data)),
     };
     writePrivate(path.join(folder, RECORD), `${JSON.stringify(record, null, 2)}\n`);
     const got = await snapshot(real, writer.session, data, { folder, signal: opts.signal, copied: opts.copied, ignoresCase: () => folds, box });
@@ -143,21 +144,26 @@ async function unmade(from: string, top: string): Promise<void> {
 
 // The real project a copy taken from `real` belongs to, when `real` is copy mode's session copy's work/ (release 12b plan,
 // step 32; answer 115): the root its manifest names, under its holding name while the session runs, else its final one;
-// for a nested writer, its parent's record's. None otherwise, or when that cannot be read.
+// for a nested writer, its parent's record's. None otherwise, or when that cannot be read. With it, `copy`, that session
+// copy's name (`copy` here, the launch's id), so a resumed conversation's writer finds its copy (Codex's review, answer
+// 130); a nested writer's from its parent's record too. `session` names the writers' folder.
 export const sessionWork = (session: string, data: string) => path.join(data, "copies", session, "work");
-async function projectOf(real: string, session: string, parent: string | undefined, data: string): Promise<string | undefined> {
-  if (parent !== undefined) return (await readJson<WriterRecord>(path.join(writers(session, data), parent, RECORD)).catch(() => undefined))?.project;
-  const work = sessionWork(session, data);
+async function projectOf(real: string, copy: string, session: string, parent: string | undefined, data: string): Promise<Pick<WriterRecord, "project" | "copy">> {
+  if (parent !== undefined) {
+    const record = await readJson<WriterRecord>(path.join(writers(session, data), parent, RECORD)).catch(() => undefined);
+    return { ...(record?.project === undefined ? {} : { project: record.project }), ...(record?.copy === undefined ? {} : { copy: record.copy }) };
+  }
+  const work = sessionWork(copy, data);
   try {
-    if (realpathSync.native(work) !== real) return undefined;
+    if (realpathSync.native(work) !== real) return {};
   } catch {
-    return undefined;
+    return {};
   }
   for (const name of [PENDING, MANIFEST]) {
     const root = (await readJson<Manifest>(path.join(path.dirname(work), name)).catch(() => undefined))?.root;
-    if (typeof root === "string") return root;
+    if (typeof root === "string") return { project: root, copy };
   }
-  return undefined;
+  return {};
 }
 
 // The bytes of the files the snapshot would copy from `root`: `.git` and `.tachikoma` left out, no link followed (a
@@ -359,7 +365,7 @@ async function settle(
 const there = (p: string) => lstat(p).then(() => true, () => false);
 
 // Whether the session holds a copy of a writer that the writer `id` started, still under its holding name.
-async function heldChild(folder: string, id: string): Promise<boolean> {
+export async function heldChild(folder: string, id: string): Promise<boolean> {
   const session = path.dirname(folder);
   for (const entry of await readdir(session, { withFileTypes: true })) {
     const child = path.join(session, entry.name);

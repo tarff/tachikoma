@@ -303,11 +303,12 @@ describe("writerCopy", () => {
     expect(existsSync(path.join(session, "manifest.pending.json"))).toBe(true);
     const got = await made(path.join(session, "work"), t2, w.data, roomy);
     const to = realpathSync.native(path.join(session, "work"));
-    const record = { id: "t2", description: "fix the parser", pid: process.pid, to, project: w.root };
+    // With the session copy's name (Codex's review, answer 130), here the conversation's, as nothing was resumed.
+    const record = { id: "t2", description: "fix the parser", pid: process.pid, to, project: w.root, copy: "s1" };
     expect(got.record).toEqual(record);
     expect(JSON.parse(readFileSync(path.join(got.folder, "record.json"), "utf8"))).toEqual(record);
     const child = await made(got.work, { session: "s1", id: "t3", description: "add a test", parent: "t2" }, w.data, roomy);
-    expect(child.record).toEqual({ id: "t3", description: "add a test", parent: "t2", pid: process.pid, to: got.work, project: w.root });
+    expect(child.record).toEqual({ id: "t3", description: "add a test", parent: "t2", pid: process.pid, to: got.work, project: w.root, copy: "s1" });
   });
 
   it("gives the manifest its final name when the copy is kept, and then lists it with its record", async () => {

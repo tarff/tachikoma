@@ -1283,6 +1283,9 @@ export class WindowSessions {
     readonly place?: string,
     // The merge lock those clean-ups, and the launch's, run inside (tidyOpened; release 12b plan, step 17's review).
     readonly locked?: ToolContext["locked"],
+    // Told once the window has switched to a session (switched): the lead's places among kept writer copies follow it
+    // (cli.tsx; writer.ts, leadKept; Codex's review of release 12b, answer 130).
+    readonly told?: (next: Opened) => void,
   ) {
     this.#open = open;
     this.#lost = [...(open?.lost ?? [])];
@@ -1350,6 +1353,7 @@ export class WindowSessions {
     this.#open?.release();
     this.#open = next;
     this.#lost = [...next.lost];
+    this.told?.(next);
   }
 
   // The window has closed: its session's lock is let go then, as at /clear.

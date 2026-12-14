@@ -116,9 +116,13 @@ export async function checkMerge(
   const found = await changes(manifest, work);
   const write: Planned[] = [];
   const leftOut = [...found.leftOut];
+  // What work/ holds that is left out (a box's socket or pipe, as changes() lists it) is never written, nor anything under
+  // it, though changes() counts what the snapshot had there as deleted (Codex's review, answers.md, answer 130).
+  const outside = (rel: string) => found.leftOut.some((l) => rel === l.path || rel.startsWith(`${l.path}/`));
   const conflicts: MergePlan["conflicts"] = [];
   const ordinary: Extract<Change, { binary: boolean }>[] = [];
   for (const c of found.changes) {
+    if (outside(c.path)) continue;
     if (!("binary" in c)) leftOut.push({ path: c.path, why: c.kind === "link" ? LEFT_OUT.link : LEFT_OUT.retyped });
     else if (c.ignored) leftOut.push({ path: c.path, why: LEFT_OUT.ignored });
     else ordinary.push(c);
@@ -307,10 +311,12 @@ function inBox(ws: Workspace): Reads {
 // project, in its `.tachikoma/backups/<session>/<tN>/`; copy mode's session copy, `copies/<session>/backups/<tN>/` in the
 // data folder; a parent writer's copy, `writers/<session>/<parent>/backups/<tN>/` there. Each outside the target's
 // work/. A root folder and a path from it with "/", so the place is checked folder by folder from the root (placeOf).
-export type BackupsFor = { kind: "project"; project: string } | { kind: "session"; data: string } | { kind: "writer"; data: string; parent: string };
+// The session copy's `copy`: its name, the launch's id, which a resumed conversation's `session` is not (Codex's review,
+// answer 130); `session` when none is given.
+export type BackupsFor = { kind: "project"; project: string } | { kind: "session"; data: string; copy?: string } | { kind: "writer"; data: string; parent: string };
 export function backupsPlace(into: BackupsFor, session: string, id: string): { root: string; rel: string } {
   if (into.kind === "project") return { root: into.project, rel: `.tachikoma/backups/${session}/${id}` };
-  if (into.kind === "session") return { root: into.data, rel: `copies/${session}/backups/${id}` };
+  if (into.kind === "session") return { root: into.data, rel: `copies/${into.copy ?? session}/backups/${id}` };
   return { root: into.data, rel: `writers/${session}/${into.parent}/backups/${id}` };
 }
 

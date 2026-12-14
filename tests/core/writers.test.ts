@@ -13,7 +13,7 @@ import { Session } from "../../src/core/session.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message, Provider, Turn } from "../../src/core/types.js";
-import { decide, type Decided, keptPlaces, type Kit, mergeCopy, type WriterCopy } from "../../src/core/writer.js";
+import { decide, type Decided, keptPlaces, type Kit, leadKept, mergeCopy, type WriterCopy } from "../../src/core/writer.js";
 import { conflictOff, finishingMerge, inKeptCopy, judgeRefused, LEFT_OUT, NOT_MERGED, nothingMerged, notReadForJudge, otherHalf, outsideCopy, WHERE, writerPrompt } from "../../src/core/writerText.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Hook } from "../../src/hooks/config.js";
@@ -22,7 +22,7 @@ import { pathsFor } from "../../src/hooks/tools.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { checkMerge, type MergePlan, type Planned, writeMerge } from "../../src/sandbox/merge.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
-import { heldCopies, keptCopies, recoverWriters } from "../../src/sandbox/writerCopy.js";
+import { heldCopies, keep, keptCopies, recoverWriters, writerCopy } from "../../src/sandbox/writerCopy.js";
 import { editFileTool, type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { delegateTool } from "../../src/tools/delegate.js";
@@ -1954,6 +1954,36 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       expect([...new Set(seen.map(([stage]) => stage))]).toEqual(["copying", "answer", "toMerge", "checking", "writing"]);
       expect(seen.filter(([, state]) => state !== "running" && state !== "waiting")).toEqual([]);
     });
+  });
+});
+
+// Codex's review of release 12b (answers.md, answer 130): with the sandbox off, the lead's places among kept writer
+// copies are those of the conversation open now, listed afresh when the window switches conversation (cli.tsx).
+describe("the lead's places among kept writer copies", () => {
+  it("adds a copy kept for the open conversation only, and holds only the next conversation's after a switch", async () => {
+    const project = realpathSync.native(tempDir("tachikoma-lead-kept-"));
+    const data = realpathSync.native(tempDir("tachikoma-lead-kept-data-"));
+    writeFileSync(path.join(project, "a.txt"), "a\n");
+    const take = async (session: string, id: string) => {
+      const got = await writerCopy(project, { session, id, description: id }, data, { free: async () => Number.MAX_SAFE_INTEGER });
+      if ("refused" in got) throw new Error(got.refused);
+      await keep(got.folder);
+      return got;
+    };
+    const [one, other] = [await take("s1", "t1"), await take("s2", "t2")];
+    const places: Place[] = [];
+    let open = "s1";
+    const lead = leadKept(places, data, () => open);
+    lead.kept(other);
+    expect(places).toEqual([]);
+    lead.kept(one);
+    expect(places).toEqual(keptPlaces(one));
+    open = "s2";
+    await lead.switched("s2");
+    expect(places).toEqual(keptPlaces(other));
+    open = "s3";
+    await lead.switched("s3");
+    expect(places).toEqual([]);
   });
 });
 

@@ -17,7 +17,7 @@ import { type BackupsFor, backupsPlace, checkMerge, type MergePlan, type Planned
 import { inMergeLock } from "../sandbox/mergeLock.js";
 import { addRow, type LogRecord } from "../sandbox/mergeLog.js";
 import type { Manifest } from "../sandbox/snapshot.js";
-import { keep, removeWriter, writerCopy, writerLock, type WriterRecord } from "../sandbox/writerCopy.js";
+import { heldChild, keep, keptCopies, removeWriter, writerCopy, writerLock, type WriterRecord } from "../sandbox/writerCopy.js";
 import type { Place } from "../tools/files.js";
 import type { Tool } from "../tools/tool.js";
 import { type Action, Declined, type MergeChanges, type Own, type Owner, type PermissionGate, StoppedFirst, visible } from "./permissions.js";
@@ -58,11 +58,14 @@ export interface WriterCopy { folder: string; manifest: Manifest; base: string; 
 // and `merge`, what happens to a finished writer's copy, given the writer's answer: the text the lead gets, and whether
 // the copy is kept for `tachi review` (A13). Steps 20 to 26 add the rest the plan names. Step 20: `merge` is given the
 // writer too (Merger), and its text may depend on whether the copy really was kept (finish); `kept`, told of a copy
-// kept for review, whose work/ and conflicts/ the lead may then read (keptPlaces).
+// kept for review, whose work/ and conflicts/ the lead may then read (keptPlaces). `copy`: in copy mode, the session copy's
+// name, the launch's id, which a resumed conversation's id is not, recorded with each copy taken from that copy (Codex's
+// review, answer 130).
 export interface Kit {
   folder: string;
   data: string;
   session: () => string;
+  copy?: string;
   tools: Tool[];
   instructions: string;
   merge(copy: WriterCopy, answer: string, writer: Merger): Promise<{ text: string | ((kept: boolean) => string); keep: boolean }>;
@@ -111,6 +114,23 @@ export const keptPlaces = (copy: { folder: string }): Place[] => [
   { path: path.join(copy.folder, "conflicts"), write: false },
 ];
 
+// With the sandbox off, the lead's places among kept writer copies (`places`, its workspace's): only those of the
+// conversation open now (`current`; Codex's review, answer 130). `kept`: a copy just kept, added when it is that
+// conversation's (its folder, writers/<session>/<tN>/); `switched`: the window switched to conversation `id`, the places
+// then its kept copies, listed afresh, none when the listing cannot be read or the window has switched again meanwhile.
+export function leadKept(places: Place[], data: string, current: () => string) {
+  return {
+    kept: (copy: { folder: string }) => {
+      if (path.basename(path.dirname(copy.folder)) === current()) places.push(...keptPlaces(copy));
+    },
+    switched: async (id: string) => {
+      places.length = 0;
+      const found = await keptCopies(id, data).catch(() => []);
+      if (current() === id) places.push(...found.flatMap(keptPlaces));
+    },
+  };
+}
+
 // The writer's copy, once it has its place, or why it could not be made, in W72's words. The data folder is made first,
 // as writerCopy reads its free space and refuses when it is not there yet (step 10's note); one that cannot be made is a
 // copy that cannot be made, in W72's words with its error's, one full stop dropped as writerCopy drops it (step 18's
@@ -130,7 +150,10 @@ export async function copyFor(
     return { refused: copyWhy(errorText(err).replace(/\.$/, "")) };
   }
   const { id, description, parent } = writer;
-  return writerCopy(from, { session: kit.session(), id, description, ...(parent === undefined ? {} : { parent }) }, kit.data, { signal, ...(box ? { box } : {}) });
+  return writerCopy(from, { session: kit.session(), id, description, ...(parent === undefined ? {} : { parent }), ...(kit.copy === undefined ? {} : { copy: kit.copy }) }, kit.data, {
+    signal,
+    ...(box ? { box } : {}),
+  });
 }
 
 // The end of a writer, its session over: a finished one's copy (`answer` given) goes to the kit's merge, whose text the
@@ -158,7 +181,13 @@ export async function finish(
     kept = await holdsChanges(copy);
     text = (kept: boolean) => nothingMerged(writer.id, why, kept);
   } else ({ text, keep: kept } = await (nested ? nested.merge(copy, answer, writer) : kit.merge(copy, answer, writer)));
-  const own = () => withLock(writerLock(copy.folder), () => (kept ? keep(copy.folder) : removeWriter(copy.folder)));
+  // One not kept is left held while a copy of a writer it started is still held (a box not confirmed gone), as that
+  // child's keep reads its record; settle removes it once the child is settled (Codex's review, answer 130).
+  const own = () =>
+    withLock(writerLock(copy.folder), async () => {
+      if (kept) await keep(copy.folder);
+      else if (!(await heldChild(copy.folder, copy.record.id))) await removeWriter(copy.folder);
+    });
   const ended = await (nested ? withLock(writerLock(nested.parent), own) : own()).then(
     () => true,
     () => false,

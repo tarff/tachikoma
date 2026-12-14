@@ -2686,6 +2686,20 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
         expect(endings(original)).toEqual([]);
       });
 
+      // Codex's review of release 12b (answers.md, answer 130): the window's switch is told, so the lead's places among
+      // kept writer copies follow the conversation (cli.tsx; writer.ts, leadKept).
+      it("tells the window's switch to the session it opened", () => {
+        saved(dir, "switchcmd", talk("switchcmd", "go"));
+        const told: string[] = [];
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, SAVED, undefined, undefined, undefined, (next) => void told.push(next.conversation.id));
+        onTestFinished(() => w.release());
+        const next = w.branch("switchcmd", "fake:a", "a branch");
+        if ("problem" in next) throw new Error(next.problem);
+        expect(told).toEqual([]);
+        w.switched(next);
+        expect(told).toEqual([next.conversation.id]);
+      });
+
       // Design, "Resume": an old "Started t2" in the history never names new work, so stop_task t2 finds no task t2.
       it("leaves its id to no new command, so stop_task answers that there is no such task", async () => {
         const input = { command: "npm run dev", background: true };

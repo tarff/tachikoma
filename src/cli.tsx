@@ -72,7 +72,7 @@ import { sessionsDir, sweep } from "./core/sessions.js";
 import { localDate } from "./core/setup.js";
 import { Stats } from "./core/stats.js";
 import { Tasks } from "./core/tasks.js";
-import { type Kit, keptPlaces, mergeCopy } from "./core/writer.js";
+import { type Kit, keptPlaces, leadKept, mergeCopy } from "./core/writer.js";
 import { keptCopies as keptLine, WHERE } from "./core/writerText.js";
 import { errorText, type Message, type Provider, type Setup } from "./core/types.js";
 import { gitBash } from "./exec/env.js";
@@ -800,8 +800,10 @@ if (ready) {
   if (!interactive) for (const line of box.lines) console.error(line);
 }
 // With the sandbox off, the lead's host workspace may read, never write, the work/ and conflicts/ folders of its own
-// session's kept writer copies (release 12b plan, steps 6 and 20): filled in at the launch and as each copy is kept.
+// session's kept writer copies (release 12b plan, steps 6 and 20): filled in at the launch and as each copy is kept, and
+// listed afresh when the window switches conversation, only the open conversation's (Codex's review, answer 130).
 const leadPlaces: Place[] = [];
+const leadKeptPlaces = leadKept(leadPlaces, data, () => session.id);
 const where = box ?? { root, executor: new LocalExecutor(), workspace: new LocalWorkspace(root, leadPlaces) };
 // The store of the lead's file copies and the place they are taken in: the window's, with the setting as the launch
 // read it (release 9 plan, step 12).
@@ -928,6 +930,7 @@ const kit: Kit | undefined =
         folder: boxFolder,
         data,
         session: () => session.id,
+        ...(copyMode ? { copy: sessionId } : {}),
         tools: remembering ? [...WRITER_TOOLS, remembering.search] : WRITER_TOOLS,
         instructions: instructions.text,
         box: { lead: boxed.workspace, shell: "bash", start: (copy, id) => startWriterBox(boxed.writer, copy, id, session.id), fits: writerFits(boxed.writer) },
@@ -941,7 +944,7 @@ const kit: Kit | undefined =
             filesChanged: () => session.filesMayHaveChanged(),
             say: (line) => bus.emit("note", line),
             record: () => session.recordMerge(),
-            ...(copyMode ? { backups: { kind: "session", data } as const } : {}),
+            ...(copyMode ? { backups: { kind: "session", data, copy: sessionId } as const } : {}),
           }),
       }
   : sandbox === "off"
@@ -961,7 +964,7 @@ const kit: Kit | undefined =
             say: (line) => bus.emit("note", line),
             record: () => session.recordMerge(),
           }),
-        kept: (copy) => void leadPlaces.push(...keptPlaces(copy)),
+        kept: leadKeptPlaces.kept,
       }
     : undefined;
 const tasks = new Tasks({
@@ -1150,6 +1153,7 @@ const windowSessions = new WindowSessions(
   opened,
   placeOf(sandbox, sessionId), // where /resume and /branch clear a session's leftovers (release 9 plan, step 18)
   locked,
+  kit ? (next) => void leadKeptPlaces.switched(next.conversation.id) : undefined,
 );
 // An interrupted restore's opening removes the leftovers of this session's swaps still in flight in this place, through
 // its workspace (step 10's proposal (a), the user's choice; restore.ts), in -p too, and with file copies off, where no

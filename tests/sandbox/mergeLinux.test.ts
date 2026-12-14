@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as nodeFs from "node:fs";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { createServer } from "node:net";
 import path from "node:path";
 import { Writable } from "node:stream";
 import { describe, expect, it } from "vitest";
@@ -15,7 +17,7 @@ import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { helper } from "../../src/sandbox/helper.js";
 import { backupsPlace, checkMerge, recoverMerge, writeHostFile, writeMerge } from "../../src/sandbox/merge.js";
 import { fingerprintOf, readLog, sameFingerprint, startLog } from "../../src/sandbox/mergeLog.js";
-import type { Manifest } from "../../src/sandbox/snapshot.js";
+import { type Manifest, NOT_COPIED } from "../../src/sandbox/snapshot.js";
 import { writerCopy } from "../../src/sandbox/writerCopy.js";
 import { tempDir } from "../helpers.js";
 
@@ -236,6 +238,26 @@ describe("checking a merge, with the executable bit", () => {
       },
     ]);
     expect(plan.conflicts).toEqual([]);
+  });
+
+  // Codex's review of release 12b (answers.md, answer 130): a file a writer's box replaced with a socket or a pipe is
+  // left out, never planned as a delete (tests/sandbox/mergeLeftOut.test.ts plans the same on every system).
+  it.skipIf(!linux)(`plans no delete of a file replaced with a socket or a pipe, and lists each as left out ${ONLY}`, async () => {
+    const w = copyOf({ "sock.txt": "s\n", "pipe.txt": "p\n", "keep.txt": "k\n" });
+    for (const rel of ["sock.txt", "pipe.txt"]) nodeFs.unlinkSync(path.join(w.work, rel));
+    execFileSync("mkfifo", [path.join(w.work, "pipe.txt")]);
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(path.join(w.work, "sock.txt"), resolve));
+    try {
+      const plan = await checkMerge(w.copy, { host: w.target }, unprotected);
+      expect(plan.write).toEqual([]);
+      expect(plan.leftOut).toEqual([
+        { path: "pipe.txt", why: NOT_COPIED },
+        { path: "sock.txt", why: NOT_COPIED },
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

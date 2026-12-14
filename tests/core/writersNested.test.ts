@@ -9,7 +9,7 @@ import { type Ask, type Judge, type Mode, type Owner, PermissionGate } from "../
 import { subagentPrompt } from "../../src/core/prompt.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import type { CompletionRequest, Message, Provider, Turn } from "../../src/core/types.js";
-import { keptPlaces, type Kit, mergeCopy } from "../../src/core/writer.js";
+import { finish, keptPlaces, type Kit, mergeCopy } from "../../src/core/writer.js";
 import { inKeptCopy, outsideCopy, WHERE, writerPrompt } from "../../src/core/writerText.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Hook } from "../../src/hooks/config.js";
@@ -17,7 +17,7 @@ import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { pathsFor } from "../../src/hooks/tools.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { inMergeLock } from "../../src/sandbox/mergeLock.js";
-import { keptCopies, writerLock } from "../../src/sandbox/writerCopy.js";
+import { endWriters, keptCopies, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
 import type { Place } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
@@ -494,6 +494,27 @@ describe("a writer's finish, children first", { timeout: 30_000 }, () => {
     await w.sub("t2").done;
     expect([w.sub("t2").state, existsSync(w.copyOf("t2"))]).toEqual(["done", false]);
     await parent.done;
+  });
+
+  // Codex's review of release 12b (answers.md, answer 130): a child whose box was not confirmed gone is left held, its
+  // parent's record then read by its keep; the parent's copy is left held too, as settle leaves it (writerCopy.ts), and
+  // the session's end keeps the child, then removes the parent.
+  it("leaves a parent's copy that is not kept while a child's copy is held, so the child's keep reads its record", async () => {
+    const root = realpathSync.native(tempDir("tachikoma-nested-held-"));
+    const data = realpathSync.native(tempDir("tachikoma-nested-held-data-"));
+    writeFileSync(path.join(root, "a.txt"), "a\n");
+    const free = async () => Number.MAX_SAFE_INTEGER;
+    const parent = await writerCopy(root, { session: "s1", id: "t1", description: "parent" }, data, { free });
+    if ("refused" in parent) throw new Error(parent.refused);
+    const child = await writerCopy(parent.work, { session: "s1", id: "t2", description: "child", parent: "t1" }, data, { free });
+    if ("refused" in child) throw new Error(child.refused);
+    writeFileSync(path.join(child.work, "a.txt"), "a, the child's\n");
+    const kit: Kit = { folder: root, data, session: () => "s1", tools: [], instructions: "", merge: async () => ({ text: "merged", keep: false }) };
+    expect(await finish(kit, parent, "parent done", { id: "t1", description: "parent", stage: () => {} })).toBe("merged");
+    expect(existsSync(path.join(parent.folder, "record.json"))).toBe(true);
+    expect(await endWriters({ data, boxes: false })).toBe(1);
+    expect(JSON.parse(readFileSync(path.join(child.folder, "parent.json"), "utf8"))).toEqual({ copy: parent.folder, to: root });
+    expect(existsSync(parent.folder)).toBe(false);
   });
 
   it("stops a writer's background child when the lead's turn that waits for the writer is stopped", async () => {
