@@ -1,6 +1,7 @@
 # The type check, the build and the tests on a clean Windows machine, for each pull request and each push to main. A
 # trial (user, 2026-11-07): Windows only, as the tests have passed only there; Linux, macOS and the fresh-install check
-# come with release 14. Until then one test file also runs on Linux (the `linux-mode` job below). Packages install
+# come with release 14. Until then the `linux-mode` job below also runs four test files on Linux: the superpowers
+# script's and release 12b's merge test files. Packages install
 # through Socket Firewall (sfw), as every registry install does here.
 name: CI
 
