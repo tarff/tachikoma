@@ -1756,3 +1756,225 @@ There is no target. As an estimate from a scratch timing on this PC, outside any
 target: the profile made after 4.7 (its section 9) wrote 6,000 merge-log rows in 172.5 s with an
 open and a close for each row, and in 13.0 s with one open and one close for all of them. The user
 reads 4.9 and decides whether the new time is good enough.
+
+### 4.9 The merge log and the record list held open: the result (measured)
+
+In plain words:
+
+- **The checklist's case, 2,000 files added in one new folder:** the writer's `writing the merge`
+  label stayed up for 485.6 s, about 8 minutes 6 seconds, through the box on this PC. In 4.7 it was
+  772.4 s, about 12 minutes 52 seconds: 286.8 s less, about 37% shorter. The host's own work in
+  that time fell from 263.1 s to 14.6 s, from about 132 ms to about 7 ms for each added file.
+  What takes the time now is the box's calls, 470.9 s of the 485.6 s: above all the bytes of each
+  new file, still one call each (step 6 not built), 269.4 s, and the finish, 130.6 s.
+- **The 300-file merge:** 91.4 s through the box, against 93.8 s in 4.5: about the same. Its host
+  work halved, from 15.8 s to 7.7 s, but its box calls took 5.7 s longer (83.7 s against 78.0 s),
+  most of it in one call (`checkMany`, 10.1 s against 2.1 s). One run of each cannot say whether
+  that call was slower by chance; 4.5 already saw one batched call vary about 2.4 times within a
+  run. So for 300 files the change saves about 8 s of host work, and that is smaller than how much
+  the box's calls vary from run to run.
+- **The undo of run B** (one close per row, limit L9) took 203.0 s against 196.6 s, with the same
+  1,398 calls: about the same, as 4.8 expected.
+- **The merge with no box (run C)** took 30.4 s against 20.9 s in 4.5, about 45% longer, though
+  it took the same one-row route (its counts show it) and its code for that route is unchanged.
+  This run does not show why; see "Not explained" below.
+- **Today's slower Windows PowerShell does not touch any of these figures:** as 4.8 says, no stage
+  starts it. The runs were made a day after 4.5 and 4.7, and nothing here separates the two
+  changes from any other difference between the two days.
+
+- Run on 2026-12-16 by this PC's clock (still 2026-12-15 in UTC), at commit 67c82325 (it adds
+  only 4.8; the code is that of 34bafac5, whose source is that of 55fb8543), once each, as 4.8
+  says, run D first and the 300-file script after it had ended and cleaned up. Docker engine
+  29.9.3, Node 24.22.1. Neither run stopped early, and neither was run a second time. Nothing else
+  heavy ran beside them.
+  - Run D: 19:58:41 to 20:08:40 UTC, 9 minutes 59 seconds in all (4.7: 14 minutes 45 seconds).
+  - The 300-file script: 20:08:53 to 20:15:52 UTC, 6 minutes 59 seconds in all (4.5: 7 minutes 13
+    seconds).
+- Each script that ran has the SHA-256 4.8 gives, checked just before and just after its run.
+- Containers: run D's started in 0.5 s; the 300-file script's run A and run B boxes in 0.4 s each.
+  Their removals, confirmed by the label query, took 0.3 s, 0.3 s and 0.5 s. None of this is in
+  any stage's time.
+
+**Run D, against 4.7.**
+
+The window is the four rows from "Writing, before the first record" to "After the write": 485.6 s
+(485.585 s), the four rows adding up to 485.6 s. The counting's own time was 0.1 s in the write
+and 0.0 s elsewhere.
+
+| Stage | Then, s | Now, s | Box then | Box now | Host then | Host now |
+|---|---|---|---|---|---|---|
+| First check (with the host's listing and the decision) | 13.0 | 9.2 | 11.5 | 7.7 | 1.5 | 1.5 |
+| Waiting for the lock | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
+| Check under the lock | 9.7 | 12.6 | 8.6 | 11.4 | 1.1 | 1.1 |
+| Writing, before the first record | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
+| Records for Restore code | 37.7 | 12.3 | 12.1 | 12.3 | 25.6 | 0.1 |
+| Write | 672.6 | 473.2 | 497.1 | 458.6 | 175.3 | 14.4 |
+| After the write | 62.2 | 0.1 | 0.0 | 0.0 | 62.2 | 0.1 |
+| In all | 795.1 | 507.3 | 529.3 | 490.0 | 265.7 | 17.3 |
+| The window | 772.4 | 485.6 | 509.2 | 470.9 | 263.1 | 14.6 |
+
+- The finish was open 136.1 s of the write now: 130.6 s of box time and 5.5 s of host time.
+- The write's host time, in its two parts: inside the finish 68.4 s then, 5.5 s now (over 1,999
+  waits both times, so about 34 ms then and about 3 ms now between one file's answer and the next
+  "go"); outside any call 106.9 s then, 9.0 s now.
+- Host time per added file in the window: about 132 ms then (263.1 s / 2,000), about 7 ms now
+  (14.6 s / 2,000). In 4.5's 300-file merge it was about 50 ms (the records, the write and after
+  the write, 15.3 s / 300).
+- The two checks are not part of the window, and the two changes do not touch them: together
+  21.8 s now against 22.7 s then, one up and one down.
+
+Calls by kind (count, seconds of box time, mean seconds a call), now and then:
+
+| Call | Now | Then |
+|---|---|---|
+| First check, `lookMany` 1 | 7.7 s | 11.5 s |
+| Check under the lock, `lookMany` 1 | 11.4 s | 8.6 s |
+| Records, `lookMany` 1 | 12.3 s | 12.1 s |
+| Write, `lookMany` 2 (its own look, the missing folder's) | 11.5 s (5.744) | 9.0 s (4.508) |
+| Write, `startMany` 1 | 30.5 s | 33.5 s |
+| Write, the bytes, `raw in` 2,000 | 269.4 s (0.135) | 266.1 s (0.133) |
+| Write, `checkMany` 1 | 16.6 s | 16.6 s |
+| Write, `finishMany` 1, box time | 130.6 s | 171.9 s |
+
+- Calls counted: 2,008, the same as 4.7 and as 4.6's budget: each check 1, the records 1, the
+  write 2,005. The two changes add or remove no call into the box, as 4.8 expected.
+- One-file calls per file: added 2,001 / 2,000 = 1.00, as in 4.7 (the look at the missing folder
+  counts as one "added" call).
+- The new check: "run A's records were ended by 1 endAll call and 0 per-file "ended" calls, as
+  expected: true".
+- The finish's box time fell 41.3 s (86 ms to 65 ms a file), which neither change was meant to do.
+  Box time inside the finish is the time from a "go" leaving this process to the answer arriving,
+  so it includes the pipe's delay each way. This run does not show why it fell.
+- Largest request and reply: each check and the records 116,132 and 127,899 bytes, as in 4.7; the
+  write 629,454 and 366,951 (4.7: 631,251 and 368,952).
+- Peak memory of the host's Node process only (not Docker's client programs, not the box): 137 MB
+  (4.7: 120 MB).
+
+**The 300-file merge, against 4.5.**
+
+Run A, through the box. The counting's own time was 0.0 s in every stage.
+
+| Stage | Then, s | Now, s | Box then | Box now | Host then | Host now |
+|---|---|---|---|---|---|---|
+| First check (with the host's listing and the decision) | 6.4 | 3.6 | 6.1 | 3.3 | 0.3 | 0.3 |
+| Waiting for the lock | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
+| Check under the lock | 6.1 | 3.5 | 5.9 | 3.3 | 0.2 | 0.2 |
+| Writing, before the first record | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
+| Records for Restore code | 8.8 | 4.4 | 7.0 | 4.4 | 1.8 | 0.0 |
+| Write | 69.6 | 79.9 | 58.9 | 72.7 | 10.6 | 7.2 |
+| After the write | 2.9 | 0.0 | 0.0 | 0.0 | 2.9 | 0.0 |
+| In all | 93.8 | 91.4 | 78.0 | 83.7 | 15.8 | 7.7 |
+
+- The finish was open 12.1 s of the write now: 11.1 s of box time and 1.0 s of host time.
+- The write's host time, in its two parts: inside the finish 4.1 s then, 1.0 s now (over 299
+  waits both times, about 14 ms then and about 3 ms now); outside any call 6.6 s then, 6.1 s now.
+- The stages the two changes touch (the records, the write's host time, after the write) took
+  15.3 s of host time then and 7.2 s now. The rest moved with the box's calls.
+- Calls by kind now, then in brackets:
+  - first check `lookMany` 1, 3.3 s (6.1 s); check under the lock `lookMany` 1, 3.3 s (5.9 s);
+  - records `lookMany` 1, 2.4 s (4.2 s), `takeMany` 1, 2.0 s (2.8 s);
+  - write: `lookMany` 2, 4.3 s, 2.169 s mean (2.2 s, 1.124 s); `takeMany` 1, 3.0 s (0.8 s);
+    `startMany` 1, 6.0 s (4.8 s); the bytes, `raw in` 250, 38.3 s, 0.153 s mean (33.6 s, 0.134
+    s); `checkMany` 1, 10.1 s (2.1 s); `finishMany` 1, 11.1 s of box time (15.3 s).
+- Calls: 260 (as in 4.5): each check 1, the records 2, the write 256. One-file calls per file in
+  the write: added 201 / 200, changed 50 / 50, deleted 0 / 50, as in 4.5. No file went to a
+  one-file route.
+- The new check: "run A's records were ended by 1 endAll call and 0 per-file "ended" calls, as
+  expected: true".
+- Largest request and reply: each check 75,931 and 34,507 bytes (4.5: 75,931 and 34,385); records
+  77,865 and 34,507 (77,743 and 34,385); write 158,919 and 50,900 (159,033 and 51,001).
+
+Run B, the failed merge and its undo (the control and the proof look are the script's, and are
+left out of "In all"). The counting's own time was 0.1 s in the undo and 0.0 s elsewhere.
+
+| Stage | Then, s | Now, s | Calls | Box now | Host now |
+|---|---|---|---|---|---|
+| Control: one batched look at the 300 paths (not in the merge) | 3.4 | 2.9 | 1 | 2.9 | 0.0 |
+| Check | 4.7 | 2.7 | 1 | 2.6 | 0.2 |
+| Write, up to the planned failure | 73.7 | 58.9 | 256 | 56.8 | 2.1 |
+| Proof look at every planned file (not part of the merge) | 8.1 | 5.3 | 1 | 5.3 | 0.0 |
+| Undo | 196.6 | 203.0 | 1,398 | 196.9 | 6.1 |
+| In all (control and proof look left out) | 275.0 | 264.7 | 1,655 | 256.3 | 8.3 |
+
+- The planned failure: at "read" of the last planned file, a changed file. `writeMerge` gave
+  "undone: run B's planned failure, at the last planned file".
+- Write, up to the planned failure, now (then): `lookMany` 2, 2.9 s, 1.434 s mean (4.4 s);
+  `takeMany` 1, 1.8 s (3.2 s); `startMany` 1, 4.9 s (6.9 s); `raw in` 250, 33.7 s, 0.135 s (33.6 s,
+  0.134 s); `checkMany` 1, 2.2 s (2.6 s); `finishMany` 1, 11.4 s of box time and 0.8 s of host time
+  inside it over 299 waits (15.0 s and 3.3 s); host time outside any call 1.3 s (4.8 s). Its box
+  time was 56.8 s (65.6 s) and its host time 2.1 s (8.1 s). The finish stayed open 0.0 s more after
+  the planned failure, the proof look's 5.3 s taken out of it, and was open 12.2 s in its stage.
+- **The undo, now against 4.5,** the same code and the same 1,398 calls, kind by kind (count,
+  seconds, mean a call): the finish's stop ("kill") 1, 0.1 s, 0.098 s (0.102 s); a look at a path
+  not there 100, 13.4 s, 0.134 s (13.0 s, 0.130 s); a look at a file 499, 69.8 s, 0.140 s (68.7 s,
+  0.138 s); `raw in` 99, 14.1 s, 0.143 s (13.1 s, 0.133 s); `swapCheck` 99, 14.8 s, 0.149 s
+  (13.6 s, 0.138 s); `swapEnd` 299, 44.5 s, 0.149 s (43.6 s, 0.146 s); `swapStart` 299, 39.9 s,
+  0.134 s (39.1 s, 0.131 s); `unstage` 2, 0.3 s, 0.130 s (0.3 s, 0.151 s). Per file: added 800 /
+  200 = 4.00, changed 296 / 50 = 5.92, deleted 300 / 50 = 6.00, and 2 calls naming no file of the
+  fixture, all as in 4.5. Its box time was 196.9 s (191.5 s) and its host time 6.1 s (5.0 s). It
+  took 6.4 s longer (3%). Most kinds of call had a slightly higher mean than in 4.5 (the stop's
+  and `unstage`'s were lower), where in 4.5 every kind's was slightly lower than in 4.2. That may
+  be run-to-run variation, and one run of each cannot tell.
+- Largest request and reply: the control and the check 75,931 and 34,401 bytes (4.5: 34,394);
+  the proof look 75,931 and 59,386 (59,436); the write 158,656 and 50,800 (158,700 and 50,800);
+  the undo 69,555 and 212, as in 4.5.
+
+Run C, the same merge with no box, now (then): first check 0.4 s (0.4 s); waiting 0.0 s (0.0 s);
+check under the lock 0.3 s (0.3 s); writing before the first record 0.0 s (0.0 s); records 4.2 s
+(3.1 s); write 22.2 s (13.9 s); after the write 3.3 s (3.2 s); in all 30.4 s (20.9 s). It made no
+calls into the box. The new check: "run C's records were ended by 0 endAll calls and 300 per-file
+"ended" calls, as expected: true", so the host merge still takes the one-row route.
+
+Over the whole script: 1,916 calls counted (run B's proof look not among them), as in 4.5. Peak
+memory of the host's Node process only: 94 MB after run A, 113 MB after run B, 133 MB over the
+whole run (4.5: 95 MB, 112 MB, 112 MB).
+
+Not explained, and one run each cannot show it:
+
+- **Run C took 9.5 s longer than in 4.5** (30.4 s against 20.9 s), 8.3 s of it in the write. It
+  wrote through the one-row route both times, with a close per row of the merge log and of the
+  record list, and that route's code is unchanged. Nothing in the script times inside it. The two
+  runs were a day apart, and between them this PC's Windows PowerShell started more slowly (4.8);
+  whether the PC's file work changed too was not measured.
+- **Run A's `checkMany` took 10.1 s,** against 2.1 s in 4.5 and 2.2 s in run B of this same run,
+  for the same 250 files. It is most of why run A's write and the whole 300-file merge were not
+  faster.
+- **The bytes calls in run A averaged 0.153 s,** against 0.134 s in 4.5 and 0.135 s in run B and in
+  run D of this same day.
+- **The finish's box time fell** in all three runs that wrote through the box: run D 171.9 s to
+  130.6 s, run A 15.3 s to 11.1 s, run B 15.0 s to 11.4 s.
+
+The checks from 4.8:
+
+1. Each timed copy's SHA-256 was the one 4.8 gives, checked just before and just after its run.
+   Each ended with exit code 0, and its last line was "ALL CHECKS IN THE SCRIPT PASSED". The new
+   check passed in each: run D's run A and the 300-file script's run A with 1 `endAll` call and 0
+   per-file endings, and run C with 0 and 300.
+2. The two original scripts still have the SHA-256s 4.6 and 4.4 give. The practice copies are
+   gone.
+3. Run D printed its window and "after run A, the box's folder holds exactly the merged tree (read
+   through the box): true". The 300-file script printed the same line for its run A; "run B's
+   prefix check, before the throw: every planned file but the last held its merged state and the
+   last did not: true"; "run B's log ends undone: true"; "after run B, the box's folder holds
+   exactly the base tree (read through the box): true"; "after run C, the host folder equals run
+   A's result: true"; and "after run C, the host folder holds exactly the merged tree: true".
+4. The merges asked no question, kept every record and ended done: run D's and the 300-file
+   script's runs A and C each printed "mergeCopy gave keep=false; stages it called: toMerge,
+   checking, writing, (none)", and the scripts reported no failure for questions, records or
+   endings.
+5. The query for containers with each run's label succeeded and listed none, in each script's
+   output ("containers with this run's label left: none") and by hand after each run (exit 0, no
+   ids). `docker ps -a --filter label=tachikoma.test` listed no containers after each.
+6. Each run's own folder does not exist: each script reported its folder and the folders in it
+   gone, and the scratch folder each was made in was empty afterwards and was removed by name.
+7. `git status --short` showed only this file and the user's own untracked files. 4.8 was
+   committed (67c82325) before the first timed run and is unchanged, and 4.1 to 4.7 are unchanged:
+   this part only adds lines after 4.8. This part holds every figure the scripts printed. This file
+   is CRLF and ASCII with no line over 100 characters.
+
+Known limits: those in 4.8. One run each, so no spread; each comparison is one run against one
+run, a day apart; what the two changes save on another machine was not measured (limit L7).
+
+The user reads this part and decides whether the new time is good enough. Step 11 then takes the
+2,000-file window from here where it says "run D's figure", and the 300-file figures from here
+where it says 4.5.
