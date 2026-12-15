@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { withLock } from "../../src/auth/lock.js";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { changedSince, mergeNotUndone, mergeUndone } from "../../src/core/writerText.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
@@ -954,5 +955,92 @@ describe("recovering a merge through a box written batched and cut at the runner
     }
     expect(await recoverWriters({ data: w.data, run: docker("gone") })).toEqual([mergeUndone("t2", w.project)]);
     expect([state(w.project), rows(log).at(-1)]).toEqual([was, "undone"]);
+  });
+});
+
+// The fast-merge plan, step 10b: a writer's process killed outright while its batched write holds the merge log open.
+// The system, not our code, closes the log, and a later launch recovers from what is on disk. The writer is a real second
+// process (merge-child.ts, run with tsx as tests/sandbox/reviewWriters.test.ts runs its child) merging through the real
+// mergeCopy, so under the real merge lock; its box stand-in runs each helper as a process of its own, so the held finish's
+// helper outlives it and is ended here by its process id, and every helper is waited for before recovery.
+const MERGER = path.resolve("tests/sandbox/merge-child.ts");
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+describe("a writer killed while its batched write holds the merge log open (the fast-merge plan, step 10b)", { timeout: 60_000 }, () => {
+  it("leaves every row up to the held file's after row whole, its lock taken over once it is gone, and a launch's recovery puts the folder back", async () => {
+    const dir = realpathSync.native(tempDir("tachi-merge-killed-"));
+    const project = path.join(dir, "project");
+    const data = path.join(dir, "data");
+    const session = path.join(dir, "session");
+    for (const f of [project, data, session, path.join(dir, "flags")]) mkdirSync(f);
+    for (const n of ["a", "b", "c"]) writeFileSync(path.join(project, `${n}.txt`), `${n}\n`);
+    const was = state(project);
+    const child = spawn(process.execPath, ["--import", "tsx", MERGER, dir, String(RETRY_PAUSE_MS)], { stdio: ["ignore", "pipe", "inherit"] });
+    const gone = new Promise<void>((resolve) => child.on("close", () => resolve()));
+    const stop = new AbortController();
+    let helper = 0;
+    onTestFinished(() => {
+      stop.abort();
+      child.kill();
+      if (helper && alive(helper)) process.kill(helper);
+    });
+    const said = new Promise<{ kind: string; helper?: number; text?: string }>((resolve) => {
+      let rest = "";
+      child.stdout.setEncoding("utf8").on("data", (d: string) => {
+        rest += d;
+        if (rest.includes("\n")) resolve(JSON.parse(rest.slice(0, rest.indexOf("\n"))));
+      });
+    });
+    // The finish held at b.txt, after its go: the child says so, or how its merge ended without it.
+    const first = await said;
+    expect(first).toEqual({ kind: "held", helper: expect.any(Number) });
+    helper = first.helper!;
+    const log = path.join(data, "writers", "s1", "t2", "merge-1.jsonl");
+    // The live lock met before the kill: a second holder of the folder's merge lock is told the child holds it, and waits.
+    let entered = false;
+    let told!: (pid: number) => void;
+    const holder = new Promise<number>((resolve) => (told = resolve));
+    const second = withLock(mergeLockFile(project, data), async () => void (entered = true), (pid) => told(pid), stop.signal);
+    expect(await holder).toBe(child.pid);
+    expect(entered).toBe(false);
+    child.kill("SIGKILL");
+    await gone;
+    // The held helper outlives the writer: ended by its process id, then every helper of the merge waited for.
+    if (alive(helper)) process.kill(helper);
+    const helpers = readFileSync(path.join(dir, "flags", "pids"), "utf8").split("\n").filter(Boolean).map(Number);
+    expect(helpers).toContain(helper);
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (helpers.some(alive)) {
+      if (Date.now() > limit) throw new Error("a helper of the killed writer still runs");
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+    // The dead holder's lock taken over, as today.
+    await second;
+    expect(entered).toBe(true);
+    // On disk: every row up to b.txt's after row, each whole; a.txt moved, b.txt not.
+    expect(readFileSync(log, "utf8").endsWith("\n")).toBe(true);
+    const named = ["file", "staged"].flatMap((r) => ["a.txt", "b.txt", "c.txt", "new/d.txt"].map((rel) => `${r} ${rel}`));
+    expect(rows(log)).toEqual(["merge", ...named, "after a.txt", "after b.txt"]);
+    expect([readFileSync(path.join(project, "a.txt"), "utf8"), readFileSync(path.join(project, "b.txt"), "utf8")]).toEqual(["a.txt, changed\n", "b\n"]);
+    // A launch's recovery, Docker listing no box: the base tree, file by file, no temporary file and no folder made.
+    const none: DockerRun = async (args) => ok(args[0] === "version" ? "linux\n" : "");
+    expect(await recoverWriters({ data, run: none })).toEqual([mergeUndone("t2", project)]);
+    expect(state(project)).toEqual(was);
+    expect(rows(log).slice(-2)).toEqual(["undone", "taken"]);
+    // Each file's record for Restore code taken back: the one put back and the three never written.
+    const list = readFileSync(path.join(session, "checkpoints", "list.jsonl"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { t: string; id: string });
+    const abouts = list.filter((r) => r.t === "about").map((r) => r.id);
+    expect(abouts.length).toBe(4);
+    expect(abouts.map((id) => list.filter((r) => r.t !== "about" && r.id === id).map((r) => r.t))).toEqual(abouts.map(() => ["never"]));
   });
 });

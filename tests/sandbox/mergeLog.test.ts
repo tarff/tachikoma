@@ -9,6 +9,7 @@ import {
   type Fingerprint,
   fingerprintOf,
   fromLook,
+  holdLog,
   newestLog,
   nextAttempt,
   readLog,
@@ -19,6 +20,84 @@ import {
 import { tempDir } from "../helpers.js";
 
 // Release 12b plan, step 11: a merge's log and the fingerprint its rows carry (design, section 2, "The log").
+
+// The fast-merge plan, step 10b: the handles of the log a test names (`trace.state.file`), watched through the test
+// runner's mock of node:fs/promises. Each open of that file is noted with its handle's number, and each cut, write, flush
+// and close on that handle, with the moment each flush and close finished; each write is named by the row it carries.
+// `writes` makes the calls that write one row, in turn, take part of what they are given or be refused; `sync` refuses,
+// once, the flush that follows a row's write; `close` refuses one handle's close, which still closes it. Every other call
+// is the real one.
+const trace = vi.hoisted(() => {
+  type Way = "part" | "refuse" | "whole";
+  const state = {
+    file: undefined as string | undefined,
+    events: [] as string[],
+    opens: 0,
+    writes: {} as Record<string, Way[]>,
+    sync: undefined as string | undefined,
+    close: undefined as number | undefined,
+  };
+  const refused = () => Object.assign(new Error("the disk refused it"), { code: "EIO" });
+  const named = (bytes: Buffer) => {
+    const r = JSON.parse(bytes.toString("utf8")) as { row: string; path?: string };
+    return r.path === undefined ? r.row : `${r.row} ${r.path}`;
+  };
+  const watched = (h: Record<string | symbol, unknown>, n: number) => {
+    const seen = new Map<string, number>();
+    let last: string | undefined;
+    const call = (name: string, ...args: unknown[]) => (h[name] as (...a: unknown[]) => Promise<unknown>).apply(h, args);
+    const own: Record<string, (...a: never[]) => Promise<unknown>> = {
+      truncate: async (len: number) => {
+        state.events.push(`cut ${n}`);
+        return call("truncate", len);
+      },
+      write: async (buffer: Buffer, offset: number, length: number, position: number) => {
+        const row = (last = named(buffer));
+        const k = seen.get(row) ?? 0;
+        seen.set(row, k + 1);
+        const way = state.writes[row]?.[k] ?? "whole";
+        state.events.push(`write ${n} ${row}${way === "whole" ? "" : ` (${way})`}`);
+        if (way === "refuse") throw refused();
+        return call("write", buffer, offset, way === "part" ? Math.ceil(length / 2) : length, position);
+      },
+      sync: async () => {
+        state.events.push(`flush ${n}`);
+        if (last !== undefined && last === state.sync) {
+          state.sync = undefined;
+          throw refused();
+        }
+        await call("sync");
+        state.events.push(`flushed ${n}`);
+      },
+      close: async () => {
+        state.events.push(`close ${n}`);
+        await call("close");
+        if (state.close === n) throw refused();
+        state.events.push(`closed ${n}`);
+      },
+    };
+    return new Proxy(h, {
+      get: (t, key) => (typeof key === "string" && key in own ? own[key] : typeof t[key] === "function" ? (t[key] as (...a: unknown[]) => unknown).bind(t) : t[key]),
+    });
+  };
+  const wrap = (mod: Record<string, unknown>) => {
+    const open = mod.open as (...a: unknown[]) => Promise<Record<string | symbol, unknown>>;
+    return {
+      ...mod,
+      open: async (file: unknown, ...rest: unknown[]) => {
+        const h = await open(file, ...rest);
+        if (file !== state.file) return h;
+        const n = ++state.opens;
+        state.events.push(`open ${n}`);
+        return watched(h, n);
+      },
+    };
+  };
+  // A test's own watch, from nothing.
+  const watch = (file: string) => Object.assign(state, { file, events: [], opens: 0, writes: {}, sync: undefined, close: undefined });
+  return { state, wrap, watch };
+});
+vi.mock("node:fs/promises", async (original) => trace.wrap(await original()));
 
 const windows = process.platform === "win32";
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -420,5 +499,147 @@ describe("the log", () => {
     expect(log!.ended).toBeUndefined();
     expect(log!.undo).toEqual([]);
     expect(await nextAttempt(folder)).toBe(11);
+  });
+});
+
+// The fast-merge plan, step 10b: the log held open for a batched write, one open and one close, each row added as addRow
+// adds it, flushed before it is called added.
+describe("the log held open", () => {
+  const first = { target: "C:/project", backups: "C:/project/.tachikoma/backups/s1/t1/1" };
+  const before: Fingerprint = { kind: "file", sha256: sha("old"), exec: false };
+  const after: Fingerprint = { kind: "file", sha256: sha("new"), exec: true };
+  const rows: Exclude<Row, { row: "merge" }>[] = [
+    { row: "file", path: "a.txt", before },
+    { row: "file", path: "new/b.txt", before: { kind: "none" }, missing: "new" },
+    { row: "staged", path: "a.txt", staged: "a.txt.1.tmp" },
+    { row: "after", path: "a.txt", after },
+    { row: "after", path: "new/b.txt", after },
+  ];
+  const text = (row: Row) => `${JSON.stringify(row)}\n`;
+  // A log holding its first row, watched.
+  const watched = async () => {
+    const file = await startLog(tempDir("tachikoma-mergelog-"), 1, first);
+    trace.watch(file);
+    return file;
+  };
+
+  it("gives a log byte for byte the same as addRow's, with one open and one close", async () => {
+    const one = await startLog(tempDir("tachikoma-mergelog-"), 1, first);
+    for (const row of rows) await addRow(one, row);
+    const file = await watched();
+    const held = await holdLog(file);
+    for (const row of rows) await held.add(row);
+    await held.close();
+    expect(readFileSync(file)).toEqual(readFileSync(one));
+    expect(trace.state.events.filter((e) => /^(open|close) /.test(e))).toEqual(["open 1", "close 1"]);
+  });
+
+  it("cuts a torn last line, flushes the cut, then writes and flushes the row on a line of its own", async () => {
+    const file = await watched();
+    const whole = readFileSync(file, "utf8");
+    appendFileSync(file, '{"row":"file","pa');
+    const held = await holdLog(file);
+    await held.add(rows[0]!);
+    await held.close();
+    expect(trace.state.events).toEqual(["open 1", "cut 1", "flush 1", "flushed 1", "write 1 file a.txt", "flush 1", "flushed 1", "close 1", "closed 1"]);
+    expect(readFileSync(file, "utf8")).toBe(`${whole}${text(rows[0]!)}`);
+  });
+
+  it("refuses a row for a log whose first row is torn, with addRow's words, and leaves the log as it was", async () => {
+    const folder = tempDir("tachikoma-mergelog-");
+    const file = path.join(folder, "merge-1.jsonl");
+    const torn = JSON.stringify({ row: "merge", ...first }).slice(0, 20);
+    writeFileSync(file, torn);
+    const said = await addRow(file, { row: "done" }).then(
+      () => "",
+      (err: Error) => err.message,
+    );
+    expect(said).toBe(`${file} has no first row naming the folder it writes into`);
+    const held = await holdLog(file);
+    await expect(held.add({ row: "done" })).rejects.toThrow(new Error(said));
+    await held.close();
+    expect(readFileSync(file, "utf8")).toBe(torn);
+  });
+
+  it("cuts a torn tail that a second handle appended between two rows before the next row", async () => {
+    const file = await watched();
+    const held = await holdLog(file);
+    await held.add(rows[0]!);
+    const whole = readFileSync(file, "utf8");
+    appendFileSync(file, '{"row":"file","path":"new/b');
+    trace.state.events = [];
+    await held.add(rows[1]!);
+    await held.close();
+    expect(trace.state.events.slice(0, 4)).toEqual(["cut 1", "flush 1", "flushed 1", "write 1 file new/b.txt"]);
+    expect(readFileSync(file, "utf8")).toBe(`${whole}${text(rows[1]!)}`);
+  });
+
+  it("has each row's flush finished after the row's last write and before the row is called added", async () => {
+    const file = await watched();
+    const held = await holdLog(file);
+    for (const row of rows) {
+      await held.add(row);
+      trace.state.events.push("added");
+    }
+    await held.close();
+    const each = rows.flatMap((row) => [`write 1 ${row.row} ${"path" in row ? row.path : ""}`, "flush 1", "flushed 1", "added"]);
+    expect(trace.state.events).toEqual(["open 1", ...each, "close 1", "closed 1"]);
+  });
+
+  it("carries on a write the system takes only part of, the row whole and written once, flushed only after its last piece", async () => {
+    const file = await watched();
+    const whole = readFileSync(file, "utf8");
+    trace.state.writes["file a.txt"] = ["part"];
+    const held = await holdLog(file);
+    await held.add(rows[0]!);
+    await held.close();
+    expect(trace.state.events).toEqual(["open 1", "write 1 file a.txt (part)", "write 1 file a.txt", "flush 1", "flushed 1", "close 1", "closed 1"]);
+    expect(readFileSync(file, "utf8")).toBe(`${whole}${text(rows[0]!)}`);
+  });
+
+  it("throws the error of a write refused after part of the row, its handle left open for its owner, and addRow then cuts the part row", async () => {
+    const file = await watched();
+    const whole = readFileSync(file, "utf8");
+    trace.state.writes["file a.txt"] = ["part", "refuse"];
+    const held = await holdLog(file);
+    await expect(held.add(rows[0]!)).rejects.toThrow("the disk refused it");
+    expect(trace.state.events).toEqual(["open 1", "write 1 file a.txt (part)", "write 1 file a.txt (refuse)"]);
+    expect(readFileSync(file, "utf8")).not.toBe(whole);
+    await held.close();
+    expect(trace.state.events.slice(-2)).toEqual(["close 1", "closed 1"]);
+    await addRow(file, rows[1]!);
+    expect(trace.state.events.slice(-9)).toEqual(["open 2", "cut 2", "flush 2", "flushed 2", "write 2 file new/b.txt", "flush 2", "flushed 2", "close 2", "closed 2"]);
+    expect(readFileSync(file, "utf8")).toBe(`${whole}${text(rows[1]!)}`);
+  });
+
+  it("throws the error of a refused flush, never calling the row added", async () => {
+    const file = await watched();
+    trace.state.sync = "file a.txt";
+    const held = await holdLog(file);
+    const got = await held.add(rows[0]!).then(
+      () => "added",
+      (err: Error) => err.message,
+    );
+    await held.close();
+    expect(got).toBe("the disk refused it");
+    expect(trace.state.events).toEqual(["open 1", "write 1 file a.txt", "flush 1", "close 1", "closed 1"]);
+  });
+
+  it("hands its caller the error of a refused close", async () => {
+    const file = await watched();
+    trace.state.close = 1;
+    const held = await holdLog(file);
+    await held.add(rows[0]!);
+    await expect(held.close()).rejects.toThrow("the disk refused it");
+  });
+
+  it("fails a row added after the close with the system's error, opening the log no more", async () => {
+    const file = await watched();
+    const held = await holdLog(file);
+    await held.add(rows[0]!);
+    await held.close();
+    const was = readFileSync(file, "utf8");
+    await expect(held.add(rows[1]!)).rejects.toMatchObject({ code: "EBADF" });
+    expect([trace.state.opens, readFileSync(file, "utf8")]).toEqual([1, was]);
   });
 });

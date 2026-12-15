@@ -134,18 +134,38 @@ export async function startLog(folder: string, attempt: number, first: { target:
 export async function addRow(file: string, row: Exclude<Row, { row: "merge" }>): Promise<void> {
   const out = await open(file, "r+");
   try {
-    const { end, size } = await wholeEnd(out);
-    if (end === 0) throw noFirstRow(file);
-    if (end < size) {
-      await out.truncate(end);
-      await out.sync();
-    }
-    const bytes = Buffer.from(line(row), "utf8");
-    for (let done = 0; done < bytes.length; ) done += (await out.write(bytes, done, bytes.length - done, end + done)).bytesWritten;
-    await out.sync();
+    await rowAt(out, file, row);
   } finally {
     await out.close();
   }
+}
+
+// A log held open for a batched write (the fast-merge plan, step 10b): opened once, each row then added as addRow adds
+// one, its end found afresh, a torn last line cut and flushed, the row written whole and flushed before `add` returns;
+// closed once, by its owner, as the held log never closes itself. A row that fails throws, and the log stays open for its
+// owner to close; a row added once it is closed fails with the system's own error, and the log is not opened again. The
+// log has one writer at a time, as with addRow: the end found is right only while nobody else adds to it.
+export interface HeldLog {
+  add(row: Exclude<Row, { row: "merge" }>): Promise<void>;
+  close(): Promise<void>;
+}
+
+export async function holdLog(file: string): Promise<HeldLog> {
+  const out = await open(file, "r+");
+  return { add: (row) => rowAt(out, file, row), close: () => out.close() };
+}
+
+// What addRow does between its open and its close.
+async function rowAt(out: FileHandle, file: string, row: Exclude<Row, { row: "merge" }>): Promise<void> {
+  const { end, size } = await wholeEnd(out);
+  if (end === 0) throw noFirstRow(file);
+  if (end < size) {
+    await out.truncate(end);
+    await out.sync();
+  }
+  const bytes = Buffer.from(line(row), "utf8");
+  for (let done = 0; done < bytes.length; ) done += (await out.write(bytes, done, bytes.length - done, end + done)).bytesWritten;
+  await out.sync();
 }
 
 // Where a log's whole rows end, as readLog counts them: just past its last line break, or, when the line that break

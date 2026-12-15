@@ -14,7 +14,7 @@ import { type ApplyOptions, gitRun, hardLinked, MERGE_FILES, type Outcome, place
 import { type Change, changes, NEVER_APPLIED } from "./changes.js";
 import type { DockerRun } from "./docker.js";
 import { boxOver } from "./executor.js";
-import { addRow, type FileStep, type Fingerprint, fingerprintOf, fromLook, type LogRecord, type MergeLog, newestLog, nextAttempt, readLog, sameFingerprint, startLog } from "./mergeLog.js";
+import { addRow, type FileStep, type Fingerprint, fingerprintOf, fromLook, holdLog, type LogRecord, type MergeLog, newestLog, nextAttempt, readLog, sameFingerprint, startLog } from "./mergeLog.js";
 import { inMergeLock } from "./mergeLock.js";
 import { ignoresCase } from "./mounts.js";
 import { hashFile, type Manifest, reserved } from "./snapshot.js";
@@ -736,43 +736,55 @@ function inBoxSide(ws: Workspace): Sides {
       const answers = new Map<string, Looked | LookFailed>();
       if (prefixes.length) for (const [n, got] of (await lookMany.call(ws, prefixes.map(abs))).entries()) answers.set(prefixes[n]!, got);
       const missing = ways.map((way) => way.find((prefix) => looked(answers.get(prefix)!).kind === "absent"));
-      for (const [i, { f }] of list.entries()) {
-        await addRow(log, { row: "file", path: f.path, before: f.expected, ...(missing[i] === undefined ? {} : { missing: missing[i] }) });
-        await step("announced", f.path);
+      // The fast-merge plan, step 10b: the log held open from the first row to the last file's answer, each row still
+      // flushed before its step, and closed once, whichever way the write ends. A close refused after a clean write fails
+      // the write, every file moved by then (limit L10); one refused after another failure leaves that failure's error.
+      const held = await holdLog(log);
+      let failed = true;
+      try {
+        for (const [i, { f }] of list.entries()) {
+          await held.add({ row: "file", path: f.path, before: f.expected, ...(missing[i] === undefined ? {} : { missing: missing[i] }) });
+          await step("announced", f.path);
+        }
+        const many: ManyFile[] = [];
+        for (const [i, { f }] of list.entries()) {
+          const bytes = f.source && { from: f.source.file, sha256: f.source.sha256, mode: await ownBits(f.source.file), exec: f.source.exec };
+          many.push({ abs: paths[i]!, ...(bytes && { bytes }), expect: expectOf(seen[i]!) });
+        }
+        const names: (string | undefined)[] = [];
+        const afters: Fingerprint[] = [];
+        const done = await swapMany.call(ws, many, {
+          named: async (started) => {
+            for (const [i, s] of started.entries()) {
+              names[i] = s.staged;
+              made.set(list[i]!.f.path, s.made);
+            }
+            for (const [i, s] of started.entries()) {
+              if (s.staged === undefined) continue;
+              owns.set(relOf(s.staged), { kind: "unsent" });
+              await held.add({ row: "staged", path: list[i]!.f.path, staged: relOf(s.staged) });
+              await step("named", list[i]!.f.path);
+            }
+          },
+          known: (k, what) => void owns.set(relOf(names[k]!), what),
+          read: async (k, got) => {
+            afters[k] = got ? { kind: "file", sha256: got.sha256, exec: (got.mode & 0o100) !== 0 } : NONE;
+            await held.add({ row: "after", path: list[k]!.f.path, after: afters[k]! });
+            await step("read", list[k]!.f.path);
+          },
+          moved: (k) => step("moved", list[k]!.f.path),
+          // Asked only once the finish's program is known ended: today's rule for the one file in doubt.
+          unknown: async (k) => sameFingerprint(fromLook(await ws.look(paths[k]!)), afters[k]!),
+        });
+        if (done.kind === "skipped") throw skipped(done.why);
+        if (done.kind === "startLost") startLost = true;
+        if (done.kind !== "done") throw new Error(done.error);
+        failed = false;
+      } finally {
+        const closed = held.close();
+        if (failed) await closed.catch(() => undefined);
+        else await closed;
       }
-      const many: ManyFile[] = [];
-      for (const [i, { f }] of list.entries()) {
-        const bytes = f.source && { from: f.source.file, sha256: f.source.sha256, mode: await ownBits(f.source.file), exec: f.source.exec };
-        many.push({ abs: paths[i]!, ...(bytes && { bytes }), expect: expectOf(seen[i]!) });
-      }
-      const names: (string | undefined)[] = [];
-      const afters: Fingerprint[] = [];
-      const done = await swapMany.call(ws, many, {
-        named: async (started) => {
-          for (const [i, s] of started.entries()) {
-            names[i] = s.staged;
-            made.set(list[i]!.f.path, s.made);
-          }
-          for (const [i, s] of started.entries()) {
-            if (s.staged === undefined) continue;
-            owns.set(relOf(s.staged), { kind: "unsent" });
-            await addRow(log, { row: "staged", path: list[i]!.f.path, staged: relOf(s.staged) });
-            await step("named", list[i]!.f.path);
-          }
-        },
-        known: (k, what) => void owns.set(relOf(names[k]!), what),
-        read: async (k, got) => {
-          afters[k] = got ? { kind: "file", sha256: got.sha256, exec: (got.mode & 0o100) !== 0 } : NONE;
-          await addRow(log, { row: "after", path: list[k]!.f.path, after: afters[k]! });
-          await step("read", list[k]!.f.path);
-        },
-        moved: (k) => step("moved", list[k]!.f.path),
-        // Asked only once the finish's program is known ended: today's rule for the one file in doubt.
-        unknown: async (k) => sameFingerprint(fromLook(await ws.look(paths[k]!)), afters[k]!),
-      });
-      if (done.kind === "skipped") throw skipped(done.why);
-      if (done.kind === "startLost") startLost = true;
-      if (done.kind !== "done") throw new Error(done.error);
     });
   return {
     ...(writeAll && { writeAll }),
