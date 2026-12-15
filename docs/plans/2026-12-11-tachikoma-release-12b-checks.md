@@ -905,7 +905,7 @@ answers are recorded in 4.3 before step 3 starts.
 In plain words: through the box, one merge of 300 changed files (200 added, 50 changed, 50
 deleted) took 381.8 s, about 6 and a half minutes. The same merge with no box took 21.0 s, so the
 box made it about 18 times slower. The merge made 2,601 calls into the box, about 8.7 for each
-file, and a call took 0.14 s on average (0.128 s to 0.160 s, by kind). The write was the slowest
+file, and a call took 0.14 s on average (0.129 s to 0.158 s, by kind). The write was the slowest
 stage: 241.1 s, 63% of the merge. Nearly all the time was the calls themselves; the host's own
 work was 16.6 s of the 381.8 s. A merge that failed at its last file took 209.2 s (about 3.5
 minutes) to undo, in 1,398 calls, after a write of 236.1 s.
@@ -1001,13 +1001,24 @@ in the undo, 0.0 s elsewhere.
   unstage 2 (0.3 s, 0.132 s). Per file: added 800 / 200 = 4.00, changed 297 / 50 = 5.94, deleted
   300 / 50 = 6.00. Many files 0; calls naming no file of the fixture 1. Largest request 67,268
   bytes, reply 214 bytes.
-- **The one swapDrop in the undo is the failing swap's own clean-up.** The last file's temporary
-  file is normally already gone when the undo starts, because the swap's clean-up sends swapDrop
-  as the failure passes through it (`src/sandbox/boxWorkspace.ts` lines 220 and 221). That drop's
-  failure is swallowed, so if it fails, the undo removes the file by name. The script does not
-  print whether this run's drop succeeded; afterwards the box's folder held exactly the base tree,
-  so no temporary file was left either way.
-- The undo took 0.70 s a file over the 300 files, and 0.146 s a call.
+- **The one swapDrop is the failing swap's own clean-up, counted in the undo by the script's
+  design.** The planned failure is thrown from the "read" hook (`src/sandbox/merge.ts` line 686),
+  inside the swap's own try (`src/sandbox/boxWorkspace.ts` line 214). The swap's catch then sends
+  swapDrop for the last file's temporary file and swallows that call's failure (lines 216 to
+  222). The script marks the undo stage just before it throws, after its proof look
+  (`merge-time.mjs` lines 497 to 504), so this drop, sent while the failure passes back up through
+  the write, is counted as an undo call and not in the write. 4.1 says so ("time after it is the
+  undo, the failing file's own clean-up call among it"); it is not a counting bug.
+- The undo itself then finds the last file's target still holding its old state and removes the
+  temporary file by its logged name with an unstage call, whether or not the drop removed it
+  already (`merge.ts` lines 459 to 462 and 717 to 718). By the code's count, the last file's 3
+  undo calls are the drop, a look and that unstage; the other unstage call removes the new folder
+  (the 1 call naming no file of the fixture). The log shows neither whether the drop succeeded nor
+  whether the temporary file was gone before that unstage. The unstage did not fail (the merge
+  ended undone), and afterwards the box's folder held exactly the base tree, so no temporary file
+  was left.
+- The undo took 0.70 s a file over the 300 files. A call took 0.150 s over the undo's whole time
+  (209.2 s / 1,398), or 0.146 s of box time (204.3 s / 1,398).
 
 What batching might remove: an ESTIMATE, not measured.
 
@@ -1041,9 +1052,11 @@ times 0.133 s is an estimate of what starting its calls costs:
   same way, 14.6 s, a mean of 0.146 s.
 - Host time (decision 3): 16.6 s of run A's 381.8 s (4%), of which 11.2 s in the write, 2.8 s
   after it and 1.8 s in the records; 12.5 s of run B's 485.6 s.
-- Against earlier figures: this run's calls took 0.140 s each on average in run A and 0.143 s in
-  run B, close to step 10's 0.15 s, against the 0.44 s a call the user saw before. This run does
-  not show why that one was slower.
+- Against earlier figures: this run's calls took 0.140 s of box time each on average in run A and
+  0.143 s in run B. The earlier copy measurement in part 3 (3.2) gives about 0.15 s a call, but
+  that figure was derived by an assumption, not measured: 0.463 s a file divided by the 3 calls a
+  file the copy was taken to make. The user's own run earlier on 2026-12-15 was about 0.44 s a
+  call (about 2.25 calls a second). This run does not show why that one was slower.
 
 The checks from 4.1:
 
@@ -1069,4 +1082,31 @@ The checks from 4.1:
    over 100 characters.
 
 Known limits: those in 4.1, and one more. The script prints seconds rounded to 0.1 s, so the means
-worked out here from its totals (0.133 s, 0.140 s, 0.143 s, 0.146 s) are close but not exact.
+worked out here from its totals (0.133 s, 0.140 s, 0.143 s, 0.146 s, 0.150 s) are close but not
+exact.
+
+### 4.3 The user's decisions
+
+Recorded 2026-12-15, after the user read 4.2.
+
+- **Which stages to batch (decision 1).** All three on offer: the two checks (step 3), the write
+  (steps 4 and 5, built together), and Restore code's records (step 8). Through the box in 4.2,
+  the two checks took 81.7 s, the write 241.1 s and the records 56.2 s of the merge's 381.8 s.
+- **The bytes of new files (decision 2).** Step 6, one stream for new files' bytes, is not built
+  for now. The bytes stay one call per added or changed file: in 4.2, 250 calls taking 34.7 s,
+  about 35 s for this merge of 300 files. Step 6 can be added later.
+- **Host work (decision 3).** Left as it is and not sent back to the planner: in 4.2 it was
+  16.6 s of the merge's 381.8 s (4%).
+- **The undo** stays one file at a time, as decided before (the batched undo was dropped from the
+  plan). In 4.2 it took 209.2 s for a merge that failed at its last file.
+- **Q8, Q9 and Q10 (decision 4)**, answered before step 1:
+  - Q8 (a): at the end of the undo, once the call's program is known to have ended, the folders
+    the log says were missing when the write looked are removed through the box, each only while
+    it is a real, empty folder, deepest first;
+  - Q9: when a batched call ends without its whole answer, the host sends that call's own stop
+    into the box and waits for it before it looks, settles or cleans up; when the stop could not
+    run, the sandbox is turned off and the next launch's recovery finishes the job;
+  - Q10: limits L1 to L5 approved.
+
+So steps 3, 4, 5 and 8 are built, step 6 is not, and steps 2b, 9, 10 and 11 are built as always.
+These decisions are recorded, so step 3 may start.
