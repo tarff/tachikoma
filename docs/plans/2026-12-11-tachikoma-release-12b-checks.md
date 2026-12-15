@@ -1797,19 +1797,24 @@ In plain words:
 - The time outside the stages. The stages time only the merges; each whole run also holds the
   script's own setup and checks. From the gaps between the logs' timestamps (the script does not
   time these parts itself):
-  - Run D: 599 s in all, 507.3 s in the stages, about 92 s outside them. About 85.0 s of it is the
-    script's check after the merge that the box's folder holds the merged tree: a listing of the
-    folder and one batched look at its 2,000 files, read through the box, not timed apart. About
-    3.7 s is the writer's copy taken through the box and the 2,000 files written into it; about
-    0.8 s making the fixture and starting the box; about 1.3 s removing the box and the run's
-    folders. The last second or so, Node starting and loading the code, is not measured. 4.7's run
-    had the same shape: 885 s in all, 795.1 s in the stages, 83.4 s in the same check and 4.5 s in
+  - Run D: 598.1 s from its first logged line to its last, 507.3 s in the stages, about 91 s
+    outside them. About 85.0 s of it is the script's check after the merge that the box's folder
+    holds the merged tree: a listing of the folder and one batched look at its 2,000 files, read
+    through the box, not timed apart. About 3.7 s is the writer's copy taken through the box and
+    the 2,000 files written into it; about 0.8 s making the fixture and starting the box; about
+    1.3 s removing the box and the run's folders. The 19:58:41 above is not in the log: it is the
+    shell's start time, to the whole second, taken just before Node started. The about 1.3 s from
+    it to the first logged line holds Node's start, the loading of the code and the script's
+    checks of Docker and its image, not timed apart. 4.7's run had the same shape: 884.8 s from
+    its first logged line to its last, 795.1 s in the stages, 83.4 s in the same check and 4.5 s in
     the writer's copy.
   - The 300-file script: 419 s in all, 394.7 s in its stages (the control and the proof look
     included), about 24 s outside them: about 15.3 s for the three writer's copies with the
-    writer's changes (6.5 s and 6.7 s through the boxes, 2.1 s on the host with run C's folders),
-    5.7 s for the script's checks of the box's folder after runs A and B (4.5 s and 1.2 s), and
-    about 3 s for the fixture, the two boxes' starts and removals and the clean-up.
+    writer's changes (6.5 s through the first box; 6.7 s through the second, worked out as the
+    9.6 s gap from that box's start to run B's start less the control look's 2.9 s, which the
+    stages already count; 2.1 s on the host with run C's folders), 5.7 s for the script's checks
+    of the box's folder after runs A and B (4.5 s and 1.2 s), and about 3 s for the fixture, the
+    two boxes' starts and removals and the clean-up.
   - Each writer's copy runs Windows PowerShell twice (4.8). How much of the copies' time that was
     in these runs was not measured.
   - None of this is in run D's window (485.6 s) or in any stage figure in this part.
