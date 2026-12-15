@@ -3897,6 +3897,13 @@ it says so.
 - **Through a box, a merge leaves out any path part spelled `.git` or `.tachikoma` in any letter
   case,** such as a real `.GIT` folder on a folder that minds case, which a merge on your machine
   would keep.
+- **On Linux, a merge through a box can remove a file someone else put at one of its temporary
+  names.** A merge writes each file first under a temporary name with a random part, such as
+  `a.txt.tachikoma-restore.<id>.<random>.tmp`. If a file is put at that exact name in the moment
+  after Tachikoma removed its own file there and before the merge's take-back clears the name, that
+  file is removed too: Linux can give a new file the number a removed file had, so the two look like
+  the same file. Windows never does this. A merge on your machine, with no box, clears its temporary
+  names by name alone, on every system.
 - **Closing the window while a merge is checked** waits for the one copy or `git merge-file` run
   under way, which cannot be cut short. A merge whose write hangs while the window closes keeps the
   terminal busy until Ctrl-C.
@@ -3960,6 +3967,15 @@ it says so.
 - **The short gap before the swap:** a change another program makes between the last check and
   the rename is not caught; the rename replaces it. Copy mode's review has the same gap, and in the
   sandbox it is one Docker call longer.
+- **On Linux, Restore code can remove a file someone else put at one of its temporary names.**
+  Restore code writes each file first under a temporary name with a random part, such as
+  `a.txt.tachikoma-restore.<id>.<random>.tmp`, and keeps a note of that name until the file is in
+  place. When a put-back is cut short, as by a crash or the box stopping, the next Restore code, or
+  the next opening of that session, clears the name, removing a file there only while it looks like
+  the one Tachikoma made. If Tachikoma's own file is gone by then, and a file was put at that exact
+  name in the meantime, that file is removed too: Linux can give a new file the number a removed
+  file had, so the two look like the same file. This holds with and without the sandbox. Windows
+  never does this.
 - **Big files take disk:** copies have no size limit, and they and the safety copies stay until the
   session is cleaned up, 30 days after its last use unless `cleanupPeriodDays` says otherwise.
 - **Long-term memory keeps what it has:** saved turns, and a turn being saved at the moment of the
