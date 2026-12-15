@@ -1389,3 +1389,89 @@ Known limits: those in 4.1 and 4.4. One run each, so there is no spread, and eac
 
 The checklist's own case, 2,000 added files in one new folder (run D), is measured next: its plan
 is 4.6 and its result 4.7.
+
+### 4.6 The user's decision on 4.5, and run D: the plan of the run, written before it ran
+
+The user's decision, recorded 2026-12-15 after reading 4.5:
+
+- **Is the new time good enough (Q4)?** Yes, for now: the planner is not asked again. Step 6 (one
+  stream for new files' bytes) and a faster undo may come later; neither is planned now.
+- **Run D, the checklist's own case, measured directly:** yes. This part is its plan, committed
+  before the run; the result goes in 4.7.
+
+The plan of run D:
+
+- The question: in the checklist's section 10 the tester types `/exit` while a writer's task
+  reads `writing the merge`, with 2,000 files added in one new folder, in copy mode. How long does
+  that label stay up through the box, now that the merge is batched?
+- What is timed: the seconds from `mergeCopy`'s stage call "writing" (which puts the label up,
+  under the merge lock, before the records are taken) to its next stage call (which takes it down,
+  once the write and the records' endings are done and the lock is let go). The script prints this
+  as one figure, "WINDOW", besides the stages of 4.4: writing before the first record, the
+  records, the write, and after the write.
+- The fixture: a folder holding one existing, empty folder; a writer's copy of it taken through
+  the box with the real `writerCopy`; then, in that copy, 2,000 files added in one new folder,
+  each a few bytes of text, and nothing changed or deleted. The shape is copy mode's (Q3), as in
+  4.1, and as section 10 runs it (`--sandbox copy`, the writer's merge into the session's copy).
+- The run: run A's path only, the real `mergeCopy` with the same gate and recorder stand-in as in
+  4.1 and 4.4, through one box, labelled and removed as in 4.1. No control, no run B, no run C.
+- The script: a copy of the 4.4 script, kept outside the repo and never committed; the 4.4 script
+  itself is not changed. Its SHA-256 is
+  `2a27bb86a6d3cc78e69a2c740f428064e65784d41ad28602ff9002fd2c417968`. Its changes from the 4.4
+  script, and nothing else:
+  - 2,000 files added, 0 changed, 0 deleted;
+  - the stage calls "writing" and the next one after it are clocked, and the window printed;
+  - the control, run B and run C are left out;
+  - the kinds of change with no files are left out of the per-file line (it would divide by 0);
+  - the file-name pattern for a file's kind of change takes 3 or 4 digits, as the names now run
+    from `a001.txt` to `a2000.txt`.
+- Before this part was committed, a throwaway copy of that script with 5 added files ran once
+  through one box. It passed every check in it and printed the window. The copy, its log and
+  everything it made were deleted, and none of its figures is kept.
+- One run, on this PC, with nothing else heavy beside it. A run that stops before run A's first
+  check measured nothing and may be started again once the cause is fixed; after that, no second
+  run without asking the user.
+
+The calls expected (the plan's budget, section 3.2, with nothing existing changed): each check 1;
+the records 1 (a look; with no file found there is nothing to take); the write 2,005 (the
+write's look, the look at the missing folder, start many, one bytes call for each of the 2,000
+files, check many, the finish; nothing to back up): 2,008 in all.
+
+An ESTIMATE of the window, worked out from 4.5's figures, scaling each part in a straight line
+with the file count (not measured): about 9 to 10 minutes.
+
+- The bytes, 2,000 calls at 4.5's 0.134 s: about 268 s, the firmest part, about half of it.
+- The finish: 15.0 s to 15.3 s of box time and 3.3 s to 4.1 s of host time per 300 files in 4.5,
+  so about 100 s and 22 s to 27 s.
+- Start many 4.8 s to 6.9 s per 300 files, so 32 s to 46 s; check many 2.1 s to 2.6 s per 250,
+  so 17 s to 21 s.
+- The records' look and the write's look: 4.5's single looks at 300 paths took 3.4 s to 8.1 s,
+  and the write's pair 2.2 s to 4.4 s; scaled, about 13 s to 41 s each.
+- Host work outside calls: the write's 4.8 s to 6.6 s and the records' 1.8 s per 300 files, so
+  32 s to 44 s and about 12 s; after the write, 2.9 s per 300 files, so about 19 s.
+
+What 4.7 will report, with no folder paths: the window's seconds, in plain words first, against
+this estimate and against how long section 10's tester has to type `/exit`; each stage's
+seconds, box time and host time, calls by kind and the mean seconds a call, against the budget;
+the seconds per added file for the window and for the bytes; the date, commit and versions; peak
+memory and the largest request and reply; and every check below.
+
+The checks, each stated on its own in 4.7:
+
+1. the script's SHA-256 is the one above, checked just before and just after the run, and it
+   ended with exit code 0, its last line "ALL CHECKS IN THE SCRIPT PASSED";
+2. its output says that after the merge the box's folder held exactly the merged tree, read
+   through the box while it ran, and it printed the window;
+3. the merge asked no question, kept every record, and ended done;
+4. the Docker query for containers with the run's label succeeded and listed none, in the
+   script's output and once more by hand; `docker ps -a --filter label=tachikoma.test` is also
+   shown;
+5. the run's own folder does not exist;
+6. `git status --short` in the repo shows only this file and the user's own untracked files;
+7. 4.6 was committed before the run and is unchanged; 4.1 to 4.5 are unchanged; this file is CRLF
+   and ASCII with no line over 100 characters.
+
+Known limits: one run, so no spread; one PC; small files; all 2,000 in one new folder, in a
+folder otherwise empty, where section 10 runs in the tester's own project; the records and the
+gate as in 4.1 (a stand-in for the session's wrapper); the window is timed inside the merge, not
+on the screen, so the panel's own redraw is not in it.
