@@ -1788,6 +1788,8 @@ describe("the box's batched swap", () => {
     // The kill waits for `releaseKill`; or fails, as an unreachable box's does.
     killHeld?: true;
     killFails?: true;
+    // The box's own state, as `docker inspect` gives it: not running once this says so.
+    running?: () => boolean;
   };
   function boxed(hooks: Hooks = {}) {
     const inner = standIn();
@@ -1806,6 +1808,7 @@ describe("the box's batched swap", () => {
       `{const f=require("node:fs"),p=f.promises,real=p.${h.call};let n=0;p.${h.call}=async(...a)=>{if(++n===${h.nth}){f.writeFileSync(${JSON.stringify(held)},"");` +
       `while(!f.existsSync(${JSON.stringify(go)}))await new Promise((r)=>setTimeout(r,${RETRY_PAUSE_MS}))}return real.apply(p,a)}}`;
     const run: DockerRun = async (args, o = {}) => {
+      if (args.includes("{{.State.Running}}") && hooks.running?.() === false) return { code: 0, out: "false\n", err: "" };
       if (args[0] !== "exec") return inner.run(args, o);
       if (args[1] !== "-i") {
         events.push("kill");
@@ -2226,6 +2229,28 @@ describe("the box's batched swap", () => {
     expect(await r.box.swapMany(r.files, p)).toMatchObject({ kind: "failed", position: 0, error: expect.stringContaining(NOT_RUNNING) });
     expect([0, 1, 2].map((k) => said.known.get(k)?.map((w) => w.kind))).toEqual([["lost"], undefined, undefined]);
     expect(await readFile(names[0]!.staged!, "utf8")).toBe("someone's");
+  });
+
+  it("throws the sandbox-off error when a file's bytes run finds the box gone, every name told as known so far, nothing sent after it", async () => {
+    let raws = 0;
+    let down = false;
+    const r = await replacing({
+      before: (job) => {
+        if (job !== "raw in" || ++raws !== 2) return;
+        // The second file's bytes run ends with no answer, the box no longer running.
+        down = true;
+        return { lose: true };
+      },
+      running: () => !down,
+    });
+    const { p, said } = points(r.b.events);
+    await expect(r.box.swapMany(r.files, p)).rejects.toThrow(stopped(NOT_RUNNING));
+    expect([0, 1, 2].map((k) => said.known.get(k)?.map((w) => w.kind))).toEqual([["lost", "file"], ["lost"], undefined]);
+    expect(r.b.events.slice(r.b.events.lastIndexOf("raw in") + 1)).toEqual([]);
+    expect(r.b.jobs()).toEqual(["startMany"]);
+    const before = r.b.events.length;
+    await expect(r.box.look(r.at("a.txt"))).rejects.toThrow(stopped(NOT_RUNNING));
+    expect([r.b.events.length, r.box.stopped, await r.now()]).toEqual([before, true, ["old a.txt", "old b.txt", "old c.txt"]]);
   });
 
   it("tells the caller a file skipped in check many whose own removal did not work still has its identity known", async () => {

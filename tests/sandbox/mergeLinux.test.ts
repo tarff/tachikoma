@@ -150,7 +150,7 @@ describe("the host workspace's swap, with the executable bit", () => {
 // The fast-merge plan, step 4: the box's batched swap given, per file, the executable bit to set and the one to expect,
 // as the one-file swap is; the box's calls run with this machine's Node, as standIn below runs them.
 describe("the box's batched swap, with the executable bit", () => {
-  it.skipIf(!linux)(`sets each file's bit, and refuses a target whose bit alone differs from the one expected ${ONLY}`, async () => {
+  it.skipIf(!linux)(`sets each file's bit, and refuses at its start a target whose bit alone differs from the one expected, writing nothing ${ONLY}`, async () => {
     const root = realpathSync.native(tempDir("tachi-swapmany-linux-"));
     const store = tempDir("tachi-swapmany-linux-store-");
     const run: DockerRun = async (args, o = {}) => {
@@ -182,7 +182,8 @@ describe("the box's batched swap, with the executable bit", () => {
     ];
     expect(await box.swapMany(files, {})).toEqual({ kind: "done" });
     expect([bits(at("on.sh")), bits(at("off.sh")), bits(at("kept.sh"))]).toEqual([0o755, 0o644, 0o750]);
-    // A target whose bit alone differs from the one expected: skipped at its position, the file before it written.
+    // A target whose bit alone differs from the one expected: skipped at its position by start many, so no byte is sent
+    // and no file moved, the file before it as the first batch left it, and no new file made.
     writeFileSync(at("next.sh"), "echo hi\n");
     chmodSync(at("next.sh"), 0o755);
     const refused = [
@@ -190,7 +191,8 @@ describe("the box's batched swap, with the executable bit", () => {
       { abs: at("next.sh"), bytes: copy("next", "echo next\n"), expect: await expectOf(at("next.sh"), false) },
     ];
     expect(await box.swapMany(refused, {})).toEqual({ kind: "skipped", position: 1, why: "changed" });
-    expect([readFileSync(at("on.sh"), "utf8"), bits(at("next.sh")), readFileSync(at("next.sh"), "utf8")]).toEqual(["echo on2\n", 0o755, "echo hi\n"]);
+    expect([readFileSync(at("on.sh"), "utf8"), bits(at("on.sh")), bits(at("next.sh")), readFileSync(at("next.sh"), "utf8")]).toEqual(["echo on\n", 0o755, 0o755, "echo hi\n"]);
+    expect(readdirSync(root).sort()).toEqual(["kept.sh", "next.sh", "off.sh", "on.sh"]);
   });
 });
 
