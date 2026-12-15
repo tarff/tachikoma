@@ -295,11 +295,13 @@ describe("a writer runs in its copy", () => {
     symlinkSync(w.project, path.join(w.work(), "out"), "junction");
     symlinkSync(path.join(w.copyOf("t10"), "work"), path.join(w.work(), "next"), "junction");
     const up = path.join("..", "..", "..", "..", "..", "project", "a.txt"); // work, t1, s1, writers, data
+    // The real path, as the tool gives it: long where Temp is given by a short name, as on CI's Windows machine.
+    const really = realpathSync.native(path.join(w.project, "a.txt"));
     const steps: [Turn, string][] = [
       [callTool("c1", "read_file", { path: up }), outsideCopy(path.resolve(w.work(), up))],
       [callTool("c2", "write_file", { path: up, content: "x" }), outsideCopy(path.resolve(w.work(), up))],
-      [callTool("c3", "read_file", { path: "out/a.txt" }), outsideCopy(`${path.join(w.work(), "out", "a.txt")} (really ${path.join(w.project, "a.txt")})`)],
-      [callTool("c4", "write_file", { path: "out/a.txt", content: "x" }), outsideCopy(`${path.join(w.work(), "out", "a.txt")} (really ${path.join(w.project, "a.txt")})`)],
+      [callTool("c3", "read_file", { path: "out/a.txt" }), outsideCopy(`${path.join(w.work(), "out", "a.txt")} (really ${really})`)],
+      [callTool("c4", "write_file", { path: "out/a.txt", content: "x" }), outsideCopy(`${path.join(w.work(), "out", "a.txt")} (really ${really})`)],
       [callTool("c5", "read_file", { path: "next/x.txt" }), `${path.join(w.work(), "next", "x.txt")} ${DATA_WORDS}`],
       [callTool("c6", "read_file", { path: "sub/../a.txt" }), "     1\told"],
     ];
