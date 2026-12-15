@@ -216,6 +216,7 @@ export async function readLog(file: string): Promise<MergeLog> {
     if (!step) throw new Error(`${file} names ${rel} before its row`);
     return step;
   };
+  let waiting: FileStep | undefined;
   for (const row of rest) {
     if (log.ended) {
       if (row.row === "taken") log.taken = true;
@@ -229,7 +230,9 @@ export async function readLog(file: string): Promise<MergeLog> {
     } else if (row.row === "staged") Object.assign(stepOf(row.path), { stage: "named", staged: row.staged });
     else if (row.row === "after") {
       const step = stepOf(row.path);
-      for (const f of log.files.slice(0, log.files.indexOf(step))) if (f.after !== undefined) f.stage = "moved";
+      // The file whose "after" row came last is the only one an earlier row has not already marked (Codex's review).
+      if (waiting !== undefined && waiting !== step) waiting.stage = "moved";
+      waiting = step;
       Object.assign(step, { stage: "staged", after: row.after });
     }
     else if (row.row === "undo") log.undo.push(row.staged === undefined ? { path: row.path } : { path: row.path, staged: row.staged });

@@ -482,6 +482,39 @@ describe("the log", () => {
     expect(log.ended).toBe("done");
   });
 
+  // Codex's review: each "after" row passed over every earlier file again, so reading a large batched log grew with the
+  // square of its files. Counted, not timed: the reader's slices and searches of its own list of files (the arrays whose
+  // entries carry a stage), the same for a log of 400 files as for one of 20.
+  it("reads a batched log of many files without passing over the earlier files again at each after row", async () => {
+    const scans = vi.spyOn(Array.prototype, "slice");
+    const finds = vi.spyOn(Array.prototype, "indexOf");
+    const own = (spy: typeof scans | typeof finds) => spy.mock.contexts.filter((a) => Array.isArray(a) && a.length > 0 && a.every((f) => typeof f === "object" && f !== null && "stage" in f)).length;
+    const read = async (n: number) => {
+      const file = await startLog(tempDir("tachikoma-mergelog-"), 1, first);
+      const paths = Array.from({ length: n }, (_v, i) => `f${i}.txt`);
+      const rows: Row[] = [
+        ...paths.map((p): Row => ({ row: "file", path: p, before })),
+        ...paths.map((p, i): Row => ({ row: "staged", path: p, staged: `${p}.${i}.tmp` })),
+        ...paths.map((p): Row => ({ row: "after", path: p, after })),
+      ];
+      appendFileSync(file, rows.map((r) => `${JSON.stringify(r)}\n`).join(""));
+      scans.mockClear();
+      finds.mockClear();
+      const stages = (await readLog(file)).files.map((f) => f.stage);
+      return { stages, scans: own(scans) + own(finds) };
+    };
+    try {
+      const small = await read(20);
+      const large = await read(400);
+      expect(small.stages).toEqual([...Array<string>(19).fill("moved"), "staged"]);
+      expect(large.stages).toEqual([...Array<string>(399).fill("moved"), "staged"]);
+      expect(large.scans).toBe(small.scans);
+    } finally {
+      scans.mockRestore();
+      finds.mockRestore();
+    }
+  });
+
   it("gives the newest of two attempts, and tells one that ended undone from one cut short", async () => {
     const folder = tempDir("tachikoma-mergelog-");
     expect(await newestLog(folder)).toBeUndefined();
