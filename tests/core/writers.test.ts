@@ -80,9 +80,10 @@ function privateTemp(prefix: string): string {
   onTestFinished(() => removeTree(dir));
   return dir;
 }
-// The wait for a poll that waits on a writer's copy: the slowest of those copies, 526 ms, times 3.07, the slowest
-// stretch recorded for CI's Windows machine (vitest.config.ts): 526 x 3.07 = 1,614.8, so 1,615 ms.
-const COPY_WAIT_MS = 1_615;
+// The wait for a poll that waits on a writer's copy: a copy's time measured before its folder was made private, about
+// 1.1 s (1,051 and 1,102 ms on 2026-12-16), times 3.07, the slowest stretch recorded for CI's Windows machine
+// (vitest.config.ts): 1,100 x 3.07 = 3,377 ms. A wait that passes ends at once, so the longer one costs nothing.
+const COPY_WAIT_MS = 3_377;
 
 const DATA_WORDS = "is in Tachikoma's data folder, which the file tools never touch";
 const NAMES = ["read_file", "find_files", "search_files", "write_file", "edit_file"];
