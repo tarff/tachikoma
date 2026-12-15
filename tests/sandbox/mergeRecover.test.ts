@@ -1018,8 +1018,10 @@ describe("a writer killed while its batched write holds the merge log open (the 
         rest += d;
         if (rest.includes("\n")) resolve(JSON.parse(rest.slice(0, rest.indexOf("\n"))));
       });
+      // A child that ends without a line (it could not start) fails the test at once, with its exit code.
+      child.on("close", (code) => resolve({ kind: "exited", text: `code ${code}` }));
     });
-    // The finish held at b.txt, after its go: the child says so, or how its merge ended without it.
+    // The finish held at b.txt, after its go: the child says so, or how its merge ended without it, or what it threw.
     const first = await said;
     expect(first).toEqual({ kind: "held", helper: expect.any(Number) });
     helper = first.helper!;

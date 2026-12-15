@@ -26,6 +26,10 @@ const session = path.join(folder, "session");
 const pids = path.join(folder, "flags", "pids");
 const held = path.join(folder, "flags", "held");
 const say = (line: Record<string, unknown>, then?: () => void) => process.stdout.write(`${JSON.stringify(line)}\n`, then);
+// Anything thrown, said in one line before this process exits, so the test fails at once with it.
+const failed = (err: unknown) => say({ kind: "failed", text: err instanceof Error ? (err.stack ?? err.message) : String(err) }, () => process.exit(1));
+process.on("uncaughtException", failed);
+process.on("unhandledRejection", failed);
 
 const ok = { code: 0, out: "", err: "" };
 const run: DockerRun = async (args, o = {}) => {
