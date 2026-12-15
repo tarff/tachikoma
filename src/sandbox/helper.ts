@@ -45,9 +45,16 @@ export type Request = { root: string } & (
   | { op: "swapDrop"; staged?: string; file?: string; made: Made[] }
   | { op: "unstage"; staged?: string; file?: string; made: Made[] }
   | { op: "tree" }
-  | { op: "takeMany"; paths: string[]; limit: number }
+  | { op: "takeMany"; paths: string[]; limit: number; expect?: ({ folder: string; file: string } | null)[] }
   | { op: "lookMany"; paths: string[] }
+  | { op: "startMany"; files: { path: string; bytes?: { mode: number; exec?: boolean }; expect: Expect }[] }
+  | { op: "checkMany"; files: Omit<Check, "made">[] }
+  | { op: "finishMany"; files: Omit<End, "made">[] }
+  | { op: "unmakeMany"; files: { path: string; missing: string }[] }
 );
+// The one-file finish's two requests, as the batched jobs give them (the fast-merge plan, step 4).
+type Check = { path: string; expect: Expect; folder?: string; staged: { path: string; file: string; sha256: string }; mode?: number; made: Made[] };
+type End = { path: string; expect: Expect; folder?: string; staged?: { path: string; file: string; sha256: string; mode: number }; made: Made[] };
 // Release 12b plan, step 8: workspace.ts's TreeEntry, written out again here, as above.
 export type TreeEntry =
   | { path: string; kind: "folder" | "other" }
@@ -66,8 +73,9 @@ export type Started = { kind: "started"; abs: string; folder?: string; staged?: 
 export type Read = { kind: "read"; file: string; sha256: string; mode: number };
 
 // `out`: where the batched take writes its stream (release 12b plan, step 25b), the program's own output in the box; a
-// test gives its own.
-export function helper(request: Request, ignore: Ignore, require: NodeJS.Require, out: NodeJS.WritableStream = process.stdout): unknown {
+// test gives its own. `input`: where the batched swap's finish reads its "go" messages (the fast-merge plan, step 4),
+// the program's own input in the box; a test gives its own.
+export function helper(request: Request, ignore: Ignore, require: NodeJS.Require, out: NodeJS.WritableStream = process.stdout, input: NodeJS.ReadableStream = process.stdin): unknown {
   const fs: Fs = require("node:fs");
   const path: Path = require("node:path");
   const crypto: typeof import("node:crypto") = require("node:crypto");
@@ -329,7 +337,9 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
   };
   // local.ts's swapIn up to its staging: the walk (making missing folders, as there), the check before staging, and the
   // new file's name and bits; the raw program then makes and writes it. A skip removes the folders this walk made.
-  const swapStart = async (given: string, bytes: { mode: number; exec?: boolean } | undefined, expect: Expect): Promise<Started | Skipped> => {
+  // `free`: the batched start's (the fast-merge plan, step 4), a name at which something already is refused and
+  // another picked.
+  const swapStart = async (given: string, bytes: { mode: number; exec?: boolean } | undefined, expect: Expect, free = false): Promise<Started | Skipped> => {
     const abs = path.resolve(given);
     const made: Made[] = [];
     let done = false;
@@ -337,7 +347,8 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       const first = await walkTo(abs, bytes !== undefined && expect.folder === undefined ? made : undefined);
       const was = await judge(first, expect, undefined, false);
       if (was.kind === "skipped") return was;
-      const staged = bytes && first.kind === "here" ? path.join(first.folder, leftover(first.name)) : undefined;
+      let staged = bytes && first.kind === "here" ? path.join(first.folder, leftover(first.name)) : undefined;
+      while (free && staged && first.kind === "here" && (await fsp.lstat(staged).catch(gone))) staged = path.join(first.folder, leftover(first.name));
       done = true;
       return { kind: "started", abs, folder: was.folder, staged, mode: staged ? withExec(was.mode ?? bytes!.mode, bytes!.exec) : undefined, made };
     } finally {
@@ -373,7 +384,7 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
   // the bytes sent, and given back with its identity and bits as read back. The raw program made it readable by its
   // owner, so it opens whatever the bits; they are set on that open handle before it is read, which they no longer bar
   // (release 9 plan, step 10's review).
-  const swapCheck = async (r: Extract<Request, { op: "swapCheck" }>): Promise<Read | Skipped> => {
+  const swapCheck = async (r: Check): Promise<Read | Skipped> => {
     let done = false;
     try {
       const seen = await reopened(r);
@@ -397,7 +408,7 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
   };
   // The second: the new file still the one the first gave back, its bytes and bits as read then; then the last check,
   // with the folder the check before staging saw; then the rename, or the delete.
-  const swapEnd = async (r: Extract<Request, { op: "swapEnd" }>): Promise<{ kind: "done" } | Skipped> => {
+  const swapEnd = async (r: End): Promise<{ kind: "done" } | Skipped> => {
     let done = false;
     try {
       if (r.staged) {
@@ -475,8 +486,10 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
   // name, and the path found gone at any point before its bytes start ("not there", "not a folder", or a link at the
   // open), skip that file alone. No piece or footer is longer than `limit`, the host's own size for a file read stream's
   // pieces, nor a piece longer than this Node's; an error message too long is cut to fit. Each write is waited for, so
-  // a file is read no faster than the host takes its bytes.
-  const takeMany = async (paths: string[], limit: unknown): Promise<null> => {
+  // a file is read no faster than the host takes its bytes. `expect`, per path when given (the fast-merge plan, step
+  // 4): the parent folder's and the file's identity, a file skipped whose folder after its walk, or whose opened file,
+  // is not the one expected, as copyOut skips it.
+  const takeMany = async (paths: string[], limit: unknown, expect?: ({ folder: string; file: string } | null)[]): Promise<null> => {
     if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) throw new Error("takeMany needs a size limit that is a whole number above zero");
     const send = (b: Buffer) => new Promise<void>((done, fail) => out.write(b, (err) => (err ? fail(err) : done())));
     const sized = (m: string, n: number) => {
@@ -503,9 +516,15 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     for (const [at, given] of paths.entries()) {
       await send(sized("R", at));
       let seen: Awaited<ReturnType<typeof opened>>;
+      const want = expect?.[at];
       try {
         const w = await walkTo(path.resolve(given));
-        seen = w.kind === "here" && w.entry === "file" ? await opened(path.join(w.folder, w.name), noFollow) : undefined;
+        const placed = w.kind === "here" && w.entry === "file" && (!want || (await idOf(w.folder)) === want.folder);
+        seen = placed ? await opened(path.join(w.folder, w.name), noFollow) : undefined;
+        if (seen && want && id(seen.st) !== want.file) {
+          await seen.handle.close();
+          seen = undefined;
+        }
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP") {
@@ -553,6 +572,76 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       }
     }
     return answers;
+  };
+
+  // The fast-merge plan, step 4: the batched swap, built from the one-file start, check and finish, which in a batch
+  // are given no folders to remove, so one file's failure never removes a folder another's new file is in. Start many
+  // and check many answer a list, each answer with its position, and stop at the first file skipped or failed; a file's
+  // own failure is its answer, with its error and code. Start many's answer holds every started file's new file's name
+  // and the folders its start made; the start that skips or fails removes its own, as the one-file start does.
+  const failure = (err: unknown) => {
+    const { message, code } = err as NodeJS.ErrnoException;
+    return { kind: "error", error: String(message ?? err), ...(typeof code === "string" ? { code } : {}) };
+  };
+  const listed = async <T extends { path: string }>(files: T[], one: (f: T) => Promise<{ kind: string }>, going: string): Promise<object[]> => {
+    const answers: object[] = [];
+    for (const [position, f] of files.entries()) {
+      let answer: { kind: string };
+      try {
+        answer = await one(f);
+      } catch (err) {
+        answer = failure(err);
+      }
+      answers.push({ position, ...answer });
+      if (answer.kind !== going) break;
+    }
+    return answers;
+  };
+  // The finish, a conversation: its files come with the request, and each "go" on `input`, one JSON line naming the
+  // next file's position, has that file's one-file finish run and answered on `out`, one JSON line with its position:
+  // done, skipped with why, or its error. No file is run without its "go"; it ends when its input ends, and after a skip
+  // or an error it answers nothing more and ends. A "go" out of place fails the job.
+  const finishMany = async (files: Omit<End, "made">[]): Promise<null> => {
+    const send = (line: string) => new Promise<void>((done, fail) => out.write(`${line}\n`, (err) => (err ? fail(err) : done())));
+    let next = 0;
+    let held = "";
+    for await (const chunk of input as AsyncIterable<Buffer | string>) {
+      held += String(chunk);
+      for (let nl = held.indexOf("\n"); nl >= 0; nl = held.indexOf("\n")) {
+        const line = held.slice(0, nl);
+        held = held.slice(nl + 1);
+        const go = (JSON.parse(line) as { go?: unknown }).go;
+        if (go !== next || next >= files.length) throw new Error(`the finish was sent a go out of place: ${line}`);
+        let answer: { kind: string };
+        try {
+          answer = await swapEnd({ ...files[next]!, made: [] });
+        } catch (err) {
+          answer = failure(err);
+        }
+        await send(JSON.stringify({ position: next, ...answer }));
+        next++;
+        if (answer.kind !== "done") return null;
+      }
+    }
+    return null;
+  };
+  // The removal of folders by path, for a batched start whose answer was lost: per file, from its own folder up to the
+  // topmost one found missing, each only while a real, empty folder with no link on the way; one not there is passed
+  // over, and the first that cannot be removed ends that file's climb, as the host's recovery climbs (merge.ts).
+  const unmakeMany = async (files: { path: string; missing: string }[]): Promise<null> => {
+    for (const f of files) {
+      const parts = path.relative(root, path.resolve(f.path)).split(path.sep);
+      const top = path.relative(root, path.resolve(f.missing)).split(path.sep).length;
+      for (let i = parts.length - 1; i >= top; i--) {
+        const w = await walkTo(path.join(root, ...parts.slice(0, i)));
+        if (w.kind === "missing") continue;
+        if (w.kind !== "here") break;
+        if (w.entry === undefined) continue;
+        if (w.entry !== "folder") break;
+        if (!(await fsp.rmdir(path.join(w.folder, w.name)).then(() => true, () => false))) break;
+      }
+    }
+    return null;
   };
 
   switch (request.op) {
@@ -674,8 +763,16 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     case "tree":
       return tree();
     case "takeMany":
-      return takeMany(request.paths, request.limit);
+      return takeMany(request.paths, request.limit, request.expect);
     case "lookMany":
       return lookMany(request.paths);
+    case "startMany":
+      return listed(request.files, (f) => swapStart(f.path, f.bytes, f.expect, true), "started");
+    case "checkMany":
+      return listed(request.files, (f) => swapCheck({ ...f, made: [] }), "read");
+    case "finishMany":
+      return finishMany(request.files);
+    case "unmakeMany":
+      return unmakeMany(request.files);
   }
 }

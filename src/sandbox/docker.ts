@@ -27,6 +27,11 @@ import { collect, killTree } from "../exec/local.js";
 // The reader rejecting says its own file failed, and the run rejects with a HostFileError; the reader saying "stop"
 // says it has seen enough to judge the stream, and the run stops the program and rejects with ReaderStopped, not a
 // host failure. A stream that just ends is neither: the run resolves as it always does.
+// `feed` is the batched swap's finish's route (the fast-merge plan, step 4): the program's input, the caller's pieces as
+// it gives them over time, each written only once the program has taken the one before, so the caller is held back
+// while the program does not read; stdin is ended when the pieces end. Once the program has ended, the caller's pieces
+// are stopped (its iterator's return), and the run gives the program's own exit code and error output. The caller's
+// pieces failing stops the program, as the host's file failing does.
 export interface RunOptions {
   line?: (line: string) => void;
   data?: (text: string) => void;
@@ -34,6 +39,7 @@ export interface RunOptions {
   from?: string;
   to?: string;
   read?: (piece: Buffer) => Promise<"more" | "stop">;
+  feed?: AsyncIterable<Buffer>;
   signal?: AbortSignal;
   cut?: boolean;
   tree?: boolean;
@@ -88,7 +94,7 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
       env: commandEnv(),
       windowsHide: true,
       signal: tree ? undefined : opts.signal,
-      stdio: [opts.input === undefined && !from ? "ignore" : "pipe", "pipe", "pipe"],
+      stdio: [opts.input === undefined && !from && !opts.feed ? "ignore" : "pipe", "pipe", "pipe"],
     });
     // docker itself too, should taskkill fail; a kill of a docker that has exited does nothing.
     const stop = () => {
@@ -172,7 +178,41 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
     child.stdin?.on("error", () => {});
     const source = from?.createReadStream({ start: 0 }).on("error", fail);
     if (source) source.pipe(child.stdin!);
+    else if (opts.feed) void fed(opts.feed[Symbol.asyncIterator]());
     else child.stdin?.end(opts.input);
+    // The caller's pieces: each written once the one before has been taken (drained), or the pipe has closed; stopped
+    // once the program has exited, a piece being waited for included.
+    async function fed(pieces: AsyncIterator<Buffer>): Promise<void> {
+      const sink = child.stdin!;
+      let exited = false;
+      const halt = () => {
+        exited = true;
+        void Promise.resolve(pieces.return?.()).catch(() => undefined);
+      };
+      child.once("exit", halt);
+      const open = () => !exited && !sink.destroyed && !sink.writableEnded;
+      try {
+        for (;;) {
+          const next = await pieces.next();
+          if (next.done || !open()) break;
+          if (!sink.write(next.value)) {
+            await new Promise<void>((done) => {
+              const go = () => {
+                sink.off("drain", go).off("close", go);
+                done();
+              };
+              sink.on("drain", go).on("close", go);
+            });
+          }
+        }
+        if (open()) sink.end();
+      } catch (e) {
+        fail(e as Error);
+      } finally {
+        child.off("exit", halt);
+        if (!exited) await Promise.resolve(pieces.return?.()).catch(() => undefined);
+      }
+    }
     // Once: the host's files closed, and `to` removed unless the run resolves.
     let settled = false;
     const settle = async (error: Error | undefined, result?: { code: number; out: string; err: string; sha256?: string }) => {

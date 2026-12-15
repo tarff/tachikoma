@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, linkSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createReadStream, existsSync, linkSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, open, readdir, readFile, readlink, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { LocalWorkspace, type Looked, type Seen, type Skipped } from "../../src/exec/local.js";
-import type { Flight, Made, Unknown } from "../../src/exec/workspace.js";
-import { BoxWorkspace, LOADER, RAW, TAKE, TakeReader } from "../../src/sandbox/boxWorkspace.js";
+import type { Flight, Known, Made, ManyPoints, Unknown } from "../../src/exec/workspace.js";
+import { BoxWorkspace, LOADER, RAW, TAKE, TakeReader, TALK } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, HostFileError, launch } from "../../src/sandbox/docker.js";
 import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
@@ -1764,5 +1764,584 @@ describe("the box's batched take and look (release 12b plan, step 25b)", () => {
       expect(fake.calls).toHaveLength(1);
       expect(got).toEqual(await Promise.all(paths.map((p) => box.look(p))));
     });
+  });
+});
+
+// The fast-merge plan, step 4: the box's batched swap, one call for every file's start, the bytes one raw run per file,
+// one call for every file's check, and one finish, a conversation in one call, the caller's "go" sent for each file once
+// the caller has had its fingerprint. Through the host's Node, as above, with a kill that ends the call's own program;
+// `boxed`'s hooks hold a job's program, cut its run, lose an answer, or change one.
+describe("the box's batched swap", () => {
+  type Before = void | { lose?: true; after?: () => Promise<void> };
+  type Hooks = {
+    // Told each call into the box before it runs, by its job (a helper request's op, "raw in", or "finish"): `lose`
+    // runs it and loses its answer, after running `after`; `after` alone runs once it has ended.
+    before?: (job: string, args: string[]) => Before | Promise<Before>;
+    // That job's program held before its `nth` such file call until the test's "go" file is there; the runner ends the
+    // call once it is held, as a client gone with its program still alive.
+    hold?: { job: string; call: "rename" | "mkdir" | "rmdir"; nth: number };
+    // The finish's run ended at file `at`'s answer: after handing it on, or keeping it back (its rename already made).
+    cut?: { at: number; answer: boolean };
+    // A helper job's answer, or a finish answer line, changed.
+    answer?: (job: string, out: string) => string;
+    line?: (line: string) => string;
+    // The kill waits for `releaseKill`; or fails, as an unreachable box's does.
+    killHeld?: true;
+    killFails?: true;
+    // The box's own state, as `docker inspect` gives it: not running once this says so.
+    running?: () => boolean;
+  };
+  function boxed(hooks: Hooks = {}) {
+    const inner = standIn();
+    const events: string[] = [];
+    const children = new Map<string, AbortController>();
+    const flags = tempDir("tachi-boxbytes-hold-");
+    const held = path.join(flags, "held");
+    const go = path.join(flags, "go");
+    let releaseKill!: () => void;
+    const killGate = new Promise<void>((resolve) => (releaseKill = resolve));
+    // A held program the test did not end is ended with it, never let go.
+    onTestFinished(() => {
+      for (const c of children.values()) c.abort();
+    });
+    const holding = (h: NonNullable<Hooks["hold"]>) =>
+      `{const f=require("node:fs"),p=f.promises,real=p.${h.call};let n=0;p.${h.call}=async(...a)=>{if(++n===${h.nth}){f.writeFileSync(${JSON.stringify(held)},"");` +
+      `while(!f.existsSync(${JSON.stringify(go)}))await new Promise((r)=>setTimeout(r,${RETRY_PAUSE_MS}))}return real.apply(p,a)}}`;
+    const run: DockerRun = async (args, o = {}) => {
+      if (args.includes("{{.State.Running}}") && hooks.running?.() === false) return { code: 0, out: "false\n", err: "" };
+      if (args[0] !== "exec") return inner.run(args, o);
+      if (args[1] !== "-i") {
+        events.push("kill");
+        if (hooks.killHeld) await killGate;
+        if (hooks.killFails) {
+          events.push("kill failed");
+          return { code: 1, out: "", err: `${NOT_RUNNING}\n` };
+        }
+        const group = /touch (\S+)\.stop/.exec(args.at(-1)!)?.[1];
+        if (group) children.get(group)?.abort();
+        events.push("killed");
+        return { code: 0, out: "", err: "" };
+      }
+      const at = args.indexOf("_") + 1;
+      const rest = args.slice(at);
+      const job =
+        rest[0] === RAW ? `raw ${rest[1]}` : rest[0] === TALK ? "finish" : rest[0] === LOADER ? (JSON.parse(o.input!.toString("utf8")) as { request: { op: string } }).request.op : "other";
+      events.push(job);
+      const what = await hooks.before?.(job, rest.slice(1));
+      const group = /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5] ?? "")?.[1];
+      const own = new AbortController();
+      if (group) children.set(group, own);
+      const signal = o.signal ? AbortSignal.any([o.signal, own.signal]) : own.signal;
+      const hold = hooks.hold?.job === job ? hooks.hold : undefined;
+      let ending!: (err: Error) => void;
+      const ended = new Promise<never>((_resolve, reject) => (ending = reject));
+      ended.catch(() => undefined);
+      let cut = false;
+      const end = () => {
+        cut = true;
+        ending(new Error("the client went away"));
+      };
+      // The finish's input: each "go" noted as it reaches the program; nothing more once the run is cut.
+      const feed =
+        o.feed &&
+        (async function* (pieces: AsyncIterable<Buffer>) {
+          for await (const piece of pieces) {
+            if (cut) return;
+            if (piece[0] === 0x7b) events.push(`go ${(JSON.parse(piece.toString("utf8")) as { go: number }).go}`);
+            yield piece;
+          }
+        })(o.feed);
+      // The finish's answers, line by line, handed on, changed or kept back.
+      let lines = "";
+      const read =
+        o.read &&
+        (async (piece: Buffer) => {
+          lines += piece.toString("utf8");
+          for (let nl = lines.indexOf("\n"); nl >= 0 && !cut; nl = lines.indexOf("\n")) {
+            const line = hooks.line ? hooks.line(lines.slice(0, nl)) : lines.slice(0, nl);
+            lines = lines.slice(nl + 1);
+            const cutHere = hooks.cut !== undefined && (JSON.parse(line) as { position?: number }).position === hooks.cut.at;
+            if (!cutHere || hooks.cut!.answer) await o.read!(Buffer.from(`${line}\n`));
+            if (cutHere) end();
+          }
+          return "more" as const;
+        });
+      const program = hold ? holding(hold) + rest[0] : rest[0]!;
+      const running = inner.run([...args.slice(0, at), program, ...rest.slice(1)], { ...o, signal, ...(feed && { feed }), ...(read && { read }) });
+      running.catch(() => undefined);
+      if (hold) {
+        void until(() => existsSync(held), "the hold").then(
+          () => {
+            events.push("held");
+            end();
+          },
+          () => undefined,
+        );
+      }
+      const got = await Promise.race([running, ended]);
+      if (got === "missing") return got;
+      await what?.after?.();
+      if (what?.lose) return { ...got, code: 1, out: "", err: NOT_RUNNING };
+      return hooks.answer && rest[0] === LOADER ? { ...got, out: hooks.answer(job, got.out) } : got;
+    };
+    return { run, events, releaseKill, letGo: () => writeFile(go, ""), jobs: () => events.filter((e) => !/^(raw|go|kill|held|named|known|read|moved)/.test(e)) };
+  }
+  // What a merge's look gives a swap to expect, as merge.ts's expectOf (the bit aside).
+  const expectOf = async (box: BoxWorkspace, abs: string) => {
+    const seen = await box.look(abs);
+    return seen.kind === "file" ? { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } } : seen.kind === "absent" && seen.folder !== undefined ? { folder: seen.folder } : {};
+  };
+  // The caller's points, each noted in `events`, what each told kept; `also` runs after the note.
+  function points(events: string[], also: Partial<ManyPoints> = {}) {
+    const said = { started: undefined as { staged?: string; made: Made[] }[] | undefined, known: new Map<number, Known[]>(), read: new Map<number, unknown>() };
+    const p: ManyPoints = {
+      named: async (started) => {
+        events.push("named");
+        said.started = started;
+        await also.named?.(started);
+      },
+      known: (k, what) => {
+        events.push(`known ${k} ${what.kind}`);
+        said.known.set(k, [...(said.known.get(k) ?? []), what]);
+        also.known?.(k, what);
+      },
+      read: async (k, staged) => {
+        events.push(`read ${k}`);
+        said.read.set(k, staged);
+        await also.read?.(k, staged);
+      },
+      moved: async (k) => {
+        events.push(`moved ${k}`);
+        await also.moved?.(k);
+      },
+    };
+    return { p, said };
+  }
+  // Files already there, each to be replaced by new bytes.
+  async function replacing(hooks: Hooks = {}, names = ["a.txt", "b.txt", "c.txt"]) {
+    const proj = await project(Object.fromEntries(names.map((n) => [n, `old ${n}`])));
+    const b = boxed(hooks);
+    const box = new BoxWorkspace("box1", b.run, proj.root);
+    const files = [];
+    for (const n of names) files.push({ abs: proj.at(n), bytes: await copyOf(proj.store, n.replaceAll("/", "-"), `new ${n}`), expect: await expectOf(box, proj.at(n)) });
+    b.events.length = 0;
+    const now = async () => Promise.all(names.map((n) => readFile(proj.at(n), "utf8")));
+    return { ...proj, b, box, files, now };
+  }
+  const settledFlag = (p: Promise<unknown>) => {
+    const s = { done: false };
+    p.then(
+      () => (s.done = true),
+      () => (s.done = true),
+    );
+    return s;
+  };
+  const NO_ANSWER = "The file tool stopped in the box before it answered";
+  const offWords = stopped(`The stop could not reach the box (${NOT_RUNNING})`);
+  const pause = () => new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+
+  it("sends start many, the bytes, check many and the finish in order: every name back before any byte, each fingerprint before its own go", async () => {
+    const { root, store, at } = await project({ "keep.txt": "old", "gone.txt": "bye" });
+    const b = boxed();
+    const box = new BoxWorkspace("box1", b.run, root);
+    const files = [
+      { abs: at("new/a.txt"), bytes: await copyOf(store, "a", "added a"), expect: {} },
+      { abs: at("keep.txt"), bytes: await copyOf(store, "k", "kept, new"), expect: await expectOf(box, at("keep.txt")) },
+      { abs: at("gone.txt"), expect: await expectOf(box, at("gone.txt")) },
+      { abs: at("new/b.txt"), bytes: await copyOf(store, "b", "added b"), expect: {} },
+    ];
+    b.events.length = 0;
+    const { p, said } = points(b.events);
+    expect(await box.swapMany(files, p)).toEqual({ kind: "done" });
+    expect(b.events).toEqual([
+      "startMany",
+      "named",
+      ...[0, 1, 3].flatMap((k) => [`known ${k} lost`, "raw in", `known ${k} file`]),
+      "checkMany",
+      "finish",
+      ...[0, 1, 2, 3].flatMap((k) => [`read ${k}`, `go ${k}`, `moved ${k}`]),
+    ]);
+    expect([0, 1, 2, 3].map((k) => (said.read.get(k) as { sha256?: string } | undefined)?.sha256)).toEqual([sha("added a"), sha("kept, new"), undefined, sha("added b")]);
+    expect(said.started!.map((s) => [s.staged === undefined ? undefined : path.dirname(s.staged), s.made.map((m) => m.folder)])).toEqual([
+      [at("new"), [at("new")]],
+      [root, []],
+      [undefined, []],
+      [at("new"), []],
+    ]);
+    expect([await readFile(at("new/a.txt"), "utf8"), await readFile(at("keep.txt"), "utf8"), existsSync(at("gone.txt")), await readFile(at("new/b.txt"), "utf8")]).toEqual([
+      "added a",
+      "kept, new",
+      false,
+      "added b",
+    ]);
+    expect([await leftovers(root), await leftovers(at("new"))]).toEqual([[], []]);
+  });
+
+  it("sends a list of deletes as start many and the finish alone", async () => {
+    const { root, at } = await project({ "a.txt": "a", "b.txt": "b" });
+    const b = boxed();
+    const box = new BoxWorkspace("box1", b.run, root);
+    const files = [
+      { abs: at("a.txt"), expect: await expectOf(box, at("a.txt")) },
+      { abs: at("b.txt"), expect: await expectOf(box, at("b.txt")) },
+    ];
+    b.events.length = 0;
+    expect(await box.swapMany(files, {})).toEqual({ kind: "done" });
+    expect(b.jobs()).toEqual(["startMany", "finish"]);
+    expect([existsSync(at("a.txt")), existsSync(at("b.txt"))]).toEqual([false, false]);
+  });
+
+  it("makes the same helper calls for a short list and a longer one, the bytes aside", async () => {
+    const short = await replacing({}, ["a.txt", "b.txt"]);
+    expect(await short.box.swapMany(short.files, {})).toEqual({ kind: "done" });
+    const long = await replacing({}, ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"]);
+    expect(await long.box.swapMany(long.files, {})).toEqual({ kind: "done" });
+    expect(long.b.jobs()).toEqual(short.b.jobs());
+    expect(short.b.jobs()).toEqual(["startMany", "checkMany", "finish"]);
+    expect([short.b.events.filter((e) => e === "raw in").length, long.b.events.filter((e) => e === "raw in").length]).toEqual([2, 6]);
+  });
+
+  it("skips at its position a target replaced before start many, moving nothing, the caller told every name", async () => {
+    const r = await replacing();
+    await writeFile(r.at("other.tmp"), "old b.txt");
+    await rename(r.at("other.tmp"), r.at("b.txt"));
+    const { p, said } = points(r.b.events);
+    expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "skipped", position: 1, why: "replaced" });
+    expect(r.b.jobs()).toEqual(["startMany"]);
+    expect(said.started!.map((s) => LEFTOVER.test(path.basename(s.staged!)))).toEqual([true]);
+    expect([await r.now(), said.known.size]).toEqual([["old a.txt", "old b.txt", "old c.txt"], 0]);
+  });
+
+  it("skips at its position a new file whose bytes were altered before check many, moving nothing", async () => {
+    const r = await replacing();
+    const { p, said } = points(r.b.events, {
+      known: (k, what) => {
+        if (k === 1 && what.kind === "file") writeFileSync(said.started![1]!.staged!, "NEW b.txt", { flag: "r+" });
+      },
+    });
+    expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "skipped", position: 1, why: "staged" });
+    expect(r.b.jobs()).toEqual(["startMany", "checkMany"]);
+    expect(await r.now()).toEqual(["old a.txt", "old b.txt", "old c.txt"]);
+    expect([0, 1, 2].map((k) => said.known.get(k)!.map((w) => w.kind))).toEqual([
+      ["lost", "file"],
+      ["lost", "file"],
+      ["lost", "file"],
+    ]);
+  });
+
+  it("skips at its position a file whose bytes sent are not the planned ones, the writer's source changed after the check", async () => {
+    const r = await replacing();
+    await writeFile(r.files[1]!.bytes.from, "the writer changed it");
+    const { p } = points(r.b.events);
+    expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "skipped", position: 1, why: "staged" });
+    expect(r.b.jobs()).toEqual(["startMany", "checkMany"]);
+    expect(await r.now()).toEqual(["old a.txt", "old b.txt", "old c.txt"]);
+  });
+
+  it("moves the files before a target changed between check many and its own go, and not it or those after it", async () => {
+    const r = await replacing();
+    const { p } = points(r.b.events, {
+      read: async (k) => {
+        if (k === 1) await writeFile(r.at("b.txt"), "the user's");
+      },
+    });
+    expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "skipped", position: 1, why: "changed" });
+    expect(await r.now()).toEqual(["new a.txt", "the user's", "old c.txt"]);
+    expect(r.b.events.filter((e) => e.startsWith("moved"))).toEqual(["moved 0"]);
+  });
+
+  const meddles: [string, (staged: string, at: (p: string) => string) => Promise<void> | void, string][] = [
+    [
+      "a new file replaced by another with the same bytes",
+      async (staged, at) => {
+        await writeFile(at("other.tmp"), "new src/a.txt");
+        await rename(at("other.tmp"), staged);
+      },
+      "staged",
+    ],
+    [
+      "a parent folder replaced",
+      async (_staged, at) => {
+        await rename(at("src"), at("moved"));
+        await mkdir(at("src"));
+        await writeFile(at("src/a.txt"), "old src/a.txt");
+      },
+      "folder",
+    ],
+    ["a target given a second name", (_staged, at) => linkSync(at("src/a.txt"), at("second.txt")), "names"],
+  ];
+  for (const [what, meddle, why] of meddles) {
+    it(`skips ${what} at its go, as the one-file swap does`, async () => {
+      const r = await replacing({}, ["src/a.txt"]);
+      const { p, said } = points(r.b.events, { read: async () => meddle(said.started![0]!.staged!, r.at) });
+      expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "skipped", position: 0, why });
+      expect(await readFile(r.at("src/a.txt"), "utf8")).toBe("old src/a.txt");
+    });
+  }
+
+  for (const answer of [true, false]) {
+    it(`leaves only the files answered done moved when the runner cuts the finish ${answer ? "after a file's answer" : "after a file's rename, before its answer"}`, async () => {
+      const r = await replacing({ cut: { at: 1, answer }, killHeld: true });
+      const { p } = points(r.b.events);
+      const swapping = r.box.swapMany(r.files, p);
+      const flag = settledFlag(swapping);
+      await until(() => r.b.events.includes("kill"), "the kill");
+      expect(flag.done).toBe(false);
+      r.b.releaseKill();
+      expect(await swapping).toEqual({ kind: "unknown", position: answer ? 2 : 1, error: expect.stringContaining(NO_ANSWER) });
+      expect(r.b.events.filter((e) => e.startsWith("moved"))).toEqual(answer ? ["moved 0", "moved 1"] : ["moved 0"]);
+      expect(await r.now()).toEqual(["new a.txt", "new b.txt", "old c.txt"]);
+      expect(r.b.events.slice(-2)).toEqual(["kill", "killed"]);
+    });
+  }
+
+  describe("with the client gone and its program still alive", () => {
+    it("gives the finish not known at that file only once the kill has answered, and the file is never renamed", async () => {
+      const r = await replacing({ hold: { job: "finish", call: "rename", nth: 2 }, killHeld: true });
+      const { p } = points(r.b.events);
+      const swapping = r.box.swapMany(r.files, p);
+      const flag = settledFlag(swapping);
+      await until(() => r.b.events.includes("kill"), "the kill");
+      expect(r.b.events).toContain("held");
+      expect(flag.done).toBe(false);
+      r.b.releaseKill();
+      expect(await swapping).toMatchObject({ kind: "unknown", position: 1 });
+      await r.b.letGo();
+      await pause();
+      expect(await r.now()).toEqual(["new a.txt", "old b.txt", "old c.txt"]);
+    });
+
+    it("turns the sandbox off when the finish's kill fails, looking at nothing after it", async () => {
+      const r = await replacing({ hold: { job: "finish", call: "rename", nth: 2 }, killFails: true });
+      const { p } = points(r.b.events);
+      await expect(r.box.swapMany(r.files, p)).rejects.toThrow(offWords);
+      expect(r.b.events.slice(r.b.events.indexOf("kill failed") + 1)).toEqual([]);
+      const before = r.b.events.length;
+      await expect(r.box.look(r.at("a.txt"))).rejects.toThrow(offWords);
+      expect([r.b.events.length, r.box.stopped]).toEqual([before, true]);
+    });
+
+    it("gives start many lost only once the kill has answered, and the held start makes nothing more", async () => {
+      const { root, store, at } = await project({ "keep.txt": "k" });
+      const b = boxed({ hold: { job: "startMany", call: "mkdir", nth: 2 }, killHeld: true });
+      const box = new BoxWorkspace("box1", b.run, root);
+      const files = [
+        { abs: at("one/a.txt"), bytes: await copyOf(store, "a", "a"), expect: {} },
+        { abs: at("two/b.txt"), bytes: await copyOf(store, "b", "b"), expect: {} },
+      ];
+      const { p, said } = points(b.events);
+      const swapping = box.swapMany(files, p);
+      const flag = settledFlag(swapping);
+      await until(() => b.events.includes("kill"), "the kill");
+      expect(flag.done).toBe(false);
+      b.releaseKill();
+      expect(await swapping).toMatchObject({ kind: "startLost", error: expect.stringContaining(NO_ANSWER) });
+      expect(said.started).toBeUndefined();
+      await b.letGo();
+      await pause();
+      expect([existsSync(at("one")), existsSync(at("two"))]).toEqual([true, false]);
+    });
+
+    it("turns the sandbox off when start many's kill fails, sending nothing after it", async () => {
+      const { root, store, at } = await project({ "keep.txt": "k" });
+      const b = boxed({ hold: { job: "startMany", call: "mkdir", nth: 2 }, killFails: true });
+      const box = new BoxWorkspace("box1", b.run, root);
+      const files = [
+        { abs: at("one/a.txt"), bytes: await copyOf(store, "a", "a"), expect: {} },
+        { abs: at("two/b.txt"), bytes: await copyOf(store, "b", "b"), expect: {} },
+      ];
+      await expect(box.swapMany(files, {})).rejects.toThrow(offWords);
+      const before = b.events.length;
+      await expect(box.look(at("keep.txt"))).rejects.toThrow(offWords);
+      expect(b.events.length).toBe(before);
+    });
+
+    it("fails the removal of folders by path only once the kill has answered, and the held removal removes nothing", async () => {
+      const { root, at } = await project({ "keep.txt": "k" });
+      await mkdir(at("made/deeper"), { recursive: true });
+      const b = boxed({ hold: { job: "unmakeMany", call: "rmdir", nth: 1 }, killHeld: true });
+      const box = new BoxWorkspace("box1", b.run, root);
+      const removing = box.unmakeMany([{ path: at("made/deeper/a.txt"), missing: at("made") }]);
+      const flag = settledFlag(removing);
+      await until(() => b.events.includes("kill"), "the kill");
+      expect(flag.done).toBe(false);
+      b.releaseKill();
+      await expect(removing).rejects.toThrow(NO_ANSWER);
+      await b.letGo();
+      await pause();
+      expect(existsSync(at("made/deeper"))).toBe(true);
+    });
+
+    it("turns the sandbox off when the removal's kill fails, sending nothing after it", async () => {
+      const { root, at } = await project({ "keep.txt": "k" });
+      await mkdir(at("made/deeper"), { recursive: true });
+      const b = boxed({ hold: { job: "unmakeMany", call: "rmdir", nth: 1 }, killFails: true });
+      const box = new BoxWorkspace("box1", b.run, root);
+      await expect(box.unmakeMany([{ path: at("made/deeper/a.txt"), missing: at("made") }])).rejects.toThrow(offWords);
+      const before = b.events.length;
+      await expect(box.look(at("keep.txt"))).rejects.toThrow(offWords);
+      expect(b.events.length).toBe(before);
+    });
+  });
+
+  it("removes folders by path through the box, deepest first, an empty folder only", async () => {
+    const { root, at } = await project({ "full/f/other.txt": "o" });
+    await mkdir(at("made/deeper"), { recursive: true });
+    const box = new BoxWorkspace("box1", boxed().run, root);
+    await box.unmakeMany([
+      { path: at("made/deeper/a.txt"), missing: at("made") },
+      { path: at("full/f/b.txt"), missing: at("full") },
+    ]);
+    expect([existsSync(at("made")), existsSync(at("full/f/other.txt"))]).toEqual([false, true]);
+  });
+
+  it("tells the caller what is known of each name, a name taken, an identity given and names never sent, and removes none", async () => {
+    let names: { staged?: string }[] = [];
+    let raws = 0;
+    const r = await replacing({
+      before: async (job) => {
+        if (job !== "raw in" || ++raws !== 2) return;
+        // The first file's new file replaced by someone else's once written; someone else's file at the second's name
+        // before its bytes come.
+        await writeFile(r.at("other.tmp"), "someone's 0");
+        await rename(r.at("other.tmp"), names[0]!.staged!);
+        await writeFile(names[1]!.staged!, "someone's 1");
+      },
+    });
+    const { p, said } = points(r.b.events, {
+      named: async (started) => {
+        names = started;
+        await writeFile(started[2]!.staged!, "someone's 2");
+      },
+    });
+    expect(await r.box.swapMany(r.files, p)).toMatchObject({ kind: "failed", position: 1 });
+    expect([0, 1, 2].map((k) => said.known.get(k)?.map((w) => w.kind))).toEqual([["lost", "file"], ["lost", "taken"], undefined]);
+    expect(await Promise.all(names.map((n) => readFile(n.staged!, "utf8")))).toEqual(["someone's 0", "someone's 1", "someone's 2"]);
+    expect(await r.now()).toEqual(["old a.txt", "old b.txt", "old c.txt"]);
+  });
+
+  it("tells the caller a name whose bytes' answer was lost, and leaves what is at it", async () => {
+    let names: { staged?: string }[] = [];
+    const r = await replacing({
+      before: (job) => (job === "raw in" ? { lose: true, after: () => writeFile(names[0]!.staged!, "someone's") } : undefined),
+    });
+    const { p, said } = points(r.b.events, { named: async (started) => void (names = started) });
+    expect(await r.box.swapMany(r.files, p)).toMatchObject({ kind: "failed", position: 0, error: expect.stringContaining(NOT_RUNNING) });
+    expect([0, 1, 2].map((k) => said.known.get(k)?.map((w) => w.kind))).toEqual([["lost"], undefined, undefined]);
+    expect(await readFile(names[0]!.staged!, "utf8")).toBe("someone's");
+  });
+
+  it("throws the sandbox-off error when a file's bytes run finds the box gone, every name told as known so far, nothing sent after it", async () => {
+    let raws = 0;
+    let down = false;
+    const r = await replacing({
+      before: (job) => {
+        if (job !== "raw in" || ++raws !== 2) return;
+        // The second file's bytes run ends with no answer, the box no longer running.
+        down = true;
+        return { lose: true };
+      },
+      running: () => !down,
+    });
+    const { p, said } = points(r.b.events);
+    await expect(r.box.swapMany(r.files, p)).rejects.toThrow(stopped(NOT_RUNNING));
+    expect([0, 1, 2].map((k) => said.known.get(k)?.map((w) => w.kind))).toEqual([["lost", "file"], ["lost"], undefined]);
+    expect(r.b.events.slice(r.b.events.lastIndexOf("raw in") + 1)).toEqual([]);
+    expect(r.b.jobs()).toEqual(["startMany"]);
+    const before = r.b.events.length;
+    await expect(r.box.look(r.at("a.txt"))).rejects.toThrow(stopped(NOT_RUNNING));
+    expect([r.b.events.length, r.box.stopped, await r.now()]).toEqual([before, true, ["old a.txt", "old b.txt", "old c.txt"]]);
+  });
+
+  it("tells the caller a file skipped in check many whose own removal did not work still has its identity known", async () => {
+    const keep = path.join(tempDir("tachi-boxbytes-keep-"), "second-name");
+    let names: { staged?: string }[] = [];
+    const r = await replacing({
+      before: (job) => {
+        if (job !== "checkMany") return;
+        // The new bytes altered in place, so the check skips; a second name keeps the file through the helper's removal,
+        // and is put back at its name, as a removal that failed would leave it.
+        const staged = names[0]!.staged!;
+        writeFileSync(staged, "NEW a.txt", { flag: "r+" });
+        linkSync(staged, keep);
+        return { after: () => rename(keep, staged) };
+      },
+    });
+    const { p, said } = points(r.b.events, { named: async (started) => void (names = started) });
+    expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "skipped", position: 0, why: "staged" });
+    expect(said.known.get(0)!.at(-1)).toEqual({ kind: "file", file: idOf(names[0]!.staged!) });
+  });
+
+  it("puts each folder the starts made in exactly one file's list, none that was there before, and no lists when start many's answer is lost", async () => {
+    const { root, store, at } = await project({ "old/keep.txt": "k" });
+    const b = boxed();
+    const box = new BoxWorkspace("box1", b.run, root);
+    const added = ["new/a.txt", "new/b.txt", "deep/x/y/c.txt", "deep/x/d.txt", "old/e.txt"];
+    const files = [];
+    for (const n of added) files.push({ abs: at(n), bytes: await copyOf(store, n.replaceAll("/", "-"), n), expect: await expectOf(box, at(n)) });
+    const { p, said } = points(b.events);
+    expect(await box.swapMany(files, p)).toEqual({ kind: "done" });
+    expect(said.started!.map((s) => s.made.map((m) => m.folder))).toEqual([[at("new")], [], [at("deep"), at("deep/x"), at("deep/x/y")], [], []]);
+    // A lost answer: no lists, and the outcome says so.
+    const lost = await project({ "keep.txt": "k" });
+    const b2 = boxed({ answer: (job, out) => (job === "startMany" ? "" : out) });
+    const box2 = new BoxWorkspace("box1", b2.run, lost.root);
+    const two = points(b2.events);
+    expect(await box2.swapMany([{ abs: lost.at("n/a.txt"), bytes: await copyOf(lost.store, "a", "a"), expect: {} }], two.p)).toMatchObject({ kind: "startLost" });
+    expect(two.said.started).toBeUndefined();
+  });
+
+  for (const point of ["named", "read 0", "read 1", "moved 0", "moved 1"] as const) {
+    it(`stops at the caller's failure at "${point}": only the files answered done before it moved, the program ended first`, async () => {
+      const r = await replacing({ killHeld: true });
+      const thrown = new Error(`the log could not be written at ${point}`);
+      const fail = (here: string) => {
+        if (here === point) throw thrown;
+      };
+      const { p } = points(r.b.events, {
+        named: async () => fail("named"),
+        read: async (k) => fail(`read ${k}`),
+        moved: async (k) => fail(`moved ${k}`),
+      });
+      const swapping = r.box.swapMany(r.files, p);
+      const flag = settledFlag(swapping);
+      if (point !== "named") {
+        await until(() => r.b.events.includes("kill"), "the kill");
+        expect(flag.done).toBe(false);
+        r.b.releaseKill();
+      }
+      await expect(swapping).rejects.toBe(thrown);
+      const moved = { named: 0, "read 0": 0, "read 1": 1, "moved 0": 1, "moved 1": 2 }[point];
+      expect(await r.now()).toEqual(["a.txt", "b.txt", "c.txt"].map((n, i) => (i < moved ? `new ${n}` : `old ${n}`)));
+      expect(r.b.events.includes("killed")).toBe(point !== "named");
+      if (point === "named") expect(r.b.jobs()).toEqual(["startMany"]);
+    });
+  }
+
+  it("takes a reply that is not whole as no answer: a run of successes cut short, a field not of its form, a finish answer out of place", async () => {
+    const cutLast = (out: string) => JSON.stringify({ ok: (JSON.parse(out) as { ok: unknown[] }).ok.slice(0, -1) });
+    const start = await replacing({ answer: (job, out) => (job === "startMany" ? cutLast(out) : out) });
+    expect(await start.box.swapMany(start.files, {})).toMatchObject({ kind: "startLost", error: expect.stringContaining(NO_ANSWER) });
+    const check = await replacing({ answer: (job, out) => (job === "checkMany" ? cutLast(out) : out) });
+    expect(await check.box.swapMany(check.files, {})).toEqual({ kind: "failed", error: expect.stringContaining(NO_ANSWER) });
+    const field = await replacing({
+      answer: (job, out) => (job === "startMany" ? JSON.stringify({ ok: (JSON.parse(out) as { ok: object[] }).ok.map((a) => ({ ...a, made: "none" })) }) : out),
+    });
+    expect(await field.box.swapMany(field.files, {})).toMatchObject({ kind: "startLost" });
+    const place = await replacing({ line: (line) => line.replace('"position":1', '"position":2') });
+    expect(await place.box.swapMany(place.files, {})).toMatchObject({ kind: "unknown", position: 1 });
+    expect(await place.now()).toEqual(["new a.txt", "new b.txt", "old c.txt"]);
+    for (const r of [start, check, field]) expect(await r.now()).toEqual(["old a.txt", "old b.txt", "old c.txt"]);
+  });
+
+  it("passes a take's expectations to the helper, a file whose folder was replaced skipped", async () => {
+    const { root, store, at } = await project({ "sub/a.txt": "a", "b.txt": "b" });
+    const box = new BoxWorkspace("box1", standIn().run, root);
+    const expected = [{ folder: idOf(at("sub")), file: idOf(at("sub/a.txt")) }, undefined];
+    await rename(at("sub"), at("old"));
+    await mkdir(at("sub"));
+    await rename(at("old/a.txt"), at("sub/a.txt"));
+    const got = await box.takeMany([at("sub/a.txt"), at("b.txt")], [path.join(store, "a"), path.join(store, "b")], undefined, expected);
+    expect(got).toEqual([{ kind: "skipped" }, { kind: "file", file: idOf(at("b.txt")), sha256: sha("b") }]);
   });
 });

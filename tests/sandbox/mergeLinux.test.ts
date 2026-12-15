@@ -147,6 +147,55 @@ describe("the host workspace's swap, with the executable bit", () => {
   });
 });
 
+// The fast-merge plan, step 4: the box's batched swap given, per file, the executable bit to set and the one to expect,
+// as the one-file swap is; the box's calls run with this machine's Node, as standIn below runs them.
+describe("the box's batched swap, with the executable bit", () => {
+  it.skipIf(!linux)(`sets each file's bit, and refuses at its start a target whose bit alone differs from the one expected, writing nothing ${ONLY}`, async () => {
+    const root = realpathSync.native(tempDir("tachi-swapmany-linux-"));
+    const store = tempDir("tachi-swapmany-linux-store-");
+    const run: DockerRun = async (args, o = {}) => {
+      if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
+      if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
+      return launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], o);
+    };
+    const box = new BoxWorkspace("box1", run, root);
+    const at = (name: string) => path.join(root, name);
+    const copy = (name: string, text: string) => {
+      const from = path.join(store, name);
+      writeFileSync(from, text);
+      return { from, sha256: createHash("sha256").update(text).digest("hex"), mode: 0o600 };
+    };
+    const expectOf = async (file: string, exec: boolean) => {
+      const seen = await box.look(file);
+      if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+      return { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256, exec } };
+    };
+    for (const [name, was] of [["on.sh", 0o644], ["off.sh", 0o755], ["kept.sh", 0o640]] as const) {
+      writeFileSync(at(name), "echo hi\n");
+      chmodSync(at(name), was);
+    }
+    // Each file's own bit set over the replaced file's mode, or every execute bit cleared, as apply.ts's modeFor does.
+    const files = [
+      { abs: at("on.sh"), bytes: { ...copy("on", "echo on\n"), exec: true }, expect: await expectOf(at("on.sh"), false) },
+      { abs: at("off.sh"), bytes: { ...copy("off", "echo off\n"), exec: false }, expect: await expectOf(at("off.sh"), true) },
+      { abs: at("kept.sh"), bytes: { ...copy("kept", "echo kept\n"), exec: true }, expect: await expectOf(at("kept.sh"), false) },
+    ];
+    expect(await box.swapMany(files, {})).toEqual({ kind: "done" });
+    expect([bits(at("on.sh")), bits(at("off.sh")), bits(at("kept.sh"))]).toEqual([0o755, 0o644, 0o750]);
+    // A target whose bit alone differs from the one expected: skipped at its position by start many, so no byte is sent
+    // and no file moved, the file before it as the first batch left it, and no new file made.
+    writeFileSync(at("next.sh"), "echo hi\n");
+    chmodSync(at("next.sh"), 0o755);
+    const refused = [
+      { abs: at("on.sh"), bytes: { ...copy("on2", "echo on2\n"), exec: true }, expect: await expectOf(at("on.sh"), true) },
+      { abs: at("next.sh"), bytes: copy("next", "echo next\n"), expect: await expectOf(at("next.sh"), false) },
+    ];
+    expect(await box.swapMany(refused, {})).toEqual({ kind: "skipped", position: 1, why: "changed" });
+    expect([readFileSync(at("on.sh"), "utf8"), bits(at("on.sh")), bits(at("next.sh")), readFileSync(at("next.sh"), "utf8")]).toEqual(["echo on\n", 0o755, 0o755, "echo hi\n"]);
+    expect(readdirSync(root).sort()).toEqual(["kept.sh", "next.sh", "off.sh", "on.sh"]);
+  });
+});
+
 // Release 12b plan, step 11's test, placed here (its plan text): the fingerprint holds the executable bit.
 describe("the fingerprint, with the executable bit", () => {
   it.skipIf(!linux)(`tells two files with the same bytes and different executable bits apart ${ONLY}`, async () => {

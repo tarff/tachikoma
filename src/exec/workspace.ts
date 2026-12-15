@@ -61,9 +61,45 @@ export interface Workspace {
   // SHA-256 of its bytes, or "skipped" (a link or something else on its way or at its name, or the path found gone
   // before its bytes started); `lookMany` gives each path what `look` gives it, or the error its look failed with. A
   // workspace without either is copied from file by file.
-  takeMany?(abs: string[], to: string[], signal?: AbortSignal): Promise<Taken[]>;
+  // `expect`, per path when given (the fast-merge plan, step 4): the parent folder's and the file's identity a file
+  // must still have to be taken, as copyOut's.
+  takeMany?(abs: string[], to: string[], signal?: AbortSignal, expect?: ({ folder: string; file: string } | undefined)[]): Promise<Taken[]>;
   lookMany?(abs: string[], signal?: AbortSignal): Promise<(Looked | LookFailed)[]>;
+  // The box's alone (the fast-merge plan, step 4), for a merge's write: `swapMany` runs a list through the swap, each
+  // file's start, bytes, check and finish as `swapIn`'s, its points per file (ManyPoints), removing nothing itself;
+  // `unmakeMany` removes, per file, the folders from its own up to the topmost one found missing, each only while a
+  // real, empty folder, for a batched start whose answer was lost. A workspace without them is written file by file.
+  swapMany?(files: ManyFile[], points: ManyPoints): Promise<ManyOutcome>;
+  unmakeMany?(files: { path: string; missing: string }[]): Promise<void>;
 }
+
+// The fast-merge plan, step 4: one file of a batched swap, as swapIn takes it.
+export type ManyFile = {
+  abs: string;
+  bytes?: { from: string; sha256: string; mode: number; exec?: boolean };
+  expect: { folder?: string; file?: { id: string; sha256: string; exec?: boolean } };
+};
+// The caller's points in a batched swap, by each file's position in the list: `named`, once, with every started file's
+// new file (none for a delete) and the folders its start made, before any byte is sent, also when the start stopped at
+// a later file; `known`, each change in what is known of a file's new file (Known; nothing told is "unsent"); `read`,
+// immediately before that file's "go", its new file's fingerprint as read back (none for a delete); `moved`, once the
+// box has answered that file done. A point that fails ends the batch, its program ended first, with that failure.
+export interface ManyPoints {
+  named?: (started: { staged?: string; made: Made[] }[]) => void | Promise<void>;
+  known?: (position: number, what: Known) => void;
+  read?: (position: number, staged: Staged | undefined) => void | Promise<void>;
+  moved?: (position: number) => void | Promise<void>;
+}
+// How a batched swap ended: every file done; skipped at a position, with why; failed, at a position when one file's
+// own failure ended it; its start's answer lost, nothing named; or a file sent its "go" with no answer, so whether it
+// moved is not known, the files before it done and those after it untouched. The last two only once the call's program
+// is known to have ended.
+export type ManyOutcome =
+  | { kind: "done" }
+  | { kind: "skipped"; position: number; why: Skipped["why"]; at?: string }
+  | { kind: "failed"; position?: number; error: string }
+  | { kind: "startLost"; error: string }
+  | { kind: "unknown"; position: number; error: string };
 
 // What the batched take gives for one file, and a path whose look failed in the batched look (release 12b plan, step
 // 25b).

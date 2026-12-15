@@ -356,6 +356,43 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     expect(left).toBe("");
   });
 
+  // The fast-merge plan, step 4: a batched swap's finish, a conversation in one call, stopped by its caller failing at
+  // the second file's point, just before that file's "go": the first file moved, the second and third not, and the
+  // finish's own program, by the process number its own group file holds, gone from the box, as the take's above.
+  it("stops a real batched swap's finish at the caller's failure: the files before it moved, its own program in the box ended", async (ctx) => {
+    const { box } = await realBox(ctx, {});
+    const root = `/tmp/swap-${randomUUID()}`;
+    expect((await box.exec(`mkdir ${root} && cd ${root} && printf 'old a' > a.txt && printf 'old b' > b.txt && printf 'old c' > c.txt`, "/")).code).toBe(0);
+    let group = "";
+    const wrapped: DockerRun = (args, o = {}) => {
+      if (o.feed) group = /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5]!)![1]!;
+      return docker(args, o);
+    };
+    const ws = new BoxWorkspace(box.id, wrapped, root);
+    const copies = copiesIn();
+    const files = [];
+    for (const n of ["a", "b", "c"]) files.push({ abs: `${root}/${n}.txt`, bytes: await copies.copy(`new ${n}`, 0o644), expect: await expectOf(ws, `${root}/${n}.txt`) });
+    const thrown = new Error("the log could not be written");
+    let pid = "";
+    const read = async (k: number) => {
+      if (k !== 1) return;
+      pid = (await box.exec(`cat ${group}`, "/")).stdout.trim();
+      throw thrown;
+    };
+    await expect(ws.swapMany(files, { read })).rejects.toBe(thrown);
+    expect(pid).toMatch(/^\d+$/);
+    expect((await box.exec(`cat ${root}/a.txt; echo; cat ${root}/b.txt; echo; cat ${root}/c.txt`, "/")).stdout).toBe("new a\nold b\nold c");
+    // Within the suite's waiting limit, that process and that group file are gone.
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    let left = "";
+    for (;;) {
+      left = (await box.exec(`[ -e /proc/${pid} ] && echo process; [ -e ${group} ] && echo group; true`, "/")).stdout;
+      if (left === "" || Date.now() > limit) break;
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+    expect(left).toBe("");
+  });
+
   // Release 12b plan, step 13: the swap given the executable bit to set and the one to expect, for a merge through a
   // box, in a folder shown to hold the bit. The swap's calls go through a runner that sets, in the box, a umask that
   // clears the owner's execute bit (a write through it shows that umask in force), so the bit is seen set outright.
