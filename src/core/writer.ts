@@ -207,8 +207,9 @@ export function dropCopy(copy: WriterCopy, parent?: string): Promise<void> {
 // What the real merge needs from the launch (step 20; cli.tsx gives it with the sandbox off): the lead's gate, the folder
 // merged into on the host and the data folder its lock is kept in, W73's and W74's `where`, the call that tells the
 // lead's session files changed (its index and file-change hooks; Session.filesMayHaveChanged), and `say`, a grey line to
-// the user (W78 while another process holds the lock, W80). `record` (step 22; Session.recordMerge), asked as the merge
-// is written: each file's record for Restore code, as the lead's own writes are recorded, or none. `backups` (step 24):
+// the user (W78 while another process holds the lock, W80). `record` (step 22; Session.recordMergeMany, the fast-merge
+// plan, step 8), asked as the merge is written: every file's record for Restore code at once, as the lead's own writes
+// are recorded, its answers ending at a file refused, or none. `backups` (step 24):
 // where the backups go when `folder` is not the project (A4), a parent writer's copy's beside that copy; by default the
 // project's own .tachikoma. `box` (step 26): the box running over `folder` (the lead's, or a nested writer's parent's),
 // through which alone the merge reads and writes it (step 16's box target), its files recorded by their paths there.
@@ -219,7 +220,7 @@ export interface MergeInto {
   where: string;
   filesChanged: () => void;
   say: (line: string) => void;
-  record?: () => ((abs: string) => Promise<Recording>) | undefined;
+  record?: () => ((abs: string[]) => Promise<Recording[]>) | undefined;
   backups?: BackupsFor;
   box?: Workspace;
 }
@@ -341,22 +342,24 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
 }
 
 // Release 12b plan, step 22: a merge's files recorded for Restore code as the lead's own writes are (`record`,
-// Session.recordMerge), each announced, with its copy from before as the lead's first change of a file under a prompt
-// takes one, before anything is written. A record refused, as no record could be kept anywhere (release 9's Q20 (a)),
-// takes back those already announced and refuses the merge with nothing written, as the lead's own write is refused.
+// Session.recordMergeMany, all asked in one call: the fast-merge plan, step 8), each announced, with its copy from before
+// as the lead's first change of a file under a prompt takes one, before anything is written. A record refused, as no
+// record could be kept anywhere (release 9's Q20 (a)), takes back those already announced and refuses the merge with
+// nothing written, as the lead's own write is refused.
 // Once written (`ended`): each file's "after", its hash and executable bit, or no file for a delete; for a merge undone,
 // a file the undo put back as it was is taken back, as a write that never began is, and a file the undo had to leave
 // alone, or every file when the undo itself failed, gets no "after", its fingerprint not known, as after a write that
 // threw. Nothing is recorded without `record`. `records`: each file's record, as announced, for the merge's log to name
 // (release 12b plan, step 31; answers 110 and 111).
 async function recorded(
-  record: ((abs: string) => Promise<Recording>) | undefined,
+  record: ((abs: string[]) => Promise<Recording[]>) | undefined,
   join: (rel: string) => string,
   files: Planned[],
 ): Promise<{ refused: string } | { records: LogRecord[]; ended(written: Written): void }> {
   const told: { f: Planned; r: Recording }[] = [];
-  for (const f of record ? files : []) {
-    const r = await record!(join(f.path));
+  const got = record ? await record(files.map((f) => join(f.path))) : [];
+  for (const [k, r] of got.entries()) {
+    const f = files[k]!;
     if (r.refused !== undefined) {
       for (const t of told) t.r.ended("never");
       return { refused: r.refused };

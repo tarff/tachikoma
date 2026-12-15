@@ -178,6 +178,80 @@ export class Checkpoints {
     return { change: { id, path: file, ...(name !== undefined && { copy: name }) }, ...(failed && { failed }) };
   }
 
+  // The fast-merge plan, step 8: `before` for a merge's list of files, each announced in the list's order and told to
+  // `each`, which answers whether to go on. Through a workspace with the batched look and take, the box calls do not
+  // grow with the list: a spelling already among the prompt's first changes is known with no call; every other path
+  // is looked at in one call, and every file found is taken in one more, expected by its look's parent folder and file
+  // identity, and kept only when the take gave that file with the look's hash, its record then the look's moment: the
+  // bytes, hash, mode and real place. Another spelling of a file already changed, or of an earlier path in the list,
+  // gets a row and no copy; a path not there is "absent" by its look. Any other path (a link, something else, a failed
+  // look, a take that skipped it or gave other bytes) has the batch's copy removed and goes through `before`, as does
+  // every path when either call fails, and every path through a workspace without them. Once `each` answers no, no row
+  // is written for any later path, and the copies taken for them are removed by their exact names.
+  async beforeMany(folder: string, n: number, given: string[], each: (a: Announced, k: number) => boolean): Promise<void> {
+    const ws = this.workspace;
+    const one = async () => {
+      for (const [k, g] of given.entries()) if (!each(await this.before(folder, n, g), k)) return;
+    };
+    if (!ws.lookMany || !ws.takeMany) return one();
+    const abs = given.map((g) => (ws instanceof LocalWorkspace ? path.resolve(g) : g));
+    const dir = path.join(folder, CHECKPOINTS);
+    const { rows } = rowsOf(dir);
+    const firsts = counted(rows).filter((r) => r.copy !== undefined && r.n === n && r.place === this.place);
+    // Each path's row, or undefined for the one-file route: its key, and its copy (none for another spelling).
+    const planned: ({ file: string; copy?: Copy; name?: string } | undefined)[] = abs.map((a) => {
+      const file = firsts.find((r) => r.abs === a || r.path === a)?.path;
+      return file === undefined ? undefined : { file };
+    });
+    const asked = abs.flatMap((_, k) => (planned[k] === undefined ? [k] : []));
+    const taken: { k: number; name: string; look: { real: string; folder: string; file: string; sha256: string; mode: number } }[] = [];
+    try {
+      const looks = asked.length ? await ws.lookMany(asked.map((k) => abs[k]!)) : [];
+      const keys = new Set(firsts.map((r) => r.path));
+      for (const [i, k] of asked.entries()) {
+        const l = looks[i]!;
+        if (l.kind !== "file" && l.kind !== "absent") continue;
+        if (keys.has(l.real)) planned[k] = { file: l.real };
+        else if (l.kind === "absent") planned[k] = { file: l.real, copy: "absent" };
+        else taken.push({ k, name: randomUUID(), look: l });
+        keys.add(l.real);
+      }
+      if (taken.length) {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        prune(dir, rows, n);
+        const got = await ws.takeMany(
+          taken.map((t) => abs[t.k]!),
+          taken.map((t) => path.join(dir, t.name)),
+          undefined,
+          taken.map((t) => ({ folder: t.look.folder, file: t.look.file })),
+        );
+        for (const [i, t] of taken.entries()) {
+          const g = got[i]!;
+          if (g.kind === "file" && g.file === t.look.file && g.sha256 === t.look.sha256) {
+            planned[t.k] = { file: t.look.real, copy: { name: t.name, sha256: t.look.sha256, mode: t.look.mode }, name: t.name };
+          } else drop(dir, t.name);
+        }
+      }
+    } catch {
+      for (const t of taken) drop(dir, t.name);
+      return one();
+    }
+    for (const [k, p] of planned.entries()) {
+      let a: Announced;
+      if (p === undefined) a = await this.before(folder, n, given[k]!);
+      else {
+        const id = randomUUID();
+        const unwritten = append(dir, { t: "about", id, n, place: this.place, path: p.file, abs: abs[k]!, ...(p.copy !== undefined && { copy: p.copy }) });
+        if (unwritten !== null) drop(dir, p.name);
+        a = unwritten !== null ? { change: { id, path: p.file }, unwritten } : { change: { id, path: p.file, ...(p.name !== undefined && { copy: p.name }) } };
+      }
+      if (!each(a, k)) {
+        for (const later of planned.slice(k + 1)) drop(dir, later?.name);
+        return;
+      }
+    }
+  }
+
   // After a write that worked: the fingerprint of the bytes written, which makes the file trusted again. A write that
   // threw gets no row. A merge's (release 12b plan, step 22) gives the executable bit it wrote too, or null for a file it
   // deleted. Answers the error, or null.

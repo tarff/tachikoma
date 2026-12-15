@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import { Checkpoints } from "../../src/core/checkpoints.js";
+import { describe, expect, it, onTestFinished } from "vitest";
+import { type Announced, Checkpoints, LIST } from "../../src/core/checkpoints.js";
 import { restoreCode } from "../../src/core/restore.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
-import { RESTORES } from "../../src/core/sessions.js";
+import { CHECKPOINTS, RESTORES } from "../../src/core/sessions.js";
 import type { Prompt } from "../../src/core/transcript.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
@@ -311,5 +311,255 @@ describe("Restore code in the sandbox's two modes, and in mixed places (release 
     expect([text(real, "a.txt"), text(real, "b.txt"), text(real, "c.txt"), leftovers(real)]).toEqual(["a0", "b1", "c1", []]);
     expect(state.broken).toBeUndefined();
     expect(await box.readText(at(real, "a.txt"))).toBe("a0");
+  });
+});
+
+// The fast-merge plan, step 8: a merge's files recorded for Restore code through the box with one batched look and one
+// batched take, each record one moment's state, as one copy out's is today.
+describe("a merge's records for Restore code through the box, batched (the fast-merge plan, step 8)", () => {
+  type Request = { op: string; path?: string; paths?: string[]; expect?: ({ folder: string; file: string } | null)[] };
+  // The stand-in's runner, each call into the box named by its helper job, or "raw out" and "raw in" for a raw run, its
+  // request kept; `on` is told each job and its request before it runs, and an answer it gives is that call's instead.
+  function counting(on?: (op: string, request: Request) => { code: number; out: string; err: string } | void) {
+    const { run } = standIn();
+    const jobs: { op: string; request?: Request }[] = [];
+    const counted: DockerRun = async (args, o = {}) => {
+      if (args[0] === "exec" && args[1] === "-i") {
+        const rest = args.slice(args.indexOf("_") + 1);
+        const request = rest[0] === RAW ? undefined : (JSON.parse(o.input!.toString("utf8")) as { request: Request }).request;
+        const op = request?.op ?? `raw ${rest[1]}`;
+        jobs.push({ op, ...(request && { request }) });
+        const answer = on?.(op, request!);
+        if (answer) return answer;
+      }
+      return run(args, o);
+    };
+    return { run: counted, jobs, ops: () => jobs.map((j) => j.op) };
+  }
+  // The store's many-files form, each announcement kept; `each` decides whether it goes on, yes when not given.
+  async function many(store: Checkpoints, folder: string, n: number, given: string[], each?: (a: Announced, k: number) => boolean) {
+    const told: Announced[] = [];
+    await store.beforeMany(folder, n, given, (a, k) => (told.push(a), each ? each(a, k) : true));
+    return told;
+  }
+  type Row = { t: string; id: string; path: string; abs?: string; copy?: { name: string; sha256: string; mode: number } | string };
+  const rows = (folder: string) =>
+    readFileSync(path.join(folder, CHECKPOINTS, LIST), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Row);
+  // The copy files in the store's folder, and the names its rows give.
+  const copyFiles = (folder: string) => readdirSync(path.join(folder, CHECKPOINTS)).filter((n) => n !== LIST).sort();
+  const named = (folder: string) => rows(folder).flatMap((r) => (typeof r.copy === "object" ? [r.copy.name] : [])).sort();
+  const looks = async (real: string, given: string[]) => (await new BoxWorkspace("box1", standIn().run, real).lookMany(given)) as Extract<Awaited<ReturnType<BoxWorkspace["look"]>>, { kind: "file" }>[];
+  // A link to a folder at `p`, which every system here can make (a junction on Windows), and its removal, never followed.
+  const link = (real: string, p: string) => {
+    mkdirSync(at(real, "elsewhere"), { recursive: true });
+    symlinkSync(at(real, "elsewhere"), at(real, p), "junction");
+  };
+  const unlink = (real: string, p: string) => (process.platform === "win32" ? rmdirSync(at(real, p)) : unlinkSync(at(real, p)));
+
+  it("records a short list and a longer one with the same calls into the box: one batched look and one batched take, each file expected by its look's identities", async () => {
+    const { real, folder } = setup();
+    const names = ["a.txt", "b.txt", "c.txt", "d.txt", "sub/e.txt"];
+    for (const p of names) put(real, p, `${p} before`);
+    for (const list of [names.slice(0, 2), names]) {
+      const s = folder(`s${list.length}`);
+      const given = list.map((p) => at(real, p));
+      const box = counting();
+      await many(new Checkpoints(new BoxWorkspace("box1", box.run, real), "live"), s, 1, given);
+      expect(box.ops()).toEqual(["lookMany", "takeMany"]);
+      expect(box.jobs.map((j) => j.request!.paths)).toEqual([given, given]);
+      expect(box.jobs[1]!.request!.expect).toEqual((await looks(real, given)).map((l) => ({ folder: l.folder, file: l.file })));
+    }
+  });
+
+  it("keeps each copy's bytes from before with the look's hash and mode, and Restore code puts back a merge recorded so", async () => {
+    const { real, folder } = setup();
+    const s1 = folder("s1");
+    const binary = Buffer.from([0xff, 0xfe, 0x00, 0x0d, 0x0a, 0x80]);
+    put(real, "a.txt", "a0");
+    put(real, "sub/b.bin", binary);
+    const given = [at(real, "a.txt"), at(real, "sub/b.bin")];
+    const seen = await looks(real, given);
+    const store = new Checkpoints(new BoxWorkspace("box1", standIn().run, real), "live");
+    const told = await many(store, s1, 1, given);
+    expect(rows(s1).map((r) => [r.t, r.path, r.copy])).toEqual([
+      ["about", given[0], { name: told[0]!.change.copy, sha256: sha("a0"), mode: seen[0]!.mode }],
+      ["about", given[1], { name: told[1]!.change.copy, sha256: sha(binary), mode: seen[1]!.mode }],
+    ]);
+    expect([readFileSync(path.join(s1, CHECKPOINTS, told[0]!.change.copy!), "utf8"), readFileSync(path.join(s1, CHECKPOINTS, told[1]!.change.copy!))]).toEqual(["a0", binary]);
+    // The merge's write, and its "after" rows with the executable bit, as a merge's are.
+    put(real, "a.txt", "a1");
+    put(real, "sub/b.bin", "b1");
+    store.ended(s1, told[0]!.change, sha("a1"), false);
+    store.ended(s1, told[1]!.change, sha("b1"), false);
+    const r = done((await restore(store, new BoxWorkspace("box1", standIn().run, real), s1, 1, typed([1, 1, "live"]))).got);
+    expect(r).toMatchObject({ put: 2, notPut: [], cannot: [] });
+    expect([text(real, "a.txt"), readFileSync(at(real, "sub/b.bin"))]).toEqual(["a0", binary]);
+    expect(leftovers(real)).toEqual([]);
+  });
+
+  it("records a file not there as absent from its look, with no copy file, and never asks the take for it", async () => {
+    const { real, folder } = setup();
+    const s1 = folder("s1");
+    put(real, "a.txt", "a0");
+    const given = [at(real, "a.txt"), at(real, "c.txt"), at(real, "new/d.txt")];
+    const box = counting();
+    const told = await many(new Checkpoints(new BoxWorkspace("box1", box.run, real), "live"), s1, 1, given);
+    expect(box.ops()).toEqual(["lookMany", "takeMany"]);
+    expect(box.jobs[1]!.request!.paths).toEqual([given[0]]);
+    expect(rows(s1).map((r) => [r.path, typeof r.copy === "object" ? "a copy" : r.copy])).toEqual([
+      [given[0], "a copy"],
+      [given[1], "absent"],
+      [given[2], "absent"],
+    ]);
+    expect(told.map((a) => a.change.copy !== undefined)).toEqual([true, false, false]);
+    expect(copyFiles(s1)).toEqual([told[0]!.change.copy]);
+    // A list of files none of which is there: no take at all.
+    const s2 = folder("s2");
+    const only = counting();
+    await many(new Checkpoints(new BoxWorkspace("box1", only.run, real), "live"), s2, 1, [given[1]!]);
+    expect(only.ops()).toEqual(["lookMany"]);
+    expect(copyFiles(s2)).toEqual([]);
+  });
+
+  it("sends a path that is a link at the look, and one that becomes a link before the take and is gone before any later call, through the one-file route, never recording one absent from the take's skip", async () => {
+    const { real, folder } = setup();
+    const s1 = folder("s1");
+    put(real, "a.txt", "a0");
+    put(real, "b.txt", "b0");
+    link(real, "l.txt");
+    const box = counting((op, request) => {
+      if (op === "takeMany") {
+        rmSync(at(real, "b.txt"));
+        link(real, "b.txt");
+      }
+      if (op === "copyOut" && request.path === at(real, "b.txt")) unlink(real, "b.txt");
+    });
+    const given = [at(real, "a.txt"), at(real, "b.txt"), at(real, "l.txt")];
+    const told = await many(new Checkpoints(new BoxWorkspace("box1", box.run, real), "live"), s1, 1, given);
+    // b.txt was in the take, which skipped it as a link; the one-file route then found it gone. l.txt was never taken.
+    expect(box.jobs[1]!.request!.paths).toEqual([given[0], given[1]]);
+    expect(box.jobs.slice(2).map((j) => [j.op, j.request?.path])).toEqual([
+      ["copyOut", given[1]],
+      ["copyOut", given[2]],
+      ["look", given[2]],
+    ]);
+    expect(rows(s1).map((r) => [r.path, typeof r.copy === "object" ? "a copy" : r.copy])).toEqual([
+      [given[0], "a copy"],
+      [given[1], "absent"],
+      [given[2], "failed"],
+    ]);
+    expect(told[2]!.failed).toMatchObject({ kind: "skipped", why: "link" });
+    expect(copyFiles(s1)).toEqual(named(s1));
+  });
+
+  // The executable bit can change alone on Linux; on Windows the one mode a file's own change can give is read-only.
+  it("keeps the look's mode with the bytes when only the file's mode changed between the look and the take", async () => {
+    const { real, folder } = setup();
+    const s1 = folder("s1");
+    put(real, "a.txt", "a0");
+    const [was, now] = process.platform === "win32" ? [0o666, 0o444] : [0o644, 0o755];
+    chmodSync(at(real, "a.txt"), was);
+    onTestFinished(() => chmodSync(at(real, "a.txt"), 0o666)); // so the test's folder can be removed
+    const box = counting((op) => void (op === "takeMany" && chmodSync(at(real, "a.txt"), now)));
+    const told = await many(new Checkpoints(new BoxWorkspace("box1", box.run, real), "live"), s1, 1, [at(real, "a.txt")]);
+    expect(statSync(at(real, "a.txt")).mode & 0o777).toBe(now);
+    expect(box.ops()).toEqual(["lookMany", "takeMany"]);
+    expect(rows(s1).map((r) => r.copy)).toEqual([{ name: told[0]!.change.copy, sha256: sha("a0"), mode: was }]);
+  });
+
+  it("sends a file changed between the look and the take, and one whose folder was replaced, through the one-file route, the batch's copy of each gone", async () => {
+    const { real, folder } = setup();
+    const s1 = folder("s1");
+    put(real, "a.txt", "a0");
+    put(real, "sub/b.txt", "b0");
+    const box = counting((op) => {
+      if (op !== "takeMany") return;
+      writeFileSync(at(real, "a.txt"), "a, changed"); // the same file, other bytes
+      renameSync(at(real, "sub"), at(real, "sub-was"));
+      put(real, "sub/b.txt", "b0"); // the same bytes, in another folder
+    });
+    const given = [at(real, "a.txt"), at(real, "sub/b.txt")];
+    const told = await many(new Checkpoints(new BoxWorkspace("box1", box.run, real), "live"), s1, 1, given);
+    expect(box.jobs.slice(2).map((j) => [j.op, j.request?.path])).toEqual([
+      ["copyOut", given[0]],
+      ["raw out", undefined],
+      ["copyOut", given[1]],
+      ["raw out", undefined],
+    ]);
+    expect(rows(s1).map((r) => [r.path, (r.copy as { sha256: string }).sha256])).toEqual([
+      [given[0], sha("a, changed")],
+      [given[1], sha("b0")],
+    ]);
+    expect(copyFiles(s1)).toEqual([told[0]!.change.copy, told[1]!.change.copy].sort());
+  });
+
+  it("asks neither the look nor the take about a spelling already changed under the prompt, looks but takes no other spelling of it, and takes one copy of a file given in two spellings", async (ctx) => {
+    const { real, folder } = setup();
+    const s1 = folder("s1");
+    put(real, "a.txt", "a0");
+    put(real, "b.txt", "b0");
+    if (!existsSync(at(real, "A.TXT"))) ctx.skip("this machine's temporary folder minds letter case, so the two names are two files");
+    // The lead's own first change of a.txt under prompt 1, in this spelling.
+    const lead = await new Checkpoints(new BoxWorkspace("box1", standIn().run, real), "live").before(s1, 1, at(real, "a.txt"));
+    const box = counting();
+    const given = [at(real, "a.txt"), at(real, "A.TXT"), at(real, "b.txt"), at(real, "B.TXT")];
+    const told = await many(new Checkpoints(new BoxWorkspace("box1", box.run, real), "live"), s1, 1, given);
+    expect(box.ops()).toEqual(["lookMany", "takeMany"]);
+    expect(box.jobs.map((j) => j.request!.paths)).toEqual([given.slice(1), [given[2]]]);
+    expect(told.map((a) => [a.change.path, a.change.copy !== undefined])).toEqual([
+      [given[0], false],
+      [given[0], false],
+      [given[2], true],
+      [given[2], false],
+    ]);
+    expect(rows(s1).map((r) => [r.path, r.abs, "copy" in r])).toEqual([
+      [given[0], given[0], true],
+      [given[0], given[0], false],
+      [given[0], given[1], false],
+      [given[2], given[2], true],
+      [given[2], given[3], false],
+    ]);
+    expect(copyFiles(s1)).toEqual([lead.change.copy, told[2]!.change.copy].sort());
+  });
+
+  it("records file by file, as the one-file route does, when the batched look fails, and when the batched take fails, the box left on", async () => {
+    for (const failing of ["lookMany", "takeMany"]) {
+      const { real, folder } = setup();
+      const s1 = folder("s1");
+      put(real, "a.txt", "a0");
+      put(real, "b.txt", "b0");
+      const box = counting((op) => (op === failing ? { code: 1, out: "", err: "made to fail" } : undefined));
+      const ws = new BoxWorkspace("box1", box.run, real);
+      const given = [at(real, "a.txt"), at(real, "b.txt")];
+      const told = await many(new Checkpoints(ws, "live"), s1, 1, given);
+      expect(box.ops()).toEqual([...(failing === "lookMany" ? ["lookMany"] : ["lookMany", "takeMany"]), "copyOut", "raw out", "copyOut", "raw out"]);
+      expect(rows(s1).map((r) => [r.path, (r.copy as { sha256: string }).sha256])).toEqual([
+        [given[0], sha("a0")],
+        [given[1], sha("b0")],
+      ]);
+      expect(copyFiles(s1)).toEqual([told[0]!.change.copy, told[1]!.change.copy].sort());
+      expect(ws.stopped).toBe(false);
+    }
+  });
+
+  // As Session's refusal at a file whose record could not be kept anywhere: that file's announcement taken back, then
+  // nothing more (Session.#change); the writer takes back those before it (writer.ts, recorded).
+  it("writes no row for any file after a refusal at file k of n, and removes the copies the batch took for them by their exact names", async () => {
+    const { real, folder } = setup();
+    const s1 = folder("s1");
+    for (const p of ["a.txt", "b.txt", "c.txt", "d.txt"]) put(real, p, `${p[0]}0`);
+    const store = new Checkpoints(new BoxWorkspace("box1", standIn().run, real), "live");
+    const given = ["a.txt", "b.txt", "c.txt", "d.txt"].map((p) => at(real, p));
+    const told = await many(store, s1, 1, given, (a, k) => k < 1 || (store.never(s1, a.change), false));
+    expect(told).toHaveLength(2);
+    expect(rows(s1).map((r) => [r.t, r.path])).toEqual([
+      ["about", given[0]],
+      ["about", given[1]],
+      ["never", given[1]],
+    ]);
+    expect(copyFiles(s1)).toEqual([told[0]!.change.copy]);
   });
 });
