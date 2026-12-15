@@ -1654,6 +1654,25 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
     });
   }
 
+  // Codex's review: a skipped file's backup was never made by the take, so a file at its place is not the merge's.
+  it("stops as changed at a file the take skipped, and leaves a file at its backup's place that the take did not make", async () => {
+    const w = copyWorld({ "sub/a.txt": "a\n", "b.txt": "b\n" });
+    w.writer("sub/a.txt", "a, changed\n");
+    w.writer("b.txt", "b, changed\n");
+    const b = batchBox({
+      at: ({ job }) => {
+        if (job !== "take") return;
+        writeFileSync(backupOf(w, "b.txt"), "someone's\n");
+        writeFileSync(w.at("other"), "b\n");
+        renameSync(w.at("other"), w.at("b.txt"));
+      },
+    });
+    const got = await (await batched(w, b.run)).writing;
+    expect(got).toMatchObject({ kind: "undone", error: "changed in the folder since the merge was checked" });
+    const kept = existsSync(backupOf(w, "b.txt")) ? readFileSync(backupOf(w, "b.txt"), "utf8") : undefined;
+    expect([kept, read(w, "b.txt"), read(w, "sub/a.txt")]).toEqual(["someone's\n", "b\n", "a\n"]);
+  });
+
   it("stops as changed, nothing written, when a target changed between the check and the write's look", async () => {
     const w = copyWorld({ "a.txt": "a\n" });
     w.writer("a.txt", "a, changed\n");

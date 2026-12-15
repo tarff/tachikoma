@@ -718,9 +718,10 @@ function inBoxSide(ws: Workspace): Sides {
           undefined,
           files.map((s) => ({ folder: s.folder, file: s.file })),
         );
-        const bad = backed.filter((_i, j) => got[j]!.kind !== "file" || (got[j] as Extract<Taken, { kind: "file" }>).sha256 !== files[j]!.sha256);
+        const bad = backed.flatMap((_i, j) => (got[j]!.kind !== "file" || (got[j] as Extract<Taken, { kind: "file" }>).sha256 !== files[j]!.sha256 ? [j] : []));
         if (bad.length) {
-          for (const i of bad) await unlink(list[i]!.backup!).catch(() => undefined);
+          // Only the backups the take made: a skipped file's was never written (Codex's review).
+          for (const j of bad) if (got[j]!.kind === "file") await unlink(list[backed[j]!]!.backup!).catch(() => undefined);
           throw new Error(CHANGED);
         }
         for (const [j, i] of backed.entries()) modes.set(list[i]!.f.path, files[j]!.mode);
