@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, type Mock, onTestFinished, vi } from "vitest";
 import { z } from "zod";
@@ -27,7 +27,7 @@ import { editFileTool, type Place, readFileTool, writeFileTool } from "../../src
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
-import { Bus, callTool, FakeProvider, fileTempDir, Held, reply, tempDir } from "../helpers.js";
+import { Bus, callTool, FakeProvider, fileTempDir, Held, removeTree, reply, tempDir } from "../helpers.js";
 
 // Step 19's lock spy: every lock is taken with withLock (the merge lock through mergeLock.ts, a copy's own through
 // writer.ts), so a decision made while it is never called took none. It runs as it is.
@@ -59,7 +59,7 @@ function holdMerge(at: "check" | "write") {
     return original(...a);
   });
   onTestFinished(() => void fn.mockImplementation(original));
-  return { reached: () => vi.waitFor(() => expect(reached).toBe(true)), free: () => free() };
+  return { reached: () => vi.waitFor(() => expect(reached).toBe(true), { timeout: COPY_WAIT_MS }), free: () => free() };
 }
 
 // Release 12b plan, step 18: a writer runs in its copy. Fake models drive every writer; the project, the data folder and
@@ -67,6 +67,22 @@ function holdMerge(at: "check" | "write") {
 // into it (step 6) is the real one. The kit's merge is a stand-in (step 20 builds the real one).
 
 afterEach(() => vi.unstubAllEnvs());
+
+// One folder made private once for the file, as a real user's data folder is after its first use (src/auth/private.ts).
+// A test whose data folder is inside it gets writer copies whose folders are private from the start, so on Windows each
+// copy reads its folder's permissions with one PowerShell run and needs no repair: five one-file copies took 513 to 526
+// ms each on 2026-12-16, against 1,027 to 1,050 ms in a folder as Temp makes it.
+const PRIVATE = fileTempDir("tachi-writers-private-");
+privateDir(PRIVATE);
+// A test's own folder inside PRIVATE, removed when the test ends, as tempDir's is.
+function privateTemp(prefix: string): string {
+  const dir = mkdtempSync(path.join(PRIVATE, prefix));
+  onTestFinished(() => removeTree(dir));
+  return dir;
+}
+// The wait for a poll that waits on a writer's copy: the slowest of those copies, 526 ms, times 3.07, the slowest
+// stretch recorded for CI's Windows machine (vitest.config.ts): 526 x 3.07 = 1,614.8, so 1,615 ms.
+const COPY_WAIT_MS = 1_615;
 
 const DATA_WORDS = "is in Tachikoma's data folder, which the file tools never touch";
 const NAMES = ["read_file", "find_files", "search_files", "write_file", "edit_file"];
@@ -88,7 +104,7 @@ async function world(o: {
   transcript?: () => Transcript | undefined;
   kit?: false; // no writer's kit, as a launch with the sandbox on has none until step 26
 }) {
-  const top = tempDir("tachi-writers-");
+  const top = privateTemp("tachi-writers-");
   const data = path.join(top, "data");
   vi.stubEnv("TACHI_DATA_DIR", data);
   const project = path.join(top, "project");
@@ -140,8 +156,8 @@ async function world(o: {
   return { top, data, project, asked, judged, merges, tasks, made, bus, copyOf, work: (id = "t1") => path.join(copyOf(id), "work"), write };
 }
 
-// Waits until the held worker has had `n` requests.
-const asked = (worker: Held, n: number) => vi.waitFor(() => expect(worker.asked.length).toBe(n));
+// Waits until the held worker has had `n` requests; a writer's first comes after its copy is made.
+const asked = (worker: Held, n: number) => vi.waitFor(() => expect(worker.asked.length).toBe(n), n === 1 ? { timeout: COPY_WAIT_MS } : undefined);
 
 describe("a writer runs in its copy", () => {
   it("copies the project into writers/<session>/t1/, and its write_file and edit_file change the copy, not the project", async () => {
@@ -1298,7 +1314,7 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
     wrap?: (merge: Kit["merge"]) => Kit["merge"];
     lead?: Provider;
   }) {
-    const top = tempDir("tachi-merge-");
+    const top = privateTemp("tachi-merge-");
     const data = path.join(top, "data");
     vi.stubEnv("TACHI_DATA_DIR", data);
     const project = path.join(top, "project");
@@ -1580,7 +1596,7 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
     });
     const lock = await holdLock(w.project, w.data);
     const t = w.write();
-    await vi.waitFor(() => expect(w.stages.get("t1")?.at(-1)).toBe("toMerge"));
+    await vi.waitFor(() => expect(w.stages.get("t1")?.at(-1)).toBe("toMerge"), { timeout: COPY_WAIT_MS });
     expect(w.merges()).toEqual([]);
     w.gate.mode = "ask";
     lock.free();
@@ -1595,7 +1611,7 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
     const w = await merging({ worker: new FakeProvider("w", turns(callTool("c1", "edit_file", { path: "a.txt", old_text: "five", new_text: "FIVE" }), reply("done"))) });
     const lock = await holdLock(w.project, w.data);
     const t = w.write();
-    await vi.waitFor(() => expect(w.stages.get("t1")?.at(-1)).toBe("toMerge"));
+    await vi.waitFor(() => expect(w.stages.get("t1")?.at(-1)).toBe("toMerge"), { timeout: COPY_WAIT_MS });
     writeFileSync(path.join(w.project, "a.txt"), "ONE\ntwo\nthree\nfour\nfive\n");
     lock.free();
     await lock.held;
@@ -1691,8 +1707,8 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       const lock = state === "waiting for the lock" ? await holdLock(w.project, w.data) : undefined;
       const held = state === "checking" ? holdMerge("check") : state === "writing" ? holdMerge("write") : undefined;
       const t = w.write();
-      if (state === "deciding") await vi.waitFor(() => expect(w.merges()).toHaveLength(1));
-      if (lock) await vi.waitFor(() => expect(w.stages.get("t1")?.at(-1)).toBe("toMerge"));
+      if (state === "deciding") await vi.waitFor(() => expect(w.merges()).toHaveLength(1), { timeout: COPY_WAIT_MS });
+      if (lock) await vi.waitFor(() => expect(w.stages.get("t1")?.at(-1)).toBe("toMerge"), { timeout: COPY_WAIT_MS });
       await held?.reached();
       const go = () => (state === "deciding" ? yes() : lock ? lock.free() : held!.free());
       return { w, t, go, lock };
@@ -1920,7 +1936,7 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
 
     // As the lead's own write is refused when no record of it can be kept anywhere (release 9's Q20 (a)).
     it("refuses a merge with nothing written when a file's record cannot be kept anywhere, taking back those already announced", async () => {
-      const top = tempDir("tachi-merge-record-");
+      const top = privateTemp("tachi-merge-record-");
       const data = path.join(top, "data");
       vi.stubEnv("TACHI_DATA_DIR", data);
       const project = path.join(top, "project");
@@ -1985,7 +2001,7 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
     // A writer's merge of a.txt changed, b.txt and c.txt added, recorded by storeRecorder; `written`, when given, is the
     // write's answer instead of a real write. The list's rows afterwards, each its kind and file.
     async function recordedMerge(o: { all: boolean; refuse?: string; written?: (log: string) => Written }) {
-      const top = tempDir("tachi-merge-record-");
+      const top = privateTemp("tachi-merge-record-");
       const data = path.join(top, "data");
       vi.stubEnv("TACHI_DATA_DIR", data);
       const project = path.join(top, "project");
@@ -2103,7 +2119,7 @@ describe("the lead's places among kept writer copies", () => {
 // after W67, with W71's sentence, which goes when keeping it fails.
 describe("a merge with every file left out", { timeout: 30_000 }, () => {
   it("keeps the copy and tells the lead after W67 when every changed file is left out", async () => {
-    const top = tempDir("tachi-merge-out-");
+    const top = privateTemp("tachi-merge-out-");
     const data = path.join(top, "data");
     vi.stubEnv("TACHI_DATA_DIR", data);
     const project = path.join(top, "project");
