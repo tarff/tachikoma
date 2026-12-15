@@ -21,7 +21,8 @@ import { heldChild, keep, keptCopies, removeWriter, writerCopy, writerLock, type
 import type { Place } from "../tools/files.js";
 import type { Tool } from "../tools/tool.js";
 import { type Action, Declined, type MergeChanges, type Own, type Owner, type PermissionGate, StoppedFirst, visible } from "./permissions.js";
-import type { Recording } from "./session.js";
+import type { Ending } from "./checkpoints.js";
+import type { Recording, Recordings } from "./session.js";
 import { errorText } from "./types.js";
 import {
   conflictOff,
@@ -220,7 +221,7 @@ export interface MergeInto {
   where: string;
   filesChanged: () => void;
   say: (line: string) => void;
-  record?: () => ((abs: string[]) => Promise<Recording[]>) | undefined;
+  record?: () => ((abs: string[]) => Promise<Recordings>) | undefined;
   backups?: BackupsFor;
   box?: Workspace;
 }
@@ -350,18 +351,21 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
 // a file the undo put back as it was is taken back, as a write that never began is, and a file the undo had to leave
 // alone, or every file when the undo itself failed, gets no "after", its fingerprint not known, as after a write that
 // threw. Nothing is recorded without `record`. `records`: each file's record, as announced, for the merge's log to name
-// (release 12b plan, step 31; answers 110 and 111).
+// (release 12b plan, step 31; answers 110 and 111). The fast-merge plan, step 10c: when the recorder offers `endAll`,
+// both the take-back after a refusal and the endings after the write go through it in one call; otherwise each file is
+// told by itself, as before.
 async function recorded(
-  record: ((abs: string[]) => Promise<Recording[]>) | undefined,
+  record: ((abs: string[]) => Promise<Recordings>) | undefined,
   join: (rel: string) => string,
   files: Planned[],
 ): Promise<{ refused: string } | { records: LogRecord[]; ended(written: Written): void }> {
   const told: { f: Planned; r: Recording }[] = [];
-  const got = record ? await record(files.map((f) => join(f.path))) : [];
+  const got: Recordings = record ? await record(files.map((f) => join(f.path))) : [];
   for (const [k, r] of got.entries()) {
     const f = files[k]!;
     if (r.refused !== undefined) {
-      for (const t of told) t.r.ended("never");
+      if (got.endAll) got.endAll(told.map(() => "never"));
+      else for (const t of told) t.r.ended("never");
       return { refused: r.refused };
     }
     told.push({ f, r });
@@ -369,11 +373,13 @@ async function recorded(
   return {
     records: told.flatMap(({ f, r }) => (r.change ? [{ path: f.path, record: r.change }] : [])),
     ended: (written) => {
-      for (const { f, r } of told) {
-        if (written.kind === "done") r.ended(f.source ? { sha256: f.source.sha256, exec: f.source.exec } : { sha256: null });
-        else if (written.kind === "refused" || (written.kind === "undone" && !written.changed.includes(f.path))) r.ended("never");
-        else r.ended("threw");
-      }
+      const how = (f: Planned): Ending => {
+        if (written.kind === "done") return f.source ? { sha256: f.source.sha256, exec: f.source.exec } : { sha256: null };
+        if (written.kind === "refused" || (written.kind === "undone" && !written.changed.includes(f.path))) return "never";
+        return "threw";
+      };
+      if (got.endAll) got.endAll(told.map(({ f }) => how(f)));
+      else for (const { f, r } of told) r.ended(how(f));
     },
   };
 }

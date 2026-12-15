@@ -1,18 +1,74 @@
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { type Announced, Checkpoints, LIST } from "../../src/core/checkpoints.js";
+import { PermissionGate } from "../../src/core/permissions.js";
 import { restoreCode } from "../../src/core/restore.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
-import { CHECKPOINTS, RESTORES } from "../../src/core/sessions.js";
-import type { Prompt } from "../../src/core/transcript.js";
-import { LocalWorkspace } from "../../src/exec/local.js";
+import { Session } from "../../src/core/session.js";
+import { CHECKPOINTS, INCOMPLETE, RESTORES } from "../../src/core/sessions.js";
+import { type Prompt, Transcript } from "../../src/core/transcript.js";
+import { mergeCopy } from "../../src/core/writer.js";
+import { WHERE } from "../../src/core/writerText.js";
+import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
 import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, HostFileError, launch } from "../../src/sandbox/docker.js";
 import { BoxState } from "../../src/sandbox/executor.js";
-import { tempDir } from "../helpers.js";
+import { writerCopy } from "../../src/sandbox/writerCopy.js";
+import { Bus, FakeProvider, reply, tempDir } from "../helpers.js";
+
+// The fast-merge plan, step 10c: Restore code's list, the conversation file and the marker file, each made to fail when a
+// test says so. `write` is asked with the bytes of each write to a list.jsonl: true refuses it. `close` is asked at each
+// close of a list.jsonl with the count of those closed before it: true closes it, then refuses the close. While `saving`
+// is false every append to the conversation file (s1.jsonl) is refused; `marks` refuses that many of the marker file's
+// next writes, and `marked` counts the marker file's writes tried.
+const fsx = vi.hoisted(() => ({
+  lists: new Set<number>(),
+  closed: 0,
+  write: undefined as ((text: string) => boolean) | undefined,
+  close: undefined as ((k: number) => boolean) | undefined,
+  saving: true,
+  marks: 0,
+  marked: 0,
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const refused = (what: string) => Object.assign(new Error(`EIO: i/o error, ${what}`), { code: "EIO" });
+  const openSync = (file: string, ...rest: unknown[]): number => {
+    const fd = (fs.openSync as (...a: unknown[]) => number)(file, ...rest);
+    if (/[\\/]list\.jsonl$/.test(String(file))) fsx.lists.add(fd);
+    return fd;
+  };
+  const writeSync = (fd: number, data: string | NodeJS.ArrayBufferView, ...rest: unknown[]): number => {
+    if (fsx.lists.has(fd) && typeof data !== "string") {
+      const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength).subarray(typeof rest[0] === "number" ? rest[0] : 0);
+      if (fsx.write?.(bytes.toString("utf8"))) throw refused("write");
+    }
+    return (fs.writeSync as (...a: unknown[]) => number)(fd, data, ...rest);
+  };
+  const closeSync = (fd: number) => {
+    const list = fsx.lists.delete(fd);
+    fs.closeSync(fd);
+    if (list && fsx.close?.(fsx.closed++)) throw refused("close");
+  };
+  const appendFileSync = (file: string, ...rest: unknown[]) => {
+    if (!fsx.saving && /[\\/]s1\.jsonl$/.test(String(file))) throw refused("write");
+    return (fs.appendFileSync as (...a: unknown[]) => void)(file, ...rest);
+  };
+  const writeFileSync = (file: string, ...rest: unknown[]) => {
+    if (/[\\/]copies-incomplete$/.test(String(file))) {
+      fsx.marked++;
+      if (fsx.marks > 0) {
+        fsx.marks--;
+        throw refused("write");
+      }
+    }
+    return (fs.writeFileSync as (...a: unknown[]) => void)(file, ...rest);
+  };
+  return { ...fs, openSync, writeSync, closeSync, appendFileSync, writeFileSync };
+});
 
 // Release 9 plan, step 14: Restore code in the sandbox's two modes, and in mixed places (Q13 (a)), through the box's
 // workspace with the host's Node standing in for Docker (as tests/sandbox/boxBytes.test.ts's): no Docker is run.
@@ -576,5 +632,167 @@ describe("a merge's records for Restore code through the box, batched (the fast-
       ["never", given[1]],
     ]);
     expect(copyFiles(s1)).toEqual([told[0]!.change.copy]);
+  });
+});
+
+// The fast-merge plan, step 10c: a writer's merge of a.txt, b.txt and c.txt through the box (mergeCopy, the box stand-in
+// above) recorded by a real Session (recordMergeMany) whose store is over the box, so it batches: its records ended
+// through one call, and each gap recorded as the session records one, and when.
+describe("a merge through the box recorded by the real session, its records ended at once (the fast-merge plan, step 10c)", { timeout: 60_000 }, () => {
+  const LINE = REWIND_WORDS.listNotWritten;
+  // The failures a test asks for, from now on; none once it ends.
+  function watch(o: Partial<Pick<typeof fsx, "write" | "close">> = {}) {
+    Object.assign(fsx, { closed: 0, write: undefined, close: undefined, saving: true, marks: 0, marked: 0 }, o);
+    onTestFinished(() => void Object.assign(fsx, { write: undefined, close: undefined, saving: true, marks: 0 }));
+  }
+  // The lead's session after its first prompt, its store over the box, and the merge; `hide` hands mergeCopy the
+  // session's recordings without its one call to end them all, so they are ended file by file, as today. `ready` is
+  // given the conversation file's marker lines before the merge begins.
+  type Marker = { reason?: string; cause?: string };
+  async function merged(o: { hide?: boolean; ready?: (markers: () => Marker[]) => void } = {}) {
+    const top = realpathSync.native(tempDir("tachi-restorebox-merge-"));
+    const [project, data, sessions] = ["project", "data", "sessions"].map((d) => path.join(top, d)) as [string, string, string];
+    for (const d of [project, sessions]) mkdirSync(d);
+    for (const p of ["a.txt", "b.txt", "c.txt"]) put(project, p, `${p} before\n`);
+    const box = new BoxWorkspace("box1", standIn().run, project);
+    const store = new Checkpoints(box, "live");
+    const calls = { endedMany: vi.spyOn(store, "endedMany"), ended: vi.spyOn(store, "ended"), never: vi.spyOn(store, "never") };
+    const bus = new Bus();
+    const said: string[] = [];
+    bus.on("error", (e) => void said.push(e.message));
+    const folder = path.join(sessions, "s1");
+    const conversation = `${folder}.jsonl`;
+    const transcript = new Transcript(conversation, path.join(folder, "pictures"));
+    transcript.write({ t: "start", v: 1, id: "s1", project, lead: "fake:a", version: "0.8.0", print: false, system: "t", tools: [] });
+    const gate = new PermissionGate("never", async () => false, undefined, { root: project });
+    const ctx = { root: project, executor: new LocalExecutor(), workspace: box, gate };
+    const session = new Session({ lead: new FakeProvider("a", [reply("ok")]), tools: [], system: "t", ctx, bus, id: "s1", transcript, copies: "live", checkpoints: store });
+    await session.send("first");
+    const copy = await writerCopy(project, { session: "s1", id: "t2", description: "changes three files" }, data, { free: async () => Number.MAX_SAFE_INTEGER });
+    if ("refused" in copy) throw new Error(copy.refused);
+    for (const p of ["a.txt", "b.txt", "c.txt"]) put(copy.work, p, `${p}, changed\n`);
+    const record = () => {
+      const r = session.recordMergeMany();
+      return r && o.hide ? async (abs: string[]) => [...(await r(abs))] : r;
+    };
+    // The conversation file's marker lines, each its reason and cause.
+    const markers = (): Marker[] =>
+      readFileSync(conversation, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { t: string } & Marker)
+        .filter((l) => l.t === "copies-incomplete")
+        .map(({ reason, cause }) => ({ reason, cause }));
+    o.ready?.(markers);
+    const writer = { id: "t2", description: "changes three files", stage: () => {} };
+    const got = await mergeCopy(copy, "done", writer, { gate, folder: project, data, where: WHERE.project, filesChanged: () => {}, say: () => {}, record, backups: { kind: "session", data }, box });
+    const mark = path.join(folder, INCOMPLETE);
+    const kept = path.join(folder, CHECKPOINTS);
+    const list = () =>
+      readFileSync(path.join(kept, LIST), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { t: string; path: string; copy?: { name: string } });
+    return { got, session, project, said, calls, markers, mark, kept, list, conversation };
+  }
+  const MERGED = "done\n\nMerged 3 files from t2: a.txt, b.txt, c.txt.";
+  // Each file's rows, its about row's copy file still in the store's folder.
+  const whole = (m: Awaited<ReturnType<typeof merged>>) => {
+    const rows = m.list();
+    expect(rows.map((r) => [r.t, path.basename(r.path)])).toEqual([
+      ["about", "a.txt"],
+      ["about", "b.txt"],
+      ["about", "c.txt"],
+      ["ended", "a.txt"],
+      ["ended", "b.txt"],
+      ["ended", "c.txt"],
+    ]);
+    const files = readdirSync(m.kept);
+    for (const r of rows.slice(0, 3)) expect(files).toContain(r.copy!.name);
+  };
+
+  it("ends the merge's records through one call of the store's endedMany and none of ended or never, and Restore code then puts every file back", async () => {
+    watch();
+    const m = await merged();
+    expect(m.got.text).toBe(MERGED);
+    expect([m.calls.endedMany.mock.calls.length, m.calls.ended.mock.calls.length, m.calls.never.mock.calls.length]).toEqual([1, 0, 0]);
+    whole(m);
+    expect(await m.session.restoreCode(1, async () => true)).toMatchObject({ kind: "done", put: 3, notPut: [], cannot: [] });
+    for (const p of ["a.txt", "b.txt", "c.txt"]) expect(text(m.project, p)).toBe(`${p} before\n`);
+  });
+
+  it("records two failed ended rows as the per-file route does, each gap on disk before the next row is tried, and tries the marker file again after a failed write", async () => {
+    // First file by file (today's), then through the one call; each failed row's gap seen at the next row's write.
+    const runs: unknown[] = [];
+    for (const hide of [true, false]) {
+      let markers!: () => Marker[];
+      let seen: Marker[] | undefined;
+      watch({
+        write: (text) => {
+          if (!text.includes('"ended"')) return false;
+          if (text.includes("c.txt")) seen = markers();
+          return /[bc]\.txt/.test(text);
+        },
+      });
+      const m = await merged({ hide, ready: (got) => (markers = got) });
+      runs.push({ said: m.said, markers: m.markers(), seen, text: m.got.text, calls: m.calls.endedMany.mock.calls.length });
+    }
+    expect(runs[1]).toEqual({ ...(runs[0] as object), calls: 1 });
+    expect(runs[0]).toEqual({
+      said: [LINE("EIO: i/o error, write")],
+      markers: [{ reason: "EIO: i/o error, write", cause: "list" }],
+      seen: [{ reason: "EIO: i/o error, write", cause: "list" }],
+      text: MERGED,
+      calls: 0,
+    });
+  });
+
+  it("tries the marker file again at the second failed row, as the per-file route does, once the conversation is no longer saved and the marker file's first write failed", async () => {
+    const runs: unknown[] = [];
+    for (const hide of [true, false]) {
+      watch({
+        write: (text) => {
+          if (!text.includes('"ended"')) return false;
+          // From the first ended row on: the conversation file refused, and the marker file's next write.
+          if (fsx.saving) Object.assign(fsx, { saving: false, marks: 1 });
+          return /[bc]\.txt/.test(text);
+        },
+      });
+      const m = await merged({ hide });
+      const said = m.said.filter((l) => !l.startsWith("Saving this session stopped"));
+      runs.push({ said, markers: m.markers(), marked: fsx.marked, mark: readFileSync(m.mark, "utf8"), text: m.got.text, calls: m.calls.endedMany.mock.calls.length });
+    }
+    expect(runs[1]).toEqual({ ...(runs[0] as object), calls: 1 });
+    expect(runs[0]).toEqual({ said: [LINE("EIO: i/o error, write")], markers: [], marked: 2, mark: '1\n"EIO: i/o error, write"\n"list"\n', text: MERGED, calls: 0 });
+  });
+
+  // Q14 (a): the one close's error is recorded once as a gap in the prompt's file copies, by the session's record for a
+  // row that could not be written; no record is counted lost and no copy dropped.
+  it.for([
+    ["the records stage's", 0],
+    ["the ending's", 1],
+  ] as const)("records %s close error once as a gap, says the line once with it, loses no record, drops no copy and does not refuse the merge", async ([, k]) => {
+    watch({ close: (j) => j === k });
+    const m = await merged();
+    expect([m.got.text, m.calls.endedMany.mock.calls.length]).toEqual([MERGED, 1]);
+    whole(m);
+    expect(m.markers()).toEqual([{ reason: "EIO: i/o error, close", cause: "list" }]);
+    expect(m.said).toEqual([LINE("EIO: i/o error, close")]);
+    // The gap refuses Restore code to the prompt, with the close's error as its reason.
+    expect(await m.session.restoreCode(1, async () => true)).toEqual({ kind: "refused", refusal: { why: "incomplete", branch: false, reason: "EIO: i/o error, close" } });
+  });
+
+  // A known limit, pinned (section 2, Q14): a close's error comes alone at the end of a batch, so when the marker cannot
+  // be written either, nothing tries again: the gap is recorded nowhere and nothing is said.
+  it.for([
+    ["the records stage's", 0],
+    ["the ending's", 1],
+  ] as const)("pins a known limit: %s lone close error, the conversation no longer saved and the marker file's write failing, leaves no marker, says no line, tries nothing again and does not refuse the merge", async ([, k]) => {
+    watch({ close: (j) => j === k && (Object.assign(fsx, { saving: false, marks: Number.POSITIVE_INFINITY }), true) });
+    const m = await merged();
+    expect([m.got.text, m.calls.endedMany.mock.calls.length]).toEqual([MERGED, 1]);
+    whole(m);
+    expect([m.markers(), existsSync(m.mark), fsx.marked]).toEqual([[], false, 1]);
+    expect(m.said.filter((l) => !l.startsWith("Saving this session stopped"))).toEqual([]);
   });
 });

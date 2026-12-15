@@ -36,6 +36,10 @@ type Row =
   | { t: "restored"; place: string; path: string; sha256: string | null };
 type About = Extract<Row, { t: "about" }>;
 
+// How a write announced ended, for its row (Checkpoints.endedMany; session.ts, Recording): the fingerprint written, with
+// a merge's executable bit or `sha256` null for a file it deleted; "never", a write that never began; "threw", no row.
+export type Ending = { sha256: string | null; exec?: boolean } | "threw" | "never";
+
 // One announced change, for its ended or never row; `copy`: the copy it took, by name.
 export interface Change {
   id: string;
@@ -188,12 +192,16 @@ export class Checkpoints {
   // look, a take that skipped it or gave other bytes) has the batch's copy removed and goes through `before`, as does
   // every path when either call fails, and every path through a workspace without them. Once `each` answers no, no row
   // is written for any later path, and the copies taken for them are removed by their exact names.
-  async beforeMany(folder: string, n: number, given: string[], each: (a: Announced, k: number) => boolean): Promise<void> {
+  // Step 10c: on the batched route the rows go through one open and one close of the list (holdList), closed however
+  // the loop ends; a path sent to `before` writes its own row by append meanwhile, at the list's end, in order. Answers
+  // that close's error apart from the rows' answers, or null; null on the one-file route.
+  async beforeMany(folder: string, n: number, given: string[], each: (a: Announced, k: number) => boolean): Promise<string | null> {
     const ws = this.workspace;
     const one = async () => {
-      for (const [k, g] of given.entries()) if (!each(await this.before(folder, n, g), k)) return;
+      for (const [k, g] of given.entries()) if (!each(await this.before(folder, n, g), k)) break;
+      return null;
     };
-    if (!ws.lookMany || !ws.takeMany) return one();
+    if (!batching(ws)) return one();
     const abs = given.map((g) => (ws instanceof LocalWorkspace ? path.resolve(g) : g));
     const dir = path.join(folder, CHECKPOINTS);
     const { rows } = rowsOf(dir);
@@ -239,20 +247,33 @@ export class Checkpoints {
       for (const t of taken) drop(dir, t.name);
       return one();
     }
-    for (const [k, p] of planned.entries()) {
-      let a: Announced;
-      if (p === undefined) a = await this.before(folder, n, given[k]!);
-      else {
-        const id = randomUUID();
-        const unwritten = append(dir, { t: "about", id, n, place: this.place, path: p.file, abs: abs[k]!, ...(p.copy !== undefined && { copy: p.copy }) });
-        if (unwritten !== null) drop(dir, p.name);
-        a = unwritten !== null ? { change: { id, path: p.file }, unwritten } : { change: { id, path: p.file, ...(p.name !== undefined && { copy: p.name }) } };
+    const list = holdList(dir);
+    let closed: string | null;
+    try {
+      for (const [k, p] of planned.entries()) {
+        let a: Announced;
+        if (p === undefined) a = await this.before(folder, n, given[k]!);
+        else {
+          const id = randomUUID();
+          const unwritten = list.add({ t: "about", id, n, place: this.place, path: p.file, abs: abs[k]!, ...(p.copy !== undefined && { copy: p.copy }) });
+          if (unwritten !== null) drop(dir, p.name);
+          a = unwritten !== null ? { change: { id, path: p.file }, unwritten } : { change: { id, path: p.file, ...(p.name !== undefined && { copy: p.name }) } };
+        }
+        if (!each(a, k)) {
+          for (const later of planned.slice(k + 1)) drop(dir, later?.name);
+          break;
+        }
       }
-      if (!each(a, k)) {
-        for (const later of planned.slice(k + 1)) drop(dir, later?.name);
-        return;
-      }
+    } finally {
+      closed = list.close();
     }
+    return closed;
+  }
+
+  // Whether this store batches a merge's records: through a workspace with the batched look and take (the fast-merge
+  // plan, step 10c), the one answer beforeMany's route and the session's offer to end many records at once go by.
+  batches(): boolean {
+    return batching(this.workspace);
   }
 
   // After a write that worked: the fingerprint of the bytes written, which makes the file trusted again. A write that
@@ -268,6 +289,31 @@ export class Checkpoints {
   // says so, so the next real change under that prompt takes a fresh one. Answers the error, or null.
   never(folder: string, change: Change): string | null {
     return takeBack({ folder, place: this.place, ...change });
+  }
+
+  // The fast-merge plan, step 10c: many records ended at once, in the list's order, through one open and one close of
+  // the list: each "ended" row as `ended` writes it, each "never" row as `never` writes it and then that record's copy
+  // deleted by its exact name, nothing for "threw". A row that fails does not stop the rest: its error is given to
+  // `failed` at once, before the next row is tried. Answers the one close's error, or null.
+  endedMany(folder: string, ends: { change: Change; how: Ending }[], failed: (error: string) => void): string | null {
+    const dir = path.join(folder, CHECKPOINTS);
+    const list = holdList(dir);
+    let closed: string | null;
+    try {
+      for (const { change, how } of ends) {
+        if (how === "threw") continue;
+        const row: Row =
+          how === "never"
+            ? { t: "never", id: change.id, place: this.place, path: change.path }
+            : { t: "ended", id: change.id, place: this.place, path: change.path, sha256: how.sha256, ...(how.exec !== undefined && { exec: how.exec }) };
+        const error = list.add(row);
+        if (error !== null) failed(error);
+        else if (how === "never") drop(dir, change.copy);
+      }
+    } finally {
+      closed = list.close();
+    }
+    return closed;
   }
 
   // Each file's state after a restore: its new fingerprint, or null where none is there now. Answers the first error,
@@ -450,16 +496,7 @@ function append(dir: string, row: Row): string | null {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const fd = openSync(path.join(dir, LIST), "a+", 0o600);
     try {
-      const { size } = fstatSync(fd);
-      const last = Buffer.alloc(1);
-      if (size) readSync(fd, last, 0, 1, size - 1);
-      const text = Buffer.from(`${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
-      for (let done = 0; done < text.length; ) {
-        const wrote = writeSync(fd, text, done);
-        // A write that makes no progress would never end (Codex round 1's re-check, point A, the user's choice).
-        if (wrote === 0) throw new Error(REWIND_WORDS.wroteNothing);
-        done += wrote;
-      }
+      rowAt(fd, row);
     } finally {
       closeSync(fd);
     }
@@ -467,6 +504,72 @@ function append(dir: string, row: Row): string | null {
   } catch (err) {
     return errorText(err);
   }
+}
+
+// What append does between its open and its close (the fast-merge plan, step 10c): the list's last byte looked at, and
+// the row written whole at its end, a line break first when the list does not end in one. Throws what was refused.
+function rowAt(fd: number, row: Row): void {
+  const { size } = fstatSync(fd);
+  const last = Buffer.alloc(1);
+  if (size) readSync(fd, last, 0, 1, size - 1);
+  const text = Buffer.from(`${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
+  for (let done = 0; done < text.length; ) {
+    const wrote = writeSync(fd, text, done);
+    // A write that makes no progress would never end (Codex round 1's re-check, point A, the user's choice).
+    if (wrote === 0) throw new Error(REWIND_WORDS.wroteNothing);
+    done += wrote;
+  }
+}
+
+// The list held open for one batch's rows (the fast-merge plan, step 10c): opened, for appending as append opens it, at
+// its first row; each row then written as append writes it, with no close of its own and no flush, as today; closed
+// once by `close`, which answers that close's error, or null. When it cannot be opened, that row and every later one go
+// by append. A row that fails is answered with its error, not written again, and the list closed, any error from that
+// close dropped; every later row goes by append.
+function holdList(dir: string): { add(row: Row): string | null; close(): string | null } {
+  let fd: number | undefined;
+  let off = false;
+  return {
+    add(row) {
+      if (off) return append(dir, row);
+      if (fd === undefined) {
+        try {
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          fd = openSync(path.join(dir, LIST), "a+", 0o600);
+        } catch {
+          off = true;
+          return append(dir, row);
+        }
+      }
+      try {
+        rowAt(fd, row);
+        return null;
+      } catch (err) {
+        off = true;
+        try {
+          closeSync(fd);
+        } catch {}
+        fd = undefined;
+        return errorText(err);
+      }
+    },
+    close() {
+      if (fd === undefined) return null;
+      const was = fd;
+      fd = undefined;
+      try {
+        closeSync(was);
+        return null;
+      } catch (err) {
+        return errorText(err);
+      }
+    },
+  };
+}
+
+// A workspace with the batched look and take (the box's), for Checkpoints.batches and beforeMany's route.
+function batching(ws: Workspace): ws is Workspace & Required<Pick<Workspace, "lookMany" | "takeMany">> {
+  return ws.lookMany !== undefined && ws.takeMany !== undefined;
 }
 
 // A copy of this store's own, by its exact name; one that cannot be removed sits unused, never named by a row that

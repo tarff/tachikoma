@@ -7,9 +7,9 @@ import { withLock } from "../../src/auth/lock.js";
 import { privateDir } from "../../src/auth/private.js";
 import { BudgetRefusal } from "../../src/core/budget.js";
 import { judgeNotAsked, subagentStopped } from "../../src/core/budgetText.js";
-import { Checkpoints } from "../../src/core/checkpoints.js";
+import { Checkpoints, type Ending } from "../../src/core/checkpoints.js";
 import { type Action, type Ask, type Judge, type MergeChanges, type Mode, type Own, type Owner, PermissionGate } from "../../src/core/permissions.js";
-import { Session } from "../../src/core/session.js";
+import { type Recording, type Recordings, Session } from "../../src/core/session.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message, Provider, Turn } from "../../src/core/types.js";
@@ -20,7 +20,7 @@ import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { pathsFor } from "../../src/hooks/tools.js";
 import { judgeOf } from "../../src/safety/judge.js";
-import { checkMerge, type MergePlan, type Planned, writeMerge } from "../../src/sandbox/merge.js";
+import { checkMerge, type MergePlan, type Planned, type Written, writeMerge } from "../../src/sandbox/merge.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { heldCopies, keep, keptCopies, recoverWriters, writerCopy } from "../../src/sandbox/writerCopy.js";
 import { editFileTool, type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
@@ -1946,6 +1946,113 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       expect([file(project, "a.txt"), existsSync(path.join(project, "b.txt"))]).toEqual([ORIGINAL, false]);
       expect(told).toEqual([["a.txt", "never"]]);
       expect(asked).toEqual([["a.txt", "b.txt"]]);
+    });
+
+    // The fast-merge plan, step 10c: a recorder over a real store in the session's folder that offers, or not, to end
+    // its records at once (`all`), as Session.recordMergeMany offers it when its store batches; it refuses the file named
+    // `refuse` as the session does, that file's announcement taken back. `seen`: each ending it was given, file by file
+    // or all at once.
+    function storeRecorder(store: Checkpoints, folder: string, all: boolean, refuse?: string) {
+      const seen: unknown[] = [];
+      const record = () => async (abs: string[]): Promise<Recordings> => {
+        const told: Recording[] = [];
+        await store.beforeMany(folder, 1, abs, (a) => {
+          const name = path.basename(a.change.path);
+          if (name === refuse) {
+            store.never(folder, a.change);
+            told.push({ refused: `no record of ${name} could be kept`, ended: () => {} });
+            return false;
+          }
+          told.push({
+            change: { folder, place: store.place, ...a.change },
+            ended: (how) => {
+              seen.push([name, how]);
+              if (how === "never") store.never(folder, a.change);
+              else if (how !== "threw") store.ended(folder, a.change, how.sha256, how.exec);
+            },
+          });
+          return true;
+        });
+        if (!all) return told;
+        const endAll = (hows: Ending[]) => {
+          seen.push(["all", hows]);
+          store.endedMany(folder, hows.map((how, k) => ({ change: told[k]!.change!, how })), () => {});
+        };
+        return Object.assign(told, { endAll });
+      };
+      return { record, seen };
+    }
+    // A writer's merge of a.txt changed, b.txt and c.txt added, recorded by storeRecorder; `written`, when given, is the
+    // write's answer instead of a real write. The list's rows afterwards, each its kind and file.
+    async function recordedMerge(o: { all: boolean; refuse?: string; written?: (log: string) => Written }) {
+      const top = tempDir("tachi-merge-record-");
+      const data = path.join(top, "data");
+      vi.stubEnv("TACHI_DATA_DIR", data);
+      const project = path.join(top, "project");
+      mkdirSync(project);
+      writeFileSync(path.join(project, "a.txt"), ORIGINAL);
+      const folder = path.join(top, "sessions", "s1");
+      const { record, seen } = storeRecorder(new Checkpoints(new LocalWorkspace(project), "off"), folder, o.all, o.refuse);
+      const written = o.written;
+      if (written) vi.mocked(writeMerge).mockImplementationOnce(async () => written(path.join(top, "no-log.jsonl")));
+      const gate = new PermissionGate("project", async () => true, undefined, { root: project });
+      const worker = new FakeProvider(
+        "w",
+        turns(edit("w1", "five", "FIVE"), callTool("w2", "write_file", { path: "b.txt", content: "b\n" }), callTool("w3", "write_file", { path: "c.txt", content: "c\n" }), reply("done")),
+      );
+      const merge: Kit["merge"] = (copy, answer, w) =>
+        mergeCopy(copy, answer, w, { gate, folder: project, data, where: WHERE.project, filesChanged: () => {}, say: () => {}, record });
+      const kit: Kit = { folder: project, data, session: () => "s1", tools: WRITER_TOOLS, instructions: "", merge };
+      const tasks = new Tasks({ bus: new Bus(), max: 8, worker: () => worker, system: "sub", tools: SUBAGENT_TOOLS, ctx: { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate }, kit });
+      const got = await tasks.start("change things", { description: "edit", background: false, writes: true }).done;
+      return { got, seen, rows: listed(folder).map((r) => [r.t, path.basename(r.path)]) };
+    }
+
+    it("ends a merge's records through the recorder's one call when it offers it, the list then holding what the per-file route leaves, for a merge done, undone with a file left alone, and not undone", async () => {
+      const endings: [string, ((log: string) => Written) | undefined, string[][]][] = [
+        ["done", undefined, [["ended", "a.txt"], ["ended", "b.txt"], ["ended", "c.txt"]]],
+        // b.txt the one file the undo had to leave changed: it gets no row.
+        ["undone", (log) => ({ kind: "undone", log, backups: "", error: "the disk is full", changed: ["b.txt"] }), [["never", "a.txt"], ["never", "c.txt"]]],
+        ["notUndone", (log) => ({ kind: "notUndone", log, backups: "", error: "the disk is full", undoError: "the undo failed", changed: [], notPut: [] }), []],
+      ];
+      for (const [kind, written, after] of endings) {
+        const one = await recordedMerge({ all: false, ...(written && { written }) });
+        const all = await recordedMerge({ all: true, ...(written && { written }) });
+        expect([kind, all.got.text]).toEqual([kind, one.got.text]);
+        expect([kind, all.seen]).toEqual([kind, [["all", (one.seen as [string, Ending][]).map(([, how]) => how)]]]);
+        expect([kind, (one.seen as [string, Ending][]).map(([name]) => name)]).toEqual([kind, ["a.txt", "b.txt", "c.txt"]]);
+        expect([kind, all.rows]).toEqual([kind, one.rows]);
+        expect([kind, all.rows.slice(3)]).toEqual([kind, after]);
+      }
+    });
+
+    it("takes back the files before a refused one through the recorder's one call, the list holding the refused file's about row and then its never row", async () => {
+      const r = await recordedMerge({ all: true, refuse: "b.txt" });
+      expect(r.got.text).toBe(`done\n\n${nothingMerged("t1", "writing failed and every change was undone (no record of b.txt could be kept)", true)}`);
+      expect(r.seen).toEqual([["all", ["never"]]]);
+      expect(r.rows).toEqual([
+        ["about", "a.txt"],
+        ["about", "b.txt"],
+        ["never", "b.txt"],
+        ["never", "a.txt"],
+      ]);
+    });
+
+    // Pinned: a merge on the host is recorded and ended row by row, as its session's store does not batch.
+    it("ends a host merge's records file by file through the real session, as today", async () => {
+      const endedMany = vi.spyOn(Checkpoints.prototype, "endedMany");
+      const ended = vi.spyOn(Checkpoints.prototype, "ended");
+      onTestFinished(() => {
+        endedMany.mockRestore();
+        ended.mockRestore();
+      });
+      const lead = new FakeProvider("a", turns(reply("ok")));
+      const worker = new FakeProvider("w", turns(edit("w1", "five", "FIVE"), callTool("w2", "write_file", { path: "b.txt", content: "b\n" }), reply("done")));
+      const w = await merging({ worker, lead });
+      await w.session!.send("first");
+      expect((await w.write().done).text).toBe("done\n\nMerged 2 files from t1: a.txt, b.txt (added).");
+      expect([endedMany.mock.calls.length, ended.mock.calls.length]).toEqual([0, 2]);
+      expect(listed(w.folder).map((r) => r.t)).toEqual(["about", "about", "ended", "ended"]);
     });
 
     it("keeps the writer running or waiting in every W76 state through its merge", async () => {

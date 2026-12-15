@@ -27,7 +27,7 @@ import { InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
 import { limitsText, noSubagent, notRun, stoppedPartWay } from "./budgetText.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
-import { type Announced, type Checkpoints, type Kept, LIST, type Recorded } from "./checkpoints.js";
+import { type Announced, type Checkpoints, type Ending, type Kept, LIST, type Recorded } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
 import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
@@ -278,6 +278,11 @@ export interface Recording {
   change?: Recorded;
   ended(how: { sha256: string | null; exec?: boolean } | "threw" | "never"): void;
 }
+
+// A merge's recordings, in its list's order (Session.recordMergeMany). `endAll`, offered only when the store batches
+// (the fast-merge plan, step 10c): every recording told how it ended at once, `hows[k]` the k-th's, through one open and
+// one close of the store's list, in place of each one's `ended`.
+export type Recordings = Recording[] & { endAll?(hows: Ending[]): void };
 
 // A lead switch's PostModelSwitch hooks (Session.#switched; release 8e plan, step 14): `answered` once they have, and
 // `done` then, their text for the model and when they finished.
@@ -2584,7 +2589,11 @@ export class Session {
   // after how it ended, a merge's "after" holding the executable bit, or no file. None where the lead's writes take
   // no copies. The fast-merge plan, step 8: the whole list at once (Checkpoints.beforeMany), each file then as #change
   // does it, in the list's order; the answers end at a file refused, with nothing recorded for any file after it.
-  recordMergeMany(): ((abs: string[]) => Promise<Recording[]>) | undefined {
+  // Step 10c: when the store batches, the answers also offer to end every record at once (Checkpoints.endedMany), each
+  // failed row recorded through #recorded as it fails, as #recording's `ended` records it. The one close's error of the
+  // list held for a batch, of the records stage or of that ending, is recorded once the same way (Q14 (a)); what
+  // #recorded answers is not acted on, as after a failed ending, so the merge is never refused for it.
+  recordMergeMany(): ((abs: string[]) => Promise<Recordings>) | undefined {
     const store = this.opts.checkpoints;
     const t = this.#transcript;
     const n = this.latestPrompt;
@@ -2592,12 +2601,22 @@ export class Session {
     return async (abs) => {
       const folder = path.dirname(pathsOf(t.file).pictures);
       const told: Recording[] = [];
-      await store.beforeMany(folder, n, abs, (a, k) => {
+      const closed = await store.beforeMany(folder, n, abs, (a, k) => {
         const r = this.#recording(store, t, folder, n, abs[k]!, a);
         told.push(r);
         return r.refused === undefined;
       });
-      return told;
+      if (closed !== null) this.#recorded(store, t, folder, n, closed);
+      if (!store.batches()) return told;
+      const endAll = (hows: Ending[]) => {
+        const ends = hows.flatMap((how, k) => {
+          const change = told[k]?.change;
+          return change ? [{ change, how }] : [];
+        });
+        const failed = store.endedMany(folder, ends, (row) => void this.#recorded(store, t, folder, n, row));
+        if (failed !== null) this.#recorded(store, t, folder, n, failed);
+      };
+      return Object.assign(told, { endAll });
     };
   }
 

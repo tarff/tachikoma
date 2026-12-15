@@ -1,12 +1,16 @@
-import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
-import { Checkpoints, LIST, takeBackOnce } from "../../src/core/checkpoints.js";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { type Announced, Checkpoints, type Ending, LIST, takeBackOnce } from "../../src/core/checkpoints.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { CHECKPOINTS, INCOMPLETE } from "../../src/core/sessions.js";
 import type { Prompt } from "../../src/core/transcript.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
+import type { Workspace } from "../../src/exec/workspace.js";
+import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
+import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { fakeWorkspace, tempDir } from "../helpers.js";
 
 // Release 9 plan, step 11: the store of file copies, over the host's files in the test's own folder.
@@ -18,13 +22,54 @@ const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).diges
 // `short.zero` (the re-check's point A) it writes nothing and says 0; a second call on the same open file after that
 // marks `looped` and throws, so a loop that never ends fails the test instead of holding it (closeSync ends the file).
 const short = vi.hoisted(() => ({ on: false, zero: false, pending: false, looped: false }));
+// The fast-merge plan, step 10c: each open, write and close of a file named list.jsonl noted in `held.seen` in order
+// ("open N", "write N <the bytes asked>", "close N", N the file's number; "open refused", "write refused <the bytes>"),
+// and made to fail when a test says so: `open`, asked with the count of lists opened so far, refuses that open; `write`,
+// asked with the bytes a write is given, refuses it ("fail") or takes only its first 10 bytes and refuses what follows
+// on that file ("part"); `close` closes the file, then refuses the close. A test's own lines go into `seen` too.
+const held = vi.hoisted(() => ({
+  seen: [] as string[],
+  lists: new Set<number>(),
+  parted: new Set<number>(),
+  opened: 0,
+  open: undefined as ((k: number) => boolean) | undefined,
+  write: undefined as ((text: string) => "fail" | "part" | undefined) | undefined,
+  close: undefined as ((fd: number) => boolean) | undefined,
+}));
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>();
+  const refused = (what: string) => Object.assign(new Error(`EIO: i/o error, ${what}`), { code: "EIO" });
+  const openSync = (file: string, ...rest: unknown[]): number => {
+    if (!/[\\/]list\.jsonl$/.test(String(file))) return (fs.openSync as (...a: unknown[]) => number)(file, ...rest);
+    if (held.open?.(held.opened++)) {
+      held.seen.push("open refused");
+      throw refused("open");
+    }
+    const fd = (fs.openSync as (...a: unknown[]) => number)(file, ...rest);
+    held.lists.add(fd);
+    held.seen.push(`open ${fd}`);
+    return fd;
+  };
   const closeSync = (fd: number) => {
     short.pending = false;
+    const list = held.lists.delete(fd);
+    held.parted.delete(fd);
     fs.closeSync(fd);
+    if (!list) return;
+    held.seen.push(`close ${fd}`);
+    if (held.close?.(fd)) throw refused("close");
   };
   const writeSync = (fd: number, data: string | NodeJS.ArrayBufferView, ...rest: unknown[]): number => {
+    if (held.lists.has(fd) && typeof data !== "string") {
+      const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength).subarray(typeof rest[0] === "number" ? rest[0] : 0);
+      const how = held.parted.has(fd) ? "fail" : held.write?.(bytes.toString("utf8"));
+      held.seen.push(how === "fail" ? `write refused ${bytes.toString("utf8")}` : `write ${fd} ${bytes.toString("utf8")}`);
+      if (how === "fail") throw refused("write");
+      if (how === "part") {
+        held.parted.add(fd);
+        return fs.writeSync(fd, bytes, 0, 10);
+      }
+    }
     if (short.zero) {
       if (short.pending) {
         short.looped = true;
@@ -39,7 +84,7 @@ vi.mock("node:fs", async (importOriginal) => {
     const end = typeof data !== "string" && typeof rest[1] === "number" ? from + rest[1] : bytes.length;
     return fs.writeSync(fd, bytes, from, Math.max(1, Math.floor((end - from) / 2)));
   };
-  return { ...fs, writeSync, closeSync };
+  return { ...fs, openSync, writeSync, closeSync };
 });
 
 // A workspace whose copies all fail, as a full disk would make them.
@@ -671,5 +716,395 @@ describe("the store of file copies", () => {
     writeFileSync(at("z.txt"), "z");
     appendFileSync(path.join(folder, CHECKPOINTS, LIST), `${JSON.stringify({ t: "ended", id: z.change.id, place: "A", path: z.change.path, sha256: sha("z"), exec: "yes" })}\n`);
     expect(store.open(folder, { accepted: all("A", 3), incomplete: [] }).list(3)).toEqual([{ path: at("z.txt"), put: "delete", last: "unknown" }]);
+  });
+});
+
+// The fast-merge plan, step 10c: the list written through one open and one close per batch, in the records stage
+// (beforeMany) and as the records are ended (endedMany), row for row what the one-row form writes, with no flush, as
+// today. Through a box with the batched look and take: the host's Node in Docker's place, as
+// tests/core/restoreBox.test.ts's stand-in.
+describe("the list held open for a batch (the fast-merge plan, step 10c)", () => {
+  const run: DockerRun = async (args, o = {}) => {
+    if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
+    if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
+    const rest = args.slice(args.indexOf("_") + 1);
+    return launch(process.execPath, ["-e", ...rest], o);
+  };
+  // A project holding `files`, a store over it through the box, and a second session's folder beside the first.
+  function boxed(files: string[]) {
+    const s = setup();
+    for (const f of files) {
+      mkdirSync(path.dirname(s.at(f)), { recursive: true });
+      writeFileSync(s.at(f), `${f} before`);
+    }
+    const store = new Checkpoints(new BoxWorkspace("box1", run, s.root), "live");
+    const other = path.join(path.dirname(s.folder), "s2");
+    return { ...s, store, given: files.map((f) => s.at(f)), other, otherKept: path.join(other, CHECKPOINTS) };
+  }
+  // The many-files form, each announcement kept, and the close's error it hands back; `each` decides whether it goes
+  // on, yes when not given.
+  async function many(store: Checkpoints, folder: string, given: string[], each?: (a: Announced, k: number) => boolean) {
+    const told: Announced[] = [];
+    const closed = await store.beforeMany(folder, 1, given, (a, k) => (told.push(a), each ? each(a, k) : true));
+    return { told, closed };
+  }
+  // The trace started afresh, with the failures a test asks for, which end with the test.
+  function watch(o: Partial<Pick<typeof held, "open" | "write" | "close">> = {}) {
+    Object.assign(held, { seen: [], opened: 0, open: undefined, write: undefined, close: undefined }, o);
+    onTestFinished(() => void Object.assign(held, { open: undefined, write: undefined, close: undefined }));
+  }
+  const opens = () => held.seen.filter((e) => /^open \d/.test(e)).length;
+  const closes = () => held.seen.filter((e) => e.startsWith("close ")).length;
+  // The list's lines as written (the last one empty when it ends in a line break), and its rows.
+  const lines = (kept: string) => readFileSync(path.join(kept, LIST), "utf8").split("\n");
+  type Row = { t: string; id: string; path: string; sha256?: string | null; exec?: boolean; copy?: { name: string } | string };
+  const rows = (kept: string) =>
+    lines(kept)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Row);
+  // The rows, each id numbered by its first row and each copy's name left out, so two lists can be compared.
+  const plain = (kept: string) => {
+    const ids = new Map<string, number>();
+    const no = (id: string) => {
+      if (!ids.has(id)) ids.set(id, ids.size);
+      return ids.get(id);
+    };
+    return rows(kept).map((r) => ({ ...r, ...(r.id !== undefined && { id: no(r.id) }), ...(typeof r.copy === "object" && { copy: { ...r.copy, name: "" } }) }));
+  };
+  const ended = (sha256: string | null, exec?: boolean): Ending => ({ sha256, ...(exec !== undefined && { exec }) });
+  const read = { accepted: all("live", 1), incomplete: [] };
+  const states = (store: Checkpoints, folder: string) =>
+    store
+      .open(folder, read)
+      .list(1)
+      .map((e) => [e.path, typeof e.put === "object" ? "copy" : e.put, e.last]);
+
+  it("opens the list once in the records stage and once as the records are ended, for a short list and a longer one", async () => {
+    const counts: number[][] = [];
+    for (const k of [2, 5]) {
+      const b = boxed(["a.txt", "b.txt", "c.txt", "d.txt", "sub/e.txt"].slice(0, k));
+      watch();
+      const { told } = await many(b.store, b.folder, b.given);
+      const stage = [opens(), closes()];
+      watch();
+      expect(b.store.endedMany(b.folder, told.map((a) => ({ change: a.change, how: ended(sha("after"), false) })), () => {})).toBeNull();
+      counts.push([...stage, opens(), closes()]);
+      expect(rows(b.kept).map((r) => r.t)).toEqual([...told.map(() => "about"), ...told.map(() => "ended")]);
+    }
+    expect(counts).toEqual([
+      [1, 1, 1, 1],
+      [1, 1, 1, 1],
+    ]);
+  });
+
+  it("writes the rows the one-row form writes, row for row, the ids and copy names aside, in both batches", async () => {
+    const b = boxed(["a.txt", "b.txt", "sub/c.txt"]);
+    const given = [...b.given, b.at("new/d.txt")];
+    watch();
+    const kept = await many(b.store, b.folder, given);
+    // The second session's list by the one-row form: its held list refused, so every row goes by itself.
+    watch({ open: (k) => k === 0 });
+    const one = await many(b.store, b.other, given);
+    expect(held.seen.filter((e) => e.startsWith("open"))).toEqual(["open refused", ...given.map(() => expect.stringMatching(/^open \d/))]);
+    expect(plain(b.kept)).toEqual(plain(b.otherKept));
+    const hows: Ending[] = [ended(sha("a after"), true), "never", "threw", ended(null)];
+    watch();
+    expect(b.store.endedMany(b.folder, kept.told.map((a, k) => ({ change: a.change, how: hows[k]! })), () => {})).toBeNull();
+    // Today's: each record ended by itself.
+    for (const [k, a] of one.told.entries()) {
+      const how = hows[k]!;
+      if (how === "never") b.store.never(b.other, a.change);
+      else if (how !== "threw") b.store.ended(b.other, a.change, how.sha256, how.exec);
+    }
+    expect(plain(b.kept)).toEqual(plain(b.otherKept));
+    expect(rows(b.kept).map((r) => r.t)).toEqual(["about", "about", "about", "about", "ended", "never", "ended"]);
+  });
+
+  it("holds an about row for every file up to a refusal at file k and none after it, keeps no copy for a file after k, and closes the list before it returns", async () => {
+    const b = boxed(["a.txt", "b.txt", "c.txt", "d.txt"]);
+    watch();
+    let asked: number[] = [];
+    const { told } = await many(b.store, b.folder, b.given, (_a, k) => ((asked = [opens(), closes()]), k < 1));
+    expect(asked).toEqual([1, 0]); // the list held while file k is asked about
+    expect([opens(), closes()]).toEqual([1, 1]);
+    expect(told).toHaveLength(2);
+    expect(rows(b.kept).map((r) => [r.t, r.path])).toEqual([
+      ["about", b.given[0]],
+      ["about", b.given[1]],
+    ]);
+    expect(b.copies().sort()).toEqual([told[0]!.change.copy, told[1]!.change.copy].sort());
+  });
+
+  it("answers file k's error when its about row cannot be written, keeping no row and no copy for it, and none for a later file once each says no", async () => {
+    const b = boxed(["a.txt", "b.txt", "c.txt", "d.txt"]);
+    watch({ write: (text) => (text.includes("b.txt") ? "fail" : undefined) });
+    const { told } = await many(b.store, b.folder, b.given, (a) => a.unwritten === undefined);
+    expect(told.map((a) => a.unwritten)).toEqual([undefined, "EIO: i/o error, write"]);
+    expect(rows(b.kept).map((r) => r.path)).toEqual([b.given[0]]);
+    expect(b.copies()).toEqual([told[0]!.change.copy]);
+    expect(closes()).toBe(opens());
+  });
+
+  it("closes the list when each throws at file k, and the error goes on", async () => {
+    const b = boxed(["a.txt", "b.txt", "c.txt"]);
+    watch();
+    const each = (_a: Announced, k: number) => {
+      if (k === 1) throw new Error("each threw");
+      return true;
+    };
+    await expect(many(b.store, b.folder, b.given, each)).rejects.toThrow("each threw");
+    expect(opens()).toBeGreaterThan(0);
+    expect(closes()).toBe(opens());
+    expect(held.lists.size).toBe(0);
+  });
+
+  it("puts the row of a path sent to the one-file route in the middle of the list between its neighbours' rows", async () => {
+    const b = boxed(["a.txt", "b.txt"]);
+    mkdirSync(b.at("elsewhere"));
+    symlinkSync(b.at("elsewhere"), b.at("l.txt"), "junction");
+    const given = [b.given[0]!, b.at("l.txt"), b.given[1]!];
+    watch();
+    const { told } = await many(b.store, b.folder, given);
+    expect(told[1]!.failed).toMatchObject({ kind: "skipped", why: "link" });
+    expect(rows(b.kept).map((r) => r.path)).toEqual(given);
+    // The held list's open and close, and the one-file route's own.
+    expect([opens(), closes()]).toEqual([2, 2]);
+  });
+
+  it("starts its first row on a line of its own after a part row that is not valid, which the reader skips", async () => {
+    const b = boxed(["a.txt", "b.txt"]);
+    mkdirSync(b.kept, { recursive: true });
+    writeFileSync(path.join(b.kept, LIST), '{"t":"about","id":"');
+    watch();
+    await many(b.store, b.folder, b.given);
+    const got = lines(b.kept);
+    expect(got[0]).toBe('{"t":"about","id":"');
+    expect(got.slice(1).map((l) => (l ? (JSON.parse(l) as Row).path : l))).toEqual([...b.given, ""]);
+    expect(b.store.open(b.folder, read).count(1)).toBe(2);
+  });
+
+  it("counts a last row that is whole but lacks its line break, and starts its first row on a line of its own", async () => {
+    const b = boxed(["a.txt"]);
+    const z = JSON.stringify({ t: "about", id: randomUUID(), n: 1, place: "live", path: b.at("z.txt"), abs: b.at("z.txt"), copy: "absent" });
+    mkdirSync(b.kept, { recursive: true });
+    writeFileSync(path.join(b.kept, LIST), z);
+    watch();
+    await many(b.store, b.folder, b.given);
+    expect(lines(b.kept)[0]).toBe(z);
+    expect(rows(b.kept).map((r) => r.path)).toEqual([b.at("z.txt"), b.given[0]]);
+    expect(b.store.open(b.folder, read).count(1)).toBe(2);
+  });
+
+  it("writes every row by the one-row form, each with its own answer, when the list cannot be held open, and leaves nothing open", async () => {
+    const b = boxed(["a.txt", "b.txt", "c.txt"]);
+    watch({ open: (k) => k === 0 });
+    const { told, closed } = await many(b.store, b.folder, b.given);
+    expect([told.map((a) => a.unwritten), closed]).toEqual([[undefined, undefined, undefined], null]);
+    // Each row by its own open, write and close.
+    expect(held.seen.map((e) => e.split(" ")[0])).toEqual(["open", ...b.given.flatMap(() => ["open", "write", "close"])]);
+    expect(rows(b.kept).map((r) => r.path)).toEqual(b.given);
+    // No list can be opened: each row's answer is its own error, and no copy is kept.
+    const c = boxed(["a.txt", "b.txt"]);
+    watch({ open: () => true });
+    const none = await many(c.store, c.folder, c.given);
+    expect(none.told.map((a) => a.unwritten)).toEqual(["EIO: i/o error, open", "EIO: i/o error, open"]);
+    expect(held.seen).toEqual(["open refused", "open refused", "open refused"]);
+    expect(c.copies()).toEqual([]);
+    expect(held.lists.size).toBe(0);
+  });
+
+  it("answers row j's error after a write that took part of it, never writes it again, and writes each later row by the one-row form on a line of its own", async () => {
+    const b = boxed(["a.txt", "b.txt", "c.txt", "d.txt"]);
+    watch({ write: (text) => (text.includes("b.txt") ? "part" : undefined) });
+    const { told } = await many(b.store, b.folder, b.given);
+    expect(told.map((a) => a.unwritten)).toEqual([undefined, "EIO: i/o error, write", undefined, undefined]);
+    // The part stops inside the row's text, so it is not a row; it is in the list once.
+    const got = lines(b.kept);
+    const part = got[1]!;
+    expect(part).toBe(JSON.stringify({ t: "about" }).slice(0, 10));
+    expect(got.filter((l) => l === part)).toHaveLength(1);
+    expect(got.at(-1)).toBe("");
+    expect(got.filter((l) => l && l !== part).map((l) => (JSON.parse(l) as Row).path)).toEqual([b.given[0], b.given[2], b.given[3]]);
+    // The held list closed after the failed row; each later row by its own open, write and close.
+    expect(held.seen.map((e) => e.split(" ")[0])).toEqual(["open", "write", "write", "write", "close", "open", "write", "close", "open", "write", "close"]);
+    expect(b.copies().sort()).toEqual([told[0]!, told[2]!, told[3]!].map((a) => a.change.copy).sort());
+    expect(b.store.open(b.folder, read).count(1)).toBe(3);
+  });
+
+  it("hands back the one close's error apart from the rows' answers in both batches, every row written and counted and no copy dropped for it", async () => {
+    const b = boxed(["a.txt", "b.txt", "c.txt"]);
+    watch({ close: () => true });
+    const { told, closed } = await many(b.store, b.folder, b.given);
+    expect([closed, told.map((a) => a.unwritten)]).toEqual(["EIO: i/o error, close", [undefined, undefined, undefined]]);
+    expect([opens(), closes()]).toEqual([1, 1]);
+    expect(rows(b.kept).map((r) => [r.t, r.path])).toEqual(b.given.map((g) => ["about", g]));
+    expect(b.copies().sort()).toEqual(told.map((a) => a.change.copy).sort());
+    const failed: string[] = [];
+    watch({ close: () => true });
+    const ends = [
+      { change: told[0]!.change, how: ended(sha("a"), false) },
+      { change: told[1]!.change, how: "never" as const },
+      { change: told[2]!.change, how: ended(null) },
+    ];
+    expect([b.store.endedMany(b.folder, ends, (e) => void failed.push(e)), failed]).toEqual(["EIO: i/o error, close", []]);
+    expect([opens(), closes()]).toEqual([1, 1]);
+    expect(rows(b.kept).map((r) => r.t)).toEqual(["about", "about", "about", "ended", "never", "ended"]);
+    // b.txt's copy goes as its never row was written, as never does; the others stay.
+    expect(b.copies().sort()).toEqual([told[0]!.change.copy, told[2]!.change.copy].sort());
+    expect(states(b.store, b.folder)).toEqual([
+      [b.given[0], "copy", { sha256: sha("a"), exec: false }],
+      [b.given[2], "copy", "absent"],
+    ]);
+  });
+
+  it("ends many records: an ended row with its hash and bit, a never row with its copy gone, a copy kept when its never row could not be written, nothing for one that threw", async () => {
+    const b = boxed(["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+    const { told } = await many(b.store, b.folder, b.given);
+    const failed: string[] = [];
+    watch({ write: (text) => (text.includes('"never"') && text.includes("c.txt") ? "fail" : undefined) });
+    const hows: Ending[] = [ended(sha("a1"), true), "never", "never", "threw", ended(null)];
+    expect(b.store.endedMany(b.folder, told.map((a, k) => ({ change: a.change, how: hows[k]! })), (e) => void failed.push(e))).toBeNull();
+    expect(failed).toEqual(["EIO: i/o error, write"]);
+    expect(rows(b.kept).slice(5)).toEqual([
+      { t: "ended", id: told[0]!.change.id, place: "live", path: b.given[0], sha256: sha("a1"), exec: true },
+      { t: "never", id: told[1]!.change.id, place: "live", path: b.given[1] },
+      { t: "ended", id: told[4]!.change.id, place: "live", path: b.given[4], sha256: null },
+    ]);
+    expect(b.copies().sort()).toEqual([told[0]!, told[2]!, told[3]!, told[4]!].map((a) => a.change.copy).sort());
+  });
+
+  it("goes on ending the records after a row that fails, and tells each failure before the next row is tried", async () => {
+    const b = boxed(["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+    const { told } = await many(b.store, b.folder, b.given);
+    watch({ write: (text) => (/[bc]\.txt/.test(text) ? "fail" : undefined) });
+    const tell = (e: string) => void held.seen.push(`told ${e}`);
+    expect(b.store.endedMany(b.folder, told.map((a) => ({ change: a.change, how: ended(sha("x"), false) })), tell)).toBeNull();
+    expect(rows(b.kept).slice(5).map((r) => r.path)).toEqual([b.given[0], b.given[3], b.given[4]]);
+    const file = (e: string) => path.basename((JSON.parse(e.slice(e.indexOf("{"))) as Row).path);
+    const order = held.seen.flatMap((e) =>
+      e.startsWith("told ") ? [e] : e.startsWith("write refused ") ? [`refused ${file(e)}`] : e.startsWith("write ") ? [`write ${file(e)}`] : [],
+    );
+    expect(order).toEqual([
+      "write a.txt",
+      "refused b.txt",
+      "told EIO: i/o error, write",
+      "refused c.txt",
+      "told EIO: i/o error, write",
+      "write d.txt",
+      "write e.txt",
+    ]);
+  });
+
+  it("leaves, cut after row j, the rows and states the one-row form leaves cut at the same row, in both batches", async () => {
+    const cut = (j: number) => {
+      let n = 0;
+      return () => (n++ >= j ? ("fail" as const) : undefined);
+    };
+    // The records stage: the session's folder by the held list, the second by the one-row form.
+    const b = boxed(["a.txt", "b.txt", "c.txt", "d.txt"]);
+    watch({ write: cut(2) });
+    await many(b.store, b.folder, b.given);
+    watch({ write: cut(2), open: (k) => k === 0 });
+    await many(b.store, b.other, b.given);
+    expect(rows(b.kept).map((r) => r.path)).toEqual(b.given.slice(0, 2));
+    expect(plain(b.kept)).toEqual(plain(b.otherKept));
+    expect(states(b.store, b.folder)).toEqual(b.given.slice(0, 2).map((g) => [g, "copy", "unknown"]));
+    expect(states(b.store, b.folder)).toEqual(states(b.store, b.other));
+    // The ending, in two folders whose records are whole.
+    const c = boxed(["a.txt", "b.txt", "c.txt", "d.txt"]);
+    watch();
+    const one = (await many(c.store, c.folder, c.given)).told;
+    const two = (await many(c.store, c.other, c.given)).told;
+    watch({ write: cut(2) });
+    c.store.endedMany(c.folder, one.map((a) => ({ change: a.change, how: ended(sha("after"), false) })), () => {});
+    watch({ write: cut(2) });
+    for (const a of two) c.store.ended(c.other, a.change, sha("after"), false);
+    expect(plain(c.kept)).toEqual(plain(c.otherKept));
+    const after = { sha256: sha("after"), exec: false };
+    expect(states(c.store, c.folder).map((s) => s[2])).toEqual([after, after, "unknown", "unknown"]);
+    expect(states(c.store, c.folder)).toEqual(states(c.store, c.other));
+  });
+
+  // A real second process (checkpoints-child.ts, run with tsx as tests/sandbox/merge-child.ts is) records five files
+  // through a box stand-in and is killed outright inside `each` at the third, the list held open.
+  it("leaves, when its process is killed while it holds the list, each row up to the file it was at whole, no row for a later file, and the later copies named by no row", { timeout: 60_000 }, async () => {
+    const dir = realpathSync.native(tempDir("tachi-ckpt-killed-"));
+    const project = path.join(dir, "project");
+    const session = path.join(dir, "session");
+    mkdirSync(project);
+    const names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+    for (const n of names) writeFileSync(path.join(project, n), `${n} before`);
+    const child = spawn(process.execPath, ["--import", "tsx", path.resolve("tests/core/checkpoints-child.ts"), dir, "2"], { stdio: ["ignore", "pipe", "inherit"] });
+    const gone = new Promise<void>((resolve) => child.on("close", () => resolve()));
+    onTestFinished(() => void child.kill());
+    const said = new Promise<{ kind: string; text?: string }>((resolve) => {
+      let rest = "";
+      child.stdout.setEncoding("utf8").on("data", (d: string) => {
+        rest += d;
+        if (rest.includes("\n")) resolve(JSON.parse(rest.slice(0, rest.indexOf("\n"))));
+      });
+      // A child that ends without a line fails the test at once, with its exit code.
+      child.on("close", (code) => resolve({ kind: "exited", text: `code ${code}` }));
+    });
+    expect(await said).toEqual({ kind: "held" });
+    child.kill("SIGKILL");
+    await gone;
+    const kept = path.join(session, CHECKPOINTS);
+    expect(lines(kept).at(-1)).toBe("");
+    const got = rows(kept);
+    expect(got.map((r) => [r.t, r.path])).toEqual(names.slice(0, 3).map((n) => ["about", path.join(project, n)]));
+    const store = new Checkpoints(new LocalWorkspace(project), "live");
+    expect(states(store, session)).toEqual(names.slice(0, 3).map((n) => [path.join(project, n), "copy", "unknown"]));
+    // The later files' copies, which the one take made, stay in the folder, named by no row.
+    const named = got.map((r) => (r.copy as { name: string }).name);
+    const files = readdirSync(kept).filter((n) => n !== LIST);
+    expect([files.filter((n) => named.includes(n)).length, files.filter((n) => !named.includes(n)).length]).toEqual([3, 2]);
+  });
+
+  // On this PC only: what another process can do to the list while a batch holds it (limit L8).
+  it("lets a second process read the held list whole and add a row of its own between two of the batch's rows", async () => {
+    const b = boxed(["a.txt", "b.txt", "c.txt"]);
+    const list = path.join(b.kept, LIST);
+    const other = JSON.stringify({ t: "restored", place: "live", path: b.at("x.txt"), sha256: null });
+    const script = "const f=require('node:fs');process.stdout.write(f.readFileSync(process.argv[1],'utf8'));f.appendFileSync(process.argv[1],process.argv[2]+'\\n')";
+    let seen = "";
+    let holding = 0;
+    watch();
+    await many(b.store, b.folder, b.given, (_a, k) => {
+      if (k === 1) {
+        holding = held.lists.size;
+        seen = execFileSync(process.execPath, ["-e", script, list, other], { encoding: "utf8" });
+      }
+      return true;
+    });
+    expect(holding).toBe(1);
+    expect(seen.split("\n")).toEqual([...rows(b.kept).slice(0, 2).map((r) => JSON.stringify(r)), ""]);
+    const got = lines(b.kept);
+    expect(got.at(-1)).toBe("");
+    expect(got.slice(0, -1).map((l) => (JSON.parse(l) as Row).path)).toEqual([b.given[0], b.given[1], b.at("x.txt"), b.given[2]]);
+    expect(b.store.open(b.folder, read).count(1)).toBe(3);
+  });
+
+  it("says the store batches over a workspace with both batched jobs and not over one lacking either, and takes the batched route exactly then", async () => {
+    const top = tempDir("tachi-ckpt-");
+    const folder = path.join(top, "sessions", "s1");
+    const { workspace } = fakeWorkspace("/work", { "/work/a.txt": "v0" });
+    const asked: string[] = [];
+    const refuse = (job: string) => async () => {
+      asked.push(job);
+      throw new Error(`${job} made to fail`);
+    };
+    const kinds: [string, Workspace, boolean][] = [
+      ["both", { ...workspace, lookMany: refuse("lookMany"), takeMany: refuse("takeMany") }, true],
+      ["the look alone", { ...workspace, lookMany: refuse("lookMany") }, false],
+      ["the take alone", { ...workspace, takeMany: refuse("takeMany") }, false],
+      ["neither", workspace, false],
+    ];
+    for (const [name, ws, batches] of kinds) {
+      const store = new Checkpoints(ws, "live");
+      asked.length = 0;
+      await store.beforeMany(folder, 1, ["/work/a.txt"], () => true);
+      expect([name, store.batches(), asked]).toEqual([name, batches, batches ? ["lookMany"] : []]);
+    }
   });
 });
