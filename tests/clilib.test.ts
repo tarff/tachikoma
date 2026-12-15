@@ -909,7 +909,8 @@ describe("waitForBackground", () => {
   });
   // The wait for a poll that waits on the writer's copy: the slowest wait measured before the parent was made private
   // (1,045 to 1,130 ms on 2026-12-16), times 3.07, CI's slowdown recorded in vitest.config.ts: 1,130 x 3.07 = 3,470 ms,
-  // as tests/core/writers.test.ts's COPY_WAIT_MS. A wait that passes ends at once, so the longer one costs nothing.
+  // the same rule as tests/core/writers.test.ts's COPY_WAIT_MS. A wait that passes ends at once, so the longer one
+  // costs nothing.
   const COPY_WAIT_MS = 3_470;
   const writerData = () => {
     const data = path.join(mergeTop, `t${++merges}`, "data");
