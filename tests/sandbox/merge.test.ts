@@ -601,6 +601,141 @@ describe.each(["host", "box"] as const)("checking a merge through the %s, with n
   });
 });
 
+// The fast-merge plan, step 3: a check through the box asks the box's batched look once, before its loop, for every
+// ordinary changed path holding no left-out name, and uses a path's answer only where it would have looked at that
+// path on its own.
+describe("checking a merge through the box, in one look", () => {
+  type Asked = { op: string; paths?: string[] };
+  // The box stand-in, told each helper request (its op, and a batched look's paths) before it runs; `answers`, when
+  // given, changes a batched look's answers.
+  const told =
+    (asked: Asked[], answers?: (paths: string[], ok: Record<string, unknown>[]) => Record<string, unknown>[]): DockerRun =>
+    async (args, o = {}) => {
+      if (args[0] !== "exec" || args[1] !== "-i" || args.at(-1) !== LOADER) return boxRun(args, o);
+      const { op, paths } = (JSON.parse(o.input!.toString("utf8")) as { request: Asked }).request;
+      asked.push({ op, ...(paths ? { paths } : {}) });
+      const got = await boxRun(args, o);
+      if (got === "missing" || !answers || op !== "lookMany") return got;
+      return { ...got, out: JSON.stringify({ ok: answers(paths!, (JSON.parse(got.out) as { ok: Record<string, unknown>[] }).ok) }) };
+    };
+  const checkThrough = (w: CopyWorld, ws: BoxWorkspace, signal?: AbortSignal) =>
+    checkMerge({ folder: w.folder, manifest: w.manifest }, { box: ws }, { env: w.env, protectedOf: () => undefined, ...(signal && { signal }) });
+  // An answer for `at` changed into the error a look failed with.
+  const DENIED = "EACCES: permission denied, open";
+  const deniedAt = (at: string) => (paths: string[], ok: Record<string, unknown>[]) =>
+    ok.map((a, i) => (paths[i] === at ? { position: i, kind: "error", error: `${DENIED} '${at}'`, code: "EACCES" } : a));
+
+  it("asks the box once for a small batch and once for a larger one, with no look at a single file", async () => {
+    const small = copyWorld({ "a.txt": "a\n" });
+    small.writer("a.txt", "a, changed\n");
+    const tree = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`f${i}.txt`, `${i}\n`]));
+    const large = copyWorld(tree);
+    for (let i = 0; i < 5; i++) large.writer(`f${i}.txt`, `${i}, changed\n`);
+    for (let i = 5; i < 10; i++) unlinkSync(path.join(large.work, `f${i}.txt`));
+    for (let i = 0; i < 5; i++) large.writer(`new/n${i}.txt`, `n${i}\n`);
+    for (const [w, count] of [[small, 1], [large, 15]] as const) {
+      const asked: Asked[] = [];
+      const plan = await checkThrough(w, new BoxWorkspace("box1", told(asked), w.target));
+      expect(plan.write).toHaveLength(count);
+      expect(asked.map((a) => a.op)).toEqual(["lookMany"]);
+      expect(asked[0]!.paths).toHaveLength(count);
+    }
+  });
+
+  it("leaves a path into .git out of the batched look's request", async () => {
+    const w = copyWorld({ "a.txt": "a\n" });
+    w.writer("a.txt", "a, changed\n");
+    // As "leaves out a path into .git with copy mode's words" above makes one reach the check.
+    w.user(".git/config", "[core]\n");
+    mkdirSync(path.join(w.folder, "base", ".git"));
+    writeFileSync(path.join(w.folder, "base", ".git", "config"), "[core]\n");
+    const st = lstatSync(w.at(".git/config"));
+    w.manifest.entries[".git/config"] = { type: "file", sha256: sha("[core]\n"), exec: !windows && (st.mode & 0o100) !== 0, size: st.size, mtimeMs: st.mtimeMs };
+    const asked: Asked[] = [];
+    const plan = await checkThrough(w, new BoxWorkspace("box1", told(asked), w.target));
+    expect(plan.leftOut).toEqual([{ path: ".git/config", why: LEFT_OUT.own }]);
+    expect(plan.write.map((f) => f.path)).toEqual(["a.txt"]);
+    expect(asked).toEqual([{ op: "lookMany", paths: [w.at("a.txt")] }]);
+  });
+
+  it("fails the check with the error a batched look gave for an ordinary path", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "b.txt": "b\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("b.txt", "b, changed\n");
+    const asked: Asked[] = [];
+    await expect(checkThrough(w, new BoxWorkspace("box1", told(asked, deniedAt(w.at("b.txt"))), w.target))).rejects.toThrow(`${DENIED} '${w.at("b.txt")}'`);
+    expect(asked.map((a) => a.op)).toEqual(["lookMany"]);
+  });
+
+  it("ignores an error answer for a case-only rename's add, and uses the add's own answer when no pair forms", async (t) => {
+    const w = copyWorld({ "Readme.md": "hello\n" });
+    if (!w.manifest.ignoresCase) t.skip("this test's folder does not ignore letter case");
+    renameSync(path.join(w.work, "Readme.md"), path.join(w.work, "README.md"));
+    const asked: Asked[] = [];
+    const plan = await checkThrough(w, new BoxWorkspace("box1", told(asked, deniedAt(w.at("README.md"))), w.target));
+    // The add was asked, and its error answer never read: the plan is the pair's.
+    expect(asked).toEqual([{ op: "lookMany", paths: [w.at("Readme.md"), w.at("README.md")] }]);
+    expect(plan.write).toMatchObject([
+      { path: "Readme.md", how: "deleted", expected: { kind: "file", sha256: sha("hello\n") } },
+      { path: "README.md", how: "added", expected: { kind: "none" }, pair: "Readme.md", source: { sha256: sha("hello\n") } },
+    ]);
+    expect(plan.conflicts).toEqual([]);
+    // The user changes Readme.md, so its delete is a conflict and no pair forms: the add is looked at, its answer used.
+    w.user("Readme.md", "hello, the user's\n");
+    await expect(checkThrough(w, new BoxWorkspace("box1", told([], deniedAt(w.at("README.md"))), w.target))).rejects.toThrow(`${DENIED} '${w.at("README.md")}'`);
+  });
+
+  // The stand-in answers a kill without killing anything (boxRun), so this runner holds the batched look open and ends
+  // it, as a killed docker client ends, only once the kill for that call's own process group is sent.
+  it("stops a check at its batched look: the kill for that call's own group is sent, and nothing is kept in conflicts/", async () => {
+    const w = copyWorld({ "a.txt": "a\n" });
+    w.writer("a.txt", "a, changed\n");
+    const stop = new AbortController();
+    const kills: string[] = [];
+    let group = "";
+    let sent!: () => void;
+    const killed = new Promise<void>((resolve) => (sent = resolve));
+    const run: DockerRun = async (args, o = {}) => {
+      const kill = args[0] === "exec" && args[1] !== "-i" ? /^touch (\/tmp\/tachikoma-[0-9a-f-]+)\.stop;/.exec(args.at(-1)!) : null;
+      if (kill) {
+        kills.push(kill[1]!);
+        if (kill[1] === group) sent();
+        return boxRun(args, o);
+      }
+      if (args.at(-1) !== LOADER || (JSON.parse(o.input!.toString("utf8")) as { request: Asked }).request.op !== "lookMany") return boxRun(args, o);
+      group = /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5]!)![1]!;
+      stop.abort();
+      // A call not given the stop runs as asked.
+      if (!o.signal?.aborted) return boxRun(args, o);
+      await killed;
+      throw new Error("the docker client was killed");
+    };
+    await expect(checkThrough(w, new BoxWorkspace("box1", run, w.target), stop.signal)).rejects.toThrow(/^Cancelled$/);
+    expect(group).not.toBe("");
+    expect(kills).toEqual([group]);
+    expect(existsSync(path.join(w.folder, "conflicts"))).toBe(false);
+  });
+
+  it("gives the same plan and stamp, file by file, through a workspace without the batched look", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "gone.txt": "bye\n", "two.txt": "two\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("new/c.txt", "c\n");
+    w.writer("two.txt", "two, changed\n");
+    unlinkSync(path.join(w.work, "gone.txt"));
+    linkSync(w.at("two.txt"), w.at("other-name.txt"));
+    const batched: Asked[] = [];
+    const single: Asked[] = [];
+    const plain = new BoxWorkspace("box1", told(single), w.target);
+    Object.defineProperty(plain, "lookMany", { value: undefined });
+    const one = await checkThrough(w, new BoxWorkspace("box1", told(batched), w.target));
+    const each = await checkThrough(w, plain);
+    expect(batched.map((a) => a.op)).toEqual(["lookMany"]);
+    expect(single.map((a) => a.op)).toEqual(["look", "look", "look", "look"]);
+    expect(each).toEqual(one);
+    expect(one.conflicts).toEqual([{ path: "two.txt", mark: "otherName" }]);
+  });
+});
+
 // Release 12b plan, step 16: a merge checked and then written (design, section 2, "Writing", "The log" and "Undoing"),
 // into the host folder or through the box stand-in over it. Backups go where A4 says for a session copy, in the test's
 // own data folder, unless a test says otherwise. `step` is the test's hook, given each file's step and path.

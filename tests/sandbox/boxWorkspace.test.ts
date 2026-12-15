@@ -11,7 +11,7 @@ import { outsideCopy } from "../../src/core/writerText.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import { pathsFor } from "../../src/hooks/tools.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
-import { BoxWorkspace, TAKE } from "../../src/sandbox/boxWorkspace.js";
+import { BoxWorkspace, LOADER, TAKE } from "../../src/sandbox/boxWorkspace.js";
 import { changes } from "../../src/sandbox/changes.js";
 import { docker, type DockerRun, dockerState } from "../../src/sandbox/docker.js";
 import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbox/executor.js";
@@ -290,6 +290,59 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     }
     expect(left).toBe("");
     expect(existsSync(to)).toBe(false);
+  });
+
+  // The fast-merge plan, step 3: a merge's check through the box asks the box's batched look once, given the merge's
+  // stop. The look reads a file whose hash cannot end within the test (sparse, so it takes no room), in a folder of the
+  // container's own; the check is stopped while that call's own program is seen running, and that program ends.
+  it("stops a check whose one batched look is still reading a large file: that call's own program in the box ends", async (ctx) => {
+    const { box } = await realBox(ctx, {});
+    const root = `/tmp/check-${randomUUID()}`;
+    expect((await box.exec(`mkdir ${root} && truncate -s 1T ${root}/big.bin`, "/")).code).toBe(0);
+    // A writer's copy made by hand, as merge.test.ts makes one: big.bin as the copy found it (empty), and changed.
+    const folder = tempDir("tachi-boxws-check-");
+    for (const sub of ["base", "work"]) mkdirSync(path.join(folder, sub));
+    writeFileSync(path.join(folder, "base", "big.bin"), "");
+    writeFileSync(path.join(folder, "work", "big.bin"), "changed\n");
+    const empty = createHash("sha256").update("").digest("hex");
+    const manifest: Manifest = { session: "s1", pid: process.pid, root, at: new Date().toISOString(), entries: { "big.bin": { type: "file", sha256: empty, exec: false, size: 0, mtimeMs: 0 } }, leftOut: [] };
+    // The batched look's own group file, named in the call it makes.
+    let group = "";
+    const wrapped: DockerRun = (args, o = {}) => {
+      if (args.at(-1) === LOADER && (JSON.parse(o.input!.toString("utf8")) as { request: { op: string } }).request.op === "lookMany") group = /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5]!)![1]!;
+      return docker(args, o);
+    };
+    const stop = new AbortController();
+    // Should the test fail part way, the check is not left running.
+    onTestFinished(() => stop.abort());
+    const checking = checkMerge({ folder, manifest }, { box: new BoxWorkspace(box.id, wrapped, root) }, { protectedOf: () => undefined, signal: stop.signal });
+    let finished = false;
+    checking.then(
+      () => (finished = true),
+      () => (finished = true),
+    );
+    // That call's program, seen running within the suite's waiting limit: its group file names it, and it is a node.
+    let pid = "";
+    const seen = Date.now() + RETRY_LIMIT_MS;
+    while (!finished && Date.now() <= seen) {
+      if (group) pid = (await box.exec(`cat ${group} 2>/dev/null; true`, "/")).stdout.trim();
+      if (pid) break;
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+    expect(pid).toMatch(/^\d+$/);
+    expect((await box.exec(`tr "\\0" " " < /proc/${pid}/cmdline`, "/")).stdout).toMatch(/^node -e /);
+    expect(finished).toBe(false);
+    stop.abort();
+    await expect(checking).rejects.toThrow(/^Cancelled$/);
+    // Within the suite's waiting limit, before the box is removed, that process and that group file are gone.
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    let left = "";
+    for (;;) {
+      left = (await box.exec(`[ -e /proc/${pid} ] && echo process; [ -e ${group} ] && echo group; true`, "/")).stdout;
+      if (left === "" || Date.now() > limit) break;
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+    expect(left).toBe("");
   });
 
   // Release 12b plan, step 13: the swap given the executable bit to set and the one to expect, for a merge through a
