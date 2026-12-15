@@ -1570,3 +1570,189 @@ The checks from 4.6:
    characters.
 
 Known limits: those in 4.6. One run, so no spread; the window is this PC's, on small files.
+
+### 4.8 The merge log and the record list held open: the plan of both runs, written before they ran
+
+This part says how run D (4.6, 4.7) and the 300-file merge (4.4, 4.5) are timed again, now that
+the merge log is opened once for the batched write (the fast-merge plan's step 10b) and Restore
+code's record list is opened once for each batch of a merge's records (step 10c). It was written
+and committed before either run and is not edited afterwards; the results go in 4.9.
+
+- The questions:
+  - how long does the writer's `writing the merge` label stay up for 2,000 files added in one new
+    folder, through the box, now that the log and the record list are each closed once per batch?
+    4.7 measured 772.4 s.
+  - how long does the merge of 300 files (200 added, 50 changed, 50 deleted) take through the box
+    now? 4.5 measured 93.8 s. And the undo of run B and the merge with no box (run C), which keep
+    one close per row (limit L9) and are expected to take about the same as in 4.5.
+- The same as 4.6 and 4.4, unchanged: the fixtures; the image, the boxes and their labels; the
+  clocks (the stages, run D's window, host time inside the finish and outside any call); the runs
+  (run D: run A's path only; the 300-file script: runs A, B and C and the control); run B's planned
+  failure and its check before the throw; every earlier result check; one run each on this PC, with
+  nothing else heavy beside it; the rule for starting again.
+- The code measured: commit 34bafac5 (steps 10b and 10c built and reviewed; its source is that of
+  55fb8543, as the three commits after it change only tests), with this part committed on top.
+  Before it, step 9's check was run over steps 10b and 10c, each test file on its own, the box's
+  real-Docker tests alone, and the typecheck. All passed, after one writerBox test's wait for a
+  nested writer's start was set from its measured start time (commit 34bafac5).
+- Order: run D first, once; then, once it has ended and cleaned up, the 300-file script, once.
+  Never both at once.
+
+The scripts. Each is a copy of the script 4.6 or 4.4 ran, kept outside the repo and never
+committed; the two originals are not changed and keep the SHA-256s 4.6 and 4.4 give.
+
+- Run D's timed copy: SHA-256
+  `d423dfdcbfcdfe8cfec215b491a52a0ff4595eb40069462161870132e2e54f0b`.
+- The 300-file timed copy: SHA-256
+  `b88d0b07f407cfad228dd4c85ce0e725aa6e3421e2124b9158f99921f8983912`.
+
+Each copy differs from its original only in the stand-in for the session's wrapper round the
+records (4.1 and 4.4 label it so), and the lines that changed are the same in both. Nothing else
+differs: not the fixtures, clocks, boxes, guards or other checks.
+
+- When the store says it batches, as it does through the box, the stand-in's answer offers the one
+  member step 10c gave the session's: `endAll`, which ends every file's record at once through the
+  store's `endedMany`, one open and one close of the list. On the host the store does not batch, it
+  is not offered, and each file's record is ended by itself as before.
+- The same timing mark: when `endAll` is called and no ending has been marked yet, it marks "after
+  the write", under the same name as before and before it calls the store, so the stage's edges are
+  4.6's and 4.4's.
+- Every ending counted: it adds one entry per file to the same list of endings, so the script's
+  own check that every file's record ended, and ended "done", stands as before.
+- Store errors surfaced: each row `endedMany` reports not written, and the close's error it hands
+  back, go on the run's list of problems, which fails the run. After step 10c the store's
+  `beforeMany` can hand back its own close's error; that goes on the list too. The two marks round
+  that call ("records" before it, "write" after it, whatever way it ends) are where they were.
+- The new pass check: the run counts the calls of `endAll` and of a per-file ending, and prints
+  both. Through the box (run D, and run A of the 300-file script) it fails unless there was one
+  `endAll` call and no per-file ending. On the host (run C, the control for this) it fails unless
+  there was no `endAll` call and one per-file ending for each of the 300 files, which shows that
+  the host merge still takes the one-row route.
+
+The whole diff of run D's copy against its original, with no context lines (`diff -U0`). The
+300-file copy's diff has the same changed lines, in the same order; only its hunks' line numbers
+differ: they start at lines 406, 410, 424, 435, 437, 445 and 478 of its original.
+
+```
+--- run D's script (4.6, 2a27bb86...)
++++ run D's timed copy (d423dfdc...)
+@@ -411,0 +412,6 @@
++// Step 10d: when the store batches, the answers also offer endAll, as the session's do
++// (Session.recordMergeMany, the fast-merge plan's step 10c): every record ended at once by the
++// store's endedMany, the "after the write" mark taken at its call. A close's error handed back by
++// beforeMany or by endedMany fails the run, as a row not written does. The run also fails unless
++// the endings took the route expected: through the box one endAll and no per-file "ended"; on the
++// host no endAll and one "ended" per file.
+@@ -415,0 +422,2 @@
++  let bulk = 0; // calls of endAll
++  let perFile = 0; // calls of a per-file "ended"
+@@ -429,0 +438 @@
++        perFile++;
+@@ -440,0 +450 @@
++    let closed;
+@@ -442 +452 @@
+-      await store.beforeMany(at.records, 1, abs, (a, k) => {
++      closed = await store.beforeMany(at.records, 1, abs, (a, k) => {
+@@ -450 +460,20 @@
+-    return told;
++    if (closed !== null) {
++      problems.push(`the record list's close in the records stage failed (${closed})`);
++    }
++    if (!store.batches()) return told;
++    const endAll = (hows) => {
++      bulk++;
++      if (endings.length === 0) mark(`${tag}: after the write`);
++      endings.push(...hows);
++      const ends = hows.flatMap((how, k) => {
++        const change = told[k]?.change;
++        return change ? [{ change, how }] : [];
++      });
++      const failed = store.endedMany(at.records, ends, (row) => {
++        problems.push(`an "ended" row was not written (${row})`);
++      });
++      if (failed !== null) {
++        problems.push(`the record list's close as the records were ended failed (${failed})`);
++      }
++    };
++    return Object.assign(told, { endAll });
+@@ -485,0 +515,6 @@
++  const howEnded = (b, p) =>
++    `${plural(b, "endAll call")} and ${plural(p, 'per-file "ended" call')}`;
++  const want = ws ? [1, 0] : [0, FILES.length];
++  const route = `run ${tag}'s records were ended by ${howEnded(bulk, perFile)}`;
++  if (bulk === want[0] && perFile === want[1]) log(`${route}, as expected: true`);
++  else fail(`${route}, where ${howEnded(...want)} were expected`);
+```
+
+The practice runs, before this part was committed. Run D's timed copy fixes 2,000 added files in
+its own text and takes no third argument, so a throwaway practice copy was made from it with only
+that figure set to 5 (`const ADDED = 2000;` became `const ADDED = 5;`, the one line of difference).
+It ran once through one box and passed every check, the new one among them ("run A's records were
+ended by 1 endAll call and 0 per-file "ended" calls, as expected: true"). The timed copies were
+then changed once more, only to wrap their new lines to fit this file, so a second practice copy
+was made the same way from the changed copy; it too ran once and passed every check, the new one
+among them. Both practice copies, and everything they made, were deleted; no figure is kept. The
+timed copies' SHA-256s above were taken after the second practice passed, and neither is edited
+again. The 300-file copy had no practice run of its own (the plan names one for run D's copy only);
+its changed lines are the same as run D's copy's.
+
+A note on Windows PowerShell, for 4.9. On 2026-12-16 Windows PowerShell started more slowly on
+this PC than on 2026-12-15, when 4.5 and 4.7 were measured: about 490 ms a run, measured, against
+about 320 ms, worked out from the writers tests' times on 2026-12-15. The likely cause, an
+antivirus update overnight, is not proven. To see whether that could touch the figures here, one
+more throwaway copy, the same as the first practice copy, was run once with a logger of every
+program the script's process starts, and deleted after; no timing from it is kept. It started
+Docker's client 29 times, and Windows PowerShell twice and `icacls` once, the three all from the
+writer's copy (making the writer's folder private), before the merge's first stage. The merge
+itself started only Docker's client. So no stage of run D, and not its window, contains a
+PowerShell start; the run's whole length does. In the 300-file script, run B's undo, the control
+and run C were traced in the code only: none of them calls the code that starts PowerShell
+(`privateDir`), and that script's three writer's copies all come before their merges' first
+stages.
+
+What 4.9 will report, with no folder paths, times first and in plain words first: how long the
+label stayed up then (4.7) and now, how long the 300-file merge took then (4.5) and now, and which
+part now takes the time. Then:
+
+- Run D, each figure against 4.7: the window; the records stage, the write and the stage after the
+  write, each with box time and host time apart; host time per file then and now; box calls by
+  kind (expected the same as 4.7: the two changes add or remove no call into the box; any
+  difference explained); the two counts of the new check.
+- The 300-file merge, each figure against 4.5: the whole merge; each stage, box time and host time
+  apart; the undo of run B (expected about the same: it keeps one close per row, limit L9; any
+  difference explained); the merge with no box, run C (expected about the same: it keeps the
+  one-row route, which its counts show); the counts of the new check for runs A and C.
+- The date, commit and versions; peak memory and the largest request and reply; every check below.
+
+The checks, each stated on its own in 4.9:
+
+1. each timed copy's SHA-256 is the one above, checked just before and just after its run; each
+   ended with exit code 0 and its last line "ALL CHECKS IN THE SCRIPT PASSED", its new check among
+   them;
+2. the two original scripts still have the SHA-256s 4.6 and 4.4 give; the practice copies are gone;
+3. the result lines of 4.7 and 4.5: run D printed its window and the box's folder held exactly the
+   merged tree; for the 300-file script, run A's merged tree, run B's check before the throw, run
+   B's log ending "undone" and the base tree after it, and run C equal to run A's result and to the
+   merged tree;
+4. the merges asked no question, kept every record and ended done;
+5. the Docker query for containers with each run's label succeeded and listed none, in the
+   script's output and once more by hand; `docker ps -a --filter label=tachikoma.test` is also
+   shown;
+6. each run's own folder does not exist;
+7. `git status --short` in the repo shows only this file and the user's own untracked files; 4.8
+   was committed before the first timed run and is unchanged; 4.1 to 4.7 are unchanged; 4.9 holds
+   every figure listed above; this file is CRLF and ASCII with no line over 100 characters.
+
+Known limits: those in 4.1, 4.4 and 4.6, and these:
+
+- One run each, so there is no spread, and each comparison with 4.5 and 4.7 is one run against
+  one run, made a day apart.
+- One PC (limit L7): closing a changed file here costs time in proportion to its size, which is
+  what steps 10b and 10c save. What they save on another machine is not measured.
+- The records and the gate are a stand-in for the session's wrapper, as 4.1 labels them; the
+  stand-in now ends the records as the session does when its store batches.
+
+There is no target. As an estimate from a scratch timing on this PC, outside any merge, and not a
+target: the profile made after 4.7 (its section 9) wrote 6,000 merge-log rows in 172.5 s with an
+open and a close for each row, and in 13.0 s with one open and one close for all of them. The user
+reads 4.9 and decides whether the new time is good enough.
