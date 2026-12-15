@@ -898,9 +898,20 @@ describe("waitForBackground", () => {
   });
 
   // Release 12b plan, step 21: -p's end and a writer's merge. The writer is started here in the background, as -p's
-  // wait meets one; a data folder of the test's own, which TACHI_DATA_DIR names.
+  // wait meets one; a data folder of the test's own, which TACHI_DATA_DIR names. Its parent is made private once, as a
+  // real user's data folder is after its first use (src/auth/private.ts), so on Windows the writer's copy reads its
+  // folder's permissions with one PowerShell run and needs no repair.
+  let mergeTop: string;
+  let merges = 0;
+  beforeAll(() => {
+    mergeTop = fileTempDir("tachi-p-merge-");
+    privateDir(mergeTop);
+  });
+  // The wait for a poll that waits on the writer's copy: the slowest of 12 measured waits on 2026-12-16 with the parent
+  // private (544 to 612 ms), times 3.07, CI's slowdown recorded in vitest.config.ts: 612 x 3.07 = 1,879 ms.
+  const COPY_WAIT_MS = 1_879;
   const writerData = () => {
-    const data = path.join(tempDir("tachi-p-merge-"), "data");
+    const data = path.join(mergeTop, `t${++merges}`, "data");
     vi.stubEnv("TACHI_DATA_DIR", data);
     onTestFinished(() => void vi.unstubAllEnvs());
     return data;
@@ -928,7 +939,7 @@ describe("waitForBackground", () => {
     const stop = new AbortController();
     const first = await s.first(stop.signal);
     const t = s.tasks.start("change things", { description: "edit", background: true, writes: true });
-    await vi.waitFor(() => expect(writing).toBe(true));
+    await vi.waitFor(() => expect(writing).toBe(true), { timeout: COPY_WAIT_MS });
     let resolved = false;
     const waited = s.wait(first, stop.signal).then((e) => ((resolved = true), e));
     await new Promise((r) => setTimeout(r, 50));
@@ -963,7 +974,7 @@ describe("waitForBackground", () => {
     const stop = new AbortController();
     const first = await s.first(stop.signal);
     const t = s.tasks.start("change things", { description: "edit", background: true, writes: true });
-    await vi.waitFor(() => expect(judged).toBe(1));
+    await vi.waitFor(() => expect(judged).toBe(1), { timeout: COPY_WAIT_MS });
     budget.settle({ units: 100 });
     expect(budget.signal.aborted).toBe(true);
     expect(await s.wait(first, stop.signal, undefined, () => stopping)).toBeUndefined();
