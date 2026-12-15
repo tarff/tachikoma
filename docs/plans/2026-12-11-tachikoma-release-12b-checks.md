@@ -1231,7 +1231,7 @@ box, where it made 2,601. The two checks went from 81.7 s to 12.5 s, the records
 8.8 s and the write from 241.1 s to 69.6 s. The largest part left is the bytes of the new and
 changed files, still one call per file (step 6 not built): 33.6 s, about a third of the merge.
 The undo of the failed merge, which is not batched, took 196.6 s against 209.2 s, with the same
-1,398 calls.
+1,398 calls; that difference may be run-to-run variation, and one run of each cannot tell.
 
 - Run on 2026-12-15 (03:50:33 to 03:57:46 UTC, 7 minutes 13 seconds in all; 4.2's run took 15
   minutes 21 seconds), once, as 4.4 says, at commit 686d7ea7 (it adds only 4.4; the code is that
@@ -1336,11 +1336,12 @@ the undo and 0.0 s elsewhere.
   changed file's call; now the batched write leaves the last file's temporary file to the undo,
   and the first call is the finish's stop, which names no file. So "changed" reads 296 calls, not
   297, and the last file's undo is 2 calls (a look and the removal of its temporary file). It took
-  12.6 s less (6%): 0.137 s of box time a call against 0.146 s. Every kind of one-file call was a
-  little faster in this run than in 4.2 (a look at a file 0.138 s against 0.147 s, `swapEnd`
-  0.146 s against 0.158 s, `raw in` 0.133 s against 0.138 s), so the difference is the calls
-  themselves running faster on this run, not less work. One run each cannot say whether that is
-  more than run-to-run variation.
+  12.6 s less (6%): 0.137 s of box time a call against 0.146 s. That may be run-to-run variation:
+  in this same run, one batched look at the same 300 paths varied about 2.4 times from one place
+  to another (below). One run of each cannot tell, and the difference is not shown to be less work
+  or faster calls. For the record only, every kind of one-file call had a slightly lower mean in
+  this run than in 4.2 (a look at a file 0.138 s against 0.147 s, `swapEnd` 0.146 s against
+  0.158 s, `raw in` 0.133 s against 0.138 s).
 
 What is still not batched, and what it cost in this run:
 
@@ -1351,12 +1352,13 @@ What is still not batched, and what it cost in this run:
   the whole merge through the box.
 - A text file changed on both sides (2 calls each): none in this fixture, so not measured.
 
-One thing this run does not explain: one batched look at the 300 paths took from under 2.2 s to
-8.1 s depending on where it ran (the write's own look and the one-path look at the new folder,
-2.2 s together in run A and 4.4 s in run B; the control 3.4 s; run B's check 4.6 s; run A's
-checks 6.1 s and 5.9 s; the records' look 4.2 s; the proof look, when more of the paths were
-files, 8.1 s; in 4.2 the control was 2.3 s and the proof look 5.3 s). The script does not record
-why, and one run of each cannot show it.
+One thing this run does not explain: a single batched look at the 300 paths took from 3.4 s to
+8.1 s depending on where it ran, about 2.4 times apart: the control 3.4 s, the records' look
+4.2 s, run B's check 4.6 s, run A's checks 5.9 s and 6.1 s, and the proof look 8.1 s. In 4.2 the
+control was 2.3 s and the proof look 5.3 s. Apart from these, because it is two calls added
+together: the write's own look with the one-path look at the new folder took 2.2 s for the pair
+in run A and 4.4 s in run B. The script does not record why the looks differ, and one run of each
+cannot show it.
 
 The checks from 4.4:
 
@@ -1384,3 +1386,6 @@ The checks from 4.4:
 
 Known limits: those in 4.1 and 4.4. One run each, so there is no spread, and each comparison with
 4.2 is one run against one run.
+
+The checklist's own case, 2,000 added files in one new folder (run D), is measured next: its plan
+is 4.6 and its result 4.7.
