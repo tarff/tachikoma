@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
+import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { PermissionGate } from "../../src/core/permissions.js";
 import { restoreCode } from "../../src/core/restore.js";
@@ -25,6 +25,23 @@ import { writerCopy } from "../../src/sandbox/writerCopy.js";
 import { readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { Bus, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, TREE } from "../helpers.js";
 import { cleanUp } from "./cleanUp.js";
+
+// The fast-merge plan, step 10b: each handle node:fs/promises opens while `kept.list` is a list, with its path, so a
+// test that stands in for a crash can close what the cut-off write still holds, as the system closes what an ended
+// process held. Every call is the real one.
+const kept = vi.hoisted(() => ({ list: undefined as { file: unknown; h: { fd: number; close(): Promise<void> } }[] | undefined }));
+vi.mock("node:fs/promises", async (original) => {
+  const mod = await original<Record<string, unknown>>();
+  const open = mod.open as (...a: unknown[]) => Promise<{ fd: number; close(): Promise<void> }>;
+  return {
+    ...mod,
+    open: async (...a: unknown[]) => {
+      const h = await open(...a);
+      kept.list?.push({ file: a[0], h });
+      return h;
+    },
+  };
+});
 
 const TEST_LABEL = { "tachikoma.test": "1" }; // the plan's rule for every container a test starts
 
@@ -595,7 +612,7 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
       const manifest: Manifest = { session: "s1", pid: process.pid, root: folder, at: new Date().toISOString(), entries: {}, leftOut: [], ignoresCase: false };
       const plan: MergePlan = { write: [{ path: name, how: expected.kind === "none" ? "added" : "changed", expected, source: { file: from, sha256, exec: true } }], leftOut: [], conflicts: [], stamp: "" };
       const backups = { root: tempDir("tachi-boxws-data-"), rel: "copies/s1/backups/t2" };
-      await crashAfterMove(writeMerge({ folder: writer, manifest }, { box: ws }, folder, plan, { backups, step: (at, rel) => (at === "moved" && rel === name ? cut() : undefined) }));
+      await crashAfterMove(writeMerge({ folder: writer, manifest }, { box: ws }, folder, plan, { backups, step: (at, rel) => (at === "moved" && rel === name ? cut() : undefined) }), path.join(writer, "merge-1.jsonl"));
       const log = await readLog(path.join(writer, "merge-1.jsonl"));
       expect(log.files).toEqual([{ path: name, before: expected, stage: "staged", staged: expect.any(String), after: { kind: "file", sha256, exec: true } }]);
       expect((Number.parseInt(await modeOf(name), 8) & 0o100) !== 0).toBe(true);
@@ -634,7 +651,7 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
         ["z.txt", "changed"],
       ]);
       const backups = backupsPlace({ kind: "session", data }, "s1", "t2");
-      await crashAfterMove(writeMerge(got, { box: ws }, folder, plan, { backups, step: (at, rel) => (at === "moved" && rel === name ? cut() : undefined) }));
+      await crashAfterMove(writeMerge(got, { box: ws }, folder, plan, { backups, step: (at, rel) => (at === "moved" && rel === name ? cut() : undefined) }), path.join(got.folder, "merge-1.jsonl"));
       expect(fromLook(await ws.look(`/work/${name}`))).toMatchObject({ kind: "file", ...(bit && { exec: true }) });
       expect([await ws.readText("/work/a.txt"), await ws.readText(`/work/${name}`), await ws.readText("/work/z.txt")]).toEqual([
         "a, changed\n",
@@ -661,13 +678,20 @@ const cut = () => {
   reached?.();
   return new Promise<void>(() => {});
 };
-// Waits until the merge reaches its cut; a merge that ends first fails the test with what it gave back.
-async function crashAfterMove(merging: Promise<unknown>): Promise<void> {
+// Waits until the merge reaches its cut; a merge that ends first fails the test with what it gave back. Then its log,
+// `log`, which the cut-off write holds open (the fast-merge plan, step 10b), is closed, as the system closes it when the
+// process ends; left to the garbage collector, Node warns that it closed it.
+async function crashAfterMove(merging: Promise<unknown>, log: string): Promise<void> {
+  kept.list = [];
   const there = new Promise<void>((resolve) => (reached = resolve));
   const ended = merging.then((got) => {
     throw new Error(`the merge ended before its cut: ${JSON.stringify(got)}`);
   });
   await Promise.race([there, ended]);
+  const held = kept.list.filter(({ file, h }) => file === log && h.fd !== -1);
+  kept.list = undefined;
+  expect(held.length).toBe(1);
+  for (const { h } of held) await h.close();
 }
 
 // Whether the mounted folder holds the executable bit both ways: set in the box and read on the host, and set on the

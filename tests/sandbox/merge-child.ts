@@ -25,7 +25,7 @@ const data = path.join(folder, "data");
 const session = path.join(folder, "session");
 const pids = path.join(folder, "flags", "pids");
 const held = path.join(folder, "flags", "held");
-const say = (line: Record<string, unknown>) => process.stdout.write(`${JSON.stringify(line)}\n`);
+const say = (line: Record<string, unknown>, then?: () => void) => process.stdout.write(`${JSON.stringify(line)}\n`, then);
 
 const ok = { code: 0, out: "", err: "" };
 const run: DockerRun = async (args, o = {}) => {
@@ -88,5 +88,5 @@ const got = await mergeCopy(copy, "done", { id: "t2", description: "changes thre
   box: new BoxWorkspace("box1", run, project),
 });
 clearInterval(watching);
-say({ kind: "ended", text: typeof got.text === "function" ? got.text(got.keep) : got.text });
-process.exit(1);
+// Exits once the line is written: a pipe on Windows may not be written whole before process.exit.
+say({ kind: "ended", text: typeof got.text === "function" ? got.text(got.keep) : got.text }, () => process.exit(1));

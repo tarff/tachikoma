@@ -27,7 +27,7 @@ import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 // Every path this process hands node:fs while `spy.state.on`, in order, for the test that the host reads nothing in the
 // folder before Docker is asked (as tests/sandbox/merge.test.ts watches its check). Each call is the real one.
 const spy = vi.hoisted(() => {
-  const state = { on: false, paths: [] as string[] };
+  const state = { on: false, paths: [] as string[], kept: undefined as { file: unknown; h: { fd: number; close(): Promise<void> } }[] | undefined };
   const wrap = (fn: (...a: unknown[]) => unknown) => {
     const watched = function (this: unknown, ...args: unknown[]) {
       if (state.on) for (const a of args.slice(0, 2)) if (typeof a === "string") state.paths.push(a);
@@ -42,10 +42,24 @@ const spy = vi.hoisted(() => {
     for (const [name, fn] of Object.entries(mod)) if (typeof fn === "function" && /^[a-z]/.test(name)) out[name] = wrap(fn as (...a: unknown[]) => unknown);
     return out;
   };
-  return { state, watch };
+  // The fast-merge plan, step 10b: each handle node:fs/promises opens while `state.kept` is a list, with its path, so a
+  // test that stands in for a crash can close what the cut-off write still holds, as the system closes what an ended
+  // process held.
+  const keep = (mod: Record<string, unknown>) => {
+    const open = mod.open as (...a: unknown[]) => Promise<{ fd: number; close(): Promise<void> }>;
+    return {
+      ...mod,
+      open: async (...a: unknown[]) => {
+        const h = await open(...a);
+        state.kept?.push({ file: a[0], h });
+        return h;
+      },
+    };
+  };
+  return { state, watch, keep };
 });
 vi.mock("node:fs", async (original) => spy.watch(await original()));
-vi.mock("node:fs/promises", async (original) => spy.watch(await original()));
+vi.mock("node:fs/promises", async (original) => spy.watch(spy.keep(await original())));
 
 const windows = process.platform === "win32";
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -843,12 +857,19 @@ async function boxCrash(w: CopyWorld, box: ReturnType<typeof cutBox>): Promise<v
   const plain = cutBox({});
   const plan = await checkMerge(w.copy, { box: new BoxWorkspace("box1", plain.run, w.target) }, { protectedOf: () => undefined });
   const backups = backupsPlace({ kind: "session", data: w.data }, "s1", "t2");
+  spy.state.kept = [];
   const ended = writeMerge(w.copy, { box: new BoxWorkspace("box1", box.run, w.target) }, w.target, plan, { backups }).then((got) => {
     throw new Error(`the merge ended before its cut: ${JSON.stringify(got)}`);
   });
   await Promise.race([box.reached, ended]);
   // The box gone, as after a crash: no program of it runs on.
   box.stop();
+  // And the log the cut-off write held open (the fast-merge plan, step 10b) closed, as the system closes it when the
+  // process ends; left to the garbage collector, Node warns that it closed it.
+  const held = spy.state.kept.filter(({ file, h }) => file === w.log && h.fd !== -1);
+  spy.state.kept = undefined;
+  expect(held.length).toBe(1);
+  for (const { h } of held) await h.close();
 }
 
 describe("recovering a merge through a box written batched and cut at the runner (the fast-merge plan, step 5)", () => {
