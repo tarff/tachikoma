@@ -88,6 +88,9 @@ describe("launch, the reader's route", () => {
   // A program that says its process id, writes one piece, and then stays until it is ended.
   const ENDLESS = 'process.stderr.write("pid "+process.pid+"\\n");process.stdout.write(Buffer.alloc(65536,1));setInterval(()=>{},1000)';
   const whole = Buffer.concat(Array.from({ length: TOTAL / SIZE }, (_, i) => Buffer.alloc(SIZE, i % 256)));
+  // The output compared by its digest: vitest's toEqual walks 4 MB one byte at a time, about 6 s on the user's PC and
+  // 13.5 s on CI's Windows machine (run 49657152686), where it took the second test past its limit.
+  const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
   // What the program says on stderr, as it says it. A program still there when the test ends is ended then.
   function told() {
     const said = { pid: 0, out: 0 };
@@ -129,7 +132,7 @@ describe("launch, the reader's route", () => {
     const ran = await launch(process.execPath, ["-e", WRITER], { data, read: async (p) => (got.push(Buffer.from(p)), "more") });
     expect(ran).toEqual({ code: 0, out: "", err: expect.any(String) });
     expect(said.out).toBe(TOTAL);
-    expect(Buffer.concat(got)).toEqual(whole);
+    expect(digest(Buffer.concat(got))).toBe(digest(whole));
   });
 
   it("holds the program back while the reader is behind, and lets it go on once the reader catches up", async () => {
@@ -163,7 +166,7 @@ describe("launch, the reader's route", () => {
     release();
     expect(await running).toEqual({ code: 0, out: "", err: expect.any(String) });
     expect(said.out).toBe(TOTAL);
-    expect(Buffer.concat(got)).toEqual(whole);
+    expect(digest(Buffer.concat(got))).toBe(digest(whole));
   });
 
   it("ends the program when the reader's own file fails, and rejects with the host-file kind of error", async () => {
