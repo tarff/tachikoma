@@ -767,3 +767,135 @@ The checks from 3.6.1:
   every check passed, and one difference in the before-and-after list, listed there.
 
 Both decisions are recorded, so step 26 may start.
+
+## 4. Merge time through a box
+
+How long a merge of a writer's changes takes through a running box, stage by stage, before
+anything in it is batched, and again afterwards. This is part of the fast-merge plan, approved by
+the user on 2026-12-15: its step 1 writes this plan of the run, step 2 runs it (4.2) and records
+the user's decisions (4.3), and step 10 measures the merge again once the chosen stages are batched.
+
+### 4.1 The plan of the run, written before it ran
+
+This part says how the merge is timed. It was written and committed before anything was timed
+and is not edited afterwards; the result goes in 4.2 and the user's decisions in 4.3.
+
+- The question: how long does a merge of a writer's copy take through a running box today, which
+  stages take the time, how many calls into the box each stage makes, and how long the undo of a
+  merge that fails part way takes, against the same merge with no box?
+- The fixture (the user's answer to Q2): a folder holding 100 small text files in one existing
+  folder; a writer's copy of it, taken through the box with the real `writerCopy`; then, in that
+  copy, 200 files added in one new folder, 50 of the existing files changed and the other 50
+  deleted. Every file is a few bytes of text. The shape is copy mode's only (Q3): the box runs
+  over a session copy's `work` folder inside a data folder, which also holds the writer's copy,
+  the backups and the merge lock. The script points Tachikoma's data folder setting at a folder
+  of its own, so nothing falls back on the user's data folder.
+- The boxes: containers from `tachikoma-sandbox:5879e9863c31` (built here, never pulled), each
+  started by Tachikoma's own box start (`DockerExecutor.start`) with the network off and the
+  sandbox's usual limits, labelled `tachikoma.test` and with a label holding the run's own name.
+  Run A and run B each have a box of their own, over a copy of the same files; each box is
+  removed, and its removal confirmed by the label, when its run ends.
+- Run A, one whole merge by the production path: the real `mergeCopy`, which takes the merge
+  lock, checks again under it, records the files for Restore code, writes, and tells the records
+  how it ended. It is given a real permission gate in "project" mode, which asks nothing for
+  ordinary files (a question would be refused and fail the run), and a recorder backed by a real
+  `Checkpoints` store over the box's workspace. Labelled as it is: the session's own wrapper round
+  that store (the gap record and the "copy not kept" line) is replaced by a thin stand-in in the
+  script, as a whole session cannot be built there; a copy or a row it could not keep fails the
+  run.
+- The control, read-only, on run B's box before run B starts: one batched look (`lookMany`) at
+  the 300 changed paths. It shows what the box's own work costs for 300 looks when no program is
+  started per file. It says nothing about backups, bytes, records or the undo.
+- Run B, a merge that fails at its last file and is undone, on its own copy of the same fixture,
+  by `checkMerge` and `writeMerge` called directly. Labelled so: `mergeCopy` has no hook for the
+  failure, so run B has one check, no lock and no records. The failure is thrown from
+  `writeMerge`'s test hook at the last planned file's "read" point, which today comes after every
+  earlier file has been moved and before the last one is. Before it throws, the hook looks at
+  every planned file through the box, and the run is invalid unless every file but the last holds
+  its merged state and the last does not. Time up to the throw is the write; time after it is the
+  undo, the failing file's own clean-up call among it. The undo is not changed by the fast-merge
+  plan and starts from the same state before and after it (every file but the last moved, the
+  last not), so its figure is expected to stay about the same at step 10. The write before the
+  throw does its work in another order after the plan (every file named, written and checked
+  before the first move), which is part of what is compared.
+- Run C: the same merge as run A, by `mergeCopy` with the same kind of gate and recorder, into a
+  host folder holding the same files, with no box, for comparison.
+- One run of the script, on this PC, with nothing else heavy beside it. A run that stops before
+  run A's first check measured nothing and may be started again once the cause is fixed; 4.2 says
+  that it happened and why. After that there is no second run without asking the user, and a
+  second run is recorded as one.
+- The script: kept outside the repo and never committed. Its SHA-256 is
+  `e7cfc0f6736fde5de45e198642c421af389cb21aa05e708ad77cbd79611e752d`, so the result is tied to
+  the exact script that ran. Run as `node --import <repo>/node_modules/tsx/dist/esm/index.mjs
+  merge-time.mjs <repo> <scratch folder>`. Before it makes anything it checks, in this order,
+  that its scratch folder, with every link resolved, is not inside the repo and does not hold it,
+  that Docker answers and is ready, and that the image is built here. It makes one folder of its
+  own by a create that fails if anything is already at that name, makes everything else inside
+  it, and removes only that folder and the containers with its label. Its clean-up runs whatever
+  happened before it, and its last label query must itself succeed.
+
+How time is attributed:
+
+- Every call into the box is recorded with its kind (the request's operation, with the answer's
+  kind for a look or a copy out, so a look that found nothing there is told apart; or the raw
+  byte program's direction), its time, and the stage it started in. A call for one file is also
+  recorded with that file's kind of change (added, changed, deleted), read from the path it
+  names. A call for many files is recorded as "mixed": no time per kind of change is worked out
+  for it.
+- The stages of runs A and C are told apart by `mergeCopy`'s own stage calls and by the record
+  calls: the first check (with the host's listing of the changes and the decision, which asks
+  nothing); waiting for the lock; the check under the lock; the records, from the first record
+  call to the end of the last; the write, from there to the first time the records are told how
+  it ended; and what follows. Run B's stages: the check, the write up to the throw, and the undo.
+- Host work is measured, not subtracted blind. Run B's proof look has a stage of its own, marked
+  as the script's; its time is taken out of the write and the undo, and out of any call open
+  around it (none today). The script's own bookkeeping around each call is clocked too. Today no
+  call stays open while the host works, so a stage's host time is its time less its calls' time
+  and less that bookkeeping, and this version of the script reports it so.
+
+What 4.2 will report, with no folder paths:
+
+- the date and commit; Docker's and Node's versions;
+- in plain words first: how long the merge took through the box and with no box, calls per file,
+  seconds per call, which stage took the most, and how long the undo of the failed merge took;
+- per stage of each run: seconds; calls by kind, with the mean seconds a call of each kind;
+  one-file calls per file by kind of change; box time and host time; the host process's peak
+  memory, labelled as that only; the size in bytes of the largest request and the largest reply;
+- the control's seconds;
+- for each stage, its calls times the mean time of the cheapest kind of call measured (a look at a
+  path that is not there), labelled an ESTIMATE of what starting the calls costs. It is neither
+  the least nor the most the stage can save: the cheapest call still does some file work, and a
+  batched call does file work of its own. For looks the control gives a direct figure as well.
+  For backups, bytes and records, nothing but step 10's run measures the batched stage;
+- every check below.
+
+The checks, each stated on its own in 4.2:
+
+1. the script ended with exit code 0;
+2. its output says that after run A the box's folder held exactly the merged tree, read through
+   the box while it ran; that run B's check before the throw passed; that after run B the box's
+   folder held exactly the base tree and the log ended "undone"; and that after run C the host
+   folder equals run A's result;
+3. runs A and C asked no question, kept every record, and ended done;
+4. the Docker query for containers with the run's label succeeded and listed none, in the
+   script's output and once more by hand; `docker ps -a --filter label=tachikoma.test` is also
+   shown, for anything left by something else;
+5. the run's own folder does not exist;
+6. `git status --short` in the repo shows only this file and the user's own untracked files;
+7. 4.1 was committed before the run and is unchanged; 4.2 holds every figure listed above; this
+   file is CRLF and ASCII with no line over 100 characters.
+
+Known limits:
+
+- One run of each, so there is no spread; one PC.
+- Small files; all the added files in one new folder; one existing folder; copy mode's shape only
+  (Q3).
+- Run A's and run C's records go through a stand-in for the session's wrapper; run B has no lock,
+  no second check and no records.
+- After the plan, batched calls give no time per kind of change ("mixed").
+- The peak memory is the host's Node process's own, not that of Docker's client programs or the
+  box.
+
+There is no target (Q4). Nothing in the code or in the earlier measurements supports a time that
+counts as fast enough, so the user sees the figures in 4.2 and decides which stages to batch; the
+answers are recorded in 4.3 before step 3 starts.
