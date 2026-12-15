@@ -1794,6 +1794,25 @@ In plain words:
 - Containers: run D's started in 0.5 s; the 300-file script's run A and run B boxes in 0.4 s each.
   Their removals, confirmed by the label query, took 0.3 s, 0.3 s and 0.5 s. None of this is in
   any stage's time.
+- The time outside the stages. The stages time only the merges; each whole run also holds the
+  script's own setup and checks. From the gaps between the logs' timestamps (the script does not
+  time these parts itself):
+  - Run D: 599 s in all, 507.3 s in the stages, about 92 s outside them. About 85.0 s of it is the
+    script's check after the merge that the box's folder holds the merged tree: a listing of the
+    folder and one batched look at its 2,000 files, read through the box, not timed apart. About
+    3.7 s is the writer's copy taken through the box and the 2,000 files written into it; about
+    0.8 s making the fixture and starting the box; about 1.3 s removing the box and the run's
+    folders. The last second or so, Node starting and loading the code, is not measured. 4.7's run
+    had the same shape: 885 s in all, 795.1 s in the stages, 83.4 s in the same check and 4.5 s in
+    the writer's copy.
+  - The 300-file script: 419 s in all, 394.7 s in its stages (the control and the proof look
+    included), about 24 s outside them: about 15.3 s for the three writer's copies with the
+    writer's changes (6.5 s and 6.7 s through the boxes, 2.1 s on the host with run C's folders),
+    5.7 s for the script's checks of the box's folder after runs A and B (4.5 s and 1.2 s), and
+    about 3 s for the fixture, the two boxes' starts and removals and the clean-up.
+  - Each writer's copy runs Windows PowerShell twice (4.8). How much of the copies' time that was
+    in these runs was not measured.
+  - None of this is in run D's window (485.6 s) or in any stage figure in this part.
 
 **Run D, against 4.7.**
 
@@ -1978,3 +1997,6 @@ run, a day apart; what the two changes save on another machine was not measured 
 The user reads this part and decides whether the new time is good enough. Step 11 then takes the
 2,000-file window from here where it says "run D's figure", and the 300-file figures from here
 where it says 4.5.
+
+The user's decision, recorded 2026-12-16 after reading this part: the new time is good enough for
+this pull request. Step 6 (one stream for new files' bytes) is later work, for a later release.
