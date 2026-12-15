@@ -2,7 +2,9 @@ import os from "node:os";
 import type { Verdict } from "../safety/judge.js";
 import { type Context, type Danger, dangers, NO_RULES, shown as named, type UserRules } from "../safety/rules.js";
 import { type Shell, shellOf } from "../safety/split.js";
+import type { Manifest } from "../sandbox/snapshot.js";
 import type { Bus } from "./bus.js";
+import { outsideCopy } from "./writerText.js";
 
 // ask:     ask before every write and shell command, and before anything outside the project
 // project: ask before shell commands and anything outside the project
@@ -137,11 +139,22 @@ export interface Owner {
 // (release 8c plan, choice 47); another wraps outside full screen, as before. `tool`: a question about a tool call, its
 // tool's name as hooks see it, Claude Code's (Bash), for the window's Notification (release 8e plan, step 17; Q17).
 // `uncalled`: a question that belongs to no tool call, a skill's command line's (fresh), which the window ties to no
-// call's row (Codex's fourth final review, the user's choice).
+// call's row (Codex's fourth final review, the user's choice). `changes`: a merge question's copy, which the window's
+// changes key shows read-only (release 12b plan, step 20; MergeChanges).
 export type Ask = (
   summary: string, detail?: string, owner?: Owner, plain?: boolean, warnings?: string[], note?: string,
-  oneRow?: boolean, tool?: string, uncalled?: boolean,
+  oneRow?: boolean, tool?: string, uncalled?: boolean, changes?: MergeChanges,
 ) => Promise<boolean>;
+
+// What a merge question carries for its changes key (release 12b plan, step 20; answers.md, answers 49 to 51): the
+// writer's copy as the review screen reads one (its session, its folder, its manifest) and the lead's protection, which
+// marks a protected file there. The screen shows it and applies nothing.
+export interface MergeChanges {
+  session: string;
+  folder: string;
+  manifest: Manifest;
+  protection: Protection;
+}
 
 // Auto mode's judge, which cli.tsx gives the gate (release 7 plan, Task 10; safety/judge.ts, judgeOf). `own` is what a
 // subagent's gate adds: its own session's calls, which follow the lead's, and its bus, so the judge's spend and errors
@@ -168,6 +181,9 @@ const hookReason = (reason: string) => (reason ? ` (${visible(reason)})` : "");
 const hookNeverRefusal = (reason: string) => `Not allowed in never mode: a PreToolUse hook asked for this call to be approved${hookReason(reason)}.`;
 const hookHeadlessRefusal = (reason: string) => `Not allowed: a PreToolUse hook asked for this call to be approved${hookReason(reason)}, and -p cannot ask.`;
 const hookNote = (reason: string) => (reason ? `A hook asks: ${visible(reason)}` : "A hook asks.");
+// Auto mode's pause, the grey row of a question asked under it (Task 10), the gate's own and a merge's (release 12b plan,
+// step 19).
+const pauseNote = (count: number) => `Auto mode paused after ${count} refusals; approving this resumes it.`;
 // An MCP call's grey note: its tool's description cut to its first line, escaped; none for a tool with none (release 8c
 // plan, choice 14).
 const descriptionNote = (description = "") => {
@@ -214,6 +230,10 @@ export class PermissionGate {
   #owner: Owner | undefined;
   // A skill's command line's gate (fresh): its questions belong to no tool call (Ask, `uncalled`).
   #uncalled = false;
+  // A gate in a writer's copy (for; release 12b plan, step 4): "writes" on a writer's own, where a write in the copy
+  // passes unasked and unjudged, "reads" on a reader's a writer started; on both a read or write outside the copy is
+  // refused with W64. Passed on to the gate's copies (withHook, fresh, noting, admitting, deciding).
+  #copy: "writes" | "reads" | undefined;
   // Set on a gate for one call (admitting), and passed on to the call's copies (noting, withHook, deciding): the budget
   // controller's admission of the call, asked again at the moment a permission is granted, since a question can stay open
   // while the limits change; it throws the budget's refusal (release 12a plan, step 15).
@@ -263,21 +283,40 @@ export class PermissionGate {
   set protection(protection: Protection) {
     this.#protection = protection;
   }
+  // The version of the top gate's mode and rules, which every set of either raises, read from outside for a merge's
+  // check under its lock (release 12b plan, step 4). A subagent's gate, nested or not, reads the lead's.
+  get version(): number {
+    return (this.#parent ?? this).#version;
+  }
 
   // A subagent's gate: the lead's mode, rules, protection and auto mode's counts, questions that name the subagent, and
-  // what it adds for the judge (Own).
-  for(owner: Owner, own?: Own): PermissionGate {
-    const ask: Ask = (summary, detail, _owner, plain, warnings, note, oneRow, tool, uncalled) =>
-      this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool, uncalled);
+  // what it adds for the judge (Own). Release 12b plan, step 4: one made from a subagent's gate, a writer's own
+  // subagent's, has the lead's gate as its top too, so the counts, the pause and the version are the lead's at every
+  // level; its questions name it, not the subagent it was made from, as an owner a question already carries is kept on
+  // the way up to the window's asker; and the judge is handed the calls of the gate it was made from, then its own.
+  // `writes`: a writer's gate (#copy); a gate made from a writer's without it is a reader's in the writer's copy.
+  for(owner: Owner, own?: Own, writes?: boolean): PermissionGate {
+    const ask: Ask = (summary, detail, given, plain, warnings, note, oneRow, tool, uncalled, changes) =>
+      this.ask(summary, detail, given ?? owner, plain, warnings, note, oneRow, tool, uncalled, changes);
     const gate = new PermissionGate(this.#mode, ask, this.refusal, this.options);
-    gate.#parent = this;
+    gate.#parent = this.#parent ?? this;
     gate.#owner = owner;
-    if (own) gate.#own = own;
+    const above = this.#own;
+    // Without calls of its own, the parent's still reach the judge, with the parent's bus (step 4's review).
+    if (own) gate.#own = above ? { calls: () => [...above.calls(), ...own.calls()], bus: own.bus } : own;
+    else if (above) gate.#own = above;
+    gate.#copy = writes ? "writes" : this.#copy && "reads";
     return gate;
   }
 
   get owner(): Owner | undefined {
     return this.#owner;
+  }
+
+  // Whether this is a gate in a writer's copy (#copy), a writer's or a reader's it started, for a PreToolUse hook's ask
+  // (putHookAsk's `where`; release 12b plan, step 18).
+  get inCopy(): boolean {
+    return this.#copy !== undefined;
   }
 
   // A gate for one call a PreToolUse hook allowed, or whose question the user said yes to (release 8b plan, Task 6 and
@@ -289,6 +328,7 @@ export class PermissionGate {
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
+    gate.#copy = this.#copy;
     gate.#hook = h;
     gate.#request = this.#request;
     gate.#base = this.#base;
@@ -309,6 +349,7 @@ export class PermissionGate {
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
+    gate.#copy = this.#copy;
     gate.#uncalled = true;
     return gate;
   }
@@ -317,14 +358,15 @@ export class PermissionGate {
   // otherwise this gate (release 8c plan, Task 15). Not in -p, where the ask only reports a refusal and nobody is asked.
   // Each of its questions carries `tool`, the call's tool's name as hooks see it (Ask; release 8e plan, step 17).
   noting(asked: () => void, tool?: string): PermissionGate {
-    const ask: Ask = (summary, detail, owner, plain, warnings, note, oneRow, _tool, uncalled) => {
+    const ask: Ask = (summary, detail, owner, plain, warnings, note, oneRow, _tool, uncalled, changes) => {
       if (!this.options.headless) asked();
-      return this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool, uncalled);
+      return this.ask(summary, detail, owner, plain, warnings, note, oneRow, tool, uncalled, changes);
     };
     const gate = new PermissionGate(this.#mode, ask, this.refusal, this.options);
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
+    gate.#copy = this.#copy;
     gate.#hook = this.#hook;
     gate.#request = this.#request;
     gate.#base = this.#base;
@@ -339,6 +381,7 @@ export class PermissionGate {
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
+    gate.#copy = this.#copy;
     gate.#hook = this.#hook;
     gate.#request = this.#request;
     gate.#base = this.#base;
@@ -356,6 +399,7 @@ export class PermissionGate {
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
+    gate.#copy = this.#copy;
     gate.#hook = this.#hook;
     gate.#base = this.#base;
     gate.#admit = this.#admit;
@@ -410,14 +454,25 @@ export class PermissionGate {
   // put, -p included, before its refusal (Q4); then as hookCannotAsk and hookAsks. The refusal's words where the call
   // cannot be put to the user, which the session says; undefined when it may run, by the decider's allow or the user's
   // yes, and runs with withHook({ asked: true }). A no or the decider's deny throws Declined, its new input StartAgain.
-  async putHookAsk(summary: string, reason: string, mcp = false, boxed = false, signal?: AbortSignal): Promise<string | undefined> {
+  // Release 12b plan, step 18 (answers.md items 12 and 13, "Refuse first"): on a gate in a writer's copy, `where`, a file
+  // or search tool's path as the session resolved it, outside the copy is refused first, with W64 in every mode, as the
+  // tool's own check would refuse it (#required), before never mode's refusal, the decider and the question.
+  async putHookAsk(
+    summary: string,
+    reason: string,
+    mcp = false,
+    boxed = false,
+    signal?: AbortSignal,
+    where?: { outside: boolean; shown: string },
+  ): Promise<string | undefined> {
+    if (this.#copy && where?.outside) throw new Declined(outsideCopy(visible(where.shown)));
     if (this.#hookNever(mcp, boxed)) return hookNeverRefusal(reason);
     // A change of the mode or the rules while the decider ran has the ask put again under what is in force now, its
     // answer kept for the call, as require() does (Codex review 2 of 8e, point 1).
     const top = this.#parent ?? this;
     const version = top.#version;
     const allowed = await this.#decided(signal);
-    if (top.#version !== version) return this.putHookAsk(summary, reason, mcp, boxed, signal);
+    if (top.#version !== version) return this.putHookAsk(summary, reason, mcp, boxed, signal, where);
     if (!allowed) {
       const cannot = this.hookCannotAsk(reason, mcp, boxed);
       if (cannot !== undefined) return cannot;
@@ -452,6 +507,14 @@ export class PermissionGate {
   }
 
   async #required(action: Action, signal?: AbortSignal): Promise<void> {
+    // Release 12b plan, step 4: in a writer's copy, a read or write outside it is refused with W64 in every mode, asking
+    // and judging nobody, and a writer's write in it passes in every mode, protected or not, unasked and unjudged; shell
+    // and MCP actions go on below, as for any subagent. The path as shown is a protected write's own, or else the
+    // summary's after its verb, as the file and search tools write every read and write's summary ("read <shown>").
+    if (this.#copy && (action.kind === "read" || action.kind === "write")) {
+      if (action.outside) throw new Declined(outsideCopy(visible(action.path ?? action.summary.slice(action.summary.indexOf(" ") + 1))));
+      if (this.#copy === "writes" && action.kind === "write") return;
+    }
     const mode = this.mode;
     const context = action.shell ? { ...this.#context, shell: action.shell } : this.#context;
     const found = action.command === undefined ? [] : dangers(action.command, context, this.rules);
@@ -479,7 +542,7 @@ export class PermissionGate {
     const warnings = found.map((d) => visible(`Danger: ${named(d)}`));
     // The question has one grey row: under a pause, the pause's line, as approving resumes auto mode; else an MCP call's
     // tool's own words, cut to one screen row (choice 47).
-    const note = pause === null ? descriptionNote(action.note) : `Auto mode paused after ${pause.count} refusals; approving this resumes it.`;
+    const note = pause === null ? descriptionNote(action.note) : pauseNote(pause.count);
     // The call's PermissionRequest decider first, here and headless before the ask's refusal (release 8e plan, step 7). Its
     // allow skips the question, its red lines and -p's refusal of a danger, and lifts no pause: only the user's yes does
     // (Q6). A change of the mode or the rules while it ran, as while the judge decides, has the call decided again under
@@ -506,11 +569,49 @@ export class PermissionGate {
     }
   }
 
+  // Whether auto mode is paused for this gate's questions, as require reads it: the mode is auto, not -p, and the top
+  // gate's pause is on. A merge then puts its protected files to the user rather than the judge (release 12b plan,
+  // step 19).
+  get paused(): boolean {
+    return this.mode === "auto" && !this.options.headless && (this.#parent ?? this).#pause !== null;
+  }
+
+  // Release 12b plan, step 19 (A12): a merge's one question about several files (W73, W74), put as require puts its own,
+  // its summary escaped, with the owner this gate was made for (for), the merge's, so a stop of the writer's model work
+  // does not withdraw it. While auto is paused, the pause's line is its grey row in place of `note`, and a yes lifts the
+  // pause as a yes to require's question does. -p's ask is the launch's report of a refusal, so there the answer is
+  // "nobody". A yes after `signal`, the merge's stop, throws StoppedFirst. `changes`: the copy its changes key shows
+  // (step 20).
+  async mergeAsks(q: { summary: string; detail: string; note?: string }, signal: AbortSignal, changes?: MergeChanges): Promise<"yes" | "no" | "nobody"> {
+    const top = this.#parent ?? this;
+    const pause = this.paused ? top.#pause : null;
+    const note = pause === null ? q.note : pauseNote(pause.count);
+    const yes = await this.ask(visible(q.summary), q.detail, undefined, undefined, [], note, undefined, undefined, undefined, changes);
+    if (this.options.headless) return "nobody";
+    if (!yes) return "no";
+    if (signal.aborted) throw new StoppedFirst();
+    if (pause !== null && top.#pause === pause) {
+      top.#pause = null;
+      top.#inRow = 0;
+    }
+    return "yes";
+  }
+
+  // Release 12b plan, step 19: auto mode's judge asked about one protected file of a merge (W75), as #judged asks it: with
+  // the calls this gate hands it (Own), its refusal counted on the top gate, pausing auto mode as any refusal does, and
+  // thrown as Declined with its verdict (`judged`); a stop throws StoppedFirst. False when the mode or the rules changed
+  // while it was out: its answer is thrown away, and the merge decides again from the start, never this file alone.
+  async mergeJudged(action: Action, signal: AbortSignal): Promise<boolean> {
+    let again = false;
+    await this.#judged(action, signal, async () => void (again = true));
+    return !again;
+  }
+
   // Task 10, steps 3 to 5. The judge's answer counts only if nothing changed while it was out: a stopped turn runs
   // nothing, and a change of the mode, even one back to auto, or a live edit of the rules throws the answer away, and the
-  // action is decided again from the start under what is in force now. Nothing is kept: the same action asked again goes
-  // to the judge again.
-  async #judged(action: Action, signal: AbortSignal): Promise<void> {
+  // action is decided again from the start under what is in force now (`again`; a merge's file, mergeJudged, decides
+  // nothing here). Nothing is kept: the same action asked again goes to the judge again.
+  async #judged(action: Action, signal: AbortSignal, again = () => this.#required(action, signal)): Promise<void> {
     const top = this.#parent ?? this;
     const version = top.#version;
     // A stop while the judge decides, its request cut off or its answer late, runs nothing (Task 7's re-check).
@@ -518,7 +619,7 @@ export class PermissionGate {
       throw signal.aborted ? new StoppedFirst() : err;
     });
     if (signal.aborted) throw new StoppedFirst();
-    if (top.#version !== version) return this.#required(action, signal);
+    if (top.#version !== version) return again();
     if (verdict.allow) {
       top.#inRow = 0; // a yes ends the row
       return;

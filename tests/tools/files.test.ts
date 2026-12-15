@@ -1,16 +1,21 @@
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, realpathSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Mode } from "../../src/core/permissions.js";
+import { tryLock } from "../../src/auth/lock.js";
+import { type Mode, PermissionGate } from "../../src/core/permissions.js";
+import { inKeptCopy } from "../../src/core/writerText.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
+import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import type { Changing, ToolContext } from "../../src/tools/tool.js";
-import { editFileTool, programEnvironment, readFileTool, inData, inSettings, resolveIn, sameIgnoringCase, writeFileTool } from "../../src/tools/files.js";
+import { editFileTool, programEnvironment, readFileTool, inData, inSettings, type Place, resolveIn, sameIgnoringCase, writeFileTool } from "../../src/tools/files.js";
+import { searchFilesTool } from "../../src/tools/search.js";
 import { fakeWorkspace, shortName, tempContext, tempDir } from "../helpers.js";
 
 const onShare = (abs: string) =>
@@ -158,6 +163,203 @@ describe("the data folder", () => {
     const ctx = await setup();
     await writeFile(path.join(ctx.root, "data2.txt"), "fine");
     expect(await readFileTool.run({ path: "data2.txt" }, ctx)).toBe("     1\tfine");
+  });
+});
+
+// Release 12b plan, step 6 (the design's choice 12): the host workspace made with places inside the data folder, each
+// for reading and writing or for reading only; every other path there stays refused, after links are followed.
+describe("a place in the data folder", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const refused = "is in Tachikoma's data folder, which the file tools never touch";
+
+  // A folder the test made holding the data folder, with the login file, a session, and two writers' folders; `work` is
+  // t2's work/.
+  async function world() {
+    const top = tempDir("tachi-data-");
+    const data = path.join(top, "data");
+    const tree: Record<string, string> = {
+      "chatgpt.json": "{}",
+      "sessions/s1.jsonl": "session",
+      "writers/s1/t2/manifest.json": "manifest",
+      "writers/s1/t2/base/a.txt": "base",
+      "writers/s1/t2/work/a.txt": "work",
+      "writers/s1/t3/work/b.txt": "other",
+    };
+    for (const [p, text] of Object.entries(tree)) {
+      await mkdir(path.dirname(path.join(data, p)), { recursive: true });
+      await writeFile(path.join(data, p), text);
+    }
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    return { top, data, work: path.join(data, "writers", "s1", "t2", "work") };
+  }
+  // A context whose host workspace is made with `places`, in never mode unless told.
+  function context(root: string, places: Place[], mode: Mode = "never", answers: boolean[] = []) {
+    const asked: string[] = [];
+    const gate = new PermissionGate(mode, async (summary) => (asked.push(summary), answers.shift() ?? false));
+    return { root, executor: new LocalExecutor(), workspace: new LocalWorkspace(root, places), gate, asked };
+  }
+
+  it("lets read, write and edit work inside a place for reading and writing", async () => {
+    const { work } = await world();
+    const ctx = context(work, [{ path: work, write: true }]);
+    expect(await readFileTool.run({ path: "a.txt" }, ctx)).toBe("     1\twork");
+    await writeFileTool.run({ path: "new/n.txt", content: "made" }, ctx);
+    await editFileTool.run({ path: "a.txt", old_text: "work", new_text: "edited" }, ctx);
+    expect(await readFile(path.join(work, "new", "n.txt"), "utf8")).toBe("made");
+    expect(await readFile(path.join(work, "a.txt"), "utf8")).toBe("edited");
+  });
+
+  it("refuses a neighbouring folder, a file beside the place and the sessions folder, with today's words", async () => {
+    const { data, work } = await world();
+    const ctx = context(work, [{ path: work, write: true }]);
+    const others = [path.join(data, "writers", "s1", "t3", "work", "b.txt"), path.join(data, "writers", "s1", "t2", "manifest.json"), path.join(data, "writers", "s1", "t2", "base", "a.txt"), path.join(data, "sessions", "s1.jsonl")];
+    for (const p of others) {
+      await expect(readFileTool.run({ path: p }, ctx)).rejects.toThrow(`${p} ${refused}`);
+      await expect(writeFileTool.run({ path: p, content: "x" }, ctx)).rejects.toThrow(`${p} ${refused}`);
+      await expect(editFileTool.run({ path: p, old_text: "o", new_text: "x" }, ctx)).rejects.toThrow(`${p} ${refused}`);
+    }
+    // Relative to the place too, and a new file beside it.
+    await expect(readFileTool.run({ path: "../manifest.json" }, ctx)).rejects.toThrow(refused);
+    await expect(writeFileTool.run({ path: "../new.txt", content: "x" }, ctx)).rejects.toThrow(refused);
+    expect(existsSync(path.join(data, "writers", "s1", "t2", "new.txt"))).toBe(false);
+    expect(await readFile(path.join(data, "sessions", "s1.jsonl"), "utf8")).toBe("session");
+  });
+
+  it("refuses a link from the place into the rest of the data folder, written as an absolute path or a chain of two", async () => {
+    const { top, data, work } = await world();
+    const ctx = context(work, [{ path: work, write: true }]);
+    // Junctions on Windows (absolute, no special rights needed); elsewhere ordinary symlinks.
+    await symlink(path.join(data, "sessions"), path.join(work, "abs"), "junction");
+    await symlink(path.join(data, "sessions"), path.join(top, "hop"), "junction");
+    await symlink(path.join(top, "hop"), path.join(work, "chain"), "junction");
+    for (const link of ["abs", "chain"]) {
+      await expect(readFileTool.run({ path: `${link}/s1.jsonl` }, ctx)).rejects.toThrow(refused);
+      await expect(writeFileTool.run({ path: `${link}/new.txt`, content: "x" }, ctx)).rejects.toThrow(refused);
+      await expect(editFileTool.run({ path: `${link}/s1.jsonl`, old_text: "session", new_text: "x" }, ctx)).rejects.toThrow(refused);
+    }
+    expect(existsSync(path.join(data, "sessions", "new.txt"))).toBe(false);
+    expect(await readFile(path.join(data, "sessions", "s1.jsonl"), "utf8")).toBe("session");
+  });
+
+  it("refuses a relative link from the place into the rest of the data folder", async ({ skip }) => {
+    const { data, work } = await world();
+    const ctx = context(work, [{ path: work, write: true }]);
+    // Windows makes a relative folder symlink only with Developer Mode or as an administrator.
+    const made = await symlink(path.join("..", "..", "t3", "work"), path.join(work, "rel"), "dir").then(
+      () => true,
+      (err: NodeJS.ErrnoException) => {
+        if (err.code !== "EPERM") throw err;
+        return false;
+      },
+    );
+    if (!made) skip("this system cannot make a relative folder symlink without more rights");
+    await expect(readFileTool.run({ path: "rel/b.txt" }, ctx)).rejects.toThrow(refused);
+    await expect(writeFileTool.run({ path: "rel/b.txt", content: "x" }, ctx)).rejects.toThrow(refused);
+    await expect(editFileTool.run({ path: "rel/b.txt", old_text: "other", new_text: "x" }, ctx)).rejects.toThrow(refused);
+    expect(await readFile(path.join(data, "writers", "s1", "t3", "work", "b.txt"), "utf8")).toBe("other");
+  });
+
+  it("refuses a hard link in the place to one of the data folder's files, and protects one to a file deeper in it", async () => {
+    const { data, work } = await world();
+    const ctx = context(work, [{ path: work, write: true }]);
+    linkSync(path.join(data, "chatgpt.json"), path.join(work, "token.json"));
+    await expect(readFileTool.run({ path: "token.json" }, ctx)).rejects.toThrow(refused);
+    await expect(writeFileTool.run({ path: "token.json", content: "x" }, ctx)).rejects.toThrow(refused);
+    await expect(editFileTool.run({ path: "token.json", old_text: "{}", new_text: "[]" }, ctx)).rejects.toThrow(refused);
+    expect(await readFile(path.join(data, "chatgpt.json"), "utf8")).toBe("{}");
+    // As a hard link inside a project is today: read, and its write protected.
+    linkSync(path.join(data, "sessions", "s1.jsonl"), path.join(work, "s.txt"));
+    expect(await readFileTool.run({ path: "s.txt" }, ctx)).toBe("     1\tsession");
+    await expect(writeFileTool.run({ path: "s.txt", content: "x" }, ctx)).rejects.toThrow("is a protected path (a file with another name)");
+    expect(await readFile(path.join(data, "sessions", "s1.jsonl"), "utf8")).toBe("session");
+  });
+
+  it("lets a place for reading only be read, and refuses a write or an edit there with W65", async () => {
+    const { top, work } = await world();
+    const ctx = context(top, [{ path: work, write: false }]);
+    const file = path.join("data", "writers", "s1", "t2", "work", "a.txt");
+    expect(await readFileTool.run({ path: file }, ctx)).toBe("     1\twork");
+    await expect(writeFileTool.run({ path: file, content: "x" }, ctx)).rejects.toThrow(inKeptCopy(path.join(top, file)));
+    await expect(writeFileTool.run({ path: path.join("data", "writers", "s1", "t2", "work", "new.txt"), content: "x" }, ctx)).rejects.toThrow("kept copy");
+    await expect(editFileTool.run({ path: file, old_text: "work", new_text: "x" }, ctx)).rejects.toThrow(inKeptCopy(path.join(top, file)));
+    expect(await readFile(path.join(work, "a.txt"), "utf8")).toBe("work");
+    expect(existsSync(path.join(work, "new.txt"))).toBe(false);
+    // The rest of the data folder is still refused.
+    await expect(readFileTool.run({ path: path.join("data", "writers", "s1", "t2", "manifest.json") }, ctx)).rejects.toThrow(refused);
+  });
+
+  // The user's choice, "Refuse first": W65 comes before the gate, so a kept copy outside the project, whose write would
+  // be asked or judged, is refused with nobody asked and no judge called; its read and search are never asked nor judged,
+  // as a place of the lead's, though it stays outside the project for the `paths` skills (step 20's review, F1).
+  it.each(["ask", "project", "auto"] as const)("refuses a write or an edit into a place for reading only before the gate in %s mode", async (mode) => {
+    const { work } = await world();
+    const project = tempDir("tachi-");
+    const asked: string[] = [];
+    const judged: string[] = [];
+    const gate = new PermissionGate(mode, async (summary) => (asked.push(summary), true), undefined, {
+      root: project,
+      judge: async (action) => (judged.push(action.summary), { allow: true }),
+    });
+    const touched: boolean[] = [];
+    const ctx = {
+      root: project,
+      executor: new LocalExecutor(),
+      workspace: new LocalWorkspace(project, [{ path: work, write: false }]),
+      gate,
+      touched: (_abs: string, outside: boolean) => void touched.push(outside),
+    };
+    const file = path.join(work, "a.txt");
+    expect(await readFileTool.run({ path: file }, ctx)).toBe("     1\twork");
+    expect(touched).toEqual([true]);
+    expect(await searchFilesTool.run({ pattern: "work", path: work }, ctx)).toContain("a.txt:1: work");
+    expect([...asked, ...judged]).toEqual([]);
+    await expect(writeFileTool.run({ path: file, content: "x" }, ctx)).rejects.toThrow(inKeptCopy(file));
+    await expect(writeFileTool.run({ path: path.join(work, "new.txt"), content: "x" }, ctx)).rejects.toThrow(inKeptCopy(path.join(work, "new.txt")));
+    await expect(editFileTool.run({ path: file, old_text: "work", new_text: "x" }, ctx)).rejects.toThrow(inKeptCopy(file));
+    expect([...asked, ...judged]).toEqual([]);
+    expect(await readFile(file, "utf8")).toBe("work");
+    expect(existsSync(path.join(work, "new.txt"))).toBe(false);
+  });
+
+  // Step 6's review: a place counts only when its folder is inside the data folder; one that is the data folder, or
+  // holds it, is ignored.
+  it("ignores a place that is the data folder or holds it, refusing its files with today's words", async () => {
+    const { top, data } = await world();
+    const login = path.join(data, "chatgpt.json");
+    for (const place of [data, top, path.join(data, ".", "..", "data")]) {
+      for (const root of [top, path.join(data, "writers", "s1", "t2", "work")]) {
+        const ctx = context(root, [{ path: place, write: true }]);
+        await expect(readFileTool.run({ path: login }, ctx)).rejects.toThrow(`${login} ${refused}`);
+        await expect(writeFileTool.run({ path: login, content: "x" }, ctx)).rejects.toThrow(`${login} ${refused}`);
+        await expect(editFileTool.run({ path: login, old_text: "{}", new_text: "[]" }, ctx)).rejects.toThrow(`${login} ${refused}`);
+      }
+    }
+    expect(await readFile(login, "utf8")).toBe("{}");
+  });
+
+  // Step 6's review: a path in more than one place is read-only when any of them is, whatever the order given.
+  it("refuses a write with W65 in a place for writing inside one for reading only, given in either order", async () => {
+    const { top, data, work } = await world();
+    const t2 = path.join(data, "writers", "s1", "t2");
+    const file = path.join(work, "a.txt");
+    for (const places of [[{ path: t2, write: false }, { path: work, write: true }], [{ path: work, write: true }, { path: t2, write: false }]]) {
+      const ctx = context(top, places);
+      expect(await readFileTool.run({ path: file }, ctx)).toBe("     1\twork");
+      await expect(writeFileTool.run({ path: file, content: "x" }, ctx)).rejects.toThrow(inKeptCopy(file));
+      await expect(editFileTool.run({ path: file, old_text: "work", new_text: "x" }, ctx)).rejects.toThrow(inKeptCopy(file));
+    }
+    expect(await readFile(file, "utf8")).toBe("work");
+  });
+
+  it("refuses everything there, the place included, when the workspace is made with no list", async () => {
+    const { top, work } = await world();
+    const ctx = context(work, []);
+    await expect(readFileTool.run({ path: "a.txt" }, ctx)).rejects.toThrow(refused);
+    await expect(writeFileTool.run({ path: "a.txt", content: "x" }, ctx)).rejects.toThrow(refused);
+    await expect(editFileTool.run({ path: "a.txt", old_text: "work", new_text: "x" }, ctx)).rejects.toThrow(refused);
+    const lead = context(top, []);
+    await expect(readFileTool.run({ path: path.join("data", "writers", "s1", "t2", "work", "a.txt") }, lead)).rejects.toThrow(refused);
+    expect(await readFile(path.join(work, "a.txt"), "utf8")).toBe("work");
   });
 });
 
@@ -916,5 +1118,178 @@ describe("the file tools' word that files may have changed", () => {
     await writeFileTool.run({ path: "b.txt", content: "new" }, live);
     await editFileTool.run({ path: "a.txt", old_text: "one", new_text: "two" }, live);
     expect([heard.n, await readFile(path.join(ctx.root, "b.txt"), "utf8")]).toEqual([2, "new"]);
+  });
+});
+
+// Release 12b plan, step 14 (A6): write_file and edit_file do their last part inside the folder's merge lock, given by
+// the session as the context's `locked`: the path looked up again, an edit's old text read, the Restore copy taken and
+// the write. The approval stays before it; a path that leads somewhere else, or is protected, once the lock is held is
+// asked about again with the lock let go.
+describe("one writer into a folder at a time", () => {
+  const tick = () => new Promise((r) => setTimeout(r, 50));
+  // A promise and the call that settles it, for holding a lock until the test lets it go.
+  const gate = () => {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    return { open, opened };
+  };
+  // A project of the test's own, by its real name, in `mode`, the questions answered by `answer` and each kept with
+  // whether the lock was free while it was asked; and its `locked`, the merge lock of the project's folder in a data
+  // folder of the test's own.
+  function project(mode: Mode, answer: (summary: string) => boolean | Promise<boolean> = () => true) {
+    const root = realpathSync.native(tempDir("tachi-mlock-"));
+    const data = realpathSync.native(tempDir("tachi-mlock-data-"));
+    mkdirSync(path.dirname(mergeLockFile(root, data))); // for the questions' look at the lock, before any holder made it
+    const asked: { summary: string; free: boolean }[] = [];
+    const gate = new PermissionGate(mode, async (summary) => {
+      const release = tryLock(mergeLockFile(root, data));
+      release?.();
+      asked.push({ summary, free: release !== null });
+      return answer(summary);
+    });
+    const locked = <T,>(fn: () => Promise<T>, signal?: AbortSignal) => inMergeLock(root, fn, { data, ...(signal && { signal }) });
+    const ctx: ToolContext = { root, executor: new LocalExecutor(), workspace: new LocalWorkspace(root), gate, locked };
+    const hold = (during: Promise<void>, then?: () => void) => inMergeLock(root, async () => {
+      await during;
+      then?.();
+    }, { data });
+    return { root, data, ctx, asked, hold, at: (p: string) => path.join(root, p) };
+  }
+
+  it("holds a write_file that arrives while the lock is held until it is let go, and never one into another folder", async () => {
+    const p = project("never");
+    const other = project("never");
+    const held = gate();
+    const holding = p.hold(held.opened);
+    await tick();
+    const writing = writeFileTool.run({ path: "a.txt", content: "new" }, p.ctx);
+    await tick();
+    expect(existsSync(p.at("a.txt"))).toBe(false);
+    expect(await writeFileTool.run({ path: "b.txt", content: "elsewhere" }, other.ctx)).toBe("Wrote 9 characters to b.txt");
+    held.open();
+    await holding;
+    expect(await writing).toBe("Wrote 3 characters to a.txt");
+    expect(await readFile(p.at("a.txt"), "utf8")).toBe("new");
+  });
+
+  // Step 14's review: Esc ends the wait, and nothing is written.
+  it("ends a write_file's wait for the lock on Esc, writing nothing", async () => {
+    const p = project("never");
+    const held = gate();
+    const holding = p.hold(held.opened);
+    await tick();
+    const esc = new AbortController();
+    const writing = writeFileTool.run({ path: "a.txt", content: "new" }, { ...p.ctx, signal: esc.signal });
+    await tick();
+    esc.abort();
+    try {
+      const got = await Promise.race([writing.then(() => "written", (err: Error) => err.name), tick().then(() => "still waiting")]);
+      expect(got).toBe("AbortError");
+      expect(existsSync(p.at("a.txt"))).toBe(false);
+    } finally {
+      held.open();
+      await holding;
+    }
+  });
+
+  it.each(["the write first", "the holder first"] as const)("makes a holder wait for a write_file's whole last part, %s", async (first) => {
+    const p = project("never");
+    const order: string[] = [];
+    const inside = gate();
+    const go = gate();
+    // The Restore copy is taken inside the lock: held there, so the write is in its last part.
+    p.ctx.changing = async () => {
+      order.push("copy taken");
+      inside.open();
+      await go.opened;
+      return { ended: () => void order.push("written") };
+    };
+    const held = gate();
+    let holding: Promise<void> | undefined;
+    if (first === "the holder first") holding = p.hold(held.opened, () => order.push("holder"));
+    await tick();
+    const writing = writeFileTool.run({ path: "a.txt", content: "new" }, p.ctx);
+    if (holding) {
+      await tick();
+      expect(order).toEqual([]); // the write waits for the holder
+      held.open();
+    }
+    await inside.opened;
+    const after = p.hold(Promise.resolve(), () => order.push("holder after"));
+    await tick();
+    expect(order).toEqual([...(holding ? ["holder"] : []), "copy taken"]);
+    go.open();
+    await Promise.all([writing, after, holding]);
+    expect(order).toEqual([...(holding ? ["holder"] : []), "copy taken", "written", "holder after"]);
+  });
+
+  it.each([
+    ["applies to the new text when its old text is still there", "alpha gamma\n", "beta gamma\n"],
+    ["fails without writing when its old text is gone", "delta\n", undefined],
+  ] as const)("reads an edit approved before another holder rewrote the file inside the lock: %s", async (_name, rewritten, after) => {
+    let holding: Promise<void> | undefined;
+    const p = project("ask", () => {
+      // The yes is given while another holder takes the lock and rewrites the file.
+      const held = gate();
+      holding = p.hold(held.opened, () => writeFileSync(p.at("a.txt"), rewritten));
+      setTimeout(held.open, 50);
+      return true;
+    });
+    writeFileSync(p.at("a.txt"), "alpha\n");
+    const editing = editFileTool.run({ path: "a.txt", old_text: "alpha", new_text: "beta" }, p.ctx);
+    if (after === undefined) await expect(editing).rejects.toThrow("old_text was not found in a.txt");
+    else expect(await editing).toBe("Edited a.txt");
+    await holding;
+    expect(await readFile(p.at("a.txt"), "utf8")).toBe(after ?? rewritten);
+    expect(p.asked).toEqual([{ summary: `edit ${p.at("a.txt")}`, free: true }]);
+  });
+
+  it("asks again, with the lock let go, about a path that became protected while the call waited", async () => {
+    const p = project("project", () => false);
+    writeFileSync(p.at("notes.txt"), "old");
+    const held = gate();
+    const holding = p.hold(held.opened);
+    await tick();
+    const writing = writeFileTool.run({ path: "notes.txt", content: "new" }, p.ctx);
+    await tick();
+    expect(p.asked).toEqual([]); // one name, so project mode did not ask
+    linkSync(p.at("notes.txt"), p.at("another.txt")); // now a file with another name, which is protected
+    held.open();
+    await holding;
+    await expect(writing).rejects.toThrow(`The user declined: write ${p.at("notes.txt")}`);
+    expect(p.asked).toEqual([{ summary: `write ${p.at("notes.txt")}`, free: true }]);
+    expect(await readFile(p.at("notes.txt"), "utf8")).toBe("old");
+  });
+
+  it("asks again, with the lock let go, about a path that leads somewhere else once the call holds the lock", async () => {
+    const p = project("ask");
+    mkdirSync(p.at("sub"));
+    mkdirSync(p.at("elsewhere"));
+    let holding: Promise<void> | undefined;
+    let first = true;
+    p.ctx.gate = new PermissionGate("ask", async (summary) => {
+      const release = tryLock(mergeLockFile(p.root, p.data));
+      release?.();
+      p.asked.push({ summary, free: release !== null });
+      if (first) {
+        // After the first yes, sub/ is swapped for a link to elsewhere/ while another holder has the lock.
+        first = false;
+        const held = gate();
+        holding = p.hold(held.opened, () => {
+          rmdirSync(p.at("sub"));
+          symlinkSync(p.at("elsewhere"), p.at("sub"), "junction");
+        });
+        setTimeout(held.open, 50);
+      }
+      return true;
+    });
+    const typed = path.join(p.root, "sub", "x.txt");
+    expect(await writeFileTool.run({ path: "sub/x.txt", content: "new" }, p.ctx)).toBe("Wrote 3 characters to sub/x.txt");
+    await holding;
+    expect(p.asked).toEqual([
+      { summary: `write ${typed}`, free: true },
+      { summary: `write ${typed} (really ${p.at("elsewhere/x.txt")})`, free: true },
+    ]);
+    expect(await readFile(p.at("elsewhere/x.txt"), "utf8")).toBe("new");
   });
 });

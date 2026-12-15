@@ -7,7 +7,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, realpathSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rmdir, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { dataDir } from "../core/datadir.js";
 import { commandEnv, onPath } from "../exec/env.js";
@@ -39,7 +39,9 @@ const NO_GIT = "git was not found, so it cannot be merged; resolve it by hand";
 const throughLink = (part: string) => `${part} is a link, and apply never writes through one`;
 const leadsOutside = (rel: string) => `${rel} leads outside your folder`;
 const notAFolder = (part: string) => `${part} is not a folder, so nothing can be written in it`;
-const hardLinked = (rel: string) => `${rel} has other names (hard links), so it was not replaced`;
+// Exported for a writer's merge's check, which tells by it that placeOf found a file with more than one name (release
+// 12b plan, step 15; A21).
+export const hardLinked = (rel: string) => `${rel} has other names (hard links), so it was not replaced`;
 const backupTaken = (rel: string) => `${rel} is already there and is not this file's backup; move it, then apply again`;
 const markersTaken = (rel: string) => `${rel} already exists; move it, then merge again`;
 // appliedSoFar's, for a change logged as begun and never logged as done (main design, "After a crash").
@@ -82,36 +84,27 @@ export async function applyChange(c: Change, ctx: ApplyContext, merge = false, o
   if (c.binary) return conflict(BINARY);
   if (!merge) return conflict(CHANGED_SINCE);
   if (c.kind === "deleted" || now.kind !== "file" || !at.file) return conflict(CANNOT_MERGE);
-  const exe = opts.git ? undefined : onPath("git", opts.env);
-  if (!opts.git && !exe) return conflict(NO_GIT);
-  const run = opts.git ?? ((args: string[], cwd: string) => git(exe!, args, cwd, opts.env ?? process.env));
+  const run = gitRun(opts);
+  if (!run) return conflict(NO_GIT);
 
   // Three copies, in a fresh folder of the copy's own in the data folder, which is outside every project the sandbox
   // accepts (choice 13): the real file as it is now, the snapshot's (empty for an added file) and the box's. Git
   // merges into the first. Its folder is removed after, by the names made in it.
   const folder = await mkdtemp(path.join(path.dirname(ctx.work), "merge-"));
-  const names = ["yours", "snapshot", "box"];
-  const [yours, snap, box] = names.map((name) => path.join(folder, name)) as [string, string, string];
+  const [yours, snap, box] = MERGE_FILES.map((name) => path.join(folder, name)) as [string, string, string];
   try {
     const before = await copyTo(at.file, yours, undefined);
     if (c.kind === "changed") await copyTo(path.join(ctx.base, ...c.path.split("/")), snap, undefined);
     else await (await open(snap, "wx")).close();
     await copyTo(await boxFile(from), box, undefined);
-    const labels = ["-L", "your folder", "-L", "the snapshot", "-L", "the box's copy"];
-    const ran = await run(["merge-file", ...labels, ...names], folder);
-    const failed = conflict(`git merge-file failed: ${ran.err.trim().split("\n")[0] || `exit code ${ran.code}`}`);
-    if (ran.code === 0) {
+    const ran = await threeWay(run, folder, before);
+    if (ran === "clean") {
       // The box's executable flag when the box changed it, otherwise the real file's.
       const exec = c.execBefore !== c.execAfter ? (c.execAfter ?? false) : now.exec;
       // Awaited here, so the merge's folder is kept until it is applied.
       return await replace(job, { ...now, sha256: before }, { file: yours, mode: modeFor(now, exec) });
     }
-    // Git's exit code is the number of conflicts, up to 127, and negative on an error (git-merge-file(1)).
-    if (ran.code > 127) return failed;
-    // A merge with conflicts always rewrites the first file, with its markers. One left as it was is a git that failed
-    // with a code that reads as a count: macOS's /usr/bin/git without Apple's developer tools prints an error and exits
-    // non-zero (Task 19's spec review), and its file has no markers to show.
-    if ((await hashFile(yours)) === before) return failed;
+    if (ran !== "conflict") return conflict(ran.failed);
     // Written only when nothing is there yet, so whatever the user keeps under that name, a link included, is never
     // written over or through. The markers have the real file's permission bits, as they hold its text.
     const markers = `${c.path}.tachikoma-merge`;
@@ -206,9 +199,18 @@ async function backUp(job: Job, before: string, mode: number): Promise<{ result:
 // name (a short name such as GIT~1 on Windows). An existing file there must be a plain file with one name. With `make`,
 // missing folders are made, one at a time, each read again once made. Where a folder is missing, the deepest one there
 // is checked first, so a missing folder is never made in the wrong place, nor reported as simply missing. `blocked`: a
-// folder on the way is a file, so nothing can be there; no `file`: a folder on the way is missing. `folds`: the
-// manifest's ignoresCase.
-async function placeOf(root: string, rel: string, make: boolean, folds: boolean, ours = false): Promise<{ why: string } | { file?: string; blocked?: boolean }> {
+// folder on the way is a file, so nothing can be there; no `file`: a folder on the way is missing, and `missing` names
+// the topmost one, from the project with "/" (release 12b plan, step 12, for a merge's log). `folds`: the manifest's
+// ignoresCase. `made`: a test's hook, called once each missing folder is made (step 12). Exported for a writer's merge's
+// check, which looks at the target through it, so it and the writer refuse the same paths (release 12b plan, step 15).
+export async function placeOf(
+  root: string,
+  rel: string,
+  make: boolean,
+  folds: boolean,
+  ours = false,
+  made?: () => void | Promise<void>,
+): Promise<{ why: string } | { file?: string; blocked?: boolean; missing?: string }> {
   const parts = rel.split("/");
   if (parts.some((p) => p === "" || p === "." || p === ".." || p.includes(path.sep))) return { why: leadsOutside(rel) };
   // The real place of a folder on the way, or why it is refused.
@@ -226,9 +228,10 @@ async function placeOf(root: string, rel: string, make: boolean, folds: boolean,
     if (!st) {
       const there = await placed(folder);
       if ("why" in there) return there;
-      if (!make) return {};
+      if (!make) return { missing: parts.slice(0, i + 1).join("/") };
       await mkdir(p).catch(taken);
       st = await lstat(p);
+      await made?.();
     }
     const part = parts.slice(0, i + 1).join("/");
     if (st.isSymbolicLink()) return { why: throughLink(part) };
@@ -244,8 +247,9 @@ async function placeOf(root: string, rel: string, make: boolean, folds: boolean,
   return { file };
 }
 
-// What the real path holds now. hashFile follows links, so the path is read with lstat first.
-async function stateOf(file: string | undefined): Promise<Now> {
+// What the real path holds now. hashFile follows links, so the path is read with lstat first. Exported for a writer's
+// merge log, which reads its fingerprint with it (release 12b plan, step 11).
+export async function stateOf(file: string | undefined): Promise<Now> {
   const st = file ? await lstat(file).catch(missing) : undefined;
   if (!file || !st) return { kind: "none" };
   if (!st.isFile()) return { kind: "other" };
@@ -294,6 +298,81 @@ async function copyTo(src: string, dest: string, mode: number | undefined): Prom
   return hash.digest("hex");
 }
 
+// Release 12b plan, step 12: the steps of one file's write for a writer's merge, each told to a test's hook as it ends:
+// the file's row logged; a missing folder made (once for each); the staged file named; its bytes staged and its
+// executable bit set; its fingerprint read back and logged; the move made.
+export type StagedStep = "announced" | "folder" | "named" | "written" | "read" | "moved";
+
+// What a merge's write logs and checks (src/sandbox/merge.ts gives them, as the log and the fingerprint are its, so
+// nothing here reads either). `announce` logs the file's row with the topmost folder above it that is missing, from the
+// target with "/"; `name` the staged file's name, the same way, before a byte of it is there; `readBack` reads the staged
+// file's fingerprint and logs it as the "after" (a delete stages none); `asChecked` says whether the target path still
+// holds what the check saw (none given when a folder on the way is missing); `asRead` whether the staged file still holds
+// what `readBack` read.
+export interface Staging {
+  announce: (missing: string | undefined) => Promise<void>;
+  name: (staged: string) => Promise<void>;
+  readBack: (staged: string | undefined) => Promise<void>;
+  asChecked: (target: string | undefined) => Promise<boolean>;
+  asRead: (staged: string) => Promise<boolean>;
+  step?: (at: StagedStep) => void | Promise<void>;
+}
+
+const STAGED_CHANGED = "its staged copy changed before it was moved into place";
+
+// One file of a writer's merge written into the host folder `target` (release 12b plan, step 12; design, section 2,
+// "Writing"): `source`'s bytes with the executable bit `exec`, or with no source a delete. In the design's order: the
+// file's row, written before anything is made; missing folders made; the staged file's name; the file staged beside its
+// place; its executable bits set outright to the merge's value once it is made, as a set mode is not filtered by the
+// umask (one only made with a mode is), its other bits left as they landed; its
+// fingerprint read back, never predicted, and logged; the target looked at once more, which must still hold what the
+// check saw, and the staged file what was read back; only then the move. The place is found as apply finds its own
+// (placeOf), so nothing is written through a link in the target, and a file with other names is refused. Backups are
+// the merge's, not this. A stop at a look removes the staged file it made; a failure that throws leaves it, named by its
+// row, for the merge's undo or recovery.
+export async function stagedWrite(target: string, rel: string, source: { file: string; exec: boolean } | undefined, folds: boolean, staging: Staging): Promise<Outcome> {
+  const { step } = staging;
+  // As applyChange refuses them: placeOf reads only the folders on the way, so the file's own name is checked here too.
+  if (rel.split("/").some((part) => reserved(part, folds))) return { path: rel, result: "refused", why: NEVER_APPLIED };
+  const root = realpathSync.native(target);
+  const first = await placeOf(root, rel, false, folds);
+  if ("why" in first) return { path: rel, result: "refused", why: first.why };
+  if (first.blocked) return { path: rel, result: "conflict", why: CHANGED_SINCE };
+  // A delete makes no folder.
+  await staging.announce(source ? first.missing : undefined);
+  await step?.("announced");
+  const at = source ? await placeOf(root, rel, true, folds, false, () => step?.("folder")) : first;
+  if ("why" in at) return { path: rel, result: "refused", why: at.why };
+  let staged: string | undefined;
+  if (source) {
+    const file = at.file!; // with `make`, every folder on the way is there
+    // Named as replace names its own.
+    staged = path.join(path.dirname(file), `${path.basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+    await staging.name(path.relative(root, staged).split(path.sep).join("/"));
+    await step?.("named");
+    await copyTo(source.file, staged, windows ? undefined : modeFor(await stateOf(file), source.exec));
+    if (!windows) {
+      const landed = await stateOf(staged);
+      if (landed.kind === "file") await chmod(staged, modeFor(landed, source.exec)!);
+    }
+    await step?.("written");
+  }
+  await staging.readBack(staged);
+  await step?.("read");
+  const stopped = async (result: "refused" | "conflict", why: string): Promise<Outcome> => {
+    if (staged) await unlink(staged).catch(() => undefined);
+    return { path: rel, result, why };
+  };
+  const again = await placeOf(root, rel, false, folds);
+  if ("why" in again) return stopped("refused", again.why);
+  if (again.blocked || !(await staging.asChecked(again.file))) return stopped("conflict", CHANGED_SINCE);
+  if (staged && !(await staging.asRead(staged))) return stopped("conflict", STAGED_CHANGED);
+  if (staged) await rename(staged, at.file!);
+  else if (again.file) await unlink(again.file);
+  await step?.("moved");
+  return { path: rel, result: "applied" };
+}
+
 // One row of applied.jsonl, appended and flushed to disk before the step it records goes on.
 async function logRow(file: string, row: { path: string; state: "pending" | "done"; before?: string; after?: string }): Promise<void> {
   const out = await open(file, "a", 0o600);
@@ -303,6 +382,40 @@ async function logRow(file: string, row: { path: string; state: "pending" | "don
   } finally {
     await out.close();
   }
+}
+
+// One git run, as `git` below makes it or a test's stand-in (ApplyOptions' `git`).
+export type GitRun = (args: string[], cwd: string) => Promise<{ code: number; err: string }>;
+
+// How a three-way merge runs git: a test's stand-in, or the git on PATH (`env`'s), or none when there is no git there.
+// Exported, with threeWay, for a writer's merge's check (release 12b plan, step 15).
+export function gitRun(opts: Pick<ApplyOptions, "env" | "git">): GitRun | undefined {
+  if (opts.git) return opts.git;
+  const exe = onPath("git", opts.env);
+  return exe ? (args, cwd) => git(exe, args, cwd, opts.env ?? process.env) : undefined;
+}
+
+// The three files of a three-way merge, by their names in its folder: the folder's file as it is now, the copy's as it
+// was taken (empty for an added file), and the copy's now. Git merges into the first.
+export const MERGE_FILES = ["yours", "snapshot", "box"] as const;
+
+// The labels apply's markers carry, one for each of MERGE_FILES.
+const APPLY_LABELS = ["your folder", "the snapshot", "the box's copy"] as const;
+
+// Git's three-way merge of MERGE_FILES in `folder` (choice 25), with `labels` for the markers: apply's own, or a
+// writer's merge's (release 12b plan, step 15's review; answers.md, answer 29). `before`: the first file's hash before the
+// run. "clean", or "conflict" with the markers left in the first file, or why git failed.
+export async function threeWay(run: GitRun, folder: string, before: string, labels: readonly string[] = APPLY_LABELS): Promise<"clean" | "conflict" | { failed: string }> {
+  const ran = await run(["merge-file", ...labels.flatMap((label) => ["-L", label]), ...MERGE_FILES], folder);
+  if (ran.code === 0) return "clean";
+  const failed = { failed: `git merge-file failed: ${ran.err.trim().split("\n")[0] || `exit code ${ran.code}`}` };
+  // Git's exit code is the number of conflicts, up to 127, and negative on an error (git-merge-file(1)).
+  if (ran.code > 127) return failed;
+  // A merge with conflicts always rewrites the first file, with its markers. One left as it was is a git that failed
+  // with a code that reads as a count: macOS's /usr/bin/git without Apple's developer tools prints an error and exits
+  // non-zero (Task 19's spec review), and its file has no markers to show.
+  if ((await hashFile(path.join(folder, MERGE_FILES[0]))) === before) return failed;
+  return "conflict";
 }
 
 // One git run from `cwd`, by its full path, with none of the user's git variables but the two naming the settings

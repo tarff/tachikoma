@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
@@ -78,6 +78,11 @@ import { setupNote } from "../src/core/setup.js";
 import type { Skill } from "../src/skills/load.js";
 import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "../src/tools/commands.js";
 import { writeFileTool } from "../src/tools/files.js";
+import { finishingMerge, mergeUnderWay, NOT_MERGED, nothingMerged, WHERE } from "../src/core/writerText.js";
+import { type Kit, mergeCopy } from "../src/core/writer.js";
+import { inMergeLock, mergeLockFile } from "../src/sandbox/mergeLock.js";
+import { keptCopies } from "../src/sandbox/writerCopy.js";
+import { WRITER_TOOLS } from "../src/tools/index.js";
 import { SEGMENTS } from "../src/tui/segments.js";
 import { callTool, FakeProvider, fakeWorkspace, fileTempDir, reply, standInRun, tempContext, tempDir, usage } from "./helpers.js";
 import { standinBox } from "./mcp/fake.js";
@@ -481,9 +486,18 @@ describe("waitForBackground", () => {
   // `budget`: the launch's controller, given to the session and the tasks, each of the lead's requests taken from it as
   // the request meter takes it (release 12a plan, step 19); `box`: each command's stop only starts its kill, as in the
   // sandbox, the test ending it.
+  // `kit`: a writer's kit made for the project folder (release 12b plan, step 21), and `worker`, the subagents' model.
   async function setup(
     turns: (Turn | Error)[],
-    more: { limits?: boolean; stopWhen?: (root: string) => string; commandEnded?: () => void; budget?: Budget; box?: boolean } = {},
+    more: {
+      limits?: boolean;
+      stopWhen?: (root: string) => string;
+      commandEnded?: () => void;
+      budget?: Budget;
+      box?: boolean;
+      kit?: (root: string) => Kit;
+      worker?: Provider;
+    } = {},
   ) {
     const ctx = await tempContext();
     const runs: { command: string; log: CommandLog; end: (r: ExecResult) => void; stopped: boolean }[] = [];
@@ -517,8 +531,8 @@ describe("waitForBackground", () => {
     const { budget } = more;
     const metered: Provider = budget ? { id: lead.id, complete: async (req) => (budget.takeRequest(), lead.complete(req)) } : lead;
     const tasks = new Tasks({
-      bus, max: 8, worker: () => new FakeProvider("w", []), system: "sub", tools: [], ctx: { ...ctx, executor }, ...(more.limits ? { limits } : {}),
-      ...(more.commandEnded && { commandEnded: more.commandEnded }), ...(budget && { budget }),
+      bus, max: 8, worker: () => more.worker ?? new FakeProvider("w", []), system: "sub", tools: [], ctx: { ...ctx, executor }, ...(more.limits ? { limits } : {}),
+      ...(more.commandEnded && { commandEnded: more.commandEnded }), ...(budget && { budget }), ...(more.kit && { kit: more.kit(ctx.root) }),
     });
     onTestFinished(() => tasks.close());
     const tools = shellTools(tasks, { shell: "PowerShell", headless: true });
@@ -881,6 +895,94 @@ describe("waitForBackground", () => {
     expect([s.tasks.wakes(), hits]).toEqual([true, ["cost"]]);
     expect(await s.wait(first, stop.signal)).toBeUndefined();
     expect([s.lead.seen.length, hits]).toEqual([2, ["cost"]]);
+  });
+
+  // Release 12b plan, step 21: -p's end and a writer's merge. The writer is started here in the background, as -p's
+  // wait meets one; a data folder of the test's own, which TACHI_DATA_DIR names. Its parent is made private once, as a
+  // real user's data folder is after its first use (src/auth/private.ts), so on Windows the writer's copy reads its
+  // folder's permissions with one PowerShell run and needs no repair.
+  let mergeTop: string;
+  let merges = 0;
+  beforeAll(() => {
+    mergeTop = fileTempDir("tachi-p-merge-");
+    privateDir(mergeTop);
+  });
+  // The wait for a poll that waits on the writer's copy: the slowest wait measured before the parent was made private
+  // (1,045 to 1,130 ms on 2026-12-16), times 3.07, CI's slowdown recorded in vitest.config.ts: 1,130 x 3.07 = 3,470 ms,
+  // the same rule as tests/core/writers.test.ts's COPY_WAIT_MS. A wait that passes ends at once, so the longer one
+  // costs nothing.
+  const COPY_WAIT_MS = 3_470;
+  const writerData = () => {
+    const data = path.join(mergeTop, `t${++merges}`, "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    onTestFinished(() => void vi.unstubAllEnvs());
+    return data;
+  };
+  const writes = (rel: string) => new FakeProvider("w", [callTool("w1", "write_file", { path: rel, content: "hi\n" }), reply("done")]);
+
+  it("waits at its end for a writer's merge being written, which nothing cancels, saying W77", async () => {
+    const data = writerData();
+    let free!: () => void;
+    const freed = new Promise<void>((resolve) => (free = resolve));
+    let writing = false;
+    // A stand-in merge, held while it says it writes.
+    const kit = (root: string): Kit => ({
+      folder: root, data, session: () => "s1", tools: WRITER_TOOLS, instructions: "",
+      merge: async (_copy, answer, w) => {
+        w.stage("writing");
+        writing = true;
+        await freed;
+        return { text: `${answer}, merged`, keep: false };
+      },
+    });
+    const s = await setup([reply("Started.")], { kit, worker: writes("new.txt") });
+    const notes: string[] = [];
+    s.bus.on("note", (line) => void notes.push(line));
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    const t = s.tasks.start("change things", { description: "edit", background: true, writes: true });
+    await vi.waitFor(() => expect(writing).toBe(true), { timeout: COPY_WAIT_MS });
+    let resolved = false;
+    const waited = s.wait(first, stop.signal).then((e) => ((resolved = true), e));
+    await new Promise((r) => setTimeout(r, 50));
+    expect([resolved, notes]).toEqual([false, [finishingMerge("t1")]]);
+    free();
+    expect(await waited).toBeUndefined();
+    expect(await t.done).toEqual({ state: "done", text: "done, merged" });
+  });
+
+  it("writes nothing from a writer's merge still deciding when the run ends at a hard stop, keeping its copy", async () => {
+    const data = writerData();
+    const budget = new Budget({ limits: { cost: 100 } });
+    let judged = 0;
+    // The real merge through a headless auto gate, its judge out until the merge's stop.
+    const kit = (root: string): Kit => {
+      const gate = new PermissionGate("auto", async () => false, "Not allowed in -p mode", {
+        root,
+        headless: true,
+        judge: (_action, signal) => {
+          judged++;
+          return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+        },
+      });
+      return {
+        folder: root, data, session: () => "s1", tools: WRITER_TOOLS, instructions: "",
+        merge: (copy, answer, w) => mergeCopy(copy, answer, w, { gate, folder: root, data, where: WHERE.project, filesChanged: () => {}, say: () => {} }),
+      };
+    };
+    const s = await setup([reply("Started.")], { kit, worker: writes(".vscode/settings.json"), budget });
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = s.tasks.budgetStop(budget.snapshot().blocked!)));
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    const t = s.tasks.start("change things", { description: "edit", background: true, writes: true });
+    await vi.waitFor(() => expect(judged).toBe(1), { timeout: COPY_WAIT_MS });
+    budget.settle({ units: 100 });
+    expect(budget.signal.aborted).toBe(true);
+    expect(await s.wait(first, stop.signal, undefined, () => stopping)).toBeUndefined();
+    expect(await t.done).toEqual({ state: "done", text: `done\n\n${nothingMerged("t1", NOT_MERGED.cancelled, true)}` });
+    expect(existsSync(path.join(s.ctx.root, ".vscode"))).toBe(false);
+    expect((await keptCopies("s1", data)).map((k) => k.record.id)).toEqual(["t1"]);
   });
 });
 
@@ -2332,6 +2434,43 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
         expect(running.size).toBe(0); // each let go once it ended
       });
 
+      // Release 12b plan, step 17's review (answers 36 and 38): the clean-up runs inside the project folder's merge lock
+      // Restore code takes, as a Restore under way in another window cannot be told from a crash's leftovers. The lock
+      // held by another process, as a file holding a running process's id that is not this one.
+      const heldLock = (root: string) => {
+        const data = tempDir("tachi-tidy-lock-");
+        const file = mergeLockFile(root, data);
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(file, String(process.ppid)); // running, and not this process
+        const said: string[] = [];
+        const locked = <T,>(fn: () => Promise<T>, signal?: AbortSignal) =>
+          inMergeLock(root, fn, { data, say: (line) => said.push(line), ...(signal && { signal }) });
+        return { file, said, locked };
+      };
+
+      it("waits for the folder's merge lock another process holds, removing nothing and saying W78, then clears the leftover once it is let go", async () => {
+        const f = await forked("ir-merge-lock");
+        const lock = heldLock(f.ctx.root);
+        const tidy = tidyOpened(f.fork, { dir, place: "off", workspace: f.ctx.workspace, original: "ir-merge-lock", locked: lock.locked })!;
+        await vi.waitFor(() => expect(lock.said).toEqual([mergeUnderWay(f.ctx.root)]));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect([existsSync(f.staged), f.ends()]).toEqual([true, ["start"]]);
+        unlinkSync(lock.file);
+        await tidy.ended;
+        expect([existsSync(f.staged), f.ends()]).toEqual([false, ["start", "end"]]);
+      });
+
+      it("ends quietly when stopped while it waits for the merge lock, leaving the leftover for a later run", async () => {
+        const f = await forked("ir-merge-stop");
+        const lock = heldLock(f.ctx.root);
+        const tidy = tidyOpened(f.fork, { dir, place: "off", workspace: f.ctx.workspace, original: "ir-merge-stop", locked: lock.locked })!;
+        await vi.waitFor(() => expect(lock.said).toHaveLength(1));
+        tidy.stop();
+        const ended = await tidy.ended.then(() => "resolved", (err: unknown) => `rejected: ${String(err)}`);
+        expect([ended, existsSync(f.staged), f.ends()]).toEqual(["resolved", true, ["start"]]);
+        unlinkSync(lock.file);
+      });
+
       // Q21 (a): a line that lost its line break was not saved.
       it("gives no notice for a restoring line left without its line break, and gives one, with no rewind, for a rewound line so left", () => {
         const restoring = { t: "restoring", at, id: "r1", n: 2, files: ["a.txt"], folder: "F1" };
@@ -2558,6 +2697,20 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
         expect(w.lost()).toEqual([]);
         expect(endings(next.conversation.transcript!.file)).toMatchObject([{ id: "t1", state: "lost" }]);
         expect(endings(original)).toEqual([]);
+      });
+
+      // Codex's review of release 12b (answers.md, answer 130): the window's switch is told, so the lead's places among
+      // kept writer copies follow the conversation (cli.tsx; writer.ts, leadKept).
+      it("tells the window's switch to the session it opened", () => {
+        saved(dir, "switchcmd", talk("switchcmd", "go"));
+        const told: string[] = [];
+        const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, SAVED, undefined, undefined, undefined, (next) => void told.push(next.conversation.id));
+        onTestFinished(() => w.release());
+        const next = w.branch("switchcmd", "fake:a", "a branch");
+        if ("problem" in next) throw new Error(next.problem);
+        expect(told).toEqual([]);
+        w.switched(next);
+        expect(told).toEqual([next.conversation.id]);
       });
 
       // Design, "Resume": an old "Started t2" in the history never names new work, so stop_task t2 finds no task t2.
@@ -2953,13 +3106,37 @@ describe("a sites launch", () => {
     const lines: string[] = [];
     const io = { err: (l: string) => lines.push(l), run: s.run };
     const waits = { setup: 1000, check: 1000 }; // the test's own limits
-    const opts = { network: "sites" as const, sites, limits: undefined, session: "s1", waits };
+    // The box is started inside its folder's merge lock (release 12b plan, step 31), kept in a data folder of the test's own.
+    const opts = { network: "sites" as const, sites, limits: undefined, session: "s1", waits, data: tempDir("tachi-sites-data-") };
     const started = await sandboxStart(root, ready, opts, io);
-    if (!("exit" in started)) onTestFinished(() => started.box.stop());
+    if (!("exit" in started)) onTestFinished(async () => void (await started.box.stop()));
     return { root, lines, started, calls: s.calls };
   }
   const removals = (calls: string[][]) => calls.filter((c) => c[0] === "rm" || (c[0] === "network" && c[1] === "rm"));
   const SITES = [{ name: "github.com", port: 443 }, { name: "pypi.org", port: 443 }];
+
+  // Release 12b plan, step 31: a launch starts a box over a folder inside that folder's merge lock, so a recovery or a
+  // review's apply holding it there finishes first; one that starts afterwards sees the box's label. W78 is said while
+  // it waits for another process, as a note.
+  it("starts the box only once the folder's merge lock another process holds is let go, saying W78 meanwhile", async () => {
+    const root = tempDir("tachi-box-lock-");
+    const data = tempDir("tachi-box-lock-data-");
+    const file = mergeLockFile(root, data);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, String(process.ppid)); // running, and not this process: a recovery in another launch
+    const s = stand();
+    const ready: Ready = { tag: "tachikoma-sandbox:0123456789ab", git: undefined, mounts: [], env: {}, gitOutside: false };
+    const notes: string[] = [];
+    const opts = { network: "off" as const, limits: undefined, session: "s1", waits: { setup: 1000, check: 1000 }, data };
+    const starting = sandboxStart(root, ready, opts, { err: () => {}, note: (line) => notes.push(line), run: s.run });
+    await vi.waitFor(() => expect(notes).toEqual([mergeUnderWay(root)]));
+    const before = s.calls.filter((c) => c[0] === "run").length;
+    unlinkSync(file);
+    const started = await starting;
+    if ("exit" in started) throw new Error("the launch ended");
+    onTestFinished(async () => void (await started.box.stop()));
+    expect([before, s.calls.filter((c) => c[0] === "run").length]).toEqual([0, 1]);
+  });
 
   it("the launch line says network sites (2)", async () => {
     const r = await launch(SITES);

@@ -125,6 +125,8 @@ export function fakeWorkspace(root: string, files: Record<string, string> = {}) 
     },
     // The clean-up of a swap in flight (release 9 plan, step 13): only its call is kept.
     unstage: async (left) => void calls.push(`unstage${left.staged ? ` ${left.staged}` : ""}`),
+    // The tree walk (release 12b plan, step 8): only its call is kept, and it finds nothing.
+    tree: async () => (calls.push("tree"), []),
   };
   const seen = (abs: string) => {
     const f = files[abs];
@@ -238,6 +240,13 @@ export function fileTempDir(prefix: string): string {
   fileFolders.push(dir);
   return dir;
 }
+
+// What a tachi child started by a test (tests/cli.test.ts's launch(), tests/skills/packed.test.ts's run) is not given of
+// the test's own variables (the test-env fix before release 12b plan step 30): the user's Tachikoma settings, their
+// provider keys and the providers' other variables, which the providers' libraries read on their own, and their AppData
+// folders, which the tests name inside the pretend home instead. A case still gives any of them on purpose. Git Bash is
+// still found, by git.exe's folder on PATH and Program Files (src/exec/env.ts, gitBash).
+export const USERS = /^(tachi_|anthropic_|openai_|openrouter_|moonshot_|appdata$|localappdata$)/i;
 
 export const ZERO = String.fromCharCode(0);
 // The sandbox's test project (tests/sandbox): .gitignore files at two levels (one bringing back with "!"), CRLF and

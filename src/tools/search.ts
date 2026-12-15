@@ -8,7 +8,7 @@ import { dataDir, settingsDir } from "../core/datadir.js";
 import { errorText } from "../core/types.js";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
 import type { Match } from "../exec/workspace.js";
-import { programEnvironment, resolveIn, settingsName } from "./files.js";
+import { leaves, type Place, placesIn, programEnvironment, resolveIn, settingsName } from "./files.js";
 import { defineTool, type ToolContext } from "./tool.js";
 
 export type Rules = { base: string; rules: ReturnType<typeof ignore> }[];
@@ -20,8 +20,8 @@ const posix = (p: string) => p.split(path.sep).join("/");
 // link is not followed, as git does not (gitignore(5), git 2.41), and one with more than one name is
 // checked as read_file checks a path, since it may be a hard link to a file in the data folder. `unread`, when given,
 // is told of one that is there but cannot be looked up or read, or that the check refuses (release 11 plan, step 8,
-// and its review, the user's choice); Glob and Grep give none.
-export async function rulesIn(folder: string, unread?: (p: string) => void): Promise<Rules> {
+// and its review, the user's choice); Glob and Grep give none. `places` as for resolveIn (release 12b plan, step 6).
+export async function rulesIn(folder: string, unread?: (p: string) => void, places: readonly Place[] = []): Promise<Rules> {
   const file = path.join(folder, ".gitignore");
   const kind = await lstat(file, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
     if (err.code !== "ENOENT") unread?.(file);
@@ -30,7 +30,7 @@ export async function rulesIn(folder: string, unread?: (p: string) => void): Pro
   if (!kind?.isFile()) return [];
   if (kind.nlink > 1n) {
     try {
-      resolveIn(folder, file);
+      resolveIn(folder, file, { places });
     } catch {
       unread?.(file);
       return [];
@@ -57,12 +57,18 @@ export function ignored(rules: Rules, abs: string, folder: boolean): boolean {
 const same = (a: BigIntStats | null, b: BigIntStats | null) => a !== null && b !== null && a.dev === b.dev && a.ino === b.ino;
 const id = (p: string) => stat(p, { bigint: true }).catch(() => null);
 
+type Places = { given: readonly Place[]; real: string[] };
+const NO_PLACES: Places = { given: [], real: [] };
+
 // Every file under `folder`, as git would list them: no `.git`, nothing the .gitignore files leave
 // out (a folder they leave out is not looked inside, since git cannot bring back what is in it), and
 // Tachikoma's data folder and settings files skipped. No link or junction is followed, so the walk
 // cannot loop or be led out of the folder. A folder that cannot be read is skipped, and `unread`, when
 // given, told of it, as rulesIn tells it. `settings` is what the settings folder is; a folder is
-// compared with it only when it holds a file with one of the settings files' names.
+// compared with it only when it holds a file with one of the settings files' names. `places`: the data folder's places
+// the file tools may use (files.ts, Place), as given and by their real paths; the walk goes into the data folder only on
+// the way to one, and takes rules and files there only inside one (release 12b plan, step 6). `toward`: the walk is in
+// the data folder.
 async function* walk(
   folder: string,
   rules: Rules,
@@ -70,9 +76,12 @@ async function* walk(
   settings: BigIntStats | null,
   signal?: AbortSignal,
   unread?: (p: string) => void,
+  places: Places = NO_PLACES,
+  toward = false,
 ): AsyncGenerator<string> {
   signal?.throwIfAborted();
-  const here = [...rules, ...(await rulesIn(folder, unread))];
+  const open = !toward || places.real.some((p) => !leaves(path.relative(p, folder)));
+  const here = open ? [...rules, ...(await rulesIn(folder, unread, places.given))] : rules;
   const entries = await readdir(folder, { withFileTypes: true }).catch(() => {
     unread?.(folder);
     return [];
@@ -81,35 +90,46 @@ async function* walk(
     const abs = path.join(folder, e.name);
     if (e.isSymbolicLink()) continue;
     if (e.isDirectory()) {
-      if (e.name === ".git" || ignored(here, abs, true) || same(await id(abs), data)) continue;
-      yield* walk(abs, here, data, settings, signal, unread);
-    } else if (e.isFile() && !ignored(here, abs, false) && !(settingsName(e.name) && same(await id(folder), settings))) yield abs;
+      if (e.name === ".git" || ignored(here, abs, true)) continue;
+      const inData = toward || same(await id(abs), data);
+      // A place below it, or the place it is in.
+      if (inData && !places.real.some((p) => !leaves(path.relative(abs, p)) || !leaves(path.relative(p, abs)))) continue;
+      yield* walk(abs, here, data, settings, signal, unread, places, inData);
+    } else if (open && e.isFile() && !ignored(here, abs, false) && !(settingsName(e.name) && same(await id(folder), settings))) yield abs;
   }
 }
 
 // The search tools' start, checked as read_file checks a path: refused in the data folder, and outside the project
 // only once the user allows it. The Workspace's find and search take it after this (release 7 plan, Task 14).
 async function allowed(start: string, ctx: ToolContext, verb: string): Promise<void> {
-  const { outside, shown } = await ctx.workspace.resolve(start);
-  await ctx.gate.require({ kind: "read", outside, summary: `${verb} ${shown}` }, ctx.signal);
+  const { outside, shown, readOnly } = await ctx.workspace.resolve(start);
+  // A kept copy's folder, a place for reading only, with no question, as read_file reads it (release 12b plan, step 20's
+  // review, F1).
+  await ctx.gate.require({ kind: "read", outside: outside && !readOnly, summary: `${verb} ${shown}` }, ctx.signal);
 }
 
 // The files under `abs`, a folder or one file, once checked, with the project's .gitignore rules from the root down
-// when it is inside the project: LocalWorkspace's walk (exec/local.ts). `unread` as for walk.
+// when it is inside the project: LocalWorkspace's walk (exec/local.ts). `unread` as for walk. `places` as for resolveIn:
+// a folder on the way down that is in the data folder and in none of them gives no rules (release 12b plan, step 6).
 export async function* filesIn(
   root: string,
   abs: string,
   outside: boolean,
   signal?: AbortSignal,
   unread?: (p: string) => void,
+  places: readonly Place[] = [],
 ): AsyncGenerator<string> {
   const real = await realpath(abs);
+  // Only the places that count (files.ts, placesIn): one that is the data folder or holds it opens nothing (step 6's review).
+  const open: Places = { given: places, real: placesIn(places).map((p) => p.real) };
+  const data = open.real.length ? await realpath(dataDir()).catch(() => undefined) : undefined;
+  const shut = (folder: string) => data !== undefined && !leaves(path.relative(data, folder)) && !open.real.some((p) => !leaves(path.relative(p, folder)));
   // The rules of each folder above the start, from the project root down; the walk reads the start's own.
   const rules: Rules = [];
   if (!outside) {
     let folder = await realpath(root);
     for (const part of path.relative(folder, real).split(path.sep).filter(Boolean)) {
-      rules.push(...(await rulesIn(folder, unread)));
+      if (!shut(folder)) rules.push(...(await rulesIn(folder, unread, places)));
       folder = path.join(folder, part);
     }
   }
@@ -117,7 +137,7 @@ export async function* filesIn(
     if (!ignored(rules, real, false)) yield real;
     return;
   }
-  yield* walk(real, rules, await id(dataDir()), await id(settingsDir()), signal, unread);
+  yield* walk(real, rules, await id(dataDir()), await id(settingsDir()), signal, unread, open);
 }
 
 // Lines up to the size every tool's output is cut at, leaving room for the note of how many more;
@@ -224,13 +244,15 @@ function grep(pattern: string, files: { abs: string; shown: string }[], signal?:
   });
 }
 
-// The lines matching `pattern` in the files `walked` gives, narrowed by `glob`: LocalWorkspace's search.
+// The lines matching `pattern` in the files `walked` gives, narrowed by `glob`: LocalWorkspace's search. `places` as for
+// resolveIn (release 12b plan, step 6).
 export async function searchIn(
   root: string,
   walked: AsyncIterable<string>,
   pattern: string,
   glob: string | undefined,
   signal?: AbortSignal,
+  places: readonly Place[] = [],
 ): Promise<{ matches: Match[]; beyond: number }> {
   const name = glob?.replaceAll("\\", "/");
   const base = await realpath(root);
@@ -244,7 +266,7 @@ export async function searchIn(
     // the check took about 1.5 ms a file on Windows (measured 2026-10-26).
     if (((await id(f))?.nlink ?? 0n) > 1n) {
       try {
-        resolveIn(root, f);
+        resolveIn(root, f, { places });
       } catch {
         continue;
       }

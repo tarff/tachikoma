@@ -46,6 +46,7 @@ import type { Effort } from "../../src/providers/anthropic.js";
 import { ChatGPTProvider } from "../../src/providers/chatgpt.js";
 import { OpenAIProvider } from "../../src/providers/openai.js";
 import { fitted, LIMITS } from "../../src/providers/pictures.js";
+import { inMergeLock } from "../../src/sandbox/mergeLock.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
 import { type Offer, OFFER_REQUEST } from "../../src/skills/offer.js";
@@ -1074,7 +1075,7 @@ describe("Session, saved and loaded", { timeout: 15_000 }, () => {
     await session.send("write it");
     // The prompt joins the shortening's message, so user and assistant messages alternate (Task 12).
     expect(lead.seen[0]).toEqual([{ role: "user", parts: [...summary.parts, ...typed("write it").parts] }]);
-    const asked = texts(judge.seen[0]![0]!)[0]!.split("\n"); // the prompts' block, then the calls' (judge.ts, request)
+    const asked = texts(judge.seen[0]![0]!)[1]!.split("\n"); // the prompts' block, then the calls' (judge.ts, request)
     expect(JSON.parse(asked[1]!)).toEqual(["ping it", "thanks", "write it"]);
     expect(JSON.parse(asked[4]!).map((c: { name: string }) => c.name)).toEqual(["echo", "write_file"]);
     expect(JSON.parse(asked[4]!)[0]).toEqual({ name: "echo", input: { text: "ping" } });
@@ -8434,6 +8435,7 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
         live?: boolean;
         losing?: boolean;
         leftovers?: { ended: Promise<void>; stop: () => void };
+        locked?: ToolContext["locked"];
       } = {},
     ) => {
       const s = saving();
@@ -8453,7 +8455,7 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
       const memory = dropping();
       const place = o.live ? "live" : "off";
       const session = new Session({ lead: new FakeProvider("a", [...writes(1), ...writes(2), ...writes(3)]), tools: [writeFileTool], system: "t",
-        ctx: { ...ctx, workspace }, bus, id: s.id, transcript: t, memory, rewinding: o.reads ?? rereads(), copies: place,
+        ctx: { ...ctx, workspace, ...(o.locked && { locked: o.locked }) }, bus, id: s.id, transcript: t, memory, rewinding: o.reads ?? rereads(), copies: place,
         checkpoints: new Checkpoints(workspace, place), ...(o.leftovers && { leftovers: o.leftovers }) });
       await session.send("one");
       await session.send("two");
@@ -8501,6 +8503,30 @@ describe("Session, rewinding the conversation", { timeout: 15_000 }, () => {
       expect(got).toMatchObject({ kind: "done", put: 1, unknown: [{ path: c.real[1], error: "the answer was lost" }], conversation: "done" });
       expect(savedLines(c.t).at(-1)).toEqual({ t: "rewound", at: expect.any(String), n: 2, id: expect.any(String), skipped: [c.real[1]] });
       expect(c.session.prompts).toEqual(["one"]);
+    });
+
+    // Release 12b plan, step 14 (A6): the rewind's own call of putBack, and Restore code, put files back inside the merge
+    // lock the session's tools are given, so a merge into the lead's folder and a restore never write at once.
+    it("puts files back inside the lock its tools are given, in Restore code and in the rewind alike", async () => {
+      const data = tempDir("tachi-both-data-");
+      const locked = <T,>(fn: () => Promise<T>) => inMergeLock(data, fn, { data });
+      const c = await both({ locked });
+      for (const [n, restore, after] of [
+        [2, () => c.session.restoreCode(2, async () => true), ["a1", "b1"]],
+        [1, () => c.session.restoreBoth(1, async () => true), ["a0", "b0"]],
+      ] as const) {
+        let open!: () => void;
+        const holding = locked(() => new Promise<void>((resolve) => (open = resolve)));
+        await sleep(50);
+        const before = c.contents();
+        const restoring = restore();
+        await sleep(50);
+        expect([n, c.contents()]).toEqual([n, before]);
+        open();
+        await holding;
+        expect(await restoring).toMatchObject({ kind: "done", put: 2 });
+        expect(c.contents()).toEqual(after);
+      }
     });
 
     // Step 15's review (the user's choice): the launch's clean-up of an interrupted restore and Restore code's own must

@@ -610,8 +610,9 @@ export interface Start {
 // settles. `started()` gives each start; `order()`
 // the calls and starts as they came, each call by its verb and the kill as "kill". `killAll()`, in a test's cleanup
 // once its servers are stopped and before its folder is removed, kills those still running, as a stop with `exit`, or
-// one whose kill in the box failed, ends only the stand-in; then it waits for each stand-in to exit (below).
-export function standinBox(dir: string, opts: { kind?: "live" | "copy"; gone?: string } = {}) {
+// one whose kill in the box failed, ends only the stand-in; then it waits for each stand-in to exit (below). `id`: the
+// box's id in place of "b0x", as a writer's own box has one of its own (release 12b plan, step 29).
+export function standinBox(dir: string, opts: { kind?: "live" | "copy"; gone?: string; id?: string } = {}) {
   const record = path.join(dir, `docker-${++made}.jsonl`);
   const calls: string[][] = [];
   const kills: (Answer | Promise<Answer>)[] = [];
@@ -672,7 +673,8 @@ export function standinBox(dir: string, opts: { kind?: "live" | "copy"; gone?: s
     }
   };
   const program = { file: process.execPath, args: [STANDIN, record] };
-  const box: McpBox = { id: "b0x", kind: opts.kind ?? "live", state: new BoxState("b0x", run), run, program };
+  const id = opts.id ?? "b0x";
+  const box: McpBox = { id, kind: opts.kind ?? "live", state: new BoxState(id, run), run, program };
   return { box, calls, kills, inspects, started, order, killAll };
 }
 

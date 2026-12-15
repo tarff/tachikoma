@@ -1,6 +1,7 @@
 import { shellFor } from "../exec/local.js";
 import { rules, type Site } from "../sandbox/sites.js";
 import type { Git, Setup } from "./types.js";
+import { writerPrompt } from "./writerText.js";
 
 // The git line (system prompt design, "Git"; the user's words, 2026-11-17), for the case setupOf finds (clilib.ts). A
 // setup note gives the new one when it differs from the one last told (setup.ts).
@@ -120,4 +121,11 @@ export function subagentPrompt(root: string, memory = false): string {
       : "You can only read, with read_file, find_files and search_files. Call them directly.",
     "When you know the answer, reply with what you found, citing file paths and line numbers. Your last reply is all the lead sees, so put everything it needs there.",
   ].join("\n");
+}
+
+// W63, a writing subagent's own prompt in place of subagentPrompt's lines (release 12b plan, step 18), also fixed for its
+// whole conversation: `root` is its copy's work/ folder, and its third line names `tools`, Tachikoma's own tools it was
+// given, less those a skill took away (`takenAway`), so it names only the tools it really has.
+export function writerSubagentPrompt(root: string, tools: readonly string[], takenAway: readonly string[] = []): string {
+  return writerPrompt(root, tools.filter((name) => !takenAway.includes(name)));
 }

@@ -1,6 +1,7 @@
 # The type check, the build and the tests on a clean Windows machine, for each pull request and each push to main. A
 # trial (user, 2026-11-07): Windows only, as the tests have passed only there; Linux, macOS and the fresh-install check
-# come with release 14. Until then one test file also runs on Linux (the `linux-mode` job below). Packages install
+# come with release 14. Until then the `linux-mode` job below also runs four test files on Linux: the superpowers
+# script's and release 12b's merge test files. Packages install
 # through Socket Firewall (sfw), as every registry install does here.
 name: CI
 
@@ -64,14 +65,71 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       # external.test.ts is left out, as on the user's PC. TACHI_TEST_SEARCH_PYTHON (set above) runs the tests that need
-      # search's real Python; TACHI_TEST_SEARCH_REQUIRED makes them fail, not skip, if it names no Python.
-      - run: node node_modules/vitest/vitest.mjs run --exclude tests/tui/external.test.ts
+      # search's real Python; TACHI_TEST_SEARCH_REQUIRED makes them fail, not skip, if it names no Python. Release 12b's
+      # four writer test files are left out here too and run in the next step, and app.test.tsx and cli.test.ts run in
+      # the test-big job below (each --exclude adds to the config's).
+      - run: node node_modules/vitest/vitest.mjs run --exclude tests/tui/external.test.ts --exclude tests/core/writers.test.ts --exclude tests/sandbox/mergeRecover.test.ts --exclude tests/sandbox/writerBox.test.ts --exclude tests/sandbox/writerCopy.test.ts --exclude tests/tui/app.test.tsx --exclude tests/cli.test.ts
+        env:
+          TACHI_TEST_SEARCH_REQUIRED: "1"
+      # Release 12b's writer test files, one file at a time (answers.md, answer 125): in the full parallel run on the
+      # user's PC 32 of their tests failed on waits that ran out, and each file passed alone. Their limits are not
+      # changed; any new one is to be sized from this step's CI log. It runs and reports even when the step above fails,
+      # but not in a run that was cancelled.
+      - if: ${{ !cancelled() }}
+        run: node node_modules/vitest/vitest.mjs run --no-file-parallelism tests/core/writers.test.ts tests/sandbox/mergeRecover.test.ts tests/sandbox/writerBox.test.ts tests/sandbox/writerCopy.test.ts
+        env:
+          TACHI_TEST_SEARCH_REQUIRED: "1"
+
+  # The two largest test files, on a machine of their own (run 49657152686: app.test.tsx 1,198 s and cli.test.ts 999 s
+  # of the job above's 1,576 s test step, which then hit the job's limit). The set-up steps are the job above's, but
+  # for the checks these two files do not use; cli.test.ts needs search's real Python.
+  test-big:
+    runs-on: windows-latest
+    # The same limit as the job above.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24" # the major version the tests pass on locally
+      - uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        with:
+          mode: firewall-free
+      # As in the job above: sfw runs as a copy named sfw.exe.
+      - run: |
+          $sfw = (Get-Command sfw).Path
+          Copy-Item $sfw "$sfw.exe"
+          & "$sfw.exe" npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path node_modules\typescript)) { throw "sfw npm ci installed nothing" }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.13"
+      - run: |
+          sfw.exe pip install uv==0.13.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((uv --version) -notmatch '^uv 0\.13\.5( |$)') { throw "sfw pip install did not install uv 0.13.5" }
+      - run: |
+          sfw.exe uv sync --locked --only-group test --exclude-newer "7 days"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = "$env:UV_PROJECT_ENVIRONMENT\Scripts\python.exe"
+          & $python -I -c "import numpy, mcp"
+          if ($LASTEXITCODE -ne 0) { throw "sfw uv sync installed nothing" }
+          "TACHI_TEST_SEARCH_PYTHON=$python" | Out-File -FilePath $env:GITHUB_ENV -Append
+        working-directory: search
+        env:
+          UV_NO_CONFIG: "1"
+          UV_PYTHON: ${{ steps.python.outputs.python-path }}
+          UV_PYTHON_DOWNLOADS: never
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}\search-test-env
+      - run: node node_modules/vitest/vitest.mjs run tests/tui/app.test.tsx tests/cli.test.ts
         env:
           TACHI_TEST_SEARCH_REQUIRED: "1"
 
   # The script that brings in superpowers gives an executable file its mode on disk on Linux and macOS; Windows has no
-  # such bit, so the job above skips that test. This job runs the script's test file on Linux (user, 2026-12-09), until
-  # release 14 runs the whole suite there.
+  # such bit, so the job above skips that test. This job runs the script's test file on Linux (user, 2026-12-09), with
+  # release 12b's merge test files named in its last step, until release 14 runs the whole suite there.
   linux-mode:
     runs-on: ubuntu-latest
     # Not measured yet: the same limit as the job above.
@@ -88,4 +146,6 @@ jobs:
       - run: |
           sfw npm ci
           test -d node_modules/typescript || { echo "sfw npm ci installed nothing"; exit 1; }
-      - run: node node_modules/vitest/vitest.mjs run tests/scripts/updateSuperpowers.test.ts
+      # With the Linux-only host tests of release 12b's merge, which all live in mergeLinux.test.ts (release 12b plan,
+      # section 4), and the merge's and its recovery's tests for every system, which the job above runs only on Windows.
+      - run: node node_modules/vitest/vitest.mjs run tests/scripts/updateSuperpowers.test.ts tests/sandbox/mergeLinux.test.ts tests/sandbox/merge.test.ts tests/sandbox/mergeRecover.test.ts

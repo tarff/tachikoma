@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,7 @@ import type { DockerRun } from "../../src/sandbox/docker.js";
 import { atExit, type SitesNet } from "../../src/sandbox/executor.js";
 import {
   BOX_CHECK,
+  boxCheck,
   checkSites,
   holdLine,
   leftLine,
@@ -337,13 +339,27 @@ describe("checkSites", () => {
     expect(fake.calls).toEqual([
       ["network", "inspect", "--format", "{{json .IPAM.Config}}", NET.network],
       ["inspect", "--format", "{{json .NetworkSettings.Networks}}", "b0x"],
-      ["exec", "-i", "b0x", "node", "-", NET.address, String(NET.port), NET.check],
+      ["exec", "-i", "b0x", "node", "-", NET.address, String(NET.port), NET.check, NET.check],
       ["logs", NET.proxy],
     ]);
     expect(fake.options[2]!.input!.toString()).toBe(BOX_CHECK);
     const signal = fake.options[0]!.signal;
     expect(signal).toBeInstanceOf(AbortSignal);
     expect(fake.options.every((o) => o?.signal === signal)).toBe(true);
+  });
+
+  // Release 12b plan, step 28: a writer's check gives the script a lookup name of its own beside the check's name, and
+  // passes only on a line holding exactly that name: the check's own line, as the lead's check leaves it, is not enough.
+  it("with a lookup name of its own, passes only on a line holding exactly that name", async () => {
+    const asked = `ab12.${NET.check}`;
+    const lines = (...l: string[]) => (a: string[]) =>
+      a[0] === "logs" ? ok(`${FIRST}\n${l.map((x) => JSON.stringify({ lookup: x })).join("\n")}\n`) : undefined;
+    const fake = checking({}, lines(asked));
+    expect(await checkSites(NET, "b0x", fake.run, LIMIT * 100, asked)).toBeUndefined();
+    expect(fake.calls[2]).toEqual(["exec", "-i", "b0x", "node", "-", NET.address, String(NET.port), NET.check, asked]);
+    const missed = "the box's lookup did not reach the proxy";
+    expect(await checkSites(NET, "b0x", checking({}, lines(NET.check)).run, LIMIT * 100, asked)).toBe(missed);
+    expect(await checkSites(NET, "b0x", checking({}, lines(`cd34.${NET.check}`, `x${asked}`)).run, LIMIT * 100, asked)).toBe(missed);
   });
 
   type Docker = Parameters<typeof checking>[1];
@@ -462,5 +478,69 @@ describe("checkSites", () => {
   it("the box's script stands alone", () => {
     expect(BOX_CHECK).toContain("python3");
     expect(BOX_CHECK).not.toMatch(/require\(["'](?!node:)/);
+  });
+});
+
+// Release 12b plan, step 28: the box's script itself, run here with stand-in modules that record what it looks up and
+// which tunnels it asks the proxy for. The proxy opens its test tunnel only for the check's name on 443
+// (src/sandbox/proxy.ts), so the tunnels keep that name whatever name is looked up.
+describe("the box's check script", () => {
+  async function script(args: string[]) {
+    const looked: string[] = [];
+    const tunnels: string[] = [];
+    const check = args[2]!;
+    const socket = (host: string) => {
+      const s = new EventEmitter() as EventEmitter & { write: (t: string) => boolean; destroy: () => void };
+      s.destroy = () => {};
+      if (host === "192.0.2.1") {
+        setImmediate(() => s.emit("error", Object.assign(new Error("unreachable"), { code: "ENETUNREACH" })));
+        return s;
+      }
+      s.write = (text: string) => {
+        const target = /^CONNECT (\S+) /.exec(text)?.[1];
+        if (target === undefined) setImmediate(() => s.emit("close"));
+        else {
+          tunnels.push(target);
+          const answer = target === `${check}:443` ? "HTTP/1.1 200 Connection established" : "HTTP/1.1 403 refused";
+          setImmediate(() => s.emit("data", Buffer.from(`${answer}\r\n\r\n`)));
+        }
+        return true;
+      };
+      setImmediate(() => s.emit("connect"));
+      return s;
+    };
+    const modules: Record<string, unknown> = {
+      "node:fs": { readFileSync: () => "" },
+      "node:net": { connect: (_port: number, host: string) => socket(host) },
+      "node:dns": {
+        lookup: (name: string, done: (e: unknown) => void) => {
+          looked.push(name);
+          setImmediate(() => done(Object.assign(new Error("refused"), { code: "EAI_AGAIN" })));
+        },
+      },
+      "node:child_process": { spawnSync: () => ({ error: Object.assign(new Error("none"), { code: "ENOENT" }) }) },
+    };
+    let out = "";
+    const write = vi.spyOn(process.stdout, "write").mockImplementation((t) => ((out += String(t)), true));
+    try {
+      boxCheck(((m: string) => modules[m]) as unknown as NodeJS.Require, args, "");
+      await vi.waitFor(() => expect(out).not.toBe(""));
+    } finally {
+      write.mockRestore();
+    }
+    return { looked, tunnels, answer: JSON.parse(out) as Record<string, { status?: string }> };
+  }
+
+  it("looks up the lookup name it is given and asks for tunnels by the check's name", async () => {
+    const got = await script(["172.23.0.2", "40103", "c0ffee.invalid", "ab12.c0ffee.invalid"]);
+    expect(got.looked).toEqual(["ab12.c0ffee.invalid"]);
+    expect(got.tunnels).toEqual(["unlisted.c0ffee.invalid:443", "c0ffee.invalid:443"]);
+    expect(got.answer.tunnel!.status).toBe("HTTP/1.1 200 Connection established");
+  });
+
+  it("given the check's name for both, as the lead's check gives it, sends what it sent before", async () => {
+    const got = await script(["172.23.0.2", "40103", "c0ffee.invalid", "c0ffee.invalid"]);
+    expect(got.looked).toEqual(["c0ffee.invalid"]);
+    expect(got.tunnels).toEqual(["unlisted.c0ffee.invalid:443", "c0ffee.invalid:443"]);
   });
 });

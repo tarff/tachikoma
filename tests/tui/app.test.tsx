@@ -12,7 +12,7 @@ import chalk from "chalk";
 import { Completions } from "openai/resources/chat/completions";
 import { type BetaMessage, Messages } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { Models } from "@anthropic-ai/sdk/resources/models";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, onTestFinished, vi } from "vitest";
 import { privateDir } from "../../src/auth/private.js";
 import { askServers, type Given, newSaved, WindowSessions } from "../../src/clilib.js";
 import { type Answers, answersFor, launchAnswers } from "../../src/mcp/answers.js";
@@ -48,11 +48,11 @@ import { type MemoryState, NO_UV } from "../../src/memory/memory.js";
 import { LESSONS } from "../../src/memory/paths.js";
 import { Saver } from "../../src/memory/saver.js";
 import { lessonLabel } from "../../src/tools/memory.js";
-import { Tasks } from "../../src/core/tasks.js";
+import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { DEFAULT_TIMEOUT, firstLine, shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool } from "../../src/tools/files.js";
-import { SUBAGENT_TOOLS, TOOLS } from "../../src/tools/index.js";
+import { SUBAGENT_TOOLS, TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { skillTool } from "../../src/tools/skill.js";
 import {
   AFTER_OFFER, DRAFT_OPENING, draftRequest, NOTHING_TO_DRAFT, TOO_LONG_TO_DRAFT, TOOL_CALL_DRAFT,
@@ -72,6 +72,11 @@ import { dangers, NO_RULES } from "../../src/safety/rules.js";
 import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState } from "../../src/sandbox/executor.js";
+import { checkMerge, writeMerge } from "../../src/sandbox/merge.js";
+import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
+import { keptCopies } from "../../src/sandbox/writerCopy.js";
+import { type Kit, mergeCopy } from "../../src/core/writer.js";
+import { finishingMerge, NOT_MERGED, nothingMerged, WHERE } from "../../src/core/writerText.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { answerFor, saveAnswer } from "../../src/search/asked.js";
 import { envPython, type Installed, isInstalled, type Ready } from "../../src/search/install.js";
@@ -133,6 +138,11 @@ vi.mock("../../src/settingsWatch.js", async (importOriginal) => {
       return real.watchSettings(...args);
     },
   };
+});
+// A writer's merge's check and write run as they are, unless a test holds one (holdMerge, release 12b plan, step 21).
+vi.mock("../../src/sandbox/merge.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../src/sandbox/merge.js")>();
+  return { ...real, checkMerge: vi.fn(real.checkMerge), writeMerge: vi.fn(real.writeMerge) };
 });
 
 // Wait until the screen shows `text`; the session runs real file I/O in the background.
@@ -293,6 +303,13 @@ async function mount(
     // The launch's budget controller, as cli.tsx gives it to the session (release 12a plan, step 14), the hooks (step 18),
     // the tasks and the window (step 20); none when not given.
     budget?: Budget;
+    // The merge lock the window's sessions take for /resume's and /branch's clean-ups, as cli.tsx gives it (release 12b
+    // plan, step 17's review); none when not given.
+    locked?: WindowSessions["locked"];
+    // A writer's kit as cli.tsx makes it with the sandbox off (release 12b plan, steps 20 and 21): delegate's `write`,
+    // its copies in session s1's folder of a data folder of the mount's own, which TACHI_DATA_DIR names, merged into the
+    // project through the mount's gate; none when not given.
+    writes?: boolean;
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -329,6 +346,19 @@ async function mount(
       bus,
       opts.budget, // as cli.tsx gives the launch's (release 12a plan, step 18)
     );
+  const data = opts.writes ? path.join(tempDir("tachi-app-writers-"), "data") : undefined;
+  if (data) vi.stubEnv("TACHI_DATA_DIR", data);
+  const kit: Kit | undefined = data === undefined ? undefined : {
+    folder: ctx.root,
+    data,
+    session: () => "s1",
+    tools: WRITER_TOOLS,
+    instructions: "",
+    merge: (copy, answer, writer) =>
+      mergeCopy(copy, answer, writer, {
+        gate, folder: ctx.root, data, where: WHERE.project, filesChanged: () => session.filesMayHaveChanged(), say: (line) => bus.emit("note", line),
+      }),
+  };
   const tasks = new Tasks({
     bus,
     max: 8,
@@ -339,6 +369,7 @@ async function mount(
     transcript: () => session.transcript, // as cli.tsx gives it
     ...(hooks ? { hooks } : {}),
     ...(opts.budget ? { budget: opts.budget } : {}),
+    ...(kit ? { kit } : {}),
   });
   // The launch's controller as cli.tsx wires it (release 12a plan, step 20): its hits become the `limit` event, in the
   // plan's section 3.10 form, and its stopper stops the tasks, the stop kept until it settles for the window's close.
@@ -368,7 +399,7 @@ async function mount(
   // The launch's place "off", as cli.tsx gives it with no sandbox, where an opened session's leftovers are cleared
   // (release 9 plan, step 18: the user's answer).
   const offered = { ...start, tools: () => start.tools };
-  const windowSessions = new WindowSessions(sessions, offered, { setup: OFF, full: opts.prompt ?? "t" }, opened, "off");
+  const windowSessions = new WindowSessions(sessions, offered, { setup: OFF, full: opts.prompt ?? "t" }, opened, "off", opts.locked);
   const mcp = opts.mcp && { project: [], ...opts.mcp(bus) };
   if (mcp) onTestFinished(() => mcp.servers.stopAll());
   if (mcp && hooks) mcp.servers.forms.useHooks(hooks); // as cli.tsx gives the servers' forms the hooks (release 8c plan, Task 12)
@@ -520,7 +551,7 @@ async function mount(
   app.stdout.emit("resize");
   if (opened) session.load(opened.conversation); // once the App listens, as cli.tsx loads it
   await tick();
-  return { app, session, ctx, bus, tasks, historyFile, sessions, mouse, copies, gate, pictures, hooks, mcp, ask: (...a: Parameters<Ask>) => ask(...a) };
+  return { app, session, ctx, bus, tasks, historyFile, sessions, mouse, copies, gate, pictures, hooks, mcp, data, ask: (...a: Parameters<Ask>) => ask(...a) };
 }
 
 async function type(app: ReturnType<typeof render>, text: string) {
@@ -1406,6 +1437,149 @@ describe("App", () => {
     });
   });
 
+  // Release 12b plan, step 20 (answers.md, answers 49 to 51): a merge question carries its writer's copy, and its changes
+  // key, v by default, named in a grey row under the question's note, opens the copy on the review screen read-only.
+  // Nothing applies from there; leaving it draws the same question again, unanswered, which a yes then answers. The App's
+  // ask is called directly, as the gate's mergeAsks calls it.
+  const merging = () => {
+    const dir = tempDir("tachi-merge-q-");
+    const root = path.join(dir, "project");
+    const folder = path.join(dir, "data", "writers", "s1", "t1");
+    for (const at of [root, path.join(folder, "base"), path.join(folder, "work")]) mkdirSync(at, { recursive: true });
+    for (const at of [root, path.join(folder, "base")]) writeFileSync(path.join(at, "a.txt"), "one\ntwo\n");
+    writeFileSync(path.join(folder, "work", "a.txt"), "one\nTWO\n");
+    const st = statSync(path.join(folder, "base", "a.txt"));
+    const sha = createHash("sha256").update("one\ntwo\n").digest("hex");
+    const manifest = { session: "s1", pid: process.pid, root, at: new Date().toISOString(), entries: { "a.txt": { type: "file" as const, sha256: sha, exec: false, size: st.size, mtimeMs: st.mtimeMs } }, leftOut: [] };
+    const stop = new AbortController();
+    const owner: Owner = { name: "t1 (edit)", signal: stop.signal, stop: () => stop.abort(), id: "t1" };
+    return { root, folder, owner, changes: { session: "s1", folder, manifest, protection: { hooks: [], files: [] } } };
+  };
+  const MERGE = "merge t1 (edit)'s changes into your project: 1 file";
+  const W74_NOTE = "A no leaves these out; its other changes merge either way.";
+
+  it.each([true, false])("names the changes key under a merge question's note, opens the changes read-only, and comes back to it (full screen: %s)", async (full) => {
+    await inColour(1, async () => {
+      const m = merging();
+      const { app, ask } = await mount([], { full });
+      const asking = ask(MERGE, "changed a.txt", m.owner, undefined, [], W74_NOTE, undefined, undefined, undefined, m.changes);
+      let answered: boolean | undefined;
+      void asking.then((ok) => (answered = ok));
+      await untilOnScreen(app, `Allow ${MERGE}?`, full);
+      const frame = app.lastFrame()!;
+      expect(frame).toContain(`\u001b[90m${W74_NOTE}`);
+      expect(frame).toContain("\u001b[90mv shows the changes");
+      expect(frame.indexOf(W74_NOTE)).toBeLessThan(frame.indexOf("v shows the changes"));
+      expect(frame.indexOf("v shows the changes")).toBeLessThan(frame.indexOf(`\u001b[33mAllow ${MERGE}`));
+      await press(app, "v");
+      await until(app, "Review the copy's changes: 1 file. Enter diff · q Esc back");
+      expect(app.lastFrame()).not.toContain(`Allow ${MERGE}`);
+      // Nothing applies, keeps, skips or discards from here, and no key answers the question.
+      await press(app, "a", " ", "l", "d", "y", "n");
+      expect(app.lastFrame()).toContain("Review the copy's changes: 1 file.");
+      expect(readFileSync(path.join(m.root, "a.txt"), "utf8")).toBe("one\ntwo\n");
+      expect(existsSync(m.folder)).toBe(true);
+      await press(app, "\r");
+      await until(app, "+TWO");
+      await press(app, "q");
+      await until(app, "Review the copy's changes: 1 file.");
+      await press(app, "q");
+      await untilOnScreen(app, `Allow ${MERGE}?`, full);
+      expect(app.lastFrame()).toContain("v shows the changes");
+      expect(answered).toBeUndefined();
+      await press(app, "y");
+      expect(await asking).toBe(true);
+      expect(readFileSync(path.join(m.root, "a.txt"), "utf8")).toBe("one\ntwo\n");
+    });
+  });
+
+  it("names the key a rebinding gives confirm:changes, and draws no changes line for a question without a copy or with no key bound", async () => {
+    await inColour(1, async () => {
+      const m = merging();
+      const rebound = new Bindings(tableOf({ ...DEFAULTS, Confirmation: { ...DEFAULTS.Confirmation, v: null, c: "confirm:changes" } }));
+      const { app, ask } = await mount([], { full: true, bindings: rebound });
+      const asking = ask(MERGE, "changed a.txt", m.owner, undefined, [], undefined, undefined, undefined, undefined, m.changes);
+      await until(app, "c shows the changes");
+      expect(app.lastFrame()).not.toContain("v shows the changes");
+      await press(app, "c");
+      await until(app, "Review the copy's changes: 1 file.");
+      await press(app, "\u0003"); // Ctrl-C leaves the screen, as q does, the question still open
+      await until(app, "c shows the changes");
+      await press(app, "n");
+      expect(await asking).toBe(false);
+      const plain = ask("read /made/up/notes.txt", undefined, undefined, undefined, [], W74_NOTE);
+      await until(app, "Allow read /made/up/notes.txt?");
+      expect(app.lastFrame()).not.toContain("shows the changes");
+      await press(app, "c");
+      expect(app.lastFrame()).not.toContain("Review the copy's changes");
+      await press(app, "n");
+      expect(await plain).toBe(false);
+      const unbound = await mount([], { full: true, bindings: new Bindings(tableOf({ ...DEFAULTS, Confirmation: { ...DEFAULTS.Confirmation, v: null } })) });
+      const none = unbound.ask(MERGE, "changed a.txt", m.owner, undefined, [], undefined, undefined, undefined, undefined, m.changes);
+      await until(unbound.app, `Allow ${MERGE}`);
+      expect(unbound.app.lastFrame()).not.toContain("shows the changes");
+      await press(unbound.app, "y");
+      expect(await none).toBe(true);
+    });
+  });
+
+  // Step 20's review (F2): a merge question's words name its subagent already, so the App does not name it again.
+  it.each([
+    ["W73", undefined],
+    ["W74", W74_NOTE],
+  ])("names the subagent once in a merge question (%s)", async (_w, note) => {
+    const m = merging();
+    const { app, ask } = await mount([], { full: true });
+    const asking = ask(MERGE, "changed a.txt", m.owner, undefined, [], note, undefined, undefined, undefined, m.changes);
+    await until(app, "v shows the changes");
+    const frame = app.lastFrame()!;
+    expect(frame).toContain(`Allow ${MERGE}?`);
+    expect(frame.split("\n").find((l) => l.includes("Allow "))!.split("t1 (edit)")).toHaveLength(2);
+    await press(app, "n");
+    expect(await asking).toBe(false);
+  });
+
+  it("closes the changes screen when its question is cancelled meanwhile", async () => {
+    const m = merging();
+    const { app, ask } = await mount([], { full: true });
+    const asking = ask(MERGE, "changed a.txt", m.owner, undefined, [], undefined, undefined, undefined, undefined, m.changes);
+    await until(app, "v shows the changes");
+    await press(app, "v");
+    await until(app, "Review the copy's changes: 1 file.");
+    m.owner.stop();
+    expect(await asking).toBe(false);
+    await waitFor(() => !app.lastFrame()!.includes("Review the copy's changes"));
+  });
+
+  // A hand test: the one Esc that leaves the changes screen must not also reach the merge question, where Esc is no.
+  it.each([
+    ["after reading a diff", true],
+    ["straight from the list", false],
+  ])("leaves the changes screen with one Esc %s, the merge question still open and unanswered", async (_how, diff) => {
+    const m = merging();
+    const { app, ask } = await mount([], { full: true });
+    const asking = ask(MERGE, "changed a.txt", m.owner, undefined, [], undefined, undefined, undefined, undefined, m.changes);
+    let answered: boolean | undefined;
+    void asking.then((ok) => (answered = ok));
+    await until(app, "v shows the changes");
+    await press(app, "v");
+    await until(app, "Review the copy's changes: 1 file.");
+    if (diff) {
+      await press(app, "\r");
+      await until(app, "+TWO");
+      await press(app, "q");
+      await until(app, "Review the copy's changes: 1 file.");
+    }
+    await press(app, "\u001b");
+    await waitFor(() => !app.lastFrame()!.includes("Review the copy's changes"));
+    await tick();
+    expect(answered).toBeUndefined();
+    expect(app.lastFrame()).toContain(`Allow ${MERGE}?`);
+    await press(app, "y");
+    expect(await asking).toBe(true);
+  });
+
+
   // Release 7 plan, Task 8's code review: a question too long to fit moves into the conversation, its red lines with it,
   // in red, under its heading and above its text, so its short line's "shown above" shows the dangers too.
   it("puts a moved question's red lines in the conversation, above its text", async () => {
@@ -2130,6 +2304,19 @@ describe("App's background subagents", () => {
     expect(app.lastFrame()).toContain("Answer:\n\nIt is in a.ts"); // an empty line under the heading (Task 17)
     await type(app, "/tasks t9");
     await until(app, "No task t9. /tasks lists them.");
+  });
+
+  // Release 12b plan, step 27's review: a writer waiting in line for a container shows W76's words with the state
+  // `running`, as every W76 state is shown (Tasks, #shown); its record says `waiting`, as one waiting for a place says.
+  it("says waiting in /tasks t1's record for a writer waiting for a container", async () => {
+    const { app, tasks } = await mount([]);
+    tasks.all.push({
+      kind: "subagent", id: "t1", description: "edit", task: "edit", model: "fake:w", background: true, state: "running", stage: "container",
+      started: Date.now(), output: 0, cost: 0, costUnknown: false, lastTool: null, shown: true, messages: [], writes: true,
+      done: new Promise<never>(() => {}),
+    });
+    await type(app, "/tasks t1");
+    await until(app, "t1 (edit), waiting: 0 tool calls");
   });
 
   it("stops one subagent with /tasks stop t1, or all with /tasks stop", async () => {
@@ -13137,6 +13324,45 @@ process.stdin.resume().on("end", () => {
     await tick();
     expect(later.app.lastFrame()).not.toContain("was interrupted");
   });
+
+  // Release 12b plan, step 17's review (answers 36 and 38): /resume's clean-up runs inside the merge lock the window's
+  // sessions are given, as the launch's does; here held by another process, as a file holding a running process's id.
+  it("clears a resumed session's leftovers on /resume only once the project's merge lock another process holds is let go", async () => {
+    const sessions = path.join(tempDir("tachi-app-data-"), "data", "sessions");
+    const earlier = await mount([reply("one")], { save: true, sessions });
+    await type(earlier.app, "first");
+    await until(earlier.app, "one");
+    const id = earlier.session.id;
+    const folder = path.join(sessions, id, RESTORES, "r1");
+    earlier.session.transcript!.write({ t: "restoring", id: "r1", n: 1, files: [path.join(earlier.ctx.root, "a.txt")], folder });
+    earlier.app.unmount();
+    const data = tempDir("tachi-app-lock-");
+    let root = "";
+    const said: string[] = [];
+    const locked = <T,>(fn: () => Promise<T>, signal?: AbortSignal) =>
+      inMergeLock(root, fn, { data, say: (line) => said.push(line), ...(signal && { signal }) });
+    const { app, ctx } = await mount([], { save: true, sessions, copies: true, locked });
+    root = ctx.root;
+    const lock = mergeLockFile(root, data);
+    mkdirSync(path.dirname(lock), { recursive: true });
+    writeFileSync(lock, String(process.ppid)); // running, and not this process
+    const staged = path.join(ctx.root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+    writeFileSync(staged, "new");
+    mkdirSync(folder, { recursive: true });
+    const flight = path.join(folder, "in-flight.jsonl");
+    writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+    await type(app, "/resume");
+    await until(app, "Saved sessions in this folder, newest first:");
+    await press(app, "\r");
+    await until(app, "Resumed:");
+    await waitFor(() => said.length === 1);
+    await tick();
+    expect([existsSync(staged), readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t)]).toEqual([true, ["start"]]);
+    unlinkSync(lock);
+    await waitFor(() => !existsSync(staged));
+    expect(readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t)).toEqual(["start", "end"]);
+    app.unmount();
+  });
 });
 
 // Release 9 plan, step 19: the code choices. Restore code and conversation and Restore code are offered only for a
@@ -16012,7 +16238,7 @@ describe("App's MCP", () => {
     await shows(first.app, "one");
     await type(first.app, "/fake:auth");
     await shows(first.app, "two");
-    const own = (p: FakeProvider) => p.seen.map((m) => (m[0]!.parts[0] as { text: string }).text);
+    const own = (p: FakeProvider) => p.seen.map((m) => (m[0]!.parts[1] as { text: string }).text);
     const heading = "The user's own messages, in order, each a JSON string:\n";
     expect(own(judge)[0]).toContain(`${heading}["read @fake:note://auth now"]\n`);
     expect(own(judge)[1]).toContain(`${heading}["read @fake:note://auth now","/fake:auth"]\n`);
@@ -21203,5 +21429,302 @@ describe("waiting for the user, and Ctrl-C", () => {
     await gone(app, "Esc to stop");
     expect(tasks.all.map((t) => [t.id, t.state])).toEqual([["t1", "running"], ["t2", "running"]]);
     expect(budget.signal.aborted).toBe(false);
+  });
+});
+
+// Release 12b plan, step 21 (the design, "When a merge can no longer be stopped"; A22): a writer's merge stopped in the
+// window, through the window's own keys. Esc in a turn that waits for the writer, and the window's close, cancel its
+// merge while it decides, waits for the lock or checks, with nothing written and the copy kept; once writing has begun
+// it goes on, and the close waits for it, saying W77. Esc at the open merge question is its no. A spending stop cancels
+// no merge, but the window's close during one cancels the merge's decisions first, so an open merge question cannot hold
+// the window open. The writer's own stop and a spending stop alone at each state are tests/core/writers.test.ts's.
+describe("stopping a writer and its merge in the window", () => {
+  type State = "deciding" | "waiting for the lock" | "checking" | "writing";
+  const STATES: State[] = ["deciding", "waiting for the lock", "checking", "writing"];
+  const CANCELLED = `done\n\n${nothingMerged("t1", NOT_MERGED.cancelled, true)}`;
+  const MERGED = "done\n\nMerged 1 file from t1: new.txt (added).";
+  const QUESTION = "merge t1 (edit)'s changes into your project: 1 file";
+  const delegating = (background: boolean) =>
+    callTool("c1", "delegate", { description: "edit", task: "change things", write: true, ...(background ? { background: true } : {}) });
+  const writing = (rel: string) => new FakeProvider("w", [callTool("w1", "write_file", { path: rel, content: "hi\n" }), reply("done")]);
+  const writer = (tasks: Tasks) => tasks.all[0] as SubagentTask;
+
+  // The merge's check under the lock (checkMerge's second call: the first is the check before the decisions) or its
+  // write, held until `free`; put back as it was when the test ends.
+  function holdMerge(at: "check" | "write") {
+    let free!: () => void;
+    const freed = new Promise<void>((resolve) => (free = resolve));
+    let reached = false;
+    const fn = (at === "check" ? vi.mocked(checkMerge) : vi.mocked(writeMerge)) as unknown as Mock<(...a: unknown[]) => Promise<unknown>>;
+    const original = fn.getMockImplementation()!;
+    let calls = 0;
+    fn.mockImplementation(async (...a) => {
+      if (++calls === (at === "check" ? 2 : 1)) {
+        reached = true;
+        await freed;
+      }
+      return original(...a);
+    });
+    onTestFinished(() => void fn.mockImplementation(original));
+    return { reached: () => waitFor(() => reached), free: () => free() };
+  }
+
+  // A writer adding a file (deciding: a protected one, in auto mode, the judge's answer held), started by the lead's
+  // delegate call in the foreground or the background, its merge brought to `state` and held there: deciding, while the
+  // judge is out; waiting for the lock, held as another merge would hold it; or checking or writing (holdMerge). `go`
+  // lets it on. With `closed`, the window's memory closing, the last step of leaving it (queue.ts, closeAll), which
+  // records the writer's state then, so a test sees the close had ended it before it left, not the App's teardown after.
+  async function heldAt(state: State, background: boolean) {
+    const judge = new Held("fake:judge");
+    const atClose: { state?: string } = {};
+    const closed = vi.fn(async () => void (atClose.state = writer(m.tasks).state));
+    const lead = new FakeProvider("a", [delegating(background), reply("lead done"), reply("more"), reply("more")]);
+    const rel = state === "deciding" ? ".vscode/settings.json" : "new.txt";
+    const m = await mount([], { lead, worker: writing(rel), writes: true, mode: state === "deciding" ? "auto" : "project", judge, closeMemory: closed });
+    let free = () => {};
+    let lock: Promise<void> | undefined;
+    if (state === "waiting for the lock") {
+      lock = inMergeLock(m.ctx.root, () => new Promise<void>((resolve) => (free = resolve)), { data: m.data! });
+      await waitFor(() => existsSync(mergeLockFile(m.ctx.root, m.data!)));
+    }
+    const held = state === "checking" ? holdMerge("check") : state === "writing" ? holdMerge("write") : undefined;
+    await type(m.app, "go");
+    if (state === "deciding") await waitFor(() => judge.asked.length === 1);
+    if (lock) await waitFor(() => writer(m.tasks)?.stage === "toMerge");
+    await held?.reached();
+    const go = async () => {
+      if (state === "deciding") return;
+      if (held) held.free();
+      free();
+      await lock;
+    };
+    return { ...m, go, closed, rel, atClose };
+  }
+  const nothingWritten = async (m: Awaited<ReturnType<typeof heldAt>>) => {
+    expect(existsSync(path.join(m.ctx.root, ...m.rel.split("/")))).toBe(false);
+    expect((await keptCopies("s1", m.data!)).map((k) => k.record.id)).toEqual(["t1"]);
+  };
+  // The held check is waited for: `ended` stays false until it is let on, the stop then ending it (step 21's review).
+  const checkWaitedFor = async (m: Awaited<ReturnType<typeof heldAt>>, ended: () => boolean) => {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(ended()).toBe(false);
+    await m.go();
+  };
+  const written = (m: Awaited<ReturnType<typeof heldAt>>) => {
+    expect(readFileSync(path.join(m.ctx.root, "new.txt"), "utf8")).toBe("hi\n");
+    expect(existsSync(path.join(m.data!, "writers", "s1", "t1"))).toBe(false);
+  };
+
+  it.each(STATES)("Esc in the turn that waits for the writer while its merge is %s", async (state) => {
+    const m = await heldAt(state, false);
+    await until(m.app, "Esc to stop");
+    await press(m.app, "\u001b");
+    if (state === "writing") {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(writer(m.tasks).state).toBe("running"); // not cancelled: it waits for its write
+      await m.go();
+      expect(await writer(m.tasks).done).toEqual({ state: "done", text: MERGED });
+      written(m);
+      return;
+    }
+    // A check under way is waited for to its next look, which the stop ends, so it writes nothing more into the copy
+    // (step 21's review); otherwise cancelled at once, the judge's answer or the lock still to come.
+    if (state === "checking") await checkWaitedFor(m, () => writer(m.tasks).state !== "running");
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: CANCELLED });
+    if (state !== "checking") await m.go();
+    await nothingWritten(m);
+  });
+
+  it.each(STATES)("the window's close while a background writer's merge is %s", async (state) => {
+    const m = await heldAt(state, true);
+    await until(m.app, "lead done");
+    await type(m.app, "/exit");
+    if (state === "writing") {
+      // The close waits for the write, saying so, before it goes on to leave.
+      await until(m.app, finishingMerge("t1"));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(m.closed).not.toHaveBeenCalled();
+      expect(writer(m.tasks).state).toBe("running");
+      await m.go();
+      await waitFor(() => m.closed.mock.calls.length === 1);
+      expect(m.atClose.state).toBe("done");
+      expect(await writer(m.tasks).done).toEqual({ state: "done", text: MERGED });
+      written(m);
+      return;
+    }
+    if (state === "checking") await checkWaitedFor(m, () => m.closed.mock.calls.length > 0); // as Esc's, above
+    await waitFor(() => m.closed.mock.calls.length === 1);
+    expect(m.atClose.state).toBe("done"); // cancelled, and its copy kept, before the window left
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: CANCELLED });
+    expect(m.app.lastFrame()).not.toContain(finishingMerge("t1"));
+    if (state !== "checking") await m.go();
+    await nothingWritten(m);
+  });
+
+  // Release 12b plan, step 21's review (answers.md, answer 60): a second close, Ctrl-C, the one key read while the window
+  // is leaving, quits without waiting for a merge being written, as -p's second Ctrl-C does; the write cut off so is
+  // found and undone at the next launch, as a crash's is (recoverMerge). Here the stand-in's write goes on, and ends.
+  it("closes the window on a second close while a background writer's merge is written, not waiting for it", async () => {
+    const m = await heldAt("writing", true);
+    await until(m.app, "lead done");
+    await type(m.app, "/exit");
+    await until(m.app, finishingMerge("t1"));
+    await press(m.app, "\u0003");
+    await waitFor(() => m.closed.mock.calls.length === 1);
+    expect(m.atClose.state).toBe("running");
+    await m.go();
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: MERGED });
+  });
+
+  // Release 12b plan, step 21's review: the window torn down without its close (an Ink unmount) leaves its session
+  // only once every writer still ending has ended, so another window cannot take that session up while a merge is
+  // still being written into the project; the teardown itself returns at once.
+  it("leaves its session on teardown only once a writer writing its merge has ended", async () => {
+    const release = vi.spyOn(WindowSessions.prototype, "release");
+    onTestFinished(() => void release.mockRestore());
+    const m = await heldAt("writing", true);
+    await until(m.app, "lead done");
+    m.app.unmount();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(release).not.toHaveBeenCalled();
+    await m.go();
+    await waitFor(() => release.mock.calls.length === 1);
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: MERGED });
+  });
+
+  it("answers no to the open merge question on Esc, the lead's turn going on, nothing written and the copy kept", async () => {
+    const lead = new FakeProvider("a", [delegating(false), reply("lead done")]);
+    const m = await mount([], { lead, worker: writing("new.txt"), writes: true, mode: "ask" });
+    await type(m.app, "go");
+    await until(m.app, `Allow ${QUESTION}?`);
+    await press(m.app, "\u001b");
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: `done\n\n${nothingMerged("t1", NOT_MERGED.userNo, true)}` });
+    await until(m.app, "lead done");
+    expect(existsSync(path.join(m.ctx.root, "new.txt"))).toBe(false);
+    expect((await keptCopies("s1", m.data!)).map((k) => k.record.id)).toEqual(["t1"]);
+  });
+
+  it("leaves a background writer's merge going when Esc stops the lead's turn", async () => {
+    let n = 0;
+    const first = new FakeProvider("a", [delegating(true)]);
+    const lead: Provider = {
+      id: "fake:a",
+      complete: (req) => (n++ === 0 ? first.complete(req) : new Promise((_, reject) => req.signal?.addEventListener("abort", () => reject(new Error("aborted"))))),
+    };
+    const m = await mount([], { lead, worker: writing("new.txt"), writes: true, mode: "project" });
+    let free = () => {};
+    const lock = inMergeLock(m.ctx.root, () => new Promise<void>((resolve) => (free = resolve)), { data: m.data! });
+    await waitFor(() => existsSync(mergeLockFile(m.ctx.root, m.data!)));
+    await type(m.app, "go");
+    await waitFor(() => writer(m.tasks)?.stage === "toMerge");
+    await until(m.app, "Esc to stop");
+    await press(m.app, "\u001b");
+    await gone(m.app, "Esc to stop");
+    expect([writer(m.tasks).state, writer(m.tasks).stage]).toEqual(["running", "toMerge"]);
+    free();
+    await lock;
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: MERGED });
+    expect(readFileSync(path.join(m.ctx.root, "new.txt"), "utf8")).toBe("hi\n");
+  });
+
+  // A hard stop (the time limit run out) leaves a background writer's merge question open, as a spending stop cancels no
+  // merge; the budget's stop of the tasks waits for that writer. Closing the window then, Ctrl-D twice at the question,
+  // cancels the merge's decisions first, so the window closes, nothing written and the copy kept; tearing the window down
+  // another way closes the tasks the same way. With `background` false the writer is the lead's turn's own.
+  async function questionAtHardStop(background = true) {
+    let at = 0;
+    let fire = () => {};
+    const budget = new Budget({ limits: { time: 60_000 }, counts: "wall", start: 0, now: () => at, setTimer: (fn) => (fire = fn), clearTimer: () => {} });
+    const closed = vi.fn(async () => {});
+    const lead = new FakeProvider("a", [delegating(background), reply("lead done"), reply("more")]);
+    const m = await mount([], { lead, worker: writing("new.txt"), writes: true, mode: "ask", budget, closeMemory: closed });
+    await type(m.app, "go");
+    await until(m.app, `Allow ${QUESTION}?`);
+    at = 2 * 60_000;
+    fire();
+    expect(budget.signal.aborted).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(m.app.lastFrame()).toContain(`Allow ${QUESTION}?`);
+    return { ...m, closed };
+  }
+
+  // Step 21's review: the turn the hard stop ends is the one that waits for the writer, and still its merge is not
+  // cancelled (A22): its question stays open and, answered yes, the merge is written.
+  it("leaves a foreground writer's merge question open through a hard stop, the merge written after yes", async () => {
+    const m = await questionAtHardStop(false);
+    await press(m.app, "y");
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: MERGED });
+    expect(readFileSync(path.join(m.ctx.root, "new.txt"), "utf8")).toBe("hi\n");
+  });
+
+  it("closes the window during a spending stop with a merge question open, nothing written and the copy kept", async () => {
+    const m = await questionAtHardStop();
+    await press(m.app, "\u0004", "\u0004");
+    await waitFor(() => m.closed.mock.calls.length === 1);
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: CANCELLED });
+    expect(existsSync(path.join(m.ctx.root, "new.txt"))).toBe(false);
+    expect((await keptCopies("s1", m.data!)).map((k) => k.record.id)).toEqual(["t1"]);
+  });
+
+  it("closes the tasks when the window is torn down during a spending stop with a merge question open", async () => {
+    const m = await questionAtHardStop();
+    const close = vi.spyOn(m.tasks, "close");
+    m.app.unmount();
+    await waitFor(() => close.mock.calls.length === 1);
+    expect(await writer(m.tasks).done).toEqual({ state: "done", text: CANCELLED });
+    expect(existsSync(path.join(m.ctx.root, "new.txt"))).toBe(false);
+  });
+});
+
+// Release 12b plan, step 22 (choices 24 and 25): every W76 state keeps a writer running, so /rewind, /clear, /resume
+// and /branch are refused with the usual line while it runs, while it waits for the user's answer to merge and while it
+// waits to merge. A merge question takes the keys and holds the queue (phase.ts), so the command for that state is typed
+// during a turn, waits in the queue while the question is open, and once it is answered is refused, the writer then
+// waiting to merge behind a lock the test holds.
+describe("no switching while a writer runs or merges", () => {
+  type State = "running" | "waiting for the answer" | "waiting to merge";
+  const cases = (["/rewind", "/clear", "/resume", "/branch"] as const).flatMap((command) =>
+    (["running", "waiting for the answer", "waiting to merge"] as State[]).map((state) => [command, state] as const),
+  );
+  const writing = () => new FakeProvider("w", [callTool("w1", "write_file", { path: "new.txt", content: "hi\n" }), reply("done")]);
+  const writer = (tasks: Tasks) => tasks.all[0] as SubagentTask;
+
+  it.each(cases)("refuses %s while a writer is %s", async (command, state) => {
+    const refused = `${command} waits until no subagent or command is running: t1 still running. /tasks stop stops them.`;
+    const lead = new Held("fake:a");
+    const worker = state === "running" ? new Held("fake:w") : writing();
+    const asking = state === "waiting for the answer";
+    const m = await mount([], { lead, worker, writes: true, mode: asking ? "ask" : "project", save: true });
+    let free = () => {};
+    let lock: Promise<void> | undefined;
+    if (state !== "running") {
+      lock = inMergeLock(m.ctx.root, () => new Promise<void>((resolve) => (free = resolve)), { data: m.data! });
+      await waitFor(() => existsSync(mergeLockFile(m.ctx.root, m.data!)));
+    }
+    if (asking) {
+      await type(m.app, "go");
+      await waitFor(() => lead.asked.length === 1);
+      await type(m.app, command);
+    }
+    m.tasks.start("change things", { description: "edit", background: true, writes: true });
+    if (state === "running") await waitFor(() => (worker as Held).asked.length === 1);
+    if (asking) {
+      await waitFor(() => writer(m.tasks).stage === "answer");
+      lead.answer("lead done");
+      await until(m.app, "lead done");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(m.app.lastFrame()).not.toContain(refused); // held in the queue while the question is open
+      expect([writer(m.tasks).state, writer(m.tasks).stage]).toEqual(["running", "answer"]);
+      await press(m.app, "y");
+    }
+    if (state !== "running") await waitFor(() => writer(m.tasks).stage === "toMerge");
+    if (!asking) await type(m.app, command);
+    await until(m.app, refused);
+    expect(writer(m.tasks).state).toBe("running");
+    // Let it end.
+    if (state === "running") (worker as Held).answer("done");
+    free();
+    await lock;
+    await writer(m.tasks).done;
   });
 });

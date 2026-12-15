@@ -6,12 +6,13 @@ import { randomUUID } from "node:crypto";
 import { readlinkSync, rmdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { projectFile } from "../core/datadir.js";
 import { commandEnv, onPath } from "../exec/env.js";
 import type { ExecResult, Executor, Running } from "../exec/executor.js";
 import { CommandLog } from "../exec/log.js";
 import type { Shell } from "../safety/split.js";
 import type { SandboxLimits } from "../settings.js";
-import { docker, type DockerRun, HostFileError } from "./docker.js";
+import { docker, type DockerRun, dockerState, HostFileError, ReaderStopped } from "./docker.js";
 import type { Mount } from "./mounts.js";
 
 // Memory in bytes, as Docker takes --memory, and CPUs with decimals, as it takes --cpus (choice 75): a default is rounded
@@ -32,6 +33,12 @@ export interface BoxOptions {
   env?: Record<string, string>;
   labels?: Record<string, string>;
   unlimited?: Unlimited[];
+  // A writer's box (release 12b plan, step 26; A9): the writer's id, as its label; its stop removes that box alone,
+  // never the launch's proxy, its folder or the lead's network.
+  writer?: string;
+  // A writer's box with the network on joins a network of its own in place of Docker's `bridge`, where boxes reach each
+  // other (release 12b plan, step 28; writerBox.ts makes and removes it).
+  ownNetwork?: string;
 }
 // The launch's own network and its proxy (8c-2b plan, Step 5; sitesNet.ts made them): the network's and the proxy's
 // names, the proxy's address on the network and its port, its folder on this computer and the check's made-up name.
@@ -87,8 +94,9 @@ const BASE = { memory: 4 * UNIT.g, cpus: 4, pids: 1024 };
 const MEASURED = { memory: 33_518_923_776, cpus: 24 };
 // What a default leaves free for Docker itself (choice 76): 1 GiB of memory, Docker's own use while idle read in three
 // boxes on 2026-11-02 (MemTotal less MemAvailable, at most 972,532 kB) rounded up, and 1 CPU when it has more than one,
-// the user's choice.
-const FREE = { memory: UNIT.g, cpus: 1 };
+// the user's choice. Writers' boxes start while every box's memory fits beside it (release 12b plan, step 27;
+// writerBox.ts, writerFits).
+export const FREE = { memory: UNIT.g, cpus: 1 };
 // Docker's least --memory (choice 86): on this PC, 2026-11-02, `docker run --memory 6291455b` gave "Minimum memory limit
 // allowed is 6MB", and 6291456b ran.
 const DOCKER_MIN_MEMORY = 6 * UNIT.m;
@@ -167,6 +175,14 @@ const pidSpace = () => {
   }
 };
 const HOST = [os.hostname(), process.platform, ...(process.platform === "linux" ? pidSpace() : [])].join("/");
+// The label naming the folder a box mounts at /work (release 12b plan, step 17; Q1's answer, (a)): the hash that folder's
+// merge lock is named by (the plan's A6; mergeLock.ts), taken from its real path as datadir.ts's projectFile takes it, so
+// a box over a folder is found by the folder alone, whatever spelling started it.
+const FOLDER_LABEL = "tachikoma.folder";
+const folderHash = (folder: string) => path.basename(projectFile("", folder, ""), ".jsonl");
+// The label a writer's box carries beside those (release 12b plan, step 26; A9): `tachikoma.subagent=<tN>`. The lead's
+// box has none.
+export const SUBAGENT_LABEL = "tachikoma.subagent";
 // The box's three labels, for what a sites launch makes beside it (8c-2b plan, Step 5), so the sweep finds those too.
 export const tachiLabels = (session: string) => [
   "--label", `tachikoma.session=${session}`, "--label", `tachikoma.host=${HOST}`,
@@ -299,7 +315,8 @@ export class DockerExecutor implements Executor {
   // HOME=/tmp, which every user can write: a Linux user the image does not know has no home (choice 77), and the
   // variables it is given, which `docker exec` passes to each command. Its
   // labels let the next launch find it when this session's process is gone (sweepBoxes): the session, this machine and
-  // this process.
+  // this process; and the folder it mounts, by which recovery and `tachi review` ask whether a box runs over a folder
+  // (release 12b plan, step 17; boxOver).
   static async start(opts: BoxOptions, run: DockerRun = docker): Promise<DockerExecutor> {
     const { memory, cpus, pids } = opts.limits;
     const unlimited = opts.unlimited ?? [];
@@ -318,7 +335,7 @@ export class DockerExecutor implements Executor {
           ...["NO_PROXY", "no_proxy"].flatMap((name) => ["-e", `${name}=${loopback}`]),
         ]
       : [];
-    const network = sites ? [sites.network, "--dns", sites.address] : [opts.network === "on" ? "bridge" : "none"];
+    const network = sites ? [sites.network, "--dns", sites.address] : [opts.network === "on" ? (opts.ownNetwork ?? "bridge") : "none"];
     const got = await run([
       "run", "-d", "--pull", "never", "--init", "--user", opts.user, "-e", `HOME=${BOX_HOME}`,
       ...proxyEnv, ...(sites ? ["-e", "NODE_USE_ENV_PROXY=1"] : []),
@@ -328,11 +345,13 @@ export class DockerExecutor implements Executor {
       ...limit("processes", ["--pids-limit", String(pids)]),
       "-v", `${opts.folder}:/work`, ...mounts, "-w", "/work",
       "--label", `tachikoma.session=${opts.session}`, "--label", `tachikoma.host=${HOST}`, "--label", `tachikoma.pid=${process.pid}`,
+      "--label", `${FOLDER_LABEL}=${folderHash(opts.folder)}`, ...(opts.writer === undefined ? [] : ["--label", `${SUBAGENT_LABEL}=${opts.writer}`]),
       ...Object.entries(opts.labels ?? {}).flatMap(([name, value]) => ["--label", `${name}=${value}`]),
       opts.image, "sleep", "infinity",
     ]);
     if (got === "missing" || got.code !== 0) throw new Error(`The sandbox could not start: ${got === "missing" ? NO_DOCKER : got.err.trim()}`);
-    const box = new DockerExecutor(got.out.trim(), opts.limits, run, sites);
+    // A writer's box joins the launch's network but holds none of it, so its stop removes the box alone (step 26).
+    const box = new DockerExecutor(got.out.trim(), opts.limits, run, opts.writer === undefined ? sites : undefined);
     boxes.add(box.id);
     box.state.oomKills = await box.state.oomKillCount();
     return box;
@@ -408,21 +427,24 @@ export class DockerExecutor implements Executor {
   }
 
   // Removes the box. What it held that is kept lives in /work, a host folder (choice 18). A removal that fails leaves the
-  // box to the next launch's sweep; one that worked is recorded in the state (BoxState.removed).
-  async stop(): Promise<void> {
+  // box to the next launch's sweep; one that worked is recorded in the state (BoxState.removed). Gives whether the box is
+  // known gone, as BoxState.stopped tells it (release 12b plan, step 17): its removal worked, or Docker says it is not
+  // running; asked once the rest is removed.
+  async stop(): Promise<boolean> {
     boxes.delete(this.id);
     const got = await this.run(["rm", "-f", this.id]).catch(() => undefined);
     if (got && got !== "missing" && got.code === 0) this.state.removed = true;
     // Then the proxy, then the network, which Docker refuses while a container is joined to it (8c-2b plan, Step 5).
     // One that fails is left to the next launch's sweep.
     const sites = this.sites;
-    if (!sites) return;
+    if (!sites) return this.state.stopped();
     const gone = (r: Awaited<ReturnType<DockerRun>> | undefined) => !!r && r !== "missing" && r.code === 0;
     const proxyGone = gone(await this.run(["rm", "-f", sites.proxy]).catch(() => undefined));
     if (proxyGone) atExit.proxies.delete(sites.proxy);
     const networkGone = gone(await this.run(["network", "rm", sites.network]).catch(() => undefined));
     if (networkGone) atExit.networks.delete(sites.network);
     if (removeProxyFolder(sites.folder)) atExit.folders.delete(sites.folder);
+    return this.state.stopped();
   }
 }
 
@@ -477,13 +499,24 @@ export async function inGroup(
 // (HostFileError), the system's error, given once the program in the box has been sent the group kill. inGroup and its
 // answer are left as they were, so the shell's caller, which reads the exit code after "unreached" and "cancelled"
 // alone, is never handed it.
+// The batched take (release 12b plan, step 25b) runs through it too, with `input` on its stdin and its stdout handed to
+// `read` (docker.ts). Its answer adds `broken`: the reader stopped the program, having seen enough to judge the stream,
+// given once the program in the box has been sent the same group kill, waited for, with the stop's own sentence as
+// `stop` when that kill could not reach the box. On that route a kill started by a stop is always waited for, even
+// when the run had already ended, and the outcome is the stop's.
 export async function rawInGroup(
   run: DockerRun,
   id: string,
   program: string,
   args: string[],
-  opts: { signal?: AbortSignal; from?: string; to?: string },
-): Promise<{ code: number; out: string; err: string; sha256?: string } | { cancelled: true } | { unreached: string } | { host: NodeJS.ErrnoException }> {
+  opts: { signal?: AbortSignal; from?: string; to?: string; input?: Buffer; read?: (piece: Buffer) => Promise<"more" | "stop"> },
+): Promise<
+  | { code: number; out: string; err: string; sha256?: string }
+  | { cancelled: true }
+  | { unreached: string }
+  | { host: NodeJS.ErrnoException }
+  | { broken: true; stop?: string }
+> {
   const { signal } = opts;
   const group = `/tmp/tachikoma-${randomUUID()}`;
   const wrapper =
@@ -514,11 +547,67 @@ export async function rawInGroup(
       const said = err.error.message;
       return { host: Object.assign(new Error(`${said}${said.endsWith(".") ? "" : "."} The stop could not reach the box (${unreached})`), { code: err.error.code }) };
     }
+    if (err instanceof ReaderStopped) {
+      const unreached = await killInBox(run, id, group);
+      return unreached === undefined ? { broken: true } : { broken: true, stop: `The stop could not reach the box (${unreached})` };
+    }
     return { unreached: (err as Error).message };
   } finally {
     signal?.removeEventListener("abort", onAbort);
   }
+  if (opts.read && kill) {
+    const unreached = await kill;
+    return unreached !== undefined ? { unreached: `The stop could not reach the box (${unreached})` } : { cancelled: true };
+  }
   return got === "missing" ? { unreached: NO_DOCKER } : got;
+}
+
+// The fast-merge plan, step 4 (its Q9): rawInGroup's twin for the batched swap's jobs, `node -e <program> <args...>` in a
+// group of its own, its input `input` or the caller's pieces (`feed`), its output handed to `read` or kept. The caller
+// says by `whole` whether the run that ended is the program's own exit after its whole answer; only then is that run
+// given back. Any other end (the run failing, an answer not whole, or the caller's `stop`, at which the kill goes at
+// once) has the call's own group kill sent into the box and waited for: `ended` once it ran there, the program taken as
+// ended, with the run or its error; or the stop's sentence as `unreached` when it could not, the client then ended. On a
+// stop whose kill ran, the client is left to end with its program.
+export async function talkInGroup(
+  run: DockerRun,
+  id: string,
+  program: string,
+  args: string[],
+  opts: {
+    input?: Buffer;
+    feed?: AsyncIterable<Buffer>;
+    read?: (piece: Buffer) => Promise<"more" | "stop">;
+    stop?: AbortSignal;
+    whole: (got: { code: number; out: string; err: string }) => boolean;
+  },
+): Promise<{ code: number; out: string; err: string } | { ended: true; got?: { code: number; out: string; err: string }; error?: Error } | { unreached: string }> {
+  const group = `/tmp/tachikoma-${randomUUID()}`;
+  const wrapper =
+    `exec 3>&2 2>/dev/null; setsid -w bash -c 'echo $$ > ${group}; [ -e ${group}.stop ] && exit; exec node -e "$@"' _ "$@" 2>&3 3>&-; ` +
+    `s=$?; rm -f ${group} ${group}.stop; exit $s`;
+  const client = new AbortController();
+  let kill: Promise<string | undefined> | undefined;
+  const killed = () =>
+    (kill ??= killInBox(run, id, group).then((unreached) => {
+      if (unreached !== undefined) client.abort();
+      return unreached;
+    }));
+  opts.stop?.addEventListener("abort", killed, { once: true });
+  let got: Awaited<ReturnType<DockerRun>> | undefined;
+  let error: Error | undefined;
+  try {
+    got = await run(["exec", "-i", id, "bash", "-c", wrapper, "_", program, ...args], { input: opts.input, feed: opts.feed, read: opts.read, signal: client.signal });
+  } catch (err) {
+    error = err as Error;
+  } finally {
+    opts.stop?.removeEventListener("abort", killed);
+  }
+  const ran = got === undefined || got === "missing" ? undefined : got;
+  if (ran && !kill && !opts.stop?.aborted && opts.whole(ran)) return ran;
+  const unreached = await killed();
+  if (unreached !== undefined) return { unreached: `The stop could not reach the box (${unreached})` };
+  return { ended: true, ...(ran && { got: ran }), ...(error && { error }) };
 }
 
 // inGroup's kill of a group in the box, shared with a box's MCP server (8c-2a plan, Task 3, decision 24): it writes the
@@ -571,11 +660,19 @@ export async function sweepBoxes(run: DockerRun = docker, limitMs = SETUP_LIMIT_
   }
 }
 
-// Whether Docker lists no box of this session any more, by its label (DockerExecutor.start): a copy is reviewed only once
-// its box has stopped (release 7 plan, Task 21). With Docker not reachable, no box can be running.
-export async function sessionGone(session: string, run: DockerRun = docker): Promise<boolean> {
-  const got = await run(["ps", "-a", "-q", "--filter", `label=tachikoma.session=${session}`]).catch(() => "missing" as const);
-  return got === "missing" || got.code !== 0 || got.out.trim() === "";
+// Release 12b plan, step 17 (Q1's answer, (a)): whether a box runs over `folder`, asked of Docker by the folder's label
+// (DockerExecutor.start): "running" while it lists a running one; "none" when it lists none, or when Docker is not
+// installed or not running (dockerState), as boxCheck counts them (copies.ts); "unknown" when the listing fails for
+// another reason or cannot be run, and the folder is then not opened. Asked with the folder's merge lock held, just
+// before the host first opens the folder, and never relied on from before the lock was taken: a launch starts a box over
+// a folder inside the same lock (step 31).
+export async function boxOver(folder: string, run: DockerRun = docker): Promise<"none" | "running" | "unknown"> {
+  const got = await run(["ps", "-q", "--filter", `label=${FOLDER_LABEL}=${folderHash(folder)}`]).catch(() => undefined);
+  if (got === "missing") return "none";
+  if (got === undefined) return "unknown";
+  if (got.code === 0) return got.out.trim() === "" ? "none" : "running";
+  const state = await dockerState(run).catch(() => undefined);
+  return state === "missing" || state === "stopped" ? "none" : "unknown";
 }
 
 // process.kill with signal 0 only asks: ESRCH is no such process, EPERM one that is not ours, but alive. `tachi review`

@@ -26,19 +26,52 @@ const COPY_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 type Copy = { name: string; sha256: string; mode: number } | "absent" | "failed";
 // The rows, each about one file (`path`, its key: its real place, before) in one place: a change announced before the
 // write (`abs`: the path the file tool gave), its fingerprint after it, a write that never began (which takes the
-// announcement back), and a restore's result (`sha256` null: no file is there).
+// announcement back), and a restore's result (`sha256` null: no file is there). A merge's "after" (release 12b plan,
+// step 22) also holds the file's executable bit (`exec`), or `sha256` null for a file it deleted; the lead's own never
+// does, and rows written before 12b hold neither.
 type Row =
   | { t: "about"; id: string; n: number; place: string; path: string; abs: string; copy?: Copy }
-  | { t: "ended"; id: string; place: string; path: string; sha256: string }
+  | { t: "ended"; id: string; place: string; path: string; sha256: string | null; exec?: boolean }
   | { t: "never"; id: string; place: string; path: string }
   | { t: "restored"; place: string; path: string; sha256: string | null };
 type About = Extract<Row, { t: "about" }>;
+
+// How a write announced ended, for its row (Checkpoints.endedMany; session.ts, Recording): the fingerprint written, with
+// a merge's executable bit or `sha256` null for a file it deleted; "never", a write that never began; "threw", no row.
+export type Ending = { sha256: string | null; exec?: boolean } | "threw" | "never";
 
 // One announced change, for its ended or never row; `copy`: the copy it took, by name.
 export interface Change {
   id: string;
   path: string;
   copy?: string;
+}
+
+// One announced change with the session's folder and the store's place it was announced in: all a never row needs, so a
+// later launch's undo of a merge a crash cut off can take it back with no store of its own (release 12b plan, step 31;
+// answers 110 and 111; mergeLog.ts, LogRecord).
+export interface Recorded extends Change {
+  folder: string;
+  place: string;
+}
+
+// The announcement of `r` taken back, as Checkpoints.never takes it back: its never row, then the copy it took deleted
+// by its exact name once the row says so. Answers the error, or null.
+export function takeBack(r: Recorded): string | null {
+  const dir = path.join(r.folder, CHECKPOINTS);
+  const failed = append(dir, { t: "never", id: r.id, place: r.place, path: r.path });
+  if (failed === null) drop(dir, r.copy);
+  return failed;
+}
+
+// A launch's take-back of `r` (writerCopy.ts, takeBackRecords): nothing when the list already holds its never row, as a
+// never row written again after a later change of the file would set the file's last-known state back to before the
+// merge; nothing either when the list cannot be read, which leaves the record not known, as Restore code asks about. Else
+// as takeBack. Answers the error, or null (answer 113).
+export function takeBackOnce(r: Recorded): string | null {
+  const { rows, unread } = rowsOf(path.join(r.folder, CHECKPOINTS));
+  if (unread !== undefined) return unread;
+  return rows.some((row) => row.t === "never" && row.id === r.id) ? null : takeBack(r);
 }
 
 // `failed`: the first change's copy could not be kept (the system's error, or why the workspace refused it);
@@ -50,14 +83,17 @@ export interface Announced {
 }
 
 // The fingerprint the lead, or a restore, last left on a file: none known after a change announced with no row after it
-// (assumption 16), "absent" after a restore deleted it.
-export type Last = { sha256: string } | "absent" | "unknown";
+// (assumption 16), "absent" after a restore deleted it. A merge's leaves the executable bit too (`exec`), or "absent"
+// for a file it deleted (release 12b plan, step 22).
+export type Last = { sha256: string; exec?: boolean } | "absent" | "unknown";
 
 // A file changed from a prompt on, and what to put back: the copy from the lowest-numbered prompt at or above it (as
-// swapIn takes it), "delete" (the lead made it), or "cannot" (that copy failed; no later one stands in for it).
+// swapIn takes it), "delete" (the lead made it), or "cannot" (that copy failed; no later one stands in for it). `exec`,
+// the copy's executable bit, which the swap sets, only when a merge changed the file from the prompt on, as a merge can
+// change the bit and the lead's own edits never do (release 12b plan, step 22).
 export interface PutBack {
   path: string;
-  put: { from: string; sha256: string; mode: number } | "delete" | "cannot";
+  put: { from: string; sha256: string; mode: number; exec?: boolean } | "delete" | "cannot";
   last: Last;
 }
 
@@ -146,20 +182,138 @@ export class Checkpoints {
     return { change: { id, path: file, ...(name !== undefined && { copy: name }) }, ...(failed && { failed }) };
   }
 
+  // The fast-merge plan, step 8: `before` for a merge's list of files, each announced in the list's order and told to
+  // `each`, which answers whether to go on. Through a workspace with the batched look and take, the box calls do not
+  // grow with the list: a spelling already among the prompt's first changes is known with no call; every other path
+  // is looked at in one call, and every file found is taken in one more, expected by its look's parent folder and file
+  // identity, and kept only when the take gave that file with the look's hash, its record then the look's moment: the
+  // bytes, hash, mode and real place. Another spelling of a file already changed, or of an earlier path in the list,
+  // gets a row and no copy; a path not there is "absent" by its look. Any other path (a link, something else, a failed
+  // look, a take that skipped it or gave other bytes) has the batch's copy removed and goes through `before`, as does
+  // every path when either call fails, and every path through a workspace without them. Once `each` answers no, no row
+  // is written for any later path, and the copies taken for them are removed by their exact names.
+  // Step 10c: on the batched route the rows go through one open and one close of the list (holdList), closed however
+  // the loop ends; a path sent to `before` writes its own row by append meanwhile, at the list's end, in order. Answers
+  // that close's error apart from the rows' answers, or null; null on the one-file route.
+  async beforeMany(folder: string, n: number, given: string[], each: (a: Announced, k: number) => boolean): Promise<string | null> {
+    const ws = this.workspace;
+    const one = async () => {
+      for (const [k, g] of given.entries()) if (!each(await this.before(folder, n, g), k)) break;
+      return null;
+    };
+    if (!batching(ws)) return one();
+    const abs = given.map((g) => (ws instanceof LocalWorkspace ? path.resolve(g) : g));
+    const dir = path.join(folder, CHECKPOINTS);
+    const { rows } = rowsOf(dir);
+    const firsts = counted(rows).filter((r) => r.copy !== undefined && r.n === n && r.place === this.place);
+    // Each path's row, or undefined for the one-file route: its key, and its copy (none for another spelling).
+    const planned: ({ file: string; copy?: Copy; name?: string } | undefined)[] = abs.map((a) => {
+      const file = firsts.find((r) => r.abs === a || r.path === a)?.path;
+      return file === undefined ? undefined : { file };
+    });
+    const asked = abs.flatMap((_, k) => (planned[k] === undefined ? [k] : []));
+    const taken: { k: number; name: string; look: { real: string; folder: string; file: string; sha256: string; mode: number } }[] = [];
+    try {
+      // As `before` does for each file not already a first change, whether a copy is then taken or not.
+      if (asked.length) {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        prune(dir, rows, n);
+      }
+      const looks = asked.length ? await ws.lookMany(asked.map((k) => abs[k]!)) : [];
+      const keys = new Set(firsts.map((r) => r.path));
+      for (const [i, k] of asked.entries()) {
+        const l = looks[i]!;
+        if (l.kind !== "file" && l.kind !== "absent") continue;
+        if (keys.has(l.real)) planned[k] = { file: l.real };
+        else if (l.kind === "absent") planned[k] = { file: l.real, copy: "absent" };
+        else taken.push({ k, name: randomUUID(), look: l });
+        keys.add(l.real);
+      }
+      if (taken.length) {
+        const got = await ws.takeMany(
+          taken.map((t) => abs[t.k]!),
+          taken.map((t) => path.join(dir, t.name)),
+          undefined,
+          taken.map((t) => ({ folder: t.look.folder, file: t.look.file })),
+        );
+        for (const [i, t] of taken.entries()) {
+          const g = got[i]!;
+          if (g.kind === "file" && g.file === t.look.file && g.sha256 === t.look.sha256) {
+            planned[t.k] = { file: t.look.real, copy: { name: t.name, sha256: t.look.sha256, mode: t.look.mode }, name: t.name };
+          } else drop(dir, t.name);
+        }
+      }
+    } catch {
+      for (const t of taken) drop(dir, t.name);
+      return one();
+    }
+    const list = holdList(dir);
+    let closed: string | null;
+    try {
+      for (const [k, p] of planned.entries()) {
+        let a: Announced;
+        if (p === undefined) a = await this.before(folder, n, given[k]!);
+        else {
+          const id = randomUUID();
+          const unwritten = list.add({ t: "about", id, n, place: this.place, path: p.file, abs: abs[k]!, ...(p.copy !== undefined && { copy: p.copy }) });
+          if (unwritten !== null) drop(dir, p.name);
+          a = unwritten !== null ? { change: { id, path: p.file }, unwritten } : { change: { id, path: p.file, ...(p.name !== undefined && { copy: p.name }) } };
+        }
+        if (!each(a, k)) {
+          for (const later of planned.slice(k + 1)) drop(dir, later?.name);
+          break;
+        }
+      }
+    } finally {
+      closed = list.close();
+    }
+    return closed;
+  }
+
+  // Whether this store batches a merge's records: through a workspace with the batched look and take (the fast-merge
+  // plan, step 10c), the one answer beforeMany's route and the session's offer to end many records at once go by.
+  batches(): boolean {
+    return batching(this.workspace);
+  }
+
   // After a write that worked: the fingerprint of the bytes written, which makes the file trusted again. A write that
-  // threw gets no row. Answers the error, or null.
-  ended(folder: string, change: Change, sha256: string): string | null {
-    return append(path.join(folder, CHECKPOINTS), { t: "ended", id: change.id, place: this.place, path: change.path, sha256 });
+  // threw gets no row. A merge's (release 12b plan, step 22) gives the executable bit it wrote too, or null for a file it
+  // deleted. Answers the error, or null.
+  ended(folder: string, change: Change, sha256: string | null, exec?: boolean): string | null {
+    const row: Row = { t: "ended", id: change.id, place: this.place, path: change.path, sha256, ...(exec !== undefined && { exec }) };
+    return append(path.join(folder, CHECKPOINTS), row);
   }
 
   // A write that never began (the stop came while the copy was being taken, release 9 plan, rev 3): the announcement
   // taken back, the earlier fingerprint trusted again, and the copy just taken deleted by its exact name once the row
   // says so, so the next real change under that prompt takes a fresh one. Answers the error, or null.
   never(folder: string, change: Change): string | null {
+    return takeBack({ folder, place: this.place, ...change });
+  }
+
+  // The fast-merge plan, step 10c: many records ended at once, in the list's order, through one open and one close of
+  // the list: each "ended" row as `ended` writes it, each "never" row as `never` writes it and then that record's copy
+  // deleted by its exact name, nothing for "threw". A row that fails does not stop the rest: its error is given to
+  // `failed` at once, before the next row is tried. Answers the one close's error, or null.
+  endedMany(folder: string, ends: { change: Change; how: Ending }[], failed: (error: string) => void): string | null {
     const dir = path.join(folder, CHECKPOINTS);
-    const failed = append(dir, { t: "never", id: change.id, place: this.place, path: change.path });
-    if (failed === null) drop(dir, change.copy);
-    return failed;
+    const list = holdList(dir);
+    let closed: string | null;
+    try {
+      for (const { change, how } of ends) {
+        if (how === "threw") continue;
+        const row: Row =
+          how === "never"
+            ? { t: "never", id: change.id, place: this.place, path: change.path }
+            : { t: "ended", id: change.id, place: this.place, path: change.path, sha256: how.sha256, ...(how.exec !== undefined && { exec: how.exec }) };
+        const error = list.add(row);
+        if (error !== null) failed(error);
+        else if (how === "never") drop(dir, change.copy);
+      }
+    } finally {
+      closed = list.close();
+    }
+    return closed;
   }
 
   // Each file's state after a restore: its new fingerprint, or null where none is there now. Answers the first error,
@@ -215,7 +369,7 @@ export class Checkpoints {
         if (r.t === "about") {
           before.set(r.id, state);
           state = "unknown";
-        } else if (r.t === "ended") state = { sha256: r.sha256 };
+        } else if (r.t === "ended") state = r.sha256 === null ? "absent" : { sha256: r.sha256, ...(r.exec !== undefined && { exec: r.exec }) };
         else if (r.t === "never") state = before.get(r.id) ?? state;
         else state = r.sha256 === null ? "absent" : { sha256: r.sha256 };
       }
@@ -265,6 +419,14 @@ export class Checkpoints {
           const was = firsts.get(r.path);
           if (was === undefined || r.n < was.n) firsts.set(r.path, r as About & { copy: Copy });
         }
+        // The files a merge changed from the prompt on: its "after" holds a bit, or no file (step 22).
+        const at = new Map(changes.map((r) => [r.id, r]));
+        const merged = new Set(
+          rows.flatMap((r) => {
+            const about = r.t === "ended" && (r.exec !== undefined || r.sha256 === null) ? at.get(r.id) : undefined;
+            return about !== undefined && about.place === this.place && about.n >= n ? [about.path] : [];
+          }),
+        );
         return [...firsts.values()].map(({ path: file, copy }) => ({
           path: file,
           put:
@@ -272,7 +434,12 @@ export class Checkpoints {
               ? "delete"
               : copy === "failed"
                 ? "cannot"
-                : { from: path.join(folder, CHECKPOINTS, copy.name), sha256: copy.sha256, mode: copy.mode },
+                : {
+                    from: path.join(folder, CHECKPOINTS, copy.name),
+                    sha256: copy.sha256,
+                    mode: copy.mode,
+                    ...(merged.has(file) && { exec: (copy.mode & 0o100) !== 0 }),
+                  },
           last: last(file),
         }));
       },
@@ -312,7 +479,7 @@ function valid(r: unknown): r is Row {
   const sha = (v: unknown) => typeof v === "string";
   if (o.t === "restored") return o.sha256 === null || sha(o.sha256);
   if (typeof o.id !== "string") return false;
-  if (o.t === "ended") return sha(o.sha256);
+  if (o.t === "ended") return (o.sha256 === null || sha(o.sha256)) && (o.exec === undefined || typeof o.exec === "boolean");
   if (o.t === "never") return true;
   if (o.t !== "about" || !Number.isSafeInteger(o.n) || typeof o.abs !== "string") return false;
   const c = o.copy as Record<string, unknown> | string | undefined | null;
@@ -329,16 +496,7 @@ function append(dir: string, row: Row): string | null {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const fd = openSync(path.join(dir, LIST), "a+", 0o600);
     try {
-      const { size } = fstatSync(fd);
-      const last = Buffer.alloc(1);
-      if (size) readSync(fd, last, 0, 1, size - 1);
-      const text = Buffer.from(`${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
-      for (let done = 0; done < text.length; ) {
-        const wrote = writeSync(fd, text, done);
-        // A write that makes no progress would never end (Codex round 1's re-check, point A, the user's choice).
-        if (wrote === 0) throw new Error(REWIND_WORDS.wroteNothing);
-        done += wrote;
-      }
+      rowAt(fd, row);
     } finally {
       closeSync(fd);
     }
@@ -346,6 +504,72 @@ function append(dir: string, row: Row): string | null {
   } catch (err) {
     return errorText(err);
   }
+}
+
+// What append does between its open and its close (the fast-merge plan, step 10c): the list's last byte looked at, and
+// the row written whole at its end, a line break first when the list does not end in one. Throws what was refused.
+function rowAt(fd: number, row: Row): void {
+  const { size } = fstatSync(fd);
+  const last = Buffer.alloc(1);
+  if (size) readSync(fd, last, 0, 1, size - 1);
+  const text = Buffer.from(`${size && last[0] !== 0x0a ? "\n" : ""}${JSON.stringify(row)}\n`);
+  for (let done = 0; done < text.length; ) {
+    const wrote = writeSync(fd, text, done);
+    // A write that makes no progress would never end (Codex round 1's re-check, point A, the user's choice).
+    if (wrote === 0) throw new Error(REWIND_WORDS.wroteNothing);
+    done += wrote;
+  }
+}
+
+// The list held open for one batch's rows (the fast-merge plan, step 10c): opened, for appending as append opens it, at
+// its first row; each row then written as append writes it, with no close of its own and no flush, as today; closed
+// once by `close`, which answers that close's error, or null. When it cannot be opened, that row and every later one go
+// by append. A row that fails is answered with its error, not written again, and the list closed, any error from that
+// close dropped; every later row goes by append.
+function holdList(dir: string): { add(row: Row): string | null; close(): string | null } {
+  let fd: number | undefined;
+  let off = false;
+  return {
+    add(row) {
+      if (off) return append(dir, row);
+      if (fd === undefined) {
+        try {
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          fd = openSync(path.join(dir, LIST), "a+", 0o600);
+        } catch {
+          off = true;
+          return append(dir, row);
+        }
+      }
+      try {
+        rowAt(fd, row);
+        return null;
+      } catch (err) {
+        off = true;
+        try {
+          closeSync(fd);
+        } catch {}
+        fd = undefined;
+        return errorText(err);
+      }
+    },
+    close() {
+      if (fd === undefined) return null;
+      const was = fd;
+      fd = undefined;
+      try {
+        closeSync(was);
+        return null;
+      } catch (err) {
+        return errorText(err);
+      }
+    },
+  };
+}
+
+// A workspace with the batched look and take (the box's), for Checkpoints.batches and beforeMany's route.
+function batching(ws: Workspace): ws is Workspace & Required<Pick<Workspace, "lookMany" | "takeMany">> {
+  return ws.lookMany !== undefined && ws.takeMany !== undefined;
 }
 
 // A copy of this store's own, by its exact name; one that cannot be removed sits unused, never named by a row that

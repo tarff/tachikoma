@@ -8,22 +8,28 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { Budget } from "../../src/core/budget.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
-import { docker, type DockerRun, dockerState } from "../../src/sandbox/docker.js";
+import { docker, type DockerRun, dockerState, ReaderStopped } from "../../src/sandbox/docker.js";
 import {
+  atExit,
   type BoxOptions,
   boxLimits,
+  boxOver,
   boxUser,
   BoxState,
   DockerExecutor,
   dockerRoom,
   exitCalls,
+  killLine,
   type Limits,
+  rawInGroup,
   sweepBoxes,
+  talkInGroup,
   type Unlimited,
   unlimitedLine,
 } from "../../src/sandbox/executor.js";
 import { imageFor } from "../../src/sandbox/image.js";
-import { tempDir } from "../helpers.js";
+import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
+import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 import { cleanUp } from "./cleanUp.js";
 
 type Answer = Awaited<ReturnType<DockerRun>>;
@@ -53,6 +59,8 @@ const THIS_PC = info(24, 33518923776);
 const room = async (answer: string) => dockerRoom(fakeDocker(() => ok(`${answer}\n`)).run);
 // The process space this test runs in, as choice 93 names it.
 const HOST = [os.hostname(), process.platform, ...(process.platform === "linux" ? [readlinkSync("/proc/self/ns/pid")] : [])].join("/");
+// The hash a folder's merge lock is named by (A6), which its box's folder label carries (release 12b plan, step 17).
+const lockHash = (folder: string) => path.basename(mergeLockFile(folder, "data"), ".lock");
 const OPTS: BoxOptions = {
   image: "tachikoma-sandbox:0123456789ab",
   folder: path.join(os.tmpdir(), "project"),
@@ -225,6 +233,7 @@ describe("DockerExecutor with a stand-in Docker", () => {
       "-v", `${OPTS.folder}:/work`, "-v", `${path.join(OPTS.folder, "web")}:/work/web`, "-v", `${path.join(OPTS.folder, ".git")}:/work/.git:ro`,
       "--tmpfs", "/work/.tachikoma", "-w", "/work",
       "--label", "tachikoma.session=s1", "--label", `tachikoma.host=${HOST}`, "--label", `tachikoma.pid=${process.pid}`,
+      "--label", `tachikoma.folder=${lockHash(OPTS.folder)}`,
       OPTS.image, "sleep", "infinity",
     ]);
     expect(fake.calls[1]).toEqual(["exec", "b0x", "cat", "/sys/fs/cgroup/memory.events"]);
@@ -253,6 +262,15 @@ describe("DockerExecutor with a stand-in Docker", () => {
     expect(fake.calls[0]!.slice(fake.calls[0]!.indexOf("--network"), fake.calls[0]!.indexOf("--network") + 2)).toEqual(["--network", "bridge"]);
   });
 
+  // Release 12b plan, step 28: a writer's box with the network on joins a network of its own in place of bridge.
+  it("starts a box given a network of its own on that network, not bridge", async () => {
+    const fake = answering(() => ok());
+    await (await DockerExecutor.start({ ...OPTS, network: "on", ownNetwork: "tachikoma-writer-aaa", writer: "t3" }, fake.run)).stop();
+    const run = fake.calls[0]!;
+    expect(run.slice(run.indexOf("--network"), run.indexOf("--network") + 2)).toEqual(["--network", "tachikoma-writer-aaa"]);
+    expect(run).not.toContain("bridge");
+  });
+
   // 8c-2b plan, Step 5: the launch's own network, its proxy as the lookup server, and the proxy variables by address,
   // with Node's own (decision 11, measured at Step 1).
   const SITES = { network: "tachikoma-sites-aaa", proxy: "tachikoma-proxy-aaa", address: "172.23.0.2", port: 40103 };
@@ -274,6 +292,19 @@ describe("DockerExecutor with a stand-in Docker", () => {
     ]);
   });
 
+  // Release 12b plan, step 17 (Q1's answer, (a)): every box carries the folder it mounts at /work as a label, the hash
+  // that folder's merge lock is named by, so a box over a folder is found by the folder alone.
+  it("labels the lead's box and a sites launch's box with the folder each mounts, by its merge lock's hash", async () => {
+    const folder = tempDir("tachi-sites-test-");
+    for (const network of ["off", "on", { ...SITES, folder, check: "c.invalid" }] as const) {
+      const fake = answering(() => ok());
+      await (await DockerExecutor.start({ ...OPTS, network }, fake.run)).stop();
+      const run = fake.calls[0]!;
+      const at = run.indexOf(`tachikoma.folder=${lockHash(OPTS.folder)}`);
+      expect(run[at - 1]).toBe("--label");
+    }
+  });
+
   it("a stop removes the box, the proxy, then the network, and the proxy's folder", async () => {
     const fake = answering(() => ok());
     const folder = tempDir("tachi-sites-test-");
@@ -287,6 +318,33 @@ describe("DockerExecutor with a stand-in Docker", () => {
     expect(box.state.removed).toBe(true);
   });
 
+  // Release 12b plan, step 26 (A9): a writer's box carries its id as a label beside the three every box has and its own
+  // folder's, and its stop removes that box alone: never the launch's proxy, its folder or the lead's network. Until it
+  // stops, the exit's removal holds it, as it holds every box.
+  it("labels a writer's box with its id, and its stop removes that box alone, leaving the sites launch's proxy, folder and network", async () => {
+    const fake = answering(() => ok());
+    const folder = tempDir("tachi-sites-test-");
+    for (const f of ["proxy.cjs", "settings.json"]) await writeFile(path.join(folder, f), "");
+    const work = path.join(os.tmpdir(), "writers", "s1", "t3", "work");
+    const box = await DockerExecutor.start({ ...OPTS, folder: work, network: { ...SITES, folder, check: "c.invalid" }, writer: "t3" }, fake.run);
+    const run = fake.calls[0]!;
+    const at = run.indexOf(`tachikoma.folder=${lockHash(work)}`);
+    expect(run.slice(at - 1, at + 3)).toEqual(["--label", `tachikoma.folder=${lockHash(work)}`, "--label", "tachikoma.subagent=t3"]);
+    expect(run[run.indexOf("-v") + 1]).toBe(`${work}:/work`);
+    expect(atExit.boxes.has("b0x")).toBe(true);
+    const before = fake.calls.length;
+    await expect(box.stop()).resolves.toBe(true);
+    expect(fake.calls.slice(before)).toEqual([["rm", "-f", "b0x"]]);
+    expect(existsSync(path.join(folder, "proxy.cjs"))).toBe(true);
+    expect(atExit.boxes.has("b0x")).toBe(false);
+  });
+
+  it("gives the lead's box no writer's label", async () => {
+    const fake = answering(() => ok());
+    await (await DockerExecutor.start(OPTS, fake.run)).stop();
+    expect(fake.calls[0]!.some((a) => a.startsWith("tachikoma.subagent"))).toBe(false);
+  });
+
   it("a stop whose network removal fails leaves it to the sweep", async () => {
     const fake = fakeDocker((args) => {
       if (args[0] === "run") return ok("b0x\n");
@@ -295,7 +353,8 @@ describe("DockerExecutor with a stand-in Docker", () => {
     });
     const folder = tempDir("tachi-sites-test-");
     const box = await DockerExecutor.start({ ...OPTS, network: { ...SITES, folder, check: "c.invalid" } }, fake.run);
-    await expect(box.stop()).resolves.toBeUndefined();
+    // The box itself was removed (release 12b plan, step 17: the stop says so).
+    await expect(box.stop()).resolves.toBe(true);
     expect(fake.calls.at(-1)).toEqual(["network", "rm", SITES.network]);
   });
 
@@ -696,6 +755,51 @@ describe("BoxState.stopped", () => {
     expect(await stopped({ code: 1, out: "", err: "Cannot connect to the Docker daemon\n" })).toBe(false);
     expect(await stopped("missing")).toBe(false);
   });
+
+  // Release 12b plan, step 17: the stop itself says whether the box is known gone, as BoxState.stopped tells it.
+  it("DockerExecutor.stop says the box is gone when its rm -f exited 0, or when it failed and inspect says not running", async () => {
+    const stopping = (rm: Answer, running: string) =>
+      fakeDocker((args) => (args[0] === "run" ? ok("b0x\n") : args[0] === "rm" ? rm : args[0] === "inspect" ? ok(running) : ok("oom_kill 0\n")));
+    const failed: Answer = { code: 1, out: "", err: "Error: boom\n" };
+    expect(await (await DockerExecutor.start(OPTS, stopping(ok(), "true\n").run)).stop()).toBe(true);
+    expect(await (await DockerExecutor.start(OPTS, stopping(failed, "false\n").run)).stop()).toBe(true);
+    expect(await (await DockerExecutor.start(OPTS, stopping(failed, "true\n").run)).stop()).toBe(false);
+    const cannot = fakeDocker((args) => (args[0] === "run" ? ok("b0x\n") : args[0] === "exec" ? ok("oom_kill 0\n") : failed));
+    expect(await (await DockerExecutor.start(OPTS, cannot.run)).stop()).toBe(false);
+  });
+});
+
+// Release 12b plan, step 17 (Q1's answer, (a)): "is a box running over this folder?", by the folder label alone.
+describe("boxOver", () => {
+  const folder = path.join(os.tmpdir(), "project");
+  const PS = ["ps", "-q", "--filter", `label=tachikoma.folder=${lockHash(folder)}`];
+  const VERSION = ["version", "--format", "{{.Server.Os}}"];
+
+  it("asks Docker for a running box with the folder's label: one listed runs, none listed is none", async () => {
+    const listed = fakeDocker(() => ok("b0x\n"));
+    expect(await boxOver(folder, listed.run)).toBe("running");
+    expect(listed.calls).toEqual([PS]);
+    expect(await boxOver(folder, fakeDocker(() => ok("")).run)).toBe("none");
+  });
+
+  it("is none with no docker program or with Docker not running, as boxCheck counts them (copies.ts)", async () => {
+    expect(await boxOver(folder, fakeDocker(() => "missing").run)).toBe("none");
+    const stopped = fakeDocker(() => ({ code: 1, out: "", err: "error during connect: the system cannot find the file specified.\n" }));
+    expect(await boxOver(folder, stopped.run)).toBe("none");
+    expect(stopped.calls).toEqual([PS, VERSION]);
+  });
+
+  it("cannot tell when the listing fails for another reason, or cannot be run", async () => {
+    const fails = fakeDocker((args) => (args[0] === "ps" ? { code: 1, out: "", err: "Error: boom\n" } : ok("linux\n")));
+    expect(await boxOver(folder, fails.run)).toBe("unknown");
+    expect(fails.calls).toEqual([PS, VERSION]);
+    const denied = fakeDocker(() => ({ code: 1, out: "", err: "permission denied while trying to connect\n" }));
+    expect(await boxOver(folder, denied.run)).toBe("unknown");
+    const thrown: DockerRun = async () => {
+      throw new Error("docker was ended by SIGKILL");
+    };
+    expect(await boxOver(folder, thrown)).toBe("unknown");
+  });
 });
 
 describe("sweepBoxes (the boxes of sessions whose process is gone)", () => {
@@ -744,6 +848,19 @@ describe("sweepBoxes (the boxes of sessions whose process is gone)", () => {
       args[0] === "ps" ? ok(`${containers.join("\n")}\n`) : args[1] === "ls" ? ok(`${nets.join("\n")}\n`) : ok());
     await sweepBoxes(fake.run);
     expect(fake.calls.slice(1)).toEqual([["rm", "-f", "pr0xy"], LS, ["network", "rm", "n3t"]]);
+  });
+
+  // Release 12b plan, step 31: a writer's box and its own network carry the session's three labels (steps 26 and 28;
+  // tests/sandbox/writerBox.test.ts and writerNet.test.ts), so the same sweep removes a dead session's, containers first,
+  // and leaves a live session's writer's.
+  it("removes a dead session's writer boxes and writer networks, and leaves a live one's", async () => {
+    const gone = await gonePid();
+    const containers = [`l3ad\t${HOST}\t${gone}`, `wr1ter\t${HOST}\t${gone}`, `l1vewr1ter\t${HOST}\t${process.pid}`];
+    const nets = [`tachikoma-writer-0123456789ab\t${HOST}\t${gone}`, `tachikoma-writer-ba9876543210\t${HOST}\t${process.pid}`];
+    const fake = fakeDocker((args) =>
+      args[0] === "ps" ? ok(`${containers.join("\n")}\n`) : args[1] === "ls" ? ok(`${nets.join("\n")}\n`) : ok());
+    await sweepBoxes(fake.run);
+    expect(fake.calls.slice(1)).toEqual([["rm", "-f", "l3ad"], ["rm", "-f", "wr1ter"], LS, ["network", "rm", "tachikoma-writer-0123456789ab"]]);
   });
 
   it("gives its network commands the sweep's own signal, its container commands none, as today", async () => {
@@ -821,6 +938,183 @@ describe("exitCalls", () => {
 
   it("with nothing started gives no call", () => {
     expect(exitCalls([], [], [])).toEqual([]);
+  });
+});
+
+// Release 12b plan, step 25b: rawInGroup's route for the batched take, its output handed to a reader. A stand-in Docker
+// whose call into the box ends as `ends` says, and whose kill waits until `release` is called, or fails.
+describe("rawInGroup's reader route", () => {
+  function runner(ends: (opts: Parameters<DockerRun>[1]) => Promise<Answer>, killFails = false) {
+    const kills: string[][] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const run: DockerRun = async (args, opts) => {
+      if (args[1] === "-i") return ends(opts);
+      kills.push(args);
+      if (killFails) return { code: 1, out: "", err: "Error response from daemon: container box1 is not running\n" };
+      await held;
+      return ok();
+    };
+    return { run, kills, release };
+  }
+  const read = async () => "more" as const;
+  const settledFlag = (p: Promise<unknown>) => {
+    const s = { done: false };
+    void p.then(() => (s.done = true));
+    return s;
+  };
+  // Waits, within the suite's own retry figures (tests/helpers.ts), until `ready` holds.
+  async function until(ready: () => boolean, what: string) {
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (!ready()) {
+      if (Date.now() > limit) throw new Error(`${what} did not happen`);
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+  }
+
+  it("sends the kill to the program's own group when the reader stops it, and waits for that kill before giving a broken stream", async () => {
+    let group = "";
+    const fake = runner(async () => Promise.reject(new ReaderStopped()));
+    const named: DockerRun = (args, opts) => {
+      if (args[1] === "-i") group = /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5]!)![1]!;
+      return fake.run(args, opts);
+    };
+    const got = rawInGroup(named, "box1", "program", [], { read, input: Buffer.from("{}") });
+    const flag = settledFlag(got);
+    await until(() => fake.kills.length === 1, "the kill");
+    expect(fake.kills).toEqual([["exec", "box1", "bash", "-c", killLine(group)]]);
+    expect(flag.done).toBe(false);
+    fake.release();
+    expect(await got).toEqual({ broken: true });
+  });
+
+  it("adds the stop's own sentence when that kill cannot reach the box", async () => {
+    const fake = runner(async () => Promise.reject(new ReaderStopped()), true);
+    expect(await rawInGroup(fake.run, "box1", "program", [], { read })).toEqual({
+      broken: true,
+      stop: "The stop could not reach the box (Error response from daemon: container box1 is not running)",
+    });
+  });
+
+  it("waits for a kill started as the run ends, and gives the stop's outcome, not the run's", async () => {
+    const stop = new AbortController();
+    const fake = runner(async () => {
+      stop.abort();
+      return ok();
+    });
+    const got = rawInGroup(fake.run, "box1", "program", [], { read, signal: stop.signal });
+    const flag = settledFlag(got);
+    await until(() => fake.kills.length === 1, "the kill");
+    expect(fake.kills).toHaveLength(1);
+    expect(flag.done).toBe(false);
+    fake.release();
+    expect(await got).toEqual({ cancelled: true });
+  });
+});
+
+// The fast-merge plan, step 4 (its Q9): talkInGroup, the batched swap's route. A run that ends any way but with the
+// program's whole answer, and one the caller stops, has the call's own group kill sent into the box and waited for;
+// whether that kill ran is the answer. A stand-in Docker whose call into the box ends as `ends` says, and whose kill
+// waits until `release` is called, or fails.
+describe("talkInGroup, the batched swap's route", () => {
+  function runner(ends: (opts: Parameters<DockerRun>[1]) => Promise<Answer>, killFails = false) {
+    const kills: string[][] = [];
+    let group = "";
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let killed!: () => void;
+    const sent = new Promise<void>((resolve) => (killed = resolve));
+    const run: DockerRun = async (args, opts) => {
+      if (args[1] === "-i") {
+        group = /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5]!)![1]!;
+        return ends(opts);
+      }
+      kills.push(args);
+      killed();
+      if (killFails) return { code: 1, out: "", err: "Error response from daemon: container box1 is not running\n" };
+      await held;
+      return ok();
+    };
+    return { run, kills, release, sent, group: () => group };
+  }
+  const settledFlag = (p: Promise<unknown>) => {
+    const s = { done: false };
+    void p.then(() => (s.done = true));
+    return s;
+  };
+  async function until(ready: () => boolean, what: string) {
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (!ready()) {
+      if (Date.now() > limit) throw new Error(`${what} did not happen`);
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+  }
+  const unreachable = "The stop could not reach the box (Error response from daemon: container box1 is not running)";
+
+  it("gives a whole run as it is, and sends no kill", async () => {
+    const fake = runner(async () => ok("answer"));
+    expect(await talkInGroup(fake.run, "box1", "program", ["x"], { input: Buffer.from("{}"), whole: (got) => got.out === "answer" })).toEqual(ok("answer"));
+    expect(fake.kills).toEqual([]);
+  });
+
+  it("sends the kill for a run that ended without its whole answer, and gives the run once that kill has answered", async () => {
+    const fake = runner(async () => ok("half"));
+    const got = talkInGroup(fake.run, "box1", "program", [], { whole: () => false });
+    const flag = settledFlag(got);
+    await until(() => fake.kills.length === 1, "the kill");
+    expect(fake.kills).toEqual([["exec", "box1", "bash", "-c", killLine(fake.group())]]);
+    expect(flag.done).toBe(false);
+    fake.release();
+    expect(await got).toEqual({ ended: true, got: ok("half") });
+  });
+
+  it("sends the kill for a run that fails, and gives its error once that kill has answered", async () => {
+    const lost = new Error("docker was ended by SIGKILL");
+    const fake = runner(async () => Promise.reject(lost));
+    const got = talkInGroup(fake.run, "box1", "program", [], { whole: () => true });
+    const flag = settledFlag(got);
+    await until(() => fake.kills.length === 1, "the kill");
+    expect(flag.done).toBe(false);
+    fake.release();
+    expect(await got).toEqual({ ended: true, error: lost });
+  });
+
+  it("sends the kill at once on the caller's stop, and gives the run once it has ended and the kill has answered", async () => {
+    const stop = new AbortController();
+    const signals: (AbortSignal | undefined)[] = [];
+    // The program in the box ends once the kill reaches it, and its client with it.
+    const fake = runner(async (opts) => {
+      signals.push(opts?.signal);
+      await fake.sent;
+      return { code: 137, out: "", err: "" };
+    });
+    const got = talkInGroup(fake.run, "box1", "program", [], { stop: stop.signal, whole: () => true });
+    const flag = settledFlag(got);
+    await until(() => signals.length === 1, "the run");
+    stop.abort();
+    await until(() => fake.kills.length === 1, "the kill");
+    expect(flag.done).toBe(false);
+    fake.release();
+    expect(await got).toEqual({ ended: true, got: { code: 137, out: "", err: "" } });
+    // The client is left to end with its program, as the kill ran.
+    expect(signals[0]!.aborted).toBe(false);
+  });
+
+  it("says the stop could not reach the box when the kill fails, ending the client of a run still going", async () => {
+    const stop = new AbortController();
+    const fake = runner(
+      (opts) =>
+        new Promise<Answer>((_resolve, reject) => {
+          opts!.signal!.addEventListener("abort", () => reject(new Error("docker was stopped")), { once: true });
+        }),
+      true,
+    );
+    const got = talkInGroup(fake.run, "box1", "program", [], { stop: stop.signal, whole: () => true });
+    await until(() => fake.group() !== "", "the run");
+    stop.abort();
+    expect(await got).toEqual({ unreached: unreachable });
+    const failed = runner(async () => Promise.reject(new Error("docker was ended by SIGKILL")), true);
+    expect(await talkInGroup(failed.run, "box1", "program", [], { whole: () => true })).toEqual({ unreached: unreachable });
   });
 });
 

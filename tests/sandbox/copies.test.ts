@@ -7,6 +7,7 @@ import { dropOnExit } from "../../src/clilib.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import { toReview } from "../../src/sandbox/apply.js";
 import { appliedSomething, boxCheck, dropIfNothing, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
+import { keep, writerCopy } from "../../src/sandbox/writerCopy.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import type { Done, ReviewEnd } from "../../src/tui/Review.js";
 import { removeTree, tempDir } from "../helpers.js";
@@ -61,8 +62,9 @@ function io(data: string, opts: { answer?: boolean; run?: DockerRun; terminal?: 
     ...(terminal
       ? {
           ask: async (q: string) => (asked.push(q), opts.answer === true),
-          open: async (copy): Promise<ReviewEnd> => {
-            opened.push(copy.session);
+          // A writer's copy, drawn read-only (release 12b plan, step 32), is marked so; copy mode's never is.
+          open: async (copy, _protection, readOnly): Promise<ReviewEnd> => {
+            opened.push(readOnly ? `${copy.session} (read-only)` : copy.session);
             return { how: "later", outcomes: [], removed: false, lines: [`The copy is kept; tachi review ${copy.session} opens it again.`] };
           },
         }
@@ -87,12 +89,16 @@ function liveSession(): number {
 }
 
 // A stand-in Docker holding the boxes `boxes` (id: running?) of the session given, removed by `rm -f` unless `stuck`.
-function dockerWith(boxes: Record<string, boolean>, stuck = false) {
+// `writers`: which of them are writers' boxes, by the id each is labelled with (release 12b plan, step 26; A9), which a
+// listing filtered on that label gives alone.
+function dockerWith(boxes: Record<string, boolean>, stuck = false, writers: Record<string, string> = {}) {
   const calls: string[][] = [];
   const run: DockerRun = async (args) => {
     calls.push(args);
     const ids = Object.keys(boxes);
-    if (args[0] === "ps") return ok(ids.filter((id) => args.includes("-a") || boxes[id]).map((id) => `${id}\n`).join(""));
+    const one = args.find((a) => a.startsWith("label=tachikoma.subagent="))?.slice("label=tachikoma.subagent=".length);
+    const labelled = (id: string) => (one !== undefined ? writers[id] === one : !args.includes("label=tachikoma.subagent") || id in writers);
+    if (args[0] === "ps") return ok(ids.filter((id) => (args.includes("-a") || boxes[id]) && labelled(id)).map((id) => `${id}\n`).join(""));
     if (args[0] === "rm" && !stuck) for (const id of args.slice(2)) delete boxes[id];
     return ok();
   };
@@ -168,7 +174,8 @@ describe("tachi review's list", () => {
     const stuck = w.copy("s-stuck", { "a.txt": "made-up a\n" }, { at: "2026-11-04T02:02:00.000Z", pid: await deadPid() });
     const free = w.copy("s-free", { "a.txt": "made-up a\n" }, { at: "2026-11-05T01:02:00.000Z", changed: { "a.txt": "edited\n" } });
     for (const c of [busy, stuck]) await removeTree(path.join(c.folder, "work"));
-    const run: DockerRun = async (args) => (args[0] === "ps" && !args.includes("label=tachikoma.session=s-free") ? ok("b0x\n") : ok());
+    const run: DockerRun = async (args) =>
+      args[0] === "ps" && !args.includes("label=tachikoma.session=s-free") && !args.includes("label=tachikoma.subagent") ? ok("b0x\n") : ok();
     const r = io(w.data, { run });
     expect(await reviewCommand([], r.io)).toBe(0);
     expect(r.out.slice(1)).toEqual([
@@ -241,6 +248,22 @@ describe("tachi review <name>", () => {
     expect(await reviewCommand(["s1"], r.io)).toBe(0);
     expect(r.opened).toEqual(["s1"]);
     expect(r.out).toEqual(["The copy is kept; tachi review s1 opens it again."]);
+  });
+
+  // Release 12b plan, step 32: a writer's kept copy of the same session is listed after it, and changes nothing here.
+  it("lists and opens a copy-mode copy as before beside a writer's kept copy of its session", async () => {
+    const w = world();
+    const c = w.copy("s1", { "a.txt": "made-up a\n" }, { changed: { "a.txt": "changed a\n" } });
+    const t2 = await writerCopy(c.root, { session: "s1", id: "t2", description: "fix it" }, w.data, { free: async () => Number.MAX_SAFE_INTEGER });
+    if ("refused" in t2) throw new Error(t2.refused);
+    await keep(t2.folder);
+    const l = io(w.data);
+    expect(await reviewCommand([], l.io)).toBe(0);
+    expect(l.out.slice(0, 2)).toEqual(["Copies waiting for review (tachi review <name> opens one):", `  s1  ${c.root}  ${when(c.manifest.at)}  1 change`]);
+    expect(l.out[2]).toMatch(/^  s1\/t2 \(fix it\)  .+  0 changes$/);
+    const r = io(w.data, { terminal: true });
+    expect(await reviewCommand(["s1"], r.io)).toBe(0);
+    expect(r.opened).toEqual(["s1"]);
   });
 
   it("needs a terminal, opening nothing without one", async () => {
@@ -596,6 +619,27 @@ describe("the box check before a review", () => {
     const docker = dockerWith({ b0x: true });
     expect(await boxCheck(c.manifest, docker.run)).toBe("free");
     expect(docker.calls).toContainEqual(["rm", "-f", "b0x"]);
+  });
+
+  // Release 12b plan, step 26: the session's copy is the lead's box's alone, so its check ignores the session's writers'
+  // boxes, running or stuck: a live session whose only running box is a writer's is not busy, and only the lead's box is
+  // removed; a writer's box can be checked alone, by its id.
+  it("for the session's copy ignores writers' boxes, and can check one writer's alone", async () => {
+    const w = world();
+    const live = w.copy("s1", { "a.txt": "made-up a\n" }, { pid: liveSession() });
+    const docker = dockerWith({ lead: false, w3: true, w4: false }, false, { w3: "t3", w4: "t4" });
+    expect(await boxCheck(live.manifest, docker.run)).toBe("free");
+    expect(docker.calls.filter((c) => c[0] === "rm")).toEqual([["rm", "-f", "lead"]]);
+    const stuck = dockerWith({ w3: true }, true, { w3: "t3" });
+    expect(await boxCheck(live.manifest, stuck.run)).toBe("free");
+    expect(stuck.calls.some((c) => c[0] === "rm")).toBe(false);
+    // One writer's: t3's box runs while the session lives (busy); t4's, stopped, is removed (free); t3's, its session
+    // gone and Docker still listing it, is stuck.
+    expect(await boxCheck(live.manifest, docker.run, "t3")).toBe("busy");
+    expect(await boxCheck(live.manifest, docker.run, "t4")).toBe("free");
+    expect(docker.calls.filter((c) => c[0] === "rm").at(-1)).toEqual(["rm", "-f", "w4"]);
+    const dead = w.copy("s2", { "a.txt": "made-up a\n" }, { pid: await deadPid() });
+    expect(await boxCheck(dead.manifest, dockerWith({ w3: true }, true, { w3: "t3" }).run, "t3")).toBe("stuck");
   });
 });
 

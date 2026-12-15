@@ -9,6 +9,7 @@ import { combine } from "../../src/hooks/answer.js";
 import { type Event, type Hook, type HooksConfig, readHooks } from "../../src/hooks/config.js";
 import { Hooks, MODE_NAMES, type Run, type Where } from "../../src/hooks/hooks.js";
 import { runHook } from "../../src/hooks/run.js";
+import type { Servers } from "../../src/mcp/servers.js";
 import type { Effort } from "../../src/providers/anthropic.js";
 import { Bus, collectErrors, tempDir } from "../helpers.js";
 
@@ -183,6 +184,22 @@ describe("Hooks", { timeout: 15_000 }, () => {
     expect([ownNotes, notes]).toEqual([["PreToolUse hook: hi"], []]);
     // Its runs are its own, as Ctrl+O lists the lead's turn.
     expect([sub.runs.length, hooks.runs.length]).toEqual([1, 0]);
+  });
+
+  // Release 12b plan, step 23 (choice 17): a writer's hooks are named general-purpose, sent its copy's folder as cwd,
+  // and started there, which runHook names in CLAUDE_PROJECT_DIR; a reader's keep Explore and the lead's folder.
+  it("names a writer's hooks general-purpose and runs them in its copy's folder, a reader's Explore in the lead's", async () => {
+    const p = await place();
+    const work = await folder();
+    const { hooks } = setup(p, [p.hook("h")]);
+    const writer = hooks.for({ id: "t1", writes: true }, new Bus(), work);
+    const reader = hooks.for({ id: "t2" }, new Bus());
+    expect([writer.agentType, reader.agentType, hooks.agentType]).toEqual(["general-purpose", "Explore", undefined]);
+    vi.mocked(runHook).mockClear();
+    await writer.fire("PreToolUse", {});
+    await reader.fire("PreToolUse", {});
+    expect(p.inputs("h").map((i) => [i.agent_id, i.agent_type, i.cwd])).toEqual([["t1", "general-purpose", work], ["t2", "Explore", p.root]]);
+    expect(vi.mocked(runHook).mock.calls.map((c) => [c[2].cwd, c[2].projectDir])).toEqual([[work, undefined], [p.root, undefined]]);
   });
 
   it("sends permission_mode as each mode's nearest Claude Code name", async () => {
@@ -1277,5 +1294,32 @@ describe("Hooks at UserPromptExpansion and PreSkillShellCommand", { timeout: 15_
     await hooks.fire("UserPromptExpansion", {});
     await hooks.fire(SKILL, {});
     expect(vi.mocked(runHook).mock.calls.map((c) => c[2].limit)).toEqual([600, 600]);
+  });
+});
+
+// Release 12b plan, step 29 (the design, section 5): which servers a subagent's mcp_tool hooks call.
+describe("the servers an mcp_tool hook calls", { timeout: 15_000 }, () => {
+  // A writer's Hooks call its own servers, which hold the lead's host and remote ones too (Servers.writer); any other
+  // subagent's call the lead's.
+  it("has an mcp_tool hook call the servers a subagent's Hooks were given, and the lead's for one given none", async () => {
+    const p = await place();
+    const called: string[] = [];
+    // A stand-in for a set of servers: its server "s" ready, each call to it recorded under `who`.
+    const serversOf = (who: string) =>
+      ({
+        server: () => ({ state: { is: "ready" }, callTool: async () => (called.push(who), { content: [{ type: "text", text: who }] }) }),
+        started: async () => {},
+      }) as unknown as Servers;
+    const mcp: Hook = {
+      event: "PreToolUse", matcher: { all: true }, command: "", mcp: { server: "s", tool: "echo", input: {} },
+      async: false, where: '"PreToolUse"',
+    };
+    const { hooks, errors } = setup(p, [mcp]);
+    hooks.useServers(serversOf("lead"));
+    await hooks.for({ id: "t1", writes: true }, new Bus(), undefined, serversOf("t1")).fire("PreToolUse", {});
+    await hooks.for({ id: "t2" }, new Bus()).fire("PreToolUse", {});
+    await hooks.fire("PreToolUse", {});
+    expect(called).toEqual(["t1", "lead", "lead"]);
+    expect(errors).toEqual([]);
   });
 });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -16,11 +16,13 @@ import path from "node:path";
 import chalk from "chalk";
 import { render } from "ink-testing-library";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
+import { tryLock } from "../../src/auth/lock.js";
 import type { Protection } from "../../src/core/permissions.js";
 import { onPath } from "../../src/exec/env.js";
 import { readKeybindings } from "../../src/keybindings.js";
 import { type ApplyOptions, applyChange } from "../../src/sandbox/apply.js";
 import { changes } from "../../src/sandbox/changes.js";
+import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { Bindings, DEFAULTS, tableOf } from "../../src/tui/bindings.js";
 import { diffOf, Review, type ReviewEnd } from "../../src/tui/Review.js";
@@ -124,7 +126,7 @@ function needGit(t: TestContext, w: World) {
 }
 
 // The review of the world's copy, drawn in `height` rows, and how it ended once it has.
-type Opts = { height?: number; bindings?: Bindings; step?: ApplyOptions["step"]; remove?: (folder: string) => Promise<void>; protection?: Protection; theme?: Theme };
+type Opts = { height?: number; bindings?: Bindings; step?: ApplyOptions["step"]; remove?: (folder: string) => Promise<void>; protection?: Protection; theme?: Theme; readOnly?: boolean };
 function open(w: World, opts: Opts = {}) {
   w.save();
   const ended: ReviewEnd[] = [];
@@ -137,6 +139,7 @@ function open(w: World, opts: Opts = {}) {
       options={{ env: w.env, ...(opts.step ? { step: opts.step } : {}) }}
       {...(opts.remove ? { remove: opts.remove } : {})}
       protection={opts.protection ?? { hooks: [], files: [] }}
+      {...(opts.readOnly ? { readOnly: true } : {})}
     />
   );
   const app = render(opts.theme ? <ThemeContext value={opts.theme}>{review}</ThemeContext> : review);
@@ -725,5 +728,161 @@ describe("Review's colours", SLOW, () => {
     const { list, diff } = await drawn(theme);
     expect(list).toContain(`${fg(light.muted!)}1 change in paths git ignores`);
     for (const [colour, text] of [[light.muted, "changed a.txt"], [light.error, "-two"], [light.success, "+TWO"]] as const) expect(diff).toContain(`${fg(colour!)}${text}`);
+  });
+});
+
+// Release 12b plan, step 14 (A6): each apply runs inside the merge lock of the project's folder, in the data folder the
+// copy is in, so it never writes while a merge into that folder does; the lock is let go between applies, so a conflict's
+// question is never asked while it is held. The callers hold the copy's own lock first (copies.ts, queue.ts).
+describe("Review's apply inside the project's merge lock", SLOW, () => {
+  const file = (w: World) => mergeLockFile(w.root, w.data);
+  // Whether the project's lock is free now: taken and let go at once if so.
+  const free = (w: World) => {
+    const release = tryLock(file(w));
+    release?.();
+    return release !== null;
+  };
+
+  it("waits while another holder has the lock, and applies once it is let go", async () => {
+    const w = world({ "a.txt": "a\n" });
+    w.box("a.txt", "a box\n");
+    let letGo!: () => void;
+    const holding = inMergeLock(w.root, () => new Promise<void>((resolve) => (letGo = resolve)), { data: w.data });
+    const { app } = open(w);
+    await until(app, TOP);
+    await press(app, "a");
+    await tick();
+    expect(w.read("a.txt")).toBe("a\n");
+    letGo();
+    await holding;
+    await until(app, "Up/Down scroll · any other key closes");
+    expect(rowsOf(app)[0]).toBe("1 applied, 0 skipped");
+    expect(w.read("a.txt")).toBe("a box\n");
+  });
+
+  it("holds the lock for each apply and lets it go while a conflict's question is open", async () => {
+    const w = world({ "a.txt": "a\n", "b.txt": "b\n" });
+    w.box("a.txt", "a box\n");
+    w.box("b.txt", "b box\n");
+    w.user("a.txt", "a user\n");
+    const held: boolean[] = [];
+    mkdirSync(path.dirname(file(w)), { recursive: true });
+    const { app } = open(w, { step: (at) => void (at === "checked" && held.push(!free(w))) });
+    await until(app, TOP);
+    await press(app, "a");
+    await until(app, "a.txt changed in your folder since the copy was made. m to merge, s to skip");
+    expect(free(w)).toBe(true);
+    await press(app, "s");
+    await until(app, "Up/Down scroll · any other key closes");
+    expect(held).toEqual([true]); // b.txt's apply: a.txt's stopped at its conflict before the step
+    expect([w.read("a.txt"), w.read("b.txt")]).toEqual(["a user\n", "b box\n"]);
+  });
+
+  // Step 14's review: a lock folder that cannot be made fails that change, as any apply's failure does, and the rest go on.
+  it("fails each change, and finishes, when the lock's folder in the data folder cannot be made", async () => {
+    const w = world({ "a.txt": "a\n", "b.txt": "b\n" });
+    w.box("a.txt", "a box\n");
+    w.box("b.txt", "b box\n");
+    writeFileSync(path.dirname(file(w)), "a file where the folder goes");
+    const { app, ended } = open(w);
+    await until(app, TOP);
+    await press(app, "a");
+    await until(app, "Up/Down scroll · any other key closes");
+    expect(rowsOf(app)[0]).toBe("0 applied, 0 skipped, 2 left in the copy");
+    await press(app, "x");
+    expect(ended[0]!.outcomes.map((o) => [o.path, o.result, o.why?.startsWith("EEXIST")])).toEqual([
+      ["a.txt", "failed", true],
+      ["b.txt", "failed", true],
+    ]);
+    expect([w.read("a.txt"), w.read("b.txt")]).toEqual(["a\n", "b\n"]);
+  });
+
+  it("says W78 while a second process holds the lock, and applies once it lets go", async () => {
+    const w = world({ "a.txt": "a\n" });
+    w.box("a.txt", "a box\n");
+    mkdirSync(path.dirname(file(w)), { recursive: true });
+    // The second process takes the lock file as lock.ts does, its pid linked in, says "held", and lets it go when told.
+    const script = [
+      "const fs = require('node:fs');",
+      "const file = process.argv[1];",
+      "const mine = `${file}.${process.pid}`;",
+      "fs.writeFileSync(mine, String(process.pid));",
+      "fs.linkSync(mine, file);",
+      "fs.unlinkSync(mine);",
+      "process.stdout.write('held\\n');",
+      "process.stdin.once('data', () => { fs.unlinkSync(file); process.exit(0); });",
+    ].join("\n");
+    const child = spawn(process.execPath, ["-e", script, file(w)], { stdio: ["pipe", "pipe", "inherit"] });
+    onTestFinished(() => void child.kill());
+    await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
+    const { app } = open(w);
+    await until(app, TOP);
+    await press(app, "a");
+    await untilSaid(app, `A merge into ${w.root} is under way; waiting for it to end...`);
+    expect(w.read("a.txt")).toBe("a\n");
+    const gone = new Promise((resolve) => child.on("exit", resolve));
+    child.stdin.write("go\n");
+    await gone;
+    await until(app, "Up/Down scroll · any other key closes");
+    expect(w.read("a.txt")).toBe("a box\n");
+  });
+});
+
+// Release 12b plan, step 20: a merge question's changes key shows a writer's copy on this screen, read-only (answers.md,
+// answers 49 to 51). The list and each diff as the review shows them, a protected file marked, and nothing that applies,
+// skips, keeps or discards: its keys are Up and Down, Enter for a diff, and the detail view's back keys, q and Esc, or
+// Ctrl-C, which leave it, ending as later with nothing to say.
+describe("Review read-only, for a merge question", SLOW, () => {
+  const RO_KEYS = "Enter diff · q Esc back";
+
+  it("lists the changes with no choices, a protected file marked, its keys only Enter's diff and back", async () => {
+    const w = world({ "a.txt": "a\n", ".npmrc": "x=1\n" });
+    w.box("a.txt", "a2\n");
+    w.box(".npmrc", "x=2\n");
+    w.box("new.txt", "new\n");
+    const { app } = open(w, { readOnly: true });
+    await until(app, TOP);
+    expect(rowsOf(app)[0]).toBe(`${TOP}3 files. ${RO_KEYS}`);
+    expect(rowWith(app, "a.txt")).toMatch(/^changed +a\.txt$/);
+    expect(rowWith(app, "new.txt")).toMatch(/^added +new\.txt$/);
+    expect(rowWith(app, ".npmrc")).toMatch(/^changed +\.npmrc +\(protected\)$/);
+  });
+
+  it("applies, skips, discards and leaves for later nothing: Space, a, l and d do nothing, the project and the copy as they were", async () => {
+    const w = world({ "a.txt": "a\n" });
+    w.box("a.txt", "a2\n");
+    const { app, ended } = open(w, { readOnly: true });
+    await until(app, TOP);
+    const before = app.lastFrame();
+    await press(app, " ", "a", "l", "d", "y", "m", "s");
+    expect(app.lastFrame()).toBe(before);
+    expect(ended).toEqual([]);
+    expect(w.read("a.txt")).toBe("a\n");
+    expect(readFileSync(path.join(w.work, "a.txt"), "utf8")).toBe("a2\n");
+  });
+
+  it("opens a diff with Enter and comes back with q, then leaves with q, Esc or Ctrl-C, ending as later with no lines", async () => {
+    for (const leave of ["q", ESC, CTRL_C]) {
+      const w = world({ "a.txt": "one\ntwo\n" });
+      w.box("a.txt", "one\nTWO\n");
+      const { app, ended } = open(w, { readOnly: true });
+      await until(app, TOP);
+      await press(app, "\r");
+      await until(app, "@@ -1,2 +1,2 @@");
+      await press(app, "q");
+      await until(app, TOP);
+      expect(ended).toEqual([]);
+      await press(app, leave);
+      expect(ended).toEqual([{ how: "later", outcomes: [], removed: false, lines: [] }]);
+      expect(existsSync(w.folder)).toBe(true);
+    }
+  });
+
+  it("says only the back keys when the changes cannot be read", async () => {
+    const w = world({ "a.txt": "a\n" });
+    w.manifest.entries = null as never; // a manifest that cannot be read through
+    const { app } = open(w, { readOnly: true });
+    await until(app, "could not be read");
+    expect(rowsOf(app).at(-1)).toBe("q Esc back");
   });
 });

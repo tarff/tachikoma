@@ -2,16 +2,18 @@
 // Task 13): each operation is one `docker exec -i <box> node -e <loader>`, with the helper's code and the request on
 // stdin, so the image need not change with each Tachikoma version. Docker is reached only through a DockerRun (choice
 // 69).
-import { readFileSync } from "node:fs";
-import { unlink } from "node:fs/promises";
+import { createHash, type Hash } from "node:crypto";
+import { createReadStream, readFileSync } from "node:fs";
+import { type FileHandle, open, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
 import type { Looked, Seen, Skipped } from "../exec/local.js";
-import type { Flight, Left, Match, Unknown, Workspace } from "../exec/workspace.js";
+import type { Flight, Known, Left, LookFailed, Made, ManyFile, ManyOutcome, ManyPoints, Match, Staged, Taken, TreeEntry, Unknown, Workspace } from "../exec/workspace.js";
 import { BINARY_TEST_BYTES, LINE_CUT } from "../tools/search.js";
 import { docker, type DockerRun } from "./docker.js";
-import { BoxState, inGroup, NO_DOCKER, rawInGroup } from "./executor.js";
-import { helper, type Opened, type Request, type Started } from "./helper.js";
+import { BoxState, inGroup, NO_DOCKER, rawInGroup, talkInGroup } from "./executor.js";
+import { helper, type Opened, type Read, type Request, type Started } from "./helper.js";
 
 // What `node -e` runs in the box: it reads the call's JSON from stdin, {code, request}, runs the code with the request
 // and Node's require, and writes one JSON answer, {ok} or {error, code}.
@@ -39,6 +41,25 @@ export const RAW =
   'else{const fd=fs.openSync(file,k.O_WRONLY|k.O_CREAT|k.O_EXCL|(k.O_NOFOLLOW||0),process.platform==="win32"?undefined:Number(mode)|k.S_IRUSR|k.S_IWUSR);' +
   'process.stdin.on("data",(d)=>{if(bad)return;try{h.update(d);for(let o=0;o<d.length;)o+=fs.writeSync(fd,d,o)}catch(e){no(e);process.stdin.destroy()}})' +
   '.on("end",()=>{if(bad)return;try{fs.fsyncSync(fd);const at=id(fd);fs.closeSync(fd);say({file:at,sha256:h.digest("hex")})}catch(e){no(e)}})}}catch(e){no(e)}';
+
+// The batched take's program (release 12b plan, step 25b): it runs the helper as LOADER does, but its stdout carries
+// only the helper's stream (helper.ts, takeMany), so its answer is one JSON line on stderr, as the raw program's is:
+// {done: true} with exit code 0, or {error, code} with exit code 1.
+export const TAKE =
+  'let s="";process.stdin.setEncoding("utf8").on("data",(d)=>{s+=d}).on("end",async()=>{let a;try{const{code,request}=JSON.parse(s);' +
+  'await new Function("request","require",code)(request,require);a={done:true}}catch(e){process.exitCode=1;a={error:String(e&&e.message||e),code:e&&e.code}}' +
+  'process.stderr.write(JSON.stringify(a)+"\\n")})';
+
+// The batched swap's finish's program (the fast-merge plan, step 4): its input starts with a header, the header's length
+// in four bytes, high byte first, then the call's JSON, {code, request}, read without waiting for the input to end; it
+// runs the code as LOADER does, the rest of its input left for the helper's finish to read its "go" messages from. Its
+// stdout carries only the finish's answers, so its own answer is one JSON line on stderr, as TAKE's is: {done: true}
+// with exit code 0, or {error, code} with exit code 1.
+export const TALK =
+  'const s=process.stdin;let h=Buffer.alloc(0);const on=(d)=>{h=Buffer.concat([h,d]);if(h.length<4)return;const n=h.readUInt32BE(0);if(h.length<4+n)return;' +
+  's.off("data",on);s.pause();const rest=h.subarray(4+n);if(rest.length)s.unshift(rest);(async()=>{let a;try{const{code,request}=JSON.parse(h.subarray(4,4+n).toString("utf8"));' +
+  'await new Function("request","require",code)(request,require);a={done:true}}catch(e){process.exitCode=1;a={error:String(e&&e.message||e),code:e&&e.code}}' +
+  's.destroy();process.stderr.write(JSON.stringify(a)+"\\n")})()};s.on("data",on)';
 
 // What the raw program said: the file it opened and the bytes' fingerprint, or its error.
 type RawAnswer = { file: string; sha256: string } | { error: string; code?: string };
@@ -144,47 +165,83 @@ export class BoxWorkspace implements Workspace {
   }
 
   // local.ts's swapIn, split at its bytes: the helper's start (the walk, missing folders made, the check before staging,
-  // the new file named), the raw program writing the bytes into the new file, then the helper's finish (the bits set
-  // outright, the new file's fingerprint checked, the last check with `expect`'s identities, the rename or the delete).
-  // A raw write that fails or is stopped has the helper remove the new file and the folders the start made, as a skip
-  // does. Once begun, the finish runs to its end, so a stop cannot fall between its rename and its answer. `step` is a
-  // test's, called between the raw write and the finish. `flight` is told what the swap may leave once the start has
-  // answered, the new file's identity once the raw program has, and that it ended only once the helper's finish or
-  // clean-up has answered, so Docker stopping part way leaves a record of what is left (release 9 plan, step 13; step
-  // 10's proposal (a), the user's choice).
+  // the new file named), the raw program writing the bytes into the new file, then the helper's finish in two requests
+  // (release 12b plan, step 13): the first sets the bits outright and checks the new file's fingerprint, and gives it
+  // back; the second checks the new file is still that one, makes the last check with `expect`'s identities, and
+  // renames or deletes. The caller is given two points for its log (workspace.ts): `named`, once the start has answered
+  // and before any byte is sent; `read`, with the fingerprint the first request gave, before the second is sent. A raw
+  // write that fails or is stopped, a point that fails, a stop at a point, or a first request that fails, has the
+  // helper remove the new file and the folders the start made, as a skip does. Once sent, the second request runs to
+  // its end, so a stop cannot fall between its rename and its answer. `step` is a test's, called between the raw write
+  // and the finish. `flight` is told what the swap may leave once the start has answered, the new file's identity once
+  // the raw program has, and that it ended only once the helper's finish or clean-up has answered, so Docker stopping
+  // part way leaves a record of what is left (release 9 plan, step 13; step 10's proposal (a), the user's choice).
+  // `known` is told what is known of the new file at each change after `named` (Known; the fast-merge plan, step 2b),
+  // and the swap's own clean-up names that file by the same: through unstage's rules, by its identity once the raw
+  // program's answer gave it, a skip's among them, or by its name when that answer was lost; else it names no file.
   async swapIn(
     abs: string,
-    bytes: { from: string; sha256: string; mode: number } | undefined,
-    expect: { folder?: string; file?: { id: string; sha256: string } },
-    opts: { step?: (at: "staged") => void | Promise<void>; signal?: AbortSignal; flight?: Flight } = {},
+    bytes: { from: string; sha256: string; mode: number; exec?: boolean } | undefined,
+    expect: { folder?: string; file?: { id: string; sha256: string; exec?: boolean } },
+    opts: {
+      step?: (at: "staged") => void | Promise<void>;
+      signal?: AbortSignal;
+      flight?: Flight;
+      named?: (staged: string | undefined, made: Made[]) => void | Promise<void>;
+      read?: (staged: Staged | undefined) => void | Promise<void>;
+      known?: (what: Known) => void;
+    } = {},
   ): Promise<{ kind: "done" } | Skipped | Unknown> {
     const { signal } = opts;
-    const start = (await this.#call({ op: "swapStart", path: abs, bytes: bytes && { mode: bytes.mode }, expect }, signal)) as Started | Skipped;
+    const sent = bytes && { mode: bytes.mode, ...(bytes.exec !== undefined && { exec: bytes.exec }) };
+    const start = (await this.#call({ op: "swapStart", path: abs, bytes: sent, expect }, signal)) as Started | Skipped;
     if (start.kind === "skipped") return start;
     const flight = start.staged !== undefined || start.made.length ? opts.flight : undefined;
     flight?.started(start.staged, start.made);
-    let staged: { path: string; file: string; sha256: string } | undefined;
-    // Whether the new file, if there, is the raw program's: not when it found the name already taken.
-    let ours = true;
+    let staged: { path: string; file: string; sha256: string; mode: number } | undefined;
+    let known = { kind: "unsent" } as Known;
+    const know = (what: Known) => {
+      known = what;
+      opts.known?.(what);
+    };
     try {
+      await opts.named?.(start.staged, start.made);
+      if (signal?.aborted) throw new Error("Cancelled");
+      let wrote: { path: string; file: string; sha256: string } | undefined;
       if (start.staged) {
+        know({ kind: "lost" });
         const got = await this.#raw(["in", start.staged, String(start.mode)], { from: bytes!.from, signal });
         if ("error" in got.answer) {
-          ours = got.answer.code !== "EEXIST";
+          if (got.answer.code === "EEXIST") know({ kind: "taken" });
           throw failure(got.answer);
         }
+        know({ kind: "file", file: got.answer.file });
         flight?.wrote(got.answer.file);
-        staged = { path: start.staged, file: got.answer.file, sha256: bytes!.sha256 };
+        wrote = { path: start.staged, file: got.answer.file, sha256: bytes!.sha256 };
       }
       await opts.step?.("staged");
       if (signal?.aborted) throw new Error("Cancelled");
+      if (wrote) {
+        const check = { op: "swapCheck", path: start.abs, expect, folder: start.folder, staged: wrote, mode: start.mode, made: start.made } as const;
+        const read = (await this.#call(check)) as Read | Skipped;
+        // A skip: the helper has removed the new file and the folders the start made.
+        if (read.kind === "skipped") {
+          flight?.ended();
+          return read;
+        }
+        staged = { path: wrote.path, file: read.file, sha256: read.sha256, mode: read.mode };
+      }
+      await opts.read?.(staged && { file: staged.file, sha256: staged.sha256, mode: staged.mode });
+      if (signal?.aborted) throw new Error("Cancelled");
     } catch (err) {
       // A box that has stopped can remove neither; its failure must not hide the one that got here, and keeps the
-      // swap's record open.
-      await this.#call({ op: "swapDrop", staged: ours ? start.staged : undefined, made: start.made }).then(() => flight?.ended(), () => undefined);
+      // swap's record open. Once the raw program's answer has given the new file's identity, only that file is removed
+      // (step 13's review; the fast-merge plan, step 2b).
+      const file = known.kind === "file" ? { staged: start.staged, file: known.file } : known.kind === "lost" ? { staged: start.staged } : {};
+      await this.unstage({ ...file, made: start.made }).then(() => flight?.ended(), () => undefined);
       throw err;
     }
-    const end = { op: "swapEnd", path: start.abs, expect, folder: start.folder, staged, mode: start.mode, made: start.made } as const;
+    const end = { op: "swapEnd", path: start.abs, expect, folder: start.folder, staged, made: start.made } as const;
     let answer: { kind: "done" } | Skipped;
     try {
       answer = (await this.#call(end)) as { kind: "done" } | Skipped;
@@ -206,11 +263,265 @@ export class BoxWorkspace implements Workspace {
     await this.#call({ op: "unstage", ...left }, signal);
   }
 
+  // Release 12b plan, step 8: LocalWorkspace's tree, in the box, by the helper's walk: one call, its answer whole, as
+  // find's is. `signal`: a stop, as find's.
+  async tree(signal?: AbortSignal): Promise<TreeEntry[]> {
+    return (await this.#call({ op: "tree" }, signal)) as TreeEntry[];
+  }
+
+  // Release 12b plan, step 25b: the files at `abs` taken out in one call, the helper's stream (helper.ts, takeMany)
+  // read as it comes by a TakeReader into the new host files in `to`, by position. The outcome, the first that fits:
+  // a stop (Cancelled, or the stop's words when its kill could not reach the box, which turns the sandbox off); Docker
+  // not reached (the sandbox off); the host's own file failing (its error, the box left on); a broken stream (the
+  // not-whole words, the box left on), each of the last two with the stop's sentence added when the kill after it could
+  // not reach the box; the program's own error; no proper answer (#noAnswer); a "done" with the stream short or a
+  // record left out (the not-whole words); else each file's identity and fingerprint, or its skip. Every outcome but the
+  // last removes the files this call made, by their exact paths, once the one being written is closed.
+  // `expect`, per path when given (the fast-merge plan, step 4): the parent folder's and the file's identity, checked in
+  // the box as copyOut checks them.
+  async takeMany(abs: string[], to: string[], signal?: AbortSignal, expect?: ({ folder: string; file: string } | undefined)[]): Promise<Taken[]> {
+    const { state } = this;
+    if (state.broken) throw state.broken;
+    if (signal?.aborted) throw new Error("Cancelled");
+    const before = state.oomKills;
+    const limit = takeLimit();
+    const request = { op: "takeMany", paths: abs, limit, ...(expect && { expect: expect.map((e) => e ?? null) }), root: this.root };
+    const input = Buffer.from(JSON.stringify({ code: (code ??= helperCode()), request }), "utf8");
+    const reader = new TakeReader(to, limit);
+    const got = await rawInGroup(this.run, this.id, TAKE, [], { input, read: (piece) => reader.add(piece), signal });
+    const found = await reader.end();
+    try {
+      if ("cancelled" in got) throw new Error("Cancelled");
+      if ("unreached" in got) throw state.fail(got.unreached);
+      if (signal?.aborted) throw new Error("Cancelled");
+      if ("host" in got) throw got.host;
+      if ("broken" in got || found.kind === "broken") {
+        const said = NOT_WHOLE;
+        throw new Error("broken" in got && got.stop ? `${said}${said.endsWith(".") ? "" : "."} ${got.stop}` : said);
+      }
+      const answer = takeAnswer(got);
+      if (answer && "error" in answer) throw failure(answer);
+      if (!answer) return await this.#noAnswer(got, before);
+      if (found.kind !== "whole") throw new Error(NOT_WHOLE);
+      return found.taken;
+    } catch (err) {
+      await reader.remove();
+      throw err;
+    }
+  }
+
+  // The batched look: each path's look in one call, or the error its look failed with. The whole reply is checked
+  // first (lookReply): one that does not hold is no answer at all, as one that is not JSON.
+  async lookMany(abs: string[], signal?: AbortSignal): Promise<(Looked | LookFailed)[]> {
+    const answers = (await this.#call({ op: "lookMany", paths: abs }, signal, (ok) => lookReply(ok, abs.length))) as { position: number }[];
+    return answers.map(({ position: _, ...seen }) => seen as Looked | LookFailed);
+  }
+
+  // The fast-merge plan, step 4: a list through the swap, swapIn's steps for every file at once. One call starts every
+  // file (helper.ts, startMany), the caller then given every new file's name and the folders made (`named`); each new
+  // file's bytes go in by its own raw run, the caller told what is known of it as that changes (`known`); one call
+  // checks every new file, each against the hash the caller planned for it, never the hash of what arrived; then the
+  // finish, one call held open (TALK): per file, the caller is given its fingerprint (`read`), then that file's "go" is
+  // sent and its answer waited for, then the caller is told it moved (`moved`). A batch with no bytes sends no raw run
+  // and no check. Every reply is checked whole before any of it is used; one that is not is no answer at all. Each of
+  // these calls ends with its program's own exit after its whole answer, or has its kill sent and waited for
+  // (talkInGroup): a kill that could not reach the box turns the sandbox off, and that is thrown; "start lost" and "not
+  // known" are given only once the kill ran, "not known" only when the caller's `unknown` does not say that file moved
+  // (if it does, one more finish call writes the files after it; the fast-merge plan, answer 18). A point that fails
+  // ends the open call so, then its failure is thrown. The method removes nothing itself: the helper's own functions
+  // try to remove the one file they refuse, and the start that stops its own folders, as the one-file ones do; every
+  // other new file and folder is left, with what is known of it, to the caller.
+  async swapMany(files: ManyFile[], points: ManyPoints): Promise<ManyOutcome> {
+    if (this.state.broken) throw new Unreached(this.state.broken.message);
+    if (files.length === 0) return { kind: "done" };
+    const sent = (f: ManyFile) => f.bytes && { mode: f.bytes.mode, ...(f.bytes.exec !== undefined && { exec: f.bytes.exec }) };
+    const begun = await this.#many({ op: "startMany", files: files.map((f) => ({ path: f.abs, bytes: sent(f), expect: f.expect })) }, (ok) => startReply(ok, files));
+    if ("lost" in begun) return { kind: "startLost", error: begun.lost };
+    if ("error" in begun) return { kind: "failed", error: begun.error.message };
+    const starts = begun.ok as ListAnswer<Started>[];
+    const started = starts.filter((s): s is Started & { position: number } => s.kind === "started");
+    await points.named?.(started.map((s) => ({ ...(s.staged !== undefined && { staged: s.staged }), made: s.made })));
+    const stopped = stoppedAt(starts.at(-1)!);
+    if (stopped) return stopped;
+    const wrote = new Map<number, string>();
+    for (const [k, f] of files.entries()) {
+      const { staged, mode } = started[k]!;
+      if (!f.bytes || staged === undefined) continue;
+      points.known?.(k, { kind: "lost" });
+      let got: { answer: RawAnswer };
+      try {
+        got = await this.#raw(["in", staged, String(mode)], { from: f.bytes.from });
+      } catch (err) {
+        // A box that stopped turns the sandbox off, thrown as by every call; else the bytes' answer was lost.
+        if (this.state.broken) throw err;
+        return { kind: "failed", position: k, error: err instanceof Error ? err.message : String(err) };
+      }
+      if ("error" in got.answer) {
+        if (got.answer.code === "EEXIST") points.known?.(k, { kind: "taken" });
+        return { kind: "failed", position: k, error: got.answer.error };
+      }
+      points.known?.(k, { kind: "file", file: got.answer.file });
+      wrote.set(k, got.answer.file);
+    }
+    const reads = new Map<number, Read>();
+    const checked = [...wrote.keys()];
+    if (checked.length) {
+      const asked = await this.#many(
+        {
+          op: "checkMany",
+          files: checked.map((k) => {
+            const s = started[k]!;
+            return { path: s.abs, expect: files[k]!.expect, folder: s.folder, staged: { path: s.staged!, file: wrote.get(k)!, sha256: files[k]!.bytes!.sha256 }, mode: s.mode };
+          }),
+        },
+        (ok) => checkReply(ok, checked.length),
+      );
+      if ("lost" in asked) return { kind: "failed", error: asked.lost };
+      if ("error" in asked) return { kind: "failed", error: asked.error.message };
+      const answers = asked.ok as ListAnswer<Read>[];
+      for (const a of answers) if (a.kind === "read") reads.set(checked[a.position]!, a);
+      const last = answers.at(-1)!;
+      const out = stoppedAt({ ...last, position: checked[last.position]! });
+      if (out) return out;
+    }
+    return this.#finish(files, started, reads, points);
+  }
+
+  // The finish's conversation (swapMany). A file's answer must be for the file last sent its "go"; one out of place, or
+  // the call ending with a "go" unanswered, leaves that file not known, the files answered before it done and those after
+  // it untouched. After a skip or an error the program answers nothing more and ends. `from`: the first file this call
+  // finishes, the files before it done; its "go" lines and answers count from it (the fast-merge plan, answer 18: with
+  // a file's answer lost and its program known ended, the caller's `unknown` says whether that file moved, and if it
+  // did, one more call finishes the files after it, their names, bytes and read-backs as they were).
+  async #finish(files: ManyFile[], started: Started[], reads: Map<number, Read>, points: ManyPoints, from = 0): Promise<ManyOutcome> {
+    const { state } = this;
+    const before = state.oomKills;
+    const ends = files.slice(from).map((f, j) => {
+      const s = started[from + j]!;
+      const r = reads.get(from + j);
+      return { path: s.abs, expect: f.expect, folder: s.folder, ...(r && { staged: { path: s.staged!, file: r.file, sha256: r.sha256, mode: r.mode } }) };
+    });
+    const header = Buffer.from(JSON.stringify({ code: (code ??= helperCode()), request: { op: "finishMany", files: ends, root: this.root } }), "utf8");
+    const size = Buffer.alloc(4);
+    size.writeUInt32BE(header.length);
+    const feed = new Queue<Buffer>();
+    feed.send(Buffer.concat([size, header]));
+    const answers = new Queue<FinishAnswer>();
+    const heard: FinishAnswer[] = [];
+    let goes = 0;
+    let held = Buffer.alloc(0);
+    let bad = false;
+    const stop = new AbortController();
+    const read = async (piece: Buffer) => {
+      held = Buffer.concat([held, piece]);
+      for (let nl = held.indexOf(0x0a); nl >= 0 && !bad; nl = held.indexOf(0x0a)) {
+        const answer = finishAnswer(held.subarray(0, nl).toString("utf8"), heard.length, goes);
+        held = held.subarray(nl + 1);
+        if (!answer) {
+          bad = true;
+          answers.end();
+          stop.abort();
+        } else {
+          heard.push(answer);
+          answers.send(answer);
+        }
+      }
+      return "more" as const;
+    };
+    const whole = (got: { code: number; err: string }) =>
+      !bad && heard.length === goes && (heard.length === ends.length || (heard.length > 0 && heard.at(-1)!.kind !== "done")) && "done" in (takeAnswer(got) ?? {});
+    const over = talkInGroup(this.run, this.id, TALK, [], { feed, read, stop: stop.signal, whole }).finally(() => {
+      feed.end();
+      answers.end();
+    });
+    const ended = async () => {
+      feed.end();
+      const got = await over;
+      if ("unreached" in got) throw state.fail(got.unreached);
+      return got;
+    };
+    const abandon = async (err: unknown): Promise<never> => {
+      stop.abort();
+      await ended();
+      throw err;
+    };
+    for (const [j] of ends.entries()) {
+      const k = from + j;
+      const r = reads.get(k);
+      try {
+        await points.read?.(k, r && { file: r.file, sha256: r.sha256, mode: r.mode });
+      } catch (err) {
+        return abandon(err);
+      }
+      goes++;
+      feed.send(Buffer.from(`${JSON.stringify({ go: j })}\n`, "utf8"));
+      const answer = await answers.next();
+      if (answer === undefined) {
+        // Asked only now, the program known ended (its kill ran), or the sandbox turned off and that thrown.
+        const error = await this.#lost(await ended(), before);
+        if (!(await points.unknown?.(k, error))) return { kind: "unknown", position: k, error };
+        await points.moved?.(k);
+        return k + 1 < files.length ? this.#finish(files, started, reads, points, k + 1) : { kind: "done" };
+      }
+      if (answer.kind === "done") {
+        try {
+          await points.moved?.(k);
+        } catch (err) {
+          return abandon(err);
+        }
+        continue;
+      }
+      await ended();
+      return answer.kind === "skipped"
+        ? { kind: "skipped", position: k, why: answer.why, ...(answer.at !== undefined && { at: answer.at }) }
+        : { kind: "failed", position: k, error: answer.error };
+    }
+    await ended();
+    return { kind: "done" };
+  }
+
+  // The fast-merge plan, step 4: the removal of folders by path (helper.ts, unmakeMany), for a batched start whose
+  // answer was lost, through the batched swap's route: its error, or, once its kill ran, the no-answer words, thrown.
+  async unmakeMany(files: { path: string; missing: string }[]): Promise<void> {
+    const got = await this.#many({ op: "unmakeMany", files }, (ok) => ok === null);
+    if ("lost" in got) throw new Error(got.lost);
+    if ("error" in got) throw got.error;
+  }
+
+  // One batched job through talkInGroup, by the loader: its whole answer (`ok`), or the helper's own error; or, once the
+  // kill after an answer not whole ran, the no-answer words (`lost`). A kill that could not run turns the sandbox off.
+  async #many(request: DistributiveOmit<Request, "root">, check: (ok: unknown) => boolean): Promise<{ ok: unknown } | { error: Error } | { lost: string }> {
+    const { state } = this;
+    if (state.broken) throw new Unreached(state.broken.message);
+    const before = state.oomKills;
+    const input = Buffer.from(JSON.stringify({ code: (code ??= helperCode()), request: { ...request, root: this.root } }), "utf8");
+    let answer: { ok?: unknown; error?: string; code?: string } | undefined;
+    const got = await talkInGroup(this.run, this.id, LOADER, [], { input, whole: (ran) => (answer = loaderAnswer(ran.out, check)) !== undefined });
+    if ("unreached" in got) throw state.fail(got.unreached);
+    if ("ended" in got) return { lost: await this.#lost(got, before) };
+    if (answer!.error !== undefined) return { error: Object.assign(new Answered(answer!.error), answer!.code ? { code: answer!.code } : {}) };
+    return { ok: answer!.ok };
+  }
+
+  // The words for a batched call that gave no whole answer, its program known ended: #noAnswer's, from its exit code and
+  // error output, or from the run's own error when it gave none.
+  async #lost(got: { code: number; out: string; err: string } | { ended: true; got?: { code: number; err: string }; error?: Error }, before: number | null | undefined): Promise<string> {
+    const ran = "code" in got ? got : (got.got ?? { code: 1, err: got.error?.message ?? "" });
+    return this.#noAnswer(ran, before).then(
+      () => "",
+      (err: Error) => {
+        if (this.state.broken) throw err;
+        return err.message;
+      },
+    );
+  }
+
   // One call, in a process group of its own, as DockerExecutor.exec runs a command (executor.ts, inGroup), so an abort
   // kills the whole group in the box. Docker failing stops the box's shell and file tools, as the executor's does. An
   // answer that is not JSON asks first whether the box still runs (choice 106): while it does, only this call fails,
-  // naming the memory limit when the box's memory-kill count rose, as the executor's out-of-memory line does.
-  async #call(request: DistributiveOmit<Request, "root">, signal?: AbortSignal): Promise<unknown> {
+  // naming the memory limit when the box's memory-kill count rose, as the executor's out-of-memory line does. `check`,
+  // when given, must hold for the answer, or it is taken as none (release 12b plan, step 25b).
+  async #call(request: DistributiveOmit<Request, "root">, signal?: AbortSignal, check?: (ok: unknown) => boolean): Promise<unknown> {
     const { state } = this;
     // A box already stopped: the call is never sent (step 13's review, round 3).
     if (state.broken) throw new Unreached(state.broken.message);
@@ -227,6 +538,7 @@ export class BoxWorkspace implements Workspace {
       return this.#noAnswer(got, before);
     }
     if (answer.error !== undefined) throw Object.assign(new Answered(answer.error), answer.code ? { code: answer.code } : {});
+    if (check && !check(answer.ok)) return this.#noAnswer(got, before);
     return answer.ok ?? null;
   }
 
@@ -239,7 +551,8 @@ export class BoxWorkspace implements Workspace {
     if (state.broken) throw state.broken;
     if (opts.signal?.aborted) throw new Error("Cancelled");
     const before = state.oomKills;
-    const got = await rawInGroup(this.run, this.id, RAW, args, opts);
+    // No reader is given here, so the run never gives a broken stream (executor.ts, rawInGroup).
+    const got = (await rawInGroup(this.run, this.id, RAW, args, opts)) as Exclude<Awaited<ReturnType<typeof rawInGroup>>, { broken: true }>;
     if ("cancelled" in got) throw new Error("Cancelled");
     if ("unreached" in got) throw state.fail(got.unreached);
     if ("host" in got) throw got.host;
@@ -276,5 +589,347 @@ function rawAnswer(got: { code: number; err: string }): RawAnswer | undefined {
   if (got.code !== 0 && typeof a.error === "string") return { error: a.error, ...(typeof a.code === "string" ? { code: a.code } : {}) };
   return undefined;
 }
+
+// Release 12b plan, step 25b: the batched take's program's answer, its last line on stderr: {done: true} with exit code
+// 0, or {error} without.
+function takeAnswer(got: { code: number; err: string }): { done: true } | { error: string; code?: string } | undefined {
+  let a: { done?: unknown; error?: unknown; code?: unknown };
+  try {
+    a = JSON.parse(got.err.trimEnd().split("\n").at(-1)!);
+  } catch {
+    return undefined;
+  }
+  if (typeof a !== "object" || a === null) return undefined;
+  if (got.code === 0 && a.done === true) return { done: true };
+  if (got.code !== 0 && typeof a.error === "string") return { error: a.error, ...(typeof a.code === "string" ? { code: a.code } : {}) };
+  return undefined;
+}
+
+// The size limit the batched take's stream keeps to: the size of the pieces this Node reads a file in by default, as a
+// file read stream opened with no size option has it, read once from a stream on this module's own file.
+let limitRead: number | undefined;
+function takeLimit(): number {
+  if (limitRead === undefined) {
+    const probe = createReadStream(fileURLToPath(import.meta.url));
+    limitRead = probe.readableHighWaterMark;
+    probe.destroy();
+  }
+  return limitRead;
+}
+
+const IDENTITY = /^\d+:\d+$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+const isText = (v: unknown) => typeof v === "string";
+
+// Whether the batched look's reply holds: a list of exactly `count` answers, each with its own position, and each
+// whole for its kind (helper.ts, look): a file with its places, identity, number of names, fingerprint and permission
+// bits; nothing there with its place; a link or something else with where; an error with its message and a code that
+// is absent or text.
+function lookReply(ok: unknown, count: number): boolean {
+  if (!Array.isArray(ok) || ok.length !== count) return false;
+  return ok.every((a: Record<string, unknown> | null, i) => {
+    if (typeof a !== "object" || a === null || a.position !== i) return false;
+    switch (a.kind) {
+      case "file":
+        return (
+          isText(a.real) &&
+          isText(a.folder) &&
+          isText(a.file) &&
+          IDENTITY.test(a.file as string) &&
+          Number.isInteger(a.names) &&
+          (a.names as number) >= 0 &&
+          isText(a.sha256) &&
+          SHA256.test(a.sha256 as string) &&
+          Number.isInteger(a.mode) &&
+          (a.mode as number) >= 0 &&
+          (a.mode as number) <= 0o777
+        );
+      case "absent":
+        return isText(a.real) && (a.folder === undefined || isText(a.folder));
+      case "link":
+      case "other":
+        return isText(a.at);
+      case "error":
+        return isText(a.error) && (a.code === undefined || isText(a.code));
+      default:
+        return false;
+    }
+  });
+}
+
+// The fast-merge plan, step 4: the batched swap's replies, each checked whole before any of it is used. A list job's
+// answer: one answer per position from the first, each whole for its kind, all but the last of the kind that goes on,
+// the last a skip or an error unless the list is answered to its end; a shorter run of those that go on is no answer.
+type ListAnswer<T> = (T & { position: number }) | (Skipped & { position: number }) | { kind: "error"; position: number; error: string; code?: string };
+type FinishAnswer = { kind: "done" } | Skipped | { kind: "error"; error: string; code?: string };
+const WHYS = new Set(["link", "other", "folder", "replaced", "names", "changed", "staged"]);
+const isMode = (v: unknown) => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 0o777;
+const isSkip = (a: Record<string, unknown>) => a.kind === "skipped" && WHYS.has(a.why as string) && (a.at === undefined || isText(a.at));
+const isError = (a: Record<string, unknown>) => a.kind === "error" && isText(a.error) && (a.code === undefined || isText(a.code));
+function listReply(ok: unknown, count: number, going: string, fits: (a: Record<string, unknown>, i: number) => boolean): boolean {
+  if (!Array.isArray(ok) || ok.length === 0 || ok.length > count) return false;
+  return ok.every((a: Record<string, unknown> | null, i) => {
+    if (typeof a !== "object" || a === null || a.position !== i) return false;
+    if (a.kind === going) return fits(a, i) && (i < ok.length - 1 || ok.length === count);
+    return i === ok.length - 1 && (isSkip(a) || isError(a));
+  });
+}
+// Start many's: each started file's tidied path, its folder's identity when there, its new file's name and bits exactly
+// when it has bytes, and the folders made, each with its identity.
+function startReply(ok: unknown, files: ManyFile[]): boolean {
+  return listReply(ok, files.length, "started", (a, i) => {
+    const made = Array.isArray(a.made) && a.made.every((m: Record<string, unknown> | null) => typeof m === "object" && m !== null && isText(m.folder) && isText(m.id) && IDENTITY.test(m.id as string));
+    const folder = a.folder === undefined || (isText(a.folder) && IDENTITY.test(a.folder as string));
+    const staged = files[i]!.bytes ? isText(a.staged) && isMode(a.mode) : a.staged === undefined && a.mode === undefined;
+    return isText(a.abs) && folder && staged && made;
+  });
+}
+// Check many's: each new file's identity, fingerprint and bits as read back.
+function checkReply(ok: unknown, count: number): boolean {
+  return listReply(ok, count, "read", (a) => isText(a.file) && IDENTITY.test(a.file as string) && isText(a.sha256) && SHA256.test(a.sha256 as string) && isMode(a.mode));
+}
+// One answer line of the finish: whole for its kind, and for `position`, the file next to answer, which must have been
+// sent its "go" (`goes` so far); else undefined.
+function finishAnswer(line: string, position: number, goes: number): FinishAnswer | undefined {
+  let a: Record<string, unknown>;
+  try {
+    a = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (typeof a !== "object" || a === null || a.position !== position || position >= goes) return undefined;
+  if (a.kind === "done") return { kind: "done" };
+  if (isSkip(a)) return { kind: "skipped", why: a.why as Skipped["why"], ...(a.at !== undefined && { at: a.at as string }) };
+  if (isError(a)) return { kind: "error", error: a.error as string, ...(a.code !== undefined && { code: a.code as string }) };
+  return undefined;
+}
+// The loader's answer when it holds: the helper's own error, or `ok` passing `check`.
+function loaderAnswer(out: string, check: (ok: unknown) => boolean): { ok?: unknown; error?: string; code?: string } | undefined {
+  let a: { ok?: unknown; error?: unknown; code?: unknown };
+  try {
+    a = JSON.parse(out);
+  } catch {
+    return undefined;
+  }
+  if (typeof a !== "object" || a === null) return undefined;
+  if (typeof a.error === "string") return { error: a.error, ...(typeof a.code === "string" ? { code: a.code } : {}) };
+  return "ok" in a && check(a.ok) ? { ok: a.ok } : undefined;
+}
+// A list job's last answer as the batch's outcome, when it stopped there.
+function stoppedAt(a: ListAnswer<{ kind: "started" | "read" }>): ManyOutcome | undefined {
+  if (a.kind === "skipped") return { kind: "skipped", position: a.position, why: a.why, ...(a.at !== undefined && { at: a.at }) };
+  if (a.kind === "error") return { kind: "failed", position: a.position, error: a.error };
+  return undefined;
+}
+// Things handed on one at a time as they come, in order: the finish's input pieces (an async iterable, docker.ts's
+// `feed`, whose runner's return ends it) and its answers (`next`, undefined once ended and empty).
+class Queue<T> implements AsyncIterable<T> {
+  #queue: T[] = [];
+  #waiting: ((r: IteratorResult<T, undefined>) => void) | undefined;
+  #ended = false;
+  send(item: T): void {
+    if (this.#ended) return;
+    const waiting = this.#waiting;
+    this.#waiting = undefined;
+    if (waiting) waiting({ value: item, done: false });
+    else this.#queue.push(item);
+  }
+  end(): void {
+    this.#ended = true;
+    const waiting = this.#waiting;
+    this.#waiting = undefined;
+    waiting?.({ value: undefined, done: true });
+  }
+  async next(): Promise<T | undefined> {
+    const got = await this.#take();
+    return got.done ? undefined : got.value;
+  }
+  #take(): Promise<IteratorResult<T, undefined>> {
+    if (this.#queue.length) return Promise.resolve({ value: this.#queue.shift()!, done: false });
+    if (this.#ended) return Promise.resolve({ value: undefined, done: true });
+    return new Promise((resolve) => (this.#waiting = resolve));
+  }
+  [Symbol.asyncIterator](): AsyncIterator<T, undefined> {
+    return {
+      next: () => this.#take(),
+      return: async () => {
+        this.end();
+        return { value: undefined, done: true };
+      },
+    };
+  }
+}
+
+// Release 12b plan, step 25b: the host's reader of the batched take's stream (helper.ts, takeMany), handed it piece by
+// piece as it arrives (docker.ts, `read`). File number N goes to `to[N]`, never to a name from the stream: made new,
+// never over one already there, hashed as it is written, flushed to disk and closed before the next record starts,
+// its hash compared with its footer. Three findings are kept apart: the host's own file failing (`add` rejects with
+// the system's error), a broken stream (`add` says "stop": a position missing, twice or out of place, a length over
+// `limit`, a footer not of its form, a hash that differs from its footer, a byte after the end marker or after an
+// error record), and a short stream (it stopped before the end marker; only noted, at `end`). A part-written file whose
+// record ends in an error footer is removed at once. `end`, once the run is over, closes what is being written and,
+// unless the stream was whole, removes every file the reader made; `remove` does that too, for a whole stream the
+// caller does not keep.
+export type TakeFound = { kind: "whole"; taken: Taken[] } | { kind: "broken" } | { kind: "short" } | { kind: "failed" };
+export class TakeReader {
+  #held: Buffer = Buffer.alloc(0);
+  #next = 0;
+  #part: "record" | "body" | "pieces" | "footer" | "end" | "error" = "record";
+  #taken: Taken[] = [];
+  #made: string[] = [];
+  #file: { handle: FileHandle; path: string; hash: Hash } | undefined;
+  #broken = false;
+  #failed = false;
+
+  constructor(
+    private readonly to: string[],
+    private readonly limit: number,
+  ) {}
+
+  async add(piece: Buffer): Promise<"more" | "stop"> {
+    if (this.#broken) return "stop";
+    this.#held =this.#held.length ? Buffer.concat([this.#held, piece]) : piece;
+    try {
+      if (!(await this.#read())) {
+        this.#broken = true;
+        return "stop";
+      }
+      return "more";
+    } catch (err) {
+      this.#failed = true;
+      throw err;
+    }
+  }
+
+  async end(): Promise<TakeFound> {
+    if (this.#file) await this.#file.handle.close().catch(() => undefined);
+    this.#file = undefined;
+    const found: TakeFound = this.#failed
+      ? { kind: "failed" }
+      : this.#broken
+        ? { kind: "broken" }
+        : this.#part === "end" && this.#held.length === 0
+          ? { kind: "whole", taken: this.#taken }
+          : { kind: "short" };
+    if (found.kind !== "whole") await this.remove();
+    return found;
+  }
+
+  async remove(): Promise<void> {
+    for (const made of this.#made) await unlink(made).catch(() => undefined);
+    this.#made = [];
+  }
+
+  // Reads as far as the bytes held go: false when the stream is broken.
+  async #read(): Promise<boolean> {
+    for (;;) {
+      if (this.#held.length === 0) return true;
+      const mark = String.fromCharCode(this.#held[0]!);
+      if (this.#part === "end" || this.#part === "error") return false;
+      if (this.#part === "record") {
+        if (mark === "Q") {
+          if (this.#next !== this.to.length) return false;
+          this.#held = this.#held.subarray(1);
+          this.#part = "end";
+          continue;
+        }
+        if (mark !== "R") return false;
+        if (this.#held.length < 5) return true;
+        if (this.#held.readUInt32BE(1) !== this.#next || this.#next >= this.to.length) return false;
+        this.#held = this.#held.subarray(5);
+        this.#part = "body";
+        continue;
+      }
+      if (this.#part === "body") {
+        if (mark === "S") {
+          this.#held = this.#held.subarray(1);
+          this.#taken.push({ kind: "skipped" });
+          this.#next++;
+          this.#part = "record";
+          continue;
+        }
+        if (mark === "E") {
+          const said = this.#footer();
+          if (said === undefined) return true;
+          if (said === false || !failedFooter(said)) return false;
+          this.#part = "error";
+          continue;
+        }
+        if (mark !== "P" && mark !== "Z") return false;
+        const at = this.to[this.#next]!;
+        const handle = await open(at, "wx");
+        this.#made.push(at);
+        this.#file = { handle, path: at, hash: createHash("sha256") };
+        this.#part = "pieces";
+        continue;
+      }
+      if (this.#part === "pieces") {
+        if (mark === "Z") {
+          this.#held = this.#held.subarray(1);
+          this.#part = "footer";
+          continue;
+        }
+        if (mark !== "P") return false;
+        if (this.#held.length < 5) return true;
+        const size = this.#held.readUInt32BE(1);
+        if (size > this.limit) return false;
+        if (this.#held.length < 5 + size) return true;
+        const bytes = this.#held.subarray(5, 5 + size);
+        this.#held = this.#held.subarray(5 + size);
+        const file = this.#file!;
+        file.hash.update(bytes);
+        for (let o = 0; o < bytes.length; ) o += (await file.handle.write(bytes, o)).bytesWritten;
+        continue;
+      }
+      // The footer after the pieces.
+      if (mark !== "F" && mark !== "X") return false;
+      const said = this.#footer();
+      if (said === undefined) return true;
+      if (said === false) return false;
+      const file = this.#file!;
+      if (mark === "X") {
+        if (!failedFooter(said)) return false;
+        this.#file = undefined;
+        await file.handle.close();
+        await unlink(file.path);
+        this.#made = this.#made.filter((m) => m !== file.path);
+        this.#part = "error";
+        continue;
+      }
+      const sha256 = file.hash.digest("hex");
+      if (!isText(said.file) || !IDENTITY.test(said.file as string) || !isText(said.sha256) || !SHA256.test(said.sha256 as string) || said.sha256 !== sha256) return false;
+      // Closed even when the flush fails, so `end` can remove it (step 25b's review).
+      this.#file = undefined;
+      try {
+        await file.handle.sync();
+      } finally {
+        await file.handle.close();
+      }
+      this.#taken.push({ kind: "file", file: said.file as string, sha256 });
+      this.#next++;
+      this.#part = "record";
+    }
+  }
+
+  // A footer at the head of what is held, its mark and length first: undefined while not all of it has come, false
+  // when its length is over the limit or it is not a JSON object.
+  #footer(): Record<string, unknown> | false | undefined {
+    if (this.#held.length < 5) return undefined;
+    const size = this.#held.readUInt32BE(1);
+    if (size > this.limit) return false;
+    if (this.#held.length < 5 + size) return undefined;
+    const text = this.#held.subarray(5, 5 + size).toString("utf8");
+    this.#held = this.#held.subarray(5 + size);
+    try {
+      const value: unknown = JSON.parse(text);
+      return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : false;
+    } catch {
+      return false;
+    }
+  }
+}
+
+// An error footer's form: a message, and a code that is absent or text.
+const failedFooter = (said: Record<string, unknown>) => isText(said.error) && (said.code === undefined || isText(said.code));
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;

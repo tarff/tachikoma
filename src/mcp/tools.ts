@@ -28,9 +28,11 @@ const changed = (o: Offered) =>
   `Not run: ${visible(o.server)}'s tool "${visible(o.tool, { tabs: true })}" changed while this call waited; ` +
   "look at its definition in this request's tools, if it is still there, and call it again.";
 const stopped = (o: Offered) => `The MCP server ${visible(o.server)} has stopped; the user can reconnect it from /mcp.`;
+// A writer's own copy of a server, which /mcp does not list (release 12b plan, step 29; answers.md, answer 95).
+const ownStopped = (o: Offered) => `The MCP server ${visible(o.server)} has stopped.`;
 const restarted = (o: Offered) => `Stopped: the MCP server ${visible(o.server)} restarted while the call ran.`;
 const untrusted = (o: Offered) =>
-  `Not run: ${visible(o.server)}'s "${visible(o.tool, { tabs: true })}" is no longer trusted as read-only, and subagents only read.`;
+  `Not run: ${visible(o.server)}'s "${visible(o.tool, { tabs: true })}" is no longer trusted as read-only, and subagents get only this server's trusted tools.`;
 // A call that waited for a refresh which failed (8c-2a plan, Task 11; "Lines this plan adds"; choice 6 (b)).
 const helperFailed = (reason: string) => `its headersHelper failed, so the call was not sent: ${reason}`;
 const connectionFailed = (reason: string) => `its new connection failed, so the call was not sent: ${reason}`;
@@ -46,7 +48,8 @@ const refused = (message: string, status: number) => {
 // The launch's question for every call, the lead's and its subagents' (release 8c plan, Task 7; design, "Approval";
 // choices 14-17). Trust is read here, from the entry in force, right before the gate would decide, so a live edit applies
 // to every call not yet decided; a trusted call skips the gate's question and the judge in every mode (choice 16). A
-// subagent's call to a tool no longer trusted is refused, as subagents only read (choice 17). Else the gate decides:
+// subagent's call to a tool it got only as trusted is refused, as it gets only that server's trusted tools (choice 17;
+// a writer's borrowed servers, release 12b plan, step 34, answer 122). Else the gate decides:
 // the question is the server, the tool and its input as JSON, which the gate escapes, its grey note the first line of
 // the tool's own description, as the server sent it (choices 14 and 47), and the judge is shown the 4,096 cut (choice 15;
 // Task 6b). `outside` is true for a server on the user's machine or a remote one, false for a box server's, as it runs
@@ -98,7 +101,8 @@ export function mcpTools(servers: Servers, bus: Bus, approve: Approve, opts: { t
   }
 
   // Why a call cannot run on a server not running: it stopped, or its sign-in is needed (choice 59).
-  const notRunning = (o: Offered) => (servers.server(o.server)?.state.is === "needs sign-in" ? needsSignIn(o.server) : stopped(o));
+  const notRunning = (o: Offered) =>
+    servers.server(o.server)?.state.is === "needs sign-in" ? needsSignIn(o.server) : servers.ownCopy(o.server) ? ownStopped(o) : stopped(o);
 
   // The call itself, ending as a restart says when its server restarted while it ran; a stop's error is left for the
   // session, which tells a stop by its signal. A subagent's call names it, for a form its server asks for (choice 29).

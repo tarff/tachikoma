@@ -13,7 +13,7 @@ resolve to the tools below.
 | Search file contents | `search_files` |
 | Find files by name | `find_files` |
 | Fetch a URL or search the web | None: Tachikoma has no web tool of its own |
-| Dispatch a subagent | `delegate`; its subagent can only read |
+| Dispatch a subagent | `delegate`; its subagent reads, or with `write: true` changes files in its own copy |
 | Task tracking ("create a todo", "mark complete") | `todo` |
 | Invoke a skill | `skill` |
 

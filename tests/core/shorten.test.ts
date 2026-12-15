@@ -73,6 +73,7 @@ function workspace(files: Record<string, string>): Workspace {
     copyOut: no,
     swapIn: no,
     unstage: no,
+    tree: no,
   };
 }
 

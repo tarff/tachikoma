@@ -437,6 +437,8 @@ describe("DEFAULTS", () => {
     ["Autocomplete", "autocomplete:next", ["down"]],
     ["Confirmation", "confirm:yes", ["y"]],
     ["Confirmation", "confirm:no", ["n", "escape"]],
+    // At a merge question, the read-only changes screen (release 12b plan, step 20; answers.md, answers 49 and 51).
+    ["Confirmation", "confirm:changes", ["v"]],
     ["HistorySearch", "historySearch:next", ["ctrl+r"]],
     ["HistorySearch", "historySearch:accept", ["escape", "tab"]],
     ["HistorySearch", "historySearch:cancel", ["ctrl+c"]],

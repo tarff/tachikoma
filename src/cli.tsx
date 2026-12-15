@@ -72,6 +72,8 @@ import { sessionsDir, sweep } from "./core/sessions.js";
 import { localDate } from "./core/setup.js";
 import { Stats } from "./core/stats.js";
 import { Tasks } from "./core/tasks.js";
+import { type Kit, keptPlaces, leadKept, mergeCopy } from "./core/writer.js";
+import { keptCopies as keptLine, WHERE } from "./core/writerText.js";
 import { errorText, type Message, type Provider, type Setup } from "./core/types.js";
 import { gitBash } from "./exec/env.js";
 import { LocalExecutor, LocalWorkspace, shellFor } from "./exec/local.js";
@@ -95,7 +97,10 @@ import { boxCheck, dropIfNothing, reviewCommand } from "./sandbox/copies.js";
 import { docker } from "./sandbox/docker.js";
 import { sandboxCommand } from "./sandbox/image.js";
 import { ignoresCase } from "./sandbox/mounts.js";
+import { inMergeLock } from "./sandbox/mergeLock.js";
 import { copyLock } from "./sandbox/snapshot.js";
+import { startWriterBox, writerFits } from "./sandbox/writerBox.js";
+import { endWriters, keptCopies, recoverWriters } from "./sandbox/writerCopy.js";
 import { answerFor, saveAnswer } from "./search/asked.js";
 import { findCard, isInstalled } from "./search/install.js";
 import { launch as searchLaunch, needsCard } from "./search/launch.js";
@@ -114,7 +119,8 @@ import { sessionStart } from "./skills/start.js";
 import { DEFAULT_TIMEOUT, HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "./tools/commands.js";
 import { delegateTool } from "./tools/delegate.js";
 import { editFileTool } from "./tools/files.js";
-import { SUBAGENT_TOOLS, TOOLS } from "./tools/index.js";
+import type { Place } from "./tools/files.js";
+import { SUBAGENT_TOOLS, TOOLS, WRITER_TOOLS } from "./tools/index.js";
 import { memoryTools } from "./tools/memory.js";
 import { searchCodeTool } from "./tools/searchCode.js";
 import { skillTool } from "./tools/skill.js";
@@ -309,13 +315,14 @@ if (verb === "sandbox") {
 // exit handler runs; in the review it is a key, and a discard's removal goes on through it (copies.ts, uninterrupted).
 // The signals that end a session end it the same way, the terminal put back. After a review that applied something, the
 // project's index is refreshed once (search/once.ts; release 11 plan, step 17), its wait said in grey as -p says it; a
-// Ctrl-C then ends the program, and its search process with it.
+// Ctrl-C then ends the program, and its search process with it. Release 12b plan, step 32: the copies writers kept too,
+// a writer's opened on the read-only changes screen, then merged after one yes-or-no question (copies.ts, reviewWriter).
 if (verb === "review") {
   process.on("SIGINT", () => process.exit(128 + constants.signals.SIGINT));
   for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning));
   try {
     const code = await reviewCommand(process.argv.slice(3), {
-      ...(process.stdin.isTTY ? { ask: askAtStart, open: async (copy, protection) => (await screens()).drawReview(copy, protection) } : {}),
+      ...(process.stdin.isTTY ? { ask: askAtStart, open: async (copy, protection, readOnly) => (await screens()).drawReview(copy, protection, readOnly) } : {}),
       out: (line) => console.log(line),
       err: (line) => console.error(line),
       applied: (root) =>
@@ -541,6 +548,14 @@ for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, pro
 // is read as a key, and exits the same way (askAtStart).
 const keepCopy = sandbox === "copy" ? dropOnExit(path.join(dataDir(), "copies", sessionId)) : undefined;
 const quit = () => process.exit(128 + constants.signals.SIGINT);
+// Release 12b plan, step 31 (choice 10): before the sandbox is set up, whose set-up can already make the project's
+// .tachikoma, and before anything else writes to the project, the writer copies of sessions that have ended are settled,
+// a merge a crash cut short undone first (writerCopy.ts, recoverWriters), whether or not this launch has a sandbox. The
+// launch waits for it. W78, while another process holds a lock it waits for, is said at once, grey, as the launch's own
+// lines before the window are. What it did (W79, W80) is said on stderr with -p, and in the window under the start-up
+// box, as the sandbox's lines are. A recovery that fails says nothing, and leaves the copies for a later launch.
+const recovered = await recoverWriters({ data, say: (line) => console.error(gray(line)) }).catch(() => [] as string[]);
+if (!interactive) for (const line of recovered) console.error(gray(line));
 if (sandbox !== "off") {
   const stop = new AbortController();
   // `on`, not `once`: a second Ctrl-C during a long step, the copy among them, must not get Node's default exit, which
@@ -771,9 +786,12 @@ if (ready) {
     limits: loaded.settings.sandboxLimits,
     session: sessionId,
     memory: memoryOn,
+    data,
   };
+  // The box starts inside its folder's merge lock (release 12b plan, step 31): W78 grey while another process holds it.
   const started = await sandboxStart(root, ready, startOpts, {
     err: (line) => console.error(line),
+    note: (line) => console.error(gray(line)),
   });
   process.off("SIGINT", quit);
   if ("exit" in started) process.exit(started.exit);
@@ -781,7 +799,12 @@ if (ready) {
   keepCopy?.(); // the session starts: from here the copy is kept, for the review or `tachi review`
   if (!interactive) for (const line of box.lines) console.error(line);
 }
-const where = box ?? { root, executor: new LocalExecutor(), workspace: new LocalWorkspace(root) };
+// With the sandbox off, the lead's host workspace may read, never write, the work/ and conflicts/ folders of its own
+// session's kept writer copies (release 12b plan, steps 6 and 20): filled in at the launch and as each copy is kept, and
+// listed afresh when the window switches conversation, only the open conversation's (Codex's review, answer 130).
+const leadPlaces: Place[] = [];
+const leadKeptPlaces = leadKept(leadPlaces, data, () => session.id);
+const where = box ?? { root, executor: new LocalExecutor(), workspace: new LocalWorkspace(root, leadPlaces) };
 // The store of the lead's file copies and the place they are taken in: the window's, with the setting as the launch
 // read it (release 9 plan, step 12).
 const checkpoints = checkpointsOf({
@@ -891,6 +914,59 @@ const filesChanged = () => {
 };
 const closedTasks = () =>
   tasks.all.some((t) => t.kind === "command" && t.state === "stopped" && t.stoppedBy === undefined);
+// A writer's kit (release 12b plan, steps 18 and 20), with the sandbox off: delegate's `write` starts a subagent that
+// writes in its own copy of the project, merged back into the project when it ends (writer.ts, mergeCopy), through the
+// lead's gate; the lead's session is told files changed, so its index and file-change hooks see the merge, and records the
+// merge's files for Restore code as its own writes are (step 22); a kept copy's folders become places the lead may read.
+// Step 26: with the sandbox live or copy, a writer's copy is taken through the lead's box from the folder that box runs
+// over, it runs in a box of its own (writerBox.ts), and its merge goes into that folder through the lead's box, with the
+// backups where A4 says: the project's .tachikoma in live mode, the session copy's own in copy mode. Its kept copy's
+// folders are not places the lead may read, as its file tools work in its box; W70 gives a conflict's markers instead.
+const boxed = box;
+const boxFolder = boxed?.copy ? path.join(boxed.copy.folder, "work") : root;
+const kit: Kit | undefined =
+  boxed
+    ? {
+        folder: boxFolder,
+        data,
+        session: () => session.id,
+        ...(copyMode ? { copy: sessionId } : {}),
+        tools: remembering ? [...WRITER_TOOLS, remembering.search] : WRITER_TOOLS,
+        instructions: instructions.text,
+        box: { lead: boxed.workspace, shell: "bash", start: (copy, id) => startWriterBox(boxed.writer, copy, id, session.id), fits: writerFits(boxed.writer) },
+        merge: (copy, answer, writer) =>
+          mergeCopy(copy, answer, writer, {
+            gate,
+            folder: boxFolder,
+            box: boxed.workspace,
+            data,
+            where: copyMode ? WHERE.copy : WHERE.project,
+            filesChanged: () => session.filesMayHaveChanged(),
+            say: (line) => bus.emit("note", line),
+            record: () => session.recordMergeMany(),
+            ...(copyMode ? { backups: { kind: "session", data, copy: sessionId } as const } : {}),
+          }),
+      }
+  : sandbox === "off"
+    ? {
+        folder: root,
+        data,
+        session: () => session.id,
+        tools: remembering ? [...WRITER_TOOLS, remembering.search] : WRITER_TOOLS,
+        instructions: instructions.text,
+        merge: (copy, answer, writer) =>
+          mergeCopy(copy, answer, writer, {
+            gate,
+            folder: root,
+            data,
+            where: WHERE.project,
+            filesChanged: () => session.filesMayHaveChanged(),
+            say: (line) => bus.emit("note", line),
+            record: () => session.recordMergeMany(),
+          }),
+        kept: leadKeptPlaces.kept,
+      }
+    : undefined;
 const tasks = new Tasks({
   bus,
   max: maxTasks,
@@ -913,6 +989,7 @@ const tasks = new Tasks({
   }),
   budget, // asked before each subagent and command starts (release 12a plan, steps 16 and 17)
   interactive, // how each subagent tells its model the limits (release 12a plan, step 25)
+  ...(kit && { kit }),
 });
 // The launch's stopper (release 12a plan, step 18): at a hard stop the budget stops every subagent and background
 // command through Tasks, each recorded with the limit (W31, W32). The promise of that stop is kept here, undefined until
@@ -1050,15 +1127,33 @@ const said = [...opened.lines, ...opened.interrupted.map((text) => ({ text })), 
   ...l,
   text: visible(l.text),
 }));
+// The writer copies the session kept before this launch, a resumed one's, are places the lead may read too (step 20),
+// listed by the opened conversation's id, as the session takes its id only when that is loaded, below. Listed here,
+// before the lead can act and before the launch's clean-up starts (below), whose W78 a pause after its start would leave
+// unheard with -p. A listing that cannot be read gives none.
+if (kit) for (const k of await keptCopies(opened.conversation.id, data).catch(() => [])) leadPlaces.push(...keptPlaces(k));
 // The subagents a crash cut short, and the background commands that had not ended (background commands plan, choice 15),
 // reach the model with its next request, as waiting answers do (release 8a design, "Resuming"), and are marked reported
 // once handed out: the window's session's, which /clear, /resume and /branch switch (release 8a plan, Task 7).
+// The lead's folder on the host, whose merge lock its file tools' last part and Restore code hold (release 12b plan,
+// step 14; answer 25): the project with the sandbox off or live, the copy's work/ in copy mode. While another process
+// holds it, W78 is said as a note: grey in the window, on stderr with -p (step 14's review). The clean-ups of interrupted
+// restores, the launch's and /resume's and /branch's, run inside it too (step 17's review, answers 36 and 38). The
+// launch's starts before the window listens for notes, so in the window a note said before then is held, and said once
+// it listens (below, after Ink's first render; answer 39); -p's listener is on before any can be said.
+const early: string[] = [];
+const hold = (line: string) => void early.push(line);
+if (interactive) bus.on("note", hold);
+const locked =<T,>(fn: () => Promise<T>, signal?: AbortSignal) =>
+  inMergeLock(box?.copy ? path.join(box.copy.folder, "work") : root, fn, { data, say: (line) => bus.emit("note", line), ...(signal && { signal }) });
 const windowSessions = new WindowSessions(
   sessions,
   { project: root, version: VERSION, tools: offeredSpecs },
   launchPrompt,
   opened,
   placeOf(sandbox, sessionId), // where /resume and /branch clear a session's leftovers (release 9 plan, step 18)
+  locked,
+  kit ? (next) => void leadKeptPlaces.switched(next.conversation.id) : undefined,
 );
 // An interrupted restore's opening removes the leftovers of this session's swaps still in flight in this place, through
 // its workspace (step 10's proposal (a), the user's choice; restore.ts), in -p too, and with file copies off, where no
@@ -1076,6 +1171,7 @@ const leftovers = tidyOpened(opened, {
   workspace,
   running: windowSessions.tidying,
   ...(parsed["fork-session"] && chosen !== undefined && { original: chosen, lock: true }),
+  locked,
 });
 const { session, pictures } = leadSession({
   lead,
@@ -1090,7 +1186,8 @@ const { session, pictures } = leadSession({
     instructionsAt,
     mode === "never" ? "all" : asked,
   ),
-  ctx: { root: where.root, executor, workspace, gate },
+  // The lead's folder's merge lock (above).
+  ctx: { root: where.root, executor, workspace, gate, locked },
   bus,
   skills: skill, // the skill tool's list, taken for each request (release 10 plan, step 12)
   ...(superpowers && { superpowers }), // the using-superpowers text (step 20)
@@ -1306,6 +1403,13 @@ if (parsed.print !== undefined) {
     }
     console.error(line ?? keptForReview(sessionId));
   }
+  // Release 12b plan, step 31: every writer has ended (waitForBackground waits for them), so this process's writer copies
+  // still under their holding name are settled (writerCopy.ts, endWriters), and W88 is said when any of its copies are
+  // kept.
+  if (kit) {
+    const kept = await endWriters({ data, boxes: sandbox !== "off" }).catch(() => 0);
+    if (kept) console.error(keptLine(kept));
+  }
   // The run's work is done, so an async hook still running is killed, or it would keep the run going up to its limit
   // (the user's choice, 2026-11-10; final review).
   hooks.stopAsync();
@@ -1418,8 +1522,10 @@ if (parsed.print !== undefined) {
       intro: [
         ...startLines,
         // Memory's line without uv after the sandbox's (8d plan, step 27), then the skills skipped or warned of at load
-        // (release 10 plan, step 12's review).
+        // (release 10 plan, step 12's review). The launch's recovery of ended sessions' writer copies first (release 12b
+        // plan, step 31).
         ...[
+          ...recovered.map((line) => visible(line)),
           instructionsLine(instructions, os.homedir()), ...(box?.lines ?? []), ...(noUv ? [noUv] : []),
           ...searchAtLaunch.say, // search's launch lines after memory's (release 11 plan, step 16)
           ...registry.lines,
@@ -1504,7 +1610,9 @@ if (parsed.print !== undefined) {
   // Ink's first render, in its legacy mode, runs the App's effects before render() returns (measured 2026-11-06), so its
   // listeners are on: a start line or mend that failed is said on screen now, not at the first write. So are SessionStart's
   // lines (release 8b plan, Task 10), and the MCP servers' (release 8c plan, Task 9), started now, before a prompt can be
-  // typed, which waits for them (choice 25).
+  // typed, which waits for them (choice 25). The notes held until now are said too (above, `early`).
+  bus.off("note", hold);
+  for (const line of early) bus.emit("note", line);
   servers.startAll();
   memory.start();
   if (settingUp) setUpMemory(); // "Yes"
@@ -1523,7 +1631,10 @@ if (parsed.print !== undefined) {
   // lines come escaped (Review.tsx, ReviewEnd). Then the window's exit is done, after SessionEnd (queue.ts, leave), so
   // an async hook still running is killed, as at the end of a -p run (the user's choice, 2026-11-10; final review), and
   // the MCP servers stop, after SessionEnd too, whose mcp_tool hooks call them (release 8c plan, Task 8's code review). A
-  // crash leaves them to the exit's kill (exec/local.ts, running).
+  // crash leaves them to the exit's kill (exec/local.ts, running). Then, once every writer has ended (at once, unless a
+  // second close cut the wait for one still writing its merge; queue.ts, closeAll), this process's writer copies still
+  // under their holding name are settled, and W88 is the last line when any of its copies are kept (release 12b plan,
+  // step 31; writerCopy.ts, endWriters).
   exited
     .then(
       () => {
@@ -1533,5 +1644,11 @@ if (parsed.print !== undefined) {
       () => {},
     )
     .then(() => hooks.stopAsync())
-    .then(() => servers.stopAll());
+    .then(() => servers.stopAll())
+    .then(async () => {
+      if (!kit) return;
+      await tasks.finishing();
+      const kept = await endWriters({ data, boxes: sandbox !== "off" }).catch(() => 0);
+      if (kept) console.error(keptLine(kept));
+    });
 }

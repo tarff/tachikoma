@@ -154,9 +154,13 @@ export interface CompletionRequest {
   // This provider's id, when it refused a request with pictures and the user said to send again without them: every
   // picture then goes as a note naming it, and none is shrunk (release 6 plan, Task 18).
   refusedBy?: string;
-  // False for the judge's request (release 7 plan, Task 9): its one message is different every time, so a cache of it
-  // would never be read, and Anthropic's prompt cache is not asked for, which would only add its write price.
-  cache?: boolean;
+  // Anthropic's prompt cache (release 12b plan, step 5; design, section 6). Unset: the whole request is cached, as a
+  // conversation's is. False: nothing is, for a request whose one message differs every time, so a cache of it would
+  // never be read and would only add its write price (the lesson question, the skill offer and draft). `after`: one
+  // mark after this text part of a user message and nowhere else, for the judge's request, whose instruction files'
+  // part is the same on every check in a session while what follows it changes. Other providers send the same parts
+  // with no mark.
+  cache?: boolean | { after: Extract<Part, { type: "text" }> };
   // An optional request (the lesson question, the skill offer): the budget's refusal of it is not reported as hitting
   // the limit (release 12a plan, step 9; A10).
   optional?: boolean;

@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
-import { fileTempDir, removeTree, tempDir } from "../helpers.js";
+import { fileTempDir, removeTree, tempDir, USERS } from "../helpers.js";
 
 // The packed program from a fresh project (release 10 plan, step 34): what an installed copy holds is what
 // package.json's "files" list ships, so a build alone does not show that it finds its skills. Once for the file:
@@ -171,8 +171,10 @@ describe("the packed program", () => {
         server.closeAllConnections();
       });
       const env = {
-        ...process.env, TACHI_LEAD: "", ANTHROPIC_API_KEY: "", CODEX_HOME: "", TACHI_INSTRUCTIONS_TOP: top,
+        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !USERS.test(name))),
+        TACHI_LEAD: "", ANTHROPIC_API_KEY: "", CODEX_HOME: "", TACHI_INSTRUCTIONS_TOP: top,
         HOME: home, USERPROFILE: home, HOMEDRIVE: home.slice(0, 2), HOMEPATH: home.slice(2),
+        APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"),
         XDG_CONFIG_HOME: path.join(home, ".config"), GIT_CONFIG_SYSTEM: system, GIT_CONFIG_GLOBAL: global,
         TACHI_DATA_DIR: path.join(top, "data", "tachikoma"), TEMP: temp, TMP: temp, TMPDIR: temp,
         OPENAI_API_KEY: "x", OPENAI_BASE_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,

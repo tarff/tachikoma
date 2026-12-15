@@ -41,12 +41,15 @@ import {
   SETUP_LIMIT_MS, type SitesNet, sweepBoxes, unlimitedLine,
 } from "./sandbox/executor.js";
 import { heldLine, type ImageIo, prepareImage } from "./sandbox/image.js";
+import { inMergeLock } from "./sandbox/mergeLock.js";
 import { CASE_REFUSED, ignoresCase, liveMounts, type Mount, sessionSettings } from "./sandbox/mounts.js";
 import type { Site } from "./sandbox/sites.js";
 import { checkSites, holdLine, leftLine, removeSitesNet, startSitesNet } from "./sandbox/sitesNet.js";
 import { MANIFEST, type Manifest, PENDING, removeCopySync, snapshot } from "./sandbox/snapshot.js";
+import type { WriterBoxInfo } from "./sandbox/writerBox.js";
 import type { SandboxLimits, Settings } from "./settings.js";
 import type { Skill } from "./skills/load.js";
+import type { ToolContext } from "./tools/tool.js";
 import { screen } from "./tui/describe.js";
 import { gitBranch } from "./tui/git.js";
 import { Pictures } from "./tui/pictures.js";
@@ -391,9 +394,14 @@ export async function waitForBackground(
     }
     return limit;
   } finally {
+    // A writer's merge (release 12b plan, step 21), as the window's close has it (queue.ts, leave): one still deciding,
+    // waiting for its lock or checking is cancelled first, as a spending stop cancels none and the budget's stop waits for
+    // each; once the tasks are closed, every writer still ending is waited for, one writing its merge said with W77.
+    tasks.cancelMerges();
     // A failure of the budget's stop is the fault reporter's to say (W44); the close comes all the same.
     await opts.budgetStopped?.()?.catch(() => {});
     tasks.close();
+    await tasks.finishing();
   }
 }
 
@@ -540,13 +548,16 @@ export interface Started {
   protection: Protection;
   lines: string[];
   copy?: Copied;
+  // What a writer's own box needs (release 12b plan, step 26; writerBox.ts): the image, the limits in force, Docker's
+  // room, the user, copy mode's git settings, the network kind (the launch's sites network itself) and a test's labels.
+  writer: WriterBoxInfo;
 }
 
 // Choice 24: the box makes /work a new git repository and commits the snapshot as one commit, by Tachikoma, each git run
 // a docker exec of its own, given as words, never as shell text. Files git's ignore rules cover are left out of the
 // commit, as `git add` leaves them, though they are in the copy. The repository takes the host's branch, if any (the
-// user's choice; boxBranch).
-const commitArgs = (branch: string | undefined) => [
+// user's choice; boxBranch). A writer's box makes its own the same way (release 12b plan, step 26; writerBox.ts).
+export const commitArgs = (branch: string | undefined) => [
   ["init", "-q", ...(branch ? [`--initial-branch=${branch}`] : [])],
   ["add", "-A"],
   ["-c", "user.name=Tachikoma", "-c", "user.email=tachikoma@localhost", "commit", "-q", "--allow-empty", "-m", "The project as Tachikoma copied it"],
@@ -640,8 +651,10 @@ export async function sandboxStart(
     waits?: { setup: number; check: number };
     // Whether memory is on at the launch, which names memory_search in the subagents' line (8d plan, steps 23, 27).
     memory?: boolean;
+    // The data folder the folder's merge lock is kept in (a test's own; release 12b plan, step 31).
+    data?: string;
   },
-  io: Pick<SandboxIo, "err" | "run">,
+  io: Pick<SandboxIo, "err" | "run" | "note">,
 ): Promise<Started | { exit: number }> {
   const run = io.run ?? docker;
   const { copy } = ready;
@@ -685,7 +698,12 @@ export async function sandboxStart(
       net = made.net;
     }
     const network = net ?? (opts.network as "off" | "on");
-    box = await DockerExecutor.start({ image: ready.tag, folder, network, limits: got.limits, unlimited, mounts, env, session, user, ...labels }, run);
+    // Inside the folder's merge lock (release 12b plan, step 31), so a recovery of a merge into it, or a review's apply,
+    // under way there finishes first, and one that starts afterwards sees the box's label (boxOver). W78 is said, as a
+    // note, while another process holds it.
+    const lock = { ...(opts.data !== undefined && { data: opts.data }), ...(io.note && { say: io.note }) };
+    const spec = { image: ready.tag, folder, network, limits: got.limits, unlimited, mounts, env, session, user, ...labels };
+    box = await inMergeLock(folder, () => DockerExecutor.start(spec, run), lock);
   } catch (err) {
     return net ? dropSites(errorText(err), net) : refuse(errorText(err));
   }
@@ -760,6 +778,15 @@ export async function sandboxStart(
       ...(ready.gitOutside ? ["Git does not work in the box here: .git points to a git folder outside the project. Commit on this computer."] : []),
     ],
     ...(copy ? { copy } : {}),
+    writer: {
+      image: ready.tag,
+      limits,
+      room,
+      user: boxUser(room),
+      env: sessionSettings({ "safe.directory": BOX_ROOT }),
+      network: net ?? (opts.network as "off" | "on"),
+      ...(opts.labels ? { labels: opts.labels } : {}),
+    },
   };
 }
 
@@ -1254,6 +1281,11 @@ export class WindowSessions {
     readonly prompt: { setup: Setup; full: string },
     open?: Opened,
     readonly place?: string,
+    // The merge lock those clean-ups, and the launch's, run inside (tidyOpened; release 12b plan, step 17's review).
+    readonly locked?: ToolContext["locked"],
+    // Told once the window has switched to a session (switched): the lead's places among kept writer copies follow it
+    // (cli.tsx; writer.ts, leadKept; Codex's review of release 12b, answer 130).
+    readonly told?: (next: Opened) => void,
   ) {
     this.#open = open;
     this.#lost = [...(open?.lost ?? [])];
@@ -1321,6 +1353,7 @@ export class WindowSessions {
     this.#open?.release();
     this.#open = next;
     this.#lost = [...next.lost];
+    this.told?.(next);
   }
 
   // The window has closed: its session's lock is let go then, as at /clear.
@@ -1376,10 +1409,20 @@ export type Tidying = { ended: Promise<void>; stop: () => void };
 // for the clean-up and let go when it ends, and left to a window that holds it, as a plain -r leaves them (step 18's
 // round 3 re-check, the user's choice); /branch's original is the window's own. `running`: the window's clean-ups by
 // folder, one still running for a folder being reused, so one runs per record (the same re-check). `stop` stops all
-// of it.
+// of it. `locked`: the project folder's merge lock Restore code takes, each clean-up run inside it, as a Restore under
+// way in another window cannot be told from a crash's leftovers (release 12b plan, step 17's review, answers 36 and 38);
+// a stop while it waits, or a lock that cannot be taken, ends it with nothing done, the leftovers left for a later run.
 export function tidyOpened(
   opened: Opened,
-  o: { dir: string; place: string; workspace: Workspace; original?: string; lock?: boolean; running?: Map<string, Tidying> },
+  o: {
+    dir: string;
+    place: string;
+    workspace: Workspace;
+    original?: string;
+    lock?: boolean;
+    running?: Map<string, Tidying>;
+    locked?: ToolContext["locked"];
+  },
 ): Tidying | undefined {
   if (!opened.interrupted.length) return undefined;
   const tidy = (id: string): Tidying => {
@@ -1387,7 +1430,9 @@ export function tidyOpened(
     const was = o.running?.get(folder);
     if (was) return was;
     const stop = new AbortController();
-    const now: Tidying = { ended: clearLeftovers(folder, o.place, o.workspace, stop.signal), stop: () => stop.abort() };
+    const clear = () => clearLeftovers(folder, o.place, o.workspace, stop.signal);
+    const ended = o.locked ? o.locked(clear, stop.signal).catch(() => {}) : clear();
+    const now: Tidying = { ended, stop: () => stop.abort() };
     o.running?.set(folder, now);
     void now.ended.then(() => o.running?.get(folder) === now && o.running.delete(folder));
     return now;

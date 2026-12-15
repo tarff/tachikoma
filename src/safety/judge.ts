@@ -2,7 +2,7 @@ import { BudgetRefusal } from "../core/budget.js";
 import { judgeNotAsked } from "../core/budgetText.js";
 import type { Bus } from "../core/bus.js";
 import type { Action, Judge } from "../core/permissions.js";
-import { errorText, type Message, type Provider, type Turn } from "../core/types.js";
+import { errorText, type Message, type Part, type Provider, type Turn } from "../core/types.js";
 
 // The judge (release 7 plan, Task 9): a fresh request, apart from the conversation, that decides whether an action in
 // `auto` may run without asking the user. It sees what choice 6 names and nothing else: the user's own prompts, the
@@ -56,21 +56,30 @@ function shortened({ name, input }: JudgeInput["calls"][number]) {
 // none can pass for a label or end its block early.
 const line = (value: unknown) => JSON.stringify(value).replace(RAW, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
-// The one user message: each part under a fixed label line, its content on the next line, in choice 6's order. The
-// action is shown by its kind, whether it is outside the project, its summary, detail, command and protected part, so
-// the judge knows a read or write outside the project and a protected write (Task 9 review), and an MCP call's tool
-// description, as the gate cut it (release 8c plan, choice 15); JSON leaves out the ones it does not have. The action
-// keeps its whole detail; only the calls block is shortened.
-function request({ prompts, calls, action, instructions }: JudgeInput): string {
+// The one user message: each block under a fixed label line, its content on the next line. The action is shown by its
+// kind, whether it is outside the project, its summary, detail, command and protected part, so the judge knows a read
+// or write outside the project and a protected write (Task 9 review), and an MCP call's tool description, as the gate
+// cut it (release 8c plan, choice 15); JSON leaves out the ones it does not have. The action keeps its whole detail;
+// only the calls block is shortened.
+// The order is release 12b's (plan, step 5; design, section 6, in place of release 7's choice 6): the parts that stay
+// the same come first, so the request is cached on Anthropic's models. The instruction files' text is a part of its
+// own, the same on every check in a session, and the request's one cache mark goes after it; the user's messages, the
+// calls so far and the action, last, make the second part. A mark after the calls would be written on every check and
+// never read back, as they change each time.
+function request({ prompts, calls, action, instructions }: JudgeInput): [Extract<Part, { type: "text" }>, Part] {
   const { kind, outside, summary, detail, command, protectedPart, description } = action;
+  const text = (blocks: string[][]) => blocks.map((block) => block.join("\n")).join("\n\n");
   return [
-    ["The user's own messages, in order, each a JSON string:", line(prompts)],
-    ["The agent's tool calls so far, in order, each its tool's name and input, as JSON:", line(calls.map(shortened))],
-    ["The action to judge, as JSON:", line({ kind, outside, summary, detail, command, protectedPart, description })],
-    ["The instruction files' text, as read at launch, as a JSON string:", line(instructions)],
-  ]
-    .map((block) => block.join("\n"))
-    .join("\n\n");
+    { type: "text", text: text([["The instruction files' text, as read at launch, as a JSON string:", line(instructions)]]) },
+    {
+      type: "text",
+      text: text([
+        ["The user's own messages, in order, each a JSON string:", line(prompts)],
+        ["The agent's tool calls so far, in order, each its tool's name and input, as JSON:", line(calls.map(shortened))],
+        ["The action to judge, as JSON:", line({ kind, outside, summary, detail, command, protectedPart, description })],
+      ]),
+    },
+  ];
 }
 
 // The answer as JSON, or as the content of the one fenced block it is (choice 7). Anything else is null: prose around
@@ -108,8 +117,9 @@ export async function judge(provider: Provider, input: JudgeInput, signal: Abort
   signal.throwIfAborted();
   let turn: Turn;
   try {
-    const messages: Message[] = [{ role: "user", parts: [{ type: "text", text: request(input) }] }];
-    turn = await provider.complete({ system: SYSTEM, messages, tools: [], signal, cache: false });
+    const parts = request(input);
+    const messages: Message[] = [{ role: "user", parts }];
+    turn = await provider.complete({ system: SYSTEM, messages, tools: [], signal, cache: { after: parts[0] } });
   } catch (err) {
     // The budget's refusal first: the call is refused as an unreachable judge's is, with W33, and no judge error
     // (release 12a plan, step 14).

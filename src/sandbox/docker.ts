@@ -22,12 +22,24 @@ import { collect, killTree } from "../exec/local.js";
 // given as `sha256` and `out` then empty; both streamed, so neither file is held whole in memory, and `to` flushed to
 // disk. A failure reading `from` or writing `to` stops the program and rejects with a HostFileError, which says the
 // host's file failed and not Docker. `to` is there only once the run has resolved: every rejection removes it.
+// `read` is the batched take's route (release 12b plan, step 25b): stdout's bytes handed as they come, piece by piece,
+// to the caller's reader, the program held back until the reader has finished with each piece; `out` is then empty.
+// The reader rejecting says its own file failed, and the run rejects with a HostFileError; the reader saying "stop"
+// says it has seen enough to judge the stream, and the run stops the program and rejects with ReaderStopped, not a
+// host failure. A stream that just ends is neither: the run resolves as it always does.
+// `feed` is the batched swap's finish's route (the fast-merge plan, step 4): the program's input, the caller's pieces as
+// it gives them over time, each written only once the program has taken the one before, so the caller is held back
+// while the program does not read; stdin is ended when the pieces end. Once the program has ended, the caller's pieces
+// are stopped (its iterator's return), and the run gives the program's own exit code and error output. The caller's
+// pieces failing stops the program, as the host's file failing does.
 export interface RunOptions {
   line?: (line: string) => void;
   data?: (text: string) => void;
   input?: Buffer;
   from?: string;
   to?: string;
+  read?: (piece: Buffer) => Promise<"more" | "stop">;
+  feed?: AsyncIterable<Buffer>;
   signal?: AbortSignal;
   cut?: boolean;
   tree?: boolean;
@@ -42,6 +54,14 @@ export class HostFileError extends Error {
     readonly started = true,
   ) {
     super(error.message);
+  }
+}
+
+// The reader on the `read` route asked for the program to be stopped (step 25b). Never shown: the caller gives its own
+// words for what the reader found.
+export class ReaderStopped extends Error {
+  constructor() {
+    super("the reader stopped the program");
   }
 }
 
@@ -74,7 +94,7 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
       env: commandEnv(),
       windowsHide: true,
       signal: tree ? undefined : opts.signal,
-      stdio: [opts.input === undefined && !from ? "ignore" : "pipe", "pipe", "pipe"],
+      stdio: [opts.input === undefined && !from && !opts.feed ? "ignore" : "pipe", "pipe", "pipe"],
     });
     // docker itself too, should taskkill fail; a kill of a docker that has exited does nothing.
     const stop = () => {
@@ -88,6 +108,14 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
     const errLines = opts.line && lineSplitter(opts.line);
     const outCut = opts.cut && collect(child.stdout!);
     const errCut = opts.cut && collect(child.stderr!);
+    // On the `read` route, once the run is failing or stopped, the rest of stdout is let through and dropped, unread, so
+    // its stream can close.
+    let dropping = false;
+    const drop = () => {
+      if (!opts.read || dropping) return;
+      dropping = true;
+      child.stdout!.resume();
+    };
     // The host's file failing: the first failure is kept and the program stopped; once the program has ended, nothing
     // more counts as one.
     let failed: Error | undefined;
@@ -95,15 +123,45 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
     const fail = (e: Error) => {
       if (ended) return;
       failed ??= e;
+      drop();
       child.kill();
     };
+    let stopped = false;
     const hash = to && createHash("sha256");
     // The streams close the host's files themselves: a file handle waits for its streams before it closes. `to` is
     // flushed to disk first (`flush`), as copy mode's files are.
     const sink = to?.createWriteStream({ flush: true });
-    const written = new Promise<void>((done) => (sink ? sink.on("close", done).on("error", fail) : done()));
+    // On the `read` route: the reader's latest piece, which the run waits for once stdout has closed.
+    let reading = Promise.resolve();
+    const written = opts.read
+      ? new Promise<void>((done) => child.stdout!.on("close", done)).then(() => reading)
+      : new Promise<void>((done) => (sink ? sink.on("close", done).on("error", fail) : done()));
     if (sink) {
       child.stdout!.on("data", (d: Buffer) => hash!.update(d)).pipe(sink);
+    } else if (opts.read) {
+      // Each piece is handed on only once the reader has finished with the one before, in order; stdout is paused
+      // while any is waiting, and goes on only when none is. A paused stream can still give one more piece (measured
+      // on this machine, Node 24, step 25b), which waits its turn.
+      const read = opts.read;
+      let waiting = 0;
+      child.stdout!.on("data", (d: Buffer) => {
+        if (dropping) return;
+        child.stdout!.pause();
+        waiting++;
+        reading = reading
+          .then(async () => {
+            if (dropping) return;
+            if ((await read(d)) === "stop" && !ended) {
+              stopped = true;
+              drop();
+              child.kill();
+            }
+          })
+          .catch((e: Error) => fail(e))
+          .finally(() => {
+            if (--waiting === 0 && !dropping) child.stdout!.resume();
+          });
+      });
     } else {
       child.stdout!.setEncoding("utf8").on("data", (d: string) => {
         if (!outCut) out += d;
@@ -120,14 +178,51 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
     child.stdin?.on("error", () => {});
     const source = from?.createReadStream({ start: 0 }).on("error", fail);
     if (source) source.pipe(child.stdin!);
+    else if (opts.feed) void fed(opts.feed[Symbol.asyncIterator]());
     else child.stdin?.end(opts.input);
+    // The caller's pieces: each written once the one before has been taken (drained), or the pipe has closed; stopped
+    // once the program has exited, a piece being waited for included.
+    async function fed(pieces: AsyncIterator<Buffer>): Promise<void> {
+      const sink = child.stdin!;
+      let exited = false;
+      const halt = () => {
+        exited = true;
+        void Promise.resolve(pieces.return?.()).catch(() => undefined);
+      };
+      child.once("exit", halt);
+      const open = () => !exited && !sink.destroyed && !sink.writableEnded;
+      try {
+        for (;;) {
+          const next = await pieces.next();
+          if (next.done || !open()) break;
+          if (!sink.write(next.value)) {
+            await new Promise<void>((done) => {
+              const go = () => {
+                sink.off("drain", go).off("close", go);
+                done();
+              };
+              sink.on("drain", go).on("close", go);
+            });
+          }
+        }
+        if (open()) sink.end();
+      } catch (e) {
+        fail(e as Error);
+      } finally {
+        child.off("exit", halt);
+        if (!exited) await Promise.resolve(pieces.return?.()).catch(() => undefined);
+      }
+    }
     // Once: the host's files closed, and `to` removed unless the run resolves.
     let settled = false;
     const settle = async (error: Error | undefined, result?: { code: number; out: string; err: string; sha256?: string }) => {
       if (settled) return;
       settled = true;
       opts.signal?.removeEventListener("abort", stop);
-      if (error) sink?.destroy();
+      if (error) {
+        sink?.destroy();
+        drop();
+      }
       await written;
       if (!error && failed) error = hostFile(failed);
       ended = true;
@@ -141,6 +236,7 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
       outLines?.end();
       errLines?.end();
       if (failed) void settle(hostFile(failed));
+      else if (stopped) void settle(new ReaderStopped());
       else if (tree && opts.signal?.aborted) void settle(new Error("docker was stopped"));
       else if (code === null) void settle(new Error(`docker was ended by ${signal}`));
       else void settle(undefined, { code, out: outCut ? outCut() : out, err: errCut ? errCut() : err });

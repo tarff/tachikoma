@@ -1,16 +1,23 @@
-import { describe, expect, it } from "vitest";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PermissionGate } from "../../src/core/permissions.js";
 import { Tasks } from "../../src/core/tasks.js";
 import type { Provider } from "../../src/core/types.js";
+import type { Kit } from "../../src/core/writer.js";
+import { DELEGATE_DESCRIPTION } from "../../src/core/writerText.js";
 import { delegateTool } from "../../src/tools/delegate.js";
-import { SUBAGENT_TOOLS } from "../../src/tools/index.js";
-import { Bus, FakeProvider, reply, tempContext } from "../helpers.js";
+import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
+import { Bus, FakeProvider, reply, tempContext, tempDir } from "../helpers.js";
 
 async function setup(worker: Provider, headless = false) {
   const ctx = await tempContext();
   const tasks = new Tasks({ bus: new Bus(), max: 8, worker: () => worker, system: "sub", tools: SUBAGENT_TOOLS, ctx: { ...ctx, gate: new PermissionGate("project", async () => false) } });
   return { tasks, ctx, tool: delegateTool(tasks, { headless }) };
 }
+
+// Today's description, for a lead given no writer's kit (the sandbox on, until step 26).
+const READER_DESCRIPTION =
+  "Hand a search or reading task to a subagent, which has read_file, find_files and search_files and reports what it found with file paths and line numbers. Write the task for someone who has not seen this conversation, and give a description of a few words naming it, which is shown on screen. Several delegate calls in one reply run at the same time. With background: true the call returns at once and the answer comes in a later message; otherwise it waits for the answer.";
 
 // A worker that answers only when stopped: it never finishes on its own.
 const hanging = (): Provider => ({
@@ -92,5 +99,69 @@ describe("delegate", () => {
     const { tool } = await setup(hanging());
     expect(tool.parallel).toBe(true);
     expect(SUBAGENT_TOOLS.map((t) => t.spec.name)).toEqual(["read_file", "find_files", "search_files"]);
+  });
+});
+
+// Release 12b plan, step 20: with a writer's kit, as cli.tsx gives one with the sandbox off, delegate offers `write`
+// under W62's description and passes it to Tasks, in the foreground, the background and under -p; without one, as before.
+describe("delegate with write", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  async function writing(worker: Provider, headless = false) {
+    const ctx = await tempContext();
+    const data = path.join(tempDir("tachi-delegate-data-"), "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    const kit: Kit = {
+      folder: ctx.root,
+      data,
+      session: () => "s1",
+      tools: WRITER_TOOLS,
+      instructions: "",
+      merge: async (_copy, answer) => ({ text: `merged: ${answer}`, keep: false }),
+    };
+    const gate = new PermissionGate("project", async () => false);
+    const tasks = new Tasks({ bus: new Bus(), max: 8, worker: () => worker, system: "sub", tools: SUBAGENT_TOOLS, ctx: { ...ctx, gate }, kit });
+    return { tasks, ctx, tool: delegateTool(tasks, { headless }) };
+  }
+  const properties = (tool: { spec: { inputSchema: Record<string, unknown> } }) => Object.keys(tool.spec.inputSchema.properties as object);
+
+  it("offers write under W62's description when the launch gives a writer's kit, and passes it through in the foreground", async () => {
+    const { tool, ctx, tasks } = await writing(new FakeProvider("w", [reply("done")]));
+    expect(tool.spec.description).toBe(DELEGATE_DESCRIPTION);
+    expect(properties(tool)).toEqual(["description", "task", "background", "write"]);
+    expect(await tool.run({ description: "edit x", task: "change x", write: true }, ctx)).toBe("merged: done");
+    expect(tasks.all[0]).toMatchObject({ writes: true, description: "edit x" });
+  });
+
+  it("passes write through for a background start, its answer the merge's text in a later message", async () => {
+    const { tool, ctx, tasks } = await writing(new FakeProvider("w", [reply("done")]));
+    expect(await tool.run({ description: "edit x", task: "change x", background: true, write: true }, ctx)).toBe(
+      "Started t1 in the background; its answer will come in a later message.",
+    );
+    expect(tasks.all[0]!.kind === "subagent" && tasks.all[0]!.writes).toBe(true);
+    await tasks.all[0]!.done;
+    expect(tasks.take()).toEqual(["Background task t1 (edit x) finished:\nmerged: done"]);
+  });
+
+  it("passes write through with -p, which waits for it as today", async () => {
+    const { tool, ctx, tasks } = await writing(new FakeProvider("w", [reply("done")]), true);
+    expect(await tool.run({ description: "edit x", task: "change x", background: true, write: true }, ctx)).toBe(
+      "t1 ran in the foreground, since -p has no later turn to read a background answer in.\n\nmerged: done",
+    );
+    expect(tasks.all[0]!.kind === "subagent" && tasks.all[0]!.writes).toBe(true);
+  });
+
+  it("starts a reader as before without write, even with a kit", async () => {
+    const { tool, ctx, tasks } = await writing(new FakeProvider("w", [reply("found")]));
+    expect(await tool.run({ description: "find x", task: "find x" }, ctx)).toBe("found");
+    expect(tasks.all[0]!.kind === "subagent" && tasks.all[0]!.writes).toBeUndefined();
+  });
+
+  it("offers no write and keeps its description without a kit, starting a reader whatever it is given", async () => {
+    const { tool, ctx, tasks } = await setup(new FakeProvider("w", [reply("found")]));
+    expect(tool.spec.description).toBe(READER_DESCRIPTION);
+    expect(properties(tool)).toEqual(["description", "task", "background"]);
+    expect(await tool.run({ description: "find x", task: "find x", write: true }, ctx)).toBe("found");
+    expect(tasks.all[0]!.kind === "subagent" && tasks.all[0]!.writes).toBeUndefined();
   });
 });

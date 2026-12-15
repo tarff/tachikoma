@@ -103,8 +103,19 @@ describe("readFrontmatter", () => {
       skill(["name: x", "allowed-tools: Bash(git add *)", "hooks: {}", "agent: Explore", "license: MIT",
         "compatibility: any", "metadata:", "  a: b"].join("\n")),
     );
-    expect(f.fields).toEqual({ name: "x" });
-    expect(f.notActedOn).toEqual(["allowed-tools", "hooks", "agent", "license", "compatibility", "metadata"]);
+    expect(f.fields).toEqual({ name: "x", agent: "Explore" });
+    expect(f.notActedOn).toEqual(["allowed-tools", "hooks", "license", "compatibility", "metadata"]);
+  });
+
+  // Release 12b plan, step 30 (choice 8; answers.md, answer 107): `agent` is acted on, read as text as Claude Code
+  // writes it, and is a restriction: one of the wrong kind, or empty, is never taken as left out.
+  it("reads agent as text, any name as written, and one of the wrong kind or empty as a restriction of the wrong kind", () => {
+    for (const name of ["general-purpose", "Explore", "Plan", "explore", "reviewer"])
+      expect(readFrontmatter(skill(`agent: ${name}`)).fields).toEqual({ agent: name });
+    for (const yaml of ["agent: [Explore]", "agent: 3", "agent:", "agent: ~", 'agent: ""', 'agent: " "']) {
+      const f = readFrontmatter(skill(`description: d\n${yaml}`));
+      expect([f.fields, f.ignored, f.notActedOn], yaml).toEqual([{ description: "d" }, [{ field: "agent", want: "text" }], []]);
+    }
   });
 
   it("leaves out a field of the wrong kind and says which, in the fields' own order", () => {

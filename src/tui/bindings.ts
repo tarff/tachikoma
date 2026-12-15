@@ -155,7 +155,8 @@ export function defaultsFor(platform: NodeJS.Platform, wsl: boolean): Record<Con
       ...Object.fromEntries(paste.map((k) => [k, "chat:imagePaste"])),
     },
     Autocomplete: { tab: "autocomplete:accept", escape: "autocomplete:dismiss", up: "autocomplete:previous", down: "autocomplete:next" },
-    Confirmation: { y: "confirm:yes", n: "confirm:no", escape: "confirm:no" },
+    // `v` at a merge question opens the read-only changes screen (release 12b plan, step 20; answers.md, answers 49 to 51).
+    Confirmation: { y: "confirm:yes", n: "confirm:no", escape: "confirm:no", v: "confirm:changes" },
     HistorySearch: {
       "ctrl+r": "historySearch:next",
       escape: "historySearch:accept",

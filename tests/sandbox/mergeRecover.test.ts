@@ -1,0 +1,1069 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { withLock } from "../../src/auth/lock.js";
+import { Checkpoints } from "../../src/core/checkpoints.js";
+import { changedSince, mergeNotUndone, mergeUndone } from "../../src/core/writerText.js";
+import { LocalWorkspace } from "../../src/exec/local.js";
+import type { StagedStep } from "../../src/sandbox/apply.js";
+import { BoxWorkspace, LOADER, RAW, TALK } from "../../src/sandbox/boxWorkspace.js";
+import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { backupsPlace, checkMerge, recoverMerge, writeMerge } from "../../src/sandbox/merge.js";
+import { addRow, type LogRecord, readLog } from "../../src/sandbox/mergeLog.js";
+import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
+import { ignoresCase } from "../../src/sandbox/mounts.js";
+import type { Manifest } from "../../src/sandbox/snapshot.js";
+import { heldCopies, keptCopies, recoverWriters, writerCopy } from "../../src/sandbox/writerCopy.js";
+import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
+
+// Release 12b plan, step 17 (design, section 2, "After a crash"): a writer's merge cut short at a test hook, as a crash
+// would cut it, then recovered as a later launch would recover it. The checks on the executable bit are in
+// tests/sandbox/mergeLinux.test.ts; a merge written through a real box and recovered by the host once the box is gone, in
+// tests/sandbox/boxWorkspace.test.ts.
+
+// Every path this process hands node:fs while `spy.state.on`, in order, for the test that the host reads nothing in the
+// folder before Docker is asked (as tests/sandbox/merge.test.ts watches its check). Each call is the real one.
+const spy = vi.hoisted(() => {
+  const state = { on: false, paths: [] as string[], kept: undefined as { file: unknown; h: { fd: number; close(): Promise<void> } }[] | undefined };
+  const wrap = (fn: (...a: unknown[]) => unknown) => {
+    const watched = function (this: unknown, ...args: unknown[]) {
+      if (state.on) for (const a of args.slice(0, 2)) if (typeof a === "string") state.paths.push(a);
+      return fn.apply(this, args);
+    };
+    // Its own functions too, realpathSync.native among them.
+    for (const [name, own] of Object.entries(fn)) (watched as unknown as Record<string, unknown>)[name] = typeof own === "function" ? wrap(own as (...a: unknown[]) => unknown) : own;
+    return watched;
+  };
+  const watch = (mod: Record<string, unknown>) => {
+    const out: Record<string, unknown> = { ...mod };
+    for (const [name, fn] of Object.entries(mod)) if (typeof fn === "function" && /^[a-z]/.test(name)) out[name] = wrap(fn as (...a: unknown[]) => unknown);
+    return out;
+  };
+  // The fast-merge plan, step 10b: each handle node:fs/promises opens while `state.kept` is a list, with its path, so a
+  // test that stands in for a crash can close what the cut-off write still holds, as the system closes what an ended
+  // process held.
+  const keep = (mod: Record<string, unknown>) => {
+    const open = mod.open as (...a: unknown[]) => Promise<{ fd: number; close(): Promise<void> }>;
+    return {
+      ...mod,
+      open: async (...a: unknown[]) => {
+        const h = await open(...a);
+        state.kept?.push({ file: a[0], h });
+        return h;
+      },
+    };
+  };
+  return { state, watch, keep };
+});
+vi.mock("node:fs", async (original) => spy.watch(await original()));
+vi.mock("node:fs/promises", async (original) => spy.watch(spy.keep(await original())));
+
+const windows = process.platform === "win32";
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+const tick = () => new Promise((r) => setTimeout(r, 50));
+type Answer = Awaited<ReturnType<DockerRun>>;
+const ok = (out = ""): Answer => ({ code: 0, out, err: "" });
+// Docker not installed: no box can run over any folder.
+const NO_DOCKER: DockerRun = async () => "missing";
+
+// A writer's copy made by hand as the snapshot leaves one (base/, work/ and the manifest, in the writer's folder) of a
+// target holding `tree`, as tests/sandbox/merge.test.ts makes its own, and a data folder of the test's own for the merge
+// lock and the backups. The test then changes work/ as the writer would.
+function copyWorld(tree: Record<string, string>) {
+  const dir = realpathSync.native(tempDir("tachi-merge-recover-"));
+  const target = path.join(dir, "target");
+  const folder = path.join(dir, "writer");
+  const work = path.join(folder, "work");
+  const data = path.join(dir, "data");
+  for (const f of [target, path.join(folder, "base"), work, data]) mkdirSync(f, { recursive: true });
+  const put = (file: string, text: string) => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, text);
+  };
+  const manifest: Manifest = { session: "s1", pid: process.pid, root: target, at: new Date().toISOString(), entries: Object.create(null), leftOut: [] };
+  for (const [rel, text] of Object.entries(tree)) {
+    for (const copy of [target, path.join(folder, "base"), work]) put(path.join(copy, ...rel.split("/")), text);
+    const st = lstatSync(path.join(work, ...rel.split("/")));
+    manifest.entries[rel] = { type: "file", sha256: sha(text), exec: !windows && (st.mode & 0o100) !== 0, size: st.size, mtimeMs: st.mtimeMs };
+    for (let i = rel.indexOf("/"); i !== -1; i = rel.indexOf("/", i + 1)) manifest.entries[rel.slice(0, i)] = { type: "folder" };
+  }
+  manifest.ignoresCase = ignoresCase(target);
+  const at = (rel: string) => path.join(target, ...rel.split("/"));
+  return {
+    dir,
+    target,
+    folder,
+    work,
+    data,
+    at,
+    copy: { folder, manifest },
+    log: path.join(folder, "merge-1.jsonl"),
+    // As the writer would change its copy.
+    writer: (rel: string, text: string) => put(path.join(work, ...rel.split("/")), text),
+  };
+}
+type CopyWorld = ReturnType<typeof copyWorld>;
+
+// Every entry under a folder, links not followed, each file with its bytes' hash, so a test can tell nothing changed.
+function state(folder: string): Record<string, string> {
+  return Object.fromEntries(
+    readdirSync(folder, { withFileTypes: true, recursive: true }).map((d) => {
+      const p = path.join(d.parentPath, d.name);
+      return [path.relative(folder, p), d.isFile() ? sha(readFileSync(p, "utf8")) : d.isSymbolicLink() ? "link" : "folder"];
+    }),
+  );
+}
+
+// A merge's log, row by row: each row's kind, and its path when it has one.
+const rows = (log: string) =>
+  readFileSync(log, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      const r = JSON.parse(line) as { row: string; path?: string };
+      return r.path === undefined ? r.row : `${r.row} ${r.path}`;
+    });
+
+// Staged files left anywhere in a folder.
+const stagedIn = (folder: string) => Object.keys(state(folder)).filter((p) => p.endsWith(".tmp"));
+
+// The check, then the write into the target, cut for good at `rel`'s `at`, as a crash cuts it: the write never goes on,
+// and nothing of it undoes anything. Backups beside a session's copy in the data folder, unless the test says otherwise.
+async function crash(w: CopyWorld, rel: string, at: StagedStep, backups = backupsPlace({ kind: "session", data: w.data }, "s1", "t2")): Promise<void> {
+  const plan = await checkMerge(w.copy, { host: w.target }, { protectedOf: () => undefined });
+  let reach!: () => void;
+  const reached = new Promise<void>((resolve) => (reach = resolve));
+  const step = (s: StagedStep, p: string) => {
+    if (s !== at || p !== rel) return;
+    reach();
+    return new Promise<void>(() => {});
+  };
+  const ended = writeMerge(w.copy, { host: w.target }, w.target, plan, { backups, step }).then((got) => {
+    throw new Error(`the merge ended before ${rel}'s ${at}: ${JSON.stringify(got)}`);
+  });
+  await Promise.race([reached, ended]);
+}
+
+// Recovery as a later launch runs it, with the test's data folder and Docker stand-in.
+const recover = (w: CopyWorld, run: DockerRun = NO_DOCKER) => recoverMerge(w.folder, { data: w.data, run });
+
+describe("recovering a writer's merge cut short (release 12b plan, step 17)", () => {
+  it("undoes one cut while missing folders were being made: a replaced file put back, the folders made removed", async () => {
+    const w = copyWorld({ "a.txt": "a\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("new/deep/c.txt", "c\n");
+    const was = state(w.target);
+    await crash(w, "new/deep/c.txt", "folder");
+    expect([readFileSync(w.at("a.txt"), "utf8"), existsSync(w.at("new")), existsSync(w.at("new/deep"))]).toEqual(["a, changed\n", true, false]);
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect(state(w.target)).toEqual(was);
+    expect((await readLog(w.log)).ended).toBe("undone");
+  });
+
+  it("undoes one cut just before a file's move, its staged file removed", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("z.txt", "z, changed\n");
+    const was = state(w.target);
+    await crash(w, "z.txt", "read");
+    expect([readFileSync(w.at("z.txt"), "utf8"), stagedIn(w.target).length]).toEqual(["z\n", 1]);
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect(state(w.target)).toEqual(was);
+  });
+
+  // The log says "moved" only once a later row follows (step 11's review): recovery goes by what the target holds.
+  it("undoes one cut just after a file's move, which its log still shows as staged", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("z.txt", "z, changed\n");
+    const was = state(w.target);
+    await crash(w, "z.txt", "moved");
+    expect(readFileSync(w.at("z.txt"), "utf8")).toBe("z, changed\n");
+    expect((await readLog(w.log)).files.map((f) => [f.path, f.stage])).toEqual([["a.txt", "moved"], ["z.txt", "staged"]]);
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect(state(w.target)).toEqual(was);
+    expect(rows(w.log).at(-1)).toBe("undone");
+  });
+
+  it("removes a file staged and not yet read back, its fingerprint row never written", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("z.txt", "z, changed\n");
+    const was = state(w.target);
+    await crash(w, "z.txt", "written");
+    const z = (await readLog(w.log)).files.at(-1);
+    expect([z?.path, z?.stage, z && "after" in z]).toEqual(["z.txt", "named", false]);
+    expect(stagedIn(w.target).length).toBe(1);
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect(state(w.target)).toEqual(was);
+  });
+
+  it("leaves a merge that ended with its done row as it is: only the copy's removal is left", async () => {
+    const w = copyWorld({ "a.txt": "a\n" });
+    w.writer("a.txt", "a, changed\n");
+    const plan = await checkMerge(w.copy, { host: w.target }, { protectedOf: () => undefined });
+    const backups = backupsPlace({ kind: "session", data: w.data }, "s1", "t2");
+    expect(await writeMerge(w.copy, { host: w.target }, w.target, plan, { backups })).toMatchObject({ kind: "done" });
+    const merged = state(w.target);
+    const logged = rows(w.log);
+    const calls: string[][] = [];
+    const run: DockerRun = async (args) => {
+      calls.push(args);
+      return "missing";
+    };
+    expect(await recover(w, run)).toEqual({ kind: "done", target: w.target });
+    expect([state(w.target), rows(w.log), calls]).toEqual([merged, logged, []]);
+  });
+
+  it("does nothing for a writer with no log, nor for one whose newest log ended undone", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    expect(await recover(w)).toEqual({ kind: "none" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("z.txt", "z, changed\n");
+    const plan = await checkMerge(w.copy, { host: w.target }, { protectedOf: () => undefined });
+    const backups = backupsPlace({ kind: "session", data: w.data }, "s1", "t2");
+    const fail = (at: StagedStep, rel: string) => {
+      if (at === "announced" && rel === "z.txt") throw new Error("the disk is full");
+    };
+    expect(await writeMerge(w.copy, { host: w.target }, w.target, plan, { backups, step: fail })).toMatchObject({ kind: "undone" });
+    const logged = rows(w.log);
+    expect(await recover(w)).toEqual({ kind: "none" });
+    expect(rows(w.log)).toEqual(logged);
+  });
+
+  // A crash between the log's making and its first row leaves it empty (step 17's review, answer 37).
+  it("names a newest log it cannot read, with the reader's own words, and leaves it and the folder as they are", async () => {
+    const w = copyWorld({ "a.txt": "a\n" });
+    writeFileSync(w.log, "");
+    const before = [state(w.target), state(w.folder)];
+    const calls: string[][] = [];
+    const run: DockerRun = async (args) => {
+      calls.push(args);
+      return "missing";
+    };
+    const got = await recover(w, run).catch((err: unknown) => ({ rejected: String(err) }));
+    expect(got).toEqual({ kind: "unread", error: `${w.log} has no first row naming the folder it writes into` });
+    expect([state(w.target), state(w.folder), calls]).toEqual([...before, []]);
+  });
+
+  // The undo's own rows, as a crash halfway through it leaves them: z.txt already put back, a.txt's backup staged under
+  // the name its row gives and not yet moved in.
+  it("finishes an undo a crash cut halfway, removing the file it had staged", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("z.txt", "z, changed\n");
+    const was = state(w.target);
+    await crash(w, "z.txt", "moved");
+    writeFileSync(w.at("z.txt"), "z\n");
+    await addRow(w.log, { row: "undo", path: "z.txt" });
+    await addRow(w.log, { row: "undo", path: "z.txt", staged: "z.txt.1.00000000.tmp" });
+    await addRow(w.log, { row: "undo", path: "a.txt" });
+    await addRow(w.log, { row: "undo", path: "a.txt", staged: "a.txt.1.11111111.tmp" });
+    writeFileSync(w.at("a.txt.1.11111111.tmp"), "a\n");
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect(state(w.target)).toEqual(was);
+    expect(rows(w.log).at(-1)).toBe("undone");
+  });
+
+  it("leaves alone, and names, files someone changed after the crash, removing the staged file of one never moved in", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("z.txt", "z, changed\n");
+    await crash(w, "z.txt", "read");
+    writeFileSync(w.at("a.txt"), "someone's a\n");
+    writeFileSync(w.at("z.txt"), "someone's z\n");
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: ["z.txt", "a.txt"] });
+    expect([readFileSync(w.at("a.txt"), "utf8"), readFileSync(w.at("z.txt"), "utf8"), stagedIn(w.target)]).toEqual(["someone's a\n", "someone's z\n", []]);
+  });
+
+  it("names a file it could not put back with its backup's path when the undo fails (W80's facts)", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("z.txt", "z, changed\n");
+    await crash(w, "z.txt", "moved");
+    const backup = path.join(w.data, "copies", "s1", "backups", "t2", "1", "a.txt");
+    unlinkSync(backup);
+    expect(await recover(w)).toMatchObject({ kind: "notUndone", target: w.target, changed: [], notPut: [{ path: "a.txt", backup }] });
+    expect([readFileSync(w.at("a.txt"), "utf8"), readFileSync(w.at("z.txt"), "utf8")]).toEqual(["a, changed\n", "z\n"]);
+    expect((await readLog(w.log)).ended).toBeUndefined();
+  });
+
+  // The copy was taken from one folder, and its log's first row names another: a nested writer's leftover applied to
+  // its parent's destination once the parent's copy was gone (here a session's copy), and a copy-mode writer's leftover
+  // applied to the real project once the session's copy was gone. Recovery goes by the log, never by the manifest or the
+  // writer's record.
+  for (const [what, into] of [
+    ["a nested writer's leftover applied to its parent's destination", "session"],
+    ["a copy-mode writer's leftover applied to the real project", "project"],
+  ] as const) {
+    it(`undoes ${what} in the folder its log names`, async () => {
+      const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+      const from = path.join(w.dir, "taken-from");
+      mkdirSync(from);
+      for (const name of ["a.txt", "z.txt"]) writeFileSync(path.join(from, name), readFileSync(w.at(name), "utf8"));
+      w.copy.manifest.root = from;
+      writeFileSync(path.join(w.folder, "record.json"), JSON.stringify({ id: "t3", description: "nested", parent: "t2", pid: process.pid, to: from }));
+      w.writer("a.txt", "a, changed\n");
+      w.writer("z.txt", "z, changed\n");
+      const was = { target: state(w.target), from: state(from) };
+      const backups = into === "session" ? backupsPlace({ kind: "session", data: w.data }, "s1", "t3") : backupsPlace({ kind: "project", project: w.target }, "s1", "t3");
+      await crash(w, "z.txt", "moved", backups);
+      expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+      const own = (s: Record<string, string>) => Object.fromEntries(Object.entries(s).filter(([p]) => p !== ".tachikoma" && !p.startsWith(`.tachikoma${path.sep}`)));
+      expect({ target: own(state(w.target)), from: state(from) }).toEqual(was);
+    });
+  }
+
+  it("holds the folder's merge lock throughout, asking Docker only once it holds it and before reading the folder; a second holder waits", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("z.txt", "z, changed\n");
+    const was = state(w.target);
+    await crash(w, "z.txt", "moved");
+    const lock = mergeLockFile(w.target, w.data);
+    const ASKED = "<docker asked>";
+    // Read in the stand-in and checked once recovery has returned: recovery catches what its Docker call throws.
+    let held = false;
+    let secondFirst: boolean | undefined;
+    let secondSaw: Record<string, string> | undefined;
+    let second: Promise<void> | undefined;
+    const run: DockerRun = async (args) => {
+      spy.state.paths.push(ASKED, args.join(" "));
+      held = existsSync(lock);
+      second = inMergeLock(w.target, async () => void (secondSaw = state(w.target)), { data: w.data });
+      await tick();
+      secondFirst = secondSaw !== undefined;
+      return ok();
+    };
+    spy.state.paths = [];
+    spy.state.on = true;
+    let got: Awaited<ReturnType<typeof recoverMerge>>;
+    try {
+      got = await recover(w, run);
+    } finally {
+      spy.state.on = false;
+    }
+    await second;
+    expect(got).toEqual({ kind: "undone", target: w.target, changed: [] });
+    // Inside the folder: its own path is resolved before, to name its lock and its box's label (A6).
+    const under = (p: string) => {
+      const rel = path.relative(w.target, path.resolve(p));
+      return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    };
+    const asked = spy.state.paths.indexOf(ASKED);
+    expect(spy.state.paths[asked + 1]).toMatch(/^ps -q --filter label=tachikoma\.folder=[0-9a-f]{64}$/);
+    expect(spy.state.paths.slice(0, asked).filter(under)).toEqual([]);
+    expect(spy.state.paths.slice(asked + 2).filter(under).length).toBeGreaterThan(0);
+    expect([held, secondFirst]).toEqual([true, false]);
+    // The second holder got the folder only once it was put back.
+    expect(secondSaw).toEqual(was);
+  });
+
+  it("leaves the log untouched while a box with the folder's label runs or Docker cannot tell; a box over another folder is no bar", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("z.txt", "z, changed\n");
+    const was = state(w.target);
+    await crash(w, "z.txt", "moved");
+    const crashed = state(w.target);
+    const logged = rows(w.log);
+    const label = (folder: string) => `label=tachikoma.folder=${path.basename(mergeLockFile(folder, w.data), ".lock")}`;
+    // A Docker that runs a box over `over`, or whose listing fails while it runs.
+    const docker =
+      (over: string | undefined, fails = false): DockerRun =>
+      async (args) => {
+        if (args[0] === "version") return ok("linux\n");
+        if (fails) return { code: 1, out: "", err: "Error response from daemon: boom\n" };
+        return ok(over !== undefined && args.includes(label(over)) ? "b0x\n" : "");
+      };
+    for (const run of [docker(w.target), docker(undefined, true)]) {
+      expect(await recover(w, run)).toEqual({ kind: "later", target: w.target });
+      expect([state(w.target), rows(w.log)]).toEqual([crashed, logged]);
+    }
+    const other = path.join(w.dir, "other");
+    mkdirSync(other);
+    expect(await recover(w, docker(other))).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect(state(w.target)).toEqual(was);
+  });
+});
+
+// Release 12b plan, step 31 (choice 10): what a launch does, before its sandbox is set up, with the writer copies of
+// sessions that have ended. Each copy is made by writerCopy in a data folder of the test's own, as a writer's is, its
+// record then given the process id of a process that ran and is gone, as a crash leaves it.
+const gonePid = () =>
+  new Promise<number>((resolve) => {
+    const child = spawn(process.execPath, ["-e", ""]);
+    child.on("close", () => resolve(child.pid!));
+  });
+// This process space's label, as the sweep reads it (executor.ts).
+const HOST = [os.hostname(), process.platform, ...(process.platform === "linux" ? [readlinkSync("/proc/self/ns/pid")] : [])].join("/");
+
+function writersWorld(tree: Record<string, string>) {
+  const dir = realpathSync.native(tempDir("tachi-recover-writers-"));
+  const project = path.join(dir, "project");
+  const data = path.join(dir, "data");
+  mkdirSync(project);
+  mkdirSync(data);
+  const at = (rel: string) => path.join(project, ...rel.split("/"));
+  for (const [rel, text] of Object.entries(tree)) {
+    mkdirSync(path.dirname(at(rel)), { recursive: true });
+    writeFileSync(at(rel), text);
+  }
+  // A writer's copy of `from` (the project by default) in session s1, its record naming process `pid`.
+  const copyOf = async (id: string, pid: number, o: { from?: string; parent?: string } = {}) => {
+    const writer = { session: "s1", id, description: `does ${id}`, ...(o.parent ? { parent: o.parent } : {}) };
+    const got = await writerCopy(o.from ?? project, writer, data, { free: async () => Number.MAX_SAFE_INTEGER });
+    if ("refused" in got) throw new Error(got.refused);
+    const record = path.join(got.folder, "record.json");
+    writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")), pid }));
+    const change = (rel: string, text: string) => writeFileSync(path.join(got.work, ...rel.split("/")), text);
+    return { ...got, change };
+  };
+  return { dir, project, data, at, copyOf };
+}
+type WritersWorld = ReturnType<typeof writersWorld>;
+
+// The check, then the write of `copy` into the project, written whole, or, with `cut`, cut for good at its file's step as
+// a crash cuts it (as crash does, above). Backups beside a session's copy in the data folder.
+async function mergeInto(
+  w: WritersWorld,
+  copy: { folder: string; manifest: Manifest },
+  id: string,
+  cut?: { rel: string; at: StagedStep },
+  records?: LogRecord[],
+) {
+  const plan = await checkMerge(copy, { host: w.project }, { protectedOf: () => undefined });
+  const backups = backupsPlace({ kind: "session", data: w.data }, "s1", id);
+  if (!cut) {
+    expect(await writeMerge(copy, { host: w.project }, w.project, plan, { backups, ...(records && { records }) })).toMatchObject({ kind: "done" });
+    return;
+  }
+  let reach!: () => void;
+  const reached = new Promise<void>((resolve) => (reach = resolve));
+  const step = (s: StagedStep, p: string) => {
+    if (s !== cut.at || p !== cut.rel) return;
+    reach();
+    return new Promise<void>(() => {});
+  };
+  const ended = writeMerge(copy, { host: w.project }, w.project, plan, { backups, step, ...(records && { records }) }).then((got) => {
+    throw new Error(`the merge ended before ${cut.rel}'s ${cut.at}: ${JSON.stringify(got)}`);
+  });
+  await Promise.race([reached, ended]);
+}
+
+const keptIds = async (w: WritersWorld) => (await keptCopies("s1", w.data)).map((k) => k.record.id);
+const heldIds = async (w: WritersWorld) => (await heldCopies("s1", w.data)).map((h) => h.record?.id);
+
+describe("a launch's recovery of the writer copies of sessions that have ended (release 12b plan, step 31)", () => {
+  it("undoes a merge a crash cut short, says W79, and keeps the copy, listed for tachi review", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    const was = state(w.project);
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    t2.change("z.txt", "z, changed\n");
+    await mergeInto(w, t2, "t2", { rel: "z.txt", at: "moved" });
+    expect(readFileSync(w.at("z.txt"), "utf8")).toBe("z, changed\n");
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeUndone("t2", w.project)]);
+    expect(state(w.project)).toEqual(was);
+    expect([await keptIds(w), await heldIds(w)]).toEqual([["t2"], []]);
+  });
+
+  it("names, in W79's line, the files someone changed since the crash, left as they are", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    t2.change("z.txt", "z, changed\n");
+    await mergeInto(w, t2, "t2", { rel: "z.txt", at: "read" });
+    writeFileSync(w.at("z.txt"), "someone's z\n");
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([`${mergeUndone("t2", w.project)} ${changedSince(["z.txt"])}`]);
+    expect([readFileSync(w.at("a.txt"), "utf8"), readFileSync(w.at("z.txt"), "utf8")]).toEqual(["a\n", "someone's z\n"]);
+  });
+
+  it("settles a dead session's copies with no log, with Docker not installed: one holding changes kept, one holding none removed", async () => {
+    const w = writersWorld({ "a.txt": "a\n" });
+    const was = state(w.project);
+    const gone = await gonePid();
+    const t2 = await w.copyOf("t2", gone);
+    const t3 = await w.copyOf("t3", gone);
+    t2.change("new.txt", "new\n");
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([]);
+    expect([await keptIds(w), await heldIds(w), existsSync(t3.folder)]).toEqual([["t2"], [], false]);
+    expect(state(w.project)).toEqual(was);
+  });
+
+  it("removes the copy of a merge that ended with its done row, saying nothing", async () => {
+    const w = writersWorld({ "a.txt": "a\n" });
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    await mergeInto(w, t2, "t2");
+    const after = state(w.project);
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([]);
+    expect([existsSync(t2.folder), await keptIds(w), state(w.project)]).toEqual([false, [], after]);
+  });
+
+  it("says W80 with each backup's path when the undo fails, and keeps the copy", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    t2.change("z.txt", "z, changed\n");
+    await mergeInto(w, t2, "t2", { rel: "z.txt", at: "moved" });
+    const backup = path.join(w.data, "copies", "s1", "backups", "t2", "1", "a.txt");
+    unlinkSync(backup);
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeNotUndone("t2", w.project, [{ path: "a.txt", backup }])]);
+    expect(await keptIds(w)).toEqual(["t2"]);
+  });
+
+  it("leaves a session still alive alone, its box running or Docker not installed, asking Docker nothing", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    const t2 = await w.copyOf("t2", process.ppid); // a process that is running, not this one
+    t2.change("a.txt", "a, changed\n");
+    t2.change("z.txt", "z, changed\n");
+    await mergeInto(w, t2, "t2", { rel: "z.txt", at: "moved" });
+    const before = [state(w.project), state(t2.folder)];
+    const calls: string[][] = [];
+    const running: DockerRun = async (args) => (calls.push(args), ok("b0x\n"));
+    const none: DockerRun = async (args) => (calls.push(args), "missing");
+    for (const run of [running, none]) expect(await recoverWriters({ data: w.data, run })).toEqual([]);
+    expect([state(w.project), state(t2.folder), calls]).toEqual([...before, []]);
+    expect(await heldIds(w)).toEqual(["t2"]);
+  });
+
+  it("leaves a copy unread and under its holding name while its box, which the sweep could not remove, still runs, " +
+    "or while Docker cannot tell; the launch after the box is gone settles it", async () => {
+    const w = writersWorld({ "a.txt": "a\n" });
+    const gone = await gonePid();
+    const t2 = await w.copyOf("t2", gone);
+    t2.change("new.txt", "new\n");
+    const label = `label=tachikoma.folder=${path.basename(mergeLockFile(t2.work, w.data), ".lock")}`;
+    const calls: string[][] = [];
+    // The dead session's box listed by the sweep, its removal failing; then listed over the copy's work/, or the
+    // listing failing while Docker runs.
+    const docker =
+      (box: "running" | "fails" | "gone"): DockerRun =>
+      async (args) => {
+        calls.push(args);
+        if (args[0] === "ps" && args.includes("label=tachikoma.session")) return ok(box === "gone" ? "" : `b0x\t${HOST}\t${gone}\n`);
+        if (args[0] === "rm") return { code: 1, out: "", err: "Error response from daemon: could not remove b0x\n" };
+        if (args[0] === "version") return ok("linux\n");
+        if (args.includes(label)) return box === "fails" ? { code: 1, out: "", err: "Error response from daemon: boom\n" } : ok(box === "running" ? "b0x\n" : "");
+        return ok();
+      };
+    const under = (p: string) => {
+      const rel = path.relative(t2.work, path.resolve(p));
+      return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    };
+    for (const box of ["running", "fails"] as const) {
+      calls.length = 0;
+      spy.state.paths = [];
+      spy.state.on = true;
+      let said: string[];
+      try {
+        said = await recoverWriters({ data: w.data, run: docker(box) });
+      } finally {
+        spy.state.on = false;
+      }
+      expect(said).toEqual([]);
+      expect(spy.state.paths.filter(under)).toEqual([]);
+      expect([await heldIds(w), await keptIds(w)]).toEqual([["t2"], []]);
+      // The sweep's listing and its failed removal first, then the question about the copy's work/.
+      const kinds = calls.map((c) => (c.includes(label) ? "work" : c[0] === "rm" ? "rm" : c.includes("label=tachikoma.session") ? "sweep" : c[0]));
+      expect(kinds.slice(0, 2)).toEqual(["sweep", "rm"]);
+      expect(kinds.indexOf("work")).toBeGreaterThan(kinds.indexOf("rm"));
+    }
+    expect(await recoverWriters({ data: w.data, run: docker("gone") })).toEqual([]);
+    expect([await keptIds(w), await heldIds(w)]).toEqual([["t2"], []]);
+  });
+
+  it("keeps a nested writer's copy holding changes, with where it applies, before removing its parent's holding none", async () => {
+    const w = writersWorld({ "a.txt": "a\n" });
+    const gone = await gonePid();
+    const t2 = await w.copyOf("t2", gone);
+    const t3 = await w.copyOf("t3", gone, { from: t2.work, parent: "t2" });
+    t3.change("new.txt", "new\n");
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([]);
+    const kept = await keptCopies("s1", w.data);
+    expect(kept.map((k) => [k.record.id, k.parent])).toEqual([["t3", { copy: t2.folder, to: w.project }]]);
+    expect(existsSync(t2.folder)).toBe(false);
+  });
+
+  it("asks Docker nothing when no writer copy is left", async () => {
+    const w = writersWorld({ "a.txt": "a\n" });
+    const calls: string[][] = [];
+    expect(await recoverWriters({ data: w.data, run: async (args) => (calls.push(args), ok()) })).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+});
+
+// Release 12b plan, step 31 (answers 110 and 111): a merge's files are recorded for Restore code, each announced before
+// the write (Session.recordMergeMany), and the log's first row names each record (its checkpoints folder, place, change
+// id, key and copy). A crash between the write and the records' rows after it leaves them "unknown"; a launch's undo of
+// that merge takes back the record of each file it put back, as the live undo does (writer.ts, recorded), and no other.
+describe("a launch's undo of a cut-off merge and the merge's records for Restore code (answers 110, 111)", () => {
+  // The lead's session folder, its store of file copies in "off", and each file announced under prompt 1, as the lead's
+  // first change of the file under that prompt, which takes its copy.
+  async function announced(w: WritersWorld, rels: string[]) {
+    const folder = path.join(w.dir, "session");
+    mkdirSync(folder);
+    const store = new Checkpoints(new LocalWorkspace(w.project), "off");
+    const records: LogRecord[] = [];
+    for (const rel of rels) {
+      const a = await store.before(folder, 1, w.at(rel));
+      records.push({ path: rel, record: { folder, place: "off", ...a.change } });
+    }
+    const list = path.join(folder, "checkpoints", "list.jsonl");
+    const rows = () =>
+      readFileSync(list, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { t: string; id: string });
+    // Each announced change's id, with the rows after it: none while "unknown".
+    const after = () => Object.fromEntries(rows().filter((r) => r.t === "about").map((a) => [a.id, rows().filter((r) => r.t !== "about" && r.id === a.id).map((r) => r.t)]));
+    return { folder, store, records, list, rows, after };
+  }
+
+  it("closes with a never row each record of a file the undo put back, removing the copy each took", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    t2.change("z.txt", "z, changed\n");
+    const r = await announced(w, ["a.txt", "z.txt"]);
+    await mergeInto(w, t2, "t2", { rel: "z.txt", at: "moved" }, r.records);
+    const [a, z] = r.records.map((x) => x.record);
+    expect(r.after()).toEqual({ [a!.id]: [], [z!.id]: [] });
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeUndone("t2", w.project)]);
+    expect(r.after()).toEqual({ [a!.id]: ["never"], [z!.id]: ["never"] });
+    for (const x of [a!, z!]) expect(existsSync(path.join(r.folder, "checkpoints", x.copy!))).toBe(false);
+  });
+
+  it("touches no record of a file the undo had to leave alone, nor one the merge did not make", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "z.txt": "z\n", "b.txt": "b\n" });
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    t2.change("z.txt", "z, changed\n");
+    const r = await announced(w, ["a.txt", "z.txt"]);
+    const lead = await r.store.before(r.folder, 1, w.at("b.txt")); // the lead's own write, cut off by the same crash
+    await mergeInto(w, t2, "t2", { rel: "z.txt", at: "read" }, r.records);
+    writeFileSync(w.at("z.txt"), "someone's z\n");
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([`${mergeUndone("t2", w.project)} ${changedSince(["z.txt"])}`]);
+    const [a, z] = r.records.map((x) => x.record);
+    expect(r.after()).toEqual({ [a!.id]: ["never"], [z!.id]: [], [lead.change.id]: [] });
+    expect(existsSync(path.join(r.folder, "checkpoints", z!.copy!))).toBe(true);
+  });
+
+  it("still undoes a merge whose log was written before its first row named the records, writing no row", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    const was = state(w.project);
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    t2.change("z.txt", "z, changed\n");
+    const r = await announced(w, ["a.txt", "z.txt"]);
+    await mergeInto(w, t2, "t2", { rel: "z.txt", at: "moved" }); // no records, as a log from before answer 110
+    const list = readFileSync(r.list);
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeUndone("t2", w.project)]);
+    expect([state(w.project), readFileSync(r.list).equals(list)]).toEqual([was, true]);
+    expect([await keptIds(w), await heldIds(w)]).toEqual([["t2"], []]); // settled as any undone copy is
+  });
+
+  // Review of step 31 (answer 112, finding 1, accepted): a file the merge announced but never reached was never written,
+  // so its record is taken back as one put back is, as the live undo takes it back (writer.ts, recorded).
+  it("takes back the records of the file put back and of the two the cut-off merge never reached, and no other", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n", "d.txt": "d\n" });
+    const t2 = await w.copyOf("t2", await gonePid());
+    for (const rel of ["a.txt", "b.txt", "c.txt"]) t2.change(rel, `${rel}, changed\n`);
+    const r = await announced(w, ["a.txt", "b.txt", "c.txt"]);
+    const lead = await r.store.before(r.folder, 1, w.at("d.txt")); // the lead's own write, not the merge's
+    await mergeInto(w, t2, "t2", { rel: "b.txt", at: "announced" }, r.records);
+    expect(readFileSync(w.at("a.txt"), "utf8")).toBe("a.txt, changed\n");
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeUndone("t2", w.project)]);
+    const [a, b, c] = r.records.map((x) => x.record);
+    expect(r.after()).toEqual({ [a!.id]: ["never"], [b!.id]: ["never"], [c!.id]: ["never"], [lead.change.id]: [] });
+  });
+
+  // Review of step 31 (answer 112, finding 2): a launch that dies once the undo has ended the log and before the records
+  // are taken back leaves what the next launch needs to finish it: that launch takes back each record once, the one of a
+  // file the undo left alone not at all, and a third launch takes back none again.
+  it("finishes, at the next launch, the take-back of a launch that died after the undo, once, never again", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    t2.change("z.txt", "z, changed\n");
+    const r = await announced(w, ["a.txt", "z.txt"]);
+    await mergeInto(w, t2, "t2", { rel: "z.txt", at: "read" }, r.records);
+    writeFileSync(w.at("z.txt"), "someone's z\n");
+    // The dying launch: its undo ends the log, and nothing after it is done.
+    expect(await recoverMerge(t2.folder, { data: w.data, run: NO_DOCKER })).toEqual({ kind: "undone", target: w.project, changed: ["z.txt"] });
+    const [a, z] = r.records.map((x) => x.record);
+    expect(r.after()).toEqual({ [a!.id]: [], [z!.id]: [] });
+    await recoverWriters({ data: w.data, run: NO_DOCKER });
+    expect(r.after()).toEqual({ [a!.id]: ["never"], [z!.id]: [] });
+    await recoverWriters({ data: w.data, run: NO_DOCKER });
+    expect(r.after()).toEqual({ [a!.id]: ["never"], [z!.id]: [] });
+  });
+
+  it("finishes nothing for an undone log from before its first row named the records, touching no record", async () => {
+    const w = writersWorld({ "a.txt": "a\n" });
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    const r = await announced(w, ["a.txt"]);
+    await mergeInto(w, t2, "t2", { rel: "a.txt", at: "moved" });
+    expect(await recoverMerge(t2.folder, { data: w.data, run: NO_DOCKER })).toMatchObject({ kind: "undone" });
+    const list = readFileSync(r.list);
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([]);
+    expect([readFileSync(r.list).equals(list), await keptIds(w)]).toEqual([true, ["t2"]]);
+  });
+
+  // Review of step 31 (answer 112, finding 5): a newest log that cannot be read is said in the reader's own words, nothing
+  // in the project is touched, and the copy, holding changes, is kept for tachi review.
+  it("says why a damaged newest log cannot be read, touches the project not at all, and keeps the copy holding changes", async () => {
+    const w = writersWorld({ "a.txt": "a\n" });
+    const was = state(w.project);
+    const t2 = await w.copyOf("t2", await gonePid());
+    t2.change("a.txt", "a, changed\n");
+    writeFileSync(path.join(t2.folder, "merge-1.jsonl"), "not a row\n{\"row\":\"done\"}\n");
+    const got = await recoverMerge(t2.folder, { run: NO_DOCKER });
+    expect(got.kind).toBe("unread");
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([(got as { error: string }).error]);
+    expect([state(w.project), await keptIds(w), await heldIds(w)]).toEqual([was, ["t2"], []]);
+  });
+});
+
+// Review of step 31 (answer 112, finding 3): a nested writer's copy left held, its box still listed, keeps its parent's
+// copy, holding no changes, from being removed, as the child's keep reads the parent's record; the launch after the box
+// is gone keeps the child, with where it applies, and then removes the parent.
+describe("a nested writer's copy held across launches (answer 112, finding 3)", () => {
+  it("keeps the parent's copy while its child's is held, then keeps the child and removes the parent", async () => {
+    const w = writersWorld({ "a.txt": "a\n" });
+    const gone = await gonePid();
+    const t2 = await w.copyOf("t2", gone);
+    const t3 = await w.copyOf("t3", gone, { from: t2.work, parent: "t2" });
+    t3.change("new.txt", "new\n");
+    const child = `label=tachikoma.folder=${path.basename(mergeLockFile(t3.work, w.data), ".lock")}`;
+    const docker =
+      (listed: boolean): DockerRun =>
+      async (args) => {
+        if (args[0] === "version") return ok("linux\n");
+        return ok(listed && args.includes(child) ? "b0x\n" : "");
+      };
+    expect(await recoverWriters({ data: w.data, run: docker(true) })).toEqual([]);
+    expect([await keptIds(w), (await heldIds(w)).sort()]).toEqual([[], ["t2", "t3"]]);
+    expect(await recoverWriters({ data: w.data, run: docker(false) })).toEqual([]);
+    const kept = await keptCopies("s1", w.data);
+    expect(kept.map((k) => [k.record.id, k.parent])).toEqual([["t3", { copy: t2.folder, to: w.project }]]);
+    expect([existsSync(t2.folder), await heldIds(w)]).toEqual([false, []]);
+  });
+});
+
+// The fast-merge plan, step 5: a merge through a box written batched and cut at the runner, as a crash cuts it: the
+// box stand-in (the host's Node in Docker's place) never answers the call it cuts, so the write never goes on, and
+// nothing of it undoes anything. `at` cuts a call by its job (a helper request's op, "raw" or "finish") and its count;
+// `go` cuts the finish when its "go" for that position arrives, never handing it on; `answer` keeps back the finish's
+// answer for that position, its rename made; `hold` holds that job's program before its `nth` such file call, the call
+// then cut, or, with `killFails`, ended as a client gone with its program still alive, whose kill cannot reach the box.
+// `then` runs at the cut. `reached` settles once the call is cut; `stop` ends every program the stand-in started.
+function cutBox(o: {
+  at?: (job: string, n: number) => boolean;
+  go?: number;
+  answer?: number;
+  hold?: { job: string; call: "rename" | "mkdir"; nth: number };
+  killFails?: true;
+  then?: () => void;
+}) {
+  const children: AbortController[] = [];
+  const counts = new Map<string, number>();
+  const flags = tempDir("tachi-merge-recover-hold-");
+  const held = path.join(flags, "held");
+  const go = path.join(flags, "go");
+  let reach!: () => void;
+  const reached = new Promise<void>((resolve) => (reach = resolve));
+  const never = () => new Promise<never>(() => {});
+  const holding = (h: NonNullable<typeof o.hold>) =>
+    `{const f=require("node:fs"),p=f.promises,real=p.${h.call};let n=0;p.${h.call}=async(...a)=>{if(++n===${h.nth}){f.writeFileSync(${JSON.stringify(held)},"");` +
+    `while(!f.existsSync(${JSON.stringify(go)}))await new Promise((r)=>setTimeout(r,${RETRY_PAUSE_MS}))}return real.apply(p,a)}}`;
+  const run: DockerRun = async (args, opts = {}) => {
+    if (args.includes("{{.State.Running}}")) return ok("true\n");
+    if (args[0] !== "exec") return ok();
+    if (args[1] !== "-i") return o.killFails ? { code: 1, out: "", err: "Error response from daemon: container box1 is not running\n" } : ok();
+    const rest = args.slice(args.indexOf("_") + 1);
+    const job = rest[0] === RAW ? "raw" : rest[0] === TALK ? "finish" : rest[0] === LOADER ? String((JSON.parse(opts.input!.toString("utf8")) as { request: { op: string } }).request.op) : "other";
+    const n = (counts.get(job) ?? 0) + 1;
+    counts.set(job, n);
+    let cut = false;
+    const cutHere = () => {
+      cut = true;
+      o.then?.();
+      reach();
+    };
+    if (o.at?.(job, n)) {
+      cutHere();
+      return never();
+    }
+    // The program in the box runs on when the docker client is stopped; only `stop` ends it.
+    const own = new AbortController();
+    children.push(own);
+    const signal = own.signal;
+    const feed =
+      job === "finish" &&
+      opts.feed &&
+      (async function* (pieces: AsyncIterable<Buffer>) {
+        for await (const piece of pieces) {
+          if (piece[0] === 0x7b && (JSON.parse(piece.toString("utf8")) as { go: number }).go === o.go) {
+            cutHere();
+            await never();
+          }
+          yield piece;
+        }
+      })(opts.feed);
+    let lines = "";
+    const read =
+      job === "finish" &&
+      opts.read &&
+      (async (piece: Buffer) => {
+        lines += piece.toString("utf8");
+        for (let nl = lines.indexOf("\n"); nl >= 0 && !cut; nl = lines.indexOf("\n")) {
+          const line = lines.slice(0, nl);
+          lines = lines.slice(nl + 1);
+          if ((JSON.parse(line) as { position: number }).position === o.answer) cutHere();
+          else await opts.read!(Buffer.from(`${line}\n`));
+        }
+        return "more" as const;
+      });
+    const hold = o.hold?.job === job ? o.hold : undefined;
+    let ending!: (err: Error) => void;
+    const ended = new Promise<never>((_resolve, reject) => (ending = reject));
+    ended.catch(() => undefined);
+    if (hold) {
+      void (async () => {
+        while (!existsSync(held)) await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+        if (o.killFails) ending(new Error("the client went away"));
+        else cutHere();
+      })();
+    }
+    const running = launch(process.execPath, ["-e", hold ? holding(hold) + rest[0] : rest[0]!, ...rest.slice(1)], { ...opts, signal, ...(feed && { feed }), ...(read && { read }) });
+    running.catch(() => undefined);
+    const got = await Promise.race([running, ended]).catch((err: unknown) => {
+      if (cut) return never();
+      throw err;
+    });
+    return cut ? never() : got;
+  };
+  return { run, reached, stop: () => children.forEach((c) => c.abort()), letGo: () => writeFileSync(go, "") };
+}
+
+// The check through the plain stand-in, then the write through `box`'s run, cut for good where the stand-in cuts it.
+async function boxCrash(w: CopyWorld, box: ReturnType<typeof cutBox>): Promise<void> {
+  const plain = cutBox({});
+  const plan = await checkMerge(w.copy, { box: new BoxWorkspace("box1", plain.run, w.target) }, { protectedOf: () => undefined });
+  const backups = backupsPlace({ kind: "session", data: w.data }, "s1", "t2");
+  spy.state.kept = [];
+  const ended = writeMerge(w.copy, { box: new BoxWorkspace("box1", box.run, w.target) }, w.target, plan, { backups }).then((got) => {
+    throw new Error(`the merge ended before its cut: ${JSON.stringify(got)}`);
+  });
+  await Promise.race([box.reached, ended]);
+  // The box gone, as after a crash: no program of it runs on.
+  box.stop();
+  // And the log the cut-off write held open (the fast-merge plan, step 10b) closed, as the system closes it when the
+  // process ends; left to the garbage collector, Node warns that it closed it.
+  const held = spy.state.kept.filter(({ file, h }) => file === w.log && h.fd !== -1);
+  spy.state.kept = undefined;
+  expect(held.length).toBe(1);
+  for (const { h } of held) await h.close();
+}
+
+describe("recovering a merge through a box written batched and cut at the runner (the fast-merge plan, step 5)", () => {
+  const read = (w: CopyWorld, rel: string) => (existsSync(w.at(rel)) ? readFileSync(w.at(rel), "utf8") : undefined);
+
+  it("undoes one cut after the first rows while start many made the missing folders: the folders it made removed", async () => {
+    const w = copyWorld({ "a.txt": "a\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("n1/b.txt", "b\n");
+    w.writer("n2/c.txt", "c\n");
+    const was = state(w.target);
+    await boxCrash(w, cutBox({ hold: { job: "startMany", call: "mkdir", nth: 2 } }));
+    expect([read(w, "a.txt"), existsSync(w.at("n1")), existsSync(w.at("n2")), rows(w.log)]).toEqual(["a\n", true, false, ["merge", "file a.txt", "file n1/b.txt", "file n2/c.txt"]]);
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect([state(w.target), rows(w.log).at(-1)]).toEqual([was, "undone"]);
+  });
+
+  it("undoes one cut after the names with some temporary files written: each removed by its logged name", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("z.txt", "z, changed\n");
+    const was = state(w.target);
+    await boxCrash(w, cutBox({ at: (job, n) => job === "raw" && n === 2 }));
+    expect([read(w, "a.txt"), read(w, "z.txt"), stagedIn(w.target).length]).toEqual(["a\n", "z\n", 1]);
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect([state(w.target), rows(w.log).at(-1)]).toEqual([was, "undone"]);
+  });
+
+  it("undoes one cut after a file's after row, that file not moved: the files before it put back", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" });
+    for (const n of ["a", "b", "c"]) w.writer(`${n}.txt`, `${n}, changed\n`);
+    const was = state(w.target);
+    await boxCrash(w, cutBox({ go: 1 }));
+    expect([read(w, "a.txt"), read(w, "b.txt"), read(w, "c.txt"), stagedIn(w.target).length]).toEqual(["a, changed\n", "b\n", "c\n", 2]);
+    expect(rows(w.log).at(-1)).toBe("after b.txt");
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect([state(w.target), rows(w.log).at(-1)]).toEqual([was, "undone"]);
+  });
+
+  it("undoes one cut after a file's move with its answer lost: that file put back too", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" });
+    for (const n of ["a", "b", "c"]) w.writer(`${n}.txt`, `${n}, changed\n`);
+    const was = state(w.target);
+    await boxCrash(w, cutBox({ answer: 1 }));
+    expect([read(w, "a.txt"), read(w, "b.txt"), read(w, "c.txt"), stagedIn(w.target).length]).toEqual(["a, changed\n", "b, changed\n", "c\n", 1]);
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
+    expect([state(w.target), rows(w.log).at(-1)]).toEqual([was, "undone"]);
+  });
+
+  it("undoes only what was reached: a later file given its planned bytes by hand and a later delete made by hand left, each named as changed", async () => {
+    const w = copyWorld({ "d1.txt": "d1\n", "d2.txt": "d2\n", "d3.txt": "d3\n", "a.txt": "a\n", "b.txt": "b\n" });
+    for (const n of ["d1", "d2", "d3"]) unlinkSync(path.join(w.work, `${n}.txt`));
+    w.writer("a.txt", "a, changed\n");
+    w.writer("b.txt", "b, changed\n");
+    const hand = () => {
+      writeFileSync(w.at("b.txt"), "b, changed\n");
+      unlinkSync(w.at("d3.txt"));
+    };
+    // Cut when d2.txt's "go" arrives: d1.txt alone moved.
+    await boxCrash(w, cutBox({ go: 1, then: hand }));
+    const files = ["d1.txt", "d2.txt", "d3.txt", "a.txt", "b.txt"];
+    expect(files.map((rel) => read(w, rel))).toEqual([undefined, "d2\n", undefined, "a\n", "b, changed\n"]);
+    expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: ["b.txt", "d3.txt"] });
+    expect(files.map((rel) => read(w, rel))).toEqual(["d1\n", "d2\n", undefined, "a\n", "b, changed\n"]);
+    expect(Object.keys(state(w.target)).sort()).toEqual(["a.txt", "b.txt", "d1.txt", "d2.txt"]);
+    expect(rows(w.log).at(-1)).toBe("undone");
+  });
+
+  it("waits, through a launch's recovery, while a box runs over the folder or Docker cannot tell, then puts back a file the helper still alive moved after the merge gave up", async () => {
+    const w = writersWorld({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" });
+    const was = state(w.project);
+    const t2 = await w.copyOf("t2", await gonePid());
+    for (const n of ["a", "b", "c"]) t2.change(`${n}.txt`, `${n}, changed\n`);
+    const plan = await checkMerge(t2, { box: new BoxWorkspace("box1", cutBox({}).run, w.project) }, { protectedOf: () => undefined });
+    // The finish held before b.txt's rename, its client gone and its kill unable to reach the box: the sandbox off.
+    const box = cutBox({ hold: { job: "finish", call: "rename", nth: 2 }, killFails: true });
+    const backups = backupsPlace({ kind: "session", data: w.data }, "s1", "t2");
+    const got = await writeMerge(t2, { box: new BoxWorkspace("box1", box.run, w.project) }, w.project, plan, { backups });
+    expect(got).toMatchObject({ kind: "notUndone", undoError: expect.stringContaining("The stop could not reach the box") });
+    // The helper still alive moves b.txt afterwards; then the box is gone.
+    box.letGo();
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (readFileSync(w.at("b.txt"), "utf8") !== "b, changed\n") {
+      if (Date.now() > limit) throw new Error("the held helper never moved b.txt");
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+    box.stop();
+    const log = path.join(t2.folder, "merge-1.jsonl");
+    const logged = readFileSync(log, "utf8");
+    const cut = state(w.project);
+    expect([readFileSync(w.at("a.txt"), "utf8"), readFileSync(w.at("c.txt"), "utf8"), stagedIn(w.project).length, (await readLog(log)).ended]).toEqual(["a, changed\n", "c\n", 1, undefined]);
+    const label = `label=tachikoma.folder=${path.basename(mergeLockFile(w.project, w.data), ".lock")}`;
+    // No session box left to sweep; a box listed over the project, the listing failing, or none.
+    const docker =
+      (over: "running" | "fails" | "gone"): DockerRun =>
+      async (args) => {
+        if (args[0] === "version") return ok("linux\n");
+        if (args.includes(label)) return over === "fails" ? { code: 1, out: "", err: "Error response from daemon: boom\n" } : ok(over === "running" ? "b0x\n" : "");
+        return ok();
+      };
+    for (const over of ["running", "fails"] as const) {
+      expect(await recoverWriters({ data: w.data, run: docker(over) })).toEqual([]);
+      expect([state(w.project), readFileSync(log, "utf8")]).toEqual([cut, logged]);
+    }
+    expect(await recoverWriters({ data: w.data, run: docker("gone") })).toEqual([mergeUndone("t2", w.project)]);
+    expect([state(w.project), rows(log).at(-1)]).toEqual([was, "undone"]);
+  });
+});
+
+// The fast-merge plan, step 10b: a writer's process killed outright while its batched write holds the merge log open.
+// The system, not our code, closes the log, and a later launch recovers from what is on disk. The writer is a real second
+// process (merge-child.ts, run with tsx as tests/sandbox/reviewWriters.test.ts runs its child) merging through the real
+// mergeCopy, so under the real merge lock; its box stand-in runs each helper as a process of its own, so the held finish's
+// helper outlives it and is ended here by its process id, and every helper is waited for before recovery.
+const MERGER = path.resolve("tests/sandbox/merge-child.ts");
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+describe("a writer killed while its batched write holds the merge log open (the fast-merge plan, step 10b)", { timeout: 60_000 }, () => {
+  it("leaves every row up to the held file's after row whole, its lock taken over once it is gone, and a launch's recovery puts the folder back", async () => {
+    const dir = realpathSync.native(tempDir("tachi-merge-killed-"));
+    const project = path.join(dir, "project");
+    const data = path.join(dir, "data");
+    const session = path.join(dir, "session");
+    for (const f of [project, data, session, path.join(dir, "flags")]) mkdirSync(f);
+    for (const n of ["a", "b", "c"]) writeFileSync(path.join(project, `${n}.txt`), `${n}\n`);
+    const was = state(project);
+    const child = spawn(process.execPath, ["--import", "tsx", MERGER, dir, String(RETRY_PAUSE_MS)], { stdio: ["ignore", "pipe", "inherit"] });
+    const gone = new Promise<void>((resolve) => child.on("close", () => resolve()));
+    const stop = new AbortController();
+    let helper = 0;
+    onTestFinished(() => {
+      stop.abort();
+      child.kill();
+      if (helper && alive(helper)) process.kill(helper);
+    });
+    const said = new Promise<{ kind: string; helper?: number; text?: string }>((resolve) => {
+      let rest = "";
+      child.stdout.setEncoding("utf8").on("data", (d: string) => {
+        rest += d;
+        if (rest.includes("\n")) resolve(JSON.parse(rest.slice(0, rest.indexOf("\n"))));
+      });
+      // A child that ends without a line (it could not start) fails the test at once, with its exit code.
+      child.on("close", (code) => resolve({ kind: "exited", text: `code ${code}` }));
+    });
+    // The finish held at b.txt, after its go: the child says so, or how its merge ended without it, or what it threw.
+    const first = await said;
+    expect(first).toEqual({ kind: "held", helper: expect.any(Number) });
+    helper = first.helper!;
+    const log = path.join(data, "writers", "s1", "t2", "merge-1.jsonl");
+    // The live lock met before the kill: a second holder of the folder's merge lock is told the child holds it, and waits.
+    let entered = false;
+    let told!: (pid: number) => void;
+    const holder = new Promise<number>((resolve) => (told = resolve));
+    const second = withLock(mergeLockFile(project, data), async () => void (entered = true), (pid) => told(pid), stop.signal);
+    expect(await holder).toBe(child.pid);
+    expect(entered).toBe(false);
+    child.kill("SIGKILL");
+    await gone;
+    // The held helper outlives the writer: ended by its process id, then every helper of the merge waited for.
+    if (alive(helper)) process.kill(helper);
+    const helpers = readFileSync(path.join(dir, "flags", "pids"), "utf8").split("\n").filter(Boolean).map(Number);
+    expect(helpers).toContain(helper);
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (helpers.some(alive)) {
+      if (Date.now() > limit) throw new Error("a helper of the killed writer still runs");
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+    // The dead holder's lock taken over, as today.
+    await second;
+    expect(entered).toBe(true);
+    // On disk: every row up to b.txt's after row, each whole; a.txt moved, b.txt not.
+    expect(readFileSync(log, "utf8").endsWith("\n")).toBe(true);
+    const named = ["file", "staged"].flatMap((r) => ["a.txt", "b.txt", "c.txt", "new/d.txt"].map((rel) => `${r} ${rel}`));
+    expect(rows(log)).toEqual(["merge", ...named, "after a.txt", "after b.txt"]);
+    expect([readFileSync(path.join(project, "a.txt"), "utf8"), readFileSync(path.join(project, "b.txt"), "utf8")]).toEqual(["a.txt, changed\n", "b\n"]);
+    // A launch's recovery, Docker listing no box: the base tree, file by file, no temporary file and no folder made.
+    const none: DockerRun = async (args) => ok(args[0] === "version" ? "linux\n" : "");
+    expect(await recoverWriters({ data, run: none })).toEqual([mergeUndone("t2", project)]);
+    expect(state(project)).toEqual(was);
+    expect(rows(log).slice(-2)).toEqual(["undone", "taken"]);
+    // Each file's record for Restore code taken back: the one put back and the three never written.
+    const list = readFileSync(path.join(session, "checkpoints", "list.jsonl"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { t: string; id: string });
+    const abouts = list.filter((r) => r.t === "about").map((r) => r.id);
+    expect(abouts.length).toBe(4);
+    expect(abouts.map((id) => list.filter((r) => r.t !== "about" && r.id === id).map((r) => r.t))).toEqual(abouts.map(() => ["never"]));
+  });
+});

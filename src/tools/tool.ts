@@ -29,9 +29,14 @@ export interface ToolContext {
   // whatever else is on; a subagent's session tells nothing.
   mayHaveChanged?: () => void;
   // From now until the call it returns is made, the call only waits for a subagent (release 12a plan, step 15; A14): a
-  // `delegate` call's wait for its subagent's answer. Given by the lead's session alone, so the budget controller does
-  // not count the lead as working while every call it has in flight only waits.
+  // `delegate` call's wait for its subagent's answer. Given by the lead's session, and a writer's (release 12b plan,
+  // step 25), so the budget controller does not count either as working while every call it has in flight only waits.
   waiting?: () => () => void;
+  // Runs `fn` inside the merge lock of the folder these tools write in (release 12b plan, step 14; A6), `signal` ending
+  // the wait: write_file and edit_file do their last part inside it, the path looked up again, an edit's old text read,
+  // the Restore copy taken and the write, after the approval, and never ask while holding it. Given for the lead's
+  // folder, and for a writing subagent's own copy; the session's Restore code puts files back inside the same call.
+  locked?: <T>(fn: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
 }
 
 // The answer to "about to change this file": `refused`, why the file must not be written, as no record of a missing

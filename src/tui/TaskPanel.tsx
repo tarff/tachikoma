@@ -2,6 +2,7 @@ import { Text } from "ink";
 import { useContext } from "react";
 import { visible } from "../core/permissions.js";
 import type { CommandTask, Task, TaskState } from "../core/tasks.js";
+import { WRITER_STATES } from "../core/writerText.js";
 import { type McpNames, shownName, target } from "./describe.js";
 import { costText, k } from "./StatusLine.js";
 import { type Role, ThemeContext } from "./theme.js";
@@ -29,14 +30,19 @@ const live = (t: Task) => t.state === "running" || t.state === "waiting";
 // escaped, and a description or command is kept to its first line. `now` is the screen's clock, which may have
 // last ticked just before a subagent started. `names`: an MCP call's server and tool (describe.ts; choice 68). `root`:
 // the project's folder, which an edit's or a write's file is named from, as on its row (describe.ts, target; TUI design
-// pass, Task 8).
+// pass, Task 8). A writer's own subagents follow it, indented two spaces, running ones first among them too (release 12b
+// plan, step 24); one whose writer is not on the panel stands alone.
 export function taskRows(tasks: Task[], rows: number, now: number, names?: McpNames, root?: string): TaskRow[] {
   const on = tasks.filter((t) => t.shown);
-  const ordered = [...on.filter(live), ...on.filter((t) => !live(t))];
-  if (ordered.length * 2 <= rows) return ordered.flatMap((t) => taskRow(t, now, names, root));
+  const livesFirst = (list: Task[]) => [...list.filter(live), ...list.filter((t) => !live(t))];
+  const under = (t: Task, id: string) => t.kind === "subagent" && t.parent === id;
+  const nested = (t: Task) => t.kind === "subagent" && t.parent !== undefined && on.some((p) => p.id === t.parent);
+  const ordered = livesFirst(on.filter((t) => !nested(t))).flatMap((t) => [t, ...livesFirst(on.filter((c) => under(c, t.id)))]);
+  const rowsOf = (t: Task) => taskRow(t, now, names, root).map((r) => (nested(t) ? { ...r, mark: `  ${r.mark}` } : r));
+  if (ordered.length * 2 <= rows) return ordered.flatMap(rowsOf);
   if (rows <= 0) return [];
   const fit = Math.floor((rows - 1) / 2);
-  return [...ordered.slice(0, fit).flatMap((t) => taskRow(t, now, names, root)), { mark: " ", text: `+${ordered.length - fit} more`, color: "muted" }];
+  return [...ordered.slice(0, fit).flatMap(rowsOf), { mark: " ", text: `+${ordered.length - fit} more`, color: "muted" }];
 }
 
 // One subagent's or command's two lines, for the panel and for /tasks: its number and description, then under it
@@ -47,6 +53,8 @@ export function taskRow(t: Task, now: number, names?: McpNames, root?: string): 
   const head = { ...MARKS[t.state], text: `${t.id} ${visible(t.description.split(/\r?\n/)[0] ?? "")}` };
   const model = visible(t.model.slice(t.model.indexOf(":") + 1));
   if (t.state === "waiting") return [head, { mark: " ", text: `⎿ ${model} · waiting`, color: "muted" }];
+  // A writer's state, W76, in the same place, while it does more than run its session (release 12b plan, step 20).
+  if (t.state === "running" && t.stage) return [head, { mark: " ", text: `⎿ ${model} · ${WRITER_STATES[t.stage]}`, color: "muted" }];
   const tool = t.state === "running" && t.lastTool ? ` · ${visible([shownName(t.lastTool.name, names), target(t.lastTool.name, t.lastTool.input, root)].filter(Boolean).join(" "))}` : "";
   return [head, { mark: " ", text: `⎿ ${model} · ${elapsed(Math.max(0, (t.ended ?? now) - t.started))} · ↓ ${k(t.output)} tokens · ${costText(t.model, t.cost, t.costUnknown)}${tool}`, color: "muted" }];
 }

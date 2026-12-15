@@ -1,8 +1,12 @@
 import { spawn } from "node:child_process";
-import { linkSync } from "node:fs";
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import * as nodeFs from "node:fs";
+import { createReadStream, existsSync, linkSync, statSync } from "node:fs";
+import { mkdir, readFile, rename, stat, symlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
@@ -10,7 +14,8 @@ import { LocalWorkspace } from "../../src/exec/local.js";
 import { BoxWorkspace, helperCode, LOADER } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
-import { tempDir, TREE } from "../helpers.js";
+import { helper, type Request } from "../../src/sandbox/helper.js";
+import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, TREE } from "../helpers.js";
 
 // Runs `node -e <loader>` with its input on the host, as the call would in the box: what node writes, and how it ends.
 function node(args: string[], input: Buffer | undefined, signal?: AbortSignal): Promise<{ code: number; out: string; err: string }> {
@@ -303,7 +308,7 @@ describe("a helper answer that is not JSON (choice 106)", () => {
       fake.run,
     );
     // Removed through the stand-in at once, so a failed assertion cannot leave the exit handler a real `docker rm -f`.
-    onTestFinished(() => box.stop());
+    onTestFinished(async () => void (await box.stop()));
     const ws = new BoxWorkspace(box.id, fake.run, "/work", box.state);
     fake.box.running = false;
     await expect(ws.readText("/work/a.txt")).rejects.toThrow(stopped("the box stopped"));
@@ -332,9 +337,33 @@ describe("a helper answer that is not JSON (choice 106)", () => {
 // it, beside Vitest's, which every test above runs: tsx names each inner function with a `__name` call of its own.
 describe("the helper's text", () => {
   const ROOT = path.resolve(import.meta.dirname, "../..");
-  const ask = async (code: string, root: string) => {
-    const got = await node(["-e", LOADER], Buffer.from(JSON.stringify({ code, request: { op: "find", root, path: ".", pattern: "**" } })));
+  const ask = async (code: string, root: string, request: object = { op: "find", path: ".", pattern: "**" }) => {
+    const got = await node(["-e", LOADER], Buffer.from(JSON.stringify({ code, request: { ...request, root } })));
     return JSON.parse(got.out);
+  };
+  // Release 12b plan, step 8: the tree walk, as each build gives the helper.
+  const walked = (root: string) => ({
+    ok: [
+      { path: path.join(root, "a.txt"), kind: "file", size: 2, exec: false },
+      { path: path.join(root, "sub"), kind: "folder" },
+      { path: path.join(root, "sub", "b.txt"), kind: "file", size: 2, exec: false },
+    ],
+  });
+
+  // Release 12b plan, step 13: the first of the swap's two finishing requests, on a new file the test made in the raw
+  // program's place: it sets the bits (not on Windows) and gives back the file's identity, fingerprint and mode.
+  const checked = async (code: string, root: string) => {
+    const staged = path.join(root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+    await writeFile(staged, "new\n");
+    const id = async () => {
+      const st = await stat(staged, { bigint: true });
+      return `${st.dev}:${st.ino}`;
+    };
+    const file = await id();
+    const sha256 = createHash("sha256").update("new\n").digest("hex");
+    const request = { op: "swapCheck", path: path.join(root, "a.txt"), expect: {}, staged: { path: staged, file, sha256 }, mode: 0o640, made: [] };
+    expect(await ask(code, root, request)).toEqual({ ok: { kind: "read", file, sha256, mode: (await stat(staged)).mode & 0o777 } });
+    if (process.platform !== "win32") expect((await stat(staged)).mode & 0o777).toBe(0o640);
   };
 
   it("runs as tsx gives it", { timeout: 0 }, async () => {
@@ -350,6 +379,8 @@ describe("the helper's text", () => {
     });
     expect(printed).toContain("__name(");
     expect(await ask(printed, root)).toEqual({ ok: ["a.txt", "sub/b.txt"] });
+    expect(await ask(printed, root, { op: "tree" })).toEqual(walked(root));
+    await checked(printed, await folderWith({ "a.txt": "a\n" }));
   });
 
   it("runs as tsc builds it", { timeout: 0 }, async () => {
@@ -363,5 +394,553 @@ describe("the helper's text", () => {
     expect(built).toMatchObject({ code: 0 });
     const { helper } = await import(pathToFileURL(path.join(out, "helper.js")).href);
     expect(await ask(helperCode(String(helper)), root)).toEqual({ ok: ["a.txt", "sub/b.txt"] });
+    expect(await ask(helperCode(String(helper)), root, { op: "tree" })).toEqual(walked(root));
+    await checked(helperCode(String(helper)), await folderWith({ "a.txt": "a\n" }));
+  });
+});
+
+// Release 12b plan, step 25b: the helper's two batched jobs, run by this process itself, so a test can hand it a watched
+// node:fs and read the stream it writes. "Take many out" sends each listed file as one record, in the list's order:
+// its position, then its bytes in pieces, each with its length first, a mark that they are over and a footer with the
+// file's identity and hash; or a skip; or an error. "Look at many" gives each path what a look gives it alone.
+type TakeRecord =
+  | { at: number; kind: "file"; pieces: number[]; bytes: Buffer; footer: { file: string; sha256: string } }
+  | { at: number; kind: "skipped" }
+  | { at: number; kind: "error"; pieces: number[]; bytes: Buffer; footer: { error: string; code?: string }; size: number };
+// The records a stream holds, whether it ended with the end marker, and how many bytes came after that marker.
+function records(stream: Buffer): { taken: TakeRecord[]; end: boolean; after: number } {
+  const taken: TakeRecord[] = [];
+  let i = 0;
+  const mark = () => String.fromCharCode(stream[i++]!);
+  const length = () => ((i += 4), stream.readUInt32BE(i - 4));
+  const json = () => {
+    const size = length();
+    i += size;
+    return { value: JSON.parse(stream.subarray(i - size, i).toString("utf8")), size };
+  };
+  while (i < stream.length) {
+    const m = mark();
+    if (m === "Q") return { taken, end: true, after: stream.length - i };
+    if (m !== "R") throw new Error(`a record began with ${m}`);
+    const at = length();
+    let next = mark();
+    if (next === "S") {
+      taken.push({ at, kind: "skipped" });
+      continue;
+    }
+    if (next === "E") {
+      const { value, size } = json();
+      taken.push({ at, kind: "error", pieces: [], bytes: Buffer.alloc(0), footer: value, size });
+      continue;
+    }
+    const pieces: Buffer[] = [];
+    while (next === "P") {
+      const size = length();
+      pieces.push(stream.subarray(i, (i += size)));
+      next = mark();
+    }
+    if (next !== "Z") throw new Error(`pieces ended with ${next}`);
+    const kind = mark();
+    const { value, size } = json();
+    const bytes = Buffer.concat(pieces);
+    const sizes = pieces.map((p) => p.length);
+    taken.push(kind === "F" ? { at, kind: "file", pieces: sizes, bytes, footer: value } : { at, kind: "error", pieces: sizes, bytes, footer: value, size });
+  }
+  return { taken, end: false, after: 0 };
+}
+
+const localRequire = createRequire(import.meta.url);
+// The take reads no .gitignore file.
+const noIgnore = (() => {
+  throw new Error("the batched jobs read no .gitignore file");
+}) as Parameters<typeof helper>[1];
+const errno = (code: string, message = `${code}: made up`) => Object.assign(new Error(message), { code });
+// node:fs with its promise calls `readdir`, `lstat` and `open` watched: `fail` is told each call's name and path and may
+// give an error to fail it with; `opened` is given each file handle the take opens.
+function watched(fail: (call: string, at: string) => Error | undefined, opened?: (h: import("node:fs/promises").FileHandle) => void): typeof nodeFs {
+  const promises: Record<string, unknown> = { ...nodeFs.promises };
+  for (const name of ["readdir", "lstat", "open"] as const) {
+    const real = nodeFs.promises[name] as (...a: unknown[]) => Promise<unknown>;
+    promises[name] = async (...args: unknown[]) => {
+      const err = fail(name, String(args[0]));
+      if (err) throw err;
+      const got = await real(...args);
+      if (name === "open") opened?.(got as import("node:fs/promises").FileHandle);
+      return got;
+    };
+  }
+  return { ...nodeFs, promises } as unknown as typeof nodeFs;
+}
+// The take run here, with `limit` as sent: the records of its stream, the stream's length, and how the job ended.
+async function take(root: string, paths: string[], limit: unknown, fs: typeof nodeFs = nodeFs) {
+  const parts: Buffer[] = [];
+  const out = new Writable({
+    write(chunk: Buffer, _encoding, done) {
+      parts.push(chunk);
+      done();
+    },
+  });
+  const require = Object.assign((id: string) => (id === "node:fs" ? fs : localRequire(id)), localRequire) as NodeJS.Require;
+  const request = { op: "takeMany", root, paths, limit } as Request;
+  const result = await (helper(request, noIgnore, require, out) as Promise<unknown>).then(
+    () => "done",
+    (err: NodeJS.ErrnoException) => ({ error: err.message, code: err.code }),
+  );
+  const stream = Buffer.concat(parts);
+  return { ...records(stream), sent: stream.length, result };
+}
+
+describe("the helper's batched jobs (release 12b plan, step 25b)", () => {
+  // Node's own size for a file read stream's pieces, as the host reads it for the take's limit (boxWorkspace.ts).
+  const ownSize = (() => {
+    const probe = createReadStream(import.meta.filename);
+    const n = probe.readableHighWaterMark;
+    probe.destroy();
+    return n;
+  })();
+  const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+  const idOf = (file: string) => {
+    const st = statSync(file, { bigint: true });
+    return `${st.dev}:${st.ino}`;
+  };
+
+  it("takes the files out in the list's order, each whole, in pieces no longer than the limit, nor than Node's own size", async () => {
+    const big = Buffer.from(Array.from({ length: ownSize * 3 + 5 }, (_, i) => (i * 7) % 256));
+    const root = await folderWith({ "a.txt": "one\r\ntwo\n", "sub/big.bin": big, "empty.txt": "" });
+    const paths = ["sub/big.bin", "a.txt", "empty.txt"].map((p) => path.join(root, p));
+    const bodies = [big, Buffer.from("one\r\ntwo\n"), Buffer.alloc(0)];
+    const want = bodies.map((bytes, at) => ({ at, kind: "file", bytes, footer: { file: idOf(paths[at]!), sha256: sha(bytes) } }));
+    const small = await take(root, paths, 1000);
+    expect(small).toMatchObject({ end: true, after: 0, result: "done" });
+    expect(small.taken).toMatchObject(want);
+    const smallPieces = small.taken.flatMap((t) => (t.kind === "file" ? t.pieces : []));
+    expect(Math.max(...smallPieces)).toBe(1000);
+    const large = await take(root, paths, ownSize * 10);
+    expect(large).toMatchObject({ end: true, after: 0, result: "done" });
+    expect(large.taken).toMatchObject(want);
+    expect(Math.max(...large.taken.flatMap((t) => (t.kind === "file" ? t.pieces : [])))).toBe(ownSize);
+  });
+
+  it("refuses a limit that is zero, negative, not a whole number or not a number, and sends nothing", async () => {
+    const root = await folderWith({ "a.txt": "a" });
+    for (const limit of [0, -1, 1.5, "100", Number.NaN]) {
+      const got = await take(root, [path.join(root, "a.txt")], limit);
+      expect(got.result).toMatchObject({ error: expect.any(String) });
+      expect(got.sent).toBe(0);
+    }
+  });
+
+  it("skips a file reached through a link, a path that is now a link, a folder at the name and a file gone, and goes on", async (ctx) => {
+    const root = await folderWith({ "real/a.txt": "a", "folder/inner.txt": "i", "keep.txt": "kept" });
+    const at = (p: string) => path.join(root, p);
+    await folderLink(ctx, at("real"), at("through"));
+    await folderLink(ctx, at("real"), at("now-a-link"));
+    const got = await take(root, [at("through/a.txt"), at("now-a-link"), at("folder"), at("gone.txt"), at("keep.txt")], 1000);
+    expect(got.taken).toEqual([
+      ...[0, 1, 2, 3].map((n) => ({ at: n, kind: "skipped" })),
+      { at: 4, kind: "file", pieces: [4], bytes: Buffer.from("kept"), footer: { file: idOf(at("keep.txt")), sha256: sha("kept") } },
+    ]);
+    expect(got).toMatchObject({ end: true, result: "done" });
+  });
+
+  for (const code of ["ENOENT", "ENOTDIR"]) {
+    for (const [call, where] of [
+      ["readdir", "a folder on its way is listed"],
+      ["lstat", "its details are read"],
+    ] as const) {
+      it(`skips a file whose path is found gone part way (${code} when ${where}), and the next comes out whole`, async () => {
+        const root = await folderWith({ "sub/b.txt": "b", "c.txt": "c" });
+        const target = call === "readdir" ? path.join(root, "sub") : path.join(root, "sub", "b.txt");
+        let failed = 0;
+        const fs = watched((name, at) => (name === call && at === target && failed++ === 0 ? errno(code) : undefined));
+        const got = await take(root, [path.join(root, "sub", "b.txt"), path.join(root, "c.txt")], 1000, fs);
+        expect(failed).toBeGreaterThan(0);
+        expect(got.taken).toEqual([
+          { at: 0, kind: "skipped" },
+          { at: 1, kind: "file", pieces: [1], bytes: Buffer.from("c"), footer: { file: idOf(path.join(root, "c.txt")), sha256: sha("c") } },
+        ]);
+        expect(got).toMatchObject({ end: true, result: "done" });
+      });
+    }
+  }
+
+  it("refuses a path outside the root with an error record, and sends nothing after it", async () => {
+    const root = await folderWith({ "a.txt": "a", "b.txt": "b" });
+    const outside = path.resolve(root, "..", "other.txt");
+    const refused = `${outside} is outside the project, which the sandbox never opens`;
+    const got = await take(root, [path.join(root, "a.txt"), outside, path.join(root, "b.txt")], 1000);
+    expect(got.taken).toMatchObject([
+      { at: 0, kind: "file", bytes: Buffer.from("a") },
+      { at: 1, kind: "error", pieces: [], footer: { error: refused } },
+    ]);
+    expect(got.taken).toHaveLength(2);
+    expect(got).toMatchObject({ end: false, result: { error: refused } });
+  });
+
+  it("gives an error record with no bytes for a file that cannot be opened for another reason", async () => {
+    const root = await folderWith({ "a.txt": "a", "b.txt": "b" });
+    const denied = errno("EACCES", "EACCES: permission denied, open 'a.txt'");
+    const fs = watched((name, at) => (name === "open" && at === path.join(root, "a.txt") ? denied : undefined));
+    const got = await take(root, [path.join(root, "a.txt"), path.join(root, "b.txt")], 1000, fs);
+    expect(got.taken).toEqual([{ at: 0, kind: "error", pieces: [], bytes: Buffer.alloc(0), footer: { error: denied.message, code: "EACCES" }, size: expect.any(Number) }]);
+    expect(got).toMatchObject({ end: false, result: { error: denied.message, code: "EACCES" } });
+  });
+
+  it("closes the pieces, then sends an error footer and nothing more, when a read fails after some bytes", async () => {
+    const big = Buffer.alloc(ownSize * 2 + 1, 9);
+    const root = await folderWith({ "big.bin": big, "after.txt": "after" });
+    const fs = watched(
+      () => undefined,
+      (h) => {
+        let reads = 0;
+        const real = h.read.bind(h) as (...a: unknown[]) => Promise<unknown>;
+        (h as unknown as { read: (...a: unknown[]) => Promise<unknown> }).read = (...a: unknown[]) => (++reads === 2 ? Promise.reject(errno("EIO")) : real(...a));
+      },
+    );
+    const got = await take(root, [path.join(root, "big.bin"), path.join(root, "after.txt")], ownSize * 10, fs);
+    expect(got.taken).toEqual([{ at: 0, kind: "error", pieces: [ownSize], bytes: big.subarray(0, ownSize), footer: { error: "EIO: made up", code: "EIO" }, size: expect.any(Number) }]);
+    expect(got).toMatchObject({ end: false, result: { error: "EIO: made up", code: "EIO" } });
+  });
+
+  it("cuts an error message longer than the limit, so its footer fits", async () => {
+    const root = await folderWith({ "a.txt": "a" });
+    const long = errno("EACCES", `EACCES: permission denied, ${"x".repeat(5000)}`);
+    const fs = watched((name) => (name === "open" ? long : undefined));
+    const got = await take(root, [path.join(root, "a.txt")], 300, fs);
+    const [record] = got.taken;
+    if (record?.kind !== "error") throw new Error(`expected an error record, got ${record?.kind}`);
+    expect(record.size).toBeLessThanOrEqual(300);
+    expect(record.footer.code).toBe("EACCES");
+    expect(record.footer.error.length).toBeGreaterThan(100);
+    expect(long.message.startsWith(record.footer.error)).toBe(true);
+  });
+
+  it("looks at many paths, giving each with its position what a look gives it alone, and a failed one its own error", async (ctx) => {
+    const root = await folderWith({ "a.txt": "a", "sub/b.txt": "b" });
+    const at = (p: string) => path.join(root, p);
+    await folderLink(ctx, at("sub"), at("linked"));
+    const outside = path.resolve(root, "..", "other.txt");
+    const paths = [at("a.txt"), at("none.txt"), at("linked/b.txt"), at("linked"), at("sub"), outside, at("sub/b.txt")];
+    const alone = (p: string) =>
+      (helper({ op: "look", root, path: p }, noIgnore, localRequire) as Promise<object>).then(
+        (seen) => seen,
+        (err: Error) => ({ kind: "error", error: err.message }),
+      );
+    const many = await helper({ op: "lookMany", root, paths } as Request, noIgnore, localRequire);
+    expect(many).toEqual(await Promise.all(paths.map(async (p, n) => ({ position: n, ...(await alone(p)) }))));
+    expect((many as object[]).map((m) => (m as { kind: string }).kind)).toEqual(["file", "absent", "link", "link", "other", "error", "file"]);
+    // A link's and something else's own `at`, the path, kept beside the position.
+    expect((many as object[])[3]).toEqual({ position: 3, kind: "link", at: at("linked") });
+    expect((many as object[])[5]).toEqual({ position: 5, kind: "error", error: `${outside} is outside the project, which the sandbox never opens` });
+  });
+});
+
+// The fast-merge plan, step 4: the helper's batched swap jobs, run by this process itself, each built from the one-file
+// ones. Start many and check many answer a list, each answer with its position, and stop at the first file skipped or
+// failed; the finish runs a file only once its "go" has come on its input, and ends when its input ends; the removal
+// of folders by path climbs from a file's own folder to the topmost one found missing, as the host's recovery does.
+describe("the helper's batched swap jobs (the fast-merge plan, step 4)", () => {
+  const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+  const idOf = (file: string) => {
+    const st = statSync(file, { bigint: true });
+    return `${st.dev}:${st.ino}`;
+  };
+  const ask = (root: string, request: Record<string, unknown>, require: NodeJS.Require = localRequire) =>
+    helper({ ...request, root } as Request, noIgnore, require) as Promise<Record<string, unknown> | Record<string, unknown>[] | null>;
+  // The new file made as the raw program makes it (boxWorkspace.ts, RAW): never over one there, the owner's read and
+  // write added, flushed; its identity.
+  const rawIn = (staged: string, body: string, mode: number) => {
+    const fd = nodeFs.openSync(staged, "wx", mode | 0o600);
+    nodeFs.writeSync(fd, body);
+    nodeFs.fsyncSync(fd);
+    const st = nodeFs.fstatSync(fd, { bigint: true });
+    nodeFs.closeSync(fd);
+    return `${st.dev}:${st.ino}`;
+  };
+  // node:fs with the promise calls named in `fail` failing as it says for a path.
+  const failing = (fail: (call: string, at: string) => Error | undefined): NodeJS.Require => {
+    const promises: Record<string, unknown> = { ...nodeFs.promises };
+    for (const name of ["open", "rename", "mkdir", "rmdir"] as const) {
+      const real = nodeFs.promises[name] as (...a: unknown[]) => Promise<unknown>;
+      promises[name] = async (...args: unknown[]) => {
+        const err = fail(name, String(args[0]));
+        if (err) throw err;
+        return real(...args);
+      };
+    }
+    const fs = { ...nodeFs, promises };
+    return Object.assign((id: string) => (id === "node:fs" ? fs : localRequire(id)), localRequire) as NodeJS.Require;
+  };
+  // The finish run here, its input held by the test: the answers it has written, line by line, a "go" for a position,
+  // and how it ended.
+  const finishing = (root: string, files: object[], require: NodeJS.Require = localRequire) => {
+    const input = new PassThrough();
+    const lines: Record<string, unknown>[] = [];
+    let held = "";
+    const out = new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        held += chunk.toString("utf8");
+        for (let nl = held.indexOf("\n"); nl >= 0; nl = held.indexOf("\n")) {
+          lines.push(JSON.parse(held.slice(0, nl)));
+          held = held.slice(nl + 1);
+        }
+        done();
+      },
+    });
+    let ended = false;
+    const result = (helper({ op: "finishMany", root, files } as Request, noIgnore, require, out, input) as Promise<unknown>).then(
+      () => "done",
+      (err: Error) => ({ error: err.message }),
+    );
+    void result.finally(() => (ended = true));
+    return { input, lines, result, go: (k: number) => input.write(`${JSON.stringify({ go: k })}\n`), ended: () => ended };
+  };
+  const until = async (ready: () => boolean, what: string) => {
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (!ready()) {
+      if (Date.now() > limit) throw new Error(`${what} did not happen`);
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+  };
+  // `value` with the root put as <root>, a new file's random part as <tmp>, and each identity as id1, id2, ... by first
+  // appearance, so what two folders holding the same files gave can be compared.
+  const plain = (value: unknown, root: string): unknown => {
+    const ids = new Map<string, string>();
+    const walk = (v: unknown): unknown => {
+      if (typeof v === "string") {
+        if (/^\d+:\d+$/.test(v)) return ids.get(v) ?? (ids.set(v, `id${ids.size + 1}`), ids.get(v));
+        return v.split(root).join("<root>").replace(/\.tachikoma-restore\.\d+\.[0-9a-f]{8}\.tmp$/, ".<tmp>");
+      }
+      if (Array.isArray(v)) return v.map(walk);
+      if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
+      return v;
+    };
+    return walk(value);
+  };
+  const unplaced = ({ position: _, ...rest }: Record<string, unknown>) => rest;
+  // A look's expectation, as the merge gives the swap one.
+  const expectOf = async (root: string, file: string) => {
+    const seen = (await ask(root, { op: "look", path: file })) as { kind: string; folder?: string; file?: string; sha256?: string };
+    return seen.kind === "file" ? { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } } : seen.folder ? { folder: seen.folder } : {};
+  };
+
+  it("gives, per file, what the one-file start, check and finish give it", async () => {
+    const tree = { "keep.txt": "old", "gone.txt": "bye" };
+    const plan = [
+      { rel: "new/a.txt", body: "added" },
+      { rel: "keep.txt", body: "kept, new" },
+      { rel: "gone.txt", body: undefined },
+    ];
+    const sent = (body: string | undefined) => body && { mode: 0o644 };
+    // One file at a time, each swap to its end before the next.
+    const one = await folderWith(tree);
+    const alone: unknown[] = [];
+    for (const f of plan) {
+      const at = path.join(one, f.rel);
+      const expect = await expectOf(one, at);
+      const start = (await ask(one, { op: "swapStart", path: at, bytes: sent(f.body), expect })) as { abs: string; folder?: string; staged?: string; mode?: number };
+      const id = f.body === undefined ? undefined : rawIn(start.staged!, f.body, start.mode!);
+      const check = id && ((await ask(one, { op: "swapCheck", path: start.abs, expect, folder: start.folder, staged: { path: start.staged, file: id, sha256: sha(f.body!) }, mode: start.mode, made: [] })) as { file: string; sha256: string; mode: number });
+      const staged = check && { path: start.staged, file: check.file, sha256: check.sha256, mode: check.mode };
+      const end = await ask(one, { op: "swapEnd", path: start.abs, expect, folder: start.folder, staged, made: [] });
+      alone.push([start, check, end]);
+    }
+    // The same files through the three list jobs.
+    const many = await folderWith(tree);
+    const files = await Promise.all(plan.map(async (f) => ({ path: path.join(many, f.rel), bytes: sent(f.body), expect: await expectOf(many, path.join(many, f.rel)) })));
+    const starts = (await ask(many, { op: "startMany", files })) as { position: number; abs: string; folder?: string; staged?: string; mode?: number }[];
+    expect(starts.map((s) => s.position)).toEqual([0, 1, 2]);
+    const withBytes = plan.flatMap((f, i) => (f.body === undefined ? [] : [i]));
+    const ids = withBytes.map((i) => rawIn(starts[i]!.staged!, plan[i]!.body!, starts[i]!.mode!));
+    const checks = (await ask(many, {
+      op: "checkMany",
+      files: withBytes.map((i, n) => ({ path: starts[i]!.abs, expect: files[i]!.expect, folder: starts[i]!.folder, staged: { path: starts[i]!.staged, file: ids[n], sha256: sha(plan[i]!.body!) }, mode: starts[i]!.mode })),
+    })) as { position: number; file: string; sha256: string; mode: number }[];
+    expect(checks.map((c) => c.position)).toEqual([0, 1]);
+    const checkOf = (i: number) => checks[withBytes.indexOf(i)];
+    const ends = plan.map((_, i) => {
+      const c = checkOf(i);
+      return { path: starts[i]!.abs, expect: files[i]!.expect, folder: starts[i]!.folder, staged: c && { path: starts[i]!.staged, file: c.file, sha256: c.sha256, mode: c.mode } };
+    });
+    const fin = finishing(many, ends);
+    for (const k of [0, 1, 2]) {
+      fin.go(k);
+      await until(() => fin.lines.length === k + 1, `the answer for ${k}`);
+    }
+    fin.input.end();
+    expect(await fin.result).toBe("done");
+    expect(fin.lines.map((l) => l.position)).toEqual([0, 1, 2]);
+    const batched = plan.map((_, i) => [unplaced(starts[i]!), checkOf(i) && unplaced(checkOf(i)!), unplaced(fin.lines[i]!)]);
+    expect(plain(batched, many)).toEqual(plain(alone, one));
+    expect([await readFile(path.join(many, "new/a.txt"), "utf8"), await readFile(path.join(many, "keep.txt"), "utf8"), existsSync(path.join(many, "gone.txt"))]).toEqual([
+      "added",
+      "kept, new",
+      false,
+    ]);
+  });
+
+  it("gives a failure at one file as that file's answer, and stops there, in each list job", async () => {
+    const root = await folderWith({ "a.txt": "a", "b.txt": "b", "c.txt": "c" });
+    const at = (p: string) => path.join(root, p);
+    const outside = path.resolve(root, "..", "other.txt");
+    const files = [{ path: at("a.txt"), bytes: { mode: 0o644 }, expect: await expectOf(root, at("a.txt")) }, { path: outside, bytes: { mode: 0o644 }, expect: {} }, { path: at("c.txt"), expect: await expectOf(root, at("c.txt")) }];
+    const starts = (await ask(root, { op: "startMany", files })) as Record<string, unknown>[];
+    expect(starts).toMatchObject([
+      { position: 0, kind: "started" },
+      { position: 1, kind: "error", error: `${outside} is outside the project, which the sandbox never opens` },
+    ]);
+    expect(starts).toHaveLength(2);
+    // A check whose new file cannot be opened.
+    const made = [at("a.txt.tachikoma-restore.1.0000000a.tmp"), at("b.txt.tachikoma-restore.1.0000000b.tmp")];
+    const ids = made.map((m) => rawIn(m, "new", 0o644));
+    const denied = errno("EACCES", "EACCES: permission denied, open");
+    const checks = (await ask(
+      root,
+      {
+        op: "checkMany",
+        files: ["a.txt", "b.txt"].map((p, n) => ({ path: at(p), expect: {}, staged: { path: made[n], file: ids[n], sha256: sha("new") }, mode: 0o644 })),
+      },
+      failing((call, p) => (call === "open" && p === made[1] ? denied : undefined)),
+    )) as Record<string, unknown>[];
+    expect(checks).toEqual([
+      { position: 0, kind: "read", file: ids[0], sha256: sha("new"), mode: expect.any(Number) },
+      { position: 1, kind: "error", error: denied.message, code: "EACCES" },
+    ]);
+    // A finish whose rename fails: that file's error, and nothing after it. The failed check removed its new file, so
+    // the second file is given another.
+    const fresh = [made[0]!, at("b.txt.tachikoma-restore.1.0000000c.tmp")];
+    const freshIds = [ids[0]!, rawIn(fresh[1]!, "new", 0o644)];
+    const exp = await Promise.all(["a.txt", "b.txt"].map((p) => expectOf(root, at(p))));
+    const fin = finishing(
+      root,
+      ["a.txt", "b.txt"].map((p, n) => ({ path: at(p), expect: exp[n], folder: exp[n]!.folder, staged: { path: fresh[n], file: freshIds[n], sha256: sha("new"), mode: statSync(fresh[n]!).mode & 0o777 } })),
+      failing((call, p) => (call === "rename" && p === fresh[0] ? denied : undefined)),
+    );
+    fin.go(0);
+    expect(await fin.result).toBe("done");
+    expect(fin.lines).toEqual([{ position: 0, kind: "error", error: denied.message, code: "EACCES" }]);
+    expect([await readFile(at("a.txt"), "utf8"), await readFile(at("b.txt"), "utf8")]).toEqual(["a", "b"]);
+  });
+
+  it("answers, when start many stops at its third file, the first two with their names and folders, the third's own folders gone", async () => {
+    const root = await folderWith({ "keep.txt": "k" });
+    const at = (p: string) => path.join(root, p);
+    // The third expects a file at a path whose folders are missing: its walk makes them, then it skips.
+    const files = [
+      { path: at("a/x.txt"), bytes: { mode: 0o644 }, expect: {} },
+      { path: at("b/c/y.txt"), bytes: { mode: 0o644 }, expect: {} },
+      { path: at("d/e/z.txt"), bytes: { mode: 0o644 }, expect: { file: { id: "1:1", sha256: sha("z") } } },
+    ];
+    const starts = (await ask(root, { op: "startMany", files })) as { position: number; kind: string; staged?: string; made?: { folder: string }[] }[];
+    expect(starts.map((s) => [s.position, s.kind])).toEqual([
+      [0, "started"],
+      [1, "started"],
+      [2, "skipped"],
+    ]);
+    expect(starts.slice(0, 2).map((s) => [path.dirname(s.staged!), s.made!.map((m) => m.folder)])).toEqual([
+      [at("a"), [at("a")]],
+      [at("b/c"), [at("b"), at("b/c")]],
+    ]);
+    expect([existsSync(at("a")), existsSync(at("b/c")), existsSync(at("d"))]).toEqual([true, true, false]);
+  });
+
+  it("refuses a new file's name at which something already is, and picks another", async () => {
+    const root = await folderWith({ "a.txt": "a" });
+    const taken = path.join(root, `a.txt.tachikoma-restore.${process.pid}.aaaaaaaa.tmp`);
+    await writeFile(taken, "someone else's");
+    const names = [Buffer.alloc(4, 0xaa), Buffer.alloc(4, 0xbb)];
+    const crypto = localRequire("node:crypto") as typeof import("node:crypto");
+    const random = { ...crypto, randomBytes: () => names.shift()! };
+    const require = Object.assign((id: string) => (id === "node:crypto" ? random : localRequire(id)), localRequire) as NodeJS.Require;
+    const starts = (await ask(root, { op: "startMany", files: [{ path: path.join(root, "a.txt"), bytes: { mode: 0o644 }, expect: await expectOf(root, path.join(root, "a.txt")) }] }, require)) as {
+      staged: string;
+    }[];
+    expect(starts[0]!.staged).toBe(path.join(root, `a.txt.tachikoma-restore.${process.pid}.bbbbbbbb.tmp`));
+    expect(await readFile(taken, "utf8")).toBe("someone else's");
+  });
+
+  it("skips, in a take given expectations, a file whose parent folder was replaced and one whose file was replaced", async () => {
+    const root = await folderWith({ "sub/a.txt": "a", "two/b.txt": "b", "c.txt": "c", "d.txt": "d" });
+    const at = (p: string) => path.join(root, p);
+    const expected = (p: string) => ({ folder: idOf(path.dirname(at(p))), file: idOf(at(p)) });
+    const expect4 = [expected("sub/a.txt"), expected("two/b.txt"), expected("c.txt"), null];
+    // The file moved into a new folder given the old one's name: its identity and bytes kept.
+    await rename(at("sub"), at("old"));
+    await mkdir(at("sub"));
+    await rename(at("old/a.txt"), at("sub/a.txt"));
+    // Another file put in its place.
+    await writeFile(at("two/b2.txt"), "b");
+    await rename(at("two/b2.txt"), at("two/b.txt"));
+    const parts: Buffer[] = [];
+    const out = new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        parts.push(chunk);
+        done();
+      },
+    });
+    const paths = ["sub/a.txt", "two/b.txt", "c.txt", "d.txt"].map(at);
+    await helper({ op: "takeMany", root, paths, limit: 1000, expect: expect4 } as Request, noIgnore, localRequire, out);
+    const got = records(Buffer.concat(parts));
+    expect(got.taken.map((t) => [t.at, t.kind])).toEqual([
+      [0, "skipped"],
+      [1, "skipped"],
+      [2, "file"],
+      [3, "file"],
+    ]);
+    expect(got.end).toBe(true);
+  });
+
+  it("runs no file of the finish without its go, and stops when its input ends with files left", async () => {
+    const root = await folderWith({ "a.txt": "a", "b.txt": "b" });
+    const at = (p: string) => path.join(root, p);
+    const exp = await Promise.all(["a.txt", "b.txt"].map((p) => expectOf(root, at(p))));
+    const files = (await ask(root, { op: "startMany", files: ["a.txt", "b.txt"].map((p, n) => ({ path: at(p), bytes: { mode: 0o644 }, expect: exp[n] })) })) as {
+      abs: string;
+      folder: string;
+      staged: string;
+      mode: number;
+    }[];
+    const ids = files.map((s, n) => rawIn(s.staged, `new ${n}`, s.mode));
+    const checks = (await ask(root, {
+      op: "checkMany",
+      files: files.map((s, n) => ({ path: s.abs, expect: exp[n], folder: s.folder, staged: { path: s.staged, file: ids[n], sha256: sha(`new ${n}`) }, mode: s.mode })),
+    })) as { file: string; sha256: string; mode: number }[];
+    const fin = finishing(
+      root,
+      files.map((s, n) => ({ path: s.abs, expect: exp[n], folder: s.folder, staged: { path: s.staged, file: checks[n]!.file, sha256: checks[n]!.sha256, mode: checks[n]!.mode } })),
+    );
+    // The input held open with no go: nothing is answered and nothing moved, for the suite's whole waiting limit.
+    const end = Date.now() + RETRY_LIMIT_MS;
+    while (Date.now() < end) {
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+      expect([fin.lines, fin.ended(), await readFile(at("a.txt"), "utf8")]).toEqual([[], false, "a"]);
+    }
+    fin.go(0);
+    await until(() => fin.lines.length === 1, "the first answer");
+    expect([fin.lines, await readFile(at("a.txt"), "utf8"), await readFile(at("b.txt"), "utf8")]).toEqual([[{ position: 0, kind: "done" }], "new 0", "b"]);
+    fin.input.end();
+    expect(await fin.result).toBe("done");
+    expect([fin.lines.length, await readFile(at("b.txt"), "utf8"), existsSync(files[1]!.staged)]).toEqual([1, "b", true]);
+  });
+
+  it("removes folders by path: an empty chain, not a folder holding a file, not one above the missing one, none through a link, passing over one never made", async (ctx) => {
+    const root = await folderWith({ "full/f/other.txt": "o" });
+    const at = (p: string) => path.join(root, p);
+    for (const folder of ["keep/n1/n2", "deep/a"]) await mkdir(at(folder), { recursive: true });
+    const away = tempDir("tachi-helper-away-");
+    await mkdir(path.join(away, "x"));
+    await folderLink(ctx, away, at("via"));
+    const files = [
+      { path: at("keep/n1/n2/a.txt"), missing: at("keep/n1") },
+      { path: at("full/f/b.txt"), missing: at("full") },
+      { path: at("never/made/c.txt"), missing: at("never") },
+      { path: at("via/x/d.txt"), missing: at("via") },
+      { path: at("deep/a/b/e.txt"), missing: at("deep/a") },
+    ];
+    expect(await ask(root, { op: "unmakeMany", files })).toBeNull();
+    expect([existsSync(at("keep")), existsSync(at("keep/n1"))]).toEqual([true, false]);
+    expect([existsSync(at("full/f/other.txt"))]).toEqual([true]);
+    expect([existsSync(path.join(away, "x")), existsSync(at("via"))]).toEqual([true, true]);
+    expect([existsSync(at("deep")), existsSync(at("deep/a"))]).toEqual([true, false]);
   });
 });

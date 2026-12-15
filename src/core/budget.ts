@@ -118,6 +118,9 @@ export class Budget {
   #works = 0; // background commands, hooks' commands and requests' attempts
   #subagents = new Set<string>(); // subagents with a place, by id
   #questions = new Map<string | undefined, number>(); // questions open for the user, by subagent id (the lead's: undefined)
+  #ownWaits = new Map<string, number>(); // a subagent's own waits for its own subagents, by its id (release 12b)
+  #lockHolders = new Map<string, string>(); // the subagent holding each folder's merge lock, by folder (answer 78)
+  #lockWaits = new Map<string, string>(); // the folder whose merge lock each subagent waits for, by its id
   #worked = 0;
   #since: number | undefined; // when the working-time clock last started, while it runs
   #stopping = false; // a hard stop's stoppers and abort are running
@@ -159,7 +162,8 @@ export class Budget {
     return this.#begin(() => this.#turns++, () => this.#turns--);
   }
 
-  // A subagent, by its id, from when it has a place until it ends; it does not count while it has a question open.
+  // A subagent, by its id, from when it has a place until it ends; it does not count while it has a question open, or
+  // while it only waits for subagents of its own (`waiting` with its id).
   subagent(id: string): () => void {
     return this.#begin(() => this.#subagents.add(id), () => this.#subagents.delete(id));
   }
@@ -174,9 +178,30 @@ export class Budget {
     return this.#begin(() => add(1), () => add(-1));
   }
 
-  // Something of the lead's that does nothing but wait for a subagent: a `delegate` call's wait, or a fork skill's.
-  waiting(): () => void {
-    return this.#begin(() => this.#waits++, () => this.#waits--);
+  // Something of the lead's that does nothing but wait for a subagent: a `delegate` call's wait, or a fork skill's. With
+  // an id, that subagent's own form (release 12b plan, step 25; the design, section 6): a writer that does nothing but
+  // wait for subagents of its own. It does not count meanwhile, and they count as any subagent does, so its wait counts
+  // unless each of them has a question open or still waits for a place.
+  waiting(subagent?: string): () => void {
+    if (subagent === undefined) return this.#begin(() => this.#waits++, () => this.#waits--);
+    const add = (n: number) => {
+      const left = (this.#ownWaits.get(subagent) ?? 0) + n;
+      if (left > 0) this.#ownWaits.set(subagent, left);
+      else this.#ownWaits.delete(subagent);
+    };
+    return this.#begin(() => add(1), () => add(-1));
+  }
+
+  // A folder's merge lock, held by the subagent given (release 12b plan, step 25; answer 78), and a subagent waiting for
+  // one. The waiter does not count while the holder has a question open, a guard, as nothing asks with a merge lock held.
+  holdsLock(folder: string, subagent: string): () => void {
+    return this.#begin(() => this.#lockHolders.set(folder, subagent), () => {
+      if (this.#lockHolders.get(folder) === subagent) this.#lockHolders.delete(folder);
+    });
+  }
+
+  waitsForLock(subagent: string, folder: string): () => void {
+    return this.#begin(() => this.#lockWaits.set(subagent, folder), () => this.#lockWaits.delete(subagent));
   }
 
   // Whether the time clock runs now: wall-clock time always does, working time while something works (A14). The
@@ -340,8 +365,15 @@ export class Budget {
   // Whether the working-time clock runs now (A14); overlaps count once.
   #working(): boolean {
     if (this.#works > 0) return true;
-    for (const id of this.#subagents) if (!this.#questions.has(id)) return true;
+    for (const id of this.#subagents) if (!this.#questions.has(id) && !this.#ownWaits.has(id) && !this.#heldUp(id)) return true;
     return this.#turns > 0 && this.#waits === 0 && !this.#questions.has(undefined);
+  }
+
+  // Whether a subagent waits for a merge lock whose holder has a question open (answer 78).
+  #heldUp(id: string): boolean {
+    const folder = this.#lockWaits.get(id);
+    const holder = folder === undefined ? undefined : this.#lockHolders.get(folder);
+    return holder !== undefined && this.#questions.has(holder);
   }
 
   // Whether anything is running at all, working or not (a turn with a question open is still running).

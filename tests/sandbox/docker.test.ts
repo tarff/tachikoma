@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { type DockerRun, dockerState, HostFileError, launch, lineSplitter } from "../../src/sandbox/docker.js";
-import { tempDir } from "../helpers.js";
+import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // A stand-in for Docker (release 7 plan, choice 69): it records each call's arguments and gives a set answer. No file is
 // written or run, and PATH is not changed.
@@ -72,6 +72,227 @@ describe("launch, the runner's raw-byte route", () => {
     const noInput = launch(process.execPath, echo, { from: path.join(dir, "none.bin"), to: path.join(dir, "out.bin") });
     await expect(noInput).rejects.toBeInstanceOf(HostFileError);
     expect(existsSync(path.join(dir, "out.bin"))).toBe(false);
+  });
+});
+
+// Release 12b plan, step 25b: the route the batched take reads its stream by, the program's output handed piece by piece
+// to a reader the caller gives, the program held back while the reader is behind.
+describe("launch, the reader's route", () => {
+  const TOTAL = 4 * 1024 * 1024;
+  const SIZE = 64 * 1024;
+  // A program with far more to write than the pipes between it and this process hold. It says its process id, then,
+  // after each piece has got out, the bytes it has got out so far, on stderr; it writes the next piece only then.
+  const WRITER =
+    `const total=${TOTAL},size=${SIZE};let out=0;process.stderr.write("pid "+process.pid+"\\n");` +
+    'const next=()=>{if(out>=total)return;const b=Buffer.alloc(size,(out/size)%256);process.stdout.write(b,()=>{out+=size;process.stderr.write("out "+out+"\\n");next()})};next()';
+  // A program that says its process id, writes one piece, and then stays until it is ended.
+  const ENDLESS = 'process.stderr.write("pid "+process.pid+"\\n");process.stdout.write(Buffer.alloc(65536,1));setInterval(()=>{},1000)';
+  const whole = Buffer.concat(Array.from({ length: TOTAL / SIZE }, (_, i) => Buffer.alloc(SIZE, i % 256)));
+  // The output compared by its digest: vitest's toEqual walks 4 MB one byte at a time, about 6 s on the user's PC and
+  // 13.5 s on CI's Windows machine (run 49657152686), where it took the second test past its limit.
+  const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+  // What the program says on stderr, as it says it. A program still there when the test ends is ended then.
+  function told() {
+    const said = { pid: 0, out: 0 };
+    onTestFinished(() => {
+      if (said.pid && alive(said.pid)) process.kill(said.pid);
+    });
+    let held = "";
+    const data = (d: string) => {
+      const lines = (held + d).split("\n");
+      held = lines.pop()!;
+      for (const line of lines) {
+        if (line.startsWith("pid ")) said.pid = Number(line.slice(4));
+        else if (line.startsWith("out ")) said.out = Number(line.slice(4));
+      }
+    };
+    return { said, data };
+  }
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const pause = () => new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+  // Waits, within the suite's own retry figures (tests/helpers.ts), until `ready` holds.
+  async function until(ready: () => boolean, what: string) {
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (!ready()) {
+      if (Date.now() > limit) throw new Error(`${what} did not happen`);
+      await pause();
+    }
+  }
+
+  it("hands the reader the output's exact bytes, all of it, with no release needed when the reader keeps up", async () => {
+    const { said, data } = told();
+    const got: Buffer[] = [];
+    const ran = await launch(process.execPath, ["-e", WRITER], { data, read: async (p) => (got.push(Buffer.from(p)), "more") });
+    expect(ran).toEqual({ code: 0, out: "", err: expect.any(String) });
+    expect(said.out).toBe(TOTAL);
+    expect(digest(Buffer.concat(got))).toBe(digest(whole));
+  });
+
+  it("holds the program back while the reader is behind, and lets it go on once the reader catches up", async () => {
+    const { said, data } = told();
+    const got: Buffer[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const read = async (p: Buffer) => {
+      got.push(Buffer.from(p));
+      if (got.length === 1) await held;
+      return "more" as const;
+    };
+    const running = launch(process.execPath, ["-e", WRITER], { data, read });
+    await until(() => got.length === 1 && said.out > 0, "the first piece");
+    // The count stops rising...
+    let last = -1;
+    await until(() => {
+      const same = said.out === last;
+      last = said.out;
+      return same;
+    }, "a stall");
+    // ...and stays where it is for the suite's whole waiting limit, short of the whole output, the program still alive.
+    const stalled = said.out;
+    const end = Date.now() + RETRY_LIMIT_MS;
+    while (Date.now() < end) {
+      await pause();
+      expect(said.out).toBe(stalled);
+    }
+    expect(stalled).toBeLessThan(TOTAL);
+    expect(alive(said.pid)).toBe(true);
+    release();
+    expect(await running).toEqual({ code: 0, out: "", err: expect.any(String) });
+    expect(said.out).toBe(TOTAL);
+    expect(digest(Buffer.concat(got))).toBe(digest(whole));
+  });
+
+  it("ends the program when the reader's own file fails, and rejects with the host-file kind of error", async () => {
+    const { said, data } = told();
+    const enospc = Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+    const failing = launch(process.execPath, ["-e", ENDLESS], { data, read: async () => Promise.reject(enospc) });
+    await expect(failing).rejects.toBeInstanceOf(HostFileError);
+    await expect(failing).rejects.toMatchObject({ error: { code: "ENOSPC" } });
+    expect(said.pid).toBeGreaterThan(0);
+    await until(() => !alive(said.pid), "the program's end");
+  });
+
+  it("ends the program when the reader asks it to stop, and rejects with an error that is not a host file's", async () => {
+    const { said, data } = told();
+    const stopped = launch(process.execPath, ["-e", ENDLESS], { data, read: async () => "stop" });
+    const err = await stopped.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(HostFileError);
+    expect(said.pid).toBeGreaterThan(0);
+    await until(() => !alive(said.pid), "the program's end");
+  });
+});
+
+// The fast-merge plan, step 4: the route the batched swap's finish talks to its program by, the caller giving the
+// program's input piece by piece over time while its output is handed to a reader, each side held back while the other
+// is behind.
+describe("launch, the caller's pieces route", () => {
+  const TOTAL = 4 * 1024 * 1024;
+  const SIZE = 64 * 1024;
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const pause = () => new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+  async function until(ready: () => boolean, what: string) {
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (!ready()) {
+      if (Date.now() > limit) throw new Error(`${what} did not happen`);
+      await pause();
+    }
+  }
+
+  it("hands the program the caller's pieces and the reader its output, both byte for byte", async () => {
+    const probe = createReadStream(import.meta.filename);
+    const chunk = probe.readableHighWaterMark;
+    probe.destroy();
+    const bytes = Buffer.from(Array.from({ length: chunk * 2 + 1 }, (_, i) => i % 256));
+    // Pieces of uneven sizes, each given only after a turn of the event loop.
+    async function* pieces() {
+      for (let o = 0, n = 1; o < bytes.length; o += n, n = n * 3 + 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+        yield bytes.subarray(o, o + n);
+      }
+    }
+    const got: Buffer[] = [];
+    const ran = await launch(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], { feed: pieces(), read: async (p) => (got.push(Buffer.from(p)), "more") });
+    expect(ran).toEqual({ code: 0, out: "", err: "" });
+    expect(Buffer.concat(got)).toEqual(bytes);
+  });
+
+  it("holds the caller back while the program does not read, and takes the rest once it does", async () => {
+    const flag = path.join(tempDir("tachi-feed-"), "read now");
+    // A program that says its process id, reads nothing until the test's file is there, then counts what comes.
+    const program =
+      `process.stderr.write("pid "+process.pid+"\\n");const f=${JSON.stringify(flag)};let n=0;` +
+      `const t=setInterval(()=>{if(!require("node:fs").existsSync(f))return;clearInterval(t);` +
+      `process.stdin.on("data",(d)=>{n+=d.length}).on("end",()=>process.stderr.write("got "+n+"\\n"))},${RETRY_PAUSE_MS})`;
+    let pid = 0;
+    onTestFinished(() => {
+      if (pid && alive(pid)) process.kill(pid);
+    });
+    let pulled = 0;
+    async function* pieces() {
+      while (pulled < TOTAL / SIZE) {
+        pulled++;
+        yield Buffer.alloc(SIZE, pulled % 256);
+      }
+    }
+    const data = (d: string) => {
+      const m = /pid (\d+)/.exec(d);
+      if (m) pid = Number(m[1]);
+    };
+    const running = launch(process.execPath, ["-e", program], { feed: pieces(), data, read: async () => "more" });
+    await until(() => pid > 0 && pulled > 0, "the first piece");
+    // The count stops rising...
+    let last = -1;
+    await until(() => {
+      const same = pulled === last;
+      last = pulled;
+      return same;
+    }, "a stall");
+    // ...and stays where it is for the suite's whole waiting limit, short of the whole input, the program still alive.
+    const stalled = pulled;
+    const end = Date.now() + RETRY_LIMIT_MS;
+    while (Date.now() < end) {
+      await pause();
+      expect(pulled).toBe(stalled);
+    }
+    expect(stalled).toBeLessThan(TOTAL / SIZE);
+    expect(alive(pid)).toBe(true);
+    await writeFile(flag, "");
+    const ran = await running;
+    expect(ran).toMatchObject({ code: 0, out: "" });
+    expect(ran.err).toContain(`got ${TOTAL}\n`);
+    expect(pulled).toBe(TOTAL / SIZE);
+  });
+
+  it("stops the caller's pieces when the program ends early, and gives the program's own exit code and error output", async () => {
+    let stopped = false;
+    async function* pieces() {
+      try {
+        for (;;) {
+          yield Buffer.alloc(1024, 7);
+          await pause();
+        }
+      } finally {
+        stopped = true;
+      }
+    }
+    const ran = await launch(process.execPath, ["-e", 'process.stderr.write("done early");process.exit(3)'], { feed: pieces(), read: async () => "more" });
+    expect(ran).toEqual({ code: 3, out: "", err: "done early" });
+    await until(() => stopped, "the caller's stop");
   });
 });
 

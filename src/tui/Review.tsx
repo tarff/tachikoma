@@ -7,8 +7,9 @@ import type { Protection } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
 import { protectedPart } from "../safety/protected.js";
 import { type ApplyOptions, applyChange, CANNOT_MERGE, type Outcome, type ToReview, toReview } from "../sandbox/apply.js";
-import type { Change } from "../sandbox/changes.js";
+import { type Change, changes } from "../sandbox/changes.js";
 import { fileDiff } from "../sandbox/diff.js";
+import { inMergeLock } from "../sandbox/mergeLock.js";
 import { fileCount, type Manifest, removeCopy } from "../sandbox/snapshot.js";
 import { type Bindings, type Context, strokeOf } from "./bindings.js";
 import { type Line, screen } from "./describe.js";
@@ -22,7 +23,9 @@ import { FOLLOWING, scrollBy, scrollTo, wrap } from "./view.js";
 // each kept or skipped, its diff in the detail view, then apply (Task 19), later, or discard. It reads its own keys, so
 // the session's end (Task 21's leave()) and `tachi review` can each draw it, the first with the App's own keys turned
 // off. Every path, diff row and error is the box's text, or holds it, so all of it is drawn through describe.ts's
-// screen(), which escapes control characters.
+// screen(), which escapes control characters. `readOnly` (release 12b plan, step 20): a writer's copy shown from its merge
+// question by the changes key, the list and each diff only, nothing applied, skipped, kept or discarded, and left with
+// the detail view's back keys or Ctrl-C, ending as later with nothing to say.
 
 // A copy waiting for review: its session, its folder (`copies/<session>/` in the data folder, with base/, work/,
 // manifest.json, and applied.jsonl once an apply has begun) and its manifest.
@@ -67,8 +70,9 @@ const shown = (text: string) => screen({ text, oneLine: true }).text;
 type Item = { note: string } | { change: Change; keep: boolean | null; marked: boolean; done?: Done; asking?: boolean };
 const isChange = (i: Item): i is Extract<Item, { change: Change }> => "change" in i;
 // What a change's row says after its path: its choice before the apply, or what came of it.
-function cell(r: Extract<Item, { change: Change }>): string {
+function cell(r: Extract<Item, { change: Change }>, readOnly = false): string {
   const d = r.done;
+  if (readOnly) return r.marked ? PROTECTED : "";
   if (r.asking) return "conflict";
   if (!d) return `${r.keep === null ? "shown only" : r.keep ? "keep" : "skip"}${r.marked ? ` ${PROTECTED}` : ""}`;
   if (d.result === "conflict") return d.mergedTo ? `merged with conflicts in ${d.mergedTo}` : `conflict: ${d.why}`;
@@ -106,6 +110,13 @@ export async function diffOf(c: Change, folder: string, most: number = constants
   return [...(flipped ? [{ text: executable(c.execBefore!, c.execAfter!) }] : []), ...(lines.length ? lines : flipped ? [] : [{ text: NO_LINES }])];
 }
 
+// What a read-only showing lists (step 20): the copy's changes less what git ignores, which are counted, and what work/
+// left out, as toReview gives them, with no earlier apply to take away: a writer's copy is never applied from here.
+async function shownOnly(manifest: Manifest, folder: string): Promise<ToReview> {
+  const found = await changes(manifest, path.join(folder, "work"));
+  return { changes: found.changes.filter((c) => !c.ignored), ignored: found.changes.filter((c) => c.ignored).length, leftOut: found.leftOut };
+}
+
 export function Review({
   copy,
   bindings,
@@ -115,6 +126,7 @@ export function Review({
   remove = removeCopy,
   protection,
   read,
+  readOnly = false,
 }: {
   copy: ReviewCopy;
   bindings: Bindings; // the table of keys, for the Review context's keys and the names the lines give them
@@ -127,6 +139,7 @@ export function Review({
   // view of them (boxProtection), whose /work paths match no host path. Required, so none is left out unseen.
   protection: Protection;
   read?: ToReview; // the changes leave() has read already, so they are not read twice (copies.ts, dropIfNothing)
+  readOnly?: boolean; // a writer's copy, shown from its merge question (step 20)
 }) {
   const { palette } = useContext(ThemeContext);
   const { session, folder, manifest } = copy;
@@ -158,7 +171,7 @@ export function Review({
   useEffect(() => {
     void (async () => {
       try {
-        const found = read ?? (await toReview(manifest, folder, session));
+        const found = read ?? (readOnly ? await shownOnly(manifest, folder) : await toReview(manifest, folder, session));
         if (s.stage !== "reading") return;
         const { ignored } = found;
         // The box's own repository at the top, which Tachikoma made at launch (choice 24), is not listed: it would be in
@@ -227,8 +240,29 @@ export function Review({
   };
 
   // One change applied, its failure caught, so one file's error never stops the rest (main design: not all-or-nothing).
+  // Each inside the merge lock of the project's folder, in the data folder the copy is in (`copies/<session>/` there), so
+  // no merge writes there meanwhile, and let go after it, so a conflict's question is never asked holding it (release 12b
+  // plan, step 14; A6). The callers hold the copy's own lock first, never the other way round (A24). While another process
+  // holds it, the busy row says W78.
+  const data = path.dirname(path.dirname(folder));
   const applyOne = (c: Change, merge: boolean): Promise<Done> =>
-    applyChange(c, ctx, merge, options).catch((err): Done => ({ path: c.path, result: "failed", why: errorText(err) }));
+    inMergeLock(
+      manifest.root,
+      async () => {
+        if (s.doing !== APPLYING) {
+          s.doing = APPLYING;
+          again();
+        }
+        return applyChange(c, ctx, merge, options);
+      },
+      {
+        data,
+        say: (line) => {
+          s.doing = line;
+          again();
+        },
+      },
+    ).catch((err): Done => ({ path: c.path, result: "failed", why: errorText(err) }));
   // The kept changes, deletes first: on Windows and macOS a case-only rename in the box (Readme.md to README.md) lists as
   // an add and a delete, and added first, the add is a false conflict and the delete then removes the user's only copy
   // (Task 19's review, measured). A conflict asks whether to merge; a binary one or a delete cannot be merged, and is not
@@ -327,7 +361,15 @@ export function Review({
       return again();
     }
     if (s.diff) diffKey(a);
-    else if (s.discard) {
+    else if (readOnly) {
+      if (a === "transcript:exit" || a === "app:interrupt") return end({ how: "later", outcomes: [], removed: false, lines: [] });
+      const r = s.items[s.at];
+      if (s.stage !== "list") return;
+      if (a === "review:previous") s.at = Math.max(0, s.at - 1);
+      else if (a === "review:next") s.at = Math.max(0, Math.min(s.items.length - 1, s.at + 1));
+      else if (a === "review:diff" && r && isChange(r)) void showDiff(r);
+      else return;
+    } else if (s.discard) {
       if (a === "confirm:yes") return void discard();
       if (a === "confirm:no" || a === "app:interrupt") s.discard = false;
     } else if (s.stage === "busy") {
@@ -347,7 +389,9 @@ export function Review({
     }
     again();
   };
-  const contexts = (): Context[] => (s.diff ? ["Transcript", "Scroll", "Global"] : s.discard ? ["Confirmation", "Global"] : ["Review", "Global"]);
+  // Read-only, the list reads the detail view's keys after its own, for q and Esc to leave it as they leave a diff.
+  const contexts = (): Context[] =>
+    s.diff ? ["Transcript", "Scroll", "Global"] : s.discard ? ["Confirmation", "Global"] : readOnly ? ["Review", "Transcript", "Global"] : ["Review", "Global"];
   // A paste is dropped. Ink turns bracketed paste on only while a paste hook is in use, and gives a paste to useInput as
   // keys when none is: `tachi review` draws this screen alone (cli.tsx), where a pasted "cat" would press a, apply.
   usePaste(() => {});
@@ -373,6 +417,7 @@ export function Review({
   const said = (ps: [string | undefined, string][]) => ps.flatMap(([key, words]) => (key === undefined ? [] : [`${key} ${words}`]));
   const parts = (...ps: [string | undefined, string][]) => said(ps).join(" · ");
   const laterKeys = parts([k("review:later", "Review", "l"), "later"], [k("review:discard", "Review", "d"), "discard"]);
+  const backKeys = named(bindings, "transcript:exit", "Transcript", ["q", "escape"]).join(" ") || undefined;
 
   if (s.diff) {
     if (s.diff.rows.width !== columns - 1) s.diff.rows.setWidth(columns - 1);
@@ -381,7 +426,7 @@ export function Review({
       [both(t("lineDown", "j"), t("lineUp", "k")), "line"],
       [both(t("top", "g"), t("bottom", "shift+g")), "top, bottom"],
       [both(k("scroll:pageUp", "Scroll", "pageup"), k("scroll:pageDown", "Scroll", "pagedown")), "page"],
-      [named(bindings, "transcript:exit", "Transcript", ["q", "escape"]).join(" ") || undefined, "back"],
+      [backKeys, "back"],
     );
     return (
       <>
@@ -403,7 +448,9 @@ export function Review({
           ? s.end.lines[0]!
           : s.stage !== "list"
             ? top(listed, "") // the keys act only at the list
-            : top(
+            : readOnly
+              ? top(listed, parts([k("review:diff", "Review", "enter"), "diff"], [backKeys, "back"]))
+              : top(
               listed,
               parts(
                 [k("review:toggle", "Review", "space"), "keep/skip"],
@@ -424,7 +471,9 @@ export function Review({
       : asking
         ? conflictAsked(asking.change.path, said([[k("review:merge", "Review", "m"), "to merge"], [k("review:skip", "Review", "s"), "to skip"]]).join(", "))
         : s.stage === "unread" || s.stage === "reading"
-          ? laterKeys
+          ? readOnly
+            ? parts([backKeys, "back"])
+            : laterKeys
           : (s.doing ?? null);
   // The head and foot lines, wrapped to the screen's width as the conversation wraps (view.ts), and the list in the
   // rows between, its window moved only as far as keeps the chosen row in it.
@@ -458,7 +507,7 @@ export function Review({
               </Text>
             </Box>
             <Box flexShrink={0} maxWidth={Math.max(1, columns - WIDEST - 3)}>
-              <Text inverse={chosen} wrap="truncate-end">{`  ${shown(cell(item))}`}</Text>
+              <Text inverse={chosen} wrap="truncate-end">{`  ${shown(cell(item, readOnly))}`}</Text>
             </Box>
           </Box>
         ) : (

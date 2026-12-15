@@ -60,8 +60,9 @@ function world() {
     GIT_CONFIG_GLOBAL: global,
   };
   // The data folder is the test's (choice 13 looks for it), so the user's is never looked at.
-  vi.stubEnv("TACHI_DATA_DIR", path.join(dir, "data"));
-  return { dir, root, env };
+  const data = path.join(dir, "data");
+  vi.stubEnv("TACHI_DATA_DIR", data);
+  return { dir, root, env, data };
 }
 
 // Live link's launch as cli.tsx runs it (clilib.ts), on real Docker with the sandbox's own image (choice 73: never
@@ -90,7 +91,7 @@ async function launch(ctx: TestContext, w: ReturnType<typeof world>): Promise<St
   const ready = await sandboxReady(w.root, io);
   if ("exit" in ready) throw new Error(said.join("\n"));
   const session = `test-${randomUUID()}`;
-  const opts = { network: "off", limits: undefined, session, labels: TEST_LABEL } as const;
+  const opts = { network: "off", limits: undefined, session, labels: TEST_LABEL, data: w.data } as const;
   const started = await cleanUp(session).launch(
     (run) => sandboxStart(w.root, ready, opts, { ...io, run }),
     async (started) => void ("box" in started && (await started.box.stop())),

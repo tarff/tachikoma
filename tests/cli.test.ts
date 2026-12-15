@@ -40,13 +40,15 @@ import { NO_UV } from "../src/memory/memory.js";
 import { memoryPaths, roomName } from "../src/memory/paths.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
 import { NOT_BUILT, NOT_INSTALLED, NOT_RUNNING } from "../src/sandbox/image.js";
+import { inMergeLock } from "../src/sandbox/mergeLock.js";
+import { keptCopies } from "../src/sandbox/writerCopy.js";
 import { answerFor } from "../src/search/asked.js";
 import { envPython, type Ready } from "../src/search/install.js";
 import { ENCODER, indexFolder, lockFolder, searchPaths } from "../src/search/paths.js";
 import { SearchProcess } from "../src/search/process.js";
 import { SEARCH_WORDS } from "../src/search/words.js";
 import { OFFER_REQUEST } from "../src/skills/offer.js";
-import { removeTree, tempDir } from "./helpers.js";
+import { removeTree, tempDir, USERS } from "./helpers.js";
 import { type FakeOptions, fakeHelper, fakeServer, httpFake, readLog, signInFake } from "./mcp/fake.js";
 
 // The build every start runs (cleanup plan, step 14d): each run of this file builds Tachikoma, once before its first
@@ -146,7 +148,9 @@ function launch(args: (string | Record<string, string>)[]) {
       cwd: env.cwd ?? top,
       // TACHI_TEST_BUILD: the build's address, for the stand-ins (tests/standin/hooks.mjs).
       env: {
-        ...process.env, TACHI_LEAD: "", ANTHROPIC_API_KEY: "", TACHI_INSTRUCTIONS_TOP: top, USERPROFILE: home, HOME: home, CODEX_HOME: "",
+        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !USERS.test(name))),
+        TACHI_LEAD: "", ANTHROPIC_API_KEY: "", TACHI_INSTRUCTIONS_TOP: top, USERPROFILE: home, HOME: home, CODEX_HOME: "",
+        APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"),
         TACHI_DATA_DIR: data, TACHI_TEST_BUILD: BUILD_URL, ...git, ...env,
       },
     },
@@ -334,6 +338,34 @@ describe("tachi", { timeout: 15_000 }, () => {
     const rows = readFileSync(projectFile("errors", options.cwd, data), "utf8").trim().split("\n");
     expect(rows).toHaveLength(1);
     expect(JSON.parse(rows[0]!).message).toContain("Could not reach http://127.0.0.1:9/v1");
+  });
+
+  // The test-env fix before release 12b plan step 30: a start is given the pretend home's AppData folders, and none of
+  // the user's own Tachikoma settings or provider variables. This test's process is given made-up ones, as a user's
+  // would be, and a module of the test's own, loaded first in the real start, writes down its home folder, its AppData
+  // folders and the names of the Tachikoma and provider variables it was given with a value.
+  it("starts with the pretend home's AppData folders, and none of the user's own Tachikoma or provider variables", () => {
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const made = ["TACHI_WORKER", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+    for (const name of made) vi.stubEnv(name, "made-up");
+    const { argv, options } = launch(["--help"]);
+    const home = path.join(options.cwd, "home");
+    const seen = path.join(options.cwd, "seen.json");
+    const probe = `import { writeFileSync } from "node:fs"; import { homedir } from "node:os"; ` +
+      "const names = Object.keys(process.env)" +
+      ".filter((n) => /^(tachi|anthropic|openai|openrouter|moonshot)_/i.test(n) && process.env[n]); " +
+      `writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ home: homedir(), ` +
+      "appData: process.env.APPDATA ?? null, localAppData: process.env.LOCALAPPDATA ?? null, names: names.sort() }));";
+    argv.splice(0, 0, "--import", `data:text/javascript,${encodeURIComponent(probe)}`);
+    expect(spawnSync(process.execPath, argv, { ...options, encoding: "utf8" }).status).toBe(0);
+    expect(JSON.parse(readFileSync(seen, "utf8"))).toEqual({
+      home,
+      appData: path.join(home, "AppData", "Roaming"),
+      localAppData: path.join(home, "AppData", "Local"),
+      names: ["TACHI_DATA_DIR", "TACHI_INSTRUCTIONS_TOP", "TACHI_TEST_BUILD"],
+    });
   });
 
   it("refuses interactive mode without a terminal, before starting the interface", () => {
@@ -954,6 +986,143 @@ process.stdin.resume().on("end", () => {
     });
   });
 
+  // Release 12b plan, step 20: with the sandbox off, delegate offers `write`, and -p waits for a writer as for any
+  // subagent. The stand-in answers the lead with a delegate call with write: true, then "done"; the writer writes new.txt
+  // in its copy, then answers. In project mode the ordinary file merges unasked into the project, the lead's tool result
+  // is the writer's answer then W66, and no copy is left in the data folder.
+  it("with -p and the sandbox off, a delegate call with write merges the writer's file into the project", async () => {
+    const top = tempDir("tachi-cli-write-");
+    const proj = path.join(top, "proj");
+    const data = path.join(top, "data");
+    mkdirSync(proj);
+    const results: string[] = [];
+    let offered: unknown;
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        const { messages, tools } = JSON.parse(body) as { messages: { role: string; content?: unknown }[]; tools?: { function: { name: string; parameters: { properties: object } } }[] };
+        const writer = messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("add the file"));
+        const first = !messages.some((m) => m.role === "tool");
+        if (!writer) {
+          offered ??= tools?.find((t) => t.function.name === "delegate")?.function.parameters.properties;
+          for (const m of messages) if (m.role === "tool") results.push(String(m.content));
+        }
+        const call = (name: string, args: object) => ({ id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } });
+        const message = first
+          ? { role: "assistant", content: null, tool_calls: [writer ? call("write_file", { path: "new.txt", content: "hi\n" }) : call("delegate", { description: "add", task: "add the file", write: true })] }
+          : { role: "assistant", content: writer ? "added" : "done" };
+        const choice = { index: 0, finish_reason: first ? "tool_calls" : "stop", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const answer = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const env = { cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, ...homeWith("{}") };
+    const r = await tachiLater("--lead", "openai:lead", "--mode", "project", "-p", "add a file", env);
+    expect(r).toEqual({ code: 0, stdout: "done\n", stderr: "" });
+    expect(Object.keys(offered as object)).toEqual(["description", "task", "background", "write"]);
+    expect(readFileSync(path.join(proj, "new.txt"), "utf8")).toBe("hi\n");
+    expect(results).toEqual(["added\n\nMerged 1 file from t1: new.txt (added)."]);
+    // Only the session's folder is left in writers/, no copy in it (a lock file beside a copy aside).
+    const left = readdirSync(path.join(data, "writers"), { recursive: true }).map(String);
+    expect(left.filter((p) => p.includes(path.sep) && !p.endsWith(".lock"))).toEqual([]);
+  });
+
+  // Release 12b plan, step 31: in ask mode the merge needs the user's yes, which nobody can give in -p, so the writer's
+  // copy is kept, and the run's end says W88 on stderr; the copy is listed as kept.
+  it("with -p, says on stderr at the end that a writer's changes are kept for review (W88)", async () => {
+    const top = tempDir("tachi-cli-kept-");
+    const proj = path.join(top, "proj");
+    const data = path.join(top, "data");
+    mkdirSync(proj);
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        const { messages } = JSON.parse(body) as { messages: { role: string; content?: unknown }[] };
+        const writer = messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("add the file"));
+        const first = !messages.some((m) => m.role === "tool");
+        const call = (name: string, args: object) => ({ id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } });
+        const message = first
+          ? { role: "assistant", content: null, tool_calls: [writer ? call("write_file", { path: "new.txt", content: "hi\n" }) : call("delegate", { description: "add", task: "add the file", write: true })] }
+          : { role: "assistant", content: writer ? "added" : "done" };
+        const choice = { index: 0, finish_reason: first ? "tool_calls" : "stop", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const answer = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const env = { cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, ...homeWith("{}") };
+    const r = await tachiLater("--lead", "openai:lead", "--mode", "ask", "-p", "add a file", env);
+    expect(r.stdout).toBe("done\n");
+    expect(r.stderr.trimEnd().split("\n").at(-1)).toBe("Changes of 1 subagent are kept for review; tachi review lists them.");
+    expect(readdirSync(proj)).toEqual([]);
+    const [session] = readdirSync(path.join(data, "writers"));
+    expect((await keptCopies(session!, data)).map((k) => k.record.id)).toEqual(["t1"]);
+  });
+
+  // Review of step 31 (answer 112, finding 5): the window's end says W88 too, after it has closed. The writer's file is
+  // also made in the project while it runs, so its merge holds a conflict, asks nothing, and its copy is kept.
+  it("in the window, says on stderr once it has closed that a writer's changes are kept for review (W88)", { timeout: 60_000 }, async () => {
+    const top = tempDir("tachi-cli-keptw-");
+    const proj = path.join(top, "proj");
+    const data = path.join(top, "data");
+    mkdirSync(proj);
+    let ended = false;
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        const { messages } = JSON.parse(body) as { messages: { role: string; content?: unknown }[] };
+        const writer = messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("add the file"));
+        const first = !messages.some((m) => m.role === "tool");
+        if (writer && !first) writeFileSync(path.join(proj, "new.txt"), "the project's own\n");
+        if (!writer && !first) ended = true;
+        const call = (name: string, args: object) => ({ id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } });
+        const message = first
+          ? { role: "assistant", content: null, tool_calls: [writer ? call("write_file", { path: "new.txt", content: "hi\n" }) : call("delegate", { description: "add", task: "add the file", write: true })] }
+          : { role: "assistant", content: writer ? "added" : "done" };
+        const choice = { index: 0, finish_reason: first ? "tool_calls" : "stop", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const answer = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const w = windowLater("--lead", "openai:lead", { cwd: proj, TACHI_DATA_DIR: data, OPENAI_API_KEY: "x", OPENAI_BASE_URL: url, ...homeWith("{}") });
+    await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain("openai:lead"), { timeout: 15_000 });
+    w.write("add a file");
+    await sleep(200);
+    w.write("\r");
+    await vi.waitFor(() => expect(ended).toBe(true), { timeout: 30_000 });
+    expect(await w.exit()).toBe(0);
+    // The last line written, the terminal's own codes aside.
+    const lines = stripVTControlCharacters(w.stderr()).split("\n").map((l) => l.trim()).filter(Boolean);
+    expect(lines.at(-1)).toBe("Changes of 1 subagent are kept for review; tachi review lists them.");
+    expect(readFileSync(path.join(proj, "new.txt"), "utf8")).toBe("the project's own\n");
+  });
+
   // Port 9, as above: the run gets as far as asking the model and fails there, with nothing sent anywhere.
   it("with -p, runs on the settings file's lead", () => {
     const r = tachi("-p", "hi", { ...homeWith('{"lead": "openai:none"}'), OPENAI_API_KEY: "x", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" });
@@ -1448,6 +1617,114 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     expect(readFileSync(file, "utf8")).toContain('"t":"restore-reported"');
   });
 
+  // Release 12b plan, step 20: with the sandbox off, a resumed session's writer copies kept before this launch are places
+  // the lead may read and never write, as one kept during the launch is (writers.test.ts). The stand-in answers with a
+  // read_file of the kept copy's work/ file, then a write_file to it, then "done". The data folder is inside the project
+  // here, as -p refuses any read outside it, a kept copy's too, before a place is looked at.
+  // The data folder outside the project, so the read is one -p would refuse outside the project (step 20's review, F1).
+  it("with -p and -r, lets the lead read a writer copy the resumed session kept earlier, and never write it", async () => {
+    const { proj, data } = place();
+    write(sessionsDir(proj, data), "kept", [start("kept"), message("user", "first"), message("assistant", "one")]);
+    const copy = path.join(data, "writers", "kept", "t1");
+    mkdirSync(path.join(copy, "work"), { recursive: true });
+    writeFileSync(path.join(copy, "manifest.json"), "{}");
+    writeFileSync(path.join(copy, "record.json"), JSON.stringify({ id: "t1", description: "edit", pid: 1, to: proj }));
+    const file = path.join(copy, "work", "x.txt");
+    writeFileSync(file, "from the writer\n");
+    const results: string[] = [];
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (body += d));
+      req.on("end", () => {
+        const { messages } = JSON.parse(body) as { messages: { role: string; content?: unknown }[] };
+        const done = messages.filter((m) => m.role === "tool");
+        results.splice(0, results.length, ...done.map((m) => String(m.content)));
+        const call = (name: string, args: object) => ({ id: `c${done.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } });
+        const message =
+          done.length === 0
+            ? { role: "assistant", content: null, tool_calls: [call("read_file", { path: file })] }
+            : done.length === 1
+              ? { role: "assistant", content: null, tool_calls: [call("write_file", { path: file, content: "x" })] }
+              : { role: "assistant", content: "done" };
+        const choice = { index: 0, finish_reason: done.length < 2 ? "tool_calls" : "stop", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const r = await tachiLater("--mode", "project", "-p", "next", "-r", "kept", where(proj, data, url));
+    expect(r.code).toBe(0);
+    expect(results[0]).toContain("from the writer");
+    expect(results[1]).toContain("is in a subagent's kept copy, which the file tools read but never write.");
+    expect(readFileSync(file, "utf8")).toBe("from the writer\n");
+  });
+
+  // Release 12b plan, step 17's review (answers 36 and 38): the launch's clean-up runs inside the project's merge lock,
+  // as a Restore under way in another window cannot be told from a crash's leftovers. While another process holds it,
+  // here this test's own, the leftovers stay and W78 is said; once it is let go they are removed.
+  it("with -p, removes an interrupted restore's leftovers only once another process lets the project's merge lock go", async () => {
+    const { url } = await standIn();
+    const { proj, data, dir } = place();
+    const folder = path.join(dir, "held", "restores", "r1");
+    const staged = path.join(proj, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+    writeFileSync(staged, "new");
+    mkdirSync(folder, { recursive: true });
+    const flight = path.join(folder, "in-flight.jsonl");
+    writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+    const restoring = { t: "restoring", at, id: "r1", n: 1, files: [path.join(proj, "a.txt")], folder };
+    write(dir, "held", [start("held"), message("user", "first"), message("assistant", "one"), restoring]);
+    const ends = () => readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t);
+    let letGo!: () => void;
+    const holding = inMergeLock(proj, () => new Promise<void>((resolve) => (letGo = resolve)), { data });
+    let waited = false;
+    const run = tachiLater("-p", "next", "-r", "held", where(proj, data, url), (stderr) => void (waited ||= stderr.includes("is under way")));
+    let ended = false;
+    void run.then(() => (ended = true));
+    for (let i = 0; i < 200 && !waited && !ended; i++) await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 500));
+    expect([waited, existsSync(staged), ends()]).toEqual([true, true, ["start"]]);
+    letGo();
+    await holding;
+    const r = await run;
+    expect(r.stderr).toContain(`note: A merge into ${proj} is under way; waiting for it to end...\n`);
+    expect([r.code, existsSync(staged), ends()]).toEqual([0, false, ["start", "end"]]);
+  });
+
+  // Step 17's review (answer 39): in the window the launch's clean-up says W78 before the window listens for notes, so
+  // the line is held until it does, then shown; the leftovers are removed once the lock is let go. 60 s and a 15 s wait,
+  // as the window's other cases have.
+  it("in the window, shows W78 while another process holds the project's merge lock, then removes the leftovers", { timeout: 60_000 }, async () => {
+    const { proj, data, dir } = place();
+    const folder = path.join(dir, "heldw", "restores", "r1");
+    const staged = path.join(proj, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+    writeFileSync(staged, "new");
+    mkdirSync(folder, { recursive: true });
+    const flight = path.join(folder, "in-flight.jsonl");
+    writeFileSync(flight, `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+    const restoring = { t: "restoring", at, id: "r1", n: 1, files: [path.join(proj, "a.txt")], folder };
+    write(dir, "heldw", [start("heldw"), message("user", "first"), message("assistant", "one"), restoring]);
+    const ends = () => readFileSync(flight, "utf8").trim().split("\n").map((l) => JSON.parse(l).t);
+    let letGo!: () => void;
+    const holding = inMergeLock(proj, () => new Promise<void>((resolve) => (letGo = resolve)), { data });
+    onTestFinished(() => letGo());
+    const w = windowLater("--lead", "ollama:none", "-r", "heldw", { cwd: proj, TACHI_DATA_DIR: data });
+    // The line as drawn, whatever the window's width wrapped.
+    const shown = () => stripVTControlCharacters(w.stdout()).replace(/\s+/g, "");
+    await vi.waitFor(() => expect(shown()).toContain("isunderway;waitingforittoend..."), { timeout: 15_000 });
+    expect([existsSync(staged), ends()]).toEqual([true, ["start"]]);
+    letGo();
+    await holding;
+    await vi.waitFor(() => expect(existsSync(staged)).toBe(false), { timeout: 15_000 });
+    expect(ends()).toEqual(["start", "end"]);
+    expect(await w.exit()).toBe(0);
+  });
+
   it("tells the model of a subagent that had not finished and of a call a crash left without its result", async () => {
     const { url, sent } = await standIn();
     const { proj, data, dir } = place();
@@ -1824,6 +2101,26 @@ setInterval(() => {}, 1000);`,
     const { id, read } = savedOne(dir);
     expect(existsSync(path.join(dir, id, "checkpoints"))).toBe(false);
     expect(read.accepted).toEqual([{ n: 1, words: "write it", at: 1 }]);
+  });
+
+  // Release 12b plan, step 14 (answer 25): the launch gives the lead's session the merge lock of the project's folder,
+  // in its data folder, so the lead's write_file waits while another process holds it, here this test's own: the model
+  // is not asked again, and a.txt not written, until the lock is let go. W78 is said while it waits, as a note, which -p
+  // gives on stderr (step 14's review).
+  it("with -p, makes the lead's write_file wait while another process holds the project's merge lock", async () => {
+    const { proj, data } = place();
+    writeFileSync(path.join(proj, "a.txt"), "old");
+    const { url, asked } = await writesThenDone();
+    let letGo!: () => void;
+    const holding = inMergeLock(proj, () => new Promise<void>((resolve) => (letGo = resolve)), { data });
+    const run = tachiLater("--mode", "project", "-p", "write it", where(proj, data, url));
+    for (let i = 0; i < 300 && asked() < 1; i++) await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 1_000));
+    expect([asked(), readFileSync(path.join(proj, "a.txt"), "utf8")]).toEqual([1, "old"]);
+    letGo();
+    await holding;
+    expect(await run).toEqual({ code: 0, stdout: "done\n", stderr: `note: A merge into ${proj} is under way; waiting for it to end...\n` });
+    expect([asked(), readFileSync(path.join(proj, "a.txt"), "utf8")]).toEqual([2, "new"]);
   });
 
   // Release 9 plan, step 12 (rev 3): the window launched for real on the stand-in terminal (windowLater) hands its lead
@@ -3011,7 +3308,8 @@ describe("live link's launch, with a stand-in Docker", () => {
     const root = path.join(top, "project");
     mkdirSync(root);
     made?.(top, root);
-    vi.stubEnv("TACHI_DATA_DIR", broken.has("home") ? path.join(root, "data") : path.join(top, "data"));
+    const data = broken.has("home") ? path.join(root, "data") : path.join(top, "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
     const fake = stand(broken, info);
     const lines: string[] = [];
     const io = {
@@ -3032,7 +3330,7 @@ describe("live link's launch, with a stand-in Docker", () => {
     const ready = await sandboxReady(root, io);
     if ("exit" in ready) return { root, exit: ready.exit, lines, calls: fake.calls, started: undefined };
     const limits = broken.has("limits") ? { cpus: 999 } : undefined;
-    const started = await sandboxStart(root, ready, { network, limits, session: "s1" }, io);
+    const started = await sandboxStart(root, ready, { network, limits, session: "s1", data }, io);
     return { root, lines, calls: fake.calls, ...("exit" in started ? { exit: started.exit, started: undefined } : { exit: undefined, started }) };
   }
 
@@ -3236,7 +3534,7 @@ describe("copy mode's launch, with a stand-in Docker", () => {
     const ready = await sandboxReady(root, io, { session: "s1" });
     if ("exit" in ready && !abortAtCopy) throw new Error(lines.join("\n"));
     if ("exit" in ready) return { top, root, data, lines, notes, calls, started: ready };
-    const started = await sandboxStart(root, ready, { network: "off", limits: undefined, session: "s1" }, io);
+    const started = await sandboxStart(root, ready, { network: "off", limits: undefined, session: "s1", data }, io);
     return { top, root, data, lines, notes, calls, started };
   }
 
@@ -3490,6 +3788,31 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     const loaded = fromTheBuild(record);
     expect(loaded).toContain(pathToFileURL(path.resolve("tests/standin/docker.mjs")).href);
     expect(loaded).toContain(new URL("sandbox/docker.js", BUILD_URL).href);
+  });
+
+  // Release 12b plan, step 31: before the sandbox is set up, the launch settles the writer copies of sessions that have
+  // ended: here a copy a crash left under its holding name, holding a change, with no log, whose session's process is
+  // gone. Docker is asked whether a box runs over its work/ before any call of the sandbox's set-up, and it is kept.
+  it("settles a dead session's writer copy before the sandbox's set-up asks Docker anything", async () => {
+    const data = path.join(realpathSync.native(tempDir("tachi-cli-recover-")), "data");
+    const folder = path.join(data, "writers", "s0", "t1");
+    mkdirSync(path.join(folder, "base"), { recursive: true });
+    mkdirSync(path.join(folder, "work"));
+    writeFileSync(path.join(folder, "work", "new.txt"), "new\n");
+    const gone = spawnSync(process.execPath, ["-e", ""]).pid; // a process that ran and is gone
+    const to = path.join(path.dirname(data), "elsewhere");
+    writeFileSync(path.join(folder, "record.json"), JSON.stringify({ id: "t1", description: "add", pid: gone, to }));
+    const manifest = { session: "s0", pid: gone, root: to, at: new Date().toISOString(), entries: {}, leftOut: [] };
+    writeFileSync(path.join(folder, "manifest.pending.json"), JSON.stringify(manifest));
+    const log = path.join(path.dirname(data), "docker.log");
+    const r = await copyRun("ok", false, { TACHI_DATA_DIR: data, TACHI_TEST_STANDIN_LOG: log });
+    expect(r.code).toBe(0);
+    const calls = readFileSync(log, "utf8").trimEnd().split("\n").map((l) => JSON.parse(l) as string[]);
+    const asked = calls.findIndex((c) => c.some((a) => a.startsWith("label=tachikoma.folder=")));
+    const setUp = calls.findIndex((c) => ["version", "image", "info"].includes(c[0]!));
+    expect(asked).toBeGreaterThan(0); // after the sweep's listing
+    expect(asked).toBeLessThan(setUp);
+    expect([existsSync(path.join(folder, "manifest.json")), existsSync(path.join(folder, "manifest.pending.json"))]).toEqual([true, false]);
   });
 
   // Choice 121 (the user's): with nothing to review, the copy is removed, and said so in place of the kept line.
@@ -3759,6 +4082,34 @@ describe("tachi review", { timeout: 15_000 }, () => {
     expect(await s.closed()).toBe(0);
     expect(s.stdout()).toContain("The copy is kept; tachi review s1 opens it again.\n");
     expect(existsSync(path.join(w.folder, "manifest.json"))).toBe(true);
+  });
+
+  // Release 12b plan, step 32 (answer 116, finding 3): a writer's kept copy opens on the read-only changes screen, drawn
+  // through cli.tsx's `open` and draw.tsx's drawReview, whose head names only the keys that work there; `a` (apply on copy
+  // mode's screen) applies nothing; q leaves it, and the merge question is asked after, on the normal screen.
+  it("draws a writer's kept copy read-only, applying nothing, then asks the merge question", { timeout: 60_000 }, async () => {
+    const top = realpathSync.native(tempDir("tachi-cli-review-"));
+    const data = path.join(top, "data");
+    const root = path.join(top, "project");
+    const folder = path.join(data, "writers", "s1", "t2");
+    for (const sub of ["base", "work"]) mkdirSync(path.join(folder, sub), { recursive: true });
+    mkdirSync(root);
+    const manifest = { session: "s1", pid: 0, root, at: "2026-11-05T03:04:00.000Z", entries: {}, leftOut: [] };
+    writeFileSync(path.join(folder, "manifest.json"), JSON.stringify(manifest));
+    writeFileSync(path.join(folder, "record.json"), JSON.stringify({ id: "t2", description: "fix it", pid: 0, to: root }));
+    writeFileSync(path.join(folder, "work", "new.txt"), "made-up text\n");
+    const s = screenLater(["review", "s1/t2", { TACHI_DATA_DIR: data }], ["tests/standin/register.mjs"]);
+    await vi.waitFor(() => expect(stripVTControlCharacters(s.stdout())).toContain("Review the copy's changes: 1 file. Enter diff · q Esc back"), { timeout: 15_000 });
+    expect(stripVTControlCharacters(s.stdout())).not.toContain("keep/skip");
+    s.write("a");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    s.write("q");
+    await vi.waitFor(() => expect(s.stdout()).toContain(`Merge this 1 change into ${root}? [y/n]`), { timeout: 15_000 });
+    s.write("n");
+    expect(await s.closed()).toBe(0);
+    expect(s.stdout()).toContain("The copy is kept; tachi review s1/t2 opens it again.\n");
+    expect(existsSync(path.join(root, "new.txt"))).toBe(false);
+    expect(existsSync(path.join(folder, "manifest.json"))).toBe(true);
   });
 
   it("names a copy that is not waiting", () => {

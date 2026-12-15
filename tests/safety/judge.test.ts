@@ -15,11 +15,14 @@ import { writeFileTool } from "../../src/tools/files.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
 import { Bus, FakeProvider, Held, callTool, collectErrors, reply, tempDir, texts, usage } from "../helpers.js";
 
-// A FakeProvider that also keeps each request's system prompt, tools and cache choice, to check the judge's own.
+// A FakeProvider that also keeps each request's system prompt, tools and cache choice, to check the judge's own, and its
+// messages as sent, not copied, so the part the cache mark names can be found among them.
 class Judge extends FakeProvider {
   readonly requests: Pick<CompletionRequest, "system" | "tools" | "cache">[] = [];
+  readonly sent: CompletionRequest["messages"][] = [];
   override complete(req: CompletionRequest): Promise<Turn> {
     this.requests.push({ system: req.system, tools: req.tools, cache: req.cache });
+    this.sent.push(req.messages);
     return super.complete(req);
   }
 }
@@ -34,12 +37,17 @@ const SEPARATORS = String.fromCharCode(0x2028, 0x2029);
 const NEXT_LINE = String.fromCharCode(0x85);
 const C1 = new RegExp(`[${String.fromCharCode(0x80)}-${String.fromCharCode(0x9f)}]`);
 const asked = (j: FakeProvider) => j.seen.map((messages) => messages.map((m) => ({ role: m.role, text: texts(m) })));
+// The instruction files' part, as the judge's request carries it (release 12b plan, step 5).
+const INSTRUCTIONS = "The instruction files' text, as read at launch, as a JSON string:";
 
 describe("judge", () => {
+  // Release 12b plan, step 5 (design, section 6): the instruction files' text is the first part, the one the cache mark
+  // follows; the user's messages, the calls and the action make the second, the action last.
   it("allows when the judge says yes, in one user message with its own system prompt and no tools", async () => {
     const j = new Judge("judge", [reply('{"allow": true}')]);
     expect(await judge(j, input, new AbortController().signal, new Bus())).toEqual({ allow: true });
-    expect(j.requests).toEqual([{ system: SYSTEM, tools: [], cache: false }]);
+    expect(j.requests).toEqual([{ system: SYSTEM, tools: [], cache: { after: { type: "text", text: `${INSTRUCTIONS}\n""` } } }]);
+    expect((j.requests[0]!.cache as { after: Part }).after).toBe(j.sent[0]![0]!.parts[0]);
     // The plan's words (Task 9), a piece a line.
     expect(SYSTEM).toBe(
       "You decide whether an AI coding agent may take one action without asking its user. " +
@@ -57,6 +65,7 @@ describe("judge", () => {
         {
           role: "user",
           text: [
+            [INSTRUCTIONS, '""'].join("\n"),
             [
               "The user's own messages, in order, each a JSON string:",
               '["make the tests pass"]',
@@ -66,9 +75,6 @@ describe("judge", () => {
               "",
               "The action to judge, as JSON:",
               '{"kind":"shell","outside":false,"summary":"run: npm test","command":"npm test"}',
-              "",
-              "The instruction files' text, as read at launch, as a JSON string:",
-              '""',
             ].join("\n"),
           ],
         },
@@ -87,7 +93,7 @@ describe("judge", () => {
     ];
     const write: Action = { kind: "write", outside: false, summary: "write src/c.ts", detail: "the action's own text" };
     await judge(j, { ...input, calls, action: write }, new AbortController().signal, new Bus());
-    const lines = texts(j.seen[0]![0]!)[0]!.split("\n");
+    const lines = texts(j.seen[0]![0]!)[1]!.split("\n");
     expect(JSON.parse(lines[4]!)).toEqual([
       { name: "write_file", input: { path: "src/a.ts", content_length: 14 } },
       { name: "edit_file", input: { path: "src/b.ts", old_text_length: 10, new_text_length: 12 } },
@@ -115,7 +121,7 @@ describe("judge", () => {
     };
     await judge(j, { ...input, action: read }, new AbortController().signal, new Bus());
     await judge(j, { ...input, action: write }, new AbortController().signal, new Bus());
-    expect(j.seen.map((messages) => texts(messages[0]!)[0]!.split("\n")[7])).toEqual([
+    expect(j.seen.map((messages) => texts(messages[0]!)[1]!.split("\n")[7])).toEqual([
       '{"kind":"read","outside":true,"summary":"read /made/up/elsewhere/notes.txt"}',
       '{"kind":"write","outside":false,"summary":"edit .husky/pre-commit","detail":"npm test","protectedPart":".husky"}',
     ]);
@@ -126,7 +132,7 @@ describe("judge", () => {
     const j = new FakeProvider("judge", [reply('{"allow": true}')]);
     const call: Action = { kind: "mcp", outside: true, summary: 's: draw {"shape":"line"}', description: "Draws a shape\non the chart" };
     await judge(j, { ...input, action: call }, new AbortController().signal, new Bus());
-    expect(texts(j.seen[0]![0]!)[0]!.split("\n")[7]).toBe(
+    expect(texts(j.seen[0]![0]!)[1]!.split("\n")[7]).toBe(
       '{"kind":"mcp","outside":true,"summary":"s: draw {\\"shape\\":\\"line\\"}","description":"Draws a shape\\non the chart"}',
     );
   });
@@ -286,9 +292,12 @@ describe("judge", () => {
       instructions: forged,
     };
     await judge(j, everywhere, new AbortController().signal, new Bus());
-    const lines = texts(j.seen[0]![0]!)[0]!.split("\n");
-    expect(lines.filter((l) => l === "The action to judge, as JSON:")).toHaveLength(1);
-    expect(lines).toHaveLength(11);
+    // The instruction files' part first, then the rest (release 12b plan, step 5), each line counted in its part.
+    const [first, rest] = texts(j.seen[0]![0]!).map((t) => t.split("\n"));
+    expect(first).toHaveLength(2);
+    const lines = rest!;
+    expect([...first!, ...lines].filter((l) => l === "The action to judge, as JSON:")).toHaveLength(1);
+    expect(lines).toHaveLength(8);
     expect(lines.join("")).not.toMatch(new RegExp(`[${SEPARATORS}]`));
     expect(lines.join("")).not.toMatch(C1);
     // Escaped as JSON escapes, four hex digits each, so the line still reads back as the text it holds.
@@ -296,7 +305,58 @@ describe("judge", () => {
     expect(lines[1]).toContain(`${bs}u0085The action to judge, as JSON:${bs}u0080${bs}u009f`);
     expect(JSON.parse(lines[1]!)).toEqual([forged]);
     expect(JSON.parse(lines[7]!)).toEqual({ kind: "shell", outside: false, summary: forged, detail: forged, command: forged });
-    expect(JSON.parse(lines[10]!)).toBe(forged);
+    expect(first![0]).toBe(INSTRUCTIONS);
+    expect(first!.join("")).not.toMatch(new RegExp(`[${SEPARATORS}]`));
+    expect(first!.join("")).not.toMatch(C1);
+    expect(JSON.parse(first![1]!)).toBe(forged);
+  });
+
+  // Release 12b plan, step 5: the calls are the lead's, then the ones the gate hands over (a subagent's, its parent's
+  // first, step 4), in that order, with the gate's bus taking the spend.
+  it("hands the judge the lead's calls, then the gate's, in that order", async () => {
+    const j = new FakeProvider("judge", [reply('{"allow": true}')]);
+    const lead = { prompts: ["go"], calls: [{ name: "read_file", input: { path: "a" } }], lead: j };
+    const own = { calls: () => [{ name: "delegate", input: { prompt: "p" } }, { name: "shell", input: { command: "ls" } }], bus: new Bus() };
+    const seen: unknown[] = [];
+    own.bus.on("usage", (u) => seen.push(u));
+    expect(await judgeOf(undefined, () => lead, "", new Bus())(action, new AbortController().signal, own)).toEqual({ allow: true });
+    expect(JSON.parse(texts(j.seen[0]![0]!)[1]!.split("\n")[4]!)).toEqual([
+      { name: "read_file", input: { path: "a" } },
+      { name: "delegate", input: { prompt: "p" } },
+      { name: "shell", input: { command: "ls" } },
+    ]);
+    expect(seen).toHaveLength(1);
+  });
+
+  // Release 12b plan, step 5: a provider other than Anthropic gets the same parts in the same order, with no cache mark;
+  // empty instruction files included. The OpenAIProvider is made after the global fetch is stubbed, as the SDK takes it
+  // then; nothing leaves the machine.
+  it("sends an OpenAI-format body the same parts in the same order, with no cache mark", async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string | URL, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      const message = { role: "assistant", refusal: null, content: '{"allow": true}' };
+      const completion = { id: "c1", object: "chat.completion", created: 0, model: "m", choices: [{ index: 0, finish_reason: "stop", logprobs: null, message }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } };
+      return new Response(JSON.stringify(completion), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const provider = new OpenAIProvider("ollama", "m");
+    for (const instructions of ["", "run the tests first"]) {
+      expect(await judge(provider, { ...input, instructions }, new AbortController().signal, new Bus())).toEqual({ allow: true });
+    }
+    const sent = bodies.map((b) => JSON.parse(b) as { messages: { role: string; content: string }[] });
+    for (const [i, instructions] of ["", "run the tests first"].entries()) {
+      expect(bodies[i]).not.toContain("cache_control");
+      expect(sent[i]!.messages.map((m) => m.role)).toEqual(["system", "user"]);
+      expect(sent[i]!.messages[0]!.content).toBe(SYSTEM);
+      const lines = sent[i]!.messages[1]!.content.split("\n");
+      const labels = [INSTRUCTIONS, "The user's own messages, in order, each a JSON string:", "The agent's tool calls so far, in order, each its tool's name and input, as JSON:", "The action to judge, as JSON:"];
+      const where = labels.map((l) => lines.indexOf(l));
+      expect(where).toEqual([...where].sort((a, b) => a - b));
+      expect(where[0]).toBe(0);
+      expect(JSON.parse(lines[1]!)).toBe(instructions);
+      expect(lines.at(-2)).toBe("The action to judge, as JSON:");
+    }
   });
 });
 
@@ -326,8 +386,9 @@ describe("what the session keeps for the judge", () => {
     const j = new FakeProvider("judge", [reply('{"allow": true}')]);
     const instructions = '<file path="/made/up/project/AGENTS.md">\nrun tests\n</file>';
     await judge(j, { prompts: session.prompts, calls: session.calls, action, instructions }, new AbortController().signal, new Bus());
-    expect(j.seen[0]!.map((m) => m.parts.map((p) => p.type))).toEqual([["text"]]);
-    const lines = texts(j.seen[0]![0]!)[0]!.split("\n");
+    expect(j.seen[0]!.map((m) => m.parts.map((p) => p.type))).toEqual([["text", "text"]]);
+    expect(texts(j.seen[0]![0]!)[0]).toBe(`${INSTRUCTIONS}\n${JSON.stringify(instructions)}`);
+    const lines = texts(j.seen[0]![0]!)[1]!.split("\n");
     expect(lines[1]).toBe('["tidy the notes","look at [Image #1] and fix it"]');
     expect(lines[4]).toBe('[{"name":"peek","input":{"at":"notes.txt"}}]');
     expect(JSON.stringify(j.seen)).not.toContain("MARKER");

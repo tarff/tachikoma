@@ -6,7 +6,7 @@ import { HEAD_COMMAND, headCommand } from "../exec/log.js";
 import { type Combined, commandOf } from "../hooks/answer.js";
 import type { Event } from "../hooks/config.js";
 import type { Hooks } from "../hooks/hooks.js";
-import { errorOf, fromClaude, isMcp, outputFrom, type Paths, pathsFor, responseOf, toClaude } from "../hooks/tools.js";
+import { agentType, errorOf, fromClaude, isMcp, outputFrom, type Paths, pathsFor, responseOf, toClaude } from "../hooks/tools.js";
 import type { Offered, Servers } from "../mcp/servers.js";
 import type { McpTools } from "../mcp/tools.js";
 import type { Hit, Palace } from "../memory/client.js";
@@ -23,11 +23,11 @@ import type { Invoked } from "../skills/invoke.js";
 import { askOffer, keptOf, offerRequest, type Tried } from "../skills/offer.js";
 import { fromRoot } from "../skills/paths.js";
 import { lessonLabel, matchText } from "../tools/memory.js";
-import { type Changing, InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
+import { InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
 import { limitsText, noSubagent, notRun, stoppedPartWay } from "./budgetText.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
-import { type Checkpoints, type Kept, LIST } from "./checkpoints.js";
+import { type Announced, type Checkpoints, type Ending, type Kept, LIST, type Recorded } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
 import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
@@ -84,6 +84,9 @@ const NOT_RUN = "Not run: a hook stopped the turn.";
 const STOPPED = "Stopped: a hook stopped the turn.";
 // The sentence a PermissionDenied hook's retry adds to the judge's refusal (release 8e design, "The permission events").
 const RETRY = "A hook says you may try this again.";
+// The input field naming the path each of Tachikoma's file and search tools acts on, "" for find_files, which always
+// starts at the root, for a PreToolUse hook's ask in a writer's copy (release 12b plan, step 18); none given, the root.
+const COPY_PATHS: Record<string, string> = { read_file: "path", write_file: "path", edit_file: "path", search_files: "path", find_files: "" };
 // The grey line for a hook's continue: false, with its stopReason when it gave one (the same).
 const stoppedTurn = (event: Event, reason: string) => (reason ? `A ${event} hook stopped the turn: ${reason}` : `A ${event} hook stopped the turn.`);
 // StopFailure's `error` for a failed request, by its HTTP status (release 8e design, "The turn ending, and tool batches").
@@ -266,6 +269,21 @@ export interface Rewindable {
   place?: string;
 }
 
+// The lead's file copies' answer to "about to change this file" (tools/tool.ts, Changing), told after the write how it
+// ended; a writer's merge also gives the executable bit it wrote, or `sha256` null for a file it deleted (release 12b
+// plan, step 22). `change`: the change announced, with the session's folder and the store's place, which a merge's log
+// names so a later launch's undo can take it back (release 12b plan, step 31; answers 110 and 111).
+export interface Recording {
+  refused?: string;
+  change?: Recorded;
+  ended(how: { sha256: string | null; exec?: boolean } | "threw" | "never"): void;
+}
+
+// A merge's recordings, in its list's order (Session.recordMergeMany). `endAll`, offered only when the store batches
+// (the fast-merge plan, step 10c): every recording told how it ended at once, `hows[k]` the k-th's, through one open and
+// one close of the store's list, in place of each one's `ended`.
+export type Recordings = Recording[] & { endAll?(hows: Ending[]): void };
+
 // A lead switch's PostModelSwitch hooks (Session.#switched; release 8e plan, step 14): `answered` once they have, and
 // `done` then, their text for the model and when they finished.
 interface Switched {
@@ -294,6 +312,18 @@ export interface SessionOptions {
   // Takes the text waiting for the lead, such as background subagents' answers, so each goes into
   // exactly one request (release 4 design, "Background subagents").
   inbox?: () => string[];
+  // Asked as a turn would end, before Stop or SubagentStop: true when the inbox has something
+  // still to read, which keeps the turn going with it as the next message, as a Stop hook's feedback does. A writer's,
+  // which waits for its own subagents and says so once, so its one more turn comes before its one SubagentStop (release
+  // 12b plan, step 24; answers 67 to 69).
+  late?: () => Promise<boolean>;
+  // Waited for before each request: a writer that lent its place to its own subagents and could not take it back waits
+  // in line for one, so the subagents' limit always holds (release 12b plan, step 24; answer 70).
+  placed?: () => Promise<void>;
+  // A writer's own form of the budget's `waiting` (release 12b plan, step 25; answer 75): its calls in flight are tracked
+  // as the lead's are (#flying), so it is told it only waits while every call it has in flight only waits for a
+  // subagent, and its own calls beside a delegate call keep counting. No other subagent's session has it.
+  ownWaiting?: () => () => void;
   // The permission question's path, for asking whether to send a refused request again without its pictures (release 6
   // plan, Task 18). Subagents have none: they are never sent pictures.
   ask?: Ask;
@@ -1026,7 +1056,8 @@ export class Session {
           return { kind: "unsaved" };
         }
       }
-      const restored = await putBack(store, workspace, folder, checked, begun, hooks, signal);
+      // Inside the merge lock the tools are given, as Restore code's own (release 12b plan, step 14).
+      const restored = await putBack(store, workspace, folder, checked, begun, hooks, signal, this.opts.ctx.locked);
       // Every file not known to be put back, those whose put-back lost its answer too (step 15's review, the user's
       // choice).
       const unknown = (restored.unknown ?? []).map((f) => f.path);
@@ -1059,7 +1090,9 @@ export class Session {
       const read = readTranscript(t.file, t.pictures);
       if ("problem" in read) return { kind: "unread", problem: read.problem };
       const folder = path.dirname(pathsOf(t.file).pictures);
-      return await putCodeBack({ store, workspace: this.opts.ctx.workspace, folder, read, n, ask, ...(signal && { signal }) });
+      // Its files put back inside the merge lock the tools are given (release 12b plan, step 14).
+      const { workspace, locked } = this.opts.ctx;
+      return await putCodeBack({ store, workspace, folder, read, n, ask, ...(signal && { signal }), ...(locked && { locked }) });
     } finally {
       this.#running = false;
     }
@@ -1345,7 +1378,7 @@ export class Session {
 
   #onlyWaits(): void {
     const all = this.#flight.size > 0 && [...this.#flight].every((i) => i.waits > 0);
-    if (all && !this.#onlyWaiting) this.#onlyWaiting = this.opts.budget?.waiting();
+    if (all && !this.#onlyWaiting) this.#onlyWaiting = this.opts.subagent ? this.opts.ownWaiting?.() : this.opts.budget?.waiting();
     else if (!all && this.#onlyWaiting) {
       const end = this.#onlyWaiting;
       this.#onlyWaiting = undefined;
@@ -1676,6 +1709,12 @@ export class Session {
     let blocks = 0;
     let kept = false;
     for (;;) {
+      // A writer's place first, when it lent it (`placed`; answer 70). Not waited for by any other session, so the
+      // test-timing constraint below holds.
+      if (this.opts.placed) {
+        await this.opts.placed();
+        if (signal?.aborted) return;
+      }
       // A typed skill's model for this turn, when it names one (step 16), its window, size check, requests and usage.
       const lead = this.#leading;
       // Not waited for when the lead has no window to look up. A test-timing constraint: app.test.tsx's "hands the lead a
@@ -1820,7 +1859,15 @@ export class Session {
       }
       if (calls.length === 0) {
         // The turn's normal end (release 8b design, "The events"): a block, or text for the model, keeps it going, the
-        // model reading it next, as Claude Code's "Stop hook feedback" (choice 8), until the limit in a row.
+        // model reading it next, as Claude Code's "Stop hook feedback" (choice 8), until the limit in a row. Before them, what
+        // is still to come for the inbox (`late`), read the same way, so the hooks see the turn's real end once.
+        if (this.opts.late && (await this.opts.late())) {
+          if (signal?.aborted) return;
+          this.#push({ role: "user", parts: [...this.#switchParts(), ...this.#waiting(), ...this.#notes(), ...this.#limits("going")] });
+          when = "during";
+          shortened = false;
+          continue;
+        }
         const c = hooks ? await this.#stop(hooks, turn.parts, kept, signal) : undefined;
         // A stop as they answered sends nothing more, as any stop does (Task 9's code review).
         if (!c || signal?.aborted) return;
@@ -2364,8 +2411,9 @@ export class Session {
   async #runTool(call: ToolCall, called: Called, round: Round): Promise<ToolResult> {
     const { bus } = this.opts;
     bus.emit("tool-start", { id: call.id, name: call.name, input: call.input });
-    // A call of the lead's is in flight until it ends, for working time (release 12a plan, step 15; A14).
-    const flying = this.opts.subagent ? undefined : this.#flying();
+    // A call of the lead's is in flight until it ends, for working time (release 12a plan, step 15; A14); a writer's too
+    // (`ownWaiting`; release 12b plan, step 25).
+    const flying = this.opts.subagent && !this.opts.ownWaiting ? undefined : this.#flying();
     let res: ToolResult;
     let outcome: ToolOutcome;
     try {
@@ -2535,9 +2583,46 @@ export class Session {
     return [result(call, output === null ? text : truncate(output), false), "ok"];
   }
 
+  // A writer's merge into the lead's folder, recorded for Restore code as the lead's own write is (release 12b plan, step
+  // 22): asked as the merge is written, so its files go under the latest typed prompt then (the turn running, or between
+  // turns the last one so far), never the one the writer started under, each announced before it is written and told
+  // after how it ended, a merge's "after" holding the executable bit, or no file. None where the lead's writes take
+  // no copies. The fast-merge plan, step 8: the whole list at once (Checkpoints.beforeMany), each file then as #change
+  // does it, in the list's order; the answers end at a file refused, with nothing recorded for any file after it.
+  // Step 10c: when the store batches, the answers also offer to end every record at once (Checkpoints.endedMany), each
+  // failed row recorded through #recorded as it fails, as #recording's `ended` records it. The one close's error of the
+  // list held for a batch, of the records stage or of that ending, is recorded once the same way (Q14 (a)); what
+  // #recorded answers is not acted on, as after a failed ending, so the merge is never refused for it.
+  recordMergeMany(): ((abs: string[]) => Promise<Recordings>) | undefined {
+    const store = this.opts.checkpoints;
+    const t = this.#transcript;
+    const n = this.latestPrompt;
+    if (!store || !t || this.opts.subagent || n === undefined) return undefined;
+    return async (abs) => {
+      const folder = path.dirname(pathsOf(t.file).pictures);
+      const told: Recording[] = [];
+      const closed = await store.beforeMany(folder, n, abs, (a, k) => {
+        const r = this.#recording(store, t, folder, n, abs[k]!, a);
+        told.push(r);
+        return r.refused === undefined;
+      });
+      if (closed !== null) this.#recorded(store, t, folder, n, closed);
+      if (!store.batches()) return told;
+      const endAll = (hows: Ending[]) => {
+        const ends = hows.flatMap((how, k) => {
+          const change = told[k]?.change;
+          return change ? [{ change, how }] : [];
+        });
+        const failed = store.endedMany(folder, ends, (row) => void this.#recorded(store, t, folder, n, row));
+        if (failed !== null) this.#recorded(store, t, folder, n, failed);
+      };
+      return Object.assign(told, { endAll });
+    };
+  }
+
   // The lead's file copies around one write (release 9 plan, step 12): only with a store and a saved session, never a
   // subagent's, under the latest typed prompt (assumption 9), none before the first.
-  #changing(): ToolContext["changing"] {
+  #changing(): ((abs: string) => Promise<Recording>) | undefined {
     const store = this.opts.checkpoints;
     const t = this.#transcript;
     const n = this.latestPrompt;
@@ -2550,9 +2635,13 @@ export class Session {
   // elsewhere (#recorded), and only when no record could be kept anywhere is the write refused, with nothing kept (Q20
   // (a)). After it: the fingerprint written, or the announcement taken back when the write never began, a row that
   // fails then recorded as any is; a write that threw gets no row, leaving the fingerprint not known (assumption 16).
-  async #change(store: Checkpoints, t: Transcript, n: number, abs: string): Promise<Changing> {
+  async #change(store: Checkpoints, t: Transcript, n: number, abs: string): Promise<Recording> {
     const folder = path.dirname(pathsOf(t.file).pictures);
-    const a = await store.before(folder, n, abs);
+    return this.#recording(store, t, folder, n, abs, await store.before(folder, n, abs));
+  }
+
+  // #change's answer once `abs` is announced (`a`), also for each file of a merge's list (recordMergeMany).
+  #recording(store: Checkpoints, t: Transcript, folder: string, n: number, abs: string, a: Announced): Recording {
     const lost = this.#recorded(store, t, folder, n, a.unwritten);
     if (lost !== undefined) {
       if (a.unwritten === undefined) store.never(folder, a.change);
@@ -2567,9 +2656,10 @@ export class Session {
       });
     }
     return {
+      change: { folder, place: store.place, ...a.change },
       ended: (how) => {
         if (how === "threw") return;
-        const failed = how === "never" ? store.never(folder, a.change) : store.ended(folder, a.change, how.sha256);
+        const failed = how === "never" ? store.never(folder, a.change) : store.ended(folder, a.change, how.sha256, how.exec);
         if (failed !== null) this.#recorded(store, t, folder, n, failed);
       },
     };
@@ -2805,7 +2895,8 @@ export class Session {
   async #stop(hooks: Hooks, reply: Part[], active: boolean, signal?: AbortSignal): Promise<Combined | undefined> {
     const last_assistant_message = reply.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
     // Each background subagent running or waiting, as choice 21 gives it: one waiting for a place is reported "running" on
-    // purpose, as that choice says. Crons Tachikoma has none of (design).
+    // purpose, as that choice says. Crons Tachikoma has none of (design). A writer is named general-purpose, as its own
+    // hooks name it (release 12b plan, step 23).
     // Each running command as Claude Code's shell task (background commands plan, choice 17): it has no description of its
     // own, so that is the command cut as the hooks reference says, with its marker, and `command` cut at the same length.
     const background_tasks = (this.opts.tasks?.all ?? []).flatMap((t): Record<string, string>[] => {
@@ -2814,12 +2905,12 @@ export class Session {
         return [{ id: t.id, type: "shell", status: "running", description: headCommand(t.command), command: t.command.slice(0, HEAD_COMMAND) }];
       }
       if (!t.background || (t.state !== "running" && t.state !== "waiting")) return [];
-      return [{ id: t.id, type: "agent", status: "running", description: t.description, agent_type: "Explore" }];
+      return [{ id: t.id, type: "agent", status: "running", description: t.description, agent_type: agentType(t.writes) }];
     });
     try {
       if (this.opts.subagent) {
         const fields = { agent_transcript_path: this.#transcript?.file, last_assistant_message, stop_hook_active: active };
-        return await hooks.fire("SubagentStop", fields, { match: "Explore", signal });
+        return await hooks.fire("SubagentStop", fields, { match: hooks.agentType, signal });
       }
       return await hooks.fire("Stop", { stop_hook_active: active, last_assistant_message, background_tasks, session_crons: [] }, { signal });
     } catch (err) {
@@ -2884,7 +2975,13 @@ export class Session {
       // a box server's while the box's network is off (8c-2a plan, choice 7). The decider comes first where the question
       // would be put, -p included (release 8e plan, step 7).
       const summary = `${call.name} ${JSON.stringify(input)}`;
-      const cannot = await gate.putHookAsk(summary, c.reason ?? "", offered !== undefined, offered?.boxNetwork === "off", signal);
+      // In a writer's copy, the path the file or search tool would act on, resolved as the tool resolves it, so one
+      // outside the copy is refused before the question (putHookAsk; release 12b plan, step 18, answer 12). A path the
+      // workspace refuses (the data folder) throws its own words here, as the tool would.
+      const field = gate.inCopy && own && Object.hasOwn(COPY_PATHS, call.name) ? COPY_PATHS[call.name]! : undefined;
+      const given = field && input && typeof input === "object" ? (input as Record<string, unknown>)[field] : undefined;
+      const where = field === undefined ? undefined : await this.opts.ctx.workspace.resolve(typeof given === "string" ? given : ".");
+      const cannot = await gate.putHookAsk(summary, c.reason ?? "", offered !== undefined, offered?.boxNetwork === "off", signal, where);
       if (cannot !== undefined) return refused(cannot);
       gate = gate.withHook({ asked: true });
     } else if (c.decision === "allow") gate = gate.withHook({ allow: true });

@@ -16,7 +16,7 @@
 // the box (killInBox) is held until the file TACHI_TEST_STANDIN_RELEASE names is there, when ["released"] is logged.
 import { appendFileSync, existsSync } from "node:fs";
 
-export const { dockerState, HostFileError, lineSplitter, launch } =
+export const { dockerState, HostFileError, lineSplitter, launch, ReaderStopped } =
   await import(new URL("sandbox/docker.js", process.env.TACHI_TEST_BUILD).href);
 
 const ok = (out = "") => ({ code: 0, out, err: "" });
@@ -125,6 +125,7 @@ export const docker = async (args, opts = {}) => {
     return launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], { ...opts, input });
   }
   if (verb === "inspect") return ok("true\n");
-  if (verb === "ps" && args.includes("-q") && process.env.TACHI_TEST_STANDIN_DOCKER === "stuck") return ok("b0x\n"); // never removed
+  // never removed; the lead's box, so a listing of writers' boxes, all or one's (release 12b plan, step 26), gives none
+  if (verb === "ps" && args.includes("-q") && !args.some((a) => a.startsWith("label=tachikoma.subagent")) && process.env.TACHI_TEST_STANDIN_DOCKER === "stuck") return ok("b0x\n");
   return ok();
 };

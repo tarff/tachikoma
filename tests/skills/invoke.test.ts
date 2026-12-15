@@ -148,12 +148,14 @@ describe("invoke, a fork skill", () => {
   const front = (lines: string) => FORKED.replace("context: fork\n", `context: fork\n${lines}`);
 
   // A stand-in for the subagents' tasks: each start recorded in `started` and the log, its signal as "signal"; the
-  // worker `fake:w`, the model that would otherwise run it; a subagent waited for ends with `ends`.
-  function forking(s: ReturnType<typeof setup>, o: { wait?: boolean; ends?: Result } = {}) {
+  // worker `fake:w`, the model that would otherwise run it; a subagent waited for ends with `ends`; `writes` whether a
+  // writer can be started (a launch's kit).
+  function forking(s: ReturnType<typeof setup>, o: { wait?: boolean; ends?: Result; writes?: boolean } = {}) {
     const started: { task: string; opts: Record<string, unknown> }[] = [];
     const worker = new FakeProvider("w", []);
-    const tasks: Pick<Tasks, "start" | "worker"> = {
+    const tasks: Pick<Tasks, "start" | "worker" | "writes"> = {
       worker,
+      writes: o.writes ?? false,
       start: (task, opts) => {
         s.log.push(`start ${task}`);
         started.push({ task, opts: { ...opts, ...(opts.signal && { signal: "signal" }) } });
@@ -342,6 +344,40 @@ describe("invoke, a fork skill", () => {
       }
     }
   });
+
+  // Release 12b plan, step 30 (choice 8): `agent` left out or `general-purpose` starts a writer, `Explore`, `Plan` or
+  // any other name a reader, however the skill was started; its commands run first, through the lead's gate.
+  it("starts a writer for agent left out or general-purpose, and a reader for Explore, Plan or another name, typed " +
+    "or called", async () => {
+    const cases: [string, boolean][] = [
+      ["", true], ["agent: general-purpose\n", true], ["agent: Explore\n", false], ["agent: Plan\n", false],
+      ["agent: reviewer\n", false], ["agent: explore\n", false],
+    ];
+    for (const [agent, writes] of cases)
+      for (const invokedBy of ["user", "claude"] as const) {
+        const s = setup(skillOf(front(agent)));
+        const f = forking(s, { writes: true });
+        expect(await invoke({ ...s.i, invokedBy, fork: f.fork }), `${agent} ${invokedBy}`).toMatchObject({ started: "t1" });
+        expect(f.started[0]!.opts, `${agent} ${invokedBy}`).toEqual({
+          description: "skill deploy", background: true, takenAway: ["write_file"], ...(writes && { writes: true }),
+        });
+        expect(s.log).toEqual(["ask run for /deploy: git status", "run git status", `start ${TASK}`]);
+      }
+  });
+
+  it("starts a reader when no writer can be started, agent left out", async () => {
+    const s = setup(skillOf(FORKED));
+    const f = forking(s, { writes: false });
+    await invoke({ ...s.i, fork: f.fork });
+    expect(f.started[0]!.opts).not.toHaveProperty("writes");
+  });
+
+  it("takes a writing fork's shell for disallowed-tools: Bash, and waits for it with -p", async () => {
+    const s = setup(skillOf(FORKED.replace("disallowed-tools: [Write]", "disallowed-tools: Bash")));
+    const f = forking(s, { writes: true, wait: true });
+    expect(await invoke({ ...s.i, fork: f.fork })).toEqual({ text: "found it", taken: [], notes: [] });
+    expect(f.started[0]!.opts).toEqual({ description: "skill deploy", background: false, takenAway: ["shell"], writes: true });
+  });
 });
 
 // Codex's second final review, the user's choice: ${CLAUDE_EFFORT} is the effort the skill's request really runs at:
@@ -380,6 +416,7 @@ describe("invoke, ${CLAUDE_EFFORT}", () => {
         wait: true,
         tasks: {
           worker: new Model(OPUS, "medium"),
+          writes: false,
           start: (task) => ({ id: "t1", background: false, done: Promise.resolve({ state: "done", text: task }) }) as
             SubagentTask,
         },

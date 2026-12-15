@@ -52,6 +52,10 @@ export interface Made {
   folder?: string;
 }
 
+// How a sites network is made: internal, with no gateway out and no IPv6. A writer's own network with the allowed sites
+// is made the same way (release 12b plan, step 28; writerBox.ts).
+export const INTERNAL = ["--internal", "--ipv6=false", "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated"];
+
 type Answer = Awaited<ReturnType<DockerRun>>;
 // Docker's words, without a last full stop, as they go inside the line's brackets.
 const words = (got: Answer) =>
@@ -91,10 +95,7 @@ export async function startSitesNet(
     // of one Docker never made counts as done (removeSitesNet).
     made.network = network;
     atExit.networks.add(network);
-    const created = await call([
-      "network", "create", "--internal", "--ipv6=false", "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated",
-      ...labels, network,
-    ]);
+    const created = await call(["network", "create", ...INTERNAL, ...labels, network]);
     // A Docker that refuses the option stops the launch, never a weaker network (design, section 2).
     if (failed(created)) {
       delete made.network;
@@ -159,13 +160,15 @@ export async function startSitesNet(
 // only reads and reports, as raw text, for Tachikoma to judge: the route files; the routing rules through python3's
 // netlink socket where the image has python3 (the user's answer after Step 1); a direct connection to 192.0.2.1:443, an
 // address set aside for documentation (RFC 5737); a tunnel to an unlisted name; a tunnel to the check's name that
-// opens with an SSH greeting; and a lookup of the check's name.
+// opens with an SSH greeting; and a lookup of `asked`. The proxy opens its test tunnel only for the check's name
+// (proxy.ts), so the tunnels keep it; the lead's check looks up that name too, and a writer's a name of its own (release
+// 12b plan, step 28).
 export function boxCheck(require: NodeJS.Require, args: string[], rulesPy: string): void {
   const fs: typeof import("node:fs") = require("node:fs");
   const net: typeof import("node:net") = require("node:net");
   const dns: typeof import("node:dns") = require("node:dns");
   const cp: typeof import("node:child_process") = require("node:child_process");
-  const [proxy, port, check] = args as [string, string, string];
+  const [proxy, port, check, asked] = args as [string, string, string, string];
   const read = (file: string) => {
     try {
       return fs.readFileSync(file, "utf8");
@@ -210,7 +213,7 @@ export function boxCheck(require: NodeJS.Require, args: string[], rulesPy: strin
     });
   const lookup = () =>
     new Promise((done) =>
-      dns.lookup(check, (e) => done(e ? { error: String((e as NodeJS.ErrnoException).code) } : { resolved: true })),
+      dns.lookup(asked, (e) => done(e ? { error: String((e as NodeJS.ErrnoException).code) } : { resolved: true })),
     );
   void (async () => {
     const out = {
@@ -348,8 +351,10 @@ export function routesVerdict(a: Record<string, unknown>, block: string): string
 
 // Choice 8: what lets the launch go on (question 3's list, every item), judged here from the raw answers; each failure
 // has its W8 ending, and an answer that cannot be read or understood fails (fail closed). One signal, made just before
-// the first command, covers the whole check (question 4's check limit).
-export async function checkSites(net: SitesNet, box: string, run: DockerRun = docker, limitMs = CHECK_LIMIT_MS) {
+// the first command, covers the whole check (question 4's check limit). `asked` is the name the box looks up, the
+// check's own for the lead's box; a writer's check gives one made fresh for it, and passes only on a line of the proxy's
+// holding exactly that name, as the check's own line cannot say whose lookup it was (release 12b plan, step 28).
+export async function checkSites(net: SitesNet, box: string, run: DockerRun = docker, limitMs = CHECK_LIMIT_MS, asked = net.check) {
   const signal = AbortSignal.timeout(limitMs);
   const late = `the check did not finish within ${limitMs / 1000} s`;
   const cannot = (words: string) => `the check could not run (${words.replace(/\.$/, "")})`;
@@ -382,7 +387,7 @@ export async function checkSites(net: SitesNet, box: string, run: DockerRun = do
     if (!networks || typeof networks !== "object") return cannot("Docker's description of the box could not be read");
     const joined = Object.keys(networks);
     if (joined.length !== 1 || joined[0] !== net.network) return "the box is joined to another network";
-    const exec = ["exec", "-i", box, "node", "-", net.address, String(net.port), net.check];
+    const exec = ["exec", "-i", box, "node", "-", net.address, String(net.port), net.check, asked];
     const script = await call(exec, Buffer.from(BOX_CHECK));
     if ("fail" in script) return cannot(script.fail);
     const a = json(script.out) as Record<string, Record<string, unknown> | string> | undefined;
@@ -412,7 +417,7 @@ export async function checkSites(net: SitesNet, box: string, run: DockerRun = do
     if (tunnel.after !== 0) return "the proxy let through a tunnel that did not open with a TLS greeting";
     const log = await call(["logs", net.proxy]);
     if ("fail" in log) return cannot(log.fail);
-    const seen = log.out.split("\n").some((l) => (json(l) as { lookup?: unknown } | undefined)?.lookup === net.check);
+    const seen = log.out.split("\n").some((l) => (json(l) as { lookup?: unknown } | undefined)?.lookup === asked);
     if (!seen) return "the box's lookup did not reach the proxy";
     return undefined;
   } catch (e) {

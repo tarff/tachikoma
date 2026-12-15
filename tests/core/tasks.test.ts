@@ -9,6 +9,7 @@ import { Session } from "../../src/core/session.js";
 import { Stats } from "../../src/core/stats.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
+import type { Kit } from "../../src/core/writer.js";
 import type { CompletionRequest, Message, Part, Provider, Turn } from "../../src/core/types.js";
 import { type ExecResult, MAX_TOOL_OUTPUT, type Running } from "../../src/exec/executor.js";
 import { CommandLog, deliver } from "../../src/exec/log.js";
@@ -30,7 +31,7 @@ async function setup(
     max?: number; ask?: Ask; transcript?: () => Transcript | undefined;
     limits?: { started: number; moved: number; most: number };
     commandEnded?: () => void;
-    budget?: Budget; fallback?: Provider; interactive?: boolean;
+    budget?: Budget; fallback?: Provider; interactive?: boolean; kit?: Kit;
   } = {},
 ) {
   const bus = new Bus();
@@ -49,6 +50,7 @@ async function setup(
     ...(opts.budget && { budget: opts.budget }),
     ...(opts.fallback && { fallback: opts.fallback }),
     ...(opts.interactive !== undefined && { interactive: opts.interactive }),
+    ...(opts.kit && { kit: opts.kit }),
   });
   return { bus, tasks, ctx, errors: collectErrors(bus) };
 }
@@ -70,6 +72,31 @@ describe("Tasks", () => {
     expect(await t.done).toEqual({ state: "done", text: "It is in src/auth.ts:12" });
     expect(tasks.all[0]!.state).toBe("done");
     expect(tasks.take()).toEqual([]); // the waiting delegate call had it
+  });
+
+  // Release 12b plan, step 18: with a writer's kit given, a subagent started without `writes` is a reader, as before.
+  it("starts a reader as before when the launch gives a writer's kit: its tools, its prompt, its root and a gate in no copy", async () => {
+    const made = vi.spyOn(PermissionGate.prototype, "for");
+    onTestFinished(() => made.mockRestore());
+    const worker = new Held();
+    const never = async () => {
+      throw new Error("no merge for a reader");
+    };
+    const kit: Kit = { folder: "no folder", data: "no data folder", session: () => "s1", tools: [], instructions: "kit", merge: never };
+    const { tasks, ctx } = await setup(worker, { kit });
+    writeFileSync(path.join(ctx.root, "a.txt"), "hello\n");
+    const t = tasks.start("find x", { background: false });
+    await settle();
+    expect([t.writes, t.stage, t.state]).toEqual([undefined, undefined, "running"]);
+    expect(worker.asked[0]!.system).toBe("sub");
+    expect(worker.asked[0]!.tools.map((s) => s.name)).toEqual(["read_file"]);
+    expect(made.mock.calls.map((c) => c[2] === true)).toEqual([false]); // not a writer's gate
+    worker.answer(callTool("c1", "read_file", { path: "a.txt" }));
+    await settle();
+    expect(worker.asked[1]!.messages.at(-1)!.parts).toEqual([{ type: "tool_result", callId: "c1", output: "     1\thello", isError: false }]);
+    worker.answer("found");
+    expect(await t.done).toEqual({ state: "done", text: "found" });
+    expect(existsSync(path.join(ctx.root, "no data folder"))).toBe(false);
   });
 
   // Release 7 plan, choice 6: a subagent's brief is the lead's words, so the judge never takes it for the user's.

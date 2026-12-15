@@ -351,6 +351,17 @@ describe("the proxy: tunnels", () => {
     expect(p.connects()).toEqual([]);
     expect(far.bytes()).toBe(0);
   });
+
+  // Release 12b plan, step 28: a writer's lookup name is never a tunnel's: only the check's own name is answered.
+  it("a tunnel to a name of one label in front of the check's name is refused with line 5, nothing looked up", async () => {
+    const far = await farSide({ echo: true });
+    const p = await startProxy([], TABLE, far.port);
+    const c = client(p.port);
+    c.write(CONNECT(`ab12.${CHECK}:443`));
+    expect((await c.wait()).startsWith(`HTTP/1.1 403 ${LINE5(`ab12.${CHECK}:443`)}\r\n`)).toBe(true);
+    expect(p.lookups()).toEqual([]);
+    expect(p.connects()).toEqual([]);
+  });
 });
 
 const OK = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
@@ -534,6 +545,33 @@ describe("the proxy: lookups and the file", () => {
     expect(Buffer.from(t, "latin1")[5]! & 0x0f).toBe(5);
     await new Promise((r) => setTimeout(r, 50));
     expect(p.out.slice(1)).toEqual([JSON.stringify({ lookup: CHECK }), JSON.stringify({ lookup: CHECK })]);
+    expect(p.lookups()).toEqual([]);
+  });
+
+  // Release 12b plan, step 28: a writer's check looks up a name of one label in front of the check's name, made fresh
+  // for it, so the line says whose lookup arrived. The check's own name keeps today's line; any other name, two labels
+  // in front included, writes none; every lookup is refused.
+  it("a lookup of one label in front of the check's name writes a line holding that name, and is refused", async () => {
+    const far = await farSide({ echo: true });
+    const p = await startProxy([GITHUB], TABLE, far.port);
+    const udp = dgram.createSocket("udp4");
+    onTestFinished(() => void udp.close());
+    const ask = (name: string) =>
+      new Promise<Buffer>((done) => {
+        udp.once("message", done);
+        udp.send(question(name), p.udp, "127.0.0.1");
+      });
+    const names = [`ab12.${CHECK}`, CHECK, `x.ab12.${CHECK}`, `ab12${CHECK}`, "github.com", `CD34.${CHECK.toUpperCase()}`];
+    for (const name of names) {
+      const a = await ask(name);
+      expect([name, a.readUInt16BE(0), a[2]! & 0x80, a[3]! & 0x0f, a.readUInt16BE(6)]).toEqual([name, 0x1234, 0x80, 5, 0]);
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    expect(p.out.slice(1)).toEqual([
+      JSON.stringify({ lookup: `ab12.${CHECK}` }),
+      JSON.stringify({ lookup: CHECK }),
+      JSON.stringify({ lookup: `cd34.${CHECK}` }),
+    ]);
     expect(p.lookups()).toEqual([]);
   });
 

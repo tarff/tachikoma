@@ -158,6 +158,7 @@ function refs(): PhaseRefs {
   return {
     ended: { current: false },
     leaving: { current: false },
+    showing: { current: null },
     printed: { current: null },
     drawn: { current: { picker: false, question: false } },
     listOpen: { current: false },
@@ -210,6 +211,19 @@ describe("phaseInputs", () => {
     });
     r.ended.current = true;
     expect(phaseInputs(r).ended).toBe(true);
+  });
+
+  // Release 12b plan, step 20: a merge's changes shown from its question (the changes key) are the review screen, which
+  // reads its own keys, as at copy mode's leaving.
+  it("gives the keys to the review screen while a merge question's changes are shown", () => {
+    const r = refs();
+    r.drawn.current = { picker: false, question: true };
+    r.questions.current = [{}];
+    r.showing.current = {};
+    expect(phaseInputs(r).review).toBe(true);
+    expect(now(phaseInputs(r)).phase.kind).toBe("review");
+    r.showing.current = null;
+    expect(now(phaseInputs(r)).phase.kind).toBe("question");
   });
 
   it("counts a menu as the prompt unless asked to find it", () => {

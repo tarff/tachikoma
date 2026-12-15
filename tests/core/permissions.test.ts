@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { type Action, type Ask, type Decider, type Decision, Declined, type Mode, needsApproval, PermissionGate, StartAgain, StoppedFirst, visible } from "../../src/core/permissions.js";
+import { Bus } from "../../src/core/bus.js";
+import { type Action, type Ask, type Decider, type Decision, Declined, type Judge, type MergeChanges, type Mode, needsApproval, type Own, type Owner, PermissionGate, StartAgain, StoppedFirst, visible } from "../../src/core/permissions.js";
+import { outsideCopy } from "../../src/core/writerText.js";
 
 const act = (kind: Action["kind"], outside = false): Action => ({ kind, outside, summary: `${kind}${outside ? " outside" : ""}` });
 
@@ -906,5 +908,282 @@ describe("the gate's PermissionRequest decider", () => {
       await expect(gate.deciding(stopping(two)).putHookAsk("shell {}", "", false, false, two.signal)).rejects.toBeInstanceOf(StoppedFirst);
       expect([ends, log]).toEqual([ends, []]);
     }
+  });
+});
+
+// Release 12b plan, step 4: a gate made from a subagent's gate (a writer's own subagent's) has the lead's gate as its
+// top, so auto's counts, its pause and the version are the lead's at every level; its questions reach the window's
+// asker naming the nested subagent; and the judge is handed the parent's calls then its own. A writer's gate passes a
+// write in its copy unasked and unjudged in every mode, and refuses a read or write outside its copy with W64, as does
+// a reader's gate made from a writer's.
+describe("a nested gate and a writer's gate", () => {
+  type Asked = { summary: string; owner?: string; note?: string };
+  const ownerOf = (name: string, stopped: string[] = []): Owner => ({ name, signal: new AbortController().signal, stop: () => stopped.push(name) });
+  const gateIn = (mode: Mode, answer = true, judge: Judge = async () => ({ allow: false, reason: "No." }), options: ConstructorParameters<typeof PermissionGate>[3] = {}) => {
+    const asked: Asked[] = [];
+    const owners: (Owner | undefined)[] = [];
+    let judged = 0;
+    const gate = new PermissionGate(
+      mode,
+      async (summary, _detail, owner, _plain, _warnings, note) => {
+        asked.push({ summary, ...(owner ? { owner: owner.name } : {}), ...(note ? { note } : {}) });
+        owners.push(owner);
+        return answer;
+      },
+      options.headless ? "Not allowed in -p mode" : undefined,
+      { judge: (action, signal, own) => (judged++, judge(action, signal, own)), ...options },
+    );
+    return { gate, asked, owners, judged: () => judged };
+  };
+  const ownOf = (calls: { name: string; input: unknown }[], bus = new Bus()): Own => ({ calls: () => calls, bus });
+  const inside: Action = { kind: "write", outside: false, summary: "write /c/a.txt" };
+  const protectedInside: Action = { kind: "write", outside: false, summary: "write /c/.husky/pre-commit", path: "/c/.husky/pre-commit", protectedPart: ".husky" };
+  const outsideRead: Action = { kind: "read", outside: true, summary: "read /q/a.txt" };
+  const outsideWrite: Action = { kind: "write", outside: true, summary: "edit /q/b.txt" };
+  const run: Action = { kind: "shell", outside: false, summary: "run: echo hi", command: "echo hi" };
+  const mcp: Action = { kind: "mcp", outside: true, summary: 's: echo {"text":"hi"}' };
+  const PAUSED = "Auto mode paused after 3 refusals; approving this resumes it.";
+
+  it("counts a nested gate's judge refusals on the lead's gate, whose pause then asks the lead's own action", async () => {
+    const { gate, asked } = gateIn("auto", false);
+    const child = gate.for(ownerOf("t1"), undefined, true).for(ownerOf("t3"));
+    for (let i = 0; i < 3; i++) await expect(child.require(run)).rejects.toThrow("The judge refused: No.");
+    await expect(gate.require(run)).rejects.toThrow("The user declined: run: echo hi");
+    expect(asked).toEqual([{ summary: "run: echo hi", note: PAUSED }]);
+  });
+
+  it("voids a nested gate's pending judge answer when the lead's mode changes, and decides again", async () => {
+    let release!: () => void;
+    const first = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    const judge: Judge = async () => {
+      calls++;
+      if (calls === 1) await first;
+      return { allow: true };
+    };
+    const { gate } = gateIn("auto", true, judge);
+    const child = gate.for(ownerOf("t1"), undefined, true).for(ownerOf("t3"));
+    const pending = child.require(run);
+    await Promise.resolve();
+    gate.mode = "auto"; // leaves auto and comes back, as far as the version is concerned
+    release();
+    await pending;
+    expect(calls).toBe(2);
+  });
+
+  it("asks a nested gate's question through the window's asker, naming the nested subagent, whose stop is its own", async () => {
+    const { gate, asked, owners } = gateIn("ask");
+    const stopped: string[] = [];
+    const child = gate.for(ownerOf("t1", stopped), undefined, true).for(ownerOf("t3", stopped));
+    await child.require(run);
+    expect(asked).toEqual([{ summary: "run: echo hi", owner: "t3" }]);
+    owners[0]!.stop();
+    expect(stopped).toEqual(["t3"]);
+  });
+
+  it("hands the judge the parent's calls, its delegate call included, then the nested subagent's, with the nested bus", async () => {
+    const seen: { calls: unknown[]; bus?: Bus }[] = [];
+    const { gate } = gateIn("auto", true, async (_action, _signal, own) => (seen.push({ calls: own?.calls() ?? [], ...(own ? { bus: own.bus } : {}) }), { allow: true }));
+    const parentCalls = [{ name: "read_file", input: { path: "a" } }, { name: "delegate", input: { task: "look", write: true } }];
+    const childCalls = [{ name: "find_files", input: { pattern: "*.ts" } }];
+    const childBus = new Bus();
+    const child = gate.for(ownerOf("t1"), ownOf(parentCalls), true).for(ownerOf("t3"), ownOf(childCalls, childBus));
+    await child.require(run);
+    expect(seen).toEqual([{ calls: [...parentCalls, ...childCalls], bus: childBus }]);
+    expect(seen[0]!.bus).toBe(childBus);
+  });
+
+  // Step 4's review: a nested gate made without calls of its own still hands the judge its parent's, with the parent's bus.
+  it("hands the judge the parent's calls for a nested gate made without calls of its own", async () => {
+    const seen: { calls: unknown[]; bus?: Bus }[] = [];
+    const { gate } = gateIn("auto", true, async (_action, _signal, own) => (seen.push({ calls: own?.calls() ?? [], ...(own ? { bus: own.bus } : {}) }), { allow: true }));
+    const parentCalls = [{ name: "delegate", input: { task: "look", write: true } }];
+    const parentBus = new Bus();
+    const child = gate.for(ownerOf("t1"), ownOf(parentCalls, parentBus), true).for(ownerOf("t3"));
+    await child.require(run);
+    expect(seen).toEqual([{ calls: parentCalls, bus: parentBus }]);
+    expect(seen[0]!.bus).toBe(parentBus);
+  });
+
+  it("gives the top gate's version, which a change of the mode or the rules raises, read the same through a nested gate", () => {
+    const { gate } = gateIn("ask");
+    const child = gate.for(ownerOf("t1"), undefined, true).for(ownerOf("t3"));
+    const start = gate.version;
+    expect(typeof start).toBe("number");
+    expect(child.version).toBe(start);
+    gate.mode = "auto";
+    const moved = gate.version;
+    expect(moved).not.toBe(start);
+    expect(child.version).toBe(moved);
+    gate.rules = { add: ["make deploy"], off: [] };
+    expect(gate.version).not.toBe(moved);
+    expect(child.version).toBe(gate.version);
+  });
+
+  it.each(["ask", "project", "auto", "never"] as const)("passes a writer's write in its copy in %s, protected or not, in a window and headless, unasked and unjudged", async (mode) => {
+    for (const headless of [false, true]) {
+      const { gate, asked, judged } = gateIn(mode, false, undefined, { headless });
+      const writer = gate.for(ownerOf("t1"), undefined, true);
+      await expect(writer.require(inside)).resolves.toBeUndefined();
+      await expect(writer.require(protectedInside)).resolves.toBeUndefined();
+      expect([headless, asked, judged()]).toEqual([headless, [], 0]);
+    }
+  });
+
+  it.each(["ask", "project", "auto", "never"] as const)("refuses a writer's read and write outside its copy with W64 in %s, as a reader's it started, asking and judging nobody", async (mode) => {
+    const { gate, asked, judged } = gateIn(mode, true, async () => ({ allow: true }));
+    const writer = gate.for(ownerOf("t1"), undefined, true);
+    const reader = writer.for(ownerOf("t3"));
+    for (const g of [writer, reader]) {
+      await expect(g.require(outsideRead)).rejects.toThrow(new Declined(outsideCopy("/q/a.txt")));
+      await expect(g.require(outsideWrite)).rejects.toThrow(new Declined(outsideCopy("/q/b.txt")));
+      await expect(g.require(outsideWrite)).rejects.toBeInstanceOf(Declined);
+    }
+    expect([asked, judged()]).toEqual([[], 0]);
+  });
+
+  it("asks a writer's shell action in ask and sends it to the judge in auto, as for any subagent", async () => {
+    const ask = gateIn("ask");
+    await ask.gate.for(ownerOf("t1"), undefined, true).require(run);
+    expect([ask.asked, ask.judged()]).toEqual([[{ summary: "run: echo hi", owner: "t1" }], 0]);
+    const auto = gateIn("auto", true, async () => ({ allow: true }));
+    await auto.gate.for(ownerOf("t1"), undefined, true).require(run);
+    expect([auto.asked, auto.judged()]).toEqual([[], 1]);
+  });
+
+  it("asks a writer's MCP action in ask, judges it in auto, asks it in a paused auto, and refuses it headless", async () => {
+    const ask = gateIn("ask");
+    await ask.gate.for(ownerOf("t1"), undefined, true).require(mcp);
+    expect([ask.asked, ask.judged()]).toEqual([[{ summary: mcp.summary, owner: "t1" }], 0]);
+    const auto = gateIn("auto", false);
+    const writer = auto.gate.for(ownerOf("t1"), undefined, true);
+    await expect(writer.require(mcp)).rejects.toThrow("The judge refused: No.");
+    expect([auto.asked, auto.judged()]).toEqual([[], 1]);
+    for (let i = 0; i < 2; i++) await expect(writer.require(mcp)).rejects.toThrow("The judge refused: No.");
+    await expect(writer.require(mcp)).rejects.toThrow(`The user declined: ${mcp.summary}`);
+    expect([auto.asked, auto.judged()]).toEqual([[{ summary: mcp.summary, owner: "t1", note: PAUSED }], 3]);
+    const headless = gateIn("ask", false, undefined, { headless: true });
+    await expect(headless.gate.for(ownerOf("t1"), undefined, true).require(mcp)).rejects.toThrow(`Not allowed in -p mode: ${mcp.summary}`);
+  });
+});
+
+// Release 12b plan, step 19 (A12): a writer's merge asks through the lead's gate. One question about several files (W73,
+// W74), put as the gate puts its own, with the owner the gate was made for, auto's pause line as its note while paused
+// and a yes lifting the pause, and -p's refusal reported; and auto mode's judge asked about one protected file, its
+// refusal counted on the lead's gate, its answer thrown away when the mode changes while it is out.
+describe("a merge's question and its judge", () => {
+  type Asked = { summary: string; detail?: string; owner?: string; note?: string };
+  const PAUSED = "Auto mode paused after 3 refusals; approving this resumes it.";
+  const run: Action = { kind: "shell", outside: false, summary: "run: echo hi", command: "echo hi" };
+  const question = { summary: "merge t2 (fix it)'s changes into your project: 2 files", detail: "changed a.txt\nadded b.txt", note: "d shows the changes" };
+  const file: Action = { kind: "write", outside: false, summary: "merge t2's change to .husky/pre-commit", detail: "echo hi\n", protectedPart: ".husky" };
+  const gateIn = (mode: Mode, answer: () => boolean | Promise<boolean> = () => true, judge: Judge = async () => ({ allow: false, reason: "No." }), headless = false) => {
+    const asked: Asked[] = [];
+    const judged: { action: Action; own?: Own }[] = [];
+    const gate = new PermissionGate(
+      mode,
+      async (summary, detail, owner, _plain, _warnings, note) => {
+        asked.push({ summary, ...(detail === undefined ? {} : { detail }), ...(owner ? { owner: owner.name } : {}), ...(note ? { note } : {}) });
+        return answer();
+      },
+      headless ? "Not allowed in -p mode" : undefined,
+      { judge: (action, signal, own) => (judged.push({ action, ...(own ? { own } : {}) }), judge(action, signal, own)), headless },
+    );
+    return { gate, asked, judged };
+  };
+  const merging = (stop = new AbortController()): Owner => ({ name: "t2 (fix it)", signal: stop.signal, stop: () => stop.abort(), id: "t2" });
+
+  it("puts one question as the gate's own, its summary escaped, with its detail, its note and the owner it was made for", async () => {
+    const { gate, asked } = gateIn("ask");
+    const esc = String.fromCharCode(27);
+    const g = gate.for(merging());
+    await expect(g.mergeAsks({ ...question, summary: `merge t2 (a${esc}b)'s changes into your project: 1 file` }, new AbortController().signal)).resolves.toBe("yes");
+    expect(asked).toEqual([{ summary: "merge t2 (a\\u001bb)'s changes into your project: 1 file", detail: question.detail, owner: "t2 (fix it)", note: question.note }]);
+    const no = gateIn("project", () => false);
+    await expect(no.gate.for(merging()).mergeAsks(question, new AbortController().signal)).resolves.toBe("no");
+  });
+
+  // Step 20: the copy a merge question's changes key shows reaches the window's asker through every gate made from the
+  // lead's, as the rest of the question does.
+  it("hands the asker the copy the merge question's changes key shows, through the gates made from the lead's", async () => {
+    const seen: unknown[] = [];
+    const gate = new PermissionGate("ask", async (...args) => (seen.push(args[9]), true));
+    const changes = { session: "s1", folder: "/made/up/t2", manifest: {} as MergeChanges["manifest"], protection: { hooks: [], files: [] } };
+    await gate.for(merging()).mergeAsks(question, new AbortController().signal, changes);
+    await gate.for(merging()).for(merging()).mergeAsks(question, new AbortController().signal, changes);
+    await gate.noting(() => undefined).mergeAsks(question, new AbortController().signal, changes);
+    await gate.for(merging()).mergeAsks(question, new AbortController().signal);
+    expect(seen).toEqual([changes, changes, changes, undefined]);
+  });
+
+  it("gives auto's pause line as the note while paused, and a yes lifts the pause as a yes to the gate's own question does", async () => {
+    let yes = false;
+    const { gate, asked, judged } = gateIn("auto", () => yes);
+    for (let i = 0; i < 3; i++) await expect(gate.require(run)).rejects.toThrow("The judge refused: No.");
+    expect(gate.paused).toBe(true);
+    const g = gate.for(merging());
+    expect(g.paused).toBe(true);
+    await expect(g.mergeAsks(question, new AbortController().signal)).resolves.toBe("no");
+    expect(gate.paused).toBe(true);
+    yes = true;
+    await expect(g.mergeAsks(question, new AbortController().signal)).resolves.toBe("yes");
+    expect(asked.map((a) => a.note)).toEqual([PAUSED, PAUSED]);
+    expect(gate.paused).toBe(false);
+    await expect(gate.require(run)).rejects.toThrow("The judge refused: No.");
+    expect(judged).toHaveLength(4);
+  });
+
+  it("is not paused outside auto, nor headless", async () => {
+    expect(gateIn("ask").gate.paused).toBe(false);
+    const { gate } = gateIn("auto", () => false, undefined, true);
+    for (let i = 0; i < 3; i++) await expect(gate.require(run)).rejects.toThrow("The judge refused: No.");
+    expect(gate.paused).toBe(false);
+  });
+
+  it("headless, reports the refusal through its ask and answers nobody", async () => {
+    const { gate, asked } = gateIn("ask", () => false, undefined, true);
+    await expect(gate.for(merging()).mergeAsks(question, new AbortController().signal)).resolves.toBe("nobody");
+    expect(asked).toEqual([{ summary: question.summary, detail: question.detail, owner: "t2 (fix it)", note: question.note }]);
+  });
+
+  it("throws StoppedFirst for a yes given after the merge's stop", async () => {
+    const stop = new AbortController();
+    const { gate } = gateIn("ask", () => (stop.abort(), true));
+    await expect(gate.for(merging(stop)).mergeAsks(question, stop.signal)).rejects.toBeInstanceOf(StoppedFirst);
+  });
+
+  it("judges one file of a merge with the calls it is handed, its refusals counted on the lead's gate", async () => {
+    const allowing = gateIn("auto", () => true, async () => ({ allow: true }));
+    const own: Own = { calls: () => [{ name: "write_file", input: { path: "a" } }], bus: new Bus() };
+    await expect(allowing.gate.for(merging(), own).mergeJudged(file, new AbortController().signal)).resolves.toBe(true);
+    expect(allowing.judged).toEqual([{ action: file, own }]);
+    expect(allowing.asked).toEqual([]);
+    const { gate, asked } = gateIn("auto");
+    const g = gate.for(merging(), own);
+    for (let i = 0; i < 3; i++) {
+      const err = await g.mergeJudged(file, new AbortController().signal).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Declined);
+      expect((err as Declined).judged).toEqual({ allow: false, reason: "No." });
+    }
+    expect(gate.paused).toBe(true);
+    expect(asked).toEqual([]);
+  });
+
+  it("throws the judge's answer away when the mode changes while it is out, answering false and asking nobody", async () => {
+    let release!: () => void;
+    const out = new Promise<void>((r) => (release = r));
+    const { gate, asked, judged } = gateIn("auto", () => true, async () => (await out, { allow: true }));
+    const pending = gate.for(merging()).mergeJudged(file, new AbortController().signal);
+    await Promise.resolve();
+    gate.mode = "ask";
+    release();
+    await expect(pending).resolves.toBe(false);
+    expect([asked, judged.length]).toEqual([[], 1]);
+  });
+
+  it("throws StoppedFirst when the merge's stop comes while the judge decides", async () => {
+    const stop = new AbortController();
+    const { gate } = gateIn("auto", () => true, async () => (stop.abort(), { allow: true }));
+    await expect(gate.for(merging(stop)).mergeJudged(file, stop.signal)).rejects.toBeInstanceOf(StoppedFirst);
   });
 });

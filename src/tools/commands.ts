@@ -31,8 +31,16 @@ type Way = { end: ExecResult } | "cancelled" | "timeout" | "moved";
 // A foreground command runs until its end, Esc, its timeout or Ctrl+B; a background one joins the task list at once
 // (background commands design, "What the model gets", "A command that runs long"; plan, choices 10-13). shell_output
 // and stop_task come with it (Task 6). Under -p the shell tool's description ends with W59, its figures the limits
-// cli.tsx gives the task list under -p (release 12a plan, section 3.16 and step 26).
-export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolean }): Tool[] {
+// cli.tsx gives the task list under -p (release 12a plan, section 3.16 and step 26). `parent`: a writer's own (release
+// 12b plan, step 26; A16 and answer 89): its background commands are recorded as its, so their endings go to it, and its
+// shell_output and stop_task see only its own tasks, any other id getting the "No task" line.
+export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolean; parent?: string }): Tool[] {
+  const { parent } = opts;
+  const find = (id: string) => {
+    const t = tasks.get(id);
+    return t && (parent === undefined || t.parent === parent) ? t : undefined;
+  };
+  const owned = parent === undefined ? {} : { parent };
   const shell = defineTool(
     "shell",
     `Run a command with ${opts.shell} in the project root and return its output. ` +
@@ -52,7 +60,7 @@ export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolea
       if (ctx.signal?.aborted) throw new Error("Cancelled");
       tasks.admitCommand(); // after the permission, just before the start (release 12a plan, step 17)
       // A window's background command has no time limit; under -p its timeout is its limit (design, "What the model gets").
-      const t = tasks.adopt(ctx.executor.start(command, ctx.root), { command, ...(opts.headless && timeout !== undefined ? { limit: timeout } : {}) });
+      const t = tasks.adopt(ctx.executor.start(command, ctx.root), { command, ...owned, ...(opts.headless && timeout !== undefined ? { limit: timeout } : {}) });
       ctx.mayHaveChanged?.(); // a command started may write anything (release 11 plan, step 15; Q10 (i)(a))
       ctx.running?.();
       return `Started ${t.id} in the background.`;
@@ -87,7 +95,7 @@ export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolea
     }
     if (way === "timeout" || way === "moved") {
       // What it printed so far stays in its log, unread, so the first shell_output gives it (design, "A command that runs long").
-      const t = tasks.adopt(run, { command, moved: true, started });
+      const t = tasks.adopt(run, { command, moved: true, started, ...owned });
       const { id } = t;
       ctx.running?.(() => t.state === "done"); // `done`: it ended by itself with exit code 0 (tasks.ts)
       if (way === "moved") return `Moved to the background as ${id} by the user.`;
@@ -129,7 +137,7 @@ export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolea
     "Read what a background command has printed since you last read it, and whether it has ended. Give its id, such as t4.",
     z.object({ id: z.string().min(1) }),
     async ({ id }) => {
-      const t = tasks.get(id);
+      const t = find(id);
       if (!t) return `No task ${id}.`;
       if (t.kind === "subagent") return `${id} is a subagent, not a command; its answer comes in a message.`;
       if (t.state !== "running") tasks.told(id);
@@ -143,7 +151,7 @@ export function shellTools(tasks: Tasks, opts: { shell: string; headless: boolea
     "Stop a background command or a background subagent by its id, such as t4.",
     z.object({ id: z.string().min(1) }),
     async ({ id }, ctx) => {
-      const t = tasks.get(id);
+      const t = find(id);
       if (!t) return `No task ${id}.`;
       // A command in the box is still running until its kill has run there; a kill that failed is said here, so its entry
       // goes, unless Esc ended the wait first (user choice 36, PR #18 review and its second review). A stop already on its

@@ -7,6 +7,7 @@ import type { Effort } from "../providers/anthropic.js";
 import { type Combined, canBlock, combine, commandOf, decides, type Outcome, outcomeOf } from "./answer.js";
 import { type Event, type Hook, type HooksConfig, matches } from "./config.js";
 import { callHook, type Ran, runHook } from "./run.js";
+import { agentType } from "./tools.js";
 
 // The object a session fires events through (release 8b plan, Task 4): it picks the event's hooks, runs them at once,
 // sends each the common fields in Claude Code's names, combines their answers, and says their failures and messages.
@@ -20,8 +21,10 @@ export interface Where {
   mode: () => Mode;
   effort: () => Effort | undefined;
   lead: () => string;
-  agent?: { id: string; transcript?: string };
+  agent?: Agent;
 }
+// A subagent's own fields; `writes`: a writer, named general-purpose to hooks (release 12b plan, step 23).
+interface Agent { id: string; transcript?: string; writes?: boolean }
 // For Ctrl+O (release 8b plan, choice 24); `match`, what the event's matchers were matched against, names a tool hook's
 // tool, for the line saying its updatedToolOutput was not used.
 export interface Run { event: Event; hook: Hook; ran: Ran; outcome: Outcome; match?: string }
@@ -101,6 +104,8 @@ export class Hooks {
   #runs: Run[] = [];
   #next: Next = { runs: [] };
   #began?: Next; // the outside runs the list now shown began with, at beginTurn
+  // A writer's own servers, which its mcp_tool hooks call in place of the lead's (for; release 12b plan, step 29).
+  #servers?: Servers;
 
   constructor(config: HooksConfig, where: Where, bus: Bus, budget?: Budget) {
     this.#shared = { config, left: new AbortController(), async: new Set(), ...(budget && { budget }) };
@@ -190,11 +195,21 @@ export class Hooks {
     };
   }
 
-  // A subagent's: the same hooks, its own fields and bus.
-  for(agent: { id: string; transcript?: string }, bus: Bus): Hooks {
-    const hooks = new Hooks(this.#shared.config, { ...this.#where, agent }, bus);
+  // A subagent's: the same hooks, its own fields and bus. `root`: the folder its hooks run in and are sent as cwd, a
+  // writer's copy's work/ with the sandbox off, or else the lead's (release 12b plan, step 23, choice 17). `servers`: a
+  // writer's own, with the sandbox on, which its mcp_tool hooks call: its own copy of each box server, and the lead's host
+  // and remote servers through them (Servers.writer; release 12b plan, step 29); without them, the lead's.
+  for(agent: Agent, bus: Bus, root = this.#where.root, servers?: Servers): Hooks {
+    const hooks = new Hooks(this.#shared.config, { ...this.#where, root, agent }, bus);
     hooks.#shared = this.#shared;
+    hooks.#servers = servers;
     return hooks;
+  }
+
+  // Claude Code's name for the subagent these hooks are a subagent's, which its SubagentStart and SubagentStop are
+  // matched on; none for the lead's.
+  get agentType(): string | undefined {
+    return this.#where.agent && agentType(this.#where.agent.writes);
   }
 
   // A new prompt_id for each prompt the user sends (release 8b design, "What a hook is sent").
@@ -283,11 +298,12 @@ export class Hooks {
       let ran: Ran;
       const working = budget?.work(); // working time while it runs (A14)
       try {
-        // runHook adds commandEnv and CLAUDE_PROJECT_DIR; the folder is the project's root (release 8b plan, choice 3). An
-        // mcp_tool hook calls its server under the same limit (release 8c plan, Task 8), waiting for one still starting only
-        // where its hooks can block (choice 21).
+        // runHook adds commandEnv and CLAUDE_PROJECT_DIR; the folder is the project's root (release 8b plan, choice
+        // 3), a writer's copy's with the sandbox off, which CLAUDE_PROJECT_DIR names then (release 12b plan, step 23).
+        // An mcp_tool hook calls its server under the same limit (release 8c plan, Task 8), waiting for one still
+        // starting only where its hooks can block (choice 21).
         ran = hook.mcp
-          ? await callHook(hook.mcp, input, { servers: this.#shared.servers, limit, signal, wait: canBlock(event) })
+          ? await callHook(hook.mcp, input, { servers: this.#servers ?? this.#shared.servers, limit, signal, wait: canBlock(event) })
           : await runHook(hook, input, { cwd: this.#where.root, env: process.env, limit, signal });
       } finally {
         working?.();
@@ -381,8 +397,9 @@ export class Hooks {
       permission_mode: MODE_NAMES[w.mode()],
       ...(promptId ? { prompt_id: promptId } : {}),
       ...(effort ? { effort: { level: effort } } : {}),
-      // Claude Code's name for its read-only subagent, as Tachikoma's subagents only read (design).
-      ...(w.agent ? { agent_id: w.agent.id, agent_type: "Explore" } : {}),
+      // Claude Code's name for its read-only subagent for a reader (design), its writing one's for a writer (release
+      // 12b plan, step 23).
+      ...(w.agent ? { agent_id: w.agent.id, agent_type: agentType(w.agent.writes) } : {}),
       ...fields,
     };
   }

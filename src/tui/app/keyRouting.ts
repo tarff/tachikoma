@@ -90,7 +90,8 @@ export const keyRouting = (ui: UI, fns: Fns) => {
   // hides the others. In copy mode's review the review reads every key itself (Review.tsx; release 7 plan, Task 21).
   // While leaving, Ctrl-C, reserved, does one thing: it cuts the wait for search's refresh, if there is one (queue.ts,
   // refreshed; release 11 plan, step 17), or, earlier, the close's wait for the budget's stop of the tasks, as a second
-  // close (queue.ts, leave; release 12a plan, step 20's review).
+  // close (queue.ts, leave; release 12a plan, step 20's review), or its wait for writers still ending, a merge being
+  // written among them, the same way (queue.ts, closeAll; release 12b plan, step 21's review).
   const onInput = (ch: string, key: Key) => {
     const h = ui.happening(() => fns.menuFor(ui.editor.current) !== null);
     if (h.phase.kind === "review" && key.ctrl && ch === "c") {
@@ -143,6 +144,10 @@ export const keyRouting = (ui: UI, fns: Fns) => {
       } else if (action === "confirm:yes" || action === "confirm:no") {
         // Esc, as n: that action only; the turn goes on
         ui.question!.answer(action === "confirm:yes", action === "confirm:yes" ? yes : no);
+      } else if (action === "confirm:changes") {
+        // A merge question's changes, read-only, in the App's place until left; the question stays open (release 12b
+        // plan, step 20). Any other question has none to show.
+        if (ui.question!.changes) ui.showing.current = ui.question!;
       } else if (action) fns.everywhere(action, h);
     } else if (kind === "detail") fns.detailKey(ui.detail.current!, h, got, ch, key);
     else if (kind === "search") fns.searchKey(h, got, ch, key);

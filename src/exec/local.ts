@@ -1,17 +1,17 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { type BigIntStats, type Dirent, realpathSync } from "node:fs";
-import { type FileHandle, lstat, mkdir, open, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { type FileHandle, lstat, mkdir, open, readdir, readFile, readlink, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable } from "node:stream";
 import type { Shell } from "../safety/split.js";
-import { leaves, resolveIn } from "../tools/files.js";
+import { leaves, type Place, resolveIn } from "../tools/files.js";
 import { filesIn, findIn, searchIn } from "../tools/search.js";
 import { gitBranch } from "../tui/git.js";
 import { commandEnv, gitBash, onPath, system32 } from "./env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "./executor.js";
 import { CommandLog } from "./log.js";
-import type { Flight, Left, Made, Match, Workspace } from "./workspace.js";
+import type { Flight, Left, Made, Match, TreeEntry, Workspace } from "./workspace.js";
 
 export function shellFor(platform: NodeJS.Platform = process.platform): { name: string; argv: (command: string) => string[] } {
   if (platform === "win32") {
@@ -173,11 +173,16 @@ export class LocalExecutor implements Executor {
 
 // The project's files on the host (workspace.ts): today's code for each, unchanged (plan, Task 13). The checks a path
 // needs before it is read (the gate's question) are the caller's; find and search take `start` as resolve does.
+// `places`: the folders inside the data folder its file tools may use (files.ts, Place), as its maker gives them;
+// resolve, find and search each honour them (release 12b plan, step 6).
 export class LocalWorkspace implements Workspace {
-  constructor(readonly root: string) {}
+  constructor(
+    readonly root: string,
+    readonly places: readonly Place[] = [],
+  ) {}
 
   async resolve(p: string, opts?: { trusted?: boolean }) {
-    return resolveIn(this.root, p, opts);
+    return resolveIn(this.root, p, { ...opts, places: this.places });
   }
 
   readText(abs: string): Promise<string> {
@@ -191,13 +196,13 @@ export class LocalWorkspace implements Workspace {
   }
 
   find(start: string, pattern: string, signal?: AbortSignal): Promise<string[]> {
-    const { abs, outside } = resolveIn(this.root, start);
-    return findIn(this.root, filesIn(this.root, abs, outside, signal), pattern);
+    const { abs, outside } = resolveIn(this.root, start, { places: this.places });
+    return findIn(this.root, filesIn(this.root, abs, outside, signal, undefined, this.places), pattern);
   }
 
   search(start: string, pattern: string, glob: string | undefined, signal?: AbortSignal): Promise<{ matches: Match[]; beyond: number }> {
-    const { abs, outside } = resolveIn(this.root, start);
-    return searchIn(this.root, filesIn(this.root, abs, outside, signal), pattern, glob, signal);
+    const { abs, outside } = resolveIn(this.root, start, { places: this.places });
+    return searchIn(this.root, filesIn(this.root, abs, outside, signal, undefined, this.places), pattern, glob, signal, this.places);
   }
 
   async branch(): Promise<string | null> {
@@ -277,11 +282,13 @@ export class LocalWorkspace implements Workspace {
   // skips; the target is left whole, and the folders this job made are removed again, newest first, each only while it
   // is still the one made and empty (step 9's review). A source that cannot be read rejects, nothing made. `step` is a
   // test's, called after staging and after the last check, as apply.ts's is. `flight` is told what the swap may leave
-  // (workspace.ts), so a process killed part way leaves a record of it (release 9 plan, step 13).
+  // (workspace.ts), so a process killed part way leaves a record of it (release 9 plan, step 13). Release 12b plan, step
+  // 13: `bytes.exec`, when given, is set over those bits (withExec), and `expect.file.exec`, when given, is checked at
+  // both checks, on a system that has the bit; the box's `named` and `read` points are not this one's.
   async swapIn(
     given: string,
-    bytes: { from: string; sha256: string; mode: number } | undefined,
-    expect: { folder?: string; file?: { id: string; sha256: string } },
+    bytes: { from: string; sha256: string; mode: number; exec?: boolean } | undefined,
+    expect: { folder?: string; file?: { id: string; sha256: string; exec?: boolean } },
     opts: { step?: (at: "staged" | "checked") => void | Promise<void>; flight?: Flight } = {},
   ): Promise<{ kind: "done" } | Skipped> {
     const { step } = opts;
@@ -298,7 +305,7 @@ export class LocalWorkspace implements Workspace {
       const was = await judge(first, expect, undefined, false);
       if (was.kind === "skipped") return was;
       if (bytes && first.kind === "here") {
-        const mode = was.mode ?? bytes.mode;
+        const mode = withExec(was.mode ?? bytes.mode, bytes.exec);
         const name = path.join(first.folder, leftover(first.name));
         flight = opts.flight;
         flight?.started(name, made);
@@ -371,6 +378,41 @@ export class LocalWorkspace implements Workspace {
       }
     }
     await unmake(left.made);
+  }
+
+  // Release 12b plan, step 8: every entry under the root, following no link (workspace.ts, TreeEntry), as the box's
+  // helper gives it (helper.ts, tree). A link is known by its folder's entry and a target readlink gives, as the
+  // snapshot knows one (snapshot.ts, walk). A folder that cannot be read fails the walk, as it fails the snapshot's.
+  // `signal` is checked at each folder, as search's walk checks it.
+  async tree(signal?: AbortSignal): Promise<TreeEntry[]> {
+    const out: TreeEntry[] = [];
+    // An entry listed as a link that is none, and that lstat cannot read either (snapshot.ts, unreadable).
+    const unreadable = (err: NodeJS.ErrnoException): undefined => {
+      if (err.code === "EACCES") return undefined;
+      throw err;
+    };
+    const into = async (folder: string): Promise<void> => {
+      signal?.throwIfAborted();
+      const listed = await readdir(folder, { withFileTypes: true });
+      for (const d of listed.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+        const at = path.join(folder, d.name);
+        const target = d.isSymbolicLink() ? await readlink(at).catch(() => undefined) : undefined;
+        if (target !== undefined) {
+          out.push({ path: at, kind: "link", target });
+          continue;
+        }
+        const kind = d.isSymbolicLink() ? await lstat(at).catch(unreadable) : d;
+        if (kind?.isDirectory()) {
+          out.push({ path: at, kind: "folder" });
+          await into(at);
+        } else if (kind?.isFile()) {
+          const st = await lstat(at);
+          out.push({ path: at, kind: "file", size: st.size, exec: (st.mode & 0o100) !== 0 });
+        } else out.push({ path: at, kind: "other" });
+      }
+    };
+    await into(this.root);
+    return out;
   }
 }
 
@@ -518,12 +560,22 @@ const seenFile = (real: string, folder: string, st: BigIntStats, sha256: string)
   mode: Number(st.mode & 0o777n),
 });
 
+// Release 12b plan, step 13: `mode` with the executable bit `exec` set as Tachikoma's merge sets it (apply.ts, modeFor):
+// with it, the owner's, and the group's and others' where they may read; without it, every execute bit cleared. Left
+// out, `mode` as it is.
+const withExec = (mode: number, exec: boolean | undefined): number => {
+  if (exec === undefined) return mode;
+  const plain = mode & ~0o111;
+  return exec ? plain | 0o100 | ((plain & 0o044) >> 2) : plain;
+};
+
 // A swap's check of what a walk found against `expect`, and against `staged`, the folder the new file was staged in.
 // Without `hash`, the target's fingerprint is not read: the check before staging, which also gives the target's
-// permission bits as they are now. `present`: a file is there, to be replaced or deleted.
+// permission bits as they are now. `present`: a file is there, to be replaced or deleted. The executable bit expected,
+// when given, is part of the fingerprint, checked where the system has the bit (release 12b plan, step 13).
 async function judge(
   w: Walked,
-  expect: { folder?: string; file?: { id: string; sha256: string } },
+  expect: { folder?: string; file?: { id: string; sha256: string; exec?: boolean } },
   staged: string | undefined,
   hash: boolean,
 ): Promise<Skipped | { kind: "ok"; folder?: string; present: boolean; mode?: number }> {
@@ -544,6 +596,7 @@ async function judge(
   if (id(st) !== expect.file.id) return { kind: "skipped", why: "replaced" };
   if (st.nlink > 1n) return { kind: "skipped", why: "names" };
   const mode = Number(st.mode & 0o777n);
+  if (expect.file.exec !== undefined && !windows && ((mode & 0o100) !== 0) !== expect.file.exec) return { kind: "skipped", why: "changed" };
   if (!hash) return { kind: "ok", folder, present: true, mode };
   const seen = await opened(abs);
   if (!seen) return { kind: "skipped", why: "replaced" };

@@ -736,6 +736,61 @@ describe("Budget: time", () => {
     expect(counted(t, b)).toBe(0);
   });
 
+  // Release 12b plan, step 25: a subagent's own form of `waiting`, a writer's wait for its own subagents. It does not
+  // count itself meanwhile, so its wait counts while one of them works, and stops once every one has a question open.
+  it("stops while a subagent only waits for its own subagents and every one of them has a question open, and runs " +
+    "again once one is answered", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    b.subagent("t1");
+    expect(counted(t, b)).toBe(1000);
+    const waited = b.waiting("t1");
+    b.subagent("t2");
+    b.subagent("t3");
+    expect(counted(t, b)).toBe(1000); // its subagents work
+    const second = b.question("t2");
+    b.question("t3");
+    expect(counted(t, b)).toBe(0);
+    second();
+    expect(counted(t, b)).toBe(1000);
+    b.question("t2");
+    expect(counted(t, b)).toBe(0);
+    waited();
+    expect(counted(t, b)).toBe(1000); // its wait over, it works again
+  });
+
+  // Answer 78: a guard, as nothing asks with a merge lock held today. A subagent waiting for a folder's merge lock does
+  // not count while the subagent holding it has a question open; it counts again once that is answered, or the holder
+  // lets go.
+  it("stops for a subagent waiting for a merge lock while its holder has a question open, until it is answered or let go", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    b.subagent("t1");
+    b.waitsForLock("t1", "/project");
+    const letGo = b.holdsLock("/project", "t2");
+    expect(counted(t, b)).toBe(1000);
+    const answered = b.question("t2");
+    expect(counted(t, b)).toBe(0);
+    answered();
+    expect(counted(t, b)).toBe(1000);
+    b.question("t2");
+    expect(counted(t, b)).toBe(0);
+    letGo();
+    expect(counted(t, b)).toBe(1000);
+    b.holdsLock("/elsewhere", "t2"); // another folder's lock holds nothing up
+    expect(counted(t, b)).toBe(1000);
+  });
+
+  it("keeps the lead's turn counting while a subagent waits for its own subagents", () => {
+    const t = fakeTime();
+    const b = new Budget(clock(t));
+    b.turn();
+    b.subagent("t1");
+    b.question("t1"); // nothing of the subagent's counts
+    b.waiting("t1");
+    expect(counted(t, b)).toBe(1000); // the lead's turn does
+  });
+
   it("runs while a request's attempt is out, not between its settling and the retry's sending, and again while the retry is out", () => {
     const t = fakeTime();
     const b = new Budget(clock(t)); // a request outside a turn

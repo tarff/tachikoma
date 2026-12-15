@@ -4,7 +4,7 @@ import type { Result, Tasks } from "../core/tasks.js";
 import type { Provider } from "../core/types.js";
 import { type Expanded, type Expanding, expand } from "./commands.js";
 import { toolsTaken } from "./disallowed.js";
-import type { Skill } from "./load.js";
+import { type Skill, writes } from "./load.js";
 import { type Chosen, type Choosing, turnModel } from "./models.js";
 
 // The one path every way of running a skill takes (release 10 plan, step 12): the `skill` tool, a typed `/name` (step
@@ -24,9 +24,10 @@ export type Invoking = Omit<Expanding, "skill"> & {
 
 // A fork skill's subagent (release 10 plan, step 17; Q10): started through the subagents' `tasks`, whose `worker` is
 // the model that would otherwise run it (the configured subagent model, or the session's lead); `wait`: with -p, which
-// has no later turn to read a background answer in, it is always waited for (as delegate.ts does).
+// has no later turn to read a background answer in, it is always waited for (as delegate.ts does). `tasks.writes`:
+// whether a writer can be started (release 12b plan, step 30).
 export interface Forking {
-  tasks: Pick<Tasks, "start" | "worker">;
+  tasks: Pick<Tasks, "start" | "worker" | "writes">;
   wait: boolean;
 }
 
@@ -79,9 +80,12 @@ async function expanded(i: Invoking): Promise<Expanded> {
 // A fork skill (design, "`context: fork`"; A5, A6): its subagent's model chosen first, however the skill was started,
 // against the model that would otherwise run it, which sees no conversation, only the skill's text, the launch's
 // dollar-limit check passed on (release 12a plan, step 21); then its commands
-// run through the ask and the hooks; then the filled text is the read-only subagent's whole task, its
-// `disallowed-tools` taken from it for its whole run. In the background unless the skill says otherwise or the caller
-// must wait; a subagent waited for stops with the caller's turn, and its answer is given as delegate gives one.
+// run through the ask and the hooks; then the filled text is the subagent's whole task, its `disallowed-tools` taken
+// from it for its whole run. The subagent writes, in its own copy, when `agent` is left out or is general-purpose and a
+// writer can be started, else it reads (release 12b plan, step 30; choice 8); its commands have run by then, on the
+// lead's side and through the lead's gate, before its copy is made (choice 18). In the background unless the skill
+// says otherwise or the caller must wait; a subagent waited for stops with the caller's turn, and its answer is given
+// as delegate gives one.
 async function forked(i: Invoking): Promise<Invoked> {
   const { tasks, wait } = i.fork!;
   const choosing = i.models && { lead: tasks.worker, make: i.models.make, unpriced: i.models.unpriced };
@@ -104,6 +108,7 @@ async function forked(i: Invoking): Promise<Invoked> {
     ...(chosen.model && { model: chosen.model }),
     ...(taken.names.length && { takenAway: taken.names }),
     ...(!background && i.signal && { signal: i.signal }),
+    ...(tasks.writes && writes(i.skill) && { writes: true }),
   });
   if (background) {
     // A typed skill's start is said to the user, whose prompt row shows nothing of it; a call's result row says it.

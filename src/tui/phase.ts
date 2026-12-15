@@ -34,7 +34,8 @@ export interface Now {
 export interface PhaseInputs {
   ended: boolean; // Ink has unmounted the App
   // Copy mode's leaving (release 7 plan, Task 21): the box stopping, then the review drawn in the App's place, which reads
-  // its own keys (Review.tsx). Ink gives every key to every useInput, so the App's are off, and its pastes and mouse.
+  // its own keys (Review.tsx). Ink gives every key to every useInput, so the App's are off, and its pastes and mouse. So
+  // too while a merge question's changes are shown on it, read-only (release 12b plan, step 20).
   review: boolean;
   printed: boolean; // the detail view printed out (`[`)
   // The model list drawn, or /resume's list of sessions, which takes Select's keys as it does (release 8a plan, choice 14).
@@ -59,6 +60,7 @@ export interface PhaseInputs {
 export interface PhaseRefs {
   ended: { current: boolean };
   leaving: { current: boolean };
+  showing: { current: unknown }; // a merge question's changes on the review screen, or null (step 20)
   printed: { current: unknown };
   drawn: { current: { picker: boolean; question: boolean } };
   listOpen: { current: boolean };
@@ -75,7 +77,7 @@ export interface PhaseRefs {
 export function phaseInputs(r: PhaseRefs, findMenu: () => boolean = () => false): PhaseInputs {
   return {
     ended: r.ended.current,
-    review: r.leaving.current,
+    review: r.leaving.current || r.showing.current !== null,
     printed: r.printed.current !== null,
     picker: r.drawn.current.picker,
     listOpen: r.listOpen.current,

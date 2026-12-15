@@ -3,16 +3,17 @@ import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSyn
 import { symlink } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
-import { Checkpoints } from "../../src/core/checkpoints.js";
-import { clearLeftovers, IN_FLIGHT, INDEX, type RestoreHooks, restoreCode } from "../../src/core/restore.js";
+import { Checkpoints, LIST } from "../../src/core/checkpoints.js";
+import { begin, check, clearLeftovers, IN_FLIGHT, INDEX, putBack, type RestoreHooks, restoreCode } from "../../src/core/restore.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
-import { RESTORES } from "../../src/core/sessions.js";
+import { CHECKPOINTS, RESTORES } from "../../src/core/sessions.js";
 import type { Prompt } from "../../src/core/transcript.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
 import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState } from "../../src/sandbox/executor.js";
+import { inMergeLock } from "../../src/sandbox/mergeLock.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // Release 9 plan, step 13: Restore code, over real files in the test's own folder, the store of copies made as the
@@ -708,5 +709,175 @@ describe("Restore code's record of a put-back in flight", () => {
     await write(s, 1, "a.txt", "a1");
     const r = done((await restore(s, 1)).got);
     expect(rows(path.join(r.folder, IN_FLIGHT)).map((x) => x.t)).toEqual(["start", "wrote", "end"]);
+  });
+});
+
+// Release 12b plan, step 22: a writer's merge records each file it writes as the lead's own edit is recorded, its "after"
+// holding the executable bit, or no file for a file it deleted (merged, below, as writer.ts records one). Only a merge's
+// records carry, check and restore the bit; the lead's own, and every record saved before 12b, work as before.
+describe("Restore code after a writer's merge (release 12b plan, step 22)", () => {
+  // A merge's record of one file under prompt `n`: announced, written (null: deleted) and its after recorded.
+  async function merged(s: Setup, n: number, p: string, body: string | null, exec = false) {
+    const a = await s.store.before(s.folder, n, s.at(p));
+    if (body === null) unlinkSync(s.at(p));
+    else put(s, p, body);
+    s.store.ended(s.folder, a.change, body === null ? null : sha(body), body === null ? undefined : exec);
+  }
+  // A workspace whose look, on every system, sees each file's owner execute bit set, as a merged file whose bit alone
+  // was changed by hand would be seen where the system has the bit; and one whose safety copy sees it so, as when the
+  // bit is changed after the question.
+  class SeesExec extends LocalWorkspace {
+    override async look(abs: string) {
+      const l = await super.look(abs);
+      return l.kind === "file" ? { ...l, mode: l.mode | 0o100 } : l;
+    }
+  }
+  class CopiesExec extends LocalWorkspace {
+    override async copyOut(abs: string, to: string, expect?: { folder: string; file: string }) {
+      const got = await super.copyOut(abs, to, expect);
+      return got.kind === "file" ? { ...got, mode: got.mode | 0o100 } : got;
+    }
+  }
+
+  it("puts back a file a merge changed, deletes one it added and restores one it deleted, asking nothing", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    put(s, "gone.txt", "bye");
+    await merged(s, 1, "a.txt", "a1");
+    await merged(s, 1, "new/c.txt", "c");
+    await merged(s, 1, "gone.txt", null);
+    const { got, asked } = await restore(s, 1);
+    expect(done(got)).toMatchObject({ put: 3, notPut: [], cannot: [] });
+    expect(asked).toEqual([]);
+    expect([text(s, "a.txt"), existsSync(s.at("new/c.txt")), text(s, "gone.txt")]).toEqual(["a0", false, "bye"]);
+  });
+
+  it("restores a record saved before this release, comparing it by hash alone, its rows holding no bit", async () => {
+    const s = setup(undefined, (root) => new SeesExec(root));
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    expect(rows(path.join(s.folder, CHECKPOINTS, LIST)).filter((r) => r.t === "ended").map((r) => "exec" in r)).toEqual([false]);
+    const { got, asked } = await restore(s, 1);
+    expect(asked).toEqual([]);
+    expect(done(got)).toMatchObject({ put: 1, notPut: [] });
+    expect(text(s, "a.txt")).toBe("a0");
+  });
+
+  it("asks about a merged file whose executable bit is not the one the merge left, its bytes the same", async () => {
+    const s = setup(undefined, (root) => new SeesExec(root));
+    put(s, "a.txt", "a0");
+    await merged(s, 1, "a.txt", "a1", false);
+    const { asked } = await restore(s, 1, { answer: false });
+    expect(asked).toEqual([[s.at("a.txt")]]);
+    expect(text(s, "a.txt")).toBe("a1");
+  });
+
+  it("skips a merged file whose executable bit differs at its safety copy from the question's look, as changed while asked", async () => {
+    const s = setup(undefined, (root) => new CopiesExec(root));
+    put(s, "a.txt", "a0");
+    put(s, "b.txt", "b0");
+    await merged(s, 1, "a.txt", "a1", false);
+    await write(s, 1, "b.txt", "b1");
+    const r = done((await restore(s, 1)).got);
+    expect(r).toMatchObject({ put: 1, notPut: [{ path: s.at("a.txt"), reason: R.changedWhileAsked }] });
+    expect([text(s, "a.txt"), text(s, "b.txt")]).toEqual(["a1", "b0"]);
+  });
+
+  it("gives the swap the copy's bit to set and the question's bit to expect for a merge's record, and neither for the lead's own", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    put(s, "b.txt", "b0");
+    const bit = (file: string) => (statSync(file).mode & 0o100) !== 0;
+    const copied = bit(s.at("a.txt"));
+    await merged(s, 1, "a.txt", "a1", true);
+    await write(s, 1, "b.txt", "b1");
+    const seen = bit(s.at("a.txt"));
+    const swaps = vi.spyOn(s.ws, "swapIn");
+    done((await restore(s, 1)).got);
+    const calls = Object.fromEntries(swaps.mock.calls.map(([file, bytes, expect]) => [path.basename(file), { bytes, expect }]));
+    expect(calls["a.txt"]!.bytes).toMatchObject({ sha256: sha("a0"), exec: copied });
+    expect(calls["a.txt"]!.expect.file).toEqual({ id: expect.any(String), sha256: sha("a1"), exec: seen });
+    expect(calls["b.txt"]!.bytes).not.toHaveProperty("exec");
+    expect(calls["b.txt"]!.expect.file).not.toHaveProperty("exec");
+  });
+});
+
+// Release 12b plan, step 14 (A6): Restore code puts files back inside the merge lock of the folder it writes, given as
+// `locked`, both through restoreCode and through putBack called directly, as the rewind calls it (session.ts). The check
+// and the question come first, outside the lock.
+describe("Restore code inside the folder's merge lock", () => {
+  const tick = () => new Promise((r) => setTimeout(r, 50));
+  // The project's lock, in a data folder of the test's own, held until `open` is called.
+  function locking(s: Setup) {
+    const data = tempDir("tachi-restore-data-");
+    const locked = <T,>(fn: () => Promise<T>, signal?: AbortSignal) => inMergeLock(s.root, fn, { data, ...(signal && { signal }) });
+    let open!: () => void;
+    const holding = locked(() => new Promise<void>((resolve) => (open = resolve)));
+    return { locked, holding, open: () => open() };
+  }
+
+  it("waits for the lock before putting files back through restoreCode, after asking", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    put(s, "a.txt", "by hand");
+    const l = locking(s);
+    await tick();
+    const asked: string[][] = [];
+    const restoring = restoreCode({
+      store: s.store, workspace: s.ws, folder: s.folder, read: { accepted: typed(1), incomplete: [] }, n: 1,
+      ask: async (names) => (asked.push(names), true), locked: l.locked,
+    });
+    await tick();
+    expect(asked).toEqual([[s.at("a.txt")]]);
+    expect(text(s, "a.txt")).toBe("by hand");
+    l.open();
+    await l.holding;
+    expect(done(await restoring)).toMatchObject({ put: 1 });
+    expect(text(s, "a.txt")).toBe("a0");
+  });
+
+  // Step 14's review: Esc during the wait ends it, every file then named as stopped and left untouched, as a stop between
+  // files names those not reached.
+  it("ends its wait for the lock on Esc, naming every file as stopped and touching none", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    put(s, "b.txt", "b0");
+    await write(s, 1, "a.txt", "a1");
+    await write(s, 1, "b.txt", "b1");
+    const l = locking(s);
+    await tick();
+    const esc = new AbortController();
+    const restoring = restoreCode({
+      store: s.store, workspace: s.ws, folder: s.folder, read: { accepted: typed(1), incomplete: [] }, n: 1,
+      ask: async () => true, signal: esc.signal, locked: l.locked,
+    });
+    await tick();
+    esc.abort();
+    try {
+      const got = await Promise.race([restoring, tick().then(() => "still waiting" as const)]);
+      expect(got).toMatchObject({ kind: "done", put: 0, notPut: [], cannot: [], stopped: [s.at("a.txt"), s.at("b.txt")] });
+      expect([text(s, "a.txt"), text(s, "b.txt")]).toEqual(["a1", "b1"]);
+    } finally {
+      l.open();
+      await l.holding;
+    }
+  });
+
+  it("waits the same way through putBack called directly, as the rewind calls it", async () => {
+    const s = setup();
+    put(s, "a.txt", "a0");
+    await write(s, 1, "a.txt", "a1");
+    const checked = await check(s.store, s.ws, s.folder, { accepted: typed(1), incomplete: [] }, 1);
+    if (!("files" in checked)) throw new Error(`expected a check, got ${JSON.stringify(checked)}`);
+    const l = locking(s);
+    await tick();
+    const restoring = putBack(s.store, s.ws, s.folder, checked, begin(s.folder), {}, undefined, l.locked);
+    await tick();
+    expect(text(s, "a.txt")).toBe("a1");
+    l.open();
+    await l.holding;
+    expect(await restoring).toMatchObject({ put: 1 });
+    expect(text(s, "a.txt")).toBe("a0");
   });
 });

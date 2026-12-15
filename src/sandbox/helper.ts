@@ -24,9 +24,13 @@ type Seen =
   | { kind: "absent"; real: string; folder?: string };
 type Looked = Seen | { kind: "link" | "other"; at: string };
 type Skipped = { kind: "skipped"; why: "link" | "other" | "folder" | "replaced" | "names" | "changed" | "staged"; at?: string };
-type Expect = { folder?: string; file?: { id: string; sha256: string } };
+// `exec`: the executable bit expected of the target (release 12b plan, step 13).
+type Expect = { folder?: string; file?: { id: string; sha256: string; exec?: boolean } };
 export type Made = { folder: string; id: string };
 
+// Release 12b plan, step 13: the swap's finish is two requests. `swapCheck` sets the new file's bits, checks its bytes
+// and gives back its fingerprint (`Read`); `swapEnd`, sent after the caller has had that, checks the target and that the
+// new file is still the one given back (its `staged`), then renames. `swapStart`'s `bytes.exec`: the bit to set.
 export type Request = { root: string } & (
   | { op: "resolve" | "readText"; path: string }
   | { op: "writeText"; path: string; content: string }
@@ -35,11 +39,27 @@ export type Request = { root: string } & (
   | { op: "branch" }
   | { op: "look"; path: string }
   | { op: "copyOut"; path: string; expect?: { folder: string; file: string } }
-  | { op: "swapStart"; path: string; bytes?: { mode: number }; expect: Expect }
-  | { op: "swapEnd"; path: string; expect: Expect; folder?: string; staged?: { path: string; file: string; sha256: string }; mode?: number; made: Made[] }
-  | { op: "swapDrop"; staged?: string; made: Made[] }
+  | { op: "swapStart"; path: string; bytes?: { mode: number; exec?: boolean }; expect: Expect }
+  | { op: "swapCheck"; path: string; expect: Expect; folder?: string; staged: { path: string; file: string; sha256: string }; mode?: number; made: Made[] }
+  | { op: "swapEnd"; path: string; expect: Expect; folder?: string; staged?: { path: string; file: string; sha256: string; mode: number }; made: Made[] }
+  | { op: "swapDrop"; staged?: string; file?: string; made: Made[] }
   | { op: "unstage"; staged?: string; file?: string; made: Made[] }
+  | { op: "tree" }
+  | { op: "takeMany"; paths: string[]; limit: number; expect?: ({ folder: string; file: string } | null)[] }
+  | { op: "lookMany"; paths: string[] }
+  | { op: "startMany"; files: { path: string; bytes?: { mode: number; exec?: boolean }; expect: Expect }[] }
+  | { op: "checkMany"; files: Omit<Check, "made">[] }
+  | { op: "finishMany"; files: Omit<End, "made">[] }
+  | { op: "unmakeMany"; files: { path: string; missing: string }[] }
 );
+// The one-file finish's two requests, as the batched jobs give them (the fast-merge plan, step 4).
+type Check = { path: string; expect: Expect; folder?: string; staged: { path: string; file: string; sha256: string }; mode?: number; made: Made[] };
+type End = { path: string; expect: Expect; folder?: string; staged?: { path: string; file: string; sha256: string; mode: number }; made: Made[] };
+// Release 12b plan, step 8: workspace.ts's TreeEntry, written out again here, as above.
+export type TreeEntry =
+  | { path: string; kind: "folder" | "other" }
+  | { path: string; kind: "file"; size: number; exec: boolean }
+  | { path: string; kind: "link"; target: string };
 
 // What a copy out's check gives when the file is there to copy: the host's answer (local.ts's Seen) but for the
 // fingerprint, which comes with the raw program's bytes, and `abs`, the tidied path that program is to open.
@@ -48,8 +68,14 @@ export type Opened = { kind: "open"; abs: string; real: string; folder: string; 
 // before staging saw it; `staged`, the new file for the raw program to make, and `mode`, the bits it is to have; `made`,
 // the folders the walk made.
 export type Started = { kind: "started"; abs: string; folder?: string; staged?: string; mode?: number; made: Made[] };
+// What the finish's first request gives when the swap goes on: the new file's identity, the SHA-256 of its bytes and
+// its permission bits, read back once the bits are set (workspace.ts, Staged).
+export type Read = { kind: "read"; file: string; sha256: string; mode: number };
 
-export function helper(request: Request, ignore: Ignore, require: NodeJS.Require): unknown {
+// `out`: where the batched take writes its stream (release 12b plan, step 25b), the program's own output in the box; a
+// test gives its own. `input`: where the batched swap's finish reads its "go" messages (the fast-merge plan, step 4),
+// the program's own input in the box; a test gives its own.
+export function helper(request: Request, ignore: Ignore, require: NodeJS.Require, out: NodeJS.WritableStream = process.stdout, input: NodeJS.ReadableStream = process.stdin): unknown {
   const fs: Fs = require("node:fs");
   const path: Path = require("node:path");
   const crypto: typeof import("node:crypto") = require("node:crypto");
@@ -202,10 +228,11 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       }
     }
   };
-  const opened = async (file: string): Promise<{ handle: import("node:fs/promises").FileHandle; st: import("node:fs").BigIntStats } | undefined> => {
+  // `flags`: how the file is opened; the batched take's open adds the no-follow flag (step 25b).
+  const opened = async (file: string, flags: string | number = "r"): Promise<{ handle: import("node:fs/promises").FileHandle; st: import("node:fs").BigIntStats } | undefined> => {
     const was = await fsp.lstat(file, { bigint: true }).catch(gone);
     if (!was?.isFile()) return undefined;
-    const handle = await fsp.open(file, "r").catch(gone);
+    const handle = await fsp.open(file, flags).catch(gone);
     if (!handle) return undefined;
     const st = await handle.stat({ bigint: true });
     if (st.dev === was.dev && st.ino === was.ino) return { handle, st };
@@ -244,6 +271,8 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     if (id(st) !== expect.file.id) return { kind: "skipped", why: "replaced" };
     if (st.nlink > 1n) return { kind: "skipped", why: "names" };
     const mode = Number(st.mode & 0o777n);
+    // The executable bit expected, when given, where the system has the bit (local.ts's judge; release 12b plan, step 13).
+    if (expect.file.exec !== undefined && process.platform !== "win32" && ((mode & 0o100) !== 0) !== expect.file.exec) return { kind: "skipped", why: "changed" };
     if (!hash) return { kind: "ok", folder, present: true, mode };
     const seen = await opened(abs);
     if (!seen) return { kind: "skipped", why: "replaced" };
@@ -300,9 +329,17 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       await seen.handle.close();
     }
   };
+  // local.ts's withExec: `mode` with the executable bit set or cleared as Tachikoma's merge does, or as it is.
+  const withExec = (mode: number, exec: boolean | undefined): number => {
+    if (exec === undefined) return mode;
+    const plain = mode & ~0o111;
+    return exec ? plain | 0o100 | ((plain & 0o044) >> 2) : plain;
+  };
   // local.ts's swapIn up to its staging: the walk (making missing folders, as there), the check before staging, and the
   // new file's name and bits; the raw program then makes and writes it. A skip removes the folders this walk made.
-  const swapStart = async (given: string, bytes: { mode: number } | undefined, expect: Expect): Promise<Started | Skipped> => {
+  // `free`: the batched start's (the fast-merge plan, step 4), a name at which something already is refused and
+  // another picked.
+  const swapStart = async (given: string, bytes: { mode: number; exec?: boolean } | undefined, expect: Expect, free = false): Promise<Started | Skipped> => {
     const abs = path.resolve(given);
     const made: Made[] = [];
     let done = false;
@@ -310,37 +347,75 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       const first = await walkTo(abs, bytes !== undefined && expect.folder === undefined ? made : undefined);
       const was = await judge(first, expect, undefined, false);
       if (was.kind === "skipped") return was;
-      const staged = bytes && first.kind === "here" ? path.join(first.folder, leftover(first.name)) : undefined;
+      let staged = bytes && first.kind === "here" ? path.join(first.folder, leftover(first.name)) : undefined;
+      while (free && staged && first.kind === "here" && (await fsp.lstat(staged).catch(gone))) staged = path.join(first.folder, leftover(first.name));
       done = true;
-      return { kind: "started", abs, folder: was.folder, staged, mode: staged ? (was.mode ?? bytes!.mode) : undefined, made };
+      return { kind: "started", abs, folder: was.folder, staged, mode: staged ? withExec(was.mode ?? bytes!.mode, bytes!.exec) : undefined, made };
     } finally {
       if (!done) await unmake(made);
     }
   };
-  // The rest of local.ts's swapIn, after the raw program's write: the new file's bits set outright (not on Windows),
-  // its fingerprint checked against the one expected of the bytes sent, after making sure it is the very file that
-  // program made. The raw program made it readable by its owner, so it opens whatever the bits; they are set on that
-  // open handle before it is read, which they no longer bar (step 10's review). Then the last check, with the folder
-  // the check before staging saw; then the rename, or the delete. Any failed check removes the new file and the folders
-  // the start made, as there.
-  const swapEnd = async (r: Extract<Request, { op: "swapEnd" }>): Promise<{ kind: "done" } | Skipped> => {
+  // The rest of local.ts's swapIn, after the raw program's write, in two requests (release 12b plan, step 13), so the
+  // caller can log the new file's fingerprint before anything is moved. Each first makes sure the new file is still the
+  // very file that program made (`reopened`). Any failed check, in either, removes the new file and the folders the
+  // start made, as there (`dropped`).
+  //
+  // The new file opened again when it is still the very file the raw program made; else why the swap skips: gone, or
+  // another, its folder may have been swapped away with it, which the last check names, as the host's swap, which holds
+  // no handle on it, does.
+  const reopened = async (r: { path: string; expect: Expect; folder?: string; staged: { path: string; file: string } }) => {
+    const seen = await opened(r.staged.path);
+    if (seen && id(seen.st) === r.staged.file) return seen;
+    await seen?.handle.close();
+    const why = await judge(await walkTo(r.path), r.expect, r.folder, true);
+    return why.kind === "skipped" ? why : ({ kind: "skipped", why: "staged" } as const);
+  };
+  // Only the new file, by its name, and only while it is still the very file the raw program made (Codex round 1,
+  // point 6, the user's choice): another put at its name is left. A failure to remove it must not hide the one that got
+  // here. Then the folders the start made.
+  const dropped = async (staged: { path: string; file: string } | undefined, made: Made[]): Promise<void> => {
+    if (staged) {
+      const st = await fsp.lstat(staged.path, { bigint: true }).catch(() => undefined);
+      if (st?.isFile() && id(st) === staged.file) await fsp.unlink(staged.path).catch(() => undefined);
+    }
+    await unmake(made);
+  };
+  // The first: the new file's bits set outright (not on Windows), its fingerprint checked against the one expected of
+  // the bytes sent, and given back with its identity and bits as read back. The raw program made it readable by its
+  // owner, so it opens whatever the bits; they are set on that open handle before it is read, which they no longer bar
+  // (release 9 plan, step 10's review).
+  const swapCheck = async (r: Check): Promise<Read | Skipped> => {
+    let done = false;
+    try {
+      const seen = await reopened(r);
+      if ("kind" in seen) return seen;
+      try {
+        if (process.platform !== "win32") {
+          await seen.handle.chmod(r.mode!);
+          await seen.handle.sync();
+        }
+        const sha256 = await streamed(seen.handle);
+        if (sha256 !== r.staged.sha256) return { kind: "skipped", why: "staged" };
+        const st = await seen.handle.stat({ bigint: true });
+        done = true;
+        return { kind: "read", file: id(st), sha256, mode: Number(st.mode & 0o777n) };
+      } finally {
+        await seen.handle.close();
+      }
+    } finally {
+      if (!done) await dropped(r.staged, r.made);
+    }
+  };
+  // The second: the new file still the one the first gave back, its bytes and bits as read then; then the last check,
+  // with the folder the check before staging saw; then the rename, or the delete.
+  const swapEnd = async (r: End): Promise<{ kind: "done" } | Skipped> => {
     let done = false;
     try {
       if (r.staged) {
-        const seen = await opened(r.staged.path);
-        if (!seen || id(seen.st) !== r.staged.file) {
-          await seen?.handle.close();
-          // The new file gone, or another: its folder may have been swapped away with it, which the last check names,
-          // as the host's swap, which holds no handle on it, does.
-          const why = await judge(await walkTo(r.path), r.expect, r.folder, true);
-          return why.kind === "skipped" ? why : { kind: "skipped", why: "staged" };
-        }
+        const seen = await reopened({ ...r, staged: r.staged });
+        if ("kind" in seen) return seen;
         try {
-          if (process.platform !== "win32") {
-            await seen.handle.chmod(r.mode!);
-            await seen.handle.sync();
-          }
-          if ((await streamed(seen.handle)) !== r.staged.sha256) return { kind: "skipped", why: "staged" };
+          if (Number(seen.st.mode & 0o777n) !== r.staged.mode || (await streamed(seen.handle)) !== r.staged.sha256) return { kind: "skipped", why: "staged" };
         } finally {
           await seen.handle.close();
         }
@@ -355,15 +430,218 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       done = true;
       return { kind: "done" };
     } finally {
-      // Only the new file, by its name, and only while it is still the very file the raw program made (Codex round 1,
-      // point 6, the user's choice): another put at its name is left. A failure to remove it must not hide the one
-      // that got here.
-      if (!done && r.staged) {
-        const st = await fsp.lstat(r.staged.path, { bigint: true }).catch(() => undefined);
-        if (st?.isFile() && id(st) === r.staged.file) await fsp.unlink(r.staged.path).catch(() => undefined);
-      }
-      if (!done) await unmake(r.made);
+      if (!done) await dropped(r.staged, r.made);
     }
+  };
+
+  // Release 12b plan, step 8: local.ts's tree, from the root as given, so paths come back as /work paths. Each answer
+  // is one reply, whole, as find's is.
+  const tree = (): TreeEntry[] => {
+    const out: TreeEntry[] = [];
+    const targetOf = (at: string): string | undefined => {
+      try {
+        return fs.readlinkSync(at);
+      } catch {
+        return undefined;
+      }
+    };
+    // An entry listed as a link that is none, and that lstat cannot read either (snapshot.ts, unreadable).
+    const lstatOf = (at: string): import("node:fs").Stats | undefined => {
+      try {
+        return fs.lstatSync(at);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EACCES") return undefined;
+        throw err;
+      }
+    };
+    const into = (folder: string): void => {
+      for (const d of fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => byName(a.name, b.name))) {
+        const at = path.join(folder, d.name);
+        const target = d.isSymbolicLink() ? targetOf(at) : undefined;
+        if (target !== undefined) {
+          out.push({ path: at, kind: "link", target });
+          continue;
+        }
+        const kind = d.isSymbolicLink() ? lstatOf(at) : d;
+        if (kind?.isDirectory()) {
+          out.push({ path: at, kind: "folder" });
+          into(at);
+        } else if (kind?.isFile()) {
+          const st = fs.lstatSync(at);
+          out.push({ path: at, kind: "file", size: st.size, exec: (st.mode & 0o100) !== 0 });
+        } else out.push({ path: at, kind: "other" });
+      }
+    };
+    into(root);
+    return out;
+  };
+
+  // Release 12b plan, step 25b: the batched take. Each listed file is one record on `out`, in the list's order: "R" and
+  // its position; then "S", skipped; or "E" and an error footer, the file not opened or read for another reason; or its
+  // bytes, each piece "P" and its length first, then "Z", then "F" and a footer with the file's identity and the SHA-256
+  // of the bytes sent, or "X" and an error footer when a read failed after some bytes. Every length is four bytes, high
+  // byte first. After an error record nothing more is sent, and the job fails with that error; after the last record
+  // comes "Q". A file is walked to as copyOut walks to it, then opened with no link followed at its name and found the
+  // file walked to (opened), and its bytes come from that one handle. A link or something else on its way or at its
+  // name, and the path found gone at any point before its bytes start ("not there", "not a folder", or a link at the
+  // open), skip that file alone. No piece or footer is longer than `limit`, the host's own size for a file read stream's
+  // pieces, nor a piece longer than this Node's; an error message too long is cut to fit. Each write is waited for, so
+  // a file is read no faster than the host takes its bytes. `expect`, per path when given (the fast-merge plan, step
+  // 4): the parent folder's and the file's identity, a file skipped whose folder after its walk, or whose opened file,
+  // is not the one expected, as copyOut skips it.
+  const takeMany = async (paths: string[], limit: unknown, expect?: ({ folder: string; file: string } | null)[]): Promise<null> => {
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) throw new Error("takeMany needs a size limit that is a whole number above zero");
+    const send = (b: Buffer) => new Promise<void>((done, fail) => out.write(b, (err) => (err ? fail(err) : done())));
+    const sized = (m: string, n: number) => {
+      const b = Buffer.alloc(5);
+      b.write(m, 0, "latin1");
+      b.writeUInt32BE(n, 1);
+      return b;
+    };
+    const footer = (m: string, value: object) => {
+      const text = Buffer.from(JSON.stringify(value), "utf8");
+      return Buffer.concat([sized(m, text.length), text]);
+    };
+    const failed = (m: string, err: NodeJS.ErrnoException) => {
+      const code = typeof err?.code === "string" ? { code: err.code } : {};
+      let error = String(err?.message ?? err);
+      let text = footer(m, { error, ...code });
+      while (text.length - 5 > limit && error.length > 0) {
+        error = error.slice(0, Math.max(0, error.length - Math.max(1, text.length - 5 - limit)));
+        text = footer(m, { error, ...code });
+      }
+      return text;
+    };
+    const noFollow = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    for (const [at, given] of paths.entries()) {
+      await send(sized("R", at));
+      let seen: Awaited<ReturnType<typeof opened>>;
+      const want = expect?.[at];
+      try {
+        const w = await walkTo(path.resolve(given));
+        const placed = w.kind === "here" && w.entry === "file" && (!want || (await idOf(w.folder)) === want.folder);
+        seen = placed ? await opened(path.join(w.folder, w.name), noFollow) : undefined;
+        if (seen && want && id(seen.st) !== want.file) {
+          await seen.handle.close();
+          seen = undefined;
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP") {
+          await send(failed("E", err as NodeJS.ErrnoException));
+          throw err;
+        }
+      }
+      if (!seen) {
+        await send(Buffer.from("S", "latin1"));
+        continue;
+      }
+      const { handle, st } = seen;
+      try {
+        const hash = crypto.createHash("sha256");
+        try {
+          for await (const chunk of handle.createReadStream({ autoClose: false, start: 0 }) as AsyncIterable<Buffer>) {
+            hash.update(chunk);
+            for (let o = 0; o < chunk.length; o += limit) {
+              const piece = chunk.subarray(o, o + limit);
+              await send(Buffer.concat([sized("P", piece.length), piece]));
+            }
+          }
+        } catch (err) {
+          await send(Buffer.concat([Buffer.from("Z", "latin1"), failed("X", err as NodeJS.ErrnoException)]));
+          throw err;
+        }
+        await send(Buffer.concat([Buffer.from("Z", "latin1"), footer("F", { file: id(st), sha256: hash.digest("hex") })]));
+      } finally {
+        await handle.close();
+      }
+    }
+    await send(Buffer.from("Q", "latin1"));
+    return null;
+  };
+  // The batched look: each path's look, with its position (`position`, as a look's own `at` is a path); a look that
+  // fails gives that path its error and code.
+  const lookMany = async (paths: string[]): Promise<object[]> => {
+    const answers: object[] = [];
+    for (const [position, given] of paths.entries()) {
+      try {
+        answers.push({ position, ...(await look(given)) });
+      } catch (err) {
+        const { message, code } = err as NodeJS.ErrnoException;
+        answers.push({ position, kind: "error", error: String(message ?? err), ...(typeof code === "string" ? { code } : {}) });
+      }
+    }
+    return answers;
+  };
+
+  // The fast-merge plan, step 4: the batched swap, built from the one-file start, check and finish, which in a batch
+  // are given no folders to remove, so one file's failure never removes a folder another's new file is in. Start many
+  // and check many answer a list, each answer with its position, and stop at the first file skipped or failed; a file's
+  // own failure is its answer, with its error and code. Start many's answer holds every started file's new file's name
+  // and the folders its start made; the start that skips or fails removes its own, as the one-file start does.
+  const failure = (err: unknown) => {
+    const { message, code } = err as NodeJS.ErrnoException;
+    return { kind: "error", error: String(message ?? err), ...(typeof code === "string" ? { code } : {}) };
+  };
+  const listed = async <T extends { path: string }>(files: T[], one: (f: T) => Promise<{ kind: string }>, going: string): Promise<object[]> => {
+    const answers: object[] = [];
+    for (const [position, f] of files.entries()) {
+      let answer: { kind: string };
+      try {
+        answer = await one(f);
+      } catch (err) {
+        answer = failure(err);
+      }
+      answers.push({ position, ...answer });
+      if (answer.kind !== going) break;
+    }
+    return answers;
+  };
+  // The finish, a conversation: its files come with the request, and each "go" on `input`, one JSON line naming the
+  // next file's position, has that file's one-file finish run and answered on `out`, one JSON line with its position:
+  // done, skipped with why, or its error. No file is run without its "go"; it ends when its input ends, and after a skip
+  // or an error it answers nothing more and ends. A "go" out of place fails the job.
+  const finishMany = async (files: Omit<End, "made">[]): Promise<null> => {
+    const send = (line: string) => new Promise<void>((done, fail) => out.write(`${line}\n`, (err) => (err ? fail(err) : done())));
+    let next = 0;
+    let held = "";
+    for await (const chunk of input as AsyncIterable<Buffer | string>) {
+      held += String(chunk);
+      for (let nl = held.indexOf("\n"); nl >= 0; nl = held.indexOf("\n")) {
+        const line = held.slice(0, nl);
+        held = held.slice(nl + 1);
+        const go = (JSON.parse(line) as { go?: unknown }).go;
+        if (go !== next || next >= files.length) throw new Error(`the finish was sent a go out of place: ${line}`);
+        let answer: { kind: string };
+        try {
+          answer = await swapEnd({ ...files[next]!, made: [] });
+        } catch (err) {
+          answer = failure(err);
+        }
+        await send(JSON.stringify({ position: next, ...answer }));
+        next++;
+        if (answer.kind !== "done") return null;
+      }
+    }
+    return null;
+  };
+  // The removal of folders by path, for a batched start whose answer was lost: per file, from its own folder up to the
+  // topmost one found missing, each only while a real, empty folder with no link on the way; one not there is passed
+  // over, and the first that cannot be removed ends that file's climb, as the host's recovery climbs (merge.ts).
+  const unmakeMany = async (files: { path: string; missing: string }[]): Promise<null> => {
+    for (const f of files) {
+      const parts = path.relative(root, path.resolve(f.path)).split(path.sep);
+      const top = path.relative(root, path.resolve(f.missing)).split(path.sep).length;
+      for (let i = parts.length - 1; i >= top; i--) {
+        const w = await walkTo(path.join(root, ...parts.slice(0, i)));
+        if (w.kind === "missing") continue;
+        if (w.kind !== "here") break;
+        if (w.entry === undefined) continue;
+        if (w.entry !== "folder") break;
+        if (!(await fsp.rmdir(path.join(w.folder, w.name)).then(() => true, () => false))) break;
+      }
+    }
+    return null;
   };
 
   switch (request.op) {
@@ -444,14 +722,22 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       return copyOut(request.path, request.expect);
     case "swapStart":
       return swapStart(request.path, request.bytes, request.expect);
+    case "swapCheck":
+      return swapCheck(request);
     case "swapEnd":
       return swapEnd(request);
     // A swap that went no further than its start, or whose raw write failed: the new file, when the raw program may
-    // have made it, and the folders the start made, removed as a skip removes them.
+    // have made it, and the folders the start made, removed as a skip removes them. Once the finish's first request
+    // has given back the new file's identity (`file`), that file only, as `dropped` removes it: another put at its
+    // name is left (step 13's review).
     case "swapDrop":
       return (async () => {
-        if (request.staged) await fsp.unlink(request.staged).catch(() => undefined);
-        await unmake(request.made);
+        const { staged, file } = request;
+        if (staged !== undefined && file !== undefined) await dropped({ path: staged, file }, request.made);
+        else {
+          if (staged) await fsp.unlink(staged).catch(() => undefined);
+          await unmake(request.made);
+        }
         return null;
       })();
     // local.ts's unstage: what a record of a swap in flight holds removed, the new file only by its exact name as its
@@ -474,5 +760,19 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
         return null;
       })();
     }
+    case "tree":
+      return tree();
+    case "takeMany":
+      return takeMany(request.paths, request.limit, request.expect);
+    case "lookMany":
+      return lookMany(request.paths);
+    case "startMany":
+      return listed(request.files, (f) => swapStart(f.path, f.bytes, f.expect, true), "started");
+    case "checkMany":
+      return listed(request.files, (f) => swapCheck({ ...f, made: [] }), "read");
+    case "finishMany":
+      return finishMany(request.files);
+    case "unmakeMany":
+      return unmakeMany(request.files);
   }
 }

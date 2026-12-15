@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import type { Key } from "ink";
 import { BUDGET_COMMAND } from "../../core/budgetText.js";
-import type { Owner } from "../../core/permissions.js";
+import type { MergeChanges, Owner } from "../../core/permissions.js";
 import type { Task } from "../../core/tasks.js";
 import { SETTINGS } from "../../settings.js";
 import type { Context, Stroke } from "../bindings.js";
@@ -33,6 +33,7 @@ export type Question = {
   call?: string; // the lead's call that asks it, from its tool-start, so its answer can go under its tool line (choice 66)
   tool?: string; // a question about a tool call: its tool's name as hooks see it, for Notification (permissions.ts, Ask; release 8e plan, step 17)
   page?: OpenForm; // a server's page request's question: its form, open or closed (step 17)
+  changes?: MergeChanges; // a merge question's copy, which its changes key shows read-only (permissions.ts, Ask; release 12b plan, step 20)
   answer: (ok: boolean, how: string) => void;
 };
 // A server's form as the forms code reports it open (forms.ts, FormUI.opened): its server's name, its kind, and whether it

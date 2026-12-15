@@ -680,7 +680,10 @@ export const queue = (ui: UI, fns: Fns) => {
       t.state === "done"
         ? [gray("Answer:"), { text: "" }, ...markdownLines(t.answer ?? "", width, palette)]
         : [gray(t.state === "failed" ? `Failed: ${t.answer}` : t.answer ?? "(still running)")];
-    return [gray(`${t.id} (${t.description}), ${t.state}: ${calls.length} tool call${calls.length === 1 ? "" : "s"}`), ...calls, ...end];
+    // A writer waiting in line for a container is `running` to show W76's words (Tasks, #shown), but has not started:
+    // `waiting`, as one waiting for a place (release 12b plan, step 27's review).
+    const state = t.stage === "container" ? "waiting" : t.state;
+    return [gray(`${t.id} (${t.description}), ${state}: ${calls.length} tool call${calls.length === 1 ? "" : "s"}`), ...calls, ...end];
   };
   // The record as `[` prints it (handover.tsx, printOut), which draws each line's text and colour only: its answer laid
   // out as with no colour, inline code keeping its backticks and a code block its fence lines, at the same width (the
@@ -1060,6 +1063,14 @@ export const queue = (ui: UI, fns: Fns) => {
   // has said so (W44, App.tsx), and the close goes on. A second close meanwhile, Ctrl-C, the one key read while the
   // window is leaving, closes without waiting, saying nothing more, so a kill that never settles cannot hold the window
   // open (step 20's review, answers.md item 45; keyRouting.ts, onInput).
+  // A writer's merge (release 12b plan, step 21): a spending stop cancels none, so the budget's stop waits for each; the
+  // close cancels every merge still deciding, waiting for its lock or checking before it waits for that stop, so an open
+  // merge question cannot hold the window open. Once the tasks are closed, every writer still ending is waited for, one
+  // writing its merge said with W77 (Tasks, finishing), before copy mode's review or the exit. A second close meanwhile,
+  // Ctrl-C, cuts that wait too, through the same cut as the budget's (step 21's review; answers.md, answer 60): the
+  // window leaves as -p's second Ctrl-C does, and a write cut off so is found and undone at the next launch, before its
+  // sandbox is set up, as a crash's is (release 12b plan, step 31; writerCopy.ts, recoverWriters). The writers' copies
+  // left are settled once the window has ended and every writer with it (cli.tsx, endWriters).
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;
@@ -1067,6 +1078,7 @@ export const queue = (ui: UI, fns: Fns) => {
     ui.settingsStop.current?.(); // nor a settings change a ConfigChange hook decides, under way or later (liveEdits.ts)
     const stopping = ui.budget?.stopping();
     if (!stopping) return closeAll();
+    ui.tasks.cancelMerges();
     ui.rerender((n) => n + 1);
     const cut = new Promise<void>((resolve) => (ui.budgetWait.current = resolve));
     void Promise.race([stopping.catch(() => {}), cut]).then(() => {
@@ -1078,7 +1090,12 @@ export const queue = (ui: UI, fns: Fns) => {
     ui.tasks.close(); // commands too, unrecorded, so a resume reports them (background commands plan, choice 29, the user's)
     ui.rerender((n) => n + 1);
     const c = ui.copy;
-    void (c ? review(c) : Promise.resolve(false))
+    const cut = new Promise<void>((resolve) => (ui.budgetWait.current = resolve));
+    void Promise.race([ui.tasks.finishing(), cut])
+      .then(() => {
+        ui.budgetWait.current = null;
+        return c ? review(c) : false;
+      })
       .then(async (applied) => {
         await endSession();
         if (applied) await refreshed();
@@ -1333,8 +1350,8 @@ export const queue = (ui: UI, fns: Fns) => {
     next.shown();
     const place = ui.saved.place;
     if (place === undefined) return;
-    const { dir, tidying: running } = ui.saved;
-    const tidy = tidyOpened(next, { dir, place, workspace: ui.workspace, running, ...(original !== undefined && { original }) });
+    const { dir, tidying: running, locked } = ui.saved;
+    const tidy = tidyOpened(next, { dir, place, workspace: ui.workspace, running, ...(original !== undefined && { original }), ...(locked && { locked }) });
     if (tidy) ui.session.addLeftovers(tidy);
   };
   // /rename <name> names this session in its transcript, as the lists then show it (design, "Names, branches and export").

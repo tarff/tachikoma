@@ -16,6 +16,7 @@ import { closeSync, type Dirent, fstatSync, mkdirSync, openSync, readdirSync, re
 import path from "node:path";
 import type { Looked, Seen, Skipped } from "../exec/local.js";
 import type { Flight, Left, Made, Workspace } from "../exec/workspace.js";
+import type { ToolContext } from "../tools/tool.js";
 import type { Checkpoints, Last, PutBack, Refusal } from "./checkpoints.js";
 import { REWIND_WORDS } from "./rewindWords.js";
 import { RESTORES } from "./sessions.js";
@@ -29,15 +30,20 @@ export const INDEX = "files.jsonl";
 export const IN_FLIGHT = "in-flight.jsonl";
 
 const R = REWIND_WORDS.reasons;
+// The merge lock of the folder files are put back in (release 12b plan, step 14): the file tools' own call.
+type Locked = NonNullable<ToolContext["locked"]>;
 
 // A file not put back, with section 3's reason; `at`, for a link, the link's place, which the line names: a link on the
 // way and a link at the file both say "it is a link" (step 9's review, the user's choice).
 export type NotPut = { path: string; reason: string; at?: string };
-// A file to put back, with what to put there and what the look at the question saw.
+// A file to put back, with what to put there and what the look at the question saw. `bit`: the fingerprint last left on
+// it holds an executable bit, as a merge's does (release 12b plan, step 22), so the bit the question's look saw is
+// checked again at its safety copy and expected by its swap.
 interface Target {
   path: string;
   put: Exclude<PutBack["put"], "cannot">;
   seen: Seen;
+  bit?: true;
 }
 // The check before the question: the files to put back; those of them not as the lead last left them, for the
 // question; those set aside at the look; and those whose first copy could not be kept, which nothing stands in for.
@@ -80,7 +86,8 @@ export type Outcome = { kind: "refused"; refusal: Refusal } | { kind: "boxStoppe
 
 // The whole of Restore code to before prompt `n` (plan, step 13): the store's refusal, if any, and nothing done; the
 // check, and its question when a file is not as the lead left it, a no changing nothing; then the restore's folder and
-// the files. `signal` is the user's stop (Esc; step 13's review, the user's choice).
+// the files. `signal` is the user's stop (Esc; step 13's review, the user's choice). `locked`: the merge lock of the
+// folder the files are put back in, which putBack holds (release 12b plan, step 14).
 export async function restoreCode(o: {
   store: Checkpoints;
   workspace: Workspace;
@@ -90,6 +97,7 @@ export async function restoreCode(o: {
   ask: (names: [string, ...string[]]) => Promise<boolean>;
   hooks?: RestoreHooks;
   signal?: AbortSignal;
+  locked?: Locked;
 }): Promise<Outcome> {
   const checked = await check(o.store, o.workspace, o.folder, o.read, o.n);
   if ("refused" in checked) return { kind: "refused", refusal: checked.refused };
@@ -99,7 +107,7 @@ export async function restoreCode(o: {
   // Looked at again after the yes, as the box can stop while the question is open (step 14's review, the user's
   // choice).
   if (liveBoxStopped(o.store, o.workspace)) return { kind: "boxStopped" };
-  return { kind: "done", ...(await putBack(o.store, o.workspace, o.folder, checked, begin(o.folder), o.hooks, o.signal)) };
+  return { kind: "done", ...(await putBack(o.store, o.workspace, o.folder, checked, begin(o.folder), o.hooks, o.signal, o.locked)) };
 }
 
 // Whether live mode's box is known to have stopped (release 9 plan, step 14, the user's choice); copy mode's never
@@ -146,7 +154,8 @@ export async function check(
       checked.notPut.push({ path: f.path, reason: R.hardLink });
       continue;
     }
-    checked.files.push({ path: f.path, put: f.put, seen });
+    const bit = typeof f.last === "object" && f.last.exec !== undefined;
+    checked.files.push({ path: f.path, put: f.put, seen, ...(bit && { bit }) });
     if (!asLeft(f.last, seen)) checked.changed.push(f.path);
   }
   return stopped() ? { boxStopped: true } : checked;
@@ -170,7 +179,9 @@ export function begin(folder: string): Begun {
 // against it. A state that cannot be recorded leaves the
 // lead's: the next restore then asks about those files, which is the safe side. A stop is looked for before each
 // file, and passed to the workspace's jobs, the box's taking it (step 10): a file is put back whole, or left whole, and
-// a box swap the stop cuts off removes its new file, or leaves its record for the next clean-up.
+// a box swap the stop cuts off removes its new file, or leaves its record for the next clean-up. All of it inside
+// `locked`, the merge lock of the folder written, when given (release 12b plan, step 14; A6), so no merge or file tool
+// writes there meanwhile. The stop ends its wait too (step 14's review): nothing touched, every file named as stopped.
 export async function putBack(
   store: Checkpoints,
   workspace: Workspace,
@@ -179,7 +190,16 @@ export async function putBack(
   begun: Begun,
   hooks: RestoreHooks = {},
   signal?: AbortSignal,
+  locked?: Locked,
 ): Promise<Restored> {
+  if (locked) {
+    try {
+      return await locked(() => putBack(store, workspace, folder, checked, begun, hooks, signal), signal);
+    } catch (err) {
+      if (signal?.aborted !== true || err !== signal.reason) throw err;
+      return { id: begun.id, folder: begun.folder, put: 0, notPut: [...checked.notPut], cannot: checked.cannot, stopped: checked.files.map((f) => f.path) };
+    }
+  }
   await clearLeftovers(folder, store.place, workspace, signal);
   const notPut = [...checked.notPut];
   const now: { path: string; sha256: string | null }[] = [];
@@ -214,7 +234,9 @@ export async function putBack(
 // it; then the swap, told the same, stages, checks last and writes, or deletes. A file absent at the question needs no
 // safety copy, and is put back only while still absent; with no restore folder it is not touched either (step 13's
 // review, the user's choice). Undefined when put back; "stopped" when the user's stop cut a job off; `unknown` when the
-// swap's answer was lost after its last step was sent, with why.
+// swap's answer was lost after its last step was sent, with why. For a file last left by a merge (`bit`), the
+// fingerprint the safety copy must have and the swap expects holds the executable bit the question's look saw, so a bit
+// changed while the question was open stops that file's restore and is not overwritten (release 12b plan, step 22).
 async function one(
   workspace: Workspace,
   begun: Begun,
@@ -235,7 +257,7 @@ async function one(
       return stopping(err, signal) ? "stopped" : { path: f.path, reason: R.safetyCopy(errorText(err)) };
     }
     if (got.kind === "skipped") return skipped(f.path, got);
-    if (got.kind === "absent" || got.sha256 !== seen.sha256) {
+    if (got.kind === "absent" || got.sha256 !== seen.sha256 || (f.bit && execOf(got.mode) !== execOf(seen.mode))) {
       drop(copy);
       return { path: f.path, reason: R.changedWhileAsked };
     }
@@ -248,8 +270,12 @@ async function one(
   }
   // Looked for again here, as the host's swap reads no stop (step 13's review, round 2).
   if (signal?.aborted) return "stopped";
+  // The copy's executable bit, when a merge changed the file, is the put's own (checkpoints.ts), so the swap sets it.
   const bytes = f.put === "delete" ? undefined : f.put;
-  const expect = seen.kind === "file" ? { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } } : { ...(seen.folder !== undefined && { folder: seen.folder }) };
+  const expect =
+    seen.kind === "file"
+      ? { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256, ...(f.bit && { exec: execOf(seen.mode) }) } }
+      : { ...(seen.folder !== undefined && { folder: seen.folder }) };
   try {
     const done = await workspace.swapIn(f.path, bytes, expect, { flight: flight(path.join(begun.folder, IN_FLIGHT), k, place), signal });
     if (done.kind === "unknown") return { unknown: done.error };
@@ -264,8 +290,16 @@ async function one(
 // once its rename is done, and must not read as stopped and untouched (step 13's review, round 2).
 const stopping = (err: unknown, signal: AbortSignal | undefined) => signal?.aborted === true && errorText(err) === "Cancelled";
 
-// Whether a file is as the lead, or a restore, last left it (assumption 16: a fingerprint not known never is).
-const asLeft = (last: Last, seen: Seen) => (seen.kind === "file" ? typeof last === "object" && last.sha256 === seen.sha256 : last === "absent");
+// Whether a file is as the lead, or a restore, last left it (assumption 16: a fingerprint not known never is). A merge's
+// fingerprint holds the executable bit too, compared with the bit the look gives (release 12b plan, step 22); on a
+// system without the bit (Windows' host) both sides read none, as a merge there records the bit as not set
+// (merge.ts, checkMerge) and the look reads no execute bit.
+const asLeft = (last: Last, seen: Seen) =>
+  seen.kind === "file"
+    ? typeof last === "object" && last.sha256 === seen.sha256 && (last.exec === undefined || last.exec === execOf(seen.mode))
+    : last === "absent";
+// A mode's owner execute bit, as the merge's fingerprints read it (mergeLog.ts, fromLook).
+const execOf = (mode: number) => (mode & 0o100) !== 0;
 
 // Section 3's reason for a file a job skipped: another file at the path, found by the safety copy or the swap's checks,
 // "replaced"; the same file with new contents "changed while it was being restored" (step 13's review, the user's

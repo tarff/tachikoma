@@ -59,12 +59,13 @@ function folderOf(p: string): BigIntStats | undefined {
 // number), since Windows reaches one folder by its short name, by \\?\ and by \\localhost\C$, and
 // macOS ignores case. A hard link is another name for a file in an ordinary folder, so a file with
 // more than one name is compared with each file directly in the data folder. `platform` is the system's, which a test
-// gives as another's, with that system's path rules (samePath).
-export function inData(data: string, real: string, platform: NodeJS.Platform = process.platform): boolean {
-  if (withinPath(data, real, platform)) return true;
+// gives as another's, with that system's path rules (samePath). `placed`: `real` is in one of the places the file tools
+// were given (Place), so only that last comparison is made (release 12b plan, step 6).
+export function inData(data: string, real: string, platform: NodeJS.Platform = process.platform, placed = false): boolean {
+  if (!placed && withinPath(data, real, platform)) return true;
   const id = statSync(data, { bigint: true, throwIfNoEntry: false });
   if (!id) return false;
-  for (let p = real; ; p = path.dirname(p)) {
+  for (let p = real; !placed; p = path.dirname(p)) {
     if (same(folderOf(p), id)) return true;
     if (path.dirname(p) === p) break;
   }
@@ -201,15 +202,52 @@ const NOWHERE = " (through a link that leads nowhere)";
 const UNTOLD = " (where it really leads cannot be told)";
 export const noted = (shown: string): boolean => shown.endsWith(NOWHERE) || shown.endsWith(UNTOLD) || / \(really .+\)$/.test(shown);
 
+// A folder inside the data folder that the file tools may use, for reading and writing or for reading only (release 12b
+// plan, step 6; the design's choice 12): a writing subagent's own work/ folder, and a kept copy's work/ and conflicts/.
+// Which folders is the business of whoever makes the workspace; every other path in the data folder stays refused.
+export type Place = { path: string; write: boolean };
+
+// Whether `p` is the folder `id` is, or inside it: each folder on the way up compared by what it is (its volume and file
+// number), as inData compares the data folder.
+function under(p: string, id: BigIntStats): boolean {
+  for (let q = p; ; q = path.dirname(q)) {
+    if (same(folderOf(q), id)) return true;
+    if (path.dirname(q) === q) return false;
+  }
+}
+
+// The places that count, each with its real folder and what that folder is: only those whose folder is inside the data
+// folder, below it, compared by what the folders are. One that is the data folder or holds it, one outside it, and one
+// not there or whose place cannot be told are left out, so they open nothing (step 6's review).
+export function placesIn(places: readonly Place[]): { write: boolean; real: string; id: BigIntStats }[] {
+  const data = realTarget(path.resolve(dataDir()));
+  const top = data ? statSync(data, { bigint: true, throwIfNoEntry: false }) : undefined;
+  if (!top) return [];
+  return places.flatMap((place) => {
+    const real = realTarget(path.resolve(place.path));
+    const id = real ? statSync(real, { bigint: true, throwIfNoEntry: false }) : undefined;
+    return real && id?.isDirectory() && under(path.dirname(real), top) ? [{ write: place.write, real, id }] : [];
+  });
+}
+
+// Whether `real` is in one of the places that count, and whether it may be written there: not when any place it is in is
+// for reading only, whatever the order the places were given in (step 6's review).
+function placeOf(places: readonly Place[], real: string): { write: boolean } | undefined {
+  const holding = placesIn(places).filter((p) => under(real, p.id));
+  return holding.length ? { write: holding.every((p) => p.write) } : undefined;
+}
+
 // `shown` is what the approval prompt names: the path, plus where it really leads when a link, or Windows' own
 // spelling of the real place (a path typed as \\?\C:\... or with a short name), differs from what was typed (review
 // fixes plan, fix 12, the user's choice, "Show the real place"). `real` is that real place, when it can be told, for the
-// protected paths (release 7 plan, Task 8).
+// protected paths (release 7 plan, Task 8). `places` are the data folder's places these file tools may use (Place);
+// `readOnly`, a path in one for reading only, which the write tools refuse with W65 before anyone is asked (release 12b
+// plan, step 6; the user's choice, "Refuse first").
 export function resolveIn(
   root: string,
   p: string,
-  { trusted = false }: { trusted?: boolean } = {},
-): { abs: string; outside: boolean; shown: string; real?: string } {
+  { trusted = false, places = [] }: { trusted?: boolean; places?: readonly Place[] } = {},
+): { abs: string; outside: boolean; shown: string; real?: string; readOnly?: boolean } {
   const abs = path.resolve(root, p);
   // `trusted` skips the root's walk, the text check and the link check, with its 63-link count, so network and device
   // paths go through: for the user's own instruction files and what they import, read before the check was made
@@ -249,9 +287,10 @@ export function resolveIn(
   if (real === null) return { abs, outside: true, shown: `${abs}${NOWHERE}` };
   if (real === undefined) return { abs, outside: true, shown: `${abs}${UNTOLD}` };
   // The saved login lives there. Refused in every mode, `never` included, and after following links,
-  // so a link cannot get round it.
+  // so a link cannot get round it. Inside one of `places` only another name of one of its files is (step 6).
   const data = realTarget(path.resolve(dataDir()));
-  if (!data || inData(data, real)) throw new Error(`${abs} is in Tachikoma's data folder, which the file tools never touch`);
+  const place = data ? placeOf(places, real) : undefined;
+  if (!data || inData(data, real, process.platform, place !== undefined)) throw new Error(`${abs} is in Tachikoma's data folder, which the file tools never touch`);
   // The settings and keys files, the same way: when the project is the home folder they are inside it,
   // where `project` mode would let the model rewrite them unasked.
   const settings = realTarget(settingsDir());
@@ -268,7 +307,7 @@ export function resolveIn(
   // Case ignored on Windows, where A.TXT and a.txt are one file (fix 16, the user's choice, "Hide case-only").
   const typed = path.relative(root, abs);
   const asTyped = process.platform === "win32" ? rel.toLowerCase() === typed.toLowerCase() : rel === typed;
-  return { abs, outside: leaves(rel), shown: asTyped ? abs : `${abs} (really ${real})`, real };
+  return { abs, outside: leaves(rel), shown: asTyped ? abs : `${abs} (really ${real})`, real, ...(place?.write === false ? { readOnly: true } : {}) };
 }
 
 // What makes a write protected (release 7 plan, Task 8), or undefined: the protected part of its real place, with the
@@ -285,6 +324,15 @@ function protectedOf(ctx: ToolContext, real: string | undefined, linked: boolean
   return (linked ?? (file?.isFile() && file.nlink >= 2n)) ? "a file with another name" : undefined;
 }
 
+// W65, a write into a place for reading only, refused before the gate, so nobody is asked and no judge called (release
+// 12b plan, step 6; the user's choice, "Refuse first"). The words are writerText.ts's, imported when needed: writerText
+// imports sandbox/changes.ts, which imports search.ts and so this file, and a load that starts at changes.ts would read
+// writerText's LEFT_OUT before changes.ts had made NEVER_APPLIED.
+async function keptCopy(abs: string): Promise<Error> {
+  const { inKeptCopy } = await import("../core/writerText.js");
+  return new Error(inKeptCopy(abs));
+}
+
 // Read the way Claude Code's own Read tool does (its tool description, 2026-10-22): up to 2,000 lines
 // unless `limit` says otherwise, from line `offset` (counted from 1), each after its number in
 // `cat -n` style.
@@ -295,8 +343,10 @@ export const readFileTool = defineTool(
   `Read a text file. Paths are relative to the project root. Shows up to ${READ_LINES} lines, each after its line number and a tab; offset (the first line, from 1) and limit read other parts. The numbers are not part of the file.`,
   z.object({ path: z.string(), offset: z.number().int().min(1).optional(), limit: z.number().int().min(1).optional() }),
   async ({ path: p, offset = 1, limit = READ_LINES }, ctx) => {
-    const { abs, outside, shown } = await ctx.workspace.resolve(p);
-    await ctx.gate.require({ kind: "read", outside, summary: `read ${shown}` }, ctx.signal);
+    const { abs, outside, shown, readOnly } = await ctx.workspace.resolve(p);
+    // A place for reading only, a session's kept copy, is read with no question in any mode, as a place of the lead's; it
+    // stays outside the project for all else, the `paths` skills included (release 12b plan, step 20's review, F1).
+    await ctx.gate.require({ kind: "read", outside: outside && !readOnly, summary: `read ${shown}` }, ctx.signal);
     const text = await ctx.workspace.readText(abs);
     ctx.touched?.(abs, outside); // for the `paths` skills (release 10 plan, step 14)
     if (!text) return `(${p} is empty)`;
@@ -328,17 +378,25 @@ export const writeFileTool = defineTool(
   "Create or overwrite a text file. Paths are relative to the project root.",
   z.object({ path: z.string(), content: z.string() }),
   async ({ path: p, content }, ctx) => {
-    const { abs, outside, shown, real, linked } = await ctx.workspace.resolve(p);
-    const part = protectedOf(ctx, real, linked);
-    await ctx.gate.require({ kind: "write", outside, summary: `write ${shown}`, detail: content, ...(part ? { protectedPart: part, path: shown } : {}) }, ctx.signal);
-    // Whether the file is new, for a hook's Write result (release 8b plan, choice 11), looked for only when a hook may be
-    // sent it, and through the workspace, as the box's files are never opened on the host (release 7 design).
-    const created = ctx.report && (await ctx.workspace.readText(abs).then(() => false, (err) => (err as NodeJS.ErrnoException).code === "ENOENT"));
-    ctx.signal?.throwIfAborted(); // a stop during the read, such as a hook's continue: false, writes nothing (Task 7's re-check)
-    await written(ctx, abs, content, outside);
-    ctx.touched?.(abs, outside);
-    ctx.report?.({ path: abs, created });
-    return `Wrote ${content.length} characters to ${p}`;
+    for (;;) {
+      const looked = await ctx.workspace.resolve(p);
+      const { abs, outside, shown, real, linked, readOnly } = looked;
+      if (readOnly) throw await keptCopy(abs);
+      const part = protectedOf(ctx, real, linked);
+      await ctx.gate.require({ kind: "write", outside, summary: `write ${shown}`, detail: content, ...(part ? { protectedPart: part, path: shown } : {}) }, ctx.signal);
+      const created = await lastPart(ctx, p, looked, part, async () => {
+        // Whether the file is new, for a hook's Write result (release 8b plan, choice 11), looked for only when a hook may
+        // be sent it, and through the workspace, as the box's files are never opened on the host (release 7 design).
+        const created = ctx.report && (await ctx.workspace.readText(abs).then(() => false, (err) => (err as NodeJS.ErrnoException).code === "ENOENT"));
+        ctx.signal?.throwIfAborted(); // a stop during the read, such as a hook's continue: false, writes nothing (Task 7's re-check)
+        await written(ctx, abs, content, outside);
+        return created;
+      });
+      if (created === AGAIN) continue;
+      ctx.touched?.(abs, outside);
+      ctx.report?.({ path: abs, created });
+      return `Wrote ${content.length} characters to ${p}`;
+    }
   },
 );
 
@@ -347,21 +405,52 @@ export const editFileTool = defineTool(
   "Replace one exact, unique piece of text in a file. Read the file first; old_text leaves out the line numbers read_file shows.",
   z.object({ path: z.string(), old_text: z.string().min(1), new_text: z.string() }),
   async ({ path: p, old_text, new_text }, ctx) => {
-    const { abs, outside, shown, real, linked } = await ctx.workspace.resolve(p);
-    const part = protectedOf(ctx, real, linked);
-    const marked = (sign: string, s: string) => s.split("\n").map((l) => `${sign} ${l}`);
-    const detail = [...marked("-", old_text), ...(new_text ? marked("+", new_text) : [])].join("\n");
-    // Inside the project a read needs no approval, so an edit that cannot work fails before the user is
-    // asked. It is checked again after: the file may change while the question waits.
-    if (!outside) edited(await ctx.workspace.readText(abs), p, old_text, new_text);
-    await ctx.gate.require({ kind: "write", outside, summary: `edit ${shown}`, detail, ...(part ? { protectedPart: part, path: shown } : {}) }, ctx.signal);
-    const text = edited(await ctx.workspace.readText(abs), p, old_text, new_text);
-    ctx.signal?.throwIfAborted(); // as write_file's
-    await written(ctx, abs, text, outside);
-    ctx.touched?.(abs, outside);
-    return `Edited ${p}`;
+    for (;;) {
+      const looked = await ctx.workspace.resolve(p);
+      const { abs, outside, shown, real, linked, readOnly } = looked;
+      if (readOnly) throw await keptCopy(abs);
+      const part = protectedOf(ctx, real, linked);
+      const marked = (sign: string, s: string) => s.split("\n").map((l) => `${sign} ${l}`);
+      const detail = [...marked("-", old_text), ...(new_text ? marked("+", new_text) : [])].join("\n");
+      // Inside the project a read needs no approval, so an edit that cannot work fails before the user is
+      // asked. It is checked again after, inside the lock: the file may change while the question waits.
+      if (!outside) edited(await ctx.workspace.readText(abs), p, old_text, new_text);
+      await ctx.gate.require({ kind: "write", outside, summary: `edit ${shown}`, detail, ...(part ? { protectedPart: part, path: shown } : {}) }, ctx.signal);
+      const done = await lastPart(ctx, p, looked, part, async () => {
+        const text = edited(await ctx.workspace.readText(abs), p, old_text, new_text);
+        ctx.signal?.throwIfAborted(); // as write_file's
+        await written(ctx, abs, text, outside);
+      });
+      if (done === AGAIN) continue;
+      ctx.touched?.(abs, outside);
+      return `Edited ${p}`;
+    }
   },
 );
+
+// What a write's last part gives when, inside the lock, its path was found leading somewhere else or protected now: the
+// call goes through its approval again, with the lock let go.
+const AGAIN = Symbol("again");
+
+// A write's last part (release 12b plan, step 14; A6): inside the folder's merge lock when the context gives one, the
+// path looked up again first. If it now leads somewhere else (its real place, whether it is outside, or whether it is in
+// a place for reading only, differ), or is protected when the approval saw it was not, `fn` is not run and AGAIN is
+// given, so no question is ever asked while the lock is held. Without a lock, `fn` runs at once, as before.
+async function lastPart<T>(
+  ctx: ToolContext,
+  p: string,
+  looked: { real?: string; outside: boolean; readOnly?: boolean },
+  part: string | undefined,
+  fn: () => Promise<T>,
+): Promise<T | typeof AGAIN> {
+  if (!ctx.locked) return fn();
+  return ctx.locked(async () => {
+    const now = await ctx.workspace.resolve(p);
+    const moved = now.real !== looked.real || now.outside !== looked.outside || (now.readOnly ?? false) !== (looked.readOnly ?? false);
+    if (moved || (part === undefined && protectedOf(ctx, now.real, now.linked) !== undefined)) return AGAIN;
+    return fn();
+  }, ctx.signal);
+}
 
 // The write, between the lead's file copies' two calls when the session takes copies (release 9 plan, step 12): the
 // first may refuse it (Q20 (a)); taking the copy can take long enough for a stop to come, so the stop is checked again

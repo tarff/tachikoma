@@ -5,11 +5,12 @@ import { checkOffLine, type Given, type WindowSessions } from "../clilib.js";
 import type { Budget } from "../core/budget.js";
 import { limitLine, stopFault } from "../core/budgetText.js";
 import type { Bus, ErrorEvent, Events } from "../core/bus.js";
-import { type Ask, type Mode, type Owner, type Protection, visible } from "../core/permissions.js";
+import { type Ask, type MergeChanges, type Mode, type Owner, type Protection, visible } from "../core/permissions.js";
 import type { Session } from "../core/session.js";
 import type { Stats } from "../core/stats.js";
 import type { Tasks } from "../core/tasks.js";
 import { errorText, type Message, type Provider } from "../core/types.js";
+import { showsChanges } from "../core/writerText.js";
 import type { Workspace } from "../exec/workspace.js";
 import type { Hooks } from "../hooks/hooks.js";
 import { KEYBINDINGS } from "../keybindings.js";
@@ -297,7 +298,7 @@ export function App(props: AppProps) {
   useEffect(() => {
     // The window's question (permissions.ts, Ask); `page`, the open form a server's page request asks for, which only the
     // forms' visit below gives (release 8e plan, step 17), and `withdrawn`, that request's own stop (release 10 plan,
-    // step 26).
+    // step 26). `changes`: a merge question's copy, which its changes key shows (release 12b plan, step 20).
     const ask = (
       text: string,
       detail?: string,
@@ -308,6 +309,7 @@ export function App(props: AppProps) {
       oneRow?: boolean,
       tool?: string,
       uncalled?: boolean,
+      changes?: MergeChanges,
       page?: OpenForm,
       withdrawn?: AbortSignal,
     ): Promise<boolean> => {
@@ -364,8 +366,9 @@ export function App(props: AppProps) {
         // A server's page request it withdraws goes the same way, saying nothing here: the forms code says so.
         const withdraw = () => q.answer(false, "");
         // A subagent's plain question, only an MCP server's visit request (release 8c plan, Task 12's re-check), names the
-        // subagent itself, its id first, so it is not named again here; its owner still stops and cancels it.
-        const named = owner && !plain;
+        // subagent itself, its id first, so it is not named again here; its owner still stops and cancels it. A merge's
+        // question (`changes`, W73 and W74) names its subagent too (step 20's review, F2).
+        const named = owner && !plain && !changes;
         const who = named ? `${visible(owner.name)} to ` : "";
         const q: Question = {
           text: `${who}${text}`,
@@ -381,6 +384,7 @@ export function App(props: AppProps) {
           ...(call !== undefined ? { call } : {}),
           ...(tool !== undefined && !plain ? { tool } : {}),
           ...(page ? { page } : {}),
+          ...(changes ? { changes } : {}),
           answer: (ok, how) => {
             if (!open) return;
             open = false;
@@ -389,6 +393,7 @@ export function App(props: AppProps) {
             withdrawn?.removeEventListener("abort", withdraw);
             const typedAt = ui.questions.current[0] === q && ui.asked.current;
             ui.questions.current = ui.questions.current.filter((x) => x !== q);
+            if (ui.showing.current === q) ui.showing.current = null; // its changes, shown, go with it (step 20)
             unasked?.();
             // As at the opening (below): a chord half typed at the question on screen, which one cancelled can leave,
             // never runs on into the next question's keys nor the live ones (choice 32 and its code review). A chord
@@ -623,7 +628,7 @@ export function App(props: AppProps) {
       visit: (question, owner, signal) => {
         const page = ui.formOpen.current ?? undefined;
         return ask(
-          question, undefined, owner, true, undefined, undefined, undefined, undefined, undefined, page, signal);
+          question, undefined, owner, true, undefined, undefined, undefined, undefined, undefined, undefined, page, signal);
       },
       opened: (server, kind) => {
         const open: OpenForm = { server, kind, closed: false };
@@ -717,12 +722,23 @@ export function App(props: AppProps) {
       // Ink ending on a drawing error would leave with nothing on screen. Commands stop unrecorded, so a resume reports
       // them (background commands plan, choice 29, the user's). A budget's stop of the tasks still under way is waited for
       // first, as the close waits for it (queue.ts, leave), so the tasks' close does not race its kill (release 12a plan,
-      // step 20's review, answers.md item 45).
+      // step 20's review, answers.md item 45). A writer's merge still deciding, waiting for its lock or checking is
+      // cancelled first, as the close cancels it, so its open question, which a spending stop leaves open, cannot hold the
+      // tasks' close back (release 12b plan, step 21).
       const stopping = ui.budget?.stopping();
-      if (stopping) void stopping.catch(() => {}).then(() => ui.tasks.close());
-      else ui.tasks.close();
+      if (stopping) {
+        ui.tasks.cancelMerges();
+        void stopping.catch(() => {}).then(() => ui.tasks.close());
+      } else ui.tasks.close();
       ui.abort.current?.abort();
-      ui.saved.release(); // the window leaves its session (release 8a plan, choice 8)
+      // The window leaves its session (release 8a plan, choice 8), at once when no writer is still ending, as when the
+      // close has waited for them (queue.ts, closeAll); otherwise once each has (Tasks, finishing), so another window
+      // cannot take the session up while a merge is still being written into the project (release 12b plan, step 21's
+      // review). The teardown itself never waits: a write that never ends holds only the session, as long as this
+      // process lives.
+      const ending = ui.tasks.all.some((t) => t.kind === "subagent" && t.writes && (t.state === "running" || t.state === "waiting"));
+      if (!ending) ui.saved.release();
+      else void ui.tasks.finishing().finally(() => ui.saved.release());
     };
   }, []);
 
@@ -791,6 +807,18 @@ export function App(props: AppProps) {
   if (ui.reviewing && ui.copy) {
     const { protection, onEnd, read } = ui.reviewing;
     return <Review copy={ui.copy.copy} bindings={ui.table} protection={protection} onEnd={onEnd} read={read} />;
+  }
+  // A merge question's changes, from its changes key (release 12b plan, step 20; answers.md, answers 49 to 51): the
+  // writer's copy on the review screen, read-only, in place of everything else, the App's keys off (phase.ts). Left, it
+  // ends, and the same question is drawn again, unanswered; answered or cancelled meanwhile, it goes with it (ask).
+  const shownChanges = ui.showing.current?.changes;
+  if (shownChanges) {
+    const { session, folder, manifest, protection } = shownChanges;
+    const back = () => {
+      ui.showing.current = null;
+      ui.rerender((n) => n + 1);
+    };
+    return <Review copy={{ session, folder, manifest }} bindings={ui.table} protection={protection} onEnd={back} readOnly />;
   }
   // Only copy mode's leaving has a line of its own; any other leaves the screen as it is while SessionEnd's hooks run, its
   // keys off (queue.ts, leave).
@@ -922,6 +950,10 @@ export function App(props: AppProps) {
     );
   };
   const shortOf = (q: Question) => `${q.label} (shown above)`;
+  // A merge question's grey line under its note, W73's words naming the key bound to confirm:changes in the launch's
+  // keys, the ones that answer it, as allow() names its own; none when no key is bound (step 20; answers.md, answer 50).
+  const changesKey = named(ui.launchKeys.current, "confirm:changes", "Confirmation", ["v"])[0];
+  const changesLine = ui.question?.changes && changesKey !== undefined ? showsChanges(changesKey) : undefined;
   // A row of the question's box Ink draws as it is, its addresses linked (clickable links plan, Task 5): urls() of the
   // text handed to Ink, each id `<prefix><its start>`, q- for the question's line, qn- for the grey line and qw<line>-
   // for each red line, so no two lines' addresses share one.
@@ -1002,7 +1034,7 @@ export function App(props: AppProps) {
     askedText: ui.full && ui.question && !picking ? allow(ui.question.short ?? ui.question.text, ui.question.plain) : null,
     askedShort: movable ? allow(shortOf(ui.question), ui.question.plain) : null,
     askedWarnings: ui.question?.warnings ?? [],
-    askedNote: ui.question?.note !== undefined,
+    askedNote: (ui.question?.note !== undefined ? 1 : 0) + (changesLine === undefined ? 0 : 1),
   });
   const { tooled, menuRows, panel, promptSpace, promptShown, todoShown, pickerRows, viewHeight, promptFirst } = f;
   ui.late.viewHeight = viewHeight; // for the functions that read it once the drawing is done (state.ts, late)
@@ -1197,11 +1229,11 @@ export function App(props: AppProps) {
         <Box flexDirection="column" borderStyle="round" borderColor={ui.palette.muted} paddingX={1}>
           {ui.full ? (
             <>
-              {f.noted && (
-                <Text color={ui.palette.muted} wrap="truncate-end">
-                  {linkedIn(ui.question.note!, "qn-")}
+              {[...(ui.question.note === undefined ? [] : [ui.question.note]), ...(changesLine === undefined ? [] : [changesLine])].slice(0, f.noted).map((r, i) => (
+                <Text key={`n${i}`} color={ui.palette.muted} wrap="truncate-end">
+                  {linkedIn(r, i === 0 ? "qn-" : "qk-")}
                 </Text>
-              )}
+              ))}
               {f.warned.map((r, i) => (
                 <Text key={`w${i}`} color={ui.palette.error} wrap="truncate-end">
                   {linkedIn(r, `qw${i}-`)}
@@ -1226,6 +1258,7 @@ export function App(props: AppProps) {
                   )}
                 </Text>
               )}
+              {changesLine !== undefined && <Text color={ui.palette.muted}>{edgeBroken(changesLine, ui.columns - 4)}</Text>}
               {ui.question.warnings.map((w, i) => (
                 <Text key={i} color={ui.palette.error}>
                   {linkedIn(edgeBroken(w, ui.columns - 4), `qw${i}-`)}

@@ -1,19 +1,27 @@
 import path from "node:path";
 import type { ExecResult, Running } from "../exec/executor.js";
+import { LocalWorkspace } from "../exec/local.js";
 import { deliver, headCommand } from "../exec/log.js";
 import type { Hooks } from "../hooks/hooks.js";
-import type { Paths } from "../hooks/tools.js";
+import { type Paths, pathsFor } from "../hooks/tools.js";
 import type { Servers } from "../mcp/servers.js";
 import { approveOf, mcpTools } from "../mcp/tools.js";
 import { charged } from "../providers/pricing.js";
+import { inMergeLock } from "../sandbox/mergeLock.js";
+import { shellTools } from "../tools/commands.js";
+import { delegateTool } from "../tools/delegate.js";
+import type { Place } from "../tools/files.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
 import { backgroundKillFailed, backgroundStopped, subagentNotStarted, subagentStopped } from "./budgetText.js";
 import { Bus, type ErrorEvent } from "./bus.js";
-import type { Owner, PermissionGate } from "./permissions.js";
+import type { Own, Owner, PermissionGate } from "./permissions.js";
+import { subagentPrompt, writerSubagentPrompt } from "./prompt.js";
 import { type Ended, Session, truncate } from "./session.js";
 import { pathsOf, Transcript } from "./transcript.js";
 import { errorText, type Message, type Provider } from "./types.js";
+import { copyFor, dropCopy, finish, keptPlaces, type Kit, mergeCopy, type MergeInto, type WriterBox, type WriterCopy } from "./writer.js";
+import { finishingMerge, NOT_MERGED, nothingMerged, parentCopy, parentCopyGone, type WRITER_STATES, writerNotStarted } from "./writerText.js";
 
 export type TaskState = "waiting" | "running" | "done" | "failed" | "stopped";
 
@@ -38,13 +46,19 @@ export interface SubagentTask {
   started: number;
   ended?: number;
   output: number; // tokens written
-  cost: number; // USD, for requests whose price is known
+  cost: number; // USD, for requests whose price is known; a writer's holds its own subagents' too (release 12b, step 25)
   costUnknown: boolean;
   lastTool: { name: string; input: unknown } | null;
   answer?: string; // once it ended: its answer, why it failed, or that it was stopped
   shown: boolean; // on the panel: finished ones leave it at the next turn the user starts
   messages: Message[]; // its conversation, for /tasks t3
   done: Promise<Result>;
+  // A subagent that writes, in its own copy (release 12b plan, step 18), and while it does more than run its session,
+  // which of W76's states it is in, for its second line; its state stays `running` throughout.
+  writes?: true;
+  stage?: keyof typeof WRITER_STATES;
+  // Who started it, when a writer did: that writer's id (release 12b plan, step 24; A16). None: the lead.
+  parent?: string;
 }
 
 // One background command, a task of its own kind (background commands plan, choice 5): `running`, then `done` for exit
@@ -71,6 +85,9 @@ export interface CommandTask {
   stopping?: "user" | "tool" | "limit" | "budget";
   run: Running;
   done: Promise<void>;
+  // The writer that started it, in its own box (release 12b plan, step 26; A16): its ending goes to that writer, and the
+  // writer's finish stops it. None: the lead's.
+  parent?: string;
 }
 
 export type Task = SubagentTask | CommandTask;
@@ -89,12 +106,14 @@ export interface TasksOptions {
   // (release 8a plan, Task 5).
   transcript?: () => Transcript | undefined;
   // The window's hooks, and the paths they are sent, as the lead's session has them; each subagent's session fires them
-  // through hooks.for(itself), so its input carries its agent_id (release 8b plan, Task 6).
+  // through hooks.for(itself), so its input carries its agent_id (release 8b plan, Task 6). A writer's are sent its
+  // copy's paths in place of these (#session; release 12b plan, step 23).
   hooks?: Hooks;
   paths?: Paths;
   // The servers each subagent's own MCP tools are made from here: its trusted read-only ones only, so no caller can give a
   // subagent more (release 8c plan, Task 7 and choice 17), with a tool_search and a loaded set of its own, starting with
-  // none, never the lead's (choice 43).
+  // none, never the lead's (choice 43). A writer in its own box gets its own servers made from these (Servers.writer;
+  // release 12b plan, step 29).
   mcp?: Servers;
   // Under -p only, a background command's time limit in milliseconds: `started` for one started without a timeout,
   // `moved` for one moved from the foreground, `most` the most a timeout can ask for (background commands plan, choice 8;
@@ -110,6 +129,8 @@ export interface TasksOptions {
   // Whether the launch is a window, given to each subagent's session for how it tells the model its limits (release 12a
   // plan, step 25).
   interactive?: boolean;
+  // What a subagent that writes needs (release 12b plan, step 18; writer.ts); without it, no writer can be started.
+  kit?: Kit;
 }
 
 // The task manager (release 4 design, "How it is built"): starts subagents, each its own Session,
@@ -118,8 +139,9 @@ export interface TasksOptions {
 export class Tasks {
   readonly all: Task[] = [];
   // A command's ending is made into its text when take() runs, so output the model read meanwhile is not given again
-  // (background commands plan, choice 7).
-  #inbox: { id: string; kind: Task["kind"]; text: string | (() => string); wake: boolean }[] = [];
+  // (background commands plan, choice 7). `to`: the writer a subagent of its own reports to, never the lead (release 12b
+  // plan, step 24; A16); none, the lead.
+  #inbox: { id: string; kind: Task["kind"]; text: string | (() => string); wake: boolean; to?: string }[] = [];
   #timers = new Map<string, NodeJS.Timeout>(); // each -p command's time limit, by its id (choice 8)
   #one: "waiting" | "taken" | undefined; // in a turn -p's wait started, whether its ending has been taken (oneEnding)
   // The foreground command Ctrl+B can move, set by the shell tool while one runs (choice 9).
@@ -128,13 +150,28 @@ export class Tasks {
   #free: number; // below 0 while more run than a lowered max allows
   #worker: () => Provider;
   #fallback: Provider | undefined;
-  #line: (() => void)[] = []; // subagents waiting for a free place, in order
+  // Subagents waiting for a free place, in order; `writer`, one whose container needs room too (release 12b plan, step
+  // 27; A7), which a subagent behind it may pass while it waits for room alone.
+  #line: { go: () => void; writer?: SubagentTask }[] = [];
+  // The writers whose containers' room is taken (step 27): from when each was let through until its container is gone or
+  // could not start.
+  #roomed = new Set<string>();
   // `by` is who stopped it through stop(), for its words (choice 27); none when the lead's turn stopped it. `limit`: the
-  // limit the budget's stop named, when that stopped it (release 12a plan, step 16).
-  #stops = new Map<string, { stop: AbortController; by?: "user" | "tool"; limit?: Reason }>();
+  // limit the budget's stop named, when that stopped it (release 12a plan, step 16). `merge`: a writer's stop of its merge
+  // (release 12b plan, step 21; A22), apart from `stop`, its model work's: stop(), close(), cancelMerges() and the lead's
+  // turn stop both, the budget's stop only the model work's.
+  #stops = new Map<string, { stop: AbortController; merge: AbortController; by?: "user" | "tool"; limit?: Reason }>();
+  // A writer's W71, when it ended without its changes merging, stopped or failed (step 21), said after its own words.
+  #unmerged = new Map<string, string>();
   #fallbacks = new Map<string, string>(); // each subagent's fallback, by its id, as it started with it (A18)
   #working = new Map<string, () => void>(); // each background command's working-time report, ended at its end (A14)
   #next = 1; // the next id's number: from(n) raises it past a loaded conversation's subagents (release 8a plan, choice 4)
+  // Each writer still running (release 12b plan, step 24): whether it holds a place now, how many of its waits for its own
+  // subagents are on (A8), and, for those subagents, its copy and its session's gate; and its file tools' places in the
+  // data folder, which gain its kept children's folders (answer 66).
+  // Step 26: its own box, with the sandbox live or copy, which its own subagents' copies are taken through and merged by.
+  // Step 29: its own MCP servers, started in that box.
+  #writers = new Map<string, { holds: boolean; waits: number; copy?: WriterCopy; gate?: PermissionGate; places?: Place[]; box?: WriterBox; servers?: Servers }>();
 
   constructor(private readonly opts: TasksOptions) {
     this.#max = opts.max;
@@ -165,8 +202,20 @@ export class Tasks {
     this.#wake();
   }
 
+  // Whether a subagent that writes can be started: the launch gave a writer's kit (release 12b plan, step 20; delegate's
+  // `write`).
+  get writes(): boolean {
+    return this.opts.kit !== undefined;
+  }
+
   get running(): number {
     return this.all.filter((t) => t.state === "running" || t.state === "waiting").length;
+  }
+
+  // The --max-tasks places free now, below 0 while more run than a lowered max allows (release 12b plan, step 24: a
+  // writer lends its place and takes one back, so the count can be read).
+  get free(): number {
+    return this.#free;
   }
 
   // The model and the fallback of every subagent running or waiting, by their `provider:model` ids, those each started
@@ -187,7 +236,11 @@ export class Tasks {
 
   // `signal` is the lead's turn, for a subagent it waits for: stopping the turn stops it too. A fork skill's subagent
   // (release 10 plan, step 17; Q10) may have `model` in place of the worker, and `takenAway`, tools taken away for its
-  // whole run, its MCP tools and tool_search included (step 11's set for the session); delegate gives neither.
+  // whole run, its MCP tools and tool_search included (step 11's set for the session); delegate gives neither. `writes`:
+  // a subagent that writes, in its own copy, with the kit's tools (release 12b plan, step 18); only with a kit. `parent`:
+  // the writer that started it with its own delegate (release 12b plan, step 24): it works in that writer's copy, a
+  // writer copying from it and merging into it, its answer going to that writer, and it stops when that writer stops.
+  // While that writer waits for it in the foreground, the writer's place is lent (A8), before this one asks for one.
   start(
     task: string,
     opts: {
@@ -196,6 +249,8 @@ export class Tasks {
       signal?: AbortSignal;
       model?: Provider;
       takenAway?: readonly string[];
+      writes?: boolean;
+      parent?: string;
     },
   ): SubagentTask {
     // The controller is asked before anything is made: refused, the refusal is thrown (release 12a plan, step 16).
@@ -203,8 +258,19 @@ export class Tasks {
     const provider = opts.model ?? this.#worker();
     const id = `t${this.#next++}`;
     const stop = new AbortController();
-    opts.signal?.addEventListener("abort", () => stop.abort(), { once: true });
-    this.#stops.set(id, { stop });
+    const merge = new AbortController();
+    // The lead's turn stopped by Esc stops a writer's merge too; stopped by a spending limit's stop, which a turn's
+    // signal follows (session.ts, #stoppable), it does not (step 21; A22).
+    const stops = () => {
+      stop.abort();
+      if (!this.opts.budget?.signal.aborted) merge.abort();
+    };
+    opts.signal?.addEventListener("abort", stops, { once: true });
+    // A writer stopped, however, stops the subagents it started, as the lead's turn does (step 24; design, "Stopping").
+    const above = opts.parent === undefined ? undefined : this.#stops.get(opts.parent)?.stop.signal;
+    if (above?.aborted) stops();
+    else above?.addEventListener("abort", stops, { once: true });
+    this.#stops.set(id, { stop, merge });
     if (this.#fallback) this.#fallbacks.set(id, this.#fallback.id);
     // `done` is set just below, before anything reads it.
     const made = {
@@ -212,8 +278,17 @@ export class Tasks {
       started: Date.now(), output: 0, cost: 0, costUnknown: false, lastTool: null, shown: true, messages: [],
     };
     const t = made as Omit<SubagentTask, "done"> as SubagentTask;
+    if (opts.writes) t.writes = true;
+    if (opts.parent !== undefined) t.parent = opts.parent;
     this.all.push(t);
+    // Lent before #run asks for a place, so the child can take it at once; taken back once it has ended (step 24).
+    const lent = opts.parent !== undefined && !opts.background ? opts.parent : undefined;
+    if (lent !== undefined) this.#lend(lent);
     t.done = this.#run(t, provider, this.#fallback, stop.signal, opts.takenAway);
+    if (lent !== undefined) {
+      const back = () => this.#back(lent);
+      void t.done.then(back, back);
+    }
     this.#changed();
     return t;
   }
@@ -228,11 +303,15 @@ export class Tasks {
   // choice 6). Its line in the lead's transcript is written before this returns, as a subagent's is (#run), so the id the
   // shell tool hands the model is never handed out again. `limit` is the time limit the tool's timeout asks for under -p.
   // `started` is when a moved command started in the foreground, so its time shown is how long it has run (design,
-  // "What the model gets"); its -p limit still counts from the move.
-  adopt(run: Running, opts: { command: string; moved?: boolean; limit?: number; started?: number }): CommandTask {
+  // "What the model gets"); its -p limit still counts from the move. `parent`: the writer whose shell tool started it
+  // (release 12b plan, step 26; A16).
+  adopt(run: Running, opts: { command: string; moved?: boolean; limit?: number; started?: number; parent?: string }): CommandTask {
     const id = `t${this.#next++}`;
     // `done` is set just below, before anything reads it.
-    const made = { kind: "command", id, command: opts.command, background: true, state: "running", started: opts.started ?? Date.now(), shown: true, run };
+    const made = {
+      kind: "command", id, command: opts.command, background: true, state: "running", started: opts.started ?? Date.now(), shown: true, run,
+      ...(opts.parent === undefined ? {} : { parent: opts.parent }),
+    };
     const t = made as Omit<CommandTask, "done"> as CommandTask;
     this.all.push(t);
     this.opts.transcript?.()?.write({ t: "command", id, command: opts.command });
@@ -262,21 +341,32 @@ export class Tasks {
   }
 
   // One subagent or command, or with no id all of them: by the user (/tasks stop) or by the model (stop_task). False when
-  // none was running.
+  // none was running. A writer's own subagents stop with it, and before it, as every one does when all stop (release 12b
+  // plan, step 24; design: "Closing the window stops everything, children first"), and so do its own background
+  // commands (step 26; A16).
   stop(id?: string, by: "user" | "tool" = "user"): boolean {
     let any = false;
-    for (const t of this.all) {
-      if ((id === undefined || t.id === id) && (t.state === "running" || t.state === "waiting")) {
+    const child = (t: Task) => t.parent !== undefined;
+    const chosen = this.all.filter((t) => id === undefined || t.id === id || t.parent === id);
+    for (const t of [...chosen.filter(child), ...chosen.filter((t) => !child(t))]) {
+      if (t.state === "running" || t.state === "waiting") {
         if (t.kind === "command") {
           // A box stop still waiting for its kill: its words stand, as a subagent's do (user choice 36, PR #18 review).
           if (t.stopping) continue;
           this.#stop(t, by);
         } else {
           const s = this.#stops.get(t.id)!;
-          // Still ending after an earlier stop: that stop's words stand, and this one stops nothing (Task 6's code review).
-          if (s.stop.signal.aborted) continue;
+          // Still ending after an earlier stop: that stop's words stand, and this one stops nothing (Task 6's code review),
+          // but a writer's merge a spending stop left going (A22), which this stop cancels (release 12b plan, step 21).
+          if (s.stop.signal.aborted) {
+            if (!t.writes || s.merge.signal.aborted) continue;
+            s.merge.abort();
+            any = true;
+            continue;
+          }
           s.by = by;
           s.stop.abort();
+          s.merge.abort();
         }
         any = true;
       }
@@ -321,6 +411,23 @@ export class Tasks {
     return Promise.all(ending).then(() => {});
   }
 
+  // Release 12b plan, step 21: every writer's merge still deciding, waiting for its lock or checking is cancelled, nothing
+  // else stopped, so the budget's stop's records stand: the window's close and -p's end, while that stop is under way,
+  // do this first, so an open merge question or a judge still out cannot hold them open. A merge being written goes on
+  // (writer.ts, mergeCopy).
+  cancelMerges(): void {
+    for (const t of this.all) if (t.kind === "subagent" && t.writes) this.#stops.get(t.id)!.merge.abort();
+  }
+
+  // Release 12b plan, step 21: after close(), the window's close and -p's end wait for every writer still ending, so its
+  // copy is kept or removed before the exit; each writing its merge, which no stop cancels, is said first, all of them
+  // before any is waited for (step 21's review), with W77 on the bus's grey line. The rest end at once, stopped.
+  async finishing(): Promise<void> {
+    const ending = this.all.filter((t) => t.kind === "subagent" && t.writes && (t.state === "running" || t.state === "waiting"));
+    for (const t of ending) if (t.kind === "subagent" && t.stage === "writing") this.opts.bus.emit("note", finishingMerge(t.id));
+    await Promise.all(ending.map((t) => t.done));
+  }
+
   // Ctrl+B: the foreground command moves to the background (choice 9). False when none runs.
   moveForeground(): boolean {
     if (!this.holding) return false;
@@ -334,15 +441,16 @@ export class Tasks {
     this.#inbox = this.#inbox.filter((i) => i.id !== id);
   }
 
-  // Whether a waiting answer should start a turn: a stopped subagent's note waits for the next one.
+  // Whether a waiting answer should start a turn: a stopped subagent's note waits for the next one. The lead's only: a
+  // writer's own subagents' answers wait for that writer (release 12b plan, step 24).
   wakes(): boolean {
-    return this.#inbox.some((i) => i.wake);
+    return this.#inbox.some((i) => i.wake && i.to === undefined);
   }
 
   // The subagents and commands whose entries are waiting to start a turn, for its working line, each with its kind, as
-  // the line names a subagent's answer and a command's output apart (background commands plan, choice 19).
+  // the line names a subagent's answer and a command's output apart (background commands plan, choice 19). The lead's.
   answering(): { id: string; kind: Task["kind"] }[] {
-    return this.#inbox.filter((i) => i.wake).map(({ id, kind }) => ({ id, kind }));
+    return this.#inbox.filter((i) => i.wake && i.to === undefined).map(({ id, kind }) => ({ id, kind }));
   }
 
   // -p's wait runs each turn it starts through here: in that turn the takes give one waking entry in all, the first, and
@@ -357,13 +465,16 @@ export class Tasks {
     }
   }
 
-  // Everything waiting for the lead, removed, so each goes into exactly one request.
-  take(): string[] {
-    const one = this.#one;
-    const first = one === "waiting" ? this.#inbox.find((i) => i.wake) : undefined;
+  // Everything waiting for the lead, removed, so each goes into exactly one request. `to`: a writer's own, everything
+  // its subagents left for it, which its session's requests take (release 12b plan, step 24); -p's one ending at a time
+  // is the lead's alone.
+  take(to?: string): string[] {
+    const own = this.#inbox.filter((i) => i.to === to);
+    const one = to === undefined ? this.#one : undefined;
+    const first = one === "waiting" ? own.find((i) => i.wake) : undefined;
     if (first) this.#one = "taken";
-    const taken = one ? this.#inbox.filter((i) => !i.wake || i === first) : this.#inbox;
-    this.#inbox = one ? this.#inbox.filter((i) => i.wake && i !== first) : [];
+    const taken = one ? own.filter((i) => !i.wake || i === first) : own;
+    this.#inbox = this.#inbox.filter((i) => !taken.includes(i));
     return taken.map((i) => (typeof i.text === "string" ? i.text : i.text()));
   }
 
@@ -397,7 +508,8 @@ export class Tasks {
     lead?.write({ t: "subagent", id: t.id, description: t.description, file: `${t.id}.jsonl` });
     const file = (l: Transcript) => path.join(pathsOf(l.file).subagents, `${t.id}.jsonl`);
     const own = lead && !lead.failed ? new Transcript(file(lead), pathsOf(file(lead)).pictures, { inherits: true }) : undefined;
-    const placed = await this.#place(signal);
+    // A writer with its own container takes its room with its place (release 12b plan, step 27).
+    const placed = await this.#place(signal, t.writes && this.opts.kit?.box ? t : undefined);
     // Anything #work throws, its place and time report already ended (a controller that fails at the second ask, a
     // SubagentStart hook's error), ends it as failed with the error's message, as any failure does (answers.md item 36).
     // Awaited directly, not through .catch: its extra step put a failure's note to the lead before the tool result of the
@@ -418,8 +530,14 @@ export class Tasks {
     // place, with W31b while it still waited for one (answers.md item 35).
     const limit = result ? undefined : stopped.limit;
     const limited = limit && (placed ? subagentStopped(t.id, limit) : subagentNotStarted(t.id, limit));
-    const { hook, ...r }: Result & { hook?: string } =
+    const ended: Result & { hook?: string } =
       result ?? (limited ? { state: "failed", text: limited } : { state: "stopped", text: `${t.id} was stopped${byWhom}.` });
+    // A writer that ended without merging: its words, then W71 (release 12b plan, step 21).
+    const unmerged = this.#unmerged.get(t.id);
+    this.#unmerged.delete(t.id);
+    const noted = (text: string) => (unmerged === undefined ? text : `${text}\n\n${unmerged}`);
+    const { hook, ...r }: Result & { hook?: string } =
+      unmerged === undefined ? ended : { ...ended, text: noted(ended.text), ...(ended.stop ? { stop: { ...ended.stop, line: noted(ended.stop.line) } } : {}) };
     // How it ended, when the lead was told it failed or was stopped, waiting or running, so a resumed session never
     // reports it lost (release 8a plan, choice 4). A finished one's answer, its last reply, says so already.
     if (r.state !== "done") own?.write({ t: "ended", state: r.state });
@@ -427,26 +545,32 @@ export class Tasks {
     t.answer = r.text;
     t.ended = Date.now();
     const name = `Background task ${t.id} (${t.description})`;
+    // A writer's own subagent's entries are that writer's (release 12b plan, step 24; A16).
     const { id, kind } = t;
-    if (t.background && r.state === "done") this.#inbox.push({ id, kind, text: `${name} finished:\n${truncate(r.text)}`, wake: true });
-    if (t.background && r.state === "failed") this.#inbox.push({ id, kind, text: `${name} failed: ${r.text}`, wake: !limit });
+    const to = t.parent === undefined ? {} : { to: t.parent };
+    if (t.background && r.state === "done") this.#inbox.push({ id, kind, text: `${name} finished:\n${truncate(r.text)}`, wake: true, ...to });
+    if (t.background && r.state === "failed") this.#inbox.push({ id, kind, text: `${name} failed: ${r.text}`, wake: !limit, ...to });
     // Waking the lead, as a failure does; after an answer, the answer as a finished one's, then the stop's line (the user's
     // choices, 2026-11-09).
+    // A writer's W71 after either: r.stop.line holds it already (above).
     if (t.background && hook !== undefined) {
       const text = r.stop
         ? `${name} finished:\n${truncate(r.stop.answer)}\n${r.stop.line}`
-        : `${name} was stopped by a hook${hook ? `: ${hook}` : "."}`;
-      this.#inbox.push({ id, kind, text, wake: true });
+        : noted(`${name} was stopped by a hook${hook ? `: ${hook}` : "."}`);
+      this.#inbox.push({ id, kind, text, wake: true, ...to });
     }
     if (t.background && r.state === "stopped" && stopped.by) {
-      this.#inbox.push({ id, kind, text: `${name} was stopped${byWhom}.`, wake: false });
+      this.#inbox.push({ id, kind, text: noted(`${name} was stopped${byWhom}.`), wake: false, ...to });
     }
     this.#changed();
     return r;
   }
 
   // Null when it was stopped, by the user or the lead's turn; a hook's stop has its own result, with `hook` its stopReason.
-  async #work(
+  // Not async, so the caller awaits #session's (or #writer's) own promise: an async #work returning it would resolve its
+  // own promise with another, which takes more steps, and put a failure's note to the lead past the tool result of the
+  // call that started it (step 20's review, F3). A throw here reaches the caller's catch as a rejection would.
+  #work(
     t: SubagentTask,
     provider: Provider,
     fallback: Provider | undefined,
@@ -459,17 +583,289 @@ export class Tasks {
     try {
       this.opts.budget?.admit("subagent");
     } catch (err) {
+      this.#unroom(t.id);
       this.#release();
-      if (err instanceof BudgetRefusal) return { state: "failed", text: subagentNotStarted(t.id, err.reason) };
+      if (err instanceof BudgetRefusal) return Promise.resolve({ state: "failed", text: subagentNotStarted(t.id, err.reason) });
       throw err;
     }
+    if (t.writes) return this.#writer(t, provider, fallback, signal, own, takenAway);
+    return this.#session(t, provider, fallback, signal, own, takenAway);
+  }
+
+  // A writer, once it has its place (release 12b plan, step 18): its copy is made, shown as W76's `copying the project`;
+  // one that cannot be made ends it as failed with W72, nothing left behind (writerCopy), and a stop meanwhile as
+  // stopped. Then its session runs in the copy, and at its end the copy is merged, kept or removed (writer.ts, finish);
+  // a session that throws ends it as failed, its copy kept while it holds changes. Its place is held until then, the
+  // merge included. Release 12b plan, step 24 (choices 16 and 19; A8): one started by a writer copies from that writer's
+  // copy and merges into it (#nested). As its turn would end with an answer, it waits for its own subagents and reads
+  // the answers they left after its last request in one more turn, once (answers 67 to 69). Once its session is over,
+  // any of its own subagents still running end first, each merged into its copy
+  // or kept, shown as W76's `waiting for its subagents`, whether it finished, failed or was stopped, as they use its copy
+  // and its record; its place is lent meanwhile, as while its delegate calls wait (start), and taken back when no wait of
+  // its is left, if one is free; one that could not take it back waits in line for one before its next request or its
+  // merge (answer 70). Its end gives
+  // a place back only when it holds one.
+  async #writer(
+    t: SubagentTask,
+    provider: Provider,
+    fallback: Provider | undefined,
+    signal: AbortSignal,
+    own: Transcript | undefined,
+    takenAway: readonly string[] | undefined,
+  ): Promise<(Result & { hook?: string }) | null> {
+    const kit = this.opts.kit!; // start is given `writes` only with a kit
+    const mine: { holds: boolean; waits: number; copy?: WriterCopy; gate?: PermissionGate; box?: WriterBox; servers?: Servers } = { holds: true, waits: 0 };
+    this.#writers.set(t.id, mine);
+    // A writer waits for its own subagents, so its record, its copy among it, is there while they run.
+    const from = t.parent === undefined ? undefined : this.#writers.get(t.parent)?.copy?.work;
+    // With the sandbox live or copy, the box running over the folder it copies from, through which alone the copy is taken
+    // (release 12b plan, step 26): the lead's, or its parent's own.
+    const through = t.parent === undefined ? kit.box?.lead : this.#writers.get(t.parent)?.box?.workspace;
+    // Its working time (release 12b plan, step 25; the design, section 6): from now, with its place, until its merge has
+    // ended, but not while it waits in line for a place again; a question it has open, its merge's among them, and its
+    // waits for its own subagents (children(), and its delegate calls through its session's `ownWaiting`; answer 75)
+    // are the budget's to leave out.
+    let working = this.opts.budget?.subagent(t.id);
+    // Whether a box of its may still be there, its stop not confirmed: its room is then not given back (step 27).
+    let left = false;
+    try {
+      // Should that record or its copy be missing all the same, it fails with W72, never copied from the project in its
+      // parent's place (answers 71 and 72).
+      if (t.parent !== undefined && from === undefined) return { state: "failed", text: writerNotStarted(t.id, parentCopyGone(t.parent)) };
+      t.state = "running";
+      t.stage = "copying";
+      this.#changed();
+      let copy: WriterCopy | { refused: string };
+      try {
+        copy = await copyFor(kit, t, signal, from, through);
+      } catch (err) {
+        if (signal.aborted) return null;
+        throw err;
+      } finally {
+        delete t.stage;
+      }
+      if ("refused" in copy) return { state: "failed", text: writerNotStarted(t.id, copy.refused) };
+      mine.copy = copy;
+      // Step 26: with the sandbox live or copy, its own box over its copy's work/, shown starting (W76); one that cannot
+      // start ends it as failed with W72, its copy removed once no box of its is left, else kept under its holding name.
+      // Step 29 (choices 6 and 21): then its own MCP servers in that box (Servers.writer), waited for before its first
+      // request as the lead's are at the launch, still shown starting, until a stop. Their red lines reach the lead's bus
+      // named with it, as `t1: <line>` (answers.md, answer 98), and fail nothing, so it goes on without one that failed;
+      // their grey lines are not passed on (answer 96). Its box is kept from here, so a failure on the way still stops it.
+      if (kit.box) {
+        t.stage = "starting";
+        this.#changed();
+        let started: WriterBox | { refused: string; gone: boolean };
+        try {
+          started = await kit.box.start(copy, t.id);
+          if (!("refused" in started) && started.mcp && this.opts.mcp) {
+            mine.box = started;
+            const told = new Bus();
+            told.on("error", (e) => this.opts.bus.emit("error", { ...e, attempted: `${t.id}: ${e.attempted}`, message: `${t.id}: ${e.message}` }));
+            mine.servers = this.opts.mcp.writer(started.mcp, told);
+            mine.servers.startAll();
+            await mine.servers.ready(signal);
+          }
+        } finally {
+          delete t.stage;
+        }
+        if ("refused" in started) {
+          // A box that started and was not confirmed gone keeps its room (answer 92).
+          if (!started.gone) left = true;
+          if (started.gone) await dropCopy(copy, t.parent === undefined ? undefined : this.#writers.get(t.parent)?.copy?.folder).catch(() => {});
+          return { state: "failed", text: writerNotStarted(t.id, started.refused) };
+        }
+        mine.box = started;
+      }
+      // Its merge sets its W76 state (step 20), hands the judge its session's calls after the lead's, and is cancelled by
+      // its merge's own stop (step 21).
+      // Its merge's lock, of the folder it merges into, for working time (answer 78): `waiting to merge` waits for it,
+      // and checking and writing the merge hold it, until the next state.
+      const into = from ?? kit.folder;
+      let lock: (() => void) | undefined;
+      const stage = (state?: keyof typeof WRITER_STATES) => {
+        const holds = state === "checking" || state === "writing";
+        if (!holds || state === "checking") {
+          lock?.();
+          lock = undefined;
+        }
+        if (state === "toMerge") lock = this.opts.budget?.waitsForLock(t.id, into);
+        if (state === "checking") lock = this.opts.budget?.holdsLock(into, t.id);
+        if (state) t.stage = state;
+        else delete t.stage;
+        this.#changed();
+      };
+      const children = async () => {
+        const all = this.all.filter((c): c is SubagentTask => c.kind === "subagent" && c.parent === t.id);
+        if (!all.some((c) => c.state === "running" || c.state === "waiting")) return;
+        stage("subagents");
+        this.#lend(t.id);
+        // It only waits meanwhile: its subagents count as any subagent does (step 25; Budget.waiting).
+        const waited = this.opts.budget?.waiting(t.id);
+        try {
+          await Promise.allSettled(all.map((c) => c.done));
+        } finally {
+          waited?.();
+          this.#back(t.id);
+          stage(undefined);
+        }
+      };
+      // Its one more turn (answers 67 to 69): once, as its turn would end with an answer, it waits for its own subagents,
+      // and any answer of theirs that wakes, left after its last request, keeps that turn going; what is left after that
+      // turn is cleared unread (below).
+      let once = false;
+      const late = async () => {
+        if (once) return false;
+        once = true;
+        await children();
+        return this.#inbox.some((i) => i.to === t.id && i.wake);
+      };
+      // Before each request, one that lent its place and could not take it back waits in line for one, shown waiting, so
+      // the limit always holds (answer 70): the lend and take-back count alone decides (answer 73).
+      const placed = async () => {
+        if (mine.holds) return;
+        t.state = "waiting";
+        this.#changed();
+        working?.();
+        mine.holds = await this.#place(signal);
+        if (mine.holds) working = this.opts.budget?.subagent(t.id); // stopped first, it has none (answer 77)
+        t.state = "running";
+        this.#changed();
+      };
+      let r: (Result & { hook?: string }) | null;
+      const seen: { own?: Own; limited?: boolean } = {};
+      try {
+        r = await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen, { late, placed });
+      } catch (err) {
+        r = { state: "failed", text: errorText(err) };
+      }
+      await children();
+      // Step 26: before its copy is read for the merge, its own background commands are stopped and waited for, then its
+      // box, which must be known gone; if that cannot be confirmed its copy is not read, here or at the session's end:
+      // nothing merges, the copy keeps its holding name, unlisted (A19), and the lead gets W71's last reason.
+      if (!(await this.#unbox(t.id, mine))) {
+        left = true;
+        this.#unmerged.set(t.id, nothingMerged(t.id, NOT_MERGED.unconfirmed, false));
+        return r;
+      }
+      const merge = this.#stops.get(t.id)!.merge.signal;
+      const writer = { id: t.id, description: t.description, stage, signal: merge, ...(seen.own ? { own: seen.own } : {}) };
+      // Stopped, by any stop or a spending limit's ending (W31), or failed: never merged, W71 said after its words (#run).
+      let answer = r?.state === "done" && !signal.aborted ? r.text : undefined;
+      if (answer !== undefined && !mine.holds) {
+        t.state = "waiting";
+        this.#changed();
+        working?.();
+        mine.holds = await this.#place(signal);
+        if (mine.holds) working = this.opts.budget?.subagent(t.id);
+        t.state = "running";
+        this.#changed();
+        if (!mine.holds) answer = undefined; // stopped while it waited
+      }
+      const why = r?.state === "failed" && !signal.aborted && !seen.limited ? NOT_MERGED.failed : NOT_MERGED.stopped;
+      let text: string;
+      try {
+        text = await finish(kit, copy, answer, writer, why, t.parent === undefined ? undefined : this.#nested(t.parent, kit));
+      } finally {
+        if (t.stage) stage(undefined);
+      }
+      if (answer === undefined) {
+        this.#unmerged.set(t.id, text);
+        return r;
+      }
+      return { ...r!, text };
+    } finally {
+      // A box still up after a failure on the way is stopped all the same (step 26), its MCP servers first (step 29). Its
+      // room is given back here when its box could not start or it ended before one, before its place, so a writer
+      // waiting for both sees both (step 27), unless a box of its may still be there. A failure of its servers' stop does
+      // not keep its box from being stopped (answer 99).
+      await mine.servers?.stopAll().catch(() => {});
+      if (mine.box && !(await mine.box.stop().catch(() => false))) left = true;
+      if (!left) this.#unroom(t.id);
+      working?.();
+      if (mine.holds) this.#release();
+      this.#writers.delete(t.id);
+      // What its own subagents left for it after its one more turn is never read: it has none to come (answer 68).
+      this.#inbox = this.#inbox.filter((i) => i.to !== t.id);
+    }
+  }
+
+  // Release 12b plan, step 26 (choice 19; A16): a writer's own background commands are stopped, unrecorded as a close
+  // stops them, as nothing of theirs will be read, and waited for to their real end, a kill in its box included; then its
+  // MCP servers, just before its box, whose removal ends them (step 29); then its box. True once its box is known gone
+  // (DockerExecutor.stop), or it has none; known gone, its room is given back at once, before its merge (step 27).
+  async #unbox(id: string, mine: { box?: WriterBox; servers?: Servers }): Promise<boolean> {
+    const own = this.all.filter((c): c is CommandTask => c.kind === "command" && c.parent === id && c.state === "running");
+    for (const c of own) {
+      if (c.stopping) continue;
+      c.run.stop();
+      this.#ended(c, "stopped");
+    }
+    await Promise.allSettled(own.map((c) => c.done));
+    const servers = mine.servers;
+    delete mine.servers;
+    await servers?.stopAll().catch(() => {}); // its box is stopped all the same (answer 99)
+    const box = mine.box;
+    if (!box) return true;
+    delete mine.box;
+    const gone = await box.stop().catch(() => false);
+    if (gone) this.#unroom(id);
+    return gone;
+  }
+
+  // A nested writer's merge (release 12b plan, step 24): into its parent's copy, with the steps a merge into the project
+  // takes (mergeCopy): decisions through the lead's gate, by way of its parent's, so the questions name it and the judge
+  // is handed the lead's, the parent's and its own calls; that copy's own merge lock; W73's `<t1>'s copy`; the backups
+  // beside that copy (A4). No record for Restore code (step 22), and no one to tell files changed: its parent's session
+  // tells the lead nothing. Its keep or removal takes its parent's lock first (finish). Kept, its work/ and conflicts/
+  // become places its parent's file tools read and never write, as the lead's do (answer 66; W69).
+  #nested(id: string, kit: Kit): { merge: Kit["merge"]; parent: string; kept: (copy: WriterCopy) => void } {
+    // A writer waits for its own subagents, so its record is there, with its copy and its session's gate.
+    const parent = this.#writers.get(id)!;
+    const into: MergeInto = {
+      gate: parent.gate!,
+      folder: parent.copy!.work,
+      data: kit.data,
+      where: parentCopy(id),
+      filesChanged: () => {},
+      say: (line) => this.opts.bus.emit("note", line),
+      backups: { kind: "writer", data: kit.data, parent: id },
+      // Through its parent's own box, while that runs (step 26).
+      ...(parent.box ? { box: parent.box.workspace } : {}),
+    };
+    return {
+      merge: (copy, answer, w) => mergeCopy(copy, answer, w, into),
+      parent: parent.copy!.folder,
+      kept: (copy) => void parent.places?.push(...keptPlaces(copy)),
+    };
+  }
+
+  // The subagent's session, run to its end. `copy`: a writer's (#writer), whose session gets the kit's tools, W63 and the
+  // instruction files as its prompt, a host workspace rooted at its copy's work/ with that folder as its one place in
+  // the data folder it may write (step 6), the writer's gate (step 4), and that folder's merge lock for its writes
+  // (step 14); its place is let go by #writer, after its copy's end.
+  async #session(
+    t: SubagentTask,
+    provider: Provider,
+    fallback: Provider | undefined,
+    signal: AbortSignal,
+    own: Transcript | undefined,
+    takenAway: readonly string[] | undefined,
+    copy?: WriterCopy,
+    seen?: { own?: Own; limited?: boolean },
+    lent?: { late: () => Promise<boolean>; placed: () => Promise<void> },
+  ): Promise<(Result & { hook?: string }) | null> {
     const bus = new Bus();
     let failure: ErrorEvent | undefined;
+    // A writer's figure holds its own subagents' too, as /tasks and the panel show it (release 12b plan, step 25).
+    const figures = [t, ...this.all.filter((p): p is SubagentTask => p.kind === "subagent" && p.id === t.parent)];
     bus.on("usage", (u) => {
       t.output += u.usage.output;
       const c = charged(u); // the reply's reported cost when it has one (release 12a plan, step 11, A5)
-      if (c === null) t.costUnknown = true;
-      else t.cost += c;
+      for (const f of figures) {
+        if (c === null) f.costUnknown = true;
+        else f.cost += c;
+      }
       this.opts.bus.emit("usage", { ...u, task: t.id });
       this.#changed();
     });
@@ -491,22 +887,100 @@ export class Tasks {
     });
     const owner: Owner = { name: `${t.id} (${t.description})`, signal, stop: () => this.stop(t.id), id: t.id };
     const { ctx } = this.opts;
-    const hooks = this.opts.hooks?.for({ id: t.id, ...(own ? { transcript: own.file } : {}) }, bus);
-    // The judge sees the subagent's own calls after the lead's, and reports to its bus (release 7 plan, Task 10).
+    const kit = this.opts.kit;
+    const work = copy?.work;
+    // A writer's own subagent (release 12b plan, step 24; choice 5): a reader works in that writer's copy, as its root,
+    // with the same refusal outside it, under today's prompt rooted there; a writer in its own copy, taken from that
+    // writer's. Either's gate is made from that writer's, the lead's at its top (step 4).
+    const parent = t.parent === undefined ? undefined : this.#writers.get(t.parent);
+    const root = work ?? parent?.copy?.work;
+    // Step 26: with the sandbox live or copy, a writer works in its own box, and a reader a writer started in that
+    // writer's, at its /work.
+    const boxed = work ? this.#writers.get(t.id)?.box : parent?.box;
+    const at = boxed ? boxed.workspace.root : root;
+    // Step 29: a writer's own MCP servers in its box, which hold the lead's host and remote ones too (Servers.writer).
+    const servers = work ? this.#writers.get(t.id)?.servers : undefined;
+    // A writer's hooks see its copy, never the project (release 12b plan, step 23, choice 17): with the sandbox off
+    // they run in its work/ folder and are sent its paths, and it is named general-purpose; a reader's are the lead's,
+    // and a reader a writer started has that writer's copy (step 24). In a box (step 26; answer 90) they are sent its
+    // /work paths and start in the user's own folder, as copy mode's do, mapped against its copy's work/. Its mcp_tool
+    // hooks call its own servers where it has them (step 29).
+    const hooks = this.opts.hooks?.for({ id: t.id, ...(own ? { transcript: own.file } : {}), ...(work ? { writes: true } : {}) }, bus, boxed ? undefined : root, servers);
+    const paths = root ? pathsFor(root, boxed ? { mode: "writer" } : null) : this.opts.paths;
+    // A writer the lead started has delegate too, whose subagents are its own; one a writer started has none, so nothing
+    // goes deeper (step 24).
+    const ownDelegate = () => delegateTool(this, { headless: this.opts.interactive === false, parent: t.id });
+    // A writer in its own box has the shell tool too, its background commands its own (step 26; A16, answer 89).
+    const shell = work && boxed && kit?.box ? shellTools(this, { shell: kit.box.shell, headless: this.opts.interactive === false, parent: t.id }) : [];
+    const tools = work && kit ? (t.parent === undefined ? [...kit.tools, ...shell, ownDelegate()] : [...kit.tools, ...shell]) : this.opts.tools;
+    const memory = this.opts.tools.some((tool) => tool.spec.name === "memory_search");
+    const system = work && kit
+      ? [writerSubagentPrompt(at!, tools.map((tool) => tool.spec.name), takenAway), kit.instructions].filter(Boolean).join("\n\n")
+      : at && kit ? [subagentPrompt(at, memory), kit.instructions].filter(Boolean).join("\n\n")
+      : this.opts.system;
+    // A writer's merge lock is its own work/ folder's, waiting with W78 on the lead's bus, as the lead's does (cli.tsx),
+    // held in its name for working time (answer 78). Its places gain its kept children's folders (#nested; answer 66).
+    const places: Place[] = work ? [{ path: work, write: true }] : [];
+    const mine = this.#writers.get(t.id);
+    if (mine) mine.places = places;
+    const inCopy = work && kit
+      ? {
+          root: at!,
+          workspace: boxed ? boxed.workspace : new LocalWorkspace(work, places),
+          ...(boxed ? { executor: boxed.executor } : {}),
+          locked: <T>(fn: () => Promise<T>, s?: AbortSignal) =>
+            inMergeLock(
+              work,
+              async () => {
+                const held = this.opts.budget?.holdsLock(work, t.id);
+                try {
+                  return await fn();
+                } finally {
+                  held?.();
+                }
+              },
+              { data: kit.data, say: (line) => this.opts.bus.emit("note", line), ...(s && { signal: s }) },
+            ),
+        }
+      : boxed ? { root: boxed.workspace.root, workspace: boxed.workspace }
+      : root ? { root, workspace: new LocalWorkspace(root, [{ path: root, write: false }]) }
+      : {};
+    // The judge sees the subagent's own calls after the lead's, and reports to its bus (release 7 plan, Task 10); a
+    // writer's merge hands it the same (`seen`, step 20).
+    const calls: Own = { calls: () => session.calls, bus };
+    if (seen) seen.own = calls;
+    const gate = (parent?.gate ?? ctx.gate).for(owner, calls, work !== undefined);
+    if (mine) mine.gate = gate; // its own subagents' gates are made from it (step 24)
     const session: Session = new Session({
       lead: provider,
       ...(fallback ? { fallback } : {}),
-      tools: this.opts.tools,
-      system: this.opts.system,
-      ctx: { ...ctx, gate: ctx.gate.for(owner, { calls: () => session.calls, bus }) },
+      tools,
+      system,
+      ctx: { ...ctx, ...inCopy, gate },
       bus,
       subagent: true,
       id: t.id, // names it in its saving line
       ...(own ? { transcript: own } : {}),
       ...(hooks ? { hooks } : {}),
-      ...(this.opts.paths ? { paths: this.opts.paths } : {}),
-      // A reconnect's grey line goes to the lead's bus, which shows it, as the servers' own lines do.
-      ...(this.opts.mcp ? { mcp: mcpTools(this.opts.mcp, this.opts.bus, approveOf(this.opts.mcp), { trustedOnly: true }) } : {}),
+      ...(paths ? { paths } : {}),
+      // A writer the lead started takes what its own subagents left for it with each request (step 24; A16), and, as its
+      // turn would end with no failure, its words or none, what was still to come, once (#writer; answers 67 to 69 and
+      // 71); before each request it has its place (answer 70). While every call it has in flight only waits for its own
+      // subagents, it does not count itself (`ownWaiting`; step 25, answer 75).
+      // Any writer takes what its own background commands left for it (step 26; A16).
+      ...(work ? { inbox: () => this.take(t.id) } : {}),
+      ...(work && t.parent === undefined
+        ? {
+            ...(this.opts.budget ? { ownWaiting: () => this.opts.budget!.waiting(t.id) } : {}),
+            ...(lent ? { late: () => (failure ? Promise.resolve(false) : lent.late()), placed: lent.placed } : {}),
+          }
+        : {}),
+      // A reconnect's grey line goes to the lead's bus, which shows it, as the servers' own lines do. A writer with its
+      // own servers gets all of their tools, its calls through its gate as the lead's are, a lent server's trusted ones
+      // only (step 29; choices 6 and 21).
+      ...(servers
+        ? { mcp: mcpTools(servers, this.opts.bus, approveOf(servers)) }
+        : this.opts.mcp ? { mcp: mcpTools(this.opts.mcp, this.opts.bus, approveOf(this.opts.mcp), { trustedOnly: true }) } : {}),
       ...(takenAway ? { takenAway } : {}),
       ...(this.opts.budget ? { budget: this.opts.budget } : {}),
       ...(this.opts.interactive !== undefined ? { interactive: this.opts.interactive } : {}),
@@ -514,16 +988,17 @@ export class Tasks {
     t.messages = session.messages;
     t.state = "running";
     this.#changed();
-    // Its working time, from its place until it ends (release 12a plan, step 16; A14).
-    const working = this.opts.budget?.subagent(t.id);
+    // Its working time, from its place until it ends (release 12a plan, step 16; A14); a writer's is #writer's, until its
+    // merge has ended (release 12b plan, step 25).
+    const working = copy ? undefined : this.opts.budget?.subagent(t.id);
     let ended: Ended | void;
     try {
-      // SubagentStart before its first request, matched on Claude Code's name for it (release 8b plan, Task 9), its text for
-      // the model at the start of its first message (choice 6). A stop while its hooks run ends them (run.ts), and the
-      // subagent as any stop does.
+      // SubagentStart before its first request, matched on Claude Code's name for it (release 8b plan, Task 9; a
+      // writer's, general-purpose, release 12b plan, step 23), its text for the model at the start of its first message
+      // (choice 6). A stop while its hooks run ends them (run.ts), and the subagent as any stop does.
       if (hooks) {
         try {
-          session.waitForNext((await hooks.fire("SubagentStart", {}, { match: "Explore", signal })).context);
+          session.waitForNext((await hooks.fire("SubagentStart", {}, { match: hooks.agentType, signal })).context);
         } catch (err) {
           if (!signal.aborted) throw err;
         }
@@ -532,12 +1007,15 @@ export class Tasks {
       ended = await session.send(t.task, signal);
     } finally {
       working?.();
-      this.#release();
+      if (!copy) this.#release(); // a writer's, after its copy's end (#writer)
     }
     if (signal.aborted) return null;
     // Its own request refused, or its turn ended by the budget's stop before stop() reached it: failed with W31 (release
     // 12a plan, step 16).
-    if (ended && "limit" in ended) return { state: "failed", text: subagentStopped(t.id, ended.limit) };
+    if (ended && "limit" in ended) {
+      if (seen) seen.limited = true; // a writer's W71 says it was stopped (#writer; step 21's review)
+      return { state: "failed", text: subagentStopped(t.id, ended.limit) };
+    }
     const last = session.messages.at(-1);
     const text = last?.role === "assistant" ? last.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n") : "";
     // A hook's continue: false in its session, at any of its events, ends it as stopped, never the lead's turn (release 8b
@@ -628,30 +1106,39 @@ export class Tasks {
     t.ended = Date.now();
     if (said) {
       this.opts.transcript?.()?.write({ t: "command-ended", id: t.id, state });
-      this.#inbox.push({ id: t.id, kind: "command", ...said });
+      this.#inbox.push({ id: t.id, kind: "command", ...said, ...(t.parent === undefined ? {} : { to: t.parent }) });
     }
     this.#changed();
     this.opts.commandEnded?.();
   }
 
-  // Resolves true once a place is free, taking it; false if the subagent is stopped first.
-  #place(signal: AbortSignal): Promise<boolean> {
+  // Resolves true once a place is free, taking it; false if the subagent is stopped first. `writer`: one whose container
+  // needs room too (release 12b plan, step 27; choice 15, A7), which takes both in this same synchronous step, before its
+  // copy or its container is started, so writers started together never both take the last room; it waits in line
+  // holding neither, shown as W76's `waiting for a container` while a place is free and room is not.
+  #place(signal: AbortSignal, writer?: SubagentTask): Promise<boolean> {
     if (signal.aborted) return Promise.resolve(false);
-    if (this.#free > 0) {
-      this.#free--;
+    if (this.#free > 0 && this.#fits(writer)) {
+      this.#take(writer);
+      this.#shown();
       return Promise.resolve(true);
     }
     return new Promise((resolve) => {
-      const go = () => {
-        signal.removeEventListener("abort", leave);
-        resolve(true);
+      const entry: { go: () => void; writer?: SubagentTask } = {
+        go: () => {
+          signal.removeEventListener("abort", leave);
+          resolve(true);
+        },
+        ...(writer ? { writer } : {}),
       };
       const leave = () => {
-        this.#line = this.#line.filter((g) => g !== go);
+        this.#line = this.#line.filter((e) => e !== entry);
+        if (writer?.stage === "container") delete writer.stage;
         resolve(false);
       };
-      this.#line.push(go);
+      this.#line.push(entry);
       signal.addEventListener("abort", leave, { once: true });
+      this.#shown();
     });
   }
 
@@ -660,11 +1147,77 @@ export class Tasks {
     this.#wake();
   }
 
-  #wake(): void {
-    while (this.#free > 0 && this.#line.length) {
-      this.#free--;
-      this.#line.shift()!();
+  // Step 27: whether a writer's container has room now: none needed, or the kit's rule for one more beside those whose
+  // room is taken (writerFits), or past it, a writer's own subagent whose parent waits for it (choice 16): in the
+  // foreground, where its parent's delegate call waits, or at its parent's finish, `waiting for its subagents`.
+  #fits(writer: SubagentTask | undefined): boolean {
+    if (!writer) return true;
+    const parent = writer.parent === undefined ? undefined : this.get(writer.parent);
+    if (parent?.kind === "subagent" && (!writer.background || parent.stage === "subagents")) return true;
+    return this.opts.kit!.box!.fits(this.#roomed.size);
+  }
+
+  #take(writer: SubagentTask | undefined): void {
+    this.#free--;
+    if (!writer) return;
+    this.#roomed.add(writer.id);
+    if (writer.stage === "container") delete writer.stage;
+  }
+
+  // A writer's room given back, its container gone or never started; a writer in line may then start (step 27).
+  #unroom(id: string): void {
+    if (this.#roomed.delete(id)) this.#wake();
+  }
+
+  // Each writer in line waits for a container while a place is free (it was passed for room alone), and for a place
+  // otherwise, as W76 has it: `waiting` stays for a --max-tasks place (step 27). Its state is `running` while it shows a
+  // W76 state, as each of a writer's states is shown (TaskPanel).
+  #shown(): void {
+    const container = this.#free > 0;
+    let changed = false;
+    for (const { writer } of this.#line) {
+      if (!writer || (writer.stage === "container") === container) continue;
+      writer.state = container ? "running" : "waiting";
+      if (container) writer.stage = "container";
+      else delete writer.stage;
+      changed = true;
     }
+    if (changed) this.#changed();
+  }
+
+  // A writer's waits for its own subagents (release 12b plan, step 24; choice 16, A8, read literally): the first of them
+  // gives its place back, however many run at once; the last to end takes one again if one is free, and otherwise it
+  // waits in line for one before its next request or its merge (#writer; answer 70, in place of A8's going on without).
+  // Its first wait also lets its own subagents waiting for a container past the rule (#fits; step 27), so the line is
+  // looked at again then, a place given back or not.
+  #lend(id: string): void {
+    const w = this.#writers.get(id);
+    if (!w || w.waits++ > 0) return;
+    if (w.holds) {
+      w.holds = false;
+      this.#free++;
+    }
+    this.#wake();
+  }
+
+  #back(id: string): void {
+    const w = this.#writers.get(id);
+    if (!w || --w.waits > 0 || w.holds || this.#free <= 0) return;
+    this.#free--;
+    w.holds = true;
+    this.#shown();
+  }
+
+  // In order; a writer whose container has no room is passed, keeping its turn, by any after it that may start (A7).
+  #wake(): void {
+    for (const entry of [...this.#line]) {
+      if (this.#free <= 0) break;
+      if (!this.#fits(entry.writer)) continue;
+      this.#line = this.#line.filter((e) => e !== entry);
+      this.#take(entry.writer);
+      entry.go();
+    }
+    this.#shown();
   }
 
   #changed(): void {
