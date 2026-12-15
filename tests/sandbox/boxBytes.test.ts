@@ -1884,7 +1884,7 @@ describe("the box's batched swap", () => {
       if (what?.lose) return { ...got, code: 1, out: "", err: NOT_RUNNING };
       return hooks.answer && rest[0] === LOADER ? { ...got, out: hooks.answer(job, got.out) } : got;
     };
-    return { run, events, releaseKill, letGo: () => writeFile(go, ""), jobs: () => events.filter((e) => !/^(raw|go|kill|held|named|known|read|moved)/.test(e)) };
+    return { run, events, releaseKill, letGo: () => writeFile(go, ""), jobs: () => events.filter((e) => !/^(raw|go|kill|held|named|known|read|moved|unknown)/.test(e)) };
   }
   // What a merge's look gives a swap to expect, as merge.ts's expectOf (the bit aside).
   const expectOf = async (box: BoxWorkspace, abs: string) => {
@@ -1914,6 +1914,12 @@ describe("the box's batched swap", () => {
         events.push(`moved ${k}`);
         await also.moved?.(k);
       },
+      ...(also.unknown && {
+        unknown: async (k: number, error: string) => {
+          events.push(`unknown ${k}`);
+          return also.unknown!(k, error);
+        },
+      }),
     };
     return { p, said };
   }
@@ -2094,6 +2100,85 @@ describe("the box's batched swap", () => {
       expect(r.b.events.slice(-2)).toEqual(["kill", "killed"]);
     });
   }
+
+  // The fast-merge plan, answer 18: a finish whose answer for a file was lost asks the caller, once the kill has run,
+  // whether that file moved; if it did, one more finish call writes the files after it.
+  describe("a finish whose answer for a file was lost, the caller asked whether it moved", () => {
+    const finishOn = (events: string[]) => events.slice(events.indexOf("finish")).filter((e) => e !== "kill");
+
+    it("opens one more finish call for the files after it when the caller says it moved, their names, bytes and read-backs reused", async () => {
+      const r = await replacing({ cut: { at: 1, answer: false } });
+      const asked: [number, string][] = [];
+      const { p, said } = points(r.b.events, {
+        unknown: async (k, error) => {
+          asked.push([k, error]);
+          return true;
+        },
+      });
+      expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "done" });
+      expect(asked).toEqual([[1, expect.stringContaining(NO_ANSWER)]]);
+      expect(finishOn(r.b.events)).toEqual(["finish", "read 0", "go 0", "moved 0", "read 1", "go 1", "killed", "unknown 1", "moved 1", "finish", "read 2", "go 0", "moved 2"]);
+      expect(r.b.jobs()).toEqual(["startMany", "checkMany", "finish", "finish"]);
+      expect(r.b.events.filter((e) => e === "raw in").length).toBe(3);
+      expect((said.read.get(2) as { sha256: string }).sha256).toBe(sha("new c.txt"));
+      // What is known of each name is what the bytes told, nothing more after the first finish.
+      expect([0, 1, 2].map((k) => said.known.get(k)!.map((w) => w.kind))).toEqual([
+        ["lost", "file"],
+        ["lost", "file"],
+        ["lost", "file"],
+      ]);
+      expect(r.b.events.slice(r.b.events.indexOf("finish")).filter((e) => e.startsWith("known"))).toEqual([]);
+      expect([await r.now(), await leftovers(r.root)]).toEqual([["new a.txt", "new b.txt", "new c.txt"], []]);
+    });
+
+    it("gives the finish not known at that file when the caller says it did not move, with no more finish call", async () => {
+      const r = await replacing({ hold: { job: "finish", call: "rename", nth: 2 } });
+      const { p } = points(r.b.events, { unknown: async () => false });
+      expect(await r.box.swapMany(r.files, p)).toMatchObject({ kind: "unknown", position: 1, error: expect.stringContaining(NO_ANSWER) });
+      expect(r.b.events.filter((e) => /^(moved|unknown)/.test(e))).toEqual(["moved 0", "unknown 1"]);
+      expect(r.b.jobs()).toEqual(["startMany", "checkMany", "finish"]);
+      expect(await r.now()).toEqual(["new a.txt", "old b.txt", "old c.txt"]);
+    });
+
+    it("asks again when the second finish call's own answer for a file is lost", async () => {
+      const r = await replacing({ cut: { at: 1, answer: false } }, ["a.txt", "b.txt", "c.txt", "d.txt"]);
+      const asked: number[] = [];
+      const { p } = points(r.b.events, {
+        unknown: async (k) => {
+          asked.push(k);
+          return k === 1;
+        },
+      });
+      // The second call holds c.txt and d.txt, at its own positions 0 and 1, so the cut at 1 falls on d.txt.
+      expect(await r.box.swapMany(r.files, p)).toMatchObject({ kind: "unknown", position: 3, error: expect.stringContaining(NO_ANSWER) });
+      expect(asked).toEqual([1, 3]);
+      expect(r.b.events.filter((e) => e.startsWith("moved"))).toEqual(["moved 0", "moved 1", "moved 2"]);
+      expect(r.b.jobs()).toEqual(["startMany", "checkMany", "finish", "finish"]);
+      expect(r.b.events.slice(-2)).toEqual(["killed", "unknown 3"]);
+    });
+
+    it("asks the caller only once the kill has run, and never when the kill fails, the sandbox then off", async () => {
+      const r = await replacing({ cut: { at: 1, answer: false }, killHeld: true });
+      const { p } = points(r.b.events, { unknown: async () => true });
+      const swapping = r.box.swapMany(r.files, p);
+      const flag = settledFlag(swapping);
+      await until(() => r.b.events.includes("kill"), "the kill");
+      await pause();
+      expect([flag.done, r.b.events.some((e) => e.startsWith("unknown"))]).toEqual([false, false]);
+      r.b.releaseKill();
+      expect(await swapping).toEqual({ kind: "done" });
+      expect(r.b.events.indexOf("killed")).toBeLessThan(r.b.events.indexOf("unknown 1"));
+
+      const off = await replacing({ cut: { at: 1, answer: false }, killFails: true });
+      const two = points(off.b.events, { unknown: async () => true });
+      await expect(off.box.swapMany(off.files, two.p)).rejects.toThrow(offWords);
+      expect(off.b.events.some((e) => e.startsWith("unknown"))).toBe(false);
+      expect(off.b.events.slice(off.b.events.indexOf("kill failed") + 1)).toEqual([]);
+      const before = off.b.events.length;
+      await expect(off.box.look(off.at("a.txt"))).rejects.toThrow(offWords);
+      expect([off.b.events.length, off.box.stopped]).toEqual([before, true]);
+    });
+  });
 
   describe("with the client gone and its program still alive", () => {
     it("gives the finish not known at that file only once the kill has answered, and the file is never renamed", async () => {

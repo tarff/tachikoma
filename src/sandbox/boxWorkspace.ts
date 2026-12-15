@@ -326,10 +326,11 @@ export class BoxWorkspace implements Workspace {
   // and no check. Every reply is checked whole before any of it is used; one that is not is no answer at all. Each of
   // these calls ends with its program's own exit after its whole answer, or has its kill sent and waited for
   // (talkInGroup): a kill that could not reach the box turns the sandbox off, and that is thrown; "start lost" and "not
-  // known" are given only once the kill ran. A point that fails ends the open call so, then its failure is thrown. The
-  // method removes nothing itself: the helper's own functions try to remove the one file they refuse, and the start
-  // that stops its own folders, as the one-file ones do; every other new file and folder is left, with what is known of
-  // it, to the caller.
+  // known" are given only once the kill ran, "not known" only when the caller's `unknown` does not say that file moved
+  // (if it does, one more finish call writes the files after it; the fast-merge plan, answer 18). A point that fails
+  // ends the open call so, then its failure is thrown. The method removes nothing itself: the helper's own functions
+  // try to remove the one file they refuse, and the start that stops its own folders, as the one-file ones do; every
+  // other new file and folder is left, with what is known of it, to the caller.
   async swapMany(files: ManyFile[], points: ManyPoints): Promise<ManyOutcome> {
     if (this.state.broken) throw new Unreached(this.state.broken.message);
     if (files.length === 0) return { kind: "done" };
@@ -388,13 +389,16 @@ export class BoxWorkspace implements Workspace {
 
   // The finish's conversation (swapMany). A file's answer must be for the file last sent its "go"; one out of place, or
   // the call ending with a "go" unanswered, leaves that file not known, the files answered before it done and those after
-  // it untouched. After a skip or an error the program answers nothing more and ends.
-  async #finish(files: ManyFile[], started: Started[], reads: Map<number, Read>, points: ManyPoints): Promise<ManyOutcome> {
+  // it untouched. After a skip or an error the program answers nothing more and ends. `from`: the first file this call
+  // finishes, the files before it done; its "go" lines and answers count from it (the fast-merge plan, answer 18: with
+  // a file's answer lost and its program known ended, the caller's `unknown` says whether that file moved, and if it
+  // did, one more call finishes the files after it, their names, bytes and read-backs as they were).
+  async #finish(files: ManyFile[], started: Started[], reads: Map<number, Read>, points: ManyPoints, from = 0): Promise<ManyOutcome> {
     const { state } = this;
     const before = state.oomKills;
-    const ends = files.map((f, k) => {
-      const s = started[k]!;
-      const r = reads.get(k);
+    const ends = files.slice(from).map((f, j) => {
+      const s = started[from + j]!;
+      const r = reads.get(from + j);
       return { path: s.abs, expect: f.expect, folder: s.folder, ...(r && { staged: { path: s.staged!, file: r.file, sha256: r.sha256, mode: r.mode } }) };
     });
     const header = Buffer.from(JSON.stringify({ code: (code ??= helperCode()), request: { op: "finishMany", files: ends, root: this.root } }), "utf8");
@@ -425,7 +429,7 @@ export class BoxWorkspace implements Workspace {
       return "more" as const;
     };
     const whole = (got: { code: number; err: string }) =>
-      !bad && heard.length === goes && (heard.length === files.length || (heard.length > 0 && heard.at(-1)!.kind !== "done")) && "done" in (takeAnswer(got) ?? {});
+      !bad && heard.length === goes && (heard.length === ends.length || (heard.length > 0 && heard.at(-1)!.kind !== "done")) && "done" in (takeAnswer(got) ?? {});
     const over = talkInGroup(this.run, this.id, TALK, [], { feed, read, stop: stop.signal, whole }).finally(() => {
       feed.end();
       answers.end();
@@ -441,7 +445,8 @@ export class BoxWorkspace implements Workspace {
       await ended();
       throw err;
     };
-    for (const [k] of files.entries()) {
+    for (const [j] of ends.entries()) {
+      const k = from + j;
       const r = reads.get(k);
       try {
         await points.read?.(k, r && { file: r.file, sha256: r.sha256, mode: r.mode });
@@ -449,9 +454,15 @@ export class BoxWorkspace implements Workspace {
         return abandon(err);
       }
       goes++;
-      feed.send(Buffer.from(`${JSON.stringify({ go: k })}\n`, "utf8"));
+      feed.send(Buffer.from(`${JSON.stringify({ go: j })}\n`, "utf8"));
       const answer = await answers.next();
-      if (answer === undefined) return { kind: "unknown", position: k, error: await this.#lost(await ended(), before) };
+      if (answer === undefined) {
+        // Asked only now, the program known ended (its kill ran), or the sandbox turned off and that thrown.
+        const error = await this.#lost(await ended(), before);
+        if (!(await points.unknown?.(k, error))) return { kind: "unknown", position: k, error };
+        await points.moved?.(k);
+        return k + 1 < files.length ? this.#finish(files, started, reads, points, k + 1) : { kind: "done" };
+      }
       if (answer.kind === "done") {
         try {
           await points.moved?.(k);

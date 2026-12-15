@@ -216,7 +216,8 @@ describe("a writer's container (stand-in Docker)", { timeout: 15_000 }, () => {
     }
     expect(under(w.lead)).toEqual([]);
     expect(w.box.asked.map((r) => r.op)).toContain("takeMany");
-    expect(w.box.asked.map((r) => r.op)).toEqual(expect.arrayContaining(["look", "copyOut"]));
+    // The merge written the batched way, its backup taken by a take many (the fast-merge plan, step 5).
+    expect(w.box.asked.map((r) => r.op)).toEqual(expect.arrayContaining(["lookMany", "takeMany", "startMany", "checkMany"]));
     expect(readFileSync(path.join(w.lead, "a.txt"), "utf8")).toBe("new\n");
     expect(w.questions).toEqual([]);
   });

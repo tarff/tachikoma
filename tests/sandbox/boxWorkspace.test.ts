@@ -11,7 +11,7 @@ import { outsideCopy } from "../../src/core/writerText.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import { pathsFor } from "../../src/hooks/tools.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
-import { BoxWorkspace, TAKE } from "../../src/sandbox/boxWorkspace.js";
+import { BoxWorkspace, LOADER, TAKE, TALK } from "../../src/sandbox/boxWorkspace.js";
 import { changes } from "../../src/sandbox/changes.js";
 import { docker, type DockerRun, dockerState } from "../../src/sandbox/docker.js";
 import { boxLimits, boxUser, DockerExecutor, dockerRoom } from "../../src/sandbox/executor.js";
@@ -424,14 +424,18 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
   // merge undone after a failure part way.
   it("writes a merge through the box, and undoes one that fails part way", async (ctx) => {
     const { box, folder } = await realBox(ctx, { "a.txt": "a\n", "gone.txt": "bye\n", "z.txt": "z\n" });
-    const ws = new BoxWorkspace(box.id);
+    const counted = counting();
+    const ws = new BoxWorkspace(box.id, counted.run);
     const merger = mergeThrough(ws, folder);
     const first = await merger.copy("t2");
     writeFileSync(path.join(first.work, "a.txt"), "a, changed\n");
     mkdirSync(path.join(first.work, "new"));
     writeFileSync(path.join(first.work, "new", "c.txt"), "c\n");
     unlinkSync(path.join(first.work, "gone.txt"));
+    counted.jobs.length = 0;
     expect(await merger.merge(first, backupsPlace({ kind: "session", data: merger.data }, "s1", "t2"))).toMatchObject({ kind: "done" });
+    // The fast-merge plan, step 5: the write went the batched way.
+    expect(counted.batched()).toEqual({ startMany: 1, checkMany: 1, finish: 1 });
     expect([await ws.readText("/work/a.txt"), await ws.readText("/work/new/c.txt"), (await ws.look("/work/gone.txt")).kind]).toEqual(["a, changed\n", "c\n", "absent"]);
     // The added file has the writer's copy's own bits, as this machine reads them, with no executable bit (answers.md,
     // answer 32); /work holds the bits on this PC (the step 13 tests above).
@@ -443,10 +447,15 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     mkdirSync(path.join(second.work, "more"));
     writeFileSync(path.join(second.work, "more", "d.txt"), "d\n");
     writeFileSync(path.join(second.work, "z.txt"), "z, changed\n");
-    const fail = (at: StagedStep, rel: string) => {
-      if (at === "read" && rel === "z.txt") throw new Error("the disk is full");
+    // At z.txt's "read" the files before it have moved and it has not: shown through the box before the failure.
+    let prefix: unknown;
+    const fail = async (at: StagedStep, rel: string) => {
+      if (at !== "read" || rel !== "z.txt") return;
+      prefix = [await ws.readText("/work/a.txt"), await ws.readText("/work/more/d.txt"), await ws.readText("/work/z.txt")];
+      throw new Error("the disk is full");
     };
     expect(await merger.merge(second, backupsPlace({ kind: "session", data: merger.data }, "s1", "t3"), fail)).toMatchObject({ kind: "undone", changed: [] });
+    expect(prefix).toEqual(["a, again\n", "d\n", "z\n"]);
     expect([await ws.readText("/work/a.txt"), (await ws.look("/work/more")).kind, await ws.readText("/work/z.txt")]).toEqual(["a, changed\n", "absent", "z\n"]);
     expect((await box.exec("ls -A /work", "/work")).stdout.split("\n").filter(Boolean).sort()).toEqual(["a.txt", "new", "z.txt"]);
   });
@@ -457,11 +466,13 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
   // letter case, which live mode refuses (answers.md, answer 31).
   it("keeps a merge's backups in the real .tachikoma out of the box's sight and reach, as live mode mounts it", async (ctx) => {
     const { box, folder } = await realBox(ctx, { "a.txt": "a\n" }, [{ box: "/work/.tachikoma", hidden: true }]);
-    const ws = new BoxWorkspace(box.id);
+    const counted = counting();
+    const ws = new BoxWorkspace(box.id, counted.run);
     const merger = mergeThrough(ws, folder);
     const copy = await merger.copy("t2");
     writeFileSync(path.join(copy.work, "a.txt"), "a, changed\n");
     expect(await merger.merge(copy, backupsPlace({ kind: "project", project: folder }, "s1", "t2"))).toMatchObject({ kind: "done" });
+    expect(counted.batched()).toEqual({ startMany: 1, checkMany: 1, finish: 1 });
     const backup = path.join(folder, ".tachikoma", "backups", "s1", "t2", "1", "a.txt");
     expect(readFileSync(backup, "utf8")).toBe("a\n");
     const sh = (command: string) => box.exec(command, "/work");
@@ -533,9 +544,11 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
   // replaced file. Where the folder holds the executable bit on both sides, the two cases carry the bit, the merge's
   // swaps run under a umask that clears it; where it does not (Windows), they run without it, and the rows the box wrote
   // with a bit are recovered all the same (step 11).
+  // The fast-merge plan, step 5: three files, cut after the second one's move, the first two shown merged and the third
+  // not through the box before recovery.
   it("recovers on the host a merge through the box cut after a file's move, once the box is gone", async (ctx) => {
     for (const kind of ["added", "replaced"] as const) {
-      const { box, folder } = await realBox(ctx, { "a.txt": "a\n", "tool.sh": "echo hi\n" });
+      const { box, folder } = await realBox(ctx, { "a.txt": "a\n", "tool.sh": "echo hi\n", "z.txt": "z\n" });
       const bit = await bitOnBothSides(box, folder);
       if (!bit) ctx.annotate(`${kind}: this folder does not hold the executable bit on both sides, so the bit was not covered here`);
       const data = tempDir("tachi-boxws-data-");
@@ -545,14 +558,25 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
       const file = path.join(got.work, name);
       if (kind === "added" || !bit) writeFileSync(file, kind === "added" ? "echo new\n" : "echo bye\n");
       if (bit) chmodSync(file, 0o755);
+      writeFileSync(path.join(got.work, "a.txt"), "a, changed\n");
+      writeFileSync(path.join(got.work, "z.txt"), "z, changed\n");
       const umasked: DockerRun = (args, o) =>
         docker(args[0] === "exec" && args[1] === "-i" ? args.map((a, i) => (args[i - 1] === "-c" ? `umask 0177; ${a}` : a)) : args, o);
       const ws = new BoxWorkspace(box.id, bit ? umasked : docker);
       const plan = await checkMerge(got, { box: ws }, { protectedOf: () => undefined });
-      expect(plan.write.map((f) => [f.path, f.how])).toEqual([[name, kind === "added" ? "added" : "changed"]]);
+      expect(plan.write.map((f) => [f.path, f.how])).toEqual([
+        ["a.txt", "changed"],
+        [name, kind === "added" ? "added" : "changed"],
+        ["z.txt", "changed"],
+      ]);
       const backups = backupsPlace({ kind: "session", data }, "s1", "t2");
       await crashAfterMove(writeMerge(got, { box: ws }, folder, plan, { backups, step: (at, rel) => (at === "moved" && rel === name ? cut() : undefined) }));
       expect(fromLook(await ws.look(`/work/${name}`))).toMatchObject({ kind: "file", ...(bit && { exec: true }) });
+      expect([await ws.readText("/work/a.txt"), await ws.readText(`/work/${name}`), await ws.readText("/work/z.txt")]).toEqual([
+        "a, changed\n",
+        kind === "added" ? "echo new\n" : bit ? "echo hi\n" : "echo bye\n",
+        "z\n",
+      ]);
       // While the box runs over the folder, Docker lists it by its folder label and nothing is touched.
       expect(await recoverMerge(got.folder, { data })).toEqual({ kind: "later", target: folder });
       expect(await box.stop()).toBe(true);
@@ -560,7 +584,9 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
       expect(existsSync(path.join(folder, "new.sh"))).toBe(false);
       // As the test wrote it, with no executable bit.
       expect([readFileSync(path.join(folder, "tool.sh"), "utf8"), (statSync(path.join(folder, "tool.sh")).mode & 0o100) !== 0]).toEqual(["echo hi\n", false]);
-      expect(readdirSync(folder).sort()).toEqual(["a.txt", "tool.sh"]);
+      expect([readFileSync(path.join(folder, "a.txt"), "utf8"), readFileSync(path.join(folder, "z.txt"), "utf8")]).toEqual(["a\n", "z\n"]);
+      // The third file's temporary file removed too.
+      expect(readdirSync(folder).sort()).toEqual(["a.txt", "tool.sh", "z.txt"]);
     }
   });
 });
@@ -593,6 +619,22 @@ async function bitOnBothSides(box: DockerExecutor, folder: string): Promise<bool
   return hostSees && boxSees;
 }
 
+// The fast-merge plan, step 5: docker, each helper job and the finish noted by name, so a test shows a merge went the
+// batched way: how many start many, check many and finish calls it made.
+function counting() {
+  const jobs: string[] = [];
+  const run: DockerRun = (args, o) => {
+    if (args[0] === "exec" && args[1] === "-i") {
+      const program = args[args.indexOf("_") + 1];
+      if (program === TALK) jobs.push("finish");
+      else if (program === LOADER && o?.input) jobs.push((JSON.parse(o.input.toString("utf8")) as { request: { op: string } }).request.op);
+    }
+    return docker(args, o);
+  };
+  const count = (job: string) => jobs.filter((j) => j === job).length;
+  return { run, jobs, batched: () => ({ startMany: count("startMany"), checkMany: count("checkMany"), finish: count("finish") }) };
+}
+
 // Release 12b plan, step 16: writers' copies of the folder a real box runs over, taken through it into a data folder of
 // the test's own, and a copy's merge checked and written back through it.
 function mergeThrough(ws: BoxWorkspace, folder: string) {
@@ -604,7 +646,7 @@ function mergeThrough(ws: BoxWorkspace, folder: string) {
       if ("refused" in got) throw new Error(got.refused);
       return got;
     },
-    merge: async (copy: { folder: string; manifest: Parameters<typeof checkMerge>[0]["manifest"] }, backups: { root: string; rel: string }, step?: (at: StagedStep, rel: string) => void) => {
+    merge: async (copy: { folder: string; manifest: Parameters<typeof checkMerge>[0]["manifest"] }, backups: { root: string; rel: string }, step?: (at: StagedStep, rel: string) => void | Promise<void>) => {
       const plan = await checkMerge(copy, { box: ws }, { protectedOf: () => undefined });
       expect(plan.conflicts).toEqual([]);
       return writeMerge(copy, { box: ws }, folder, plan, { backups, ...(step && { step }) });

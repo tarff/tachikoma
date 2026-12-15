@@ -214,7 +214,8 @@ describe("the log", () => {
       await addRow(file, { row: "after", path: long(4), after });
       expect(readFileSync(file, "utf8")).toBe(`${whole}${JSON.stringify({ row: "after", path: long(4), after })}\n`);
       const log = await readLog(file);
-      expect(log.files.map((f) => f.stage)).toEqual(["moved", "moved", "moved", "staged"]);
+      // The first three files have no "after" row, so none is known moved (the fast-merge plan, step 5).
+      expect(log.files.map((f) => f.stage)).toEqual(["announced", "announced", "announced", "staged"]);
     }
   });
 
@@ -363,6 +364,30 @@ describe("the log", () => {
     log = await read();
     expect(log.undo.map((u) => u.path)).toEqual(["b.txt", "x/y/a.txt"]);
     expect(log.ended).toBe("undone");
+  });
+
+  // The fast-merge plan, step 5: a batched write logs every file's row, then every staged name, then each file's "after"
+  // just before its own move, so a file is known moved only once a later file's "after" row follows its own.
+  it("gives each file's stage for a log whose first rows and names are grouped, cut after each group and each after row", async () => {
+    const folder = tempDir("tachikoma-mergelog-");
+    const file = await startLog(folder, 1, first);
+    const stages = async () => (await readLog(file)).files.map((f) => f.stage);
+    await addRow(file, { row: "file", path: "gone.txt", before });
+    await addRow(file, { row: "file", path: "a.txt", before });
+    await addRow(file, { row: "file", path: "new/c.txt", before: { kind: "none" }, missing: "new" });
+    expect(await stages()).toEqual(["announced", "announced", "announced"]);
+    await addRow(file, { row: "staged", path: "a.txt", staged: "a.txt.1.tmp" });
+    await addRow(file, { row: "staged", path: "new/c.txt", staged: "new/c.txt.2.tmp" });
+    expect(await stages()).toEqual(["announced", "named", "named"]);
+    await addRow(file, { row: "after", path: "gone.txt", after: { kind: "none" } });
+    expect(await stages()).toEqual(["staged", "named", "named"]);
+    await addRow(file, { row: "after", path: "a.txt", after });
+    expect(await stages()).toEqual(["moved", "staged", "named"]);
+    await addRow(file, { row: "after", path: "new/c.txt", after });
+    expect(await stages()).toEqual(["moved", "moved", "staged"]);
+    await addRow(file, { row: "done" });
+    const log = await readLog(file);
+    expect([log.files.map((f) => f.stage), log.ended, log.made]).toEqual([["moved", "moved", "moved"], "done", ["new"]]);
   });
 
   it("marks the last file moved once the done row is written", async () => {

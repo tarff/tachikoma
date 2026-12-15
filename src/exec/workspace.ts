@@ -84,11 +84,15 @@ export type ManyFile = {
 // a later file; `known`, each change in what is known of a file's new file (Known; nothing told is "unsent"); `read`,
 // immediately before that file's "go", its new file's fingerprint as read back (none for a delete); `moved`, once the
 // box has answered that file done. A point that fails ends the batch, its program ended first, with that failure.
+// `unknown` (the fast-merge plan, answer 18), only once the finish's program is known ended with a file's answer lost:
+// whether that file moved, by the caller's own look; if so, it is told `moved` and one more finish call writes the
+// files after it, else the batch ends with that file not known.
 export interface ManyPoints {
   named?: (started: { staged?: string; made: Made[] }[]) => void | Promise<void>;
   known?: (position: number, what: Known) => void;
   read?: (position: number, staged: Staged | undefined) => void | Promise<void>;
   moved?: (position: number) => void | Promise<void>;
+  unknown?: (position: number, error: string) => Promise<boolean>;
 }
 // How a batched swap ended: every file done; skipped at a position, with why; failed, at a position when one file's
 // own failure ended it; its start's answer lost, nothing named; or a file sent its "go" with no answer, so whether it

@@ -343,7 +343,8 @@ describe("undoing a merge, with the executable bit", () => {
   });
 
   // The fast-merge plan, step 2b: through the box stand-in, an undo's put-back whose last request ran with its answer
-  // lost is settled by the backup's bytes and its executable bit, here a real file's bit changed after the rename.
+  // lost is settled by the backup's bytes and its executable bit, here a real file's bit changed after the rename. The
+  // write fails at z.txt's read-back, a.txt moved, as the batched write reaches it (the fast-merge plan, step 5).
   for (const changed of [false, true]) {
     it.skipIf(!linux)(`settles a put-back through a box whose answer was lost by its bytes and bit, ${changed ? "stopping at a file whose bit changed after the rename" : "going on when both are as put back"} ${ONLY}`, async () => {
       const w = copyOf({ "a.txt": "a\n", "z.txt": "z\n" });
@@ -368,7 +369,7 @@ describe("undoing a merge, with the executable bit", () => {
       const box = new BoxWorkspace("box1", run, w.target);
       const plan = await checkMerge(w.copy, { box }, unprotected);
       const step = (at: StagedStep, rel: string) => {
-        if (at !== "announced" || rel !== "z.txt") return;
+        if (at !== "read" || rel !== "z.txt") return;
         undoing = true;
         throw new Error("the disk is full");
       };

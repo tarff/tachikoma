@@ -7,7 +7,8 @@ import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rmdir, unlink }
 import path from "node:path";
 import { errorText } from "../core/types.js";
 import { type Conflict, LEFT_OUT, MARKER_LABELS } from "../core/writerText.js";
-import type { Known, Made, Staged, Workspace } from "../exec/workspace.js";
+import type { Looked } from "../exec/local.js";
+import type { Known, LookFailed, Made, ManyFile, Staged, Taken, Workspace } from "../exec/workspace.js";
 import { fold } from "../safety/protected.js";
 import { type ApplyOptions, gitRun, hardLinked, MERGE_FILES, type Outcome, placeOf, type StagedStep, stagedWrite, threeWay } from "./apply.js";
 import { type Change, changes, NEVER_APPLIED } from "./changes.js";
@@ -382,15 +383,22 @@ export async function writeMerge(
     // Never into one already there: a later try's backups are its own.
     await mkdir(backups, { mode: 0o700 });
     if (!(await lstat(backups)).isDirectory()) throw new Error(`${backups} is not a folder`);
-    for (const f of plan.write) {
-      let backup: string | undefined;
-      if (f.expected.kind === "file") {
-        const at = await placeOf(root, `${rel}/${f.path}`, true, folds, true);
-        if ("why" in at) throw new Error(at.why);
-        backup = at.file!;
+    const backupOf = async (f: Planned) => {
+      if (f.expected.kind !== "file") return undefined;
+      const at = await placeOf(root, `${rel}/${f.path}`, true, folds, true);
+      if ("why" in at) throw new Error(at.why);
+      return at.file!;
+    };
+    // The fast-merge plan, step 5: a box with the batched jobs writes the whole plan batched, every backup's place found
+    // first; a plan holding a case-only rename is written one file at a time, as any is with no batched jobs.
+    if (sides.writeAll && !plan.write.some((f) => f.pair !== undefined)) {
+      const all: { f: Planned; backup?: string }[] = [];
+      for (const f of plan.write) {
+        const backup = await backupOf(f);
+        all.push({ f, ...(backup !== undefined && { backup }) });
       }
-      await sides.write(log, f, backup, step);
-    }
+      await sides.writeAll(log, all, step);
+    } else for (const f of plan.write) await sides.write(log, f, await backupOf(f), step);
     await addRow(log, { row: "done" });
     return { kind: "done", log, backups };
   } catch (err) {
@@ -402,9 +410,11 @@ export async function writeMerge(
 // when it has one (a file the check saw there), its rows logged; `now`: what the target holds at a path, read as the
 // writers read it, a second name not counted; `undo`: a path given back a backup's bytes with its executable bit, or
 // removed (none), only while it still holds `was`, its undo rows logged first; `drop`: a staged file named by a row and
-// never moved in, removed; `unmake`: the folders the attempt made, each removed only while empty.
+// never moved in, removed; `unmake`: the folders the attempt made, each removed only while empty. `writeAll`, a box's
+// alone with the batched jobs (the fast-merge plan, step 5): every file of a plan at once, each with its backup.
 interface Sides {
   write(log: string, f: Planned, backup: string | undefined, step: MergeStep): Promise<void>;
+  writeAll?(log: string, files: { f: Planned; backup?: string }[], step: MergeStep): Promise<void>;
   now(rel: string): Promise<Fingerprint>;
   undo(log: string, rel: string, was: Fingerprint, from?: { file: string; sha256: string; exec: boolean }): Promise<void>;
   drop(staged: string): Promise<void>;
@@ -644,7 +654,104 @@ function inBoxSide(ws: Workspace): Sides {
         ? { folder: seen.folder }
         : {};
   const skipped = (why: string) => new Error(`the box's swap skipped it (${why})`);
+  // Set when a batched write's start gave no whole answer, its program known ended: the folders it made are not known,
+  // so the undo's last act removes, through the box, those the log names missing (the fast-merge plan, step 5; Q8).
+  let startLost = false;
+  // A batched look's answer, or its look's error thrown.
+  const looked = (got: Looked | LookFailed): Looked => {
+    if (got.kind === "error") throw Object.assign(new Error(got.error), got.code ? { code: got.code } : {});
+    return got;
+  };
+  const { swapMany, lookMany, takeMany, unmakeMany } = ws;
+  // The fast-merge plan, step 5 (its section 3.2): the whole plan through the box's batched jobs, in the one-file
+  // write's order of checks. One look: every file what the check saw, or nothing is written. One take of the backups,
+  // each expected by the look's folder and file, and kept only with the look's hash. One look at the folders above the
+  // added files whose folder is missing, for each one's row. Every file's row, then the batched swap: every name logged
+  // once start many has answered, each file's "after" logged just before its own "go", what is known of each name kept
+  // for the undo. A file whose finish gave no answer is looked at once its program is known ended: moved, the files
+  // after it go on in one more finish call; else the write fails. Every other way it ends fails the write, so the undo,
+  // which this leaves the bits, the folder lists and what is known of each name it needs, runs as after the one-file
+  // write.
+  const writeAll =
+    swapMany &&
+    lookMany &&
+    takeMany &&
+    unmakeMany &&
+    (async (log: string, list: { f: Planned; backup?: string }[], step: MergeStep) => {
+      if (list.length === 0) return;
+      const paths = list.map(({ f }) => abs(f.path));
+      const seen = (await lookMany.call(ws, paths)).map(looked);
+      for (const [i, s] of seen.entries()) {
+        if ((s.kind !== "file" && s.kind !== "absent") || (s.kind === "file" && s.names > 1) || !sameFingerprint(fromLook(s), list[i]!.f.expected)) throw new Error(CHANGED);
+      }
+      const backed = list.flatMap(({ backup }, i) => (backup !== undefined && seen[i]!.kind === "file" ? [i] : []));
+      if (backed.length) {
+        const files = backed.map((i) => seen[i] as Extract<Looked, { kind: "file" }>);
+        const got = await takeMany.call(
+          ws,
+          backed.map((i) => paths[i]!),
+          backed.map((i) => list[i]!.backup!),
+          undefined,
+          files.map((s) => ({ folder: s.folder, file: s.file })),
+        );
+        const bad = backed.filter((_i, j) => got[j]!.kind !== "file" || (got[j] as Extract<Taken, { kind: "file" }>).sha256 !== files[j]!.sha256);
+        if (bad.length) {
+          for (const i of bad) await unlink(list[i]!.backup!).catch(() => undefined);
+          throw new Error(CHANGED);
+        }
+        for (const [j, i] of backed.entries()) modes.set(list[i]!.f.path, files[j]!.mode);
+      }
+      // The folders on the way to each added file whose folder is missing, asked once each.
+      const ways = list.map(({ f }, i) => {
+        const s = seen[i]!;
+        if (!f.source || s.kind !== "absent" || s.folder !== undefined) return [];
+        const parts = f.path.split("/");
+        return parts.slice(1).map((_p, n) => parts.slice(0, n + 1).join("/"));
+      });
+      const prefixes = [...new Set(ways.flat())];
+      const answers = new Map<string, Looked | LookFailed>();
+      if (prefixes.length) for (const [n, got] of (await lookMany.call(ws, prefixes.map(abs))).entries()) answers.set(prefixes[n]!, got);
+      const missing = ways.map((way) => way.find((prefix) => looked(answers.get(prefix)!).kind === "absent"));
+      for (const [i, { f }] of list.entries()) {
+        await addRow(log, { row: "file", path: f.path, before: f.expected, ...(missing[i] === undefined ? {} : { missing: missing[i] }) });
+        await step("announced", f.path);
+      }
+      const many: ManyFile[] = [];
+      for (const [i, { f }] of list.entries()) {
+        const bytes = f.source && { from: f.source.file, sha256: f.source.sha256, mode: await ownBits(f.source.file), exec: f.source.exec };
+        many.push({ abs: paths[i]!, ...(bytes && { bytes }), expect: expectOf(seen[i]!) });
+      }
+      const names: (string | undefined)[] = [];
+      const afters: Fingerprint[] = [];
+      const done = await swapMany.call(ws, many, {
+        named: async (started) => {
+          for (const [i, s] of started.entries()) {
+            names[i] = s.staged;
+            made.set(list[i]!.f.path, s.made);
+          }
+          for (const [i, s] of started.entries()) {
+            if (s.staged === undefined) continue;
+            owns.set(relOf(s.staged), { kind: "unsent" });
+            await addRow(log, { row: "staged", path: list[i]!.f.path, staged: relOf(s.staged) });
+            await step("named", list[i]!.f.path);
+          }
+        },
+        known: (k, what) => void owns.set(relOf(names[k]!), what),
+        read: async (k, got) => {
+          afters[k] = got ? { kind: "file", sha256: got.sha256, exec: (got.mode & 0o100) !== 0 } : NONE;
+          await addRow(log, { row: "after", path: list[k]!.f.path, after: afters[k]! });
+          await step("read", list[k]!.f.path);
+        },
+        moved: (k) => step("moved", list[k]!.f.path),
+        // Asked only once the finish's program is known ended: today's rule for the one file in doubt.
+        unknown: async (k) => sameFingerprint(fromLook(await ws.look(paths[k]!)), afters[k]!),
+      });
+      if (done.kind === "skipped") throw skipped(done.why);
+      if (done.kind === "startLost") startLost = true;
+      if (done.kind !== "done") throw new Error(done.error);
+    });
   return {
+    ...(writeAll && { writeAll }),
     write: async (log, f, backup, step) => {
       const at = abs(f.path);
       const seen = await ws.look(at);
@@ -727,6 +834,10 @@ function inBoxSide(ws: Workspace): Sides {
       await ws.unstage({ staged: abs(staged), ...(known?.kind === "file" && { file: known.file }), made: [] });
     },
     unmake: async (files) => {
+      // A batched start whose answer was lost: the folders the log names missing, removed through the box while real and
+      // empty, deepest first (the fast-merge plan, step 5; Q8 (a)).
+      const climbs = startLost ? files.flatMap((f) => (f.missing === undefined ? [] : [{ path: abs(f.path), missing: abs(f.missing) }])) : [];
+      if (climbs.length) await unmakeMany!.call(ws, climbs.sort((a, b) => b.path.split(p.sep).length - a.path.split(p.sep).length));
       for (const f of files) {
         const folders = made.get(f.path);
         if (folders?.length) await ws.unstage({ made: folders });

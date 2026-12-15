@@ -12,8 +12,10 @@
 // before the merge and the topmost folder above it that is missing then, so a crash while missing folders are made
 // still leaves a row that finds them; a row naming its staged file before any byte is staged (a delete stages none); a
 // row with the staged file's fingerprint as read back, the "after", before it is moved; undo rows; and a last row, done
-// or undone. A file's row is written only once the file before it was moved into place, so a later file's row, or the
-// done row, says the one before was moved.
+// or undone. A file's "after" row is written only once the file before it was moved into place, so a later file's
+// "after" row, or the done row, says the files before it with their own "after" row were moved; a file written one at a
+// time logs its next file's row after that move too, so that row says the same of a file with its "after" row. A batched
+// write (the fast-merge plan, step 5) logs every file's row, then every staged name, then each "after" in turn.
 import { type FileHandle, lstat, open, readdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import type { Recorded } from "../core/checkpoints.js";
@@ -43,7 +45,7 @@ export type Row =
   | { row: "taken" };
 
 // One file of a log, in the order begun: announced (its row only), named (its staged file named), staged (its "after"
-// read back), moved (a later row says so).
+// read back), moved (a later row says so: a later file's row or "after" row, once this file has its own "after" row).
 export interface FileStep {
   path: string;
   before: Fingerprint;
@@ -201,11 +203,15 @@ export async function readLog(file: string): Promise<MergeLog> {
     }
     if (row.row === "file") {
       const last = log.files.at(-1);
-      if (last) last.stage = "moved";
+      if (last?.after !== undefined) last.stage = "moved";
       log.files.push({ path: row.path, before: row.before, ...(row.missing === undefined ? {} : { missing: row.missing }), stage: "announced" });
       if (row.missing !== undefined && !log.made.includes(row.missing)) log.made.push(row.missing);
     } else if (row.row === "staged") Object.assign(stepOf(row.path), { stage: "named", staged: row.staged });
-    else if (row.row === "after") Object.assign(stepOf(row.path), { stage: "staged", after: row.after });
+    else if (row.row === "after") {
+      const step = stepOf(row.path);
+      for (const f of log.files.slice(0, log.files.indexOf(step))) if (f.after !== undefined) f.stage = "moved";
+      Object.assign(step, { stage: "staged", after: row.after });
+    }
     else if (row.row === "undo") log.undo.push(row.staged === undefined ? { path: row.path } : { path: row.path, staged: row.staged });
     else if (row.row === "left") (log.left ??= []).push(row.path);
     else if (row.row === "done" || row.row === "undone") {
