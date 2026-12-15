@@ -149,7 +149,9 @@ export async function checkMerge(
     return { path: c.path, how: c.kind, expected, source: { file, sha256: fp.sha256, exec: bit }, ...marks };
   };
 
-  // A box's batched look, once, before the loop, for every path the loop may look at (the fast-merge plan, step 3).
+  // A box's batched look, once, before the loop, for every path the loop may look at (the fast-merge plan, step 3). Its
+  // answers are one moment's state, taken before the loop; the write's own look checks each file's fingerprint again
+  // before any file is moved.
   stopped();
   await reads.lookAll?.(ordinary.map((c) => c.path), opts.signal);
   for (const c of ordinary) {

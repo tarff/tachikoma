@@ -293,12 +293,23 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
   });
 
   // The fast-merge plan, step 3: a merge's check through the box asks the box's batched look once, given the merge's
-  // stop. The look reads a file whose hash cannot end within the test (sparse, so it takes no room), in a folder of the
-  // container's own; the check is stopped while that call's own program is seen running, and that program ends.
+  // stop. The look reads a large file in a folder of the container's own; the check is stopped while that call's own
+  // program is seen running, and that program ends. Nothing a look can be given waits forever: it opens only what its
+  // folder lists as a plain file (helper.ts, entryOf and opened), and a plain file's read never blocks. So the file is
+  // sized to outlast the test's wait: measured on 2026-12-15 on the PC Tachikoma was built on, in a container of the
+  // sandbox's image (Node 24.22.2) with a test box's 4 CPUs and 4 GiB, Node's SHA-256 read a 1 GiB sparse file in 1.24 s,
+  // about 824 MiB/s (the step 3 build report, build-step-3.md). The size is that rate for the suite's waiting limit,
+  // times 10, a margin chosen with no data behind it, for a faster machine and for the kill. The file is sparse, and is
+  // first made at 1 MiB: the test stops unless the box's /tmp holds it with no space taken, before it is made large.
   it("stops a check whose one batched look is still reading a large file: that call's own program in the box ends", async (ctx) => {
     const { box } = await realBox(ctx, {});
     const root = `/tmp/check-${randomUUID()}`;
-    expect((await box.exec(`mkdir ${root} && truncate -s 1T ${root}/big.bin`, "/")).code).toBe(0);
+    const size = Math.ceil(824 * 2 ** 20 * (RETRY_LIMIT_MS / 1000) * 10);
+    const taken = async () => (await box.exec(`du -k ${root}/big.bin | cut -f1`, "/")).stdout.trim();
+    expect((await box.exec(`mkdir ${root} && truncate -s ${2 ** 20} ${root}/big.bin`, "/")).code).toBe(0);
+    expect(await taken()).toBe("0");
+    expect((await box.exec(`truncate -s ${size} ${root}/big.bin`, "/")).code).toBe(0);
+    expect(await taken()).toBe("0");
     // A writer's copy made by hand, as merge.test.ts makes one: big.bin as the copy found it (empty), and changed.
     const folder = tempDir("tachi-boxws-check-");
     for (const sub of ["base", "work"]) mkdirSync(path.join(folder, sub));
