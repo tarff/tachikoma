@@ -1475,3 +1475,98 @@ Known limits: one run, so no spread; one PC; small files; all 2,000 in one new f
 folder otherwise empty, where section 10 runs in the tester's own project; the records and the
 gate as in 4.1 (a stand-in for the session's wrapper); the window is timed inside the merge, not
 on the screen, so the panel's own redraw is not in it.
+
+### 4.7 Run D: the result (measured)
+
+In plain words: with 2,000 files added in one new folder, the writer's `writing the merge` label
+stayed up for 772.4 s, about 12 minutes 52 seconds, through the box on this PC. That is about 0.39
+s for each added file. It is longer than 4.6's estimate of 9 to 10 minutes. The box calls came out
+close to the estimate, except the finish; most of the difference is the host's own work, which
+took 2 to 3.3 times as long per file as it did for the 300 files of 4.5. So on this PC a tester has
+almost 13 minutes to see the label and type `/exit`, and after `/exit` the window waits up to that
+long for the merge to finish. The whole merge, the two checks included, took 795.1 s.
+
+- Run on 2026-12-15 (04:12:16 to 04:27:01 UTC, 14 minutes 45 seconds in all), once, as 4.6 says,
+  at commit b4cd5a09 (it adds only 4.6; the code is that of 7317259e). Docker engine 29.9.3, Node
+  24.22.1. The run did not stop early and was not run a second time. The script that ran has the
+  SHA-256 4.6 gives, checked just before and just after.
+- The container started in 0.4 s and its removal, confirmed by the label query, took 0.4 s; none
+  of this is in any stage's time.
+- Calls counted: 2,008, the same as 4.6's budget: each check 1, the records 1, the write 2,005.
+  No stage went over budget.
+- Peak memory of the host's Node process only (not Docker's client programs, not the box): 120 MB.
+
+The merge, stage by stage. The window is the four rows from "Writing, before the first
+record" to "After the write": from the stage call "writing" to the next stage call, 772.4 s (the
+four rows add up to 772.5 s, rounded). The counting's own time was 0.1 s in the write and 0.0 s
+elsewhere. Host time in all, both host columns together: 265.7 s.
+
+| Stage | Seconds | Calls | Box, s | Host in the finish, s | Host outside calls, s |
+|---|---|---|---|---|---|
+| First check (with the host's listing and the decision) | 13.0 | 1 | 11.5 | 0.0 | 1.5 |
+| Waiting for the lock | 0.0 | 0 | 0.0 | 0.0 | 0.0 |
+| Check under the lock | 9.7 | 1 | 8.6 | 0.0 | 1.1 |
+| Writing, before the first record | 0.0 | 0 | 0.0 | 0.0 | 0.0 |
+| Records for Restore code | 37.7 | 1 | 12.1 | 0.0 | 25.6 |
+| Write | 672.6 | 2,005 | 497.1 | 68.4 | 106.9 |
+| After the write (the records' endings, the lock let go) | 62.2 | 0 | 0.0 | 0.0 | 62.2 |
+| In all | 795.1 | 2,008 | 529.3 | 68.4 | 197.3 |
+
+Calls by kind (count, seconds of box time, mean seconds a call), and the largest request and reply:
+
+- First check: `lookMany` 1 (11.5 s). Check under the lock: `lookMany` 1 (8.6 s). Each: largest
+  request 116,132 bytes, reply 127,899.
+- Records: `lookMany` 1 (12.1 s); no take, as nothing existing was changed. Largest request
+  116,132 bytes, reply 127,899.
+- Write: the write's own look and the look at the missing folder, `lookMany` 2 (9.0 s together,
+  4.508 s mean); `startMany` 1 (33.5 s); the bytes, `raw in` 2,000 (266.1 s, 0.133 s);
+  `checkMany` 1 (16.6 s); `finishMany` 1 (171.9 s of box time, and 68.4 s of host time inside it
+  over 1,999 waits). One-file calls per file: added 2,001 / 2,000 = 1.00 (the look at the missing
+  folder counts as one "added" call, as in 4.2 and 4.5). Largest request 631,251 bytes, reply
+  368,952.
+
+Against 4.6's estimate, part by part, and per added file against 4.5 (300 files):
+
+| Part | Estimate | Measured | Per file now | Per file in 4.5 |
+|---|---|---|---|---|
+| Bytes | about 268 s | 266.1 s | 0.133 s | 0.134 s |
+| Start many | 32 s to 46 s | 33.5 s | 17 ms | 16 ms to 23 ms |
+| Check many | 17 s to 21 s | 16.6 s | 8 ms | 8 ms to 10 ms (per file with bytes) |
+| The write's two looks | 13 s to 41 s | 9.0 s | 5 ms | 7 ms to 15 ms |
+| The records' look | 13 s to 41 s | 12.1 s | 6 ms | 14 ms |
+| Finish, box time | about 100 s | 171.9 s | 86 ms | 50 ms to 51 ms |
+| Finish, host time | 22 s to 27 s | 68.4 s | 34 ms | 11 ms to 14 ms |
+| Write, host outside calls | 32 s to 44 s | 106.9 s | 53 ms | 16 ms to 22 ms |
+| Records, host | about 12 s | 25.6 s | 13 ms | 6 ms |
+| After the write, host | about 19 s | 62.2 s | 31 ms | 10 ms |
+| The window | 9 to 10 minutes | 772.4 s | 0.386 s | |
+
+- The bytes, start many, check many and the looks came out at or under the estimate: their cost
+  per file stayed about the same, or fell, from 300 files to 2,000.
+- The finish's box time per file rose from about 50 ms to 86 ms, and every host part rose 2 to 3.3
+  times per file. So these parts grow faster than the number of files. The script does not show
+  where that time goes inside the host's work or the box's finish, and one run cannot show it;
+  4.6's straight-line estimate did not allow for it.
+- The bytes are still one call per file (step 6 not built): 266.1 s, 34% of the window.
+
+The checks from 4.6:
+
+1. The script's SHA-256 was the one 4.6 gives, checked just before and just after the run. It
+   ended with exit code 0, and its last line was "ALL CHECKS IN THE SCRIPT PASSED".
+2. Its output says "after run A, the box's folder holds exactly the merged tree (read through the
+   box): true", and it printed the window: "the writer's "writing the merge" label was up 772.4 s
+   (772.422 s)".
+3. The merge asked no question, kept every record, and ended done: it printed "mergeCopy gave
+   keep=false; stages it called: toMerge, checking, writing, (none)", and the script reported no
+   failure for questions, records or endings.
+4. The query for containers with the run's label succeeded and listed none, in the script's output
+   ("containers with this run's label left: none") and by hand afterwards (exit 0, no ids).
+   `docker ps -a --filter label=tachikoma.test` listed no containers.
+5. The run's own folder does not exist: the script reported it and its `base` and `run-a` folders
+   gone, and the scratch folder it was made in was empty afterwards and was removed by name.
+6. `git status --short` showed only this file and the user's own untracked files.
+7. 4.6 was committed (b4cd5a09) before the run and is unchanged, and 4.1 to 4.5 are unchanged:
+   this part only adds lines after 4.6. This file is CRLF and ASCII with no line over 100
+   characters.
+
+Known limits: those in 4.6. One run, so no spread; the window is this PC's, on small files.
