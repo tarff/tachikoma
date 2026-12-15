@@ -796,7 +796,8 @@ function inBoxSide(ws: Workspace): Sides {
       if (backup !== undefined && seen.kind === "file") {
         const got = await ws.copyOut(at, backup, { folder: seen.folder, file: seen.file });
         if (got.kind !== "file" || got.sha256 !== seen.sha256) {
-          await unlink(backup).catch(() => undefined);
+          // Only the backup the copy made: a skipped file's was never written (Codex's review).
+          if (got.kind === "file") await unlink(backup).catch(() => undefined);
           throw new Error(CHANGED);
         }
         modes.set(f.path, seen.mode);

@@ -1673,6 +1673,31 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
     expect([kept, read(w, "b.txt"), read(w, "sub/a.txt")]).toEqual(["someone's\n", "b\n", "a\n"]);
   });
 
+  // The same rule for the one-file write: a copy the box skipped made no backup, so a file at its place is not the merge's.
+  it("stops the one-file write as changed at a file its copy skipped, and leaves a file at its backup's place that the copy did not make", async () => {
+    const w = copyWorld({ "b.txt": "b\n" });
+    w.writer("b.txt", "b, changed\n");
+    let meddled = false;
+    const run: DockerRun = async (args, o = {}) => {
+      let op: string | undefined;
+      try {
+        op = o.input ? (JSON.parse(o.input.toString("utf8")) as { request: { op: string } }).request.op : undefined;
+      } catch {}
+      if (op === "copyOut" && !meddled) {
+        meddled = true;
+        writeFileSync(backupOf(w, "b.txt"), "someone's\n");
+        writeFileSync(w.at("other"), "b\n");
+        renameSync(w.at("other"), w.at("b.txt"));
+      }
+      return boxRun(args, o);
+    };
+    const { got } = await write(w, "box, one at a time", { run });
+    expect(meddled).toBe(true);
+    expect(got).toMatchObject({ kind: "undone", error: "changed in the folder since the merge was checked" });
+    const kept = existsSync(backupOf(w, "b.txt")) ? readFileSync(backupOf(w, "b.txt"), "utf8") : undefined;
+    expect([kept, read(w, "b.txt")]).toEqual(["someone's\n", "b\n"]);
+  });
+
   it("stops as changed, nothing written, when a target changed between the check and the write's look", async () => {
     const w = copyWorld({ "a.txt": "a\n" });
     w.writer("a.txt", "a, changed\n");
