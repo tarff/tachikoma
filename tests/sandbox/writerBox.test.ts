@@ -440,7 +440,8 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     const t = w.write();
     await asked(parent, 1);
     parent.answer(callTool("p1", "delegate", { description: "deeper", task: "change b", write: true }));
-    await vi.waitFor(() => expect(w.started.map((s) => s.id)).toEqual(["t1", "t2"]));
+    // t2's start took 1,045-1,067 ms on 2026-12-16 (6 runs), past the default 1 s: slowest x 3.07 (vitest.config.ts).
+    await vi.waitFor(() => expect(w.started.map((s) => s.id)).toEqual(["t1", "t2"]), { timeout: 3_276 });
     await asked(parent, 2);
     expect(readFileSync(path.join(w.work("t1"), "sub", "b.txt"), "utf8")).toBe("child\n");
     parent.answer("done");
