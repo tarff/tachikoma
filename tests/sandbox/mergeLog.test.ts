@@ -482,9 +482,11 @@ describe("the log", () => {
     expect(log.ended).toBe("done");
   });
 
-  // Codex's review: each "after" row passed over every earlier file again, so reading a large batched log grew with the
-  // square of its files. Counted, not timed: the reader's slices and searches of its own list of files (the arrays whose
-  // entries carry a stage), the same for a log of 400 files as for one of 20.
+  // Codex's review: each "after" row copied and walked the list of earlier files, so reading a large batched log grew
+  // with the square of its files. Counted, not timed: the reader's Array slice and indexOf calls on its own list of
+  // files (the arrays whose entries carry a stage), the same for a log of 400 files as for one of 20. Only those two are
+  // counted: readLog's stepOf, which finds each row's file with Array find, still walks the list once per row, and is
+  // not guarded here.
   it("reads a batched log of many files without passing over the earlier files again at each after row", async () => {
     const scans = vi.spyOn(Array.prototype, "slice");
     const finds = vi.spyOn(Array.prototype, "indexOf");
