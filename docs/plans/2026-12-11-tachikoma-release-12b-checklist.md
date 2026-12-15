@@ -34,6 +34,8 @@ These are in the README; the headings say where. A check that runs into one of t
 - **A copy taken through a running box is slow:** Tachikoma's own folder took about 33 minutes through the box against
   74 s on this machine with no box ("Writing subagents' limits"). That is why every check here uses a small folder
   made for it.
+- **A merge through a box is slower than on this machine:** 300 small files took 91.4 s through the box against 30.4 s
+  with no box ("Writing subagents' limits").
 - **Live link is refused on ordinary Windows folders,** which ignore letter case ("Live link or copy mode"). Section
   6 says how to try a writer in live link anyway, or to skip it.
 - **Subagents nest one level:** a writer's own subagents cannot start more ("Known limits").
@@ -178,12 +180,13 @@ long-term memory is on, add `--no-memory` to each launch to keep these runs out 
 1. In `ask` mode nobody can say yes under `-p`, so nothing merges:
 
    ```
-   Start-Tachi --lead anthropic:claude-haiku-5-5 --max-cost 0.50 -p "Use the delegate tool with write set to true and the description add p note, giving the subagent this task: create the file p-note.txt holding the single line from p. Then tell me what the result said."; $LASTEXITCODE
+   Start-Tachi --lead anthropic:claude-haiku-5-5 --max-cost 0.50 -p "Use the delegate tool with write set to true and the description add p note, giving the subagent this task: create the file p-note.txt whose only line is the text 'from p'. Then tell me what the result said."; $LASTEXITCODE
    ```
 
    The answer quotes `Nothing was merged from t1: the merge needs the user's yes, and nobody can be asked in -p. Its
    copy is kept for the user's tachi review.` Standard error ends with `Changes of 1 subagent are kept for review;
-   tachi review lists them.` The exit code is `0`. `p-note.txt` is not in the folder.
+   tachi review lists them.` The exit code is `1`: the merge's question is an action nobody can approve in `-p`, so
+   standard error also has a line starting `declined, nobody to ask in -p mode`. `p-note.txt` is not in the folder.
 2. **Apply it through `tachi review` (a real-terminal check).** `Start-Tachi review` lists `<session>/t1 (add p
    note)`. Open it: `Start-Tachi review <session>/t1`. The changes screen opens read-only, `p-note.txt` added; press
    Esc. Back on the ordinary screen it asks `Merge this 1 change into <this folder>? [y/n]`. Press `y`: `Merged 1
@@ -199,7 +202,7 @@ long-term memory is on, add `--no-memory` to each launch to keep these runs out 
 4. In `project` mode a `-p` writer's change merges without asking:
 
    ```
-   Start-Tachi --lead anthropic:claude-haiku-5-5 --max-cost 0.50 --mode project -p "Use the delegate tool with write set to true and the description add q note, giving the subagent this task: create the file q-note.txt holding the single line from q. Then tell me what the result said."; $LASTEXITCODE
+   Start-Tachi --lead anthropic:claude-haiku-5-5 --max-cost 0.50 --mode project -p "Use the delegate tool with write set to true and the description add q note, giving the subagent this task: create the file q-note.txt whose only line is the text 'from q'. Then tell me what the result said."; $LASTEXITCODE
    ```
 
    The answer quotes `Merged 1 file from t1: q-note.txt (added).`; the exit code is `0`; `q-note.txt` is there.
@@ -367,9 +370,9 @@ nothing reaches your folder before the review.
 
 ## 10. Closing the window during a merge, and the next launch's recovery
 
-How long a merge of many files takes through the box was not measured; 2000 files is chosen to make the writing
-stage long enough to see. If `/tasks` has already moved past `writing the merge` when you look, run it again with a
-larger number.
+With 2000 new files, a task reads `writing the merge` for 485.6 s, about 8 minutes, on this machine (checks file,
+part 4); 2000 files is chosen to make that long enough to see. If `/tasks` has already moved past `writing the merge`
+when you look, run it again with a larger number.
 
 1. `Start-Tachi --lead anthropic:claude-haiku-5-5 --max-cost 0.50 --sandbox copy --mode project`
 2. Ask: `Use the delegate tool with write set to true, background set to true and the description many files, giving
@@ -410,7 +413,7 @@ larger number.
 
    ```
    New-Item -ItemType Directory -Path .tachikoma\skills\add-fork-note -Force | Out-Null
-   Set-Content -LiteralPath .tachikoma\skills\add-fork-note\SKILL.md -Value '---','name: add-fork-note','description: Adds fork-note.txt.','context: fork','---','Create the file fork-note.txt holding the single line from the fork.'
+   Set-Content -LiteralPath .tachikoma\skills\add-fork-note\SKILL.md -Value '---','name: add-fork-note','description: Adds fork-note.txt.','context: fork','---','Create the file fork-note.txt whose only line is the text ''from the fork''.'
    Start-Tachi --lead anthropic:claude-haiku-5-5 --max-cost 0.50
    ```
 
@@ -420,7 +423,7 @@ larger number.
 3. Add `agent: Explore` to the skill and launch again:
 
    ```
-   Set-Content -LiteralPath .tachikoma\skills\add-fork-note\SKILL.md -Value '---','name: add-fork-note','description: Adds fork-note.txt.','context: fork','agent: Explore','---','Create the file fork-note.txt holding the single line from the fork.'
+   Set-Content -LiteralPath .tachikoma\skills\add-fork-note\SKILL.md -Value '---','name: add-fork-note','description: Adds fork-note.txt.','context: fork','agent: Explore','---','Create the file fork-note.txt whose only line is the text ''from the fork''.'
    Start-Tachi --lead anthropic:claude-haiku-5-5 --max-cost 0.50
    ```
 
