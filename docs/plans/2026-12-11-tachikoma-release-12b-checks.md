@@ -1110,3 +1110,114 @@ Recorded 2026-12-15, after the user read 4.2.
 
 So steps 3, 4, 5 and 8 are built, step 6 is not, and steps 2b, 9, 10 and 11 are built as always.
 These decisions are recorded, so step 3 may start.
+
+### 4.4 The merge time after the batching: the plan of the run, written before it ran
+
+This part says how the merge is timed again, now that the two checks (step 3), the write (steps 4
+and 5) and Restore code's records (step 8) are batched. It was written and committed before the
+run and is not edited afterwards; the result goes in 4.5.
+
+- The question: how long does the same merge take through a running box now, stage by stage, how
+  many calls into the box each stage makes against the plan's budget (its section 3.2), and how
+  long the undo of the failed merge takes, against 4.2's figures?
+- The same as 4.1, unchanged: the fixture (200 added in one new folder, 50 changed and 50 deleted
+  in one existing folder, each a few bytes of text); the image, the boxes and their labels; runs
+  A, B and C and the control; run B's planned failure at the last planned file's "read" point and
+  its check before the throw; the result checks; one run on this PC with nothing else heavy beside
+  it, and the rule for starting again.
+- The code measured: commit 7317259e (steps 2b, 3, 4, 5 and 8 merged and checked in step 9), with
+  this part committed on top. Step 6 is not built, so the write still sends each added or changed
+  file's bytes in one call of its own. The undo is unchanged and still works one file at a time.
+- The script: the same file as in 4.1, changed only in its counting and its recorder, as step 10
+  says. Its SHA-256 is now
+  `c91e8e5c9ef3d8e61f5dbad513c2deb09ced5441f114e6878f7f41548df49d7c`. The changes:
+  - the batched jobs are named by their request: `lookMany`, `takeMany`, `startMany`,
+    `checkMany`, `finishMany` (the finish, held open, named by the first piece of its input) and
+    `unmakeMany`; a request that lists `files` counts as one that lists `paths` does, so a call
+    for many files is "mixed"; a call's own stop in the box is named "kill";
+  - host time and box time inside a call held open (below);
+  - the recorder is the many-files form `mergeCopy` now asks for (`Session.recordMergeMany`):
+    the whole list goes through the store's `beforeMany`, and each file is then answered as the
+    stand-in of 4.1 answered it. The records stage now runs from that one call's start to its end;
+  - "1 call" for one, where the first version printed "1 calls".
+- Before this part was committed, a shrunk throwaway copy of the changed script (5 added, 2
+  changed, 2 deleted), as step 1 used, ran once through real boxes, one at a time, to show that the
+  changed script runs end to end. It passed every check in it. The copy, its log and everything it
+  made were deleted, and none of its figures is kept.
+
+How time is attributed now (4.1's rules, and these):
+
+- A call held open while the host works is the write's finish: for each file the host writes that
+  file's "after" row, then sends its "go", and the box answers once the file has moved. Inside it,
+  the time from each answer arriving to the next message leaving is host time; the rest is box
+  time. The time from the call's start to the first "go" counts as box time, as the box is
+  starting its program then; so does the time from the last answer to the call's end.
+- Run B's proof look keeps its own stage, and its time is taken out of the finish that is open
+  around it. The finish is cut where the write's stage ends, at the proof look: the time from its
+  last answer to that point is host time (the host was writing the last file's "after" row), and
+  the time it stays open after the planned failure (its stop and its end) is printed on its own
+  and counted in no stage's box time.
+- Host time outside any call is, as in 4.1, the stage's time less its calls' time and less the
+  counting's own time. A stage's host time is the two together; 4.5 gives both.
+- A batched call names many files, so it is "mixed": it has no time per kind of change. The one-file
+  calls left are counted per file as in 4.2.
+
+The calls expected, from the code and the plan's budget (section 3.2), for comparison in 4.5:
+
+- Run A: each check 1 (a `lookMany`); the records 2 (`lookMany`, `takeMany`); the write 256 (the
+  write's look, the backups' take, the look at the missing folder, start many, one bytes call for
+  each of the 250 added or changed files, check many, the finish): 260 in all, against 2,601 in
+  4.2. The look at the missing folder names only the new folder, so it counts as one "added" call,
+  as in 4.2.
+- Run B: the check 1; the write up to the planned failure 256; the undo about 1,400 by the code's
+  per-file counts (200 added files at 4 calls, 99 replaced or deleted files at 6, 2 for the last
+  file, 1 for the new folder, and the finish's own stop), against 1,398 in 4.2. The plan's own
+  rougher figure is about 1,800. The last file's 2 undo calls are a look and the removal of its
+  temporary file, which the batched write leaves for the undo; in 4.2 it was 3, the first being
+  the failing swap's own clean-up. The undo starts from the same state as in 4.2 (every file but
+  the last moved) and is the same code, so its time is expected to be about the same.
+- The write before run B's failure does its work in another order than in 4.2: every file is
+  looked at, backed up, started, written and checked before the first move.
+
+What 4.5 will report, with no folder paths:
+
+- the date and commit; Docker's and Node's versions;
+- in plain words first: how long the merge took through the box then and now, and with no box;
+  which stage takes the most now; how long the undo took then and now;
+- each stage of each run then and now: seconds, box time and host time apart (host time inside
+  the finish and outside any call), calls by kind with the mean seconds of box time a call, against
+  the budget, each call over budget explained; one-file calls per file by kind of change; how many
+  files went to a one-file route (in the records or the write); the host process's peak memory,
+  labelled as that only; the largest request and reply in bytes;
+- the undo then and now, any difference explained;
+- which stages were not batched (the undo, a text file changed on both sides, the bytes of each
+  file) and what they still cost;
+- every check below.
+
+The checks, each stated on its own in 4.5:
+
+1. the script's SHA-256 is the one above, checked just before and just after the run, and it
+   ended with exit code 0;
+2. its output says that after run A the box's folder held exactly the merged tree, read through
+   the box while it ran; that run B's check before the throw passed; that after run B the box's
+   folder held exactly the base tree and the log ended "undone"; and that after run C the host
+   folder equals run A's result;
+3. runs A and C asked no question, kept every record, and ended done;
+4. the Docker query for containers with the run's label succeeded and listed none, in the
+   script's output and once more by hand; `docker ps -a --filter label=tachikoma.test` is also
+   shown;
+5. the run's own folder does not exist;
+6. `git status --short` in the repo shows only this file and the user's own untracked files;
+7. 4.4 was committed before the run and is unchanged; 4.1 to 4.3 are unchanged; 4.5 holds every
+   figure listed above; this file is CRLF and ASCII with no line over 100 characters.
+
+Known limits: those in 4.1, and these:
+
+- One run of each, so there is no spread, and the comparison with 4.2 is one run against one run.
+- Batched calls give no time per kind of change.
+- Host time inside the finish is measured on the host's side of the pipe: the time from an answer
+  reaching this process to the next "go" being handed to Docker's client. The pipe's own delay
+  each way counts as box time.
+
+There is no target (Q4). The user reads 4.5 and decides whether the new time is good enough, and
+whether to time the checklist's own case of 2,000 added files (run D).
