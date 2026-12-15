@@ -35,7 +35,7 @@ These are in the README; the headings say where. A check that runs into one of t
   74 s on this machine with no box ("Writing subagents' limits"). That is why every check here uses a small folder
   made for it.
 - **A merge through a box is slower than on this machine:** 300 small files took 91.4 s through the box against 30.4 s
-  with no box ("Writing subagents' limits").
+  with no box (one run each; the no-box merge took between 20.9 and 30.4 s in two runs) ("Writing subagents' limits").
 - **Live link is refused on ordinary Windows folders,** which ignore letter case ("Live link or copy mode"). Section
   6 says how to try a writer in live link anyway, or to skip it.
 - **Subagents nest one level:** a writer's own subagents cannot start more ("Known limits").

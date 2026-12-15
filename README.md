@@ -3877,10 +3877,11 @@ it says so.
   every file and reading every file a second time.
 - **A merge into a folder a box runs over is slower than one on your machine.** On the PC Tachikoma
   was built on, a merge of 300 small files (200 added, 50 changed, 50 deleted) took 91.4 s through
-  the box, against 30.4 s with no box. Most of that time, 83.7 s, went to the merge's calls into the
-  box, and the largest part of those, 38.3 s, to the added and changed files' contents. Those
-  contents still go into the box one file per call, 0.153 s a file. A merge that fails part way is
-  taken back one file at a time: taking back 300 files took 203.0 s on the same PC.
+  the box, against 30.4 s with no box (one run each; the no-box merge took between 20.9 and 30.4 s
+  in two runs). Most of that time, 83.7 s, went to the merge's calls into the box, and the largest
+  part of those, 38.3 s, to the added and changed files' contents. Those contents still go into the
+  box one file per call, 0.153 s a file. A merge that fails part way is taken back one file at a
+  time: taking back 300 files took 203.0 s on the same PC.
 - **A box started by a Tachikoma older than 12b** carries no label naming its folder, so a launch's
   recovery of a cut-off merge, and `tachi review`, cannot see it running over that folder, and go
   ahead as if no box ran there.
