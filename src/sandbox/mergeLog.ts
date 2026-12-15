@@ -25,8 +25,8 @@ import { stateOf } from "./apply.js";
 export type Fingerprint = { kind: "none" } | { kind: "file"; sha256: string; exec?: boolean } | { kind: "other" };
 
 // A file of the merge (`path`, from the target) and its record for Restore code, as announced before the write
-// (Session.recordMerge), named in the first row so a launch's undo of a merge cut off can take it back (release 12b plan,
-// step 31; answers 110 and 111). A log written before then names none.
+// (Session.recordMergeMany), named in the first row so a launch's undo of a merge cut off can take it back (release 12b
+// plan, step 31; answers 110 and 111). A log written before then names none.
 export type LogRecord = { path: string; record: Recorded };
 
 // One row of a log. `missing`: the topmost folder above the file that did not exist when its row was written, from the

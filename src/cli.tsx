@@ -943,7 +943,7 @@ const kit: Kit | undefined =
             where: copyMode ? WHERE.copy : WHERE.project,
             filesChanged: () => session.filesMayHaveChanged(),
             say: (line) => bus.emit("note", line),
-            record: () => session.recordMerge(),
+            record: () => session.recordMergeMany(),
             ...(copyMode ? { backups: { kind: "session", data, copy: sessionId } as const } : {}),
           }),
       }
@@ -962,7 +962,7 @@ const kit: Kit | undefined =
             where: WHERE.project,
             filesChanged: () => session.filesMayHaveChanged(),
             say: (line) => bus.emit("note", line),
-            record: () => session.recordMerge(),
+            record: () => session.recordMergeMany(),
           }),
         kept: leadKeptPlaces.kept,
       }

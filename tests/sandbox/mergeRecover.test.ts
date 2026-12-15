@@ -583,9 +583,9 @@ describe("a launch's recovery of the writer copies of sessions that have ended (
 });
 
 // Release 12b plan, step 31 (answers 110 and 111): a merge's files are recorded for Restore code, each announced before
-// the write (Session.recordMerge), and the log's first row names each record (its checkpoints folder, place, change id,
-// key and copy). A crash between the write and the records' rows after it leaves them "unknown"; a launch's undo of that
-// merge takes back the record of each file it put back, as the live undo does (writer.ts, recorded), and no other.
+// the write (Session.recordMergeMany), and the log's first row names each record (its checkpoints folder, place, change
+// id, key and copy). A crash between the write and the records' rows after it leaves them "unknown"; a launch's undo of
+// that merge takes back the record of each file it put back, as the live undo does (writer.ts, recorded), and no other.
 describe("a launch's undo of a cut-off merge and the merge's records for Restore code (answers 110, 111)", () => {
   // The lead's session folder, its store of file copies in "off", and each file announced under prompt 1, as the lead's
   // first change of the file under that prompt, which takes its copy.

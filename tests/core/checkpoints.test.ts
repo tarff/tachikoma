@@ -505,6 +505,24 @@ describe("the store of file copies", () => {
     ]);
   });
 
+  // The fast-merge plan, step 8: the many-files form, through a workspace without the batched jobs (the sandbox off, or
+  // a box without them), is the one-file route for each file in turn, with today's calls.
+  it("records a merge's list file by file with today's calls through a workspace without the batched look and take", async () => {
+    const top = tempDir("tachi-ckpt-");
+    const folder = path.join(top, "sessions", "s1");
+    const { workspace, calls } = fakeWorkspace("/work", { "/work/a.txt": "v0", "/work/b.txt": "w0" });
+    const store = new Checkpoints(workspace, "live");
+    const told: string[] = [];
+    await store.beforeMany(folder, 1, ["/work/a.txt", "/work/b.txt", "/work/c.txt"], (a, k) => (told.push(`${k} ${a.change.path}`), true));
+    expect(told).toEqual(["0 /work/a.txt", "1 /work/b.txt", "2 /work/c.txt"]);
+    expect(calls.map((c) => c.split(" ").slice(0, 2).join(" "))).toEqual(["copyOut /work/a.txt", "copyOut /work/b.txt", "copyOut /work/c.txt"]);
+    expect(store.open(folder, { accepted: all("live", 1), incomplete: [] }).list(1)).toEqual([
+      { path: "/work/a.txt", put: { from: expect.any(String), sha256: sha("v0"), mode: 0 }, last: "unknown" },
+      { path: "/work/b.txt", put: { from: expect.any(String), sha256: sha("w0"), mode: 0 }, last: "unknown" },
+      { path: "/work/c.txt", put: "delete", last: "unknown" },
+    ]);
+  });
+
   it("calls a refusal a branch's only when every marker after the prompt is a branch's", async () => {
     const { folder, ws } = setup();
     const store = new Checkpoints(ws, "A");

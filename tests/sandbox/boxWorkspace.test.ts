@@ -292,6 +292,70 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     expect(existsSync(to)).toBe(false);
   });
 
+  // The fast-merge plan, step 3: a merge's check through the box asks the box's batched look once, given the merge's
+  // stop. The look reads a large file in a folder of the container's own; the check is stopped while that call's own
+  // program is seen running, and that program ends. Nothing a look can be given waits forever: it opens only what its
+  // folder lists as a plain file (helper.ts, entryOf and opened), and a plain file's read never blocks. So the file is
+  // sized to outlast the test's wait: measured on 2026-12-15 on the PC Tachikoma was built on, in a container of the
+  // sandbox's image (Node 24.22.2) with a test box's 4 CPUs and 4 GiB, Node's SHA-256 read a 1 GiB sparse file in 1.24 s,
+  // about 824 MiB/s (the step 3 build report, build-step-3.md). The size is that rate for the suite's waiting limit,
+  // times 10, a margin chosen with no data behind it, for a faster machine and for the kill. The file is sparse, and is
+  // first made at 1 MiB: the test stops unless the box's /tmp holds it with no space taken, before it is made large.
+  it("stops a check whose one batched look is still reading a large file: that call's own program in the box ends", async (ctx) => {
+    const { box } = await realBox(ctx, {});
+    const root = `/tmp/check-${randomUUID()}`;
+    const size = Math.ceil(824 * 2 ** 20 * (RETRY_LIMIT_MS / 1000) * 10);
+    const taken = async () => (await box.exec(`du -k ${root}/big.bin | cut -f1`, "/")).stdout.trim();
+    expect((await box.exec(`mkdir ${root} && truncate -s ${2 ** 20} ${root}/big.bin`, "/")).code).toBe(0);
+    expect(await taken()).toBe("0");
+    expect((await box.exec(`truncate -s ${size} ${root}/big.bin`, "/")).code).toBe(0);
+    expect(await taken()).toBe("0");
+    // A writer's copy made by hand, as merge.test.ts makes one: big.bin as the copy found it (empty), and changed.
+    const folder = tempDir("tachi-boxws-check-");
+    for (const sub of ["base", "work"]) mkdirSync(path.join(folder, sub));
+    writeFileSync(path.join(folder, "base", "big.bin"), "");
+    writeFileSync(path.join(folder, "work", "big.bin"), "changed\n");
+    const empty = createHash("sha256").update("").digest("hex");
+    const manifest: Manifest = { session: "s1", pid: process.pid, root, at: new Date().toISOString(), entries: { "big.bin": { type: "file", sha256: empty, exec: false, size: 0, mtimeMs: 0 } }, leftOut: [] };
+    // The batched look's own group file, named in the call it makes.
+    let group = "";
+    const wrapped: DockerRun = (args, o = {}) => {
+      if (args.at(-1) === LOADER && (JSON.parse(o.input!.toString("utf8")) as { request: { op: string } }).request.op === "lookMany") group = /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5]!)![1]!;
+      return docker(args, o);
+    };
+    const stop = new AbortController();
+    // Should the test fail part way, the check is not left running.
+    onTestFinished(() => stop.abort());
+    const checking = checkMerge({ folder, manifest }, { box: new BoxWorkspace(box.id, wrapped, root) }, { protectedOf: () => undefined, signal: stop.signal });
+    let finished = false;
+    checking.then(
+      () => (finished = true),
+      () => (finished = true),
+    );
+    // That call's program, seen running within the suite's waiting limit: its group file names it, and it is a node.
+    let pid = "";
+    const seen = Date.now() + RETRY_LIMIT_MS;
+    while (!finished && Date.now() <= seen) {
+      if (group) pid = (await box.exec(`cat ${group} 2>/dev/null; true`, "/")).stdout.trim();
+      if (pid) break;
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+    expect(pid).toMatch(/^\d+$/);
+    expect((await box.exec(`tr "\\0" " " < /proc/${pid}/cmdline`, "/")).stdout).toMatch(/^node -e /);
+    expect(finished).toBe(false);
+    stop.abort();
+    await expect(checking).rejects.toThrow(/^Cancelled$/);
+    // Within the suite's waiting limit, before the box is removed, that process and that group file are gone.
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    let left = "";
+    for (;;) {
+      left = (await box.exec(`[ -e /proc/${pid} ] && echo process; [ -e ${group} ] && echo group; true`, "/")).stdout;
+      if (left === "" || Date.now() > limit) break;
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+    expect(left).toBe("");
+  });
+
   // The fast-merge plan, step 4: a batched swap's finish, a conversation in one call, stopped by its caller failing at
   // the second file's point, just before that file's "go": the first file moved, the second and third not, and the
   // finish's own program, by the process number its own group file holds, gone from the box, as the take's above.

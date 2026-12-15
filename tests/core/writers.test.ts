@@ -1322,7 +1322,7 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
     // Step 22: with `lead`, the lead's own session (below), whose record of a merge's files the merge is given, as cli.tsx
     // gives it.
     let session: Session | undefined;
-    const record = o.lead ? { record: () => session?.recordMerge() } : {};
+    const record = o.lead ? { record: () => session?.recordMergeMany() } : {};
     const merge: Kit["merge"] = (copy, answer, w) =>
       mergeCopy(copy, answer, w, { gate, folder: project, data, where: WHERE.project, filesChanged: () => void refreshed++, say: (line) => bus.emit("note", line), ...record });
     const kit: Kit = {
@@ -1928,9 +1928,13 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       writeFileSync(path.join(project, "a.txt"), ORIGINAL);
       const gate = new PermissionGate("project", async () => true, undefined, { root: project });
       const told: [string, unknown][] = [];
-      const record = () => async (abs: string) => {
-        const name = path.basename(abs);
-        return { ...(name === "b.txt" && { refused: "no record of b.txt could be kept" }), ended: (how: unknown) => void told.push([name, how]) };
+      // The fast-merge plan, step 8: the session's many-files form, asked once with every file, its answers ending at the
+      // file refused.
+      const asked: string[][] = [];
+      const record = () => async (abs: string[]) => {
+        const names = abs.map((a) => path.basename(a));
+        asked.push(names);
+        return names.slice(0, names.indexOf("b.txt") + 1).map((name) => ({ ...(name === "b.txt" && { refused: "no record of b.txt could be kept" }), ended: (how: unknown) => void told.push([name, how]) }));
       };
       const worker = new FakeProvider("w", turns(edit("w1", "five", "FIVE"), callTool("w2", "write_file", { path: "b.txt", content: "b\n" }), reply("done")));
       const merge: Kit["merge"] = (copy, answer, w) =>
@@ -1941,6 +1945,7 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       expect(got.text).toBe(`done\n\n${nothingMerged("t1", "writing failed and every change was undone (no record of b.txt could be kept)", true)}`);
       expect([file(project, "a.txt"), existsSync(path.join(project, "b.txt"))]).toEqual([ORIGINAL, false]);
       expect(told).toEqual([["a.txt", "never"]]);
+      expect(asked).toEqual([["a.txt", "b.txt"]]);
     });
 
     it("keeps the writer running or waiting in every W76 state through its merge", async () => {

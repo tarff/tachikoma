@@ -27,7 +27,7 @@ import { InvalidInput, type Tool, type ToolContext } from "../tools/tool.js";
 import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
 import { limitsText, noSubagent, notRun, stoppedPartWay } from "./budgetText.js";
 import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
-import { type Checkpoints, type Kept, LIST, type Recorded } from "./checkpoints.js";
+import { type Announced, type Checkpoints, type Kept, LIST, type Recorded } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
 import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
@@ -2582,9 +2582,23 @@ export class Session {
   // 22): asked as the merge is written, so its files go under the latest typed prompt then (the turn running, or between
   // turns the last one so far), never the one the writer started under, each announced before it is written and told
   // after how it ended, a merge's "after" holding the executable bit, or no file. None where the lead's writes take
-  // no copies.
-  recordMerge(): ((abs: string) => Promise<Recording>) | undefined {
-    return this.#changing();
+  // no copies. The fast-merge plan, step 8: the whole list at once (Checkpoints.beforeMany), each file then as #change
+  // does it, in the list's order; the answers end at a file refused, with nothing recorded for any file after it.
+  recordMergeMany(): ((abs: string[]) => Promise<Recording[]>) | undefined {
+    const store = this.opts.checkpoints;
+    const t = this.#transcript;
+    const n = this.latestPrompt;
+    if (!store || !t || this.opts.subagent || n === undefined) return undefined;
+    return async (abs) => {
+      const folder = path.dirname(pathsOf(t.file).pictures);
+      const told: Recording[] = [];
+      await store.beforeMany(folder, n, abs, (a, k) => {
+        const r = this.#recording(store, t, folder, n, abs[k]!, a);
+        told.push(r);
+        return r.refused === undefined;
+      });
+      return told;
+    };
   }
 
   // The lead's file copies around one write (release 9 plan, step 12): only with a store and a saved session, never a
@@ -2604,7 +2618,11 @@ export class Session {
   // fails then recorded as any is; a write that threw gets no row, leaving the fingerprint not known (assumption 16).
   async #change(store: Checkpoints, t: Transcript, n: number, abs: string): Promise<Recording> {
     const folder = path.dirname(pathsOf(t.file).pictures);
-    const a = await store.before(folder, n, abs);
+    return this.#recording(store, t, folder, n, abs, await store.before(folder, n, abs));
+  }
+
+  // #change's answer once `abs` is announced (`a`), also for each file of a merge's list (recordMergeMany).
+  #recording(store: Checkpoints, t: Transcript, folder: string, n: number, abs: string, a: Announced): Recording {
     const lost = this.#recorded(store, t, folder, n, a.unwritten);
     if (lost !== undefined) {
       if (a.unwritten === undefined) store.never(folder, a.change);

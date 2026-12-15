@@ -150,6 +150,11 @@ export async function checkMerge(
     return { path: c.path, how: c.kind, expected, source: { file, sha256: fp.sha256, exec: bit }, ...marks };
   };
 
+  // A box's batched look, once, before the loop, for every path the loop may look at (the fast-merge plan, step 3). Its
+  // answers are one moment's state, taken before the loop; the write's own look checks each file's fingerprint again
+  // before any file is moved.
+  stopped();
+  await reads.lookAll?.(ordinary.map((c) => c.path), opts.signal);
   for (const c of ordinary) {
     const pair = folds && c.kind === "added" ? deleting.get(key(c.path)) : undefined;
     if (pair !== undefined) {
@@ -257,9 +262,12 @@ async function copyPlain(file: string, to: string): Promise<void> {
 
 // What a check reads of a target: a path's state (`look`), and a file's bytes copied to `to` in the writer's own folder
 // for git (`take`), with the fingerprint of the bytes taken, or a conflict's mark when it is no longer such a file.
+// A box whose workspace has the batched look also has `lookAll`: the paths given looked at in one call, with the stop,
+// each answer kept for `look` to give in place of a look of its own (the fast-merge plan, step 3).
 interface Reads {
   look(rel: string): Promise<Now>;
   take(rel: string, now: { fp: Fingerprint; file?: string }, to: string): Promise<{ fp: Extract<Fingerprint, { kind: "file" }> } | { mark: NonNullable<Conflict["mark"]> }>;
+  lookAll?(rels: string[], signal?: AbortSignal): Promise<void>;
 }
 
 // A host folder, read on the host by apply's own finder, so the check refuses what the host's write refuses: a link on
@@ -286,7 +294,9 @@ function onHost(folder: string, folds: boolean): Reads {
 // A folder a box runs over, read only through that box's workspace: its look, which says what the box's swap refuses
 // (a link, anything but a plain file, a file with more than one name), and its copy out. A path into .git or .tachikoma
 // in any spelling, letter case ignored, is left out before the box is asked, as the host's finder leaves it out there
-// (step 15's review; answers.md, answer 28): the box's look has no such refusal.
+// (step 15's review; answers.md, answer 28): the box's look has no such refusal. A workspace with the batched look is
+// asked once for every path the check may look at but those left out (lookAll), and a path's answer, an error's
+// included, counts only when the check looks at that path (the fast-merge plan, step 3).
 function inBox(ws: Workspace): Reads {
   // The box's path rules, Linux's, where its root is a Linux path; else this system's, as a test's stand-in runs here.
   const p = path.posix.isAbsolute(ws.root) ? path.posix : path.win32;
@@ -296,8 +306,22 @@ function inBox(ws: Workspace): Reads {
     if (seen.kind === "file" && seen.names > 1) return { mark: "otherName" };
     return { fp: fromLook(seen) };
   };
+  const leftOut = (rel: string) => rel.split("/").some((part) => reserved(part, true));
+  const answers = new Map<string, Awaited<ReturnType<Workspace["look"]>> | LookFailed>();
+  const lookAll = async (rels: string[], signal?: AbortSignal) => {
+    const asked = rels.filter((rel) => !leftOut(rel));
+    if (asked.length === 0) return;
+    const got = await ws.lookMany!(asked.map(abs), signal);
+    for (const [i, rel] of asked.entries()) answers.set(rel, got[i]!);
+  };
   return {
-    look: async (rel) => (rel.split("/").some((part) => reserved(part, true)) ? { why: LEFT_OUT.own } : sorted(await ws.look(abs(rel)))),
+    ...(ws.lookMany ? { lookAll } : {}),
+    look: async (rel) => {
+      if (leftOut(rel)) return { why: LEFT_OUT.own };
+      const seen = answers.get(rel) ?? (await ws.look(abs(rel)));
+      if (seen.kind === "error") throw Object.assign(new Error(seen.error), seen.code === undefined ? {} : { code: seen.code });
+      return sorted(seen);
+    },
     take: async (rel, _now, to) => {
       const seen = await ws.copyOut(abs(rel), to);
       const now: Now = seen.kind === "skipped" ? { mark: "notFile" } : sorted(seen);
