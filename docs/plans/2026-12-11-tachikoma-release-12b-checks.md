@@ -899,3 +899,174 @@ Known limits:
 There is no target (Q4). Nothing in the code or in the earlier measurements supports a time that
 counts as fast enough, so the user sees the figures in 4.2 and decides which stages to batch; the
 answers are recorded in 4.3 before step 3 starts.
+
+### 4.2 The result (measured)
+
+In plain words: through the box, one merge of 300 changed files (200 added, 50 changed, 50
+deleted) took 381.8 s, about 6 and a half minutes. The same merge with no box took 21.0 s, so the
+box made it about 18 times slower. The merge made 2,601 calls into the box, about 8.7 for each
+file, and a call took 0.14 s on average (0.128 s to 0.160 s, by kind). The write was the slowest
+stage: 241.1 s, 63% of the merge. Nearly all the time was the calls themselves; the host's own
+work was 16.6 s of the 381.8 s. A merge that failed at its last file took 209.2 s (about 3.5
+minutes) to undo, in 1,398 calls, after a write of 236.1 s.
+
+- Run on 2026-12-15 (00:23:51 to 00:39:12 UTC, 15 minutes 21 seconds in all), once, as 4.1 says,
+  at commit d0a9bd82 (it adds only 4.1; the code is that of b972d867, whose only change is the
+  package lock). Docker engine 29.9.3, Node 24.22.1. The run did not stop early and was not run a
+  second time. The script that ran has the SHA-256 4.1 gives, checked just before and just after.
+- The fixture as 4.1 says: 200 files added in one new folder, 50 changed and 50 deleted in one
+  existing folder, each a few bytes of text.
+- Calls counted over the whole run: 5,900 (run B's proof look not among them), the same as step
+  1's estimate of about 5,900.
+- Containers: run A's started in 0.5 s and run B's in 0.9 s; their removals, confirmed by the label
+  query, took 0.7 s and 0.3 s. None of this is in any stage's time.
+- Peak memory of the host's Node process only (not Docker's client programs, not the box): 134 MB
+  after run A, 143 MB after run B, 157 MB over the whole run.
+
+The merge, stage by stage, through the box (run A) and with no box (run C). "Host" is the stage's
+time less its calls' time and less the counting's own time, which was 0.1 s in run A's write and
+0.0 s in every other stage.
+
+| Stage | Run A, s | Calls | Box, s | Host, s | Run C, s |
+|---|---|---|---|---|---|
+| First check (with the host's listing and the decision) | 40.7 | 300 | 40.2 | 0.5 | 0.5 |
+| Waiting for the lock | 0.0 | 0 | 0.0 | 0.0 | 0.0 |
+| Check under the lock | 41.0 | 300 | 40.6 | 0.4 | 0.4 |
+| Writing, before the first record | 0.0 | 0 | 0.0 | 0.0 | 0.0 |
+| Records for Restore code | 56.2 | 400 | 54.4 | 1.8 | 2.9 |
+| Write | 241.1 | 1,601 | 229.8 | 11.2 | 13.8 |
+| After the write | 2.8 | 0 | 0.0 | 2.8 | 3.3 |
+| In all | 381.8 | 2,601 | 365.1 | 16.6 | 21.0 |
+
+Run C made no calls into the box, so all its time is host time.
+
+Run A, each stage's calls by kind (count, total seconds, mean seconds a call), its one-file calls
+per file by kind of change, and its largest request and reply:
+
+- First check: a look at a path not there 200 (26.0 s, 0.130 s); a look at a file 100 (14.3 s,
+  0.143 s). Per file: added 1.00, changed 1.00, deleted 1.00. Calls for many files 0; calls naming
+  no file of the fixture 0. Largest request 66,859 bytes, largest reply 212 bytes.
+- Check under the lock: a look at a path not there 200 (26.2 s, 0.131 s); a look at a file 100
+  (14.5 s, 0.145 s). Per file: added 1.00, changed 1.00, deleted 1.00. Many files 0; no fixture
+  file 0. Largest request 66,859 bytes, reply 212 bytes.
+- Records: a copy out of a path not there 200 (25.9 s, 0.129 s); a copy out that opened a file 100
+  (14.5 s, 0.145 s); the raw program reading a file out 100 (14.0 s, 0.140 s). Per file: added
+  1.00, changed 2.00, deleted 2.00. Many files 0; no fixture file 0. Largest request 66,862 bytes,
+  reply 164 bytes.
+- Write: a copy out that opened a file 100 (13.9 s, 0.139 s); a look at a path not there 201
+  (27.2 s, 0.135 s); a look at a file 100 (14.7 s, 0.147 s); the raw program writing a file in 250
+  (34.7 s, 0.139 s); the raw program reading a file out 100 (14.6 s, 0.146 s); swapCheck 250
+  (36.3 s, 0.145 s); swapEnd 300 (47.5 s, 0.158 s); swapStart 300 (40.8 s, 0.136 s). Per file:
+  added 1,001 calls / 200 files = 5.00, changed 350 / 50 = 7.00, deleted 250 / 50 = 5.00. Many
+  files 0; no fixture file 0. Largest request 67,271 bytes, reply 228 bytes.
+- **The "added" figure in the write is one call in 200 too high.** The script counts the one look
+  at the new folder as an "added" call (`merge-time.mjs` line 77), so the 1,001 calls are 1,000
+  for the added files and one for their folder; 5.00 is 5.005 rounded.
+- Waiting for the lock, writing before the first record, and after the write: no calls (every
+  count 0, largest request and reply 0 bytes).
+
+The failed merge and its undo (run B, on its own box, `checkMerge` and `writeMerge` called
+directly, so one check, no lock and no records). The control and the proof look are the script's,
+not the merge's, and are left out of "In all". The counting's own time was 0.1 s in the write and
+in the undo, 0.0 s elsewhere.
+
+| Stage | Seconds | Calls | Box, s | Host, s |
+|---|---|---|---|---|
+| Control: one batched look at the 300 paths (not part of the merge) | 2.3 | 1 | 2.3 | 0.0 |
+| Check | 40.2 | 300 | 39.9 | 0.3 |
+| Write, up to the planned failure | 236.1 | 1,600 | 228.7 | 7.4 |
+| Proof look at every planned file (not part of the merge) | 5.3 | 1 | 5.3 | 0.0 |
+| Undo | 209.2 | 1,398 | 204.3 | 4.8 |
+| In all (control and proof look left out) | 485.6 | 3,298 | 472.9 | 12.5 |
+
+- The planned failure: at "read" of the last planned file, a changed file. `writeMerge` gave
+  "undone: run B's planned failure, at the last planned file".
+- Control: one batched look, 2.3 s (2.341 s). One call for many files. Largest request 73,643
+  bytes, reply 34,398 bytes.
+- Check: a look at a path not there 200 (25.6 s, 0.128 s); a look at a file 100 (14.3 s,
+  0.143 s). Per file: added 1.00, changed 1.00, deleted 1.00. Many files 0; no fixture file 0.
+  Largest request 66,859 bytes, reply 211 bytes.
+- Write, up to the planned failure: a copy out that opened a file 100 (13.8 s, 0.138 s); a look at
+  a path not there 201 (27.7 s, 0.138 s); a look at a file 100 (14.3 s, 0.143 s); the raw program
+  writing a file in 250 (34.2 s, 0.137 s); the raw program reading a file out 100 (14.0 s,
+  0.140 s); swapCheck 250 (36.1 s, 0.144 s); swapEnd 299 (47.8 s, 0.160 s); swapStart 300 (40.8 s,
+  0.136 s). Per file: added 1,001 / 200 = 5.00 (one call in 200 too high, as in run A), changed
+  349 / 50 = 6.98, deleted 250 / 50 = 5.00. Many files 0; no fixture file 0. Largest request
+  67,268 bytes, reply 230 bytes. The last file stopped before its swapEnd, hence 299 and 6.98.
+- Proof look: one batched look, 5.3 s (5.304 s). One call for many files. Largest request 73,643
+  bytes, reply 59,769 bytes.
+- Undo: a look at a path not there 100 (14.0 s, 0.140 s); a look at a file 499 (73.3 s, 0.147 s);
+  the raw program writing a file in 99 (13.7 s, 0.138 s); swapCheck 99 (14.4 s, 0.146 s);
+  swapDrop 1 (0.1 s, 0.127 s); swapEnd 299 (47.1 s, 0.158 s); swapStart 299 (41.4 s, 0.139 s);
+  unstage 2 (0.3 s, 0.132 s). Per file: added 800 / 200 = 4.00, changed 297 / 50 = 5.94, deleted
+  300 / 50 = 6.00. Many files 0; calls naming no file of the fixture 1. Largest request 67,268
+  bytes, reply 214 bytes.
+- **The one swapDrop in the undo is the failing swap's own clean-up.** The last file's temporary
+  file is normally already gone when the undo starts, because the swap's clean-up sends swapDrop
+  as the failure passes through it (`src/sandbox/boxWorkspace.ts` lines 220 and 221). That drop's
+  failure is swallowed, so if it fails, the undo removes the file by name. The script does not
+  print whether this run's drop succeeded; afterwards the box's folder held exactly the base tree,
+  so no temporary file was left either way.
+- The undo took 0.70 s a file over the 300 files, and 0.146 s a call.
+
+What batching might remove: an ESTIMATE, not measured.
+
+The cheapest kind of call measured, as 4.1 names it, is a look at a path that is not there. Over
+all its 1,102 calls in runs A and B it took 146.7 s, a mean of 0.133 s a call (worked out from the
+printed totals, which are rounded to 0.1 s). The lowest mean printed for any kind in one stage is
+0.127 s (swapDrop, a single call), and 0.128 s for the looks in run B's check. A stage's calls
+times 0.133 s is an estimate of what starting its calls costs:
+
+| Stage | Seconds | Calls | Calls x 0.133 s (ESTIMATE) | Share of the stage |
+|---|---|---|---|---|
+| A: first check | 40.7 | 300 | 39.9 | 98% |
+| A: check under the lock | 41.0 | 300 | 39.9 | 97% |
+| A: records | 56.2 | 400 | 53.2 | 95% |
+| A: write | 241.1 | 1,601 | 212.9 | 88% |
+| A: in all | 381.8 | 2,601 | 345.9 | 91% |
+| B: check | 40.2 | 300 | 39.9 | 99% |
+| B: write, up to the failure | 236.1 | 1,600 | 212.8 | 90% |
+| B: undo | 209.2 | 1,398 | 185.9 | 89% |
+| B: in all | 485.6 | 3,298 | 438.6 | 90% |
+
+- This estimate is neither the least nor the most a stage can save: the cheapest call still does
+  some file work, and a batched call does file work of its own.
+- For looks there is a direct figure as well: on run B's box, the control's one batched look at
+  the 300 paths took 2.3 s, where run B's check made 300 one-file looks at the same paths in the
+  same state and took 40.2 s. The proof look, also one batched look at the 300 paths but after the
+  write, when more of them were files to read, took 5.3 s.
+- For backups, bytes and records, nothing but step 10's run measures the batched stage.
+- The bytes of new files (decision 2): run A's write sent each added or changed file's bytes in one
+  call of its own, 250 calls, 34.7 s, a mean of 0.139 s a call. The backups read 100 files out the
+  same way, 14.6 s, a mean of 0.146 s.
+- Host time (decision 3): 16.6 s of run A's 381.8 s (4%), of which 11.2 s in the write, 2.8 s
+  after it and 1.8 s in the records; 12.5 s of run B's 485.6 s.
+- Against earlier figures: this run's calls took 0.140 s each on average in run A and 0.143 s in
+  run B, close to step 10's 0.15 s, against the 0.44 s a call the user saw before. This run does
+  not show why that one was slower.
+
+The checks from 4.1:
+
+1. The script ended with exit code 0, and its last line was "ALL CHECKS IN THE SCRIPT PASSED".
+2. Its output says: "after run A, the box's folder holds exactly the merged tree (read through
+   the box): true"; "run B's prefix check, before the throw: every planned file but the last held
+   its merged state and the last did not: true"; "after run B, the box's folder holds exactly the
+   base tree (read through the box): true"; "run B's log ends undone: true"; "after run C, the host
+   folder equals run A's result: true"; and "after run C, the host folder holds exactly the merged
+   tree: true".
+3. Runs A and C asked no question, kept every record, and ended done: each printed "mergeCopy gave
+   keep=false; stages it called: toMerge, checking, writing, (none)", and the script reported no
+   failure for questions, records or endings.
+4. The query for containers with the run's label succeeded and listed none, in the script's output
+   ("containers with this run's label left: none") and by hand afterwards (exit 0, no ids).
+   `docker ps -a --filter label=tachikoma.test` listed no containers.
+5. The run's own folder does not exist: the script reported it and its `base`, `run-a`, `run-b`
+   and `run-c` folders gone, and the scratch folder it was made in was empty afterwards and was
+   removed by name.
+6. `git status --short` showed only this file and the user's own untracked files.
+7. 4.1 was committed (d0a9bd82) before the run and is unchanged: this part only adds lines after
+   it. This part holds every figure the script printed. This file is CRLF and ASCII with no line
+   over 100 characters.
+
+Known limits: those in 4.1, and one more. The script prints seconds rounded to 0.1 s, so the means
+worked out here from its totals (0.133 s, 0.140 s, 0.143 s, 0.146 s) are close but not exact.
