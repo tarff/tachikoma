@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
 import type { Looked, Seen, Skipped } from "../exec/local.js";
-import type { Flight, Left, LookFailed, Made, Match, Staged, Taken, TreeEntry, Unknown, Workspace } from "../exec/workspace.js";
+import type { Flight, Known, Left, LookFailed, Made, Match, Staged, Taken, TreeEntry, Unknown, Workspace } from "../exec/workspace.js";
 import { BINARY_TEST_BYTES, LINE_CUT } from "../tools/search.js";
 import { docker, type DockerRun } from "./docker.js";
 import { BoxState, inGroup, NO_DOCKER, rawInGroup } from "./executor.js";
@@ -165,6 +165,9 @@ export class BoxWorkspace implements Workspace {
   // and the finish. `flight` is told what the swap may leave once the start has answered, the new file's identity once
   // the raw program has, and that it ended only once the helper's finish or clean-up has answered, so Docker stopping
   // part way leaves a record of what is left (release 9 plan, step 13; step 10's proposal (a), the user's choice).
+  // `known` is told what is known of the new file at each change after `named` (Known; the fast-merge plan, step 2b),
+  // and the swap's own clean-up names that file by the same: through unstage's rules, by its identity once the raw
+  // program's answer gave it, a skip's among them, or by its name when that answer was lost; else it names no file.
   async swapIn(
     abs: string,
     bytes: { from: string; sha256: string; mode: number; exec?: boolean } | undefined,
@@ -175,6 +178,7 @@ export class BoxWorkspace implements Workspace {
       flight?: Flight;
       named?: (staged: string | undefined, made: Made[]) => void | Promise<void>;
       read?: (staged: Staged | undefined) => void | Promise<void>;
+      known?: (what: Known) => void;
     } = {},
   ): Promise<{ kind: "done" } | Skipped | Unknown> {
     const { signal } = opts;
@@ -184,18 +188,23 @@ export class BoxWorkspace implements Workspace {
     const flight = start.staged !== undefined || start.made.length ? opts.flight : undefined;
     flight?.started(start.staged, start.made);
     let staged: { path: string; file: string; sha256: string; mode: number } | undefined;
-    // Whether the new file, if there, is the raw program's: not when it found the name already taken.
-    let ours = true;
+    let known = { kind: "unsent" } as Known;
+    const know = (what: Known) => {
+      known = what;
+      opts.known?.(what);
+    };
     try {
       await opts.named?.(start.staged, start.made);
       if (signal?.aborted) throw new Error("Cancelled");
       let wrote: { path: string; file: string; sha256: string } | undefined;
       if (start.staged) {
+        know({ kind: "lost" });
         const got = await this.#raw(["in", start.staged, String(start.mode)], { from: bytes!.from, signal });
         if ("error" in got.answer) {
-          ours = got.answer.code !== "EEXIST";
+          if (got.answer.code === "EEXIST") know({ kind: "taken" });
           throw failure(got.answer);
         }
+        know({ kind: "file", file: got.answer.file });
         flight?.wrote(got.answer.file);
         wrote = { path: start.staged, file: got.answer.file, sha256: bytes!.sha256 };
       }
@@ -215,10 +224,10 @@ export class BoxWorkspace implements Workspace {
       if (signal?.aborted) throw new Error("Cancelled");
     } catch (err) {
       // A box that has stopped can remove neither; its failure must not hide the one that got here, and keeps the
-      // swap's record open. Once the finish's first request has given back the new file's identity, only that file is
-      // removed (step 13's review).
-      const drop = { op: "swapDrop", staged: ours ? start.staged : undefined, ...(staged && { file: staged.file }), made: start.made } as const;
-      await this.#call(drop).then(() => flight?.ended(), () => undefined);
+      // swap's record open. Once the raw program's answer has given the new file's identity, only that file is removed
+      // (step 13's review; the fast-merge plan, step 2b).
+      const file = known.kind === "file" ? { staged: start.staged, file: known.file } : known.kind === "lost" ? { staged: start.staged } : {};
+      await this.unstage({ ...file, made: start.made }).then(() => flight?.ended(), () => undefined);
       throw err;
     }
     const end = { op: "swapEnd", path: start.abs, expect, folder: start.folder, staged, made: start.made } as const;

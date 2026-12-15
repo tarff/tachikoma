@@ -6,7 +6,7 @@ import { describe, expect, it, type TestContext, vi } from "vitest";
 import { LEFT_OUT } from "../../src/core/writerText.js";
 import { onPath } from "../../src/exec/env.js";
 import { type GitRun, gitRun, type StagedStep } from "../../src/sandbox/apply.js";
-import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
+import { BoxWorkspace, LOADER, RAW } from "../../src/sandbox/boxWorkspace.js";
 import { NEVER_APPLIED } from "../../src/sandbox/changes.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { backupsPlace, checkMerge, type MergePlan, type Target, writeHostFile, writeMerge, type Written } from "../../src/sandbox/merge.js";
@@ -895,6 +895,190 @@ describe("writing a merge", () => {
       }
     });
   }
+
+  // The fast-merge plan, step 2b (its section 3.2's table): a temporary name is removed, by the swap's own clean-up and
+  // by the undo, only by what this process knows of it: never when no byte was sent or the name was found taken; by
+  // the new file's identity once the raw program's answer gave it, a skip's among them; by its exact name otherwise.
+  describe("removing a box merge's temporary files, by what is known of each", () => {
+    const NOT_RUNNING = "Error response from daemon: container box1 is not running";
+    // What the stand-in does with a call: "fail", answer an error and never run it; else run it, then `after`, then
+    // change its output with `out`, or lose its answer when `lose` says so.
+    type Meddle = void | "fail" | { after?: () => void; lose?: true; out?: (out: string) => string };
+    // The box stand-in, told each call into the box before it runs: a helper request, or a raw run's arguments.
+    const meddled =
+      (at: (call: { request?: Record<string, unknown>; raw?: string[] }) => Meddle): DockerRun =>
+      async (args, o = {}) => {
+        if (args[0] !== "exec" || args[1] !== "-i") return boxRun(args, o);
+        const rest = args.slice(args.indexOf("_") + 1);
+        const call = rest[0] === RAW ? { raw: rest.slice(1) } : rest[0] === LOADER ? { request: (JSON.parse(o.input!.toString("utf8")) as { request: Record<string, unknown> }).request } : {};
+        const what = at(call);
+        if (what === "fail") return { code: 1, out: "", err: NOT_RUNNING };
+        const got = await boxRun(args, o);
+        if (got === "missing") return got;
+        what?.after?.();
+        if (what?.lose) return { ...got, code: 1, out: "", err: NOT_RUNNING };
+        return what?.out ? { ...got, out: what.out(got.out) } : got;
+      };
+    // z.txt's temporary file, by its name; the merge's log rows so far; and what a target holds but `extra`.
+    const isZ = (file: unknown) => typeof file === "string" && path.basename(file).startsWith("z.txt.");
+    const logRows = (w: CopyWorld) => rows(path.join(w.folder, "merge-1.jsonl"));
+    const without = (folder: string, extra: string) => Object.fromEntries(Object.entries(state(folder)).filter(([p]) => p !== path.relative(folder, extra)));
+    const twoChanged = () => {
+      const w = copyWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+      w.writer("a.txt", "a, changed\n");
+      w.writer("z.txt", "z, changed\n");
+      return w;
+    };
+    const SOMEONE = "someone else's\n";
+
+    it("leaves a file put at a temporary name the swap found taken, and undoes the rest", async () => {
+      const w = twoChanged();
+      const was = state(w.target);
+      let foreign = "";
+      const run = meddled(({ raw }) => {
+        if (raw?.[0] !== "in" || !isZ(raw[1]) || foreign) return;
+        foreign = raw[1]!;
+        writeFileSync(foreign, SOMEONE);
+      });
+      const { got } = await write(w, "box", { run });
+      expect(got).toMatchObject({ kind: "undone", changed: [] });
+      expect(rows(logOf(got))).toContain("undo z.txt");
+      expect(rows(logOf(got)).at(-1)).toBe("undone");
+      expect(readFileSync(foreign, "utf8")).toBe(SOMEONE);
+      expect(without(w.target, foreign)).toEqual(was);
+    });
+
+    it("removes a temporary file whose identity is known only while it is that file", async () => {
+      const w = twoChanged();
+      let foreign = "";
+      // Put when the undo's removal arrives (its undo row is written first), before it runs.
+      const run = meddled(({ request }) => {
+        if (request?.op !== "unstage" || !isZ(request.staged) || !logRows(w).includes("undo z.txt") || foreign) return;
+        foreign = request.staged as string;
+        writeFileSync(foreign, SOMEONE);
+      });
+      const { got } = await write(w, "box", { run, step: failAt("z.txt", "read") });
+      expect(got).toMatchObject({ kind: "undone", changed: [] });
+      expect([readFileSync(foreign, "utf8"), readFileSync(w.at("a.txt"), "utf8"), readFileSync(w.at("z.txt"), "utf8")]).toEqual([SOMEONE, "a\n", "z\n"]);
+    });
+
+    it("leaves a file put at a temporary name after the swap skipped at its read-back", async () => {
+      const w = twoChanged();
+      let foreign = "";
+      const run = meddled(({ request }) => {
+        if (request?.op === "swapCheck" && isZ((request.staged as { path: string }).path)) {
+          // The new bytes altered in place, so the read-back skips and removes the new file.
+          writeFileSync((request.staged as { path: string }).path, "Z, CHANGED\n", { flag: "r+" });
+          return;
+        }
+        if (request?.op !== "unstage" || !isZ(request.staged) || !logRows(w).includes("undo z.txt") || foreign) return;
+        foreign = request.staged as string;
+        writeFileSync(foreign, SOMEONE);
+      });
+      const { got } = await write(w, "box", { run });
+      expect(got).toMatchObject({ kind: "undone", error: "the box's swap skipped it (staged)", changed: [] });
+      expect([readFileSync(foreign, "utf8"), readFileSync(w.at("a.txt"), "utf8"), readFileSync(w.at("z.txt"), "utf8")]).toEqual([SOMEONE, "a\n", "z\n"]);
+    });
+
+    it("removes, by its identity, the swap's own file a skip's removal left", async () => {
+      const w = twoChanged();
+      const keep = path.join(w.dir, "second-name");
+      // The new bytes altered in place, so the read-back skips; a second name keeps the file through the helper's
+      // removal, and is put back at the new file's name, as a removal that failed would leave it.
+      const run = meddled(({ request }) => {
+        const staged = (request?.staged as { path?: string } | undefined)?.path;
+        if (request?.op !== "swapCheck" || !isZ(staged)) return;
+        writeFileSync(staged!, "Z, CHANGED\n", { flag: "r+" });
+        linkSync(staged!, keep);
+        return { after: () => renameSync(keep, staged!) };
+      });
+      const { got } = await write(w, "box", { run });
+      expect(got).toMatchObject({ kind: "undone", error: "the box's swap skipped it (staged)", changed: [] });
+      expect(Object.keys(state(w.target)).filter((p) => p.endsWith(".tmp"))).toEqual([]);
+      expect((await readLog(logOf(got))).ended).toBe("undone");
+    });
+
+    it("leaves a file put at a temporary name before any byte was sent, through the swap's clean-up and the undo", async () => {
+      const w = twoChanged();
+      let foreign = "";
+      // At z.txt's "named" point its staged row is in the log, with the temporary name.
+      const put = () => {
+        const line = readFileSync(path.join(w.folder, "merge-1.jsonl"), "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as { row: string; path?: string; staged?: string })
+          .find((r) => r.row === "staged" && r.path === "z.txt");
+        foreign = w.at(line!.staged!);
+        writeFileSync(foreign, SOMEONE);
+      };
+      const { got } = await write(w, "box", { step: failAt("z.txt", "named", put) });
+      expect(got).toMatchObject({ kind: "undone", error: "the disk is full", changed: [] });
+      expect(rows(logOf(got))).toContain("undo z.txt");
+      expect([readFileSync(foreign, "utf8"), readFileSync(w.at("a.txt"), "utf8"), readFileSync(w.at("z.txt"), "utf8")]).toEqual([SOMEONE, "a\n", "z\n"]);
+    });
+
+    it("removes a temporary file by its name when the write's answer was lost and the swap's clean-up failed", async () => {
+      const w = twoChanged();
+      let lost = false;
+      let failed = false;
+      const run = meddled(({ request, raw }) => {
+        if (raw?.[0] === "in" && isZ(raw[1]) && !lost) {
+          lost = true;
+          return { lose: true };
+        }
+        if (request && lost && !failed) {
+          failed = true;
+          return "fail";
+        }
+      });
+      const { got } = await write(w, "box", { run });
+      expect([lost, failed]).toEqual([true, true]);
+      expect(got).toMatchObject({ kind: "undone", changed: [] });
+      expect(Object.keys(state(w.target)).filter((p) => p.endsWith(".tmp"))).toEqual([]);
+      expect((await readLog(logOf(got))).ended).toBe("undone");
+    });
+
+    // A put-back whose last request ran with its answer lost is settled by what it put back: the backup's bytes and
+    // its executable bit. On this PC the stand-in's files have no bit, so the other bit is given by the look's answer
+    // for a.txt once that answer was lost.
+    for (const bit of ["as put back", "the other one"] as const) {
+      it(`settles an undo's put-back whose answer was lost by its bytes and executable bit, the bit ${bit}`, async () => {
+        const w = twoChanged();
+        let undoing = false;
+        let lost = false;
+        const run = meddled(({ request }) => {
+          if (!undoing) return;
+          if (request?.op === "swapEnd" && !lost) {
+            lost = true;
+            return { lose: true };
+          }
+          if (lost && bit === "the other one" && request?.op === "look" && request.path === w.at("a.txt")) {
+            return {
+              out: (out) => {
+                const answer = JSON.parse(out) as { ok: { mode: number } };
+                answer.ok.mode |= 0o100;
+                return JSON.stringify(answer);
+              },
+            };
+          }
+        });
+        const { got } = await write(w, "box", { run, step: failAt("z.txt", "announced", () => (undoing = true)) });
+        expect(lost).toBe(true);
+        if (bit === "as put back") {
+          expect(got).toMatchObject({ kind: "undone", changed: [] });
+          expect([readFileSync(w.at("a.txt"), "utf8"), (await readLog(logOf(got))).ended]).toEqual(["a\n", "undone"]);
+        } else {
+          expect(got).toMatchObject({
+            kind: "notUndone",
+            error: "the disk is full",
+            undoError: `The file tool stopped in the box before it answered: ${NOT_RUNNING}.`,
+            notPut: [{ path: "a.txt", backup: backupOf(w, "a.txt") }],
+          });
+          expect((await readLog(logOf(got))).ended).toBeUndefined();
+        }
+      });
+    }
+  });
 
   it("writes, and undoes, a merge through the box stand-in with no host read or write under the target", async () => {
     for (const fails of [false, true]) {

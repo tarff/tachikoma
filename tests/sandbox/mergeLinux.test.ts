@@ -292,6 +292,50 @@ describe("undoing a merge, with the executable bit", () => {
     expect([runs(path.join(w.target, "run.sh")), readFileSync(path.join(w.target, "run.sh"), "utf8")]).toEqual([true, "echo hi\n"]);
     expect(readdirSync(w.target).sort()).toEqual([".tachikoma", "run.sh", "z.txt"]);
   });
+
+  // The fast-merge plan, step 2b: through the box stand-in, an undo's put-back whose last request ran with its answer
+  // lost is settled by the backup's bytes and its executable bit, here a real file's bit changed after the rename.
+  for (const changed of [false, true]) {
+    it.skipIf(!linux)(`settles a put-back through a box whose answer was lost by its bytes and bit, ${changed ? "stopping at a file whose bit changed after the rename" : "going on when both are as put back"} ${ONLY}`, async () => {
+      const w = copyOf({ "a.txt": "a\n", "z.txt": "z\n" });
+      writeFileSync(path.join(w.work, "a.txt"), "a, changed\n");
+      writeFileSync(path.join(w.work, "z.txt"), "z, changed\n");
+      const notRunning = "Error response from daemon: container box1 is not running";
+      let undoing = false;
+      let lost = false;
+      const run: DockerRun = async (args, o = {}) => {
+        if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
+        if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
+        const got = await launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], o);
+        let op: string | undefined;
+        try {
+          op = o.input ? (JSON.parse(o.input.toString("utf8")) as { request: { op: string } }).request.op : undefined;
+        } catch {}
+        if (!undoing || lost || op !== "swapEnd") return got;
+        lost = true;
+        if (changed) chmodSync(path.join(w.target, "a.txt"), 0o755);
+        return { code: 1, out: "", err: notRunning };
+      };
+      const box = new BoxWorkspace("box1", run, w.target);
+      const plan = await checkMerge(w.copy, { box }, unprotected);
+      const step = (at: StagedStep, rel: string) => {
+        if (at !== "announced" || rel !== "z.txt") return;
+        undoing = true;
+        throw new Error("the disk is full");
+      };
+      const backups = backupsPlace({ kind: "session", data: tempDir("tachi-merge-linux-data-") }, "s1", "t2");
+      const got = await writeMerge(w.copy, { box }, w.target, plan, { backups, step });
+      expect(lost).toBe(true);
+      const log = "log" in got ? got.log : "";
+      if (changed) {
+        expect(got).toMatchObject({ kind: "notUndone", error: "the disk is full", undoError: `The file tool stopped in the box before it answered: ${notRunning}.`, notPut: [{ path: "a.txt" }] });
+        expect((await readLog(log)).ended).toBeUndefined();
+      } else {
+        expect(got).toMatchObject({ kind: "undone", changed: [] });
+        expect([readFileSync(path.join(w.target, "a.txt"), "utf8"), runs(path.join(w.target, "a.txt")), (await readLog(log)).ended]).toEqual(["a\n", false, "undone"]);
+      }
+    });
+  }
 });
 
 // Release 12b plan, step 17: a merge cut short at a test hook just after a file's move, as a crash would cut it (the

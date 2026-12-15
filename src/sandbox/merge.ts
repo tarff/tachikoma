@@ -7,7 +7,7 @@ import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rmdir, unlink }
 import path from "node:path";
 import { errorText } from "../core/types.js";
 import { type Conflict, LEFT_OUT, MARKER_LABELS } from "../core/writerText.js";
-import type { Made, Staged, Workspace } from "../exec/workspace.js";
+import type { Known, Made, Staged, Workspace } from "../exec/workspace.js";
 import { fold } from "../safety/protected.js";
 import { type ApplyOptions, gitRun, hardLinked, MERGE_FILES, type Outcome, placeOf, type StagedStep, stagedWrite, threeWay } from "./apply.js";
 import { type Change, changes, NEVER_APPLIED } from "./changes.js";
@@ -631,9 +631,11 @@ function inBoxSide(ws: Workspace): Sides {
   const p = path.posix.isAbsolute(ws.root) ? path.posix : path.win32;
   const abs = (rel: string) => p.join(ws.root, ...rel.split("/"));
   const relOf = (at: string) => p.relative(ws.root, at).split(p.sep).join("/");
-  // What only this process knows, for its own undo: the folders each file's swap made, and a backed-up file's bits.
+  // What only this process knows, for its own undo: the folders each file's swap made, a backed-up file's bits, and
+  // what is known of each logged temporary name (Known, by the name as its row has it; the fast-merge plan, step 2b).
   const made = new Map<string, Made[]>();
   const modes = new Map<string, number>();
+  const owns = new Map<string, Known>();
   const ownBits = async (file: string) => (await lstat(file)).mode & 0o777;
   const expectOf = (seen: Awaited<ReturnType<Workspace["look"]>>) =>
     seen.kind === "file"
@@ -676,6 +678,7 @@ function inBoxSide(ws: Workspace): Sides {
           swapMade = folders;
           made.set(f.path, folders);
           if (name === undefined) return;
+          owns.set(relOf(name), { kind: "unsent" });
           await addRow(log, { row: "staged", path: f.path, staged: relOf(name) });
           await step("named", f.path);
         },
@@ -685,6 +688,7 @@ function inBoxSide(ws: Workspace): Sides {
           await addRow(log, { row: "after", path: f.path, after });
           await step("read", f.path);
         },
+        known: (what) => void owns.set(relOf(staged!), what),
       });
       if (done.kind === "skipped") throw skipped(done.why);
       if (done.kind === "unknown") {
@@ -709,13 +713,18 @@ function inBoxSide(ws: Workspace): Sides {
         },
       });
       if (done.kind === "skipped") throw skipped(done.why);
+      // Settled by the whole fingerprint put back, the executable bit with the bytes (the fast-merge plan, step 2b).
       if (done.kind === "unknown") {
         const now = fromLook(await ws.look(at));
-        if (!(from ? now.kind === "file" && now.sha256 === from.sha256 : now.kind === "none")) throw new Error(done.error);
+        if (!sameFingerprint(now, from ? { kind: "file", sha256: from.sha256, exec: from.exec } : NONE)) throw new Error(done.error);
       }
     },
+    // By what this process knows of the name: left when nothing of the swap's can be there; the swap's own file only
+    // while it is that very file; else by its exact name, a name from an earlier process's undo among them.
     drop: async (staged) => {
-      await ws.unstage({ staged: abs(staged), made: [] });
+      const known = owns.get(staged);
+      if (known?.kind === "unsent" || known?.kind === "taken") return;
+      await ws.unstage({ staged: abs(staged), ...(known?.kind === "file" && { file: known.file }), made: [] });
     },
     unmake: async (files) => {
       for (const f of files) {

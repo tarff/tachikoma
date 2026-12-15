@@ -37,6 +37,8 @@ export interface Workspace {
   // system that has the bit (left out: not checked, as before). `named` and `read` are the box's alone, as `signal` is:
   // the points a merge writes its log's rows at, once the new file is named and the folders made (no byte sent yet),
   // and once the new file's fingerprint is read back (nothing moved yet). A delete is given both, with no new file.
+  // `known`, the box's alone too, is told each change in what is known of the new file after `named`, where it is
+  // "unsent" (the fast-merge plan, step 2b).
   swapIn(
     abs: string,
     bytes: { from: string; sha256: string; mode: number; exec?: boolean } | undefined,
@@ -46,6 +48,7 @@ export interface Workspace {
       signal?: AbortSignal;
       named?: (staged: string | undefined, made: Made[]) => void | Promise<void>;
       read?: (staged: Staged | undefined) => void | Promise<void>;
+      known?: (what: Known) => void;
     },
   ): Promise<{ kind: "done" } | Skipped | Unknown>;
   // `signal`: the box's takes it, as copyOut's (release 9 plan, step 15's re-check).
@@ -86,6 +89,11 @@ export type Made = { folder: string; id: string };
 // A swap's new file as read back once its bits are set and before it is moved in (release 12b plan, step 13): its
 // identity, the SHA-256 of its bytes and its permission bits.
 export type Staged = { file: string; sha256: string; mode: number };
+// What a box's swap knows of its new file, for whoever may remove it later (the fast-merge plan, step 2b, its section
+// 3.2's table): no byte sent, or the name found taken, so nothing of the swap's is there; the raw program's file, by the
+// identity its answer gave, still that after a skip, as a skip's removal is not proof the file is gone; or sent with no
+// usable answer, so a plain file at the name may be the swap's.
+export type Known = { kind: "unsent" } | { kind: "taken" } | { kind: "file"; file: string } | { kind: "lost" };
 // A swap in flight, told what it may leave if it is cut off before its own clean-up runs (Docker stopping, or the
 // process killed): `started` once it is about to leave something, the new file it names (none for a delete) and the
 // folders it made; `wrote` once the new file is written, with its identity; `ended` once nothing it made is left but

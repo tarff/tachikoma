@@ -1169,6 +1169,156 @@ describe("the box's swap in two halves", () => {
   });
 });
 
+// The fast-merge plan, step 2b (its section 3.2's table): the swap's own clean-up names its new file only by the
+// identity the raw program's answer gave, or by its exact name, under unstage's rules, when that answer was lost; with
+// no byte sent, or the name found taken, it names no file and removes only the folders it made.
+describe("the box's swap's own clean-up, by what it knows of its new file", () => {
+  // What the stand-in does with a call: "fail", answer an error and never run it; else run it, then `after`, then lose
+  // its answer when `lose` says so.
+  type Meddle = void | "fail" | { after?: () => Promise<void>; lose?: true };
+  // The stand-in, told each call into the box before it runs: a helper request, or a raw run's arguments.
+  function meddled(at: (call: { request?: Record<string, unknown>; raw?: string[] }) => Meddle | Promise<Meddle>) {
+    const inner = standIn();
+    const run: DockerRun = async (args, o = {}) => {
+      if (args[0] !== "exec" || args[1] !== "-i") return inner.run(args, o);
+      const rest = args.slice(args.indexOf("_") + 1);
+      const call = rest[0] === RAW ? { raw: rest.slice(1) } : rest[0] === LOADER ? { request: (JSON.parse(o.input!.toString("utf8")) as { request: Record<string, unknown> }).request } : {};
+      const what = await at(call);
+      if (what === "fail") return { code: 1, out: "", err: NOT_RUNNING };
+      const got = await inner.run(args, o);
+      if (got === "missing") return got;
+      await what?.after?.();
+      return what?.lose ? { ...got, code: 1, out: "", err: NOT_RUNNING } : got;
+    };
+    return run;
+  }
+  const expectOf = async (box: BoxWorkspace, file: string) => {
+    const seen = await box.look(file);
+    if (seen.kind !== "file") throw new Error(`expected a file, got ${seen.kind}`);
+    return { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } };
+  };
+
+  it("leaves a file put at the new file's name, and the folder it made that holds it, when the caller fails before any byte is sent", async () => {
+    const { root, store, at } = await project({ "keep.txt": "kept" });
+    const box = new BoxWorkspace("box1", standIn().run, root);
+    let staged = "";
+    const named = async (name: string | undefined) => {
+      staged = name!;
+      await writeFile(staged, "someone else's");
+      throw new Error("the log row could not be written");
+    };
+    await expect(box.swapIn(at("new/a.txt"), await copyOf(store, "a", "added"), {}, { named })).rejects.toThrow("the log row could not be written");
+    expect([path.dirname(staged), await readFile(staged, "utf8"), statSync(at("new")).isDirectory()]).toEqual([at("new"), "someone else's", true]);
+  });
+
+  it("removes the empty folder it made when the caller fails before any byte is sent", async () => {
+    const { root, store, at } = await project({ "keep.txt": "kept" });
+    const box = new BoxWorkspace("box1", standIn().run, root);
+    const named = async () => {
+      throw new Error("the log row could not be written");
+    };
+    await expect(box.swapIn(at("new/a.txt"), await copyOf(store, "a", "added"), {}, { named })).rejects.toThrow("the log row could not be written");
+    expect([existsSync(at("new")), await readdir(root)]).toEqual([false, ["keep.txt"]]);
+  });
+
+  it("leaves a file put at the new file's name between the write's answer and a read-back that failed", async () => {
+    const { root, store, at } = await project({ "a.txt": "the lead's" });
+    let staged = "";
+    const run = meddled(async ({ request }) => {
+      if (request?.op !== "swapCheck") return;
+      await writeFile(at("other.tmp"), "someone else's");
+      await rename(at("other.tmp"), staged);
+      return "fail";
+    });
+    const box = new BoxWorkspace("box1", run, root);
+    const named = async (name: string | undefined) => void (staged = name!);
+    await expect(box.swapIn(at("a.txt"), await copyOf(store, "new", "merged"), await expectOf(box, at("a.txt")), { named })).rejects.toThrow(NOT_RUNNING);
+    expect([await readFile(at("a.txt"), "utf8"), await readFile(staged, "utf8")]).toEqual(["the lead's", "someone else's"]);
+  });
+
+  it("tells its caller the new file's identity is still known after a skip whose own removal did not work", async () => {
+    const { root, store, at } = await project({ "a.txt": "the lead's" });
+    const keep = path.join(store, "second-name");
+    let staged = "";
+    // The new bytes altered in place, so the read-back skips; a second name keeps the file through the helper's removal,
+    // and is put back at the new file's name, as a removal that failed would leave it.
+    const run = meddled(async ({ request }) => {
+      if (request?.op !== "swapCheck") return;
+      await writeFile(staged, "MERGED", { flag: "r+" });
+      linkSync(staged, keep);
+      return { after: () => rename(keep, staged) };
+    });
+    const box = new BoxWorkspace("box1", run, root);
+    const known: unknown[] = [];
+    const opts = { named: async (name: string | undefined) => void (staged = name!), known: (what: unknown) => void known.push(what) };
+    const got = await box.swapIn(at("a.txt"), await copyOf(store, "new", "merged"), await expectOf(box, at("a.txt")), opts);
+    expect([got, await readFile(at("a.txt"), "utf8"), known.at(-1)]).toEqual([{ kind: "skipped", why: "staged" }, "the lead's", { kind: "file", file: idOf(staged) }]);
+  });
+
+  it("removes the new file by its exact name when the write's answer was lost", async () => {
+    const { root, store, at } = await project({ "a.txt": "the lead's" });
+    const box = new BoxWorkspace("box1", meddled(({ raw }) => (raw?.[0] === "in" ? { lose: true } : undefined)), root);
+    await expect(box.swapIn(at("a.txt"), await copyOf(store, "new", "merged"), await expectOf(box, at("a.txt")))).rejects.toThrow(NOT_RUNNING);
+    expect([await readFile(at("a.txt"), "utf8"), await leftovers(root)]).toEqual(["the lead's", []]);
+  });
+
+  it("removes nothing through a link put on the way to the new file when the write's answer was lost", async (ctx) => {
+    const { root, store, at } = await project({ "sub/a.txt": "the lead's" });
+    const away = tempDir("tachi-boxbytes-away-");
+    await folderLink(ctx, away, path.join(store, "probe"));
+    let name = "";
+    // The raw program writes the new file; then its folder is moved away and a link to another folder, holding a file of
+    // the same name, put in its place; then the answer is lost.
+    const run = meddled(({ raw }) => {
+      if (raw?.[0] !== "in") return;
+      name = path.basename(raw[1]!);
+      return {
+        lose: true,
+        after: async () => {
+          await writeFile(path.join(away, name), "someone else's");
+          await rename(at("sub"), at("moved"));
+          await symlink(away, at("sub"), "junction");
+        },
+      };
+    });
+    const box = new BoxWorkspace("box1", run, root);
+    await expect(box.swapIn(at("sub/a.txt"), await copyOf(store, "new", "merged"), await expectOf(box, at("sub/a.txt")))).rejects.toThrow(NOT_RUNNING);
+    expect([await readFile(path.join(away, name), "utf8"), await readFile(at(`moved/${name}`), "utf8")]).toEqual(["someone else's", "merged"]);
+  });
+
+  it("removes nothing when a folder is at the new file's name and the write's answer was lost", async () => {
+    const { root, store, at } = await project({ "a.txt": "the lead's" });
+    let staged = "";
+    const run = meddled(({ raw }) => {
+      if (raw?.[0] !== "in") return;
+      staged = raw[1]!;
+      return {
+        lose: true,
+        after: async () => {
+          await unlink(staged);
+          await mkdir(staged);
+        },
+      };
+    });
+    const box = new BoxWorkspace("box1", run, root);
+    await expect(box.swapIn(at("a.txt"), await copyOf(store, "new", "merged"), await expectOf(box, at("a.txt")))).rejects.toThrow(NOT_RUNNING);
+    expect([await readFile(at("a.txt"), "utf8"), statSync(staged).isDirectory()]).toEqual(["the lead's", true]);
+  });
+
+  it("leaves a file it found at the new file's name", async () => {
+    const { root, store, at } = await project({ "a.txt": "the lead's" });
+    let staged = "";
+    const run = meddled(async ({ raw }) => {
+      if (raw?.[0] !== "in") return;
+      staged = raw[1]!;
+      await writeFile(staged, "someone else's");
+    });
+    const box = new BoxWorkspace("box1", run, root);
+    await expect(box.swapIn(at("a.txt"), await copyOf(store, "new", "merged"), await expectOf(box, at("a.txt")))).rejects.toMatchObject({ code: "EEXIST" });
+    expect([await readFile(at("a.txt"), "utf8"), await readFile(staged, "utf8")]).toEqual(["the lead's", "someone else's"]);
+  });
+});
+
 // Release 12b plan, step 25b: the batched take's stream (helper.ts, takeMany), as the tests below write one: each file
 // a record in the list's order, its position first; a mark is one byte, some with a four-byte length after it.
 const mark = (m: string) => Buffer.from(m, "latin1");
