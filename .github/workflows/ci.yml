@@ -66,8 +66,9 @@ jobs:
       - run: npm run build
       # external.test.ts is left out, as on the user's PC. TACHI_TEST_SEARCH_PYTHON (set above) runs the tests that need
       # search's real Python; TACHI_TEST_SEARCH_REQUIRED makes them fail, not skip, if it names no Python. Release 12b's
-      # four writer test files are left out here too and run in the next step (each --exclude adds to the config's).
-      - run: node node_modules/vitest/vitest.mjs run --exclude tests/tui/external.test.ts --exclude tests/core/writers.test.ts --exclude tests/sandbox/mergeRecover.test.ts --exclude tests/sandbox/writerBox.test.ts --exclude tests/sandbox/writerCopy.test.ts
+      # four writer test files are left out here too and run in the next step, and app.test.tsx and cli.test.ts run in
+      # the test-big job below (each --exclude adds to the config's).
+      - run: node node_modules/vitest/vitest.mjs run --exclude tests/tui/external.test.ts --exclude tests/core/writers.test.ts --exclude tests/sandbox/mergeRecover.test.ts --exclude tests/sandbox/writerBox.test.ts --exclude tests/sandbox/writerCopy.test.ts --exclude tests/tui/app.test.tsx --exclude tests/cli.test.ts
         env:
           TACHI_TEST_SEARCH_REQUIRED: "1"
       # Release 12b's writer test files, one file at a time (answers.md, answer 125): in the full parallel run on the
@@ -76,6 +77,53 @@ jobs:
       # but not in a run that was cancelled.
       - if: ${{ !cancelled() }}
         run: node node_modules/vitest/vitest.mjs run --no-file-parallelism tests/core/writers.test.ts tests/sandbox/mergeRecover.test.ts tests/sandbox/writerBox.test.ts tests/sandbox/writerCopy.test.ts
+        env:
+          TACHI_TEST_SEARCH_REQUIRED: "1"
+
+  # The two largest test files, on a machine of their own (run 49657152686: app.test.tsx 1,198 s and cli.test.ts 999 s
+  # of the job above's 1,576 s test step, which then hit the job's limit). The set-up steps are the job above's, but
+  # for the checks these two files do not use; cli.test.ts needs search's real Python.
+  test-big:
+    runs-on: windows-latest
+    # The same limit as the job above.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24" # the major version the tests pass on locally
+      - uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        with:
+          mode: firewall-free
+      # As in the job above: sfw runs as a copy named sfw.exe.
+      - run: |
+          $sfw = (Get-Command sfw).Path
+          Copy-Item $sfw "$sfw.exe"
+          & "$sfw.exe" npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path node_modules\typescript)) { throw "sfw npm ci installed nothing" }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.13"
+      - run: |
+          sfw.exe pip install uv==0.13.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((uv --version) -notmatch '^uv 0\.13\.5( |$)') { throw "sfw pip install did not install uv 0.13.5" }
+      - run: |
+          sfw.exe uv sync --locked --only-group test --exclude-newer "7 days"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = "$env:UV_PROJECT_ENVIRONMENT\Scripts\python.exe"
+          & $python -I -c "import numpy, mcp"
+          if ($LASTEXITCODE -ne 0) { throw "sfw uv sync installed nothing" }
+          "TACHI_TEST_SEARCH_PYTHON=$python" | Out-File -FilePath $env:GITHUB_ENV -Append
+        working-directory: search
+        env:
+          UV_NO_CONFIG: "1"
+          UV_PYTHON: ${{ steps.python.outputs.python-path }}
+          UV_PYTHON_DOWNLOADS: never
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}\search-test-env
+      - run: node node_modules/vitest/vitest.mjs run tests/tui/app.test.tsx tests/cli.test.ts
         env:
           TACHI_TEST_SEARCH_REQUIRED: "1"
 
