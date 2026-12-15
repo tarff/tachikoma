@@ -8,7 +8,7 @@ and figures, which depend on your run.
 
 ## Read first: what no test has run
 
-1. **The Linux-only tests have never run.** 17 tests of the executable bit, all in
+1. **The Linux-only tests have never run.** 21 tests of the executable bit, all in
    `tests/sandbox/mergeLinux.test.ts`, skip on Windows, which has no such bit. They run for the first time in the
    pull request's `linux-mode` job on GitHub (`.github/workflows/ci.yml`). Watch that job when the pull request is
    opened: a failure there is the first anyone will see of them.
