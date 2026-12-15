@@ -206,6 +206,11 @@ export class Checkpoints {
     const asked = abs.flatMap((_, k) => (planned[k] === undefined ? [k] : []));
     const taken: { k: number; name: string; look: { real: string; folder: string; file: string; sha256: string; mode: number } }[] = [];
     try {
+      // As `before` does for each file not already a first change, whether a copy is then taken or not.
+      if (asked.length) {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        prune(dir, rows, n);
+      }
       const looks = asked.length ? await ws.lookMany(asked.map((k) => abs[k]!)) : [];
       const keys = new Set(firsts.map((r) => r.path));
       for (const [i, k] of asked.entries()) {
@@ -217,8 +222,6 @@ export class Checkpoints {
         keys.add(l.real);
       }
       if (taken.length) {
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
-        prune(dir, rows, n);
         const got = await ws.takeMany(
           taken.map((t) => abs[t.k]!),
           taken.map((t) => path.join(dir, t.name)),

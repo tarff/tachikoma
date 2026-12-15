@@ -424,6 +424,21 @@ describe("a merge's records for Restore code through the box, batched (the fast-
     expect(copyFiles(s2)).toEqual([]);
   });
 
+  // As the one-file route removes them for every file that is not already a first change under the prompt, whether a
+  // copy is then taken or not (Checkpoints.before).
+  it("removes the copies of prompts no longer among the 100 most recent when its list takes no copy, as its files are not there", async () => {
+    const { real, folder } = setup();
+    const s1 = folder("s1");
+    put(real, "a.txt", "a0");
+    const store = new Checkpoints(new BoxWorkspace("box1", standIn().run, real), "live");
+    const old = await store.before(s1, 1, at(real, "a.txt"));
+    expect(copyFiles(s1)).toEqual([old.change.copy]);
+    const box = counting();
+    await many(new Checkpoints(new BoxWorkspace("box1", box.run, real), "live"), s1, 101, [at(real, "c.txt")]);
+    expect(box.ops()).toEqual(["lookMany"]);
+    expect(copyFiles(s1)).toEqual([]);
+  });
+
   it("sends a path that is a link at the look, and one that becomes a link before the take and is gone before any later call, through the one-file route, never recording one absent from the take's skip", async () => {
     const { real, folder } = setup();
     const s1 = folder("s1");

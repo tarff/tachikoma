@@ -2582,14 +2582,8 @@ export class Session {
   // 22): asked as the merge is written, so its files go under the latest typed prompt then (the turn running, or between
   // turns the last one so far), never the one the writer started under, each announced before it is written and told
   // after how it ended, a merge's "after" holding the executable bit, or no file. None where the lead's writes take
-  // no copies.
-  recordMerge(): ((abs: string) => Promise<Recording>) | undefined {
-    return this.#changing();
-  }
-
-  // The fast-merge plan, step 8: recordMerge's many-files form, which the merge uses: the whole list at once
-  // (Checkpoints.beforeMany), each file then as #change does it, in the list's order; the answers end at a file refused,
-  // with nothing recorded for any file after it.
+  // no copies. The fast-merge plan, step 8: the whole list at once (Checkpoints.beforeMany), each file then as #change
+  // does it, in the list's order; the answers end at a file refused, with nothing recorded for any file after it.
   recordMergeMany(): ((abs: string[]) => Promise<Recording[]>) | undefined {
     const store = this.opts.checkpoints;
     const t = this.#transcript;
