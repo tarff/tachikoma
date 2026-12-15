@@ -1188,10 +1188,18 @@ describe("writing a merge", () => {
 
     it("removes a temporary file whose identity is known only while it is that file", async () => {
       const w = twoChanged();
+      const held = path.join(w.dir, "second-name");
       let foreign = "";
       // Put when the undo's removal arrives (its undo row is written first), before it runs: in place of the swap's own
       // file, which a batched write leaves there for the undo (the fast-merge plan, step 5).
       const run = meddled(({ request }) => {
+        const staged = checkedZ(request);
+        if (staged) {
+          // A second name outside the target keeps the swap's own file, and so its number, in use: Linux gives a file
+          // made at a name just emptied the removed file's number back (CI run 49657152686).
+          if (!existsSync(held)) linkSync(staged, held);
+          return;
+        }
         if (request?.op !== "unstage" || !isZ(request.staged) || !logRows(w).includes("undo z.txt") || foreign) return;
         foreign = request.staged as string;
         if (existsSync(foreign)) unlinkSync(foreign);
@@ -1199,17 +1207,22 @@ describe("writing a merge", () => {
       });
       const { got } = await write(w, via, { run, step: failAt("z.txt", "read") });
       expect(got).toMatchObject({ kind: "undone", changed: [] });
+      expect(existsSync(held)).toBe(true);
       expect([readFileSync(foreign, "utf8"), readFileSync(w.at("a.txt"), "utf8"), readFileSync(w.at("z.txt"), "utf8")]).toEqual([SOMEONE, "a\n", "z\n"]);
     });
 
     it("leaves a file put at a temporary name after the swap skipped at its read-back", async () => {
       const w = twoChanged();
+      const held = path.join(w.dir, "second-name");
       let foreign = "";
       const run = meddled(({ request }) => {
         const checked = checkedZ(request);
         if (checked) {
-          // The new bytes altered in place, so the read-back skips and removes the new file.
+          // The new bytes altered in place, so the read-back skips and removes the new file. A second name outside the
+          // target keeps that file, and so its number, in use: Linux gives a file made at a name just emptied the
+          // removed file's number back (CI run 49657152686).
           writeFileSync(checked, "Z, CHANGED\n", { flag: "r+" });
+          if (!existsSync(held)) linkSync(checked, held);
           return;
         }
         if (request?.op !== "unstage" || !isZ(request.staged) || !logRows(w).includes("undo z.txt") || foreign) return;
@@ -1218,6 +1231,7 @@ describe("writing a merge", () => {
       });
       const { got } = await write(w, via, { run });
       expect(got).toMatchObject({ kind: "undone", error: "the box's swap skipped it (staged)", changed: [] });
+      expect(existsSync(held)).toBe(true);
       expect([readFileSync(foreign, "utf8"), readFileSync(w.at("a.txt"), "utf8"), readFileSync(w.at("z.txt"), "utf8")]).toEqual([SOMEONE, "a\n", "z\n"]);
     });
 
