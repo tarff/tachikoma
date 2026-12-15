@@ -562,6 +562,54 @@ export async function rawInGroup(
   return got === "missing" ? { unreached: NO_DOCKER } : got;
 }
 
+// The fast-merge plan, step 4 (its Q9): rawInGroup's twin for the batched swap's jobs, `node -e <program> <args...>` in a
+// group of its own, its input `input` or the caller's pieces (`feed`), its output handed to `read` or kept. The caller
+// says by `whole` whether the run that ended is the program's own exit after its whole answer; only then is that run
+// given back. Any other end (the run failing, an answer not whole, or the caller's `stop`, at which the kill goes at
+// once) has the call's own group kill sent into the box and waited for: `ended` once it ran there, the program taken as
+// ended, with the run or its error; or the stop's sentence as `unreached` when it could not, the client then ended. On a
+// stop whose kill ran, the client is left to end with its program.
+export async function talkInGroup(
+  run: DockerRun,
+  id: string,
+  program: string,
+  args: string[],
+  opts: {
+    input?: Buffer;
+    feed?: AsyncIterable<Buffer>;
+    read?: (piece: Buffer) => Promise<"more" | "stop">;
+    stop?: AbortSignal;
+    whole: (got: { code: number; out: string; err: string }) => boolean;
+  },
+): Promise<{ code: number; out: string; err: string } | { ended: true; got?: { code: number; out: string; err: string }; error?: Error } | { unreached: string }> {
+  const group = `/tmp/tachikoma-${randomUUID()}`;
+  const wrapper =
+    `exec 3>&2 2>/dev/null; setsid -w bash -c 'echo $$ > ${group}; [ -e ${group}.stop ] && exit; exec node -e "$@"' _ "$@" 2>&3 3>&-; ` +
+    `s=$?; rm -f ${group} ${group}.stop; exit $s`;
+  const client = new AbortController();
+  let kill: Promise<string | undefined> | undefined;
+  const killed = () =>
+    (kill ??= killInBox(run, id, group).then((unreached) => {
+      if (unreached !== undefined) client.abort();
+      return unreached;
+    }));
+  opts.stop?.addEventListener("abort", killed, { once: true });
+  let got: Awaited<ReturnType<DockerRun>> | undefined;
+  let error: Error | undefined;
+  try {
+    got = await run(["exec", "-i", id, "bash", "-c", wrapper, "_", program, ...args], { input: opts.input, feed: opts.feed, read: opts.read, signal: client.signal });
+  } catch (err) {
+    error = err as Error;
+  } finally {
+    opts.stop?.removeEventListener("abort", killed);
+  }
+  const ran = got === undefined || got === "missing" ? undefined : got;
+  if (ran && !kill && !opts.stop?.aborted && opts.whole(ran)) return ran;
+  const unreached = await killed();
+  if (unreached !== undefined) return { unreached: `The stop could not reach the box (${unreached})` };
+  return { ended: true, ...(ran && { got: ran }), ...(error && { error }) };
+}
+
 // inGroup's kill of a group in the box, shared with a box's MCP server (8c-2a plan, Task 3, decision 24): it writes the
 // group's `.stop` file, then kills the group named in its file, and ends with exit 0 once it ran in the box.
 export function killLine(group: string): string {

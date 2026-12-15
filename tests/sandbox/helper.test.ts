@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as nodeFs from "node:fs";
-import { createReadStream, linkSync, statSync } from "node:fs";
-import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { createReadStream, existsSync, linkSync, statSync } from "node:fs";
+import { mkdir, readFile, rename, stat, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { Writable } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
@@ -15,7 +15,7 @@ import { BoxWorkspace, helperCode, LOADER } from "../../src/sandbox/boxWorkspace
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
 import { helper, type Request } from "../../src/sandbox/helper.js";
-import { tempDir, TREE } from "../helpers.js";
+import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, TREE } from "../helpers.js";
 
 // Runs `node -e <loader>` with its input on the host, as the call would in the box: what node writes, and how it ends.
 function node(args: string[], input: Buffer | undefined, signal?: AbortSignal): Promise<{ code: number; out: string; err: string }> {
@@ -632,5 +632,315 @@ describe("the helper's batched jobs (release 12b plan, step 25b)", () => {
     // A link's and something else's own `at`, the path, kept beside the position.
     expect((many as object[])[3]).toEqual({ position: 3, kind: "link", at: at("linked") });
     expect((many as object[])[5]).toEqual({ position: 5, kind: "error", error: `${outside} is outside the project, which the sandbox never opens` });
+  });
+});
+
+// The fast-merge plan, step 4: the helper's batched swap jobs, run by this process itself, each built from the one-file
+// ones. Start many and check many answer a list, each answer with its position, and stop at the first file skipped or
+// failed; the finish runs a file only once its "go" has come on its input, and ends when its input ends; the removal
+// of folders by path climbs from a file's own folder to the topmost one found missing, as the host's recovery does.
+describe("the helper's batched swap jobs (the fast-merge plan, step 4)", () => {
+  const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+  const idOf = (file: string) => {
+    const st = statSync(file, { bigint: true });
+    return `${st.dev}:${st.ino}`;
+  };
+  const ask = (root: string, request: Record<string, unknown>, require: NodeJS.Require = localRequire) =>
+    helper({ ...request, root } as Request, noIgnore, require) as Promise<Record<string, unknown> | Record<string, unknown>[] | null>;
+  // The new file made as the raw program makes it (boxWorkspace.ts, RAW): never over one there, the owner's read and
+  // write added, flushed; its identity.
+  const rawIn = (staged: string, body: string, mode: number) => {
+    const fd = nodeFs.openSync(staged, "wx", mode | 0o600);
+    nodeFs.writeSync(fd, body);
+    nodeFs.fsyncSync(fd);
+    const st = nodeFs.fstatSync(fd, { bigint: true });
+    nodeFs.closeSync(fd);
+    return `${st.dev}:${st.ino}`;
+  };
+  // node:fs with the promise calls named in `fail` failing as it says for a path.
+  const failing = (fail: (call: string, at: string) => Error | undefined): NodeJS.Require => {
+    const promises: Record<string, unknown> = { ...nodeFs.promises };
+    for (const name of ["open", "rename", "mkdir", "rmdir"] as const) {
+      const real = nodeFs.promises[name] as (...a: unknown[]) => Promise<unknown>;
+      promises[name] = async (...args: unknown[]) => {
+        const err = fail(name, String(args[0]));
+        if (err) throw err;
+        return real(...args);
+      };
+    }
+    const fs = { ...nodeFs, promises };
+    return Object.assign((id: string) => (id === "node:fs" ? fs : localRequire(id)), localRequire) as NodeJS.Require;
+  };
+  // The finish run here, its input held by the test: the answers it has written, line by line, a "go" for a position,
+  // and how it ended.
+  const finishing = (root: string, files: object[], require: NodeJS.Require = localRequire) => {
+    const input = new PassThrough();
+    const lines: Record<string, unknown>[] = [];
+    let held = "";
+    const out = new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        held += chunk.toString("utf8");
+        for (let nl = held.indexOf("\n"); nl >= 0; nl = held.indexOf("\n")) {
+          lines.push(JSON.parse(held.slice(0, nl)));
+          held = held.slice(nl + 1);
+        }
+        done();
+      },
+    });
+    let ended = false;
+    const result = (helper({ op: "finishMany", root, files } as Request, noIgnore, require, out, input) as Promise<unknown>).then(
+      () => "done",
+      (err: Error) => ({ error: err.message }),
+    );
+    void result.finally(() => (ended = true));
+    return { input, lines, result, go: (k: number) => input.write(`${JSON.stringify({ go: k })}\n`), ended: () => ended };
+  };
+  const until = async (ready: () => boolean, what: string) => {
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (!ready()) {
+      if (Date.now() > limit) throw new Error(`${what} did not happen`);
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+  };
+  // `value` with the root put as <root>, a new file's random part as <tmp>, and each identity as id1, id2, ... by first
+  // appearance, so what two folders holding the same files gave can be compared.
+  const plain = (value: unknown, root: string): unknown => {
+    const ids = new Map<string, string>();
+    const walk = (v: unknown): unknown => {
+      if (typeof v === "string") {
+        if (/^\d+:\d+$/.test(v)) return ids.get(v) ?? (ids.set(v, `id${ids.size + 1}`), ids.get(v));
+        return v.split(root).join("<root>").replace(/\.tachikoma-restore\.\d+\.[0-9a-f]{8}\.tmp$/, ".<tmp>");
+      }
+      if (Array.isArray(v)) return v.map(walk);
+      if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
+      return v;
+    };
+    return walk(value);
+  };
+  const unplaced = ({ position: _, ...rest }: Record<string, unknown>) => rest;
+  // A look's expectation, as the merge gives the swap one.
+  const expectOf = async (root: string, file: string) => {
+    const seen = (await ask(root, { op: "look", path: file })) as { kind: string; folder?: string; file?: string; sha256?: string };
+    return seen.kind === "file" ? { folder: seen.folder, file: { id: seen.file, sha256: seen.sha256 } } : seen.folder ? { folder: seen.folder } : {};
+  };
+
+  it("gives, per file, what the one-file start, check and finish give it", async () => {
+    const tree = { "keep.txt": "old", "gone.txt": "bye" };
+    const plan = [
+      { rel: "new/a.txt", body: "added" },
+      { rel: "keep.txt", body: "kept, new" },
+      { rel: "gone.txt", body: undefined },
+    ];
+    const sent = (body: string | undefined) => body && { mode: 0o644 };
+    // One file at a time, each swap to its end before the next.
+    const one = await folderWith(tree);
+    const alone: unknown[] = [];
+    for (const f of plan) {
+      const at = path.join(one, f.rel);
+      const expect = await expectOf(one, at);
+      const start = (await ask(one, { op: "swapStart", path: at, bytes: sent(f.body), expect })) as { abs: string; folder?: string; staged?: string; mode?: number };
+      const id = f.body === undefined ? undefined : rawIn(start.staged!, f.body, start.mode!);
+      const check = id && ((await ask(one, { op: "swapCheck", path: start.abs, expect, folder: start.folder, staged: { path: start.staged, file: id, sha256: sha(f.body!) }, mode: start.mode, made: [] })) as { file: string; sha256: string; mode: number });
+      const staged = check && { path: start.staged, file: check.file, sha256: check.sha256, mode: check.mode };
+      const end = await ask(one, { op: "swapEnd", path: start.abs, expect, folder: start.folder, staged, made: [] });
+      alone.push([start, check, end]);
+    }
+    // The same files through the three list jobs.
+    const many = await folderWith(tree);
+    const files = await Promise.all(plan.map(async (f) => ({ path: path.join(many, f.rel), bytes: sent(f.body), expect: await expectOf(many, path.join(many, f.rel)) })));
+    const starts = (await ask(many, { op: "startMany", files })) as { position: number; abs: string; folder?: string; staged?: string; mode?: number }[];
+    expect(starts.map((s) => s.position)).toEqual([0, 1, 2]);
+    const withBytes = plan.flatMap((f, i) => (f.body === undefined ? [] : [i]));
+    const ids = withBytes.map((i) => rawIn(starts[i]!.staged!, plan[i]!.body!, starts[i]!.mode!));
+    const checks = (await ask(many, {
+      op: "checkMany",
+      files: withBytes.map((i, n) => ({ path: starts[i]!.abs, expect: files[i]!.expect, folder: starts[i]!.folder, staged: { path: starts[i]!.staged, file: ids[n], sha256: sha(plan[i]!.body!) }, mode: starts[i]!.mode })),
+    })) as { position: number; file: string; sha256: string; mode: number }[];
+    expect(checks.map((c) => c.position)).toEqual([0, 1]);
+    const checkOf = (i: number) => checks[withBytes.indexOf(i)];
+    const ends = plan.map((_, i) => {
+      const c = checkOf(i);
+      return { path: starts[i]!.abs, expect: files[i]!.expect, folder: starts[i]!.folder, staged: c && { path: starts[i]!.staged, file: c.file, sha256: c.sha256, mode: c.mode } };
+    });
+    const fin = finishing(many, ends);
+    for (const k of [0, 1, 2]) {
+      fin.go(k);
+      await until(() => fin.lines.length === k + 1, `the answer for ${k}`);
+    }
+    fin.input.end();
+    expect(await fin.result).toBe("done");
+    expect(fin.lines.map((l) => l.position)).toEqual([0, 1, 2]);
+    const batched = plan.map((_, i) => [unplaced(starts[i]!), checkOf(i) && unplaced(checkOf(i)!), unplaced(fin.lines[i]!)]);
+    expect(plain(batched, many)).toEqual(plain(alone, one));
+    expect([await readFile(path.join(many, "new/a.txt"), "utf8"), await readFile(path.join(many, "keep.txt"), "utf8"), existsSync(path.join(many, "gone.txt"))]).toEqual([
+      "added",
+      "kept, new",
+      false,
+    ]);
+  });
+
+  it("gives a failure at one file as that file's answer, and stops there, in each list job", async () => {
+    const root = await folderWith({ "a.txt": "a", "b.txt": "b", "c.txt": "c" });
+    const at = (p: string) => path.join(root, p);
+    const outside = path.resolve(root, "..", "other.txt");
+    const files = [{ path: at("a.txt"), bytes: { mode: 0o644 }, expect: await expectOf(root, at("a.txt")) }, { path: outside, bytes: { mode: 0o644 }, expect: {} }, { path: at("c.txt"), expect: await expectOf(root, at("c.txt")) }];
+    const starts = (await ask(root, { op: "startMany", files })) as Record<string, unknown>[];
+    expect(starts).toMatchObject([
+      { position: 0, kind: "started" },
+      { position: 1, kind: "error", error: `${outside} is outside the project, which the sandbox never opens` },
+    ]);
+    expect(starts).toHaveLength(2);
+    // A check whose new file cannot be opened.
+    const made = [at("a.txt.tachikoma-restore.1.0000000a.tmp"), at("b.txt.tachikoma-restore.1.0000000b.tmp")];
+    const ids = made.map((m) => rawIn(m, "new", 0o644));
+    const denied = errno("EACCES", "EACCES: permission denied, open");
+    const checks = (await ask(
+      root,
+      {
+        op: "checkMany",
+        files: ["a.txt", "b.txt"].map((p, n) => ({ path: at(p), expect: {}, staged: { path: made[n], file: ids[n], sha256: sha("new") }, mode: 0o644 })),
+      },
+      failing((call, p) => (call === "open" && p === made[1] ? denied : undefined)),
+    )) as Record<string, unknown>[];
+    expect(checks).toEqual([
+      { position: 0, kind: "read", file: ids[0], sha256: sha("new"), mode: expect.any(Number) },
+      { position: 1, kind: "error", error: denied.message, code: "EACCES" },
+    ]);
+    // A finish whose rename fails: that file's error, and nothing after it. The failed check removed its new file, so
+    // the second file is given another.
+    const fresh = [made[0]!, at("b.txt.tachikoma-restore.1.0000000c.tmp")];
+    const freshIds = [ids[0]!, rawIn(fresh[1]!, "new", 0o644)];
+    const exp = await Promise.all(["a.txt", "b.txt"].map((p) => expectOf(root, at(p))));
+    const fin = finishing(
+      root,
+      ["a.txt", "b.txt"].map((p, n) => ({ path: at(p), expect: exp[n], folder: exp[n]!.folder, staged: { path: fresh[n], file: freshIds[n], sha256: sha("new"), mode: statSync(fresh[n]!).mode & 0o777 } })),
+      failing((call, p) => (call === "rename" && p === fresh[0] ? denied : undefined)),
+    );
+    fin.go(0);
+    expect(await fin.result).toBe("done");
+    expect(fin.lines).toEqual([{ position: 0, kind: "error", error: denied.message, code: "EACCES" }]);
+    expect([await readFile(at("a.txt"), "utf8"), await readFile(at("b.txt"), "utf8")]).toEqual(["a", "b"]);
+  });
+
+  it("answers, when start many stops at its third file, the first two with their names and folders, the third's own folders gone", async () => {
+    const root = await folderWith({ "keep.txt": "k" });
+    const at = (p: string) => path.join(root, p);
+    // The third expects a file at a path whose folders are missing: its walk makes them, then it skips.
+    const files = [
+      { path: at("a/x.txt"), bytes: { mode: 0o644 }, expect: {} },
+      { path: at("b/c/y.txt"), bytes: { mode: 0o644 }, expect: {} },
+      { path: at("d/e/z.txt"), bytes: { mode: 0o644 }, expect: { file: { id: "1:1", sha256: sha("z") } } },
+    ];
+    const starts = (await ask(root, { op: "startMany", files })) as { position: number; kind: string; staged?: string; made?: { folder: string }[] }[];
+    expect(starts.map((s) => [s.position, s.kind])).toEqual([
+      [0, "started"],
+      [1, "started"],
+      [2, "skipped"],
+    ]);
+    expect(starts.slice(0, 2).map((s) => [path.dirname(s.staged!), s.made!.map((m) => m.folder)])).toEqual([
+      [at("a"), [at("a")]],
+      [at("b/c"), [at("b"), at("b/c")]],
+    ]);
+    expect([existsSync(at("a")), existsSync(at("b/c")), existsSync(at("d"))]).toEqual([true, true, false]);
+  });
+
+  it("refuses a new file's name at which something already is, and picks another", async () => {
+    const root = await folderWith({ "a.txt": "a" });
+    const taken = path.join(root, `a.txt.tachikoma-restore.${process.pid}.aaaaaaaa.tmp`);
+    await writeFile(taken, "someone else's");
+    const names = [Buffer.alloc(4, 0xaa), Buffer.alloc(4, 0xbb)];
+    const crypto = localRequire("node:crypto") as typeof import("node:crypto");
+    const random = { ...crypto, randomBytes: () => names.shift()! };
+    const require = Object.assign((id: string) => (id === "node:crypto" ? random : localRequire(id)), localRequire) as NodeJS.Require;
+    const starts = (await ask(root, { op: "startMany", files: [{ path: path.join(root, "a.txt"), bytes: { mode: 0o644 }, expect: await expectOf(root, path.join(root, "a.txt")) }] }, require)) as {
+      staged: string;
+    }[];
+    expect(starts[0]!.staged).toBe(path.join(root, `a.txt.tachikoma-restore.${process.pid}.bbbbbbbb.tmp`));
+    expect(await readFile(taken, "utf8")).toBe("someone else's");
+  });
+
+  it("skips, in a take given expectations, a file whose parent folder was replaced and one whose file was replaced", async () => {
+    const root = await folderWith({ "sub/a.txt": "a", "two/b.txt": "b", "c.txt": "c", "d.txt": "d" });
+    const at = (p: string) => path.join(root, p);
+    const expected = (p: string) => ({ folder: idOf(path.dirname(at(p))), file: idOf(at(p)) });
+    const expect4 = [expected("sub/a.txt"), expected("two/b.txt"), expected("c.txt"), null];
+    // The file moved into a new folder given the old one's name: its identity and bytes kept.
+    await rename(at("sub"), at("old"));
+    await mkdir(at("sub"));
+    await rename(at("old/a.txt"), at("sub/a.txt"));
+    // Another file put in its place.
+    await writeFile(at("two/b2.txt"), "b");
+    await rename(at("two/b2.txt"), at("two/b.txt"));
+    const parts: Buffer[] = [];
+    const out = new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        parts.push(chunk);
+        done();
+      },
+    });
+    const paths = ["sub/a.txt", "two/b.txt", "c.txt", "d.txt"].map(at);
+    await helper({ op: "takeMany", root, paths, limit: 1000, expect: expect4 } as Request, noIgnore, localRequire, out);
+    const got = records(Buffer.concat(parts));
+    expect(got.taken.map((t) => [t.at, t.kind])).toEqual([
+      [0, "skipped"],
+      [1, "skipped"],
+      [2, "file"],
+      [3, "file"],
+    ]);
+    expect(got.end).toBe(true);
+  });
+
+  it("runs no file of the finish without its go, and stops when its input ends with files left", async () => {
+    const root = await folderWith({ "a.txt": "a", "b.txt": "b" });
+    const at = (p: string) => path.join(root, p);
+    const exp = await Promise.all(["a.txt", "b.txt"].map((p) => expectOf(root, at(p))));
+    const files = (await ask(root, { op: "startMany", files: ["a.txt", "b.txt"].map((p, n) => ({ path: at(p), bytes: { mode: 0o644 }, expect: exp[n] })) })) as {
+      abs: string;
+      folder: string;
+      staged: string;
+      mode: number;
+    }[];
+    const ids = files.map((s, n) => rawIn(s.staged, `new ${n}`, s.mode));
+    const checks = (await ask(root, {
+      op: "checkMany",
+      files: files.map((s, n) => ({ path: s.abs, expect: exp[n], folder: s.folder, staged: { path: s.staged, file: ids[n], sha256: sha(`new ${n}`) }, mode: s.mode })),
+    })) as { file: string; sha256: string; mode: number }[];
+    const fin = finishing(
+      root,
+      files.map((s, n) => ({ path: s.abs, expect: exp[n], folder: s.folder, staged: { path: s.staged, file: checks[n]!.file, sha256: checks[n]!.sha256, mode: checks[n]!.mode } })),
+    );
+    // The input held open with no go: nothing is answered and nothing moved, for the suite's whole waiting limit.
+    const end = Date.now() + RETRY_LIMIT_MS;
+    while (Date.now() < end) {
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+      expect([fin.lines, fin.ended(), await readFile(at("a.txt"), "utf8")]).toEqual([[], false, "a"]);
+    }
+    fin.go(0);
+    await until(() => fin.lines.length === 1, "the first answer");
+    expect([fin.lines, await readFile(at("a.txt"), "utf8"), await readFile(at("b.txt"), "utf8")]).toEqual([[{ position: 0, kind: "done" }], "new 0", "b"]);
+    fin.input.end();
+    expect(await fin.result).toBe("done");
+    expect([fin.lines.length, await readFile(at("b.txt"), "utf8"), existsSync(files[1]!.staged)]).toEqual([1, "b", true]);
+  });
+
+  it("removes folders by path: an empty chain, not a folder holding a file, not one above the missing one, none through a link, passing over one never made", async (ctx) => {
+    const root = await folderWith({ "full/f/other.txt": "o" });
+    const at = (p: string) => path.join(root, p);
+    for (const folder of ["keep/n1/n2", "deep/a"]) await mkdir(at(folder), { recursive: true });
+    const away = tempDir("tachi-helper-away-");
+    await mkdir(path.join(away, "x"));
+    await folderLink(ctx, away, at("via"));
+    const files = [
+      { path: at("keep/n1/n2/a.txt"), missing: at("keep/n1") },
+      { path: at("full/f/b.txt"), missing: at("full") },
+      { path: at("never/made/c.txt"), missing: at("never") },
+      { path: at("via/x/d.txt"), missing: at("via") },
+      { path: at("deep/a/b/e.txt"), missing: at("deep/a") },
+    ];
+    expect(await ask(root, { op: "unmakeMany", files })).toBeNull();
+    expect([existsSync(at("keep")), existsSync(at("keep/n1"))]).toEqual([true, false]);
+    expect([existsSync(at("full/f/other.txt"))]).toEqual([true]);
+    expect([existsSync(path.join(away, "x")), existsSync(at("via"))]).toEqual([true, true]);
+    expect([existsSync(at("deep")), existsSync(at("deep/a"))]).toEqual([true, false]);
   });
 });

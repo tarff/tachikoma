@@ -23,6 +23,7 @@ import {
   type Limits,
   rawInGroup,
   sweepBoxes,
+  talkInGroup,
   type Unlimited,
   unlimitedLine,
 } from "../../src/sandbox/executor.js";
@@ -1008,6 +1009,112 @@ describe("rawInGroup's reader route", () => {
     expect(flag.done).toBe(false);
     fake.release();
     expect(await got).toEqual({ cancelled: true });
+  });
+});
+
+// The fast-merge plan, step 4 (its Q9): talkInGroup, the batched swap's route. A run that ends any way but with the
+// program's whole answer, and one the caller stops, has the call's own group kill sent into the box and waited for;
+// whether that kill ran is the answer. A stand-in Docker whose call into the box ends as `ends` says, and whose kill
+// waits until `release` is called, or fails.
+describe("talkInGroup, the batched swap's route", () => {
+  function runner(ends: (opts: Parameters<DockerRun>[1]) => Promise<Answer>, killFails = false) {
+    const kills: string[][] = [];
+    let group = "";
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let killed!: () => void;
+    const sent = new Promise<void>((resolve) => (killed = resolve));
+    const run: DockerRun = async (args, opts) => {
+      if (args[1] === "-i") {
+        group = /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5]!)![1]!;
+        return ends(opts);
+      }
+      kills.push(args);
+      killed();
+      if (killFails) return { code: 1, out: "", err: "Error response from daemon: container box1 is not running\n" };
+      await held;
+      return ok();
+    };
+    return { run, kills, release, sent, group: () => group };
+  }
+  const settledFlag = (p: Promise<unknown>) => {
+    const s = { done: false };
+    void p.then(() => (s.done = true));
+    return s;
+  };
+  async function until(ready: () => boolean, what: string) {
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (!ready()) {
+      if (Date.now() > limit) throw new Error(`${what} did not happen`);
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+  }
+  const unreachable = "The stop could not reach the box (Error response from daemon: container box1 is not running)";
+
+  it("gives a whole run as it is, and sends no kill", async () => {
+    const fake = runner(async () => ok("answer"));
+    expect(await talkInGroup(fake.run, "box1", "program", ["x"], { input: Buffer.from("{}"), whole: (got) => got.out === "answer" })).toEqual(ok("answer"));
+    expect(fake.kills).toEqual([]);
+  });
+
+  it("sends the kill for a run that ended without its whole answer, and gives the run once that kill has answered", async () => {
+    const fake = runner(async () => ok("half"));
+    const got = talkInGroup(fake.run, "box1", "program", [], { whole: () => false });
+    const flag = settledFlag(got);
+    await until(() => fake.kills.length === 1, "the kill");
+    expect(fake.kills).toEqual([["exec", "box1", "bash", "-c", killLine(fake.group())]]);
+    expect(flag.done).toBe(false);
+    fake.release();
+    expect(await got).toEqual({ ended: true, got: ok("half") });
+  });
+
+  it("sends the kill for a run that fails, and gives its error once that kill has answered", async () => {
+    const lost = new Error("docker was ended by SIGKILL");
+    const fake = runner(async () => Promise.reject(lost));
+    const got = talkInGroup(fake.run, "box1", "program", [], { whole: () => true });
+    const flag = settledFlag(got);
+    await until(() => fake.kills.length === 1, "the kill");
+    expect(flag.done).toBe(false);
+    fake.release();
+    expect(await got).toEqual({ ended: true, error: lost });
+  });
+
+  it("sends the kill at once on the caller's stop, and gives the run once it has ended and the kill has answered", async () => {
+    const stop = new AbortController();
+    const signals: (AbortSignal | undefined)[] = [];
+    // The program in the box ends once the kill reaches it, and its client with it.
+    const fake = runner(async (opts) => {
+      signals.push(opts?.signal);
+      await fake.sent;
+      return { code: 137, out: "", err: "" };
+    });
+    const got = talkInGroup(fake.run, "box1", "program", [], { stop: stop.signal, whole: () => true });
+    const flag = settledFlag(got);
+    await until(() => signals.length === 1, "the run");
+    stop.abort();
+    await until(() => fake.kills.length === 1, "the kill");
+    expect(flag.done).toBe(false);
+    fake.release();
+    expect(await got).toEqual({ ended: true, got: { code: 137, out: "", err: "" } });
+    // The client is left to end with its program, as the kill ran.
+    expect(signals[0]!.aborted).toBe(false);
+  });
+
+  it("says the stop could not reach the box when the kill fails, ending the client of a run still going", async () => {
+    const stop = new AbortController();
+    const fake = runner(
+      (opts) =>
+        new Promise<Answer>((_resolve, reject) => {
+          opts!.signal!.addEventListener("abort", () => reject(new Error("docker was stopped")), { once: true });
+        }),
+      true,
+    );
+    const got = talkInGroup(fake.run, "box1", "program", [], { stop: stop.signal, whole: () => true });
+    await until(() => fake.group() !== "", "the run");
+    stop.abort();
+    expect(await got).toEqual({ unreached: unreachable });
+    const failed = runner(async () => Promise.reject(new Error("docker was ended by SIGKILL")), true);
+    expect(await talkInGroup(failed.run, "box1", "program", [], { whole: () => true })).toEqual({ unreached: unreachable });
   });
 });
 

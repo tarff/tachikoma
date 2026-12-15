@@ -187,6 +187,112 @@ describe("launch, the reader's route", () => {
   });
 });
 
+// The fast-merge plan, step 4: the route the batched swap's finish talks to its program by, the caller giving the
+// program's input piece by piece over time while its output is handed to a reader, each side held back while the other
+// is behind.
+describe("launch, the caller's pieces route", () => {
+  const TOTAL = 4 * 1024 * 1024;
+  const SIZE = 64 * 1024;
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const pause = () => new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+  async function until(ready: () => boolean, what: string) {
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (!ready()) {
+      if (Date.now() > limit) throw new Error(`${what} did not happen`);
+      await pause();
+    }
+  }
+
+  it("hands the program the caller's pieces and the reader its output, both byte for byte", async () => {
+    const probe = createReadStream(import.meta.filename);
+    const chunk = probe.readableHighWaterMark;
+    probe.destroy();
+    const bytes = Buffer.from(Array.from({ length: chunk * 2 + 1 }, (_, i) => i % 256));
+    // Pieces of uneven sizes, each given only after a turn of the event loop.
+    async function* pieces() {
+      for (let o = 0, n = 1; o < bytes.length; o += n, n = n * 3 + 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+        yield bytes.subarray(o, o + n);
+      }
+    }
+    const got: Buffer[] = [];
+    const ran = await launch(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], { feed: pieces(), read: async (p) => (got.push(Buffer.from(p)), "more") });
+    expect(ran).toEqual({ code: 0, out: "", err: "" });
+    expect(Buffer.concat(got)).toEqual(bytes);
+  });
+
+  it("holds the caller back while the program does not read, and takes the rest once it does", async () => {
+    const flag = path.join(tempDir("tachi-feed-"), "read now");
+    // A program that says its process id, reads nothing until the test's file is there, then counts what comes.
+    const program =
+      `process.stderr.write("pid "+process.pid+"\\n");const f=${JSON.stringify(flag)};let n=0;` +
+      `const t=setInterval(()=>{if(!require("node:fs").existsSync(f))return;clearInterval(t);` +
+      `process.stdin.on("data",(d)=>{n+=d.length}).on("end",()=>process.stderr.write("got "+n+"\\n"))},${RETRY_PAUSE_MS})`;
+    let pid = 0;
+    onTestFinished(() => {
+      if (pid && alive(pid)) process.kill(pid);
+    });
+    let pulled = 0;
+    async function* pieces() {
+      while (pulled < TOTAL / SIZE) {
+        pulled++;
+        yield Buffer.alloc(SIZE, pulled % 256);
+      }
+    }
+    const data = (d: string) => {
+      const m = /pid (\d+)/.exec(d);
+      if (m) pid = Number(m[1]);
+    };
+    const running = launch(process.execPath, ["-e", program], { feed: pieces(), data, read: async () => "more" });
+    await until(() => pid > 0 && pulled > 0, "the first piece");
+    // The count stops rising...
+    let last = -1;
+    await until(() => {
+      const same = pulled === last;
+      last = pulled;
+      return same;
+    }, "a stall");
+    // ...and stays where it is for the suite's whole waiting limit, short of the whole input, the program still alive.
+    const stalled = pulled;
+    const end = Date.now() + RETRY_LIMIT_MS;
+    while (Date.now() < end) {
+      await pause();
+      expect(pulled).toBe(stalled);
+    }
+    expect(stalled).toBeLessThan(TOTAL / SIZE);
+    expect(alive(pid)).toBe(true);
+    await writeFile(flag, "");
+    const ran = await running;
+    expect(ran).toMatchObject({ code: 0, out: "" });
+    expect(ran.err).toContain(`got ${TOTAL}\n`);
+    expect(pulled).toBe(TOTAL / SIZE);
+  });
+
+  it("stops the caller's pieces when the program ends early, and gives the program's own exit code and error output", async () => {
+    let stopped = false;
+    async function* pieces() {
+      try {
+        for (;;) {
+          yield Buffer.alloc(1024, 7);
+          await pause();
+        }
+      } finally {
+        stopped = true;
+      }
+    }
+    const ran = await launch(process.execPath, ["-e", 'process.stderr.write("done early");process.exit(3)'], { feed: pieces(), read: async () => "more" });
+    expect(ran).toEqual({ code: 3, out: "", err: "done early" });
+    await until(() => stopped, "the caller's stop");
+  });
+});
+
 describe("lineSplitter", () => {
   it("gives each whole line as it comes, then what is left at the end", () => {
     const lines: string[] = [];
