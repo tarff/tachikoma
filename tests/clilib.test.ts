@@ -907,9 +907,10 @@ describe("waitForBackground", () => {
     mergeTop = fileTempDir("tachi-p-merge-");
     privateDir(mergeTop);
   });
-  // The wait for a poll that waits on the writer's copy: the slowest of 12 measured waits on 2026-12-16 with the parent
-  // private (544 to 612 ms), times 3.07, CI's slowdown recorded in vitest.config.ts: 612 x 3.07 = 1,879 ms.
-  const COPY_WAIT_MS = 1_879;
+  // The wait for a poll that waits on the writer's copy: the slowest wait measured before the parent was made private
+  // (1,045 to 1,130 ms on 2026-12-16), times 3.07, CI's slowdown recorded in vitest.config.ts: 1,130 x 3.07 = 3,470 ms,
+  // as tests/core/writers.test.ts's COPY_WAIT_MS. A wait that passes ends at once, so the longer one costs nothing.
+  const COPY_WAIT_MS = 3_470;
   const writerData = () => {
     const data = path.join(mergeTop, `t${++merges}`, "data");
     vi.stubEnv("TACHI_DATA_DIR", data);
