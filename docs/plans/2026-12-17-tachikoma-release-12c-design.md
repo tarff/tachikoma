@@ -13,7 +13,9 @@ run on the user's own logins; their results are in "What the checks found". The 
 seven sections, each approved. An outside review of that version (07643e8b), pasted by the user,
 found six points; each was checked against the code and, for Claude Code's tools and sign-in, by
 more real runs. Choices 15 to 17 are the user's answers to the three that needed a choice; the rest
-are listed in "Settled from the review".
+are listed in "Settled from the review". A second review, of the revised version (e63815e5), found
+three more points and a wording fix; choice 18 answers the one that needed a choice, and choice 16
+is restated to take in the rest.
 
 ## What changed from the main design
 
@@ -65,11 +67,16 @@ are listed in "Settled from the review".
 15. **A key task's cost that never arrives** (killed, crashed, output lost or unreadable): the whole
     sum set aside for it counts as spent (option chosen: "Count it as spent"), marked as not
     reported, so the dollar limit never under-counts real spending.
-16. **`/budget` while a key task runs:** a change that would break its rules (a cost limit below
-    what it was given, or removing the time limit) is refused, naming the task (option chosen:
-    "Refuse the change"). Plan tasks are not affected; their cost is not counted.
+16. **`/budget` while a key task runs:** a change that would break its rules is refused, naming
+    the task (option chosen: "Refuse the change"). As restated after the second review: a new
+    dollar limit must be at least what is already spent plus every sum set aside; adding a dollar
+    limit is refused while a key task started with no cap is running; removing the time limit is
+    refused while a key task runs and another limit stays.
 17. **Starting a local server needs its setting,** for Ollama as for llama.cpp (option chosen:
     "Only with a setting"). Without it Tachikoma never starts one.
+18. **Removing the time limit while a plan task runs** (another limit staying) is allowed (option
+    chosen: "Allow it for plan tasks"); the plan task then runs until it is done, Esc or session
+    end. At hand-off, a time limit is still needed whenever any limit is set.
 
 ## What the checks found
 
@@ -149,10 +156,11 @@ Scripts and full results are in the design notes folder (outside the repo), `che
     `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, and the other
     providers' keys Tachikoma already removes. `claude-code-api` then gets the user's key as
     `ANTHROPIC_API_KEY`.
-  - Before the first task of each form in a session, Tachikoma runs `claude auth status` with that
-    exact environment. `claude-code` needs a claude.ai plan login; `claude-code-api` needs the API
-    key. Anything else refuses the hand-off, naming the source found. The answer is kept for the
-    session.
+  - Before every hand-off, Tachikoma runs `claude auth status` with that exact environment, where
+    the task will run (inside its box when it is boxed). `claude-code` needs a claude.ai plan
+    login; `claude-code-api` needs the API key. Anything else refuses the hand-off, naming the
+    source found. Nothing is kept between hand-offs, so a login changed mid-session is seen (the
+    command answered in under 0.6 s in the checks).
   - `--bare` is not used: it would guarantee the key, but it keeps only Bash, Edit and Read.
 - **On the host, reading:** in the project folder.
 - **On the host, writing:** in its own copy. Never a shell on the host: nothing would keep a command
@@ -176,8 +184,9 @@ Scripts and full results are in the design notes folder (outside the repo), `che
 
 - **Asking** (a hand-off counts as a command): ask and project modes ask once before the hand-off,
   showing Claude Code and its model, the task, the folder (the project read-only, or its own copy),
-  what it may do (read; read and write files; in a box, also run commands), in a box that it can
-  read `.credentials.json` (or, for `claude-code-api`, that the key goes into the box). Auto mode's
+  what it may do (read only, with no commands, on the host or in a box; read and write files; a
+  writer in a box also runs commands), and in a box that it can read `.credentials.json` (or, for
+  `claude-code-api`, that the key goes into the box). Auto mode's
   judge decides on the same details. Never mode does not ask (it already needs `--sandbox copy`).
   With `-p` in ask or project mode there is nobody to ask, so the hand-off is refused, as commands
   are.
@@ -211,10 +220,15 @@ Scripts and full results are in the design notes folder (outside the repo), `che
     lead's and API subagents' own requests see only what remains. On finishing, its reported cost is
     taken and the rest returned. It can go over by up to one turn.
   - **A key task whose cost never arrives** (killed, crashed, output lost or unreadable): the whole
-    set-aside sum counts as spent, marked as not reported (choice 15).
-  - **`/budget` while a key task runs:** a change that would break its rules (a cost limit below
-    what it was given, or removing the time limit) is refused, naming the task (choice 16). The
-    user can stop the task and change the limit then.
+    set-aside sum counts as spent, marked as not reported (choice 15). A key task started with no
+    limits has no set-aside; its lost cost counts as 12a's unknown charge.
+  - **`/budget` while a key task runs** (choice 16), naming the task when it refuses:
+    - a new dollar limit must be at least what is already spent plus every sum set aside (with $4
+      spent and $6 set aside, $7 is refused and $10 allowed);
+    - adding a dollar limit is refused while a key task started with no cap is running;
+    - removing the time limit is refused while a key task runs and another limit stays.
+    The user can stop the task and change the limit then. A plan task does not block removing the
+    time limit (choice 18).
 - **Requests:** Claude Code's own turns are not counted against a request limit; while it is in
   use, the status line says the request limit covers only Tachikoma's own requests.
 - **Limits:** with no limits set, nothing caps it (choice 10). With any limit set, a time limit is
@@ -264,6 +278,11 @@ Scripts and full results are in the design notes folder (outside the repo), `che
   set-aside; a key task's set-aside seen by the lead's own requests and by a second key task;
   `/budget` lowering the cost below a running key task's sum, or removing the time limit, refused
   with the task named; a reader's box mounted read-only with no command tool.
+- **From the second review:** a new dollar limit checked against spending plus every set-aside sum,
+  with money already spent and two key tasks running, after the limit was first raised; adding a
+  dollar limit refused while an uncapped key task runs, and that task's lost cost counted as
+  unknown; removing the time limit allowed while only a plan task runs; the sign-in changing
+  between two hand-offs (the second refused), and checked inside the box for a boxed task.
 - **A stand-in llama.cpp server** answering "Loading model" then ok with the header: start with the
   command, wait, stop at session end; a running server used and left alone; a different server
   refused; the program exiting while loading, with its last log lines; several requests at once
@@ -308,6 +327,10 @@ These points needed no choice of the user's; each is settled by a check result o
 - the sign-in variables removed and `claude auth status` checked in the worker's own environment,
   without `--bare` (Part D's sign-in results; section 2);
 - a set-aside sum taken out of what is left for every other participant (section 4);
+- from the second review: a dollar limit checked against spending plus every set-aside sum, a
+  dollar limit not added under an uncapped key task, an uncapped task's lost cost counted as
+  unknown, `claude auth status` before every hand-off where the task runs, and the question
+  telling a boxed reader from a boxed writer (sections 2 to 4);
 - one start per address, starting only at addresses on this PC, and "nothing answers yet" and
   "loading" both shown as still starting while the program runs (section 5).
 
