@@ -35,14 +35,14 @@ export interface ClaudeRunOptions {
 }
 
 // What is wrong with a start-up event, in W100's words, or nothing. Missing or malformed evidence is never read as
-// permission (A6); any MCP server or mcp__ tool stops it, as does any tool it was not given. MCP servers are named by
-// the entries that have a name; a list where none has one is W100c, never W100b with nothing named (answers.md, 25).
+// permission (A6); any MCP server or mcp__ tool stops it, as does any tool it was not given. W100b names the MCP
+// servers that have a name and the mcp__ tools; with servers but nothing to name it is W100c, never W100b with nothing
+// named (answers.md, 25 and 26).
 function startProblem(e: Extract<ClaudeEvent, { kind: "start" }>, given: string[]): string | undefined {
   if (e.tools === "malformed" || e.mcpServers === "malformed") return NO_TOOLS_REPORTED;
-  const named = e.mcpServers.filter((s): s is string => s !== null);
-  if (e.mcpServers.length && !named.length) return NO_TOOLS_REPORTED;
-  const mcp = [...named, ...e.tools.filter((t) => t.startsWith("mcp__"))];
+  const mcp = [...e.mcpServers.filter((s): s is string => s !== null), ...e.tools.filter((t) => t.startsWith("mcp__"))];
   if (mcp.length) return mcpStarted(mcp);
+  if (e.mcpServers.length) return NO_TOOLS_REPORTED;
   const extra = e.tools.filter((t) => !given.includes(t));
   if (extra.length) return toolsNotGiven(extra);
   return undefined;

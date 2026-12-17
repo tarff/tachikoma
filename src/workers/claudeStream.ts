@@ -8,7 +8,7 @@ import { lineSplitter } from "../sandbox/docker.js";
 // The start-up event's tool list and MCP servers, each as read, or "malformed" when missing or not a list (the tools:
 // not a list of names): missing or malformed evidence is never read as permission (release 12c plan, A6). An MCP
 // server's shape was never measured, so any list is read as one, each entry by its text name, or null when it has none
-// (answers.md, 20 and 25).
+// or an empty one (answers.md, 20, 25 and 26).
 export type ClaudeEvent =
   | { kind: "start"; tools: string[] | "malformed"; mcpServers: (string | null)[] | "malformed" }
   | { kind: "message"; text: string[]; toolCalls: { id: string; name: string; input: unknown }[] }
@@ -82,7 +82,7 @@ function events(line: string): ClaudeEvent[] {
         kind: "start",
         tools: names(e.tools, (t) => t),
         mcpServers: Array.isArray(e.mcp_servers)
-          ? e.mcp_servers.map((s) => (isObject(s) && typeof s.name === "string" ? s.name : null))
+          ? e.mcp_servers.map((s) => (isObject(s) && typeof s.name === "string" && s.name !== "" ? s.name : null))
           : "malformed",
       },
     ];

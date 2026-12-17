@@ -196,10 +196,10 @@ describe("claudeRun's start-up check", () => {
   });
 
   // The stand-in has no server without a name, so a script the test writes prints the start-up event (answers.md, 25).
-  async function withServers(mcp_servers: unknown) {
+  async function withServers(mcp_servers: unknown, tools = ["Glob", "Grep", "Read"]) {
     const dir = tempDir("tachi-claude-");
     const script = path.join(dir, "servers.mjs");
-    const init = { type: "system", subtype: "init", tools: ["Glob", "Grep", "Read"], mcp_servers };
+    const init = { type: "system", subtype: "init", tools, mcp_servers };
     const result = { type: "result", is_error: false, result: "hello", total_cost_usd: 0.0012 };
     writeFileSync(script, `for (const e of ${JSON.stringify([init, result])}) console.log(JSON.stringify(e));\n`);
     const run = { kind: "reader", task: TASK } as const;
@@ -213,9 +213,17 @@ describe("claudeRun's start-up check", () => {
     const named = "Claude Code started with MCP servers or tools (made-up one), so it was stopped";
     expect(await withServers(both)).toBe(named);
     const none = "Claude Code did not report its tools before it began, so it was stopped";
-    for (const nameless of [[{ status: "connected" }], ["made-up"], [null, { name: 7 }]]) {
+    for (const nameless of [[{ status: "connected" }], ["made-up"], [null, { name: 7 }], [{ name: "" }]]) {
       expect(await withServers(nameless)).toBe(none);
     }
+  });
+
+  // An mcp__ tool was reported, so W100c's "did not report its tools" would be false (answers.md, 26).
+  it("names the mcp__ tools (W100b) when no MCP server has a name", async () => {
+    const tools = ["Glob", "Grep", "Read", "mcp__made_up__lookup"];
+    const named = "Claude Code started with MCP servers or tools (mcp__made_up__lookup), so it was stopped";
+    expect(await withServers([{ status: "connected" }], tools)).toBe(named);
+    expect(await withServers([{ status: "connected" }, { name: "" }], tools)).toBe(named);
   });
 
   it("gives W100c, never a success, for a malformed start-up event, output before it, or none", async () => {

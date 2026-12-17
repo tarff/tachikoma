@@ -122,10 +122,10 @@ describe("claudeStream on single lines", () => {
   });
 
   // An entry's shape was never measured (answers.md, 20 and 25): any list is read as one, each entry by its text name,
-  // or null when it has none.
+  // or null when it has none; an empty name is none (answers.md, 26).
   it("reads an MCP list whatever its entries hold, null for an entry with no text name", () => {
-    const mcp_servers = [{ status: "connected" }, "made-up", { name: "made-up one" }, { name: 7 }, null];
-    const mcpServers = [null, null, "made-up one", null, null];
+    const mcp_servers = [{ status: "connected" }, "made-up", { name: "made-up one" }, { name: 7 }, null, { name: "" }];
+    const mcpServers = [null, null, "made-up one", null, null, null];
     expect(startOf(init({ mcp_servers }))).toEqual([{ kind: "start", tools: ["Read"], mcpServers }]);
   });
 
