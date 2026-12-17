@@ -1128,12 +1128,13 @@ export class Tasks {
 
   // Release 12c plan, step 9: a Claude Code task, once it has its place and was admitted, on the host: a reader in the
   // folder the lead works in, a writer in its copy's work/ (`copy`: #writer goes 12b's way around it, and holds its
-  // place and working time). In order: the sign-in check with the run's own environment, a refusal ending it as not started
-  // with W99; then, nothing awaited in between, the budget's start (the limits checked again, and a key task's sum set
-  // aside as its money cap), a refusal ending it as not started with W98e's or W98j's text, or as the admission's is
-  // when a limit has run out; then the run, which the task's stop ends. Null once stopped. Its answer is cut so W101
-  // after it always survives; a failure is W100's line alone. The program not found and the key not set, which the
-  // hand-off refuses before the task is made (step 17), are thrown, as any failure on the way is.
+  // place and working time). In order: the sign-in check with the run's own environment, a refusal ending it as not
+  // started with W99; then, nothing awaited in between, the budget's start (the limits checked again, and a key task's
+  // sum set aside as its money cap), a refusal ending it as not started with W98e's or W98j's text, or as the
+  // admission's is when a limit has run out; then the run, which the task's stop ends. Null once stopped. Its answer is
+  // cut so W101 after it always survives, W101's time counted from the task's making; a failure is W100's line alone.
+  // The program not found and the key not set, which the hand-off refuses before the task is made (step 17), end it as
+  // not started with W98c's or W98d's text too (step 9's review fixes).
   async #claude(t: SubagentTask, signal: AbortSignal, own: Transcript | undefined, copy?: WriterCopy): Promise<Result | null> {
     const { form, model } = readWorker(t.model)!;
     const notStarted = (text: string): Result => ({ state: "failed", text, notStarted: true });
@@ -1147,9 +1148,9 @@ export class Tasks {
     try {
       const from = this.opts.env ?? process.env;
       const made = workerEnv(form, from);
-      if (!("env" in made)) throw new Error(NOT_HANDED.noKey);
+      if (!("env" in made)) return notStarted(writerNotStarted(t.id, NOT_HANDED.noKey));
       const program = (this.opts.claudeProgram ?? claudeProgram)(from);
-      if (!program) throw new Error(NOT_HANDED.noProgram);
+      if (!program) return notStarted(writerNotStarted(t.id, NOT_HANDED.noProgram));
       const cwd = copy?.work ?? this.opts.ctx.root;
       let refused: string | undefined;
       try {
@@ -1171,7 +1172,6 @@ export class Tasks {
         return notStarted(writerNotStarted(t.id, start.refused === "time" ? NOT_HANDED.timeNeeded : nothingLeft(start.spent, start.aside, start.tasks)));
       }
       held = start;
-      const begun = Date.now();
       end = await claudeRun({
         program,
         cwd,
@@ -1183,11 +1183,12 @@ export class Tasks {
           this.#step(t, e, own);
         },
       });
-      const cost = this.#settle(t, form, start, end, tokens);
+      // The hold is let go first, so a usage listener that throws never has it ended, and its event sent, twice.
       held = undefined;
+      const cost = this.#settle(t, form, start, end, tokens);
       if (end.kind === "stopped") return null;
       if (end.kind === "failed") return { state: "failed", text: end.why };
-      const line = afterAnswer(workerName(form, model), Date.now() - begun, cost);
+      const line = afterAnswer(workerName(form, model), Date.now() - t.started, cost);
       return { state: "done", text: `${truncateLeaving(end.answer, line.length + 1)}\n${line}` };
     } finally {
       // Ended on every way out: a hold never ended would keep its money set aside, and the lead refused, for good.
@@ -1198,8 +1199,8 @@ export class Tasks {
   }
 
   // One event of a Claude Code task's run (release 12c plan, step 9): its text and calls, and its tools' results,
-  // become its messages and its file's lines, as a subagent's are, each call its latest; its result's output tokens and the
-  // plan's allowance figures are kept on it.
+  // become its messages and its file's lines, as a subagent's are, each call its latest; its result's output tokens
+  // and the plan's allowance figures are kept on it.
   #step(t: SubagentTask, e: ClaudeEvent, own: Transcript | undefined): void {
     let message: Message | undefined;
     if (e.kind === "message") {

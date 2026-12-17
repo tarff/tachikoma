@@ -134,6 +134,7 @@ function world(o: {
   transcript?: () => Transcript | undefined;
   mcp?: Servers;
   merge?: (merge: Kit["merge"], project: string) => Kit["merge"];
+  noProgram?: true;
 } = {}) {
   const top = tempDir("tachi-claude-tasks-");
   const project = path.join(top, "project");
@@ -168,7 +169,7 @@ function world(o: {
     ctx: { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate },
     kit,
     env,
-    claudeProgram: () => PROGRAM,
+    claudeProgram: () => (o.noProgram ? undefined : PROGRAM),
     ...(o.budget ? { budget: o.budget } : {}),
     ...(o.fallback ? { fallback: o.fallback } : {}),
     ...(o.transcript ? { transcript: o.transcript } : {}),
@@ -313,6 +314,22 @@ describe("how a failed or not-started Claude Code task reads", () => {
     const w = world({ mode, env });
     const { inbox } = await ending(w, start, true);
     expect(inbox).toEqual([`Background task t1 (${description}) failed: ${text}`]);
+  });
+
+  // Step 9's review fixes (answers.md 29 (a)): the program not found, or the key not set, inside Tasks ends the task as
+  // not started with W98c or W98d's text, holding nothing, a reader's and a writer's.
+  it.each([
+    ["a reader", (w: World) => reader(w, key), ""],
+    ["a writer", (w: World) => writer(w, key), `\n\n${nothingMerged("t1", NOT_MERGED.failed, false)}`],
+  ] as const)("ends %s as not started when the program is not found or the key is not set", async (_name, start, after_) => {
+    const budget = new Budget({ limits: { cost: 10 * U, time: HOUR } });
+    const lost = world({ budget, noProgram: true });
+    expect(await start(lost).done).toEqual({ state: "failed", text: `t1 was not started: ${NOT_HANDED.noProgram}.${after_}`, notStarted: true });
+    const keyless = world({ budget });
+    delete keyless.env.ANTHROPIC_API_KEY;
+    expect(await start(keyless).done).toEqual({ state: "failed", text: `t1 was not started: ${NOT_HANDED.noKey}.${after_}`, notStarted: true });
+    expect([lost.lines(), keyless.lines()]).toEqual([[], []]);
+    expect(budget.snapshot()).toMatchObject({ aside: [], counted: [], keyRunning: false, cost: { used: 0 } });
   });
 
   it("starts no run after a wrong sign-in, and sees a sign-in changed between two tasks", async () => {
@@ -481,6 +498,20 @@ describe("a Claude Code task's money", () => {
     expect(t.cost).toBe(6);
   });
 
+  // Step 9's review fixes (answers.md 29 (c)): a usage listener that throws gets the one event, and the budget counts
+  // the run once.
+  it("sends a key task's usage event once, and counts its cost once, when a usage listener throws", async () => {
+    const budget = limited();
+    const w = world({ budget });
+    w.bus.on("usage", () => {
+      throw new Error("made-up listener failure");
+    });
+    const r = await reader(w, key).done;
+    expect(r).toEqual({ state: "failed", text: "made-up listener failure" });
+    expect(w.usage).toEqual([{ provider: "claude-code-api", usage: TOKENS, cost: 0.0012, task: "t1" }]);
+    expect(budget.snapshot()).toMatchObject({ cost: { used: 4 * U + COST }, aside: [], counted: [], keyRunning: false });
+  });
+
   it("gives W101d when a key task answers with a cost that cannot be read", async () => {
     const budget = limited();
     const w = world({ mode: "cost-negative", budget });
@@ -550,6 +581,23 @@ describe("the time limit removed before a Claude Code task's run", () => {
     expect((await goingOn.done).state).toBe("done");
     expect(w.runs()).toHaveLength(1);
     expect(budget.snapshot()).toMatchObject({ aside: [], keyRunning: false });
+  });
+});
+
+// Step 9's review fixes (answers.md 29 (b)): W101's time counts from the task's making, its wait in the sign-in check
+// included. Only the clock's date is made up, moved on while the check is held.
+describe("W101's time", () => {
+  it("counts the time a task spent before its run", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const w = world();
+    const hold = path.join(w.top, "hold");
+    w.env.TACHI_TEST_TASKS_HOLD = hold;
+    const t = reader(w);
+    await appears(`${hold}.seen`);
+    vi.setSystemTime(t.started + 5000);
+    writeFileSync(hold, "");
+    expect((await t.done).text).toMatch(new RegExp(`\\n${esc(`[${workerName("plan")} · 5s · ${planList(COST)}]`)}$`));
   });
 });
 
