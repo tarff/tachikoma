@@ -1,7 +1,7 @@
 # Tachikoma's sandbox image (release 7 design, "The sandbox"; release 7 plan, choice 15).
-# Node 24, as the host runs. The base and uv are pinned by the digests read on 2026-10-31
-# (node v24.22.2 on Debian 12.15; uv 0.13.6).
-FROM node:24-bookworm-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
+# Node 24, as the host runs. The base is pinned by the digest read on 2026-12-18 (node v24.24.0 on Debian 12.15),
+# and uv by the one read on 2026-10-31 (uv 0.13.6).
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 
 COPY --from=ghcr.io/astral-sh/uv@sha256:af22a52f5eafef3d78e551599d405c02df61919d18028f0cea8eda93bc9986d0 /uv /uvx /usr/local/bin/
 

@@ -140,7 +140,7 @@ describe("imageFor", () => {
   // The one test of real Docker. It builds nothing: it looks for the image Task 1 built, and skips, saying why, when
   // there is no docker program, Docker is not running, or the image is not there.
   // Docker is asked only in the test's body, so a run that leaves the test out never reaches it.
-  const TASK_1 = "tachikoma-sandbox:5879e9863c31";
+  const TASK_1 = "tachikoma-sandbox:c8d8675538f8";
   it("finds the image Task 1 built from the shipped Dockerfile (real Docker)", async (ctx) => {
     const state = await dockerState();
     if (state === "missing") return ctx.skip("no docker program on PATH");
