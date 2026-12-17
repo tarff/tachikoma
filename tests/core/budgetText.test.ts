@@ -412,3 +412,41 @@ describe("budgetText: the model's limits line and pacing hint (W55, W56)", () =>
     );
   });
 });
+
+// Release 12c plan, step 1: the budget's words for money set aside for a Claude Code task (W105 to W111, with W110d by
+// QE's answer 1), approved by the user with the plan on 2026-12-17, compared word for word with the plan. Nothing calls
+// them until step 8.
+describe("budgetText: money set aside for a Claude Code task (W105 to W111)", () => {
+  it("gives the reason (W105) and the line when it refuses a turn (W106)", () => {
+    expect(T.ASIDE_REASON).toBe("the rest of the cost limit is set aside for a Claude Code task");
+    expect(T.asideLine(["t3"], usd(400), usd(600), usd(1000))).toBe(
+      "The rest of the cost limit is set aside for t3 until it ends: $4.00 spent and $6.00 set aside, of $10.00. Stop it with /tasks stop, or raise the limit with /budget, to go on.",
+    );
+    expect(T.asideLine(["t3", "t5"], usd(400), usd(600), usd(1000), true)).toBe(
+      "The rest of the cost limit is set aside for t3, t5 until it ends: $4.00 spent and $6.00 set aside, of $10.00.",
+    );
+  });
+
+  it("gives /budget's and the status line's parts (W107 to W109) and the model's (W111)", () => {
+    expect(T.asideFor(usd(600), ["t3"])).toBe(", $6.00 set aside for t3");
+    expect(T.countedFor(usd(600), ["t3", "t5"])).toBe(", with $6.00 counted for t3, t5, whose cost was not reported");
+    expect(T.asideCostPart(usd(400), usd(600), usd(1000))).toBe("$4.00 + $6.00 set aside of $10.00");
+    expect(T.asideNote(usd(600))).toBe("; $6.00 of what is left is set aside for a Claude Code task");
+  });
+
+  it("gives /budget's refusals (W110)", () => {
+    const shown = "Claude Code on the API key (opus)";
+    expect(T.costNotChanged("t3", shown, usd(600), usd(1000), usd(400), usd(600))).toBe(
+      "The cost limit was not changed: t3 (Claude Code on the API key (opus)) is running with $6.00 set aside, so the limit must be at least $10.00 ($4.00 spent plus $6.00 set aside). Stop it with /tasks stop t3 to go lower.",
+    );
+    expect(T.costCapMissing("t3", shown)).toBe(
+      "The cost limit was not set: t3 (Claude Code on the API key (opus)) was started with no cost cap and is still running. Stop it with /tasks stop t3 first.",
+    );
+    expect(T.timeStays("t3", "Claude Code")).toBe(
+      "The time limit was not removed: t3 (Claude Code) is running, and with another limit set, time is the only limit Tachikoma can enforce on it. Stop it with /tasks stop t3 first.",
+    );
+    expect(T.requestsNeedTime("t3", shown)).toBe(
+      "The request limit was not set: t3 (Claude Code on the API key (opus)) is running with no time limit, and time is the only limit Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks stop t3.",
+    );
+  });
+});

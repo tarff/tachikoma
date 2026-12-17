@@ -242,3 +242,46 @@ export function limitsText(s: BudgetSnapshot, counts: TimeCounts): string | unde
     "because of these figures. Use what is left to do the task well."
   );
 }
+
+// Money set aside for a Claude Code task on the API key (release 12c plan, step 1): W105 to W111 of the plan's section 5,
+// approved by the user with the plan on 2026-12-17, W110d by QE's answer 1 (answers.md item 8). Sums are in the
+// controller's units; several task ids are listed with commas, as today's "still running" line lists them
+// (src/tui/app/queue.ts). `worker` is the task's name as W91 shows it (src/workers/claudeText.ts). Nothing calls these
+// until step 8.
+const ids = (list: string[]) => list.join(", ");
+
+// W105: the reason inside W26 to W33's frames.
+export const ASIDE_REASON = "the rest of the cost limit is set aside for a Claude Code task";
+
+// W106: the line when that reason refuses a turn; in the window it says how to go on, with -p it does not.
+export const asideLine = (tasks: string[], spent: number, aside: number, limit: number, print = false) =>
+  `The rest of the cost limit is set aside for ${ids(tasks)} until it ends: ${dollars(spent)} spent and ${dollars(aside)} set aside, of ${dollars(limit)}.` +
+  (print ? "" : " Stop it with /tasks stop, or raise the limit with /budget, to go on.");
+
+// W107: /budget's cost line, after "left".
+export const asideFor = (aside: number, tasks: string[]) => `, ${dollars(aside)} set aside for ${ids(tasks)}`;
+
+// W108: /budget's cost line and -p's totals, at the end.
+export const countedFor = (counted: number, tasks: string[]) =>
+  `, with ${dollars(counted)} counted for ${ids(tasks)}, whose cost was not reported`;
+
+// W109: the status line's cost part while a sum is set aside.
+export const asideCostPart = (used: number, aside: number, limit: number) =>
+  `${dollars(used)} + ${dollars(aside)} set aside of ${dollars(limit)}`;
+
+// W110: /budget refused, red. a: a lower cost limit; b: a cost limit under a task with no cap; c: removing the time
+// limit; d: a request limit with no time limit.
+export const costNotChanged = (id: string, worker: string, aside: number, least: number, spent: number, allAside: number) =>
+  `The cost limit was not changed: ${id} (${worker}) is running with ${dollars(aside)} set aside, so the limit must be at least ` +
+  `${dollars(least)} (${dollars(spent)} spent plus ${dollars(allAside)} set aside). Stop it with /tasks stop ${id} to go lower.`;
+export const costCapMissing = (id: string, worker: string) =>
+  `The cost limit was not set: ${id} (${worker}) was started with no cost cap and is still running. Stop it with /tasks stop ${id} first.`;
+export const timeStays = (id: string, worker: string) =>
+  `The time limit was not removed: ${id} (${worker}) is running, and with another limit set, time is the only limit ` +
+  `Tachikoma can enforce on it. Stop it with /tasks stop ${id} first.`;
+export const requestsNeedTime = (id: string, worker: string) =>
+  `The request limit was not set: ${id} (${worker}) is running with no time limit, and time is the only limit Tachikoma can ` +
+  `enforce on it. Set a time limit with /budget time first, or stop it with /tasks stop ${id}.`;
+
+// W111: added to W55's cost part while a sum is set aside.
+export const asideNote = (aside: number) => `; ${dollars(aside)} of what is left is set aside for a Claude Code task`;
