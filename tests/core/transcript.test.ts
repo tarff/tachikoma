@@ -671,6 +671,44 @@ describe("transcript", { timeout: 15_000 }, () => {
     expect(read(p).unfinished).toEqual([]);
   });
 
+  // Release 12c plan, step 9: a Claude Code task's file says so in its opening line and is finished only by its end
+  // line, which every ending writes, a finished one's too, as Claude Code's own text between two calls would otherwise
+  // pass for an answer.
+  it("lists a Claude Code task's file as unfinished until its end line, its own text last or not", async () => {
+    const p = place();
+    const t = new Transcript(p.file, p.pictures);
+    t.write(start);
+    const opening = { t: "worker", worker: "claude-code:opus" };
+    for (const [id, lines] of [
+      ["t1", [opening, { t: "message", message: said("I will read a.txt.") }]],
+      ["t2", [opening, { t: "message", message: said("I will read a.txt.") }, { t: "message", message: asks("c1", {}) }]],
+      ["t3", [opening, { t: "message", message: asks("c1", {}) }, { t: "ended", state: "done" }]],
+      ["t4", [opening, { t: "ended", state: "failed" }]],
+      ["t5", [opening, { t: "message", message: said("made-up work") }, { t: "ended", state: "stopped" }]],
+    ] as const) {
+      t.write({ t: "subagent", id, description: `task ${id}`, file: `${id}.jsonl` });
+      subagentFile(p.subagents, id, [...lines]);
+    }
+    const r = read(p);
+    expect(r.unfinished).toEqual([
+      { id: "t1", description: "task t1" },
+      { id: "t2", description: "task t2" },
+    ]);
+    expect(r.damaged).toBe(0);
+  });
+
+  // The same step: a Tachikoma subagent's file, with no opening line, is read as before: its answer last is finished.
+  it("still lists a Tachikoma subagent's file with its answer last as finished, and one cut in a call as not", async () => {
+    const p = place();
+    const t = new Transcript(p.file, p.pictures);
+    t.write(start);
+    t.write({ t: "subagent", id: "t1", description: "answered", file: "t1.jsonl" });
+    subagentFile(p.subagents, "t1", [{ t: "message", message: prompt("brief") }, { t: "message", message: said("found it") }]);
+    t.write({ t: "subagent", id: "t2", description: "cut", file: "t2.jsonl" });
+    subagentFile(p.subagents, "t2", [{ t: "message", message: prompt("brief") }, { t: "message", message: asks("c1", {}) }]);
+    expect(read(p).unfinished).toEqual([{ id: "t2", description: "cut" }]);
+  });
+
   // Release 8a plan, choice 4 (Task 6 spec review): a reply keeps its provider's own content only under the tools it was
   // saved under, the last start or tools line before it; and only in the trailing run of replies saved under them, as
   // Anthropic lets thinking be removed only from the front (release 8c plan, Task 6b's quality review: the user's choice,

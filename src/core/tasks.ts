@@ -1,6 +1,7 @@
+import { type ChildProcess, spawn } from "node:child_process";
 import path from "node:path";
 import type { ExecResult, Running } from "../exec/executor.js";
-import { LocalWorkspace } from "../exec/local.js";
+import { killTree, LocalWorkspace, running } from "../exec/local.js";
 import { deliver, headCommand } from "../exec/log.js";
 import type { Hooks } from "../hooks/hooks.js";
 import { type Paths, pathsFor } from "../hooks/tools.js";
@@ -12,14 +13,21 @@ import { shellTools } from "../tools/commands.js";
 import { delegateTool } from "../tools/delegate.js";
 import type { Place } from "../tools/files.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
-import { type Budget, BudgetRefusal, type Reason } from "./budget.js";
+import { type AuthStatusRun, checkSignIn } from "../workers/claudeAuth.js";
+import { workerEnv } from "../workers/claudeEnv.js";
+import { claudeProgram, type Program } from "../workers/claudeProgram.js";
+import { type Allowance, type ClaudeRunEnd, claudeRun } from "../workers/claudeRun.js";
+import type { ClaudeEvent } from "../workers/claudeStream.js";
+import { afterAnswer, asideCounted, keyCost, NOT_HANDED, nothingLeft, planList, RUN_COST, type WorkerForm, workerName } from "../workers/claudeText.js";
+import { readWorker } from "../workers/names.js";
+import { type Budget, BudgetRefusal, type ClaudeEnd, type ClaudeStart, type Reason, UNITS_PER_DOLLAR } from "./budget.js";
 import { backgroundKillFailed, backgroundStopped, subagentNotStarted, subagentStopped } from "./budgetText.js";
 import { Bus, type ErrorEvent } from "./bus.js";
 import type { Own, Owner, PermissionGate } from "./permissions.js";
 import { subagentPrompt, writerSubagentPrompt } from "./prompt.js";
-import { type Ended, Session, truncate } from "./session.js";
+import { type Ended, Session, truncate, truncateLeaving } from "./session.js";
 import { pathsOf, Transcript } from "./transcript.js";
-import { errorText, type Message, type Provider } from "./types.js";
+import { errorText, type Message, type Part, type Provider, type Usage } from "./types.js";
 import { copyFor, dropCopy, finish, keptPlaces, type Kit, mergeCopy, type MergeInto, type WriterBox, type WriterCopy } from "./writer.js";
 import { finishingMerge, NOT_MERGED, nothingMerged, parentCopy, parentCopyGone, type WRITER_STATES, writerNotStarted } from "./writerText.js";
 
@@ -32,6 +40,9 @@ export interface Result {
   // A hook's stop after the answer: `text` is the answer, then the stop's line, apart here so a cut of the answer leaves
   // the line whole (release 8b plan, Task 9's re-check).
   stop?: { answer: string; line: string };
+  // A Claude Code task's that was not started, its text the "was not started" frame, so the hand-off can tell it from a
+  // failure (release 12c plan, step 9).
+  notStarted?: true;
 }
 
 // One subagent, as the panel and /tasks show it.
@@ -59,6 +70,10 @@ export interface SubagentTask {
   stage?: keyof typeof WRITER_STATES;
   // Who started it, when a writer did: that writer's id (release 12b plan, step 24; A16). None: the lead.
   parent?: string;
+  // A Claude Code task's form, on the user's Claude plan or on the API key (release 12c plan, step 9), its `model` the
+  // worker's name as listed; and the plan's allowance figures it last reported, for the status line.
+  claude?: WorkerForm;
+  allowance?: Allowance;
 }
 
 // One background command, a task of its own kind (background commands plan, choice 5): `running`, then `done` for exit
@@ -131,6 +146,62 @@ export interface TasksOptions {
   interactive?: boolean;
   // What a subagent that writes needs (release 12b plan, step 18; writer.ts); without it, no writer can be started.
   kit?: Kit;
+  // What a Claude Code task needs from the launch (release 12c plan, step 9): the program finder, and the environment
+  // its own is made from (workerEnv), read at each task's start; claudeProgram and Tachikoma's own unless given.
+  claudeProgram?: (env: NodeJS.ProcessEnv) => Program | undefined;
+  env?: NodeJS.ProcessEnv;
+}
+
+// A Claude Code worker's name as listed, from names.ts's reading of it (release 12c plan, step 9).
+const listedName = (w: { form: WorkerForm; model?: string }) =>
+  `${w.form === "plan" ? "claude-code" : "claude-code-api"}${w.model === undefined ? "" : `:${w.model}`}`;
+
+// Dollars as the budget's units, for W101's figures.
+const units = (usd: number) => Math.round(usd * UNITS_PER_DOLLAR);
+
+// The sign-in check's run on the host (release 12c plan, step 9; claudeAuth.ts): the program in `cwd` with the run's
+// own environment and no input, in the running set as claudeRun's run is, its ordinary output read whole and its error
+// output not read. A start the system refuses gives its error's code in the exit code's place (W99d). The task's stop
+// kills its tree, and it ends once the program is gone, its answer then not used (#claude).
+function hostAuth(program: Program, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal): AuthStatusRun {
+  const codeOf = (err: unknown) => (err as NodeJS.ErrnoException).code ?? errorText(err);
+  return (args) =>
+    new Promise((resolve) => {
+      if (signal.aborted) return resolve({ code: "", stdout: "" });
+      let child: ChildProcess;
+      try {
+        child = spawn(program.file, [...program.args, ...args], {
+          cwd,
+          env,
+          windowsHide: true,
+          detached: process.platform !== "win32",
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+      } catch (err) {
+        return resolve({ code: codeOf(err), stdout: "" });
+      }
+      running.add(child);
+      let stdout = "";
+      let settled = false;
+      const settle = (code: number | string) => {
+        if (settled) return;
+        settled = true;
+        running.delete(child);
+        signal.removeEventListener("abort", stop);
+        resolve({ code, stdout });
+      };
+      const stop = () => {
+        killTree(child);
+        child.once("exit", (code, sig) => settle(code ?? String(sig)));
+      };
+      signal.addEventListener("abort", stop, { once: true });
+      child.stdout!.setEncoding("utf8");
+      child.stdout!.on("data", (d: string) => (stdout += d));
+      child.on("error", (err) => {
+        if (child.pid === undefined) settle(codeOf(err));
+      });
+      child.on("close", (code, sig) => settle(code ?? String(sig)));
+    });
 }
 
 // The task manager (release 4 design, "How it is built"): starts subagents, each its own Session,
@@ -241,6 +312,8 @@ export class Tasks {
   // the writer that started it with its own delegate (release 12b plan, step 24): it works in that writer's copy, a
   // writer copying from it and merging into it, its answer going to that writer, and it stops when that writer stops.
   // While that writer waits for it in the foreground, the writer's place is lent (A8), before this one asks for one.
+  // `worker`: a Claude Code task in place of a subagent (release 12c plan, step 9), as names.ts reads a worker's name:
+  // a reader, or with `writes` a writer, on the host; no fallback is recorded for it, as Claude Code cannot use one.
   start(
     task: string,
     opts: {
@@ -251,11 +324,14 @@ export class Tasks {
       takenAway?: readonly string[];
       writes?: boolean;
       parent?: string;
+      worker?: { form: WorkerForm; model?: string };
     },
   ): SubagentTask {
-    // The controller is asked before anything is made: refused, the refusal is thrown (release 12a plan, step 16).
-    this.opts.budget?.admit("subagent");
-    const provider = opts.model ?? this.#worker();
+    // The controller is asked before anything is made: refused, the refusal is thrown (release 12a plan, step 16). A
+    // key task is asked through the key admission (release 12c plan, step 8, A21).
+    const { worker } = opts;
+    this.#admit(worker?.form);
+    const provider = worker ? undefined : (opts.model ?? this.#worker());
     const id = `t${this.#next++}`;
     const stop = new AbortController();
     const merge = new AbortController();
@@ -271,15 +347,17 @@ export class Tasks {
     if (above?.aborted) stops();
     else above?.addEventListener("abort", stops, { once: true });
     this.#stops.set(id, { stop, merge });
-    if (this.#fallback) this.#fallbacks.set(id, this.#fallback.id);
+    if (this.#fallback && provider) this.#fallbacks.set(id, this.#fallback.id);
     // `done` is set just below, before anything reads it.
+    const model = worker ? listedName(worker) : provider!.id;
     const made = {
-      kind: "subagent", id, description: opts.description ?? task, task, model: provider.id, background: opts.background, state: "waiting",
+      kind: "subagent", id, description: opts.description ?? task, task, model, background: opts.background, state: "waiting",
       started: Date.now(), output: 0, cost: 0, costUnknown: false, lastTool: null, shown: true, messages: [],
     };
     const t = made as Omit<SubagentTask, "done"> as SubagentTask;
     if (opts.writes) t.writes = true;
     if (opts.parent !== undefined) t.parent = opts.parent;
+    if (worker) t.claude = worker.form;
     this.all.push(t);
     // Lent before #run asks for a place, so the child can take it at once; taken back once it has ended (step 24).
     const lent = opts.parent !== undefined && !opts.background ? opts.parent : undefined;
@@ -422,8 +500,10 @@ export class Tasks {
   // Release 12b plan, step 21: after close(), the window's close and -p's end wait for every writer still ending, so its
   // copy is kept or removed before the exit; each writing its merge, which no stop cancels, is said first, all of them
   // before any is waited for (step 21's review), with W77 on the bus's grey line. The rest end at once, stopped.
+  // Release 12c plan, step 9: every Claude Code task running or waiting too, readers included, until its process is
+  // gone and its money settled.
   async finishing(): Promise<void> {
-    const ending = this.all.filter((t) => t.kind === "subagent" && t.writes && (t.state === "running" || t.state === "waiting"));
+    const ending = this.all.filter((t) => t.kind === "subagent" && (t.writes || t.claude) && (t.state === "running" || t.state === "waiting"));
     for (const t of ending) if (t.kind === "subagent" && t.stage === "writing") this.opts.bus.emit("note", finishingMerge(t.id));
     await Promise.all(ending.map((t) => t.done));
   }
@@ -489,9 +569,10 @@ export class Tasks {
     this.#changed();
   }
 
+  // `provider`: none for a Claude Code task (release 12c plan, step 9).
   async #run(
     t: SubagentTask,
-    provider: Provider,
+    provider: Provider | undefined,
     fallback: Provider | undefined,
     signal: AbortSignal,
     takenAway?: readonly string[],
@@ -508,6 +589,9 @@ export class Tasks {
     lead?.write({ t: "subagent", id: t.id, description: t.description, file: `${t.id}.jsonl` });
     const file = (l: Transcript) => path.join(pathsOf(l.file).subagents, `${t.id}.jsonl`);
     const own = lead && !lead.failed ? new Transcript(file(lead), pathsOf(file(lead)).pictures, { inherits: true }) : undefined;
+    // A Claude Code task's file says so first, as only its end line shows it finished (transcript.ts, finished; release
+    // 12c plan, step 9).
+    if (t.claude) own?.write({ t: "worker", worker: t.model });
     // A writer with its own container takes its room with its place (release 12b plan, step 27).
     const placed = await this.#place(signal, t.writes && this.opts.kit?.box ? t : undefined);
     // Anything #work throws, its place and time report already ended (a controller that fails at the second ask, a
@@ -530,8 +614,10 @@ export class Tasks {
     // place, with W31b while it still waited for one (answers.md item 35).
     const limit = result ? undefined : stopped.limit;
     const limited = limit && (placed ? subagentStopped(t.id, limit) : subagentNotStarted(t.id, limit));
+    // A Claude Code task's W31b is marked as not started (release 12c plan, step 9).
+    const mark = t.claude && !placed ? { notStarted: true as const } : {};
     const ended: Result & { hook?: string } =
-      result ?? (limited ? { state: "failed", text: limited } : { state: "stopped", text: `${t.id} was stopped${byWhom}.` });
+      result ?? (limited ? { state: "failed", text: limited, ...mark } : { state: "stopped", text: `${t.id} was stopped${byWhom}.` });
     // A writer that ended without merging: its words, then W71 (release 12b plan, step 21).
     const unmerged = this.#unmerged.get(t.id);
     this.#unmerged.delete(t.id);
@@ -539,8 +625,9 @@ export class Tasks {
     const { hook, ...r }: Result & { hook?: string } =
       unmerged === undefined ? ended : { ...ended, text: noted(ended.text), ...(ended.stop ? { stop: { ...ended.stop, line: noted(ended.stop.line) } } : {}) };
     // How it ended, when the lead was told it failed or was stopped, waiting or running, so a resumed session never
-    // reports it lost (release 8a plan, choice 4). A finished one's answer, its last reply, says so already.
-    if (r.state !== "done") own?.write({ t: "ended", state: r.state });
+    // reports it lost (release 8a plan, choice 4). A finished one's answer, its last reply, says so already; a Claude
+    // Code task's every ending is written, a finished one's too (release 12c plan, step 9).
+    if (r.state !== "done" || t.claude) own?.write({ t: "ended", state: r.state });
     t.state = r.state;
     t.answer = r.text;
     t.ended = Date.now();
@@ -572,24 +659,31 @@ export class Tasks {
   // call that started it (step 20's review, F3). A throw here reaches the caller's catch as a rejection would.
   #work(
     t: SubagentTask,
-    provider: Provider,
+    provider: Provider | undefined,
     fallback: Provider | undefined,
     signal: AbortSignal,
     own: Transcript | undefined,
     takenAway: readonly string[] | undefined,
   ): Promise<(Result & { hook?: string }) | null> {
     // With its place, the controller is asked again, as it may have waited: refused, it ends as failed with W31b, having
-    // sent nothing (release 12a plan, step 16).
+    // sent nothing (release 12a plan, step 16), a Claude Code task's marked as not started (release 12c plan, step 9).
     try {
-      this.opts.budget?.admit("subagent");
+      this.#admit(t.claude);
     } catch (err) {
       this.#unroom(t.id);
       this.#release();
-      if (err instanceof BudgetRefusal) return Promise.resolve({ state: "failed", text: subagentNotStarted(t.id, err.reason) });
+      const mark = t.claude ? { notStarted: true as const } : {};
+      if (err instanceof BudgetRefusal) return Promise.resolve({ state: "failed", text: subagentNotStarted(t.id, err.reason), ...mark });
       throw err;
     }
     if (t.writes) return this.#writer(t, provider, fallback, signal, own, takenAway);
-    return this.#session(t, provider, fallback, signal, own, takenAway);
+    return provider ? this.#session(t, provider, fallback, signal, own, takenAway) : this.#claude(t, signal, own);
+  }
+
+  // A subagent's admission, or a key task's through the key admission (release 12c plan, step 8, A21).
+  #admit(form: WorkerForm | undefined): void {
+    if (form === "key") this.opts.budget?.admitKey();
+    else this.opts.budget?.admit("subagent");
   }
 
   // A writer, once it has its place (release 12b plan, step 18): its copy is made, shown as W76's `copying the project`;
@@ -605,9 +699,11 @@ export class Tasks {
   // its is left, if one is free; one that could not take it back waits in line for one before its next request or its
   // merge (answer 70). Its end gives
   // a place back only when it holds one.
+  // Release 12c plan, step 9: a Claude Code writer (no `provider`) goes the same way, its run (#claude) in its copy's
+  // work/ in place of the session, with no subagents of its own and no MCP servers.
   async #writer(
     t: SubagentTask,
-    provider: Provider,
+    provider: Provider | undefined,
     fallback: Provider | undefined,
     signal: AbortSignal,
     own: Transcript | undefined,
@@ -658,7 +754,7 @@ export class Tasks {
         let started: WriterBox | { refused: string; gone: boolean };
         try {
           started = await kit.box.start(copy, t.id);
-          if (!("refused" in started) && started.mcp && this.opts.mcp) {
+          if (!("refused" in started) && started.mcp && this.opts.mcp && provider) {
             mine.box = started;
             const told = new Bus();
             told.on("error", (e) => this.opts.bus.emit("error", { ...e, attempted: `${t.id}: ${e.attempted}`, message: `${t.id}: ${e.message}` }));
@@ -735,7 +831,7 @@ export class Tasks {
       let r: (Result & { hook?: string }) | null;
       const seen: { own?: Own; limited?: boolean } = {};
       try {
-        r = await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen, { late, placed });
+        r = provider ? await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen, { late, placed }) : await this.#claude(t, signal, own, copy);
       } catch (err) {
         r = { state: "failed", text: errorText(err) };
       }
@@ -1028,6 +1124,132 @@ export class Tasks {
     }
     if (text.trim() && !failure) return { state: "done", text };
     return { state: "failed", text: failure?.message ?? "it ended without an answer" };
+  }
+
+  // Release 12c plan, step 9: a Claude Code task, once it has its place and was admitted, on the host: a reader in the
+  // folder the lead works in, a writer in its copy's work/ (`copy`: #writer goes 12b's way around it, and holds its
+  // place and working time). In order: the sign-in check with the run's own environment, a refusal ending it as not started
+  // with W99; then, nothing awaited in between, the budget's start (the limits checked again, and a key task's sum set
+  // aside as its money cap), a refusal ending it as not started with W98e's or W98j's text, or as the admission's is
+  // when a limit has run out; then the run, which the task's stop ends. Null once stopped. Its answer is cut so W101
+  // after it always survives; a failure is W100's line alone. The program not found and the key not set, which the
+  // hand-off refuses before the task is made (step 17), are thrown, as any failure on the way is.
+  async #claude(t: SubagentTask, signal: AbortSignal, own: Transcript | undefined, copy?: WriterCopy): Promise<Result | null> {
+    const { form, model } = readWorker(t.model)!;
+    const notStarted = (text: string): Result => ({ state: "failed", text, notStarted: true });
+    t.state = "running";
+    this.#changed();
+    const working = copy ? undefined : this.opts.budget?.subagent(t.id);
+    // From the budget's start until its money is settled; a plan task's, or one with no controller, holds nothing.
+    let held: { cap: number | undefined; end: (how: ClaudeEnd) => void } | undefined;
+    let end: ClaudeRunEnd | undefined;
+    let tokens: Usage | undefined;
+    try {
+      const from = this.opts.env ?? process.env;
+      const made = workerEnv(form, from);
+      if (!("env" in made)) throw new Error(NOT_HANDED.noKey);
+      const program = (this.opts.claudeProgram ?? claudeProgram)(from);
+      if (!program) throw new Error(NOT_HANDED.noProgram);
+      const cwd = copy?.work ?? this.opts.ctx.root;
+      let refused: string | undefined;
+      try {
+        refused = await checkSignIn(hostAuth(program, cwd, made.env, signal), form);
+      } catch (err) {
+        if (signal.aborted) return null;
+        throw err;
+      }
+      if (signal.aborted) return null;
+      if (refused !== undefined) return notStarted(writerNotStarted(t.id, refused));
+      let start: ClaudeStart = { cap: undefined, end: () => {} };
+      try {
+        if (this.opts.budget) start = this.opts.budget.startClaude(t.id, form);
+      } catch (err) {
+        if (err instanceof BudgetRefusal) return notStarted(subagentNotStarted(t.id, err.reason));
+        throw err;
+      }
+      if ("refused" in start) {
+        return notStarted(writerNotStarted(t.id, start.refused === "time" ? NOT_HANDED.timeNeeded : nothingLeft(start.spent, start.aside, start.tasks)));
+      }
+      held = start;
+      const begun = Date.now();
+      end = await claudeRun({
+        program,
+        cwd,
+        env: made.env,
+        run: { kind: copy ? "hostWriter" : "reader", task: t.task, ...(model === undefined ? {} : { model }), ...(start.cap === undefined ? {} : { cap: start.cap }) },
+        signal,
+        onEvent: (e) => {
+          if (e.kind === "result") tokens = e.tokens;
+          this.#step(t, e, own);
+        },
+      });
+      const cost = this.#settle(t, form, start, end, tokens);
+      held = undefined;
+      if (end.kind === "stopped") return null;
+      if (end.kind === "failed") return { state: "failed", text: end.why };
+      const line = afterAnswer(workerName(form, model), Date.now() - begun, cost);
+      return { state: "done", text: `${truncateLeaving(end.answer, line.length + 1)}\n${line}` };
+    } finally {
+      // Ended on every way out: a hold never ended would keep its money set aside, and the lead refused, for good.
+      if (held) this.#settle(t, form, held, end, tokens);
+      working?.();
+      if (!copy) this.#release(); // a writer's, after its copy's end (#writer)
+    }
+  }
+
+  // One event of a Claude Code task's run (release 12c plan, step 9): its text and calls, and its tools' results,
+  // become its messages and its file's lines, as a subagent's are, each call its latest; its result's output tokens and the
+  // plan's allowance figures are kept on it.
+  #step(t: SubagentTask, e: ClaudeEvent, own: Transcript | undefined): void {
+    let message: Message | undefined;
+    if (e.kind === "message") {
+      const parts: Part[] = [...e.text.map((text) => ({ type: "text" as const, text })), ...e.toolCalls.map((c) => ({ type: "tool_call" as const, ...c }))];
+      const last = e.toolCalls.at(-1);
+      if (last) t.lastTool = { name: last.name, input: last.input };
+      if (parts.length) message = { role: "assistant", parts };
+    } else if (e.kind === "toolResult") {
+      message = { role: "user", parts: [{ type: "tool_result", callId: e.id, output: e.text, isError: e.isError }] };
+    } else if (e.kind === "rateLimit") {
+      t.allowance = { ...t.allowance, ...(e.fiveHour === undefined ? {} : { fiveHour: e.fiveHour }), ...(e.sevenDay === undefined ? {} : { sevenDay: e.sevenDay }) };
+    } else if (e.kind === "result" && e.tokens) t.output = e.tokens.output;
+    if (message) {
+      t.messages.push(message);
+      own?.write({ t: "message", message });
+    }
+    this.#changed();
+  }
+
+  // A Claude Code task's money at its run's end (release 12c plan, step 9), with W101's cost part. A plan task's figure
+  // is kept on it, never settled and never sent as a usage event. A key task's hold is ended with its reported cost,
+  // "never started" or "lost" (no run's end: an error on the way), and one usage event tells the session's totals what
+  // the budget counted: the reported cost; a capped lost one's whole sum; an uncapped lost one's charge of unknown size
+  // (stats.ts), which the status line marks. Usage events never reach the budget, which metered.ts alone settles.
+  #settle(t: SubagentTask, form: WorkerForm, held: { cap: number | undefined; end: (how: ClaudeEnd) => void }, end: ClaudeRunEnd | undefined, tokens: Usage | undefined): string {
+    const usd = end === undefined || end.cost === "not reported" ? undefined : end.cost;
+    if (form === "plan") {
+      if (usd === undefined) return RUN_COST.plan;
+      t.cost = usd;
+      return planList(units(usd));
+    }
+    if (end && !end.started) {
+      held.end("never started");
+      return RUN_COST.lost;
+    }
+    held.end(usd === undefined ? "lost" : { usd });
+    const event = { provider: t.model, usage: tokens ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, task: t.id };
+    if (usd !== undefined) {
+      t.cost = usd;
+      this.opts.bus.emit("usage", { ...event, cost: usd });
+      return keyCost(units(usd));
+    }
+    if (held.cap !== undefined) {
+      t.cost = held.cap / UNITS_PER_DOLLAR;
+      this.opts.bus.emit("usage", { ...event, cost: t.cost });
+      return asideCounted(held.cap);
+    }
+    t.costUnknown = true;
+    this.opts.bus.emit("usage", { ...event, priceKnown: false });
+    return RUN_COST.lost;
   }
 
   // A command that came to its end by itself (choice 5). A command the list already stopped or timed out has had its
