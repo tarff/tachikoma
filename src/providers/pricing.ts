@@ -41,9 +41,13 @@ export function ratesFor(provider: string, prompt: number): Rates | undefined {
 
 // Whether the dollar limit can count this `provider:model` (release 12a plan, step 4, A1 and A2): a model in either
 // list, any Ollama model ($0, local), and any OpenRouter model, whose replies report their cost (step 11; the checks
-// file, section 3b). A ChatGPT-plan model has none, though cost() gives it 0.
+// file, section 3b). A ChatGPT-plan model has none, though cost() gives it 0. A Claude Code worker counts as priced
+// (release 12c plan, step 8, A15): its four names as src/workers/names.ts reads them, matched here because that module's
+// words lead back to this one through the budget.
+const CLAUDE_CODE = /^claude-code(-api)?(:[^]+)?$/;
 export function hasPrice(provider: string): boolean {
-  return provider.startsWith("ollama:") || provider.startsWith("openrouter:") || ratesFor(provider, 0) !== undefined;
+  const listed = ratesFor(provider, 0) !== undefined;
+  return provider.startsWith("ollama:") || provider.startsWith("openrouter:") || listed || CLAUDE_CODE.test(provider);
 }
 
 // What a request cost in dollars for the status line and the task panel: the cost its reply reported when it has one

@@ -459,9 +459,9 @@ if (chosen !== undefined) {
 
 // The launch's one budget controller (release 12a plan, step 13), made from the limits and how time counts before any
 // provider is, so every provider made here or later (by /lead, a live edit or a skill) is metered by it. Its hit reports
-// become the `limit` event, in the plan's section 3.10 form: seconds, a count, or US dollars, the unknown path as "cost"
-// with the confirmed dollars (a limit is only hit while it is set). Its fault reporter says W44 on stderr with -p; the
-// window says it red itself (App.tsx; step 20).
+// become the `limit` event, in the plan's section 3.10 form: seconds, a count, or US dollars, the unknown path and money
+// set aside for a Claude Code task (release 12c plan, step 8) as "cost" with the confirmed dollars (a limit is only hit
+// while it is set). Its fault reporter says W44 on stderr with -p; the window says it red itself (App.tsx; step 20).
 const budget = new Budget({ limits: options.limits, counts: options.timeCounts, start: launched });
 budget.onHit((reason) => {
   const s = budget.snapshot();
