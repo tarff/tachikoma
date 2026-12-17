@@ -5,10 +5,12 @@ import { lineSplitter } from "../sandbox/docker.js";
 // --verbose` gives one JSON event a line, in the shapes the design's checks recorded (check-a2-out.txt,
 // check-a3-out.txt, check-d-out.txt in the design notes). Its error output never comes here.
 
-// The start-up event's tool list and MCP servers, each as read, or "malformed" when missing or not a list of names:
-// missing or malformed evidence is never read as permission (release 12c plan, A6).
+// The start-up event's tool list and MCP servers, each as read, or "malformed" when missing or not a list (the tools:
+// not a list of names): missing or malformed evidence is never read as permission (release 12c plan, A6). An MCP
+// server's shape was never measured, so any list is read as one, each entry by its text name, or null when it has none
+// (answers.md, 20 and 25).
 export type ClaudeEvent =
-  | { kind: "start"; tools: string[] | "malformed"; mcpServers: string[] | "malformed" }
+  | { kind: "start"; tools: string[] | "malformed"; mcpServers: (string | null)[] | "malformed" }
   | { kind: "message"; text: string[]; toolCalls: { id: string; name: string; input: unknown }[] }
   | { kind: "toolResult"; id: string; isError: boolean; text: string }
   | { kind: "rateLimit"; fiveHour?: number; sevenDay?: number }
@@ -79,7 +81,9 @@ function events(line: string): ClaudeEvent[] {
       {
         kind: "start",
         tools: names(e.tools, (t) => t),
-        mcpServers: names(e.mcp_servers, (s) => (isObject(s) ? s.name : undefined)),
+        mcpServers: Array.isArray(e.mcp_servers)
+          ? e.mcp_servers.map((s) => (isObject(s) && typeof s.name === "string" ? s.name : null))
+          : "malformed",
       },
     ];
   }

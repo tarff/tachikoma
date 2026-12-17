@@ -115,10 +115,18 @@ describe("claudeStream on single lines", () => {
     }
   });
 
-  it("marks a missing MCP list, one not a list and one holding a server with no name as not well-formed", () => {
-    for (const mcp_servers of [undefined, {}, "none", null, [{ status: "connected" }], ["made-up"]]) {
+  it("marks a missing MCP list and one not a list as not well-formed", () => {
+    for (const mcp_servers of [undefined, {}, "none", null]) {
       expect(startOf(init({ mcp_servers }))).toEqual([{ kind: "start", tools: ["Read"], mcpServers: "malformed" }]);
     }
+  });
+
+  // An entry's shape was never measured (answers.md, 20 and 25): any list is read as one, each entry by its text name,
+  // or null when it has none.
+  it("reads an MCP list whatever its entries hold, null for an entry with no text name", () => {
+    const mcp_servers = [{ status: "connected" }, "made-up", { name: "made-up one" }, { name: 7 }, null];
+    const mcpServers = [null, null, "made-up one", null, null];
+    expect(startOf(init({ mcp_servers }))).toEqual([{ kind: "start", tools: ["Read"], mcpServers }]);
   });
 
   it("reads a cost only when it is a finite number of zero or more", () => {
