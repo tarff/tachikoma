@@ -1,10 +1,11 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { containerWhy } from "../../src/core/writerText.js";
 import { type DockerRun, type RunOptions } from "../../src/sandbox/docker.js";
 import { claudeImageFor } from "../../src/sandbox/claudeImage.js";
 import { type ClaudeBox, type ClaudeBoxInfo, LOGIN_IN_BOX, startClaudeBox } from "../../src/sandbox/claudeBox.js";
-import { atExit, killLine, type Room } from "../../src/sandbox/executor.js";
+import { atExit, killLine, NO_DOCKER, type Room } from "../../src/sandbox/executor.js";
 import type { Mount } from "../../src/sandbox/mounts.js";
 import { checkSignIn } from "../../src/workers/claudeAuth.js";
 import { NEVER_INHERITED } from "../../src/workers/claudeEnv.js";
@@ -59,10 +60,15 @@ const untilStopped = (opts: RunOptions) =>
 
 // The stand-in. `built`: whether the Claude Code image is there; `auth`: the sign-in check's answer, given piece by piece
 // to the stdout receiver; `claude`: the run's, given its options (by default a reader's good run).
-function fakeDocker(o: { built?: boolean; auth?: string; claude?: (opts: RunOptions) => Promise<Answer> } = {}) {
+// `down`: Docker itself not there ("missing": no docker program) or not answering ("stopped", as `docker` says when
+// its engine is not running: every call fails with that line).
+function fakeDocker(o: { built?: boolean; auth?: string; claude?: (opts: RunOptions) => Promise<Answer>; down?: "missing" | "stopped" } = {}) {
   const calls: { args: string[]; opts?: RunOptions }[] = [];
   const run: DockerRun = async (args, opts) => {
     calls.push({ args, opts });
+    if (o.down === "missing") return "missing";
+    if (o.down === "stopped") return { code: 1, out: "", err: "error during connect: the made-up engine is not running.\n" };
+    if (args[0] === "version") return ok("linux\n");
     if (args[0] === "image") return o.built === false ? { code: 1, out: "", err: "Error: No such image\n" } : ok("sha256:0\n");
     if (args[0] === "run") return ok("c0x\n");
     const program = programOf(args);
@@ -237,7 +243,18 @@ describe("a Claude Code task's own box (release 12c plan, step 15)", () => {
     const fake = fakeDocker({ built: false });
     const got = await startClaudeBox(INFO, { worker: { form: "key", key: KEY }, folder: folder(), writes: true }, "t4", "s1", fake.run);
     expect(got).toEqual({ refused: NOT_HANDED.imageNotBuilt, gone: true });
-    expect(fake.calls.map((c) => c.args.slice(0, 2))).toEqual([["image", "inspect"]]);
+    expect(fake.calls.map((c) => c.args.slice(0, 2))).toEqual([["image", "inspect"], ["version", "--format"]]);
+  });
+
+  // Step 15 review (answer 40, F): the image's look counts a Docker it cannot reach as "not built", which W98h would
+  // wrongly send the user to build; a writer's box gives W72's words with Docker's own for that (startWriterBox).
+  it("gives W72's words with Docker's own, not W98h, when Docker stopped or left PATH since the launch", async () => {
+    for (const [down, words] of [["stopped", "error during connect: the made-up engine is not running"], ["missing", NO_DOCKER]] as const) {
+      const fake = fakeDocker({ down });
+      const got = await startClaudeBox(INFO, { worker: { form: "key", key: KEY }, folder: folder(), writes: true }, "t4", "s1", fake.run);
+      expect(got).toEqual({ refused: containerWhy(words), gone: true });
+      expect(fake.calls.map((c) => c.args.slice(0, 2))).toEqual([["image", "inspect"], ["version", "--format"]]);
+    }
   });
 
   it("refuses the plan form with W98i when the login file is not there, starting nothing", async () => {

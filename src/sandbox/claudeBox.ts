@@ -12,6 +12,8 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { finished } from "node:stream/promises";
+import { errorText } from "../core/types.js";
+import { containerWhy } from "../core/writerText.js";
 import { tail } from "../exec/tail.js";
 import { runArgs, type TaskKind, TOOLS } from "../workers/claudeArgs.js";
 import type { AuthStatusRun } from "../workers/claudeAuth.js";
@@ -21,7 +23,7 @@ import { claudeStream } from "../workers/claudeStream.js";
 import { NO_TOOLS_REPORTED, NOT_HANDED, noAnswer, notStarted, reportedError } from "../workers/claudeText.js";
 import { claudeImageFor } from "./claudeImage.js";
 import { docker, type DockerRun } from "./docker.js";
-import { argvInGroup, BOX_HOME } from "./executor.js";
+import { argvInGroup, BOX_HOME, NO_DOCKER } from "./executor.js";
 import type { Mount } from "./mounts.js";
 import { startWriterBox, type WriterBoxInfo } from "./writerBox.js";
 
@@ -50,8 +52,9 @@ export const LOGIN_IN_BOX = path.posix.join(BOX_HOME, ".claude", ".credentials.j
 const ROOT = "/work";
 
 // The box, or why it was not started, in W98's words (W98f, W98k, W98h, W98i, in the hand-off's order; nothing started,
-// and the network off asks Docker nothing), or in startWriterBox's own, with whether no box is left. The image is never
-// built here. The login file is only checked to exist (`home`'s .claude/.credentials.json), never read.
+// and the network off asks Docker nothing), or in W72's words (startWriterBox's, or Docker unreachable at the image's
+// look), with whether no box is left. The image is never built here. The login file is only checked to exist (`home`'s
+// .claude/.credentials.json), never read.
 export async function startClaudeBox(
   info: ClaudeBoxInfo,
   task: ClaudeBoxTask,
@@ -63,7 +66,15 @@ export async function startClaudeBox(
   if (info.network === "off") return { refused: NOT_HANDED.networkOff, gone: true };
   const image = await claudeImageFor({ tag: info.image, project: info.project }, run);
   if (image === "project") return { refused: NOT_HANDED.projectImage, gone: true };
-  if (!image.built) return { refused: NOT_HANDED.imageNotBuilt, gone: true };
+  if (!image.built) {
+    // The look counts a Docker it cannot reach as "not built" too (claudeImageFor), and Docker is checked only at the
+    // launch: one stopped, or gone from PATH, since then is said in W72's words with Docker's own, as a writer's box
+    // says it (startWriterBox), never as an image to build (step 15 review, answer 40).
+    const up = await run(["version", "--format", "{{.Server.Os}}"]).catch((err: Error) => ({ code: 1, out: "", err: errorText(err) }));
+    if (up === "missing") return { refused: containerWhy(NO_DOCKER), gone: true };
+    if (up.code !== 0) return { refused: containerWhy((up.err.trim() || `exit code ${up.code}`).replace(/\.$/, "")), gone: true };
+    return { refused: NOT_HANDED.imageNotBuilt, gone: true };
+  }
   const { worker } = task;
   const login = path.join(home, ".claude", ".credentials.json");
   if (worker.form === "plan" && !existsSync(login)) return { refused: NOT_HANDED.noLoginFile, gone: true };

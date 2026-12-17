@@ -44,6 +44,7 @@ export interface WriterBoxInfo {
   env: Record<string, string>;
   network: "off" | "on" | SitesNet;
   labels?: Record<string, string>;
+  // Read only by a Claude Code task's box (claudeBox.ts); startWriterBox never reads them.
   project?: boolean;
   mounts?: Mount[];
 }
