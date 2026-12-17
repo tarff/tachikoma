@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, watch, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -553,6 +553,20 @@ describe("a Claude Code writer on the host", () => {
     expect(existsSync(w.copyOf())).toBe(false);
     expect(await keptCopies("s1", w.data)).toEqual([]);
     expect(w.runs()).toEqual([]);
+  });
+
+  // Answers.md, answer 44 C: a Claude Code writer whose copy cannot be made, or whose parent's copy is gone, ends as not
+  // started, so the lead reads the frame alone, never "t1 failed: t1 was not started: ..." (delegate.ts); nothing of
+  // Claude Code is started. Tachikoma's own writers on those paths are unchanged (writers.test.ts, writersNested.test.ts).
+  it("marks a Claude Code writer not started when its copy cannot be made, or its parent's copy is gone", async () => {
+    const w = world();
+    rmSync(w.project, { recursive: true });
+    const copyless = await writer(w).done;
+    const refused = /^t1 was not started: the project could not be copied: ENOENT: .*[^.]\.$/;
+    expect(copyless).toEqual({ state: "failed", text: expect.stringMatching(refused), notStarted: true });
+    const lost = await w.tasks.start("Change a.txt", { description: "lost", background: false, worker: plan, writes: true, parent: "t9" }).done;
+    expect(lost).toEqual({ state: "failed", text: "t2 was not started: t9's copy is gone.", notStarted: true });
+    expect(w.lines()).toEqual([]);
   });
 
   it("starts no MCP server, with servers configured", async () => {

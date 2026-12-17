@@ -735,10 +735,12 @@ export class Tasks {
     let working = this.opts.budget?.subagent(t.id);
     // Whether a box of its may still be there, its stop not confirmed: its room is then not given back (step 27).
     let left = false;
+    // A Claude Code writer with no copy is not started either, its text the frame alone (release 12c, answers.md 44 C).
+    const mark = t.claude ? { notStarted: true as const } : {};
     try {
       // Should that record or its copy be missing all the same, it fails with W72, never copied from the project in its
       // parent's place (answers 71 and 72).
-      if (t.parent !== undefined && from === undefined) return { state: "failed", text: writerNotStarted(t.id, parentCopyGone(t.parent)) };
+      if (t.parent !== undefined && from === undefined) return { state: "failed", text: writerNotStarted(t.id, parentCopyGone(t.parent)), ...mark };
       t.state = "running";
       t.stage = "copying";
       this.#changed();
@@ -751,7 +753,7 @@ export class Tasks {
       } finally {
         delete t.stage;
       }
-      if ("refused" in copy) return { state: "failed", text: writerNotStarted(t.id, copy.refused) };
+      if ("refused" in copy) return { state: "failed", text: writerNotStarted(t.id, copy.refused), ...mark };
       mine.copy = copy;
       // Step 26: with the sandbox live or copy, its own box over its copy's work/, shown starting (W76); one that cannot
       // start ends it as failed with W72, its copy removed once no box of its is left, else kept under its holding name.
