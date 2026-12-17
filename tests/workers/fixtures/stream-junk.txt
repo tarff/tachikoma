@@ -1,0 +1,12 @@
+this line is not JSON
+
+null
+[1,2]
+42
+"a string"
+{"subtype":"init","tools":["Read"],"mcp_servers":[]}
+{"type":"system","subtype":"hook_started","uuid":"made-up-uuid"}
+{"type":"system","subtype":"permission_denied","uuid":"made-up-uuid"}
+{"type":"made_up_kind","tools":["Read"]}
+{"type":"system","subtype":"init","tools":["Read"],"mcp_servers":[]
+text before {"type":"result","subtype":"success","is_error":false,"result":"hello","total_cost_usd":0.0012}
