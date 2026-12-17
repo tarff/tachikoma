@@ -391,6 +391,34 @@ describe("a Claude Code writer on the host", () => {
     expect((await keptCopies("s1", w.data)).map((k) => k.record.id)).toEqual(["t1"]);
   });
 
+  // Step 9's second review fixes (answers.md 30 (b)): the copy made before the sign-in check and the budget's start
+  // is removed when the writer ends as not started, whatever refused it.
+  it.each([
+    ["a sign-in refusal", (w: World): void => void (w.env.TACHI_TEST_TASKS_AUTH = "auth-api-key"), plan],
+    ["the program not found", (_: World): void => {}, plan],
+    ["the key not set", (w: World): void => void delete w.env.ANTHROPIC_API_KEY, key],
+    ["the budget's refusal", (_: World): void => {}, key],
+  ] as const)("removes the copy of a writer not started for %s", async (name, set, worker) => {
+    const budget = new Budget({ limits: { requests: 1, cost: 10 * U, time: HOUR } });
+    const w = world({ budget, ...(name === "the program not found" ? { noProgram: true as const } : {}) });
+    set(w);
+    const hold = path.join(w.top, "hold");
+    if (name === "the budget's refusal") w.env.TACHI_TEST_TASKS_HOLD = hold;
+    const t = writer(w, worker);
+    if (name === "the budget's refusal") {
+      await appears(`${hold}.seen`);
+      expect(existsSync(path.join(w.copyOf(), "work"))).toBe(true);
+      budget.takeRequest();
+      writeFileSync(hold, "");
+    }
+    const r = await t.done;
+    expect([r.state, r.notStarted]).toEqual(["failed", true]);
+    expect(r.text.endsWith(`\n\n${nothingMerged("t1", NOT_MERGED.failed, false)}`)).toBe(true);
+    expect(existsSync(w.copyOf())).toBe(false);
+    expect(await keptCopies("s1", w.data)).toEqual([]);
+    expect(w.runs()).toEqual([]);
+  });
+
   it("starts no MCP server, with servers configured", async () => {
     const touched: string[] = [];
     const mcp = new Proxy({}, { get: (_, name) => void touched.push(String(name)) }) as unknown as Servers;
@@ -510,6 +538,32 @@ describe("a Claude Code task's money", () => {
     expect(r).toEqual({ state: "failed", text: "made-up listener failure" });
     expect(w.usage).toEqual([{ provider: "claude-code-api", usage: TOKENS, cost: 0.0012, task: "t1" }]);
     expect(budget.snapshot()).toMatchObject({ cost: { used: 4 * U + COST }, aside: [], counted: [], keyRunning: false });
+  });
+
+  // Step 9's second review fixes (answers.md 30 (a)): an end of the hold that throws is tried again, so the money set
+  // aside is let go and the lead's next request admitted, and the usage event still goes out once.
+  it("lets go of a key task's hold, sending one usage event, when ending the hold throws once", async () => {
+    const budget = limited();
+    const start = budget.startClaude.bind(budget);
+    let failures = 0;
+    budget.startClaude = (id, form): ReturnType<Budget["startClaude"]> => {
+      const s = start(id, form);
+      if ("refused" in s) return s;
+      return {
+        cap: s.cap,
+        end: (how): void => {
+          if (failures++ === 0) throw new Error("made-up end failure");
+          s.end(how);
+        },
+      };
+    };
+    const w = world({ budget });
+    const r = await reader(w, key).done;
+    expect(r).toEqual({ state: "failed", text: "made-up end failure" });
+    expect(failures).toBe(2);
+    expect(budget.snapshot()).toMatchObject({ cost: { used: 4 * U + COST }, aside: [], counted: [], keyRunning: false });
+    expect(() => budget.takeRequest()).not.toThrow();
+    expect(w.usage).toEqual([{ provider: "claude-code-api", usage: TOKENS, cost: 0.0012, task: "t1" }]);
   });
 
   it("gives W101d when a key task answers with a cost that cannot be read", async () => {

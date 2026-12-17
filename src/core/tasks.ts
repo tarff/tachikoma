@@ -22,7 +22,7 @@ import { afterAnswer, asideCounted, keyCost, NOT_HANDED, nothingLeft, planList, 
 import { readWorker } from "../workers/names.js";
 import { type Budget, BudgetRefusal, type ClaudeEnd, type ClaudeStart, type Reason, UNITS_PER_DOLLAR } from "./budget.js";
 import { backgroundKillFailed, backgroundStopped, subagentNotStarted, subagentStopped } from "./budgetText.js";
-import { Bus, type ErrorEvent } from "./bus.js";
+import { Bus, type ErrorEvent, type Events } from "./bus.js";
 import type { Own, Owner, PermissionGate } from "./permissions.js";
 import { subagentPrompt, writerSubagentPrompt } from "./prompt.js";
 import { type Ended, Session, truncate, truncateLeaving } from "./session.js";
@@ -1183,16 +1183,22 @@ export class Tasks {
           this.#step(t, e, own);
         },
       });
-      // The hold is let go first, so a usage listener that throws never has it ended, and its event sent, twice.
+      // The hold is ended first and only then let go of, and its usage event sent last: an end that throws is tried
+      // again on the way out, and a usage listener that throws never has the hold ended, or the event sent, twice.
+      const { line: cost, usage } = this.#settle(t, form, start, end, tokens);
       held = undefined;
-      const cost = this.#settle(t, form, start, end, tokens);
+      if (usage) this.opts.bus.emit("usage", usage);
       if (end.kind === "stopped") return null;
       if (end.kind === "failed") return { state: "failed", text: end.why };
       const line = afterAnswer(workerName(form, model), Date.now() - t.started, cost);
       return { state: "done", text: `${truncateLeaving(end.answer, line.length + 1)}\n${line}` };
     } finally {
-      // Ended on every way out: a hold never ended would keep its money set aside, and the lead refused, for good.
-      if (held) this.#settle(t, form, held, end, tokens);
+      // Ended on every way out: a hold never ended would keep its money set aside, and the lead refused, for good. A
+      // hold still here was never ended, or its end threw: it is ended now, and its usage event sent.
+      if (held) {
+        const { usage } = this.#settle(t, form, held, end, tokens);
+        if (usage) this.opts.bus.emit("usage", usage);
+      }
       working?.();
       if (!copy) this.#release(); // a writer's, after its copy's end (#writer)
     }
@@ -1222,35 +1228,33 @@ export class Tasks {
 
   // A Claude Code task's money at its run's end (release 12c plan, step 9), with W101's cost part. A plan task's figure
   // is kept on it, never settled and never sent as a usage event. A key task's hold is ended with its reported cost,
-  // "never started" or "lost" (no run's end: an error on the way), and one usage event tells the session's totals what
-  // the budget counted: the reported cost; a capped lost one's whole sum; an uncapped lost one's charge of unknown size
-  // (stats.ts), which the status line marks. Usage events never reach the budget, which metered.ts alone settles.
-  #settle(t: SubagentTask, form: WorkerForm, held: { cap: number | undefined; end: (how: ClaudeEnd) => void }, end: ClaudeRunEnd | undefined, tokens: Usage | undefined): string {
+  // "never started" or "lost" (no run's end: an error on the way), and one usage event, given back for #claude to send
+  // once the hold is let go of, tells the session's totals what the budget counted: the reported cost; a capped lost
+  // one's whole sum; an uncapped lost one's charge of unknown size (stats.ts), which the status line marks. Usage
+  // events never reach the budget, which metered.ts alone settles.
+  #settle(t: SubagentTask, form: WorkerForm, held: { cap: number | undefined; end: (how: ClaudeEnd) => void }, end: ClaudeRunEnd | undefined, tokens: Usage | undefined): { line: string; usage?: Events["usage"][0] } {
     const usd = end === undefined || end.cost === "not reported" ? undefined : end.cost;
     if (form === "plan") {
-      if (usd === undefined) return RUN_COST.plan;
+      if (usd === undefined) return { line: RUN_COST.plan };
       t.cost = usd;
-      return planList(units(usd));
+      return { line: planList(units(usd)) };
     }
     if (end && !end.started) {
       held.end("never started");
-      return RUN_COST.lost;
+      return { line: RUN_COST.lost };
     }
     held.end(usd === undefined ? "lost" : { usd });
     const event = { provider: t.model, usage: tokens ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, task: t.id };
     if (usd !== undefined) {
       t.cost = usd;
-      this.opts.bus.emit("usage", { ...event, cost: usd });
-      return keyCost(units(usd));
+      return { line: keyCost(units(usd)), usage: { ...event, cost: usd } };
     }
     if (held.cap !== undefined) {
       t.cost = held.cap / UNITS_PER_DOLLAR;
-      this.opts.bus.emit("usage", { ...event, cost: t.cost });
-      return asideCounted(held.cap);
+      return { line: asideCounted(held.cap), usage: { ...event, cost: t.cost } };
     }
     t.costUnknown = true;
-    this.opts.bus.emit("usage", { ...event, priceKnown: false });
-    return RUN_COST.lost;
+    return { line: RUN_COST.lost, usage: { ...event, priceKnown: false } };
   }
 
   // A command that came to its end by itself (choice 5). A command the list already stopped or timed out has had its
