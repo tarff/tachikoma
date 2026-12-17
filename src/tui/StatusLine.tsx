@@ -5,6 +5,7 @@ import type { BudgetSnapshot } from "../core/budget.js";
 import { costPart, requestsPart, timePart } from "../core/budgetText.js";
 import { type Mode, visible } from "../core/permissions.js";
 import { SEARCH_WORDS } from "../search/words.js";
+import { ownRequests, planAllowance } from "../workers/claudeText.js";
 import { type Colour, type Look, type Palette, type Theme, ThemeContext } from "./theme.js";
 
 // The status line's parts, and `tools`, the line under it (release 3 design, "On screen"); `tasks`,
@@ -39,6 +40,11 @@ export interface StatusInfo {
   // The budget controller's snapshot (release 12a plan, step 22): a part whose limit is set says what is used of it;
   // with no limit set, every part is as without it.
   budget?: BudgetSnapshot;
+  // While a Claude Code task runs (release 12c plan, step 19): the request limit counts Tachikoma's own requests only
+  // (W104); and the plan's 5-hour and 7-day allowance figures a running plan task last reported, each a share from 0 to
+  // 1, when it has reported both (W103).
+  claudeRunning?: boolean;
+  allowance?: { fiveHour: number; sevenDay: number };
 }
 
 // The unit is picked after rounding, so 999,999 shows as 1.0M, not 1000.0k.
@@ -50,6 +56,8 @@ export const k = (n: number) => {
 
 // The share of the context window in use, rounded as "% left" is.
 const used = (i: StatusInfo) => Math.round((100 * i.context) / i.contextWindow!);
+// An allowance's share as a whole percent, rounded to the nearest as the context's is (answers.md item 47).
+const percent = (share: number) => Math.round(100 * share);
 
 // claude-hud's bar (`coloredBar` and `getContextColor` in its src/render/colors.ts, 0.0.4): ten cells,
 // filled in proportion to the share used, green, then yellow from 70% used and red from 85%.
@@ -121,8 +129,10 @@ export function pieces(s: LineSegment, i: StatusInfo, p: Palette, look: Look): P
       // With a dollar limit, the controller's confirmed dollars and unknown count (W41).
       if (i.budget?.cost.max !== undefined) return [{ text: costPart(i.lead, i.budget), ...limitColour(i.budget.cost, p, p.success) }];
       return [{ text: costText(i.lead, i.cost, i.costUnknown), color: p.success }];
-    case "requests": // shown only with a request limit (zero, below); no colour of its own below 80% (W43)
-      return [{ text: requestsPart(i.budget!), ...limitColour(i.budget!.requests, p) }];
+    case "requests": { // shown only with a request limit (zero, below); no colour of its own below 80% (W43)
+      const r = i.budget!.requests; // W104's words while a Claude Code task runs
+      return [{ text: i.claudeRunning ? ownRequests(r.used, r.max!) : requestsPart(i.budget!), ...limitColour(r, p) }];
+    }
     case "mode":
       return [{ text: "perm", color: p.muted }, { text: " " }, { text: i.mode, color: look.color ? MODE_COLOR[i.mode] : undefined }];
     case "errors": // shown only once there is one (zero, below)
@@ -150,8 +160,10 @@ export function pieces(s: LineSegment, i: StatusInfo, p: Palette, look: Look): P
       }
       return [{ text: `⏱ ${duration(i.elapsed)}`, dim: true }];
     }
-    case "tasks":
-      return [{ text: `${i.running} running`, color: p.warning }];
+    case "tasks": {
+      const a = i.allowance;
+      return [{ text: a ? planAllowance(i.running, percent(a.fiveHour), percent(a.sevenDay)) : `${i.running} running`, color: p.warning }];
+    }
   }
 }
 

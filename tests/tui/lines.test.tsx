@@ -234,6 +234,49 @@ describe("taskRows", () => {
     expect(shown([command({ state: "failed", code: null, signal: "SIGKILL", ended: now - 2_000 })])).toEqual(["✗ t4 npm run dev", "  ⎿ shell · 10s"]);
   });
 
+  // Release 12c plan, step 19: a Claude Code task's row names it with W91 where the model goes, and its cost as W102:
+  // a plan task's `plan` alone until Claude Code reports a figure, then `plan · list {dollars}` (answers.md item
+  // 47); a key task's dollars as today, with `+` when not reported.
+  describe("a Claude Code task's row", () => {
+    const claude = (model: string, over: Partial<Task> = {}) =>
+      task({ model, claude: model.startsWith("claude-code-api") ? "key" : "plan", cost: 0, ...over } as Partial<Task>);
+    const ended = { state: "done", ended: now - 2_000 } as const;
+
+    it("names each of the four forms with W91, waiting, running and ended", () => {
+      const names = [
+        ["claude-code", "Claude Code"],
+        ["claude-code:opus", "Claude Code (opus)"],
+        ["claude-code-api", "Claude Code on the API key"],
+        ["claude-code-api:opus", "Claude Code on the API key (opus)"],
+      ] as const;
+      for (const [model, name] of names) {
+        const cost = model.startsWith("claude-code-api") ? "$0.00" : "plan";
+        expect(taskRows([claude(model, { state: "waiting" })], 10, now)[1]!.text).toBe(`⎿ ${name} · waiting`);
+        expect(taskRows([claude(model)], 10, now)[1]!.text).toBe(`⎿ ${name} · 12s · ↓ 1.2k tokens · ${cost} · read_file src/auth/oauth.ts`);
+        expect(taskRows([claude(model, ended)], 10, now)[1]!.text).toBe(`⎿ ${name} · 10s · ↓ 1.2k tokens · ${cost}`);
+      }
+    });
+
+    it("shows a plan task's cost as plan alone until a figure is reported, then plan · list {dollars}", () => {
+      expect(taskRows([claude("claude-code", ended)], 10, now)[1]!.text).toBe("⎿ Claude Code · 10s · ↓ 1.2k tokens · plan");
+      expect(taskRows([claude("claude-code", { ...ended, cost: 0.4213 })], 10, now)[1]!.text).toBe(
+        "⎿ Claude Code · 10s · ↓ 1.2k tokens · plan · list $0.42",
+      );
+      expect(taskRows([claude("claude-code:opus", { cost: 1.5 })], 10, now)[1]!.text).toBe(
+        "⎿ Claude Code (opus) · 12s · ↓ 1.2k tokens · plan · list $1.50 · read_file src/auth/oauth.ts",
+      );
+    });
+
+    it("shows a key task's dollars as today, with a + when its cost was not reported", () => {
+      expect(taskRows([claude("claude-code-api", { ...ended, cost: 0.4213 })], 10, now)[1]!.text).toBe(
+        "⎿ Claude Code on the API key · 10s · ↓ 1.2k tokens · $0.42",
+      );
+      expect(taskRows([claude("claude-code-api:opus", { ...ended, state: "failed", costUnknown: true })], 10, now)[1]!.text).toBe(
+        "⎿ Claude Code on the API key (opus) · 10s · ↓ 1.2k tokens · $0.00+",
+      );
+    });
+  });
+
   it("counts a command in the +N more of a panel too short for every row", () => {
     const tasks = [task({ id: "t1" }), command({ id: "t2" }), command({ id: "t3" })];
     expect(shown(tasks, 4)).toEqual(["◐ t1 find the login code", expect.stringContaining("⎿ claude-haiku-5-5"), "  +2 more"]);

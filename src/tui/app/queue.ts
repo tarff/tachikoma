@@ -44,7 +44,7 @@ import { workerName } from "../../workers/claudeText.js";
 import { readWorker } from "../../workers/names.js";
 import type { Fns, WindowMemory } from "../App.js";
 import { typeOf, unquoted } from "../clipboard.js";
-import { asBlock, callLines, type Line } from "../describe.js";
+import { asBlock, callLines, type Line, stepLines } from "../describe.js";
 import { conversationLines } from "../fold.js";
 import { markdownLines } from "../markdown.js";
 import { offers } from "../menus.js";
@@ -235,7 +235,7 @@ export const queue = (ui: UI, fns: Fns) => {
       // commands plan, Task 9); the list, stopping and mistakes print.
       if (command === "/tasks") {
         const t = fns.recordToOpen(text);
-        return t ? fns.openDetail(fns.recordOf(t), recordPrinted(t)) : fns.say(...fns.tasksCommand(words));
+        return t ? fns.openDetail(fns.recordOf(t), recordPrinted(t), t) : fns.say(...fns.tasksCommand(words));
       }
       if (command === "/budget" && ui.budget) return budgetCommand(ui.budget, words);
       if (command === "/lead" && !listing) return await leadTo(words.join(" "));
@@ -687,6 +687,8 @@ export const queue = (ui: UI, fns: Fns) => {
   const recordOf = (t: Task, palette: Palette = ui.palette): Line[] => {
     if (t.kind === "command") return commandRecord(t);
     const calls = callLines(t.messages, ui.run.options.names);
+    // A Claude Code task's steps, its own text between its calls (release 12c plan, step 19); a subagent's calls alone.
+    const steps = t.claude ? stepLines(t.messages, ui.run.options.names) : calls;
     const width = textWidth(ui.frame.current.columns, ui.fullNow.current);
     const end =
       t.state === "done"
@@ -695,7 +697,7 @@ export const queue = (ui: UI, fns: Fns) => {
     // A writer waiting in line for a container is `running` to show W76's words (Tasks, #shown), but has not started:
     // `waiting`, as one waiting for a place (release 12b plan, step 27's review).
     const state = t.stage === "container" ? "waiting" : t.state;
-    return [gray(`${t.id} (${t.description}), ${state}: ${calls.length} tool call${calls.length === 1 ? "" : "s"}`), ...calls, ...end];
+    return [gray(`${t.id} (${t.description}), ${state}: ${calls.length} tool call${calls.length === 1 ? "" : "s"}`), ...steps, ...end];
   };
   // The record as `[` prints it (handover.tsx, printOut), which draws each line's text and colour only: its answer laid
   // out as with no colour, inline code keeping its backticks and a code block its fence lines, at the same width (the
@@ -1413,6 +1415,7 @@ export const queue = (ui: UI, fns: Fns) => {
   return {
     submit, next, recordToOpen, perform, tasksCommand, recordOf, pick, closePicker, leave, stillRunning, startFresh, resume,
     pickSession, closeSessions, branch, rename, exportTo, mcpAction, closeMcp, between, switchHooked, switchAllowed,
+    recordPrinted,
   };
 };
 

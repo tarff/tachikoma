@@ -1,9 +1,10 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { renderToString, Text } from "ink";
+import type { Task } from "../../core/tasks.js";
 import { settingsDir, shownFile } from "../../settings.js";
 import type { Fns } from "../App.js";
-import type { Line } from "../describe.js";
+import { type Line, screen as escaped } from "../describe.js";
 import { type Detail, opened } from "../DetailView.js";
 import { change } from "../editor.js";
 import { editFile, editorCommand, editText, NOT_FOUND } from "../external.js";
@@ -12,6 +13,9 @@ import { type Draft, spansIn } from "../pictures.js";
 import { PASTE_OFF, PASTE_ON } from "../terminal.js";
 import { ERASE_LINE, FROM, type Printed, WAITING } from "./constants.js";
 import type { UI } from "./state.js";
+
+// Each open view of a running Claude Code task, and that task (refreshDetail).
+const live = new WeakMap<Detail, Task>();
 
 export const handover = (ui: UI, fns: Fns) => {
   // The detail view opens over the conversation, though not over a question, which closes it (bindAsk, App.tsx): what a
@@ -24,12 +28,26 @@ export const handover = (ui: UI, fns: Fns) => {
     ui.lastPress.current = null;
   };
   // `printed`: what `[` prints instead, where it differs (DetailView.tsx, Detail). The width is the view's as last
-  // drawn, for a turn started before a resize.
-  const openDetail = (lines: Line[], printed?: Line[]) => {
+  // drawn, for a turn started before a resize. `task`: the task whose record it is; a running Claude Code task's is
+  // built again as it changes (refreshDetail).
+  const openDetail = (lines: Line[], printed?: Line[], task?: Task) => {
     if (ui.questions.current.length) return fns.say(...lines);
     ui.detail.current = opened(lines, ui.frame.current.columns - 1, printed);
+    if (task?.kind === "subagent" && task.claude && (task.state === "running" || task.state === "waiting"))
+      live.set(ui.detail.current, task);
     fns.unselect();
     ui.rerender((n) => n + 1);
+  };
+  // An open view of a running Claude Code task, when that task changed (release 12c plan, step 19): its record built
+  // again from recordOf and put in the open view in place of the lines it held, the place it was scrolled to kept; once
+  // the task has ended, never again. A view of anything else holds the lines it was opened with.
+  const refreshDetail = () => {
+    const d = ui.detail.current;
+    const task = d && live.get(d);
+    if (!task) return;
+    d.rows.replace(0, d.rows.lines.length, fns.recordOf(task).map(escaped));
+    d.printed?.replace(0, d.printed.lines.length, fns.recordPrinted(task).map(escaped));
+    if (task.state !== "running" && task.state !== "waiting") live.delete(d);
   };
   const closeDetail = () => {
     if (!ui.detail.current) return;
@@ -292,6 +310,6 @@ export const handover = (ui: UI, fns: Fns) => {
   };
   return {
     unselect, openDetail, closeDetail, printOut, reader, comeBack, switchScreen, away, editorFailed, externalEditor,
-    openFile, editDraft,
+    openFile, editDraft, refreshDetail,
   };
 };

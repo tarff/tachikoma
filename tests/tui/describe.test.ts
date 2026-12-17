@@ -14,6 +14,7 @@ import {
   describe as lines,
   previewStyles,
   screen,
+  stepLines,
   target,
   withoutTrailingRows,
 } from "../../src/tui/describe.js";
@@ -570,6 +571,26 @@ describe("callLines", () => {
     const result = shellResult("", "out");
     expect(record("read_file", { path: "log.txt" }, result)).toBe(`● read_file\n  path: log.txt\n  ⎿ ${result}`);
     expect(record("mcp__s__shell", {}, result)).toBe(`● s shell\n  ⎿ ${result}`);
+  });
+});
+
+// Release 12c plan, step 19: a Claude Code task's steps in order, its own text between its calls as it wrote it, each
+// call as callLines gives it, with its result.
+describe("stepLines", () => {
+  it("gives Claude Code's own text and its calls in the order they came, each call with its result", () => {
+    const messages = [
+      { role: "assistant", parts: [{ type: "text", text: "I will read a.txt." }, { type: "tool_call", id: "c1", name: "Read", input: { file_path: "a.txt" } }] },
+      { role: "user", parts: [{ type: "tool_result", callId: "c1", output: "1\thello", isError: false }] },
+      { role: "assistant", parts: [{ type: "text", text: "It says hello.\nDone." }] },
+      { role: "assistant", parts: [{ type: "tool_call", id: "c2", name: "Grep", input: { pattern: "x" } }] },
+    ] satisfies Message[];
+    expect(stepLines(messages)).toEqual([
+      { text: "I will read a.txt." },
+      { text: "● Read\n  file_path: a.txt\n  ⎿ 1\thello", color: "muted" },
+      { text: "It says hello.\nDone." },
+      { text: "● Grep\n  pattern: x\n  ⎿ (not finished)", color: "muted" },
+    ]);
+    expect(stepLines(messages).filter((l) => l.color === "muted")).toEqual(callLines(messages));
   });
 });
 

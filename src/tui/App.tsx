@@ -8,7 +8,7 @@ import type { Bus, ErrorEvent, Events } from "../core/bus.js";
 import { type Ask, type MergeChanges, type Mode, type Owner, type Protection, visible } from "../core/permissions.js";
 import type { Session } from "../core/session.js";
 import type { Stats } from "../core/stats.js";
-import type { Tasks } from "../core/tasks.js";
+import type { SubagentTask, Tasks } from "../core/tasks.js";
 import { errorText, type Message, type Provider } from "../core/types.js";
 import { showsChanges } from "../core/writerText.js";
 import type { Workspace } from "../exec/workspace.js";
@@ -237,6 +237,7 @@ export interface Fns {
   endRun: OutputArea["endRun"]; make: OutputArea["make"]; lookUpWindow: OutputArea["lookUpWindow"];
   submit: QueueArea["submit"]; next: QueueArea["next"]; recordToOpen: QueueArea["recordToOpen"]; leave: QueueArea["leave"];
   perform: QueueArea["perform"]; tasksCommand: QueueArea["tasksCommand"]; recordOf: QueueArea["recordOf"];
+  recordPrinted: QueueArea["recordPrinted"];
   pick: QueueArea["pick"]; closePicker: QueueArea["closePicker"]; stillRunning: QueueArea["stillRunning"];
   startFresh: QueueArea["startFresh"]; resume: QueueArea["resume"];
   pickSession: QueueArea["pickSession"]; closeSessions: QueueArea["closeSessions"]; branch: QueueArea["branch"];
@@ -246,6 +247,7 @@ export interface Fns {
   settle: PictureReadsArea["settle"]; newPicture: PictureReadsArea["newPicture"];
   imagePaste: PictureReadsArea["imagePaste"]; pastePictures: PictureReadsArea["pastePictures"];
   unselect: HandoverArea["unselect"]; openDetail: HandoverArea["openDetail"]; closeDetail: HandoverArea["closeDetail"];
+  refreshDetail: HandoverArea["refreshDetail"];
   printOut: HandoverArea["printOut"]; reader: HandoverArea["reader"]; comeBack: HandoverArea["comeBack"];
   switchScreen: HandoverArea["switchScreen"]; away: HandoverArea["away"]; editorFailed: HandoverArea["editorFailed"];
   externalEditor: HandoverArea["externalEditor"]; openFile: HandoverArea["openFile"];
@@ -276,6 +278,10 @@ export function App(props: AppProps) {
   const ui = useAppState(props);
   const theme = useContext(ThemeContext); // for the status line's rows (statusLines), as it reads the theme itself
   const statusHeld = useRef<number | null>(null); // the width the status line last needed two rows at (statusRows)
+  // The plan's allowance figures each Claude Code plan task last reported, numbered in the order they came, for the
+  // status line (release 12c plan, step 19): Tasks puts a new object on the task at each report (#step).
+  const reported = useRef(new Map<string, { figures: NonNullable<SubagentTask["allowance"]>; order: number }>());
+  const reports = useRef(0);
   // Every area's functions, made again at each drawing, as App's own were: each reads this drawing's `ui` and calls
   // the others through this drawing's `fns`, so a function keeps the drawing it was made in (state.ts, fullNow).
   const fns = {} as Fns;
@@ -513,6 +519,7 @@ export function App(props: AppProps) {
         latest.current.endRun();
         sayNotice({ text: `${t.id} ${t.state === "done" ? "finished" : t.state}`, color: "muted" });
       }
+      latest.current.refreshDetail(); // an open view of a running Claude Code task (release 12c plan, step 19)
       ui.rerender((n) => n + 1);
       latest.current.next();
     };
@@ -796,7 +803,7 @@ export function App(props: AppProps) {
   const handlers = {
     say: fns.say, note: fns.note, noteAlone: fns.noteAlone, endRun: fns.endRun, closeDetail: fns.closeDetail, comeBack: fns.comeBack,
     next: fns.next, lookUpWindow: fns.lookUpWindow, onMouse: fns.onMouse, putFold: fns.putFold, onSettings: fns.onSettings,
-    onKeys: fns.onKeys, settle: fns.settle, dropChord: fns.dropChords,
+    onKeys: fns.onKeys, settle: fns.settle, dropChord: fns.dropChords, refreshDetail: fns.refreshDetail,
   };
   const latest = useRef(handlers);
   latest.current = handlers;
@@ -965,6 +972,19 @@ export function App(props: AppProps) {
   );
   const laid = layout(prompt.text, promptWidth(ui.columns));
   const offered = ui.full && ui.picker ? listRows(ui.picker, "") : [];
+  // While a Claude Code task runs, the latest figures any running plan task reported, once it has reported both (W103;
+  // answers.md item 47). Worked out while drawing, as `statusHeld` below.
+  const claudeTasks = ui.tasks.all.filter((t): t is SubagentTask => t.kind === "subagent" && t.claude !== undefined && t.state === "running");
+  for (const t of claudeTasks)
+    if (t.claude === "plan" && t.allowance && reported.current.get(t.id)?.figures !== t.allowance)
+      reported.current.set(t.id, { figures: t.allowance, order: ++reports.current });
+  const allowance = claudeTasks
+    .flatMap((t) => {
+      const r = t.claude === "plan" ? reported.current.get(t.id) : undefined;
+      const { fiveHour, sevenDay } = r?.figures ?? {};
+      return r && fiveHour !== undefined && sevenDay !== undefined ? [{ fiveHour, sevenDay, order: r.order }] : [];
+    })
+    .sort((a, b) => b.order - a.order)[0];
   const statusInfo: StatusInfo = {
     lead: ui.session.lead.id,
     context: ui.stats.context,
@@ -979,6 +999,8 @@ export function App(props: AppProps) {
     branch: ui.branch,
     elapsed: ui.now - ui.started.current,
     running: ui.tasks.running,
+    ...(claudeTasks.length > 0 && { claudeRunning: true }),
+    ...(allowance && { allowance: { fiveHour: allowance.fiveHour, sevenDay: allowance.sevenDay } }),
     ...memoryMarker(ui.memory?.service.state),
     ...indexProgress(ui.searchService?.state),
     ...(ui.budget && { budget: ui.budget.controller.snapshot() }),

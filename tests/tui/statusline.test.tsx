@@ -513,6 +513,33 @@ describe("StatusLine's limits", () => {
     expect(frame(info, ["requests", "mode"])).toBe(" perm ask");
   });
 
+  // Release 12c plan, step 19 (W103, W104): while a Claude Code task runs, the requests part says the limit counts
+  // Tachikoma's own requests; the tasks part adds a running plan task's allowance figures once it has reported both,
+  // each share as a whole percent, rounded to the nearest (answers.md item 47).
+  describe("Claude Code on screen", () => {
+    it("says W104 in the requests part while a Claude Code task runs, with a request limit only", () => {
+      expect(formatSegment("requests", { ...requests(12), claudeRunning: true })).toBe("12 of 50 requests (Tachikoma's own)");
+      expect(pieces("requests", { ...requests(40), claudeRunning: true }, dark, on)).toEqual([
+        { text: "40 of 50 requests (Tachikoma's own)", color: dark.warning },
+      ]);
+      expect(formatSegment("requests", requests(12))).toBe("12 of 50 requests");
+      expect(frame({ ...info, claudeRunning: true }, ["requests", "mode"])).toBe(" perm ask");
+    });
+
+    it("says W103 in the tasks part with a running plan task's figures, as whole percents rounded to the nearest", () => {
+      expect(frame({ ...info, running: 2, allowance: { fiveHour: 0.825, sevenDay: 0.004 } }, ["errors", "tasks"])).toBe(
+        " 2 errors | 2 running · plan 5h 83% · 7d 0%",
+      );
+      expect(formatSegment("tasks", { ...info, running: 1, allowance: { fiveHour: 0.25, sevenDay: 0.5 } })).toBe(
+        "1 running · plan 5h 25% · 7d 50%",
+      );
+      expect(formatSegment("tasks", { ...info, running: 1, allowance: { fiveHour: 0.824, sevenDay: 1 } })).toBe(
+        "1 running · plan 5h 82% · 7d 100%",
+      );
+      expect(formatSegment("tasks", { ...info, running: 1 })).toBe("1 running");
+    });
+  });
+
   it("draws the whole line as today with no limit set", () => {
     for (const i of [info, { ...info, cost: 0, input: 0, output: 0, errors: 0 }, { ...info, costUnknown: true, running: 1 }]) {
       const today = { ...i, budget: snap({ time: { used: 5 * 60_000, max: undefined }, requests: { used: 3, max: undefined }, cost: { used: D, max: undefined }, unknown: 2 }) };

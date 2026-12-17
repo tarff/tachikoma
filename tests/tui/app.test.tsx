@@ -21051,6 +21051,25 @@ describe("budget in the window", () => {
     expect([budget.snapshot().cost.max, budget.snapshot().requests.max]).toEqual([undefined, undefined]);
   });
 
+  // Release 12c plan, step 19: with no cost limit the cost part reads the session's totals, which a key task started
+  // with no cost cap and ended with no cost reported marks as unknown (step 9's usage event), so it shows the `+`.
+  it("budget: Claude Code on screen: the cost part shows the unknown-cost mark once an uncapped key task ends with no " +
+    "cost, with no cost limit set", async () => {
+    const budget = new Budget();
+    const claude = claudeCode();
+    claude.env.TACHI_TEST_STANDIN_CLAUDE = "no-result"; // its text, then an exit with no result line
+    const { app, tasks } = await mount([], { budget, ...priced(claude), segments: ["cost", "mode"] });
+    onTestFinished(async () => {
+      tasks.close();
+      await tasks.finishing();
+    });
+    await untilOnScreen(app, " perm ask");
+    const t = tasks.start("Read a.txt", { description: "look", background: true, worker: { form: "key" } });
+    await t.done;
+    expect(t.state).toBe("failed");
+    await untilOnScreen(app, " $0.00+ | perm ask");
+  });
+
   // A18: the check counts each running or waiting subagent's own model, not only the worker a new one would get.
   it("budget: removing the time limit while a running subagent's model has no price and the cost limit stands is refused " +
     "with W22 naming that model", async () => {
@@ -21299,6 +21318,117 @@ describe("budget in the window", () => {
     expect(close).not.toHaveBeenCalled();
     kill();
     await waitFor(() => close.mock.calls.length === 1);
+  });
+});
+
+// Release 12c plan, step 19: a Claude Code task in the window, as Tasks keeps it (step 9): its form, the plan's
+// allowance figures it last reported, and its steps as messages. Each task here is put on the list as the writer test
+// above puts one (`says waiting in /tasks t1's record ...`), and changed as Tasks changes one, which then says so on
+// the bus.
+describe("Claude Code on screen", () => {
+  const subagent = (id: string, over: Partial<SubagentTask>): SubagentTask => ({
+    kind: "subagent", id, description: "look", task: "look", model: "fake:w", background: true, state: "running",
+    started: Date.now(), output: 0, cost: 0, costUnknown: false, lastTool: null, shown: true, messages: [],
+    done: new Promise<never>(() => {}), ...over,
+  });
+  const plan = (id: string, allowance?: SubagentTask["allowance"]) =>
+    subagent(id, { model: "claude-code", claude: "plan", ...(allowance && { allowance }) });
+  const said = (text: string): Message => ({ role: "assistant", parts: [{ type: "text", text }] });
+  const called = (id: string, name: string, input: unknown): Message => ({ role: "assistant", parts: [{ type: "tool_call", id, name, input }] });
+  const answered = (id: string, output: string): Message => ({ role: "user", parts: [{ type: "tool_result", callId: id, output, isError: false }] });
+  const flat = (app: ReturnType<typeof render>) => app.lastFrame()!.replaceAll(/ *\n */g, " ");
+
+  it("Claude Code on screen: the status line says W103 with the latest figures of a running plan task, and W104 " +
+    "with a request limit", async () => {
+    const budget = new Budget({ limits: { requests: 50 } });
+    const { app, tasks, bus } = await mount([], { budget, segments: ["requests", "tasks"] });
+    await untilOnScreen(app, " 0 of 50 requests");
+    const t1 = plan("t1", { fiveHour: 0.825, sevenDay: 0.004 });
+    tasks.all.push(t1);
+    bus.emit("tasks");
+    await untilOnScreen(app, " 0 of 50 requests (Tachikoma's own) | 1 running · plan 5h 83% · 7d 0%");
+    // A second plan task's later report is shown; then the first's newer one.
+    const t2 = plan("t2", { fiveHour: 0.3, sevenDay: 0.4 });
+    tasks.all.push(t2);
+    bus.emit("tasks");
+    await untilOnScreen(app, "2 running · plan 5h 30% · 7d 40%");
+    t1.allowance = { fiveHour: 0.9, sevenDay: 0.1 };
+    bus.emit("tasks");
+    await untilOnScreen(app, "2 running · plan 5h 90% · 7d 10%");
+    // Once the task that reported last has ended, the figures are those of the plan task still running.
+    t1.state = "done";
+    t1.ended = Date.now();
+    bus.emit("tasks");
+    await untilOnScreen(app, "1 running · plan 5h 30% · 7d 40%");
+    t2.state = "done";
+    t2.ended = Date.now();
+    bus.emit("tasks");
+    await waitFor(() => !flat(app).includes("Tachikoma's own"));
+    await untilOnScreen(app, " 0 of 50 requests");
+    expect(flat(app)).not.toContain("running");
+  });
+
+  it("Claude Code on screen: the tasks part stays as today for a plan task with one figure, and for a key task, which " +
+    "still turns the requests part to W104", async () => {
+    const budget = new Budget({ limits: { requests: 50 } });
+    const { app, tasks, bus } = await mount([], { budget, segments: ["requests", "tasks"] });
+    tasks.all.push(plan("t1", { fiveHour: 0.5 }), subagent("t2", { model: "claude-code-api", claude: "key" }));
+    bus.emit("tasks");
+    await untilOnScreen(app, " 0 of 50 requests (Tachikoma's own) | 2 running");
+    expect(flat(app)).not.toContain("plan 5h");
+  });
+
+  it("Claude Code on screen: without a Claude Code task the requests and tasks parts are as today", async () => {
+    const budget = new Budget({ limits: { requests: 50 } });
+    const { app, tasks, bus } = await mount([], { budget, segments: ["requests", "tasks"] });
+    tasks.all.push(subagent("t1", { allowance: { fiveHour: 0.5, sevenDay: 0.5 } }));
+    bus.emit("tasks");
+    await untilOnScreen(app, " 0 of 50 requests | 1 running");
+    expect(flat(app)).not.toContain("Tachikoma's own");
+  });
+
+  it("Claude Code on screen: the view of a running Claude Code task holds its steps in order, shows a later step " +
+    "without being reopened, and keeps the place it was scrolled to", async () => {
+    const { app, tasks, bus, mouse } = await mount([], { full: true, rows: 20 });
+    const lines = Array.from({ length: 40 }, (_, n) => `line ${n + 1}`).join("\n");
+    const t1 = subagent("t1", {
+      model: "claude-code:opus", claude: "plan",
+      messages: [said("I will read a.txt."), called("c1", "Read", { file_path: "a.txt" }), answered("c1", lines)],
+    });
+    tasks.all.push(t1);
+    await type(app, "/tasks t1");
+    await untilOnScreen(app, "t1 (look), running: 1 tool call\nI will read a.txt.\n● Read\n  file_path: a.txt\n  ⎿ line 1\nline 2", true);
+    await wheel(mouse, "down", 3);
+    const top = shown(app)[0];
+    expect(top).toMatch(/^line \d+$/);
+    t1.messages.push(said("It says line 1 to line 40."), called("c2", "Grep", { pattern: "x" }));
+    bus.emit("tasks");
+    await tick();
+    expect(shown(app)[0]).toBe(top); // the place kept
+    await wheel(mouse, "down", 20);
+    await untilOnScreen(app, "line 40\nIt says line 1 to line 40.\n● Grep\n  pattern: x\n  ⎿ (not finished)\n(still running)", true);
+    t1.messages.push(answered("c2", "no match"));
+    t1.state = "done";
+    t1.answer = "Nothing matches x.";
+    t1.ended = Date.now();
+    bus.emit("tasks");
+    await untilOnScreen(app, "  pattern: x\n  ⎿ no match\nAnswer:\n\nNothing matches x.", true);
+    await wheel(mouse, "up", 30);
+    await untilOnScreen(app, "t1 (look), done: 2 tool calls\nI will read a.txt.", true); // its heading built again too
+  });
+
+  it("Claude Code on screen: a Tachikoma subagent's open view is not built again when it changes", async () => {
+    const { app, tasks, bus } = await mount([], { full: true });
+    const t1 = subagent("t1", { messages: [said("I will look."), called("c1", "read_file", { path: "a.txt" }), answered("c1", "hello")] });
+    tasks.all.push(t1);
+    await type(app, "/tasks t1");
+    await untilOnScreen(app, "t1 (look), running: 1 tool call\n● read_file\n  path: a.txt\n  ⎿ hello\n(still running)", true);
+    t1.messages.push(called("c2", "find_files", { pattern: "*.ts" }));
+    bus.emit("tasks");
+    for (let i = 0; i < 4; i++) await tick();
+    expect(onScreen(app, "t1 (look), running: 1 tool call\n● read_file\n  path: a.txt\n  ⎿ hello\n(still running)", true)).toBe(true);
+    expect(flat(app)).not.toContain("find_files");
+    expect(flat(app)).not.toContain("I will look."); // a subagent's own text stays out, as today
   });
 });
 
