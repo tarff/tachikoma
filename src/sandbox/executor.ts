@@ -501,6 +501,62 @@ export async function inGroup(
   return got === "missing" ? { unreached: NO_DOCKER } : got;
 }
 
+// inGroup's twin for a Claude Code task (release 12c plan, step 14): `program` and `args` run as a list, as rawInGroup
+// passes `"$@"`, never as a command string, so a model-written task reaches the program unchanged; in `cwd`, in a group
+// of its own with Esc's kill the same, and with the same answers. Its output is handed to `stdout` and `stderr` apart as
+// it arrives (docker.ts), with no end signal. Each variable of `env` is named by `-e NAME` alone, its value going only to
+// the docker program's own environment (A4); the names in `remove` are taken out of the program's environment in the box
+// by `env -u`. So the program has the box's environment, plus `env`, less `remove`. A name in both is the caller's
+// mistake, refused before Docker is called: Docker puts the variable in before `env -u` runs, which would take it out.
+export async function argvInGroup(
+  run: DockerRun,
+  id: string,
+  program: string,
+  args: string[],
+  opts: {
+    cwd: string;
+    signal?: AbortSignal;
+    stdout?: (text: string) => void;
+    stderr?: (text: string) => void;
+    env?: Record<string, string>;
+    remove?: string[];
+  },
+): Promise<{ code: number; out: string; err: string } | { cancelled: true } | { unreached: string }> {
+  const { signal } = opts;
+  const passed = Object.keys(opts.env ?? {});
+  const remove = opts.remove ?? [];
+  const both = passed.find((name) => remove.includes(name));
+  if (both !== undefined) throw new Error(`a variable cannot be both passed into the box and removed there: ${both}`);
+  const group = `/tmp/tachikoma-${randomUUID()}`;
+  const wrapper =
+    `exec 3>&2 2>/dev/null; setsid -w bash -c 'echo $$ > ${group}; [ -e ${group}.stop ] && exit; exec "$@"' _ "$@" 2>&3 3>&-; ` +
+    `s=$?; rm -f ${group} ${group}.stop; exit $s`;
+  let kill: Promise<string | undefined> | undefined;
+  const onAbort = () => {
+    kill = killInBox(run, id, group);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  let got: Awaited<ReturnType<DockerRun>>;
+  try {
+    got = await run(
+      [
+        "exec", "-w", opts.cwd, ...passed.flatMap((name) => ["-e", name]), id, "bash", "-c", wrapper, "_",
+        "env", ...remove.flatMap((name) => ["-u", name]), "--", program, ...args,
+      ],
+      { signal, stdout: opts.stdout, stderr: opts.stderr, env: opts.env },
+    );
+  } catch (err) {
+    if (signal?.aborted) {
+      const unreached = await kill;
+      return unreached !== undefined ? { unreached: `The stop could not reach the box (${unreached})` } : { cancelled: true };
+    }
+    return { unreached: (err as Error).message };
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+  return got === "missing" ? { unreached: NO_DOCKER } : got;
+}
+
 // inGroup's twin for the raw-byte program (release 9 plan, step 10, Q19 (a)): `node -e <program> <args...>` in a group of
 // its own, as inGroup runs a command, with Esc's kill the same; its instructions only among its arguments, `from`'s bytes
 // alone on its stdin and its stdout alone into `to` (docker.ts). Its answer adds `host`, the host's file failing
