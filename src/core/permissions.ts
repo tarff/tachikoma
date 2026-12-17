@@ -40,6 +40,9 @@ export interface Action {
   // An MCP call to a server in the box while the box's network is off, which runs unasked in never (8c-2a plan,
   // Task 7).
   boxed?: boolean;
+  // One no hook may approve, a hand-off to Claude Code (release 12c plan, step 11; QA answer 1): the mode decides it
+  // whatever a PreToolUse hook or a PermissionRequest decider allowed (#required).
+  noHookApproval?: boolean;
 }
 
 // The git settings' paths the protected paths add, read once at launch (release 7 plan, Task 8; choices 57 and 59):
@@ -220,8 +223,10 @@ export class PermissionGate {
   #refused = 0;
   #pause: { count: number } | null = null;
   #version = 0;
-  // Set on a gate made for one call a PreToolUse hook allowed, or whose question the user said yes to (withHook).
-  #hook: { allow: true } | { asked: true } | undefined;
+  // Set on a gate made for one call a PreToolUse hook allowed, or whose question the user said yes to (withHook); or
+  // whose PreToolUse hook asked, its question not put, on a hand-off (`asks`, the hook's reason; release 12c plan, step
+  // 11; QD answer 1).
+  #hook: { allow: true } | { asked: true } | { asks: string } | undefined;
   // Set on a gate for one call given its PermissionRequest decider (deciding), and passed on to the call's copies
   // (noting, withHook), so the decider is asked once for the call (release 8e plan, step 7; Q5).
   #request: Request | undefined;
@@ -323,7 +328,9 @@ export class PermissionGate {
   // choice 15): the mode's question and the judge are skipped, except for a write outside the project (require); the rest
   // is this gate's, its questions, mode, rules, protection and auto mode's counts. The two are alike here: a yes to the
   // hook's question was about the call, so it stands in for the mode's question, as an allow does, and for nothing else.
-  withHook(h: { allow: true } | { asked: true }): PermissionGate {
+  // Neither skips anything for an action no hook may approve. `asks`: a hand-off's PreToolUse hook asked
+  // (handOffHookAsk), and its action's one question goes to the user with the hook's reason (#required).
+  withHook(h: { allow: true } | { asked: true } | { asks: string }): PermissionGate {
     const gate = new PermissionGate(this.#mode, this.ask, this.refusal, this.options);
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
@@ -482,6 +489,17 @@ export class PermissionGate {
     return undefined;
   }
 
+  // A PreToolUse hook's ask on a hand-off (release 12c plan, step 11; QD answer 1), whose own question is not put. Where
+  // it could not be put, the hook's existing refusal, in the order putHookAsk gives it: never mode's first, the decider
+  // unasked; in -p after the decider, whose allow counts for nothing here, its deny and new input thrown as ever.
+  // Elsewhere undefined, and the call runs with withHook({ asks }), so its action's one question carries the reason.
+  async handOffHookAsk(reason: string, signal?: AbortSignal): Promise<string | undefined> {
+    if (this.#hookNever(false, false)) return hookNeverRefusal(reason);
+    if (!this.options.headless) return undefined;
+    await this.#decided(signal);
+    return hookHeadlessRefusal(reason);
+  }
+
   // A PreToolUse hook's ask, where it can be put (hookCannotAsk): one question, the call named by `summary`, with the
   // hook's reason as its grey note; a no declines as any no does. A yes returns, and the call runs with
   // withHook({ asked: true }).
@@ -531,26 +549,33 @@ export class PermissionGate {
     }
     // A hook's allow, or a yes to its question, skips only the mode's ordinary question and the judge, and never a write
     // outside the project: that is asked about in ask and project, and goes to the judge in auto, as without the hook, as a
-    // protected part and a danger are (the user's choices, 2026-11-09).
-    const ordinary = this.#hook ? action.kind === "write" && action.outside : needsApproval(mode, action);
+    // protected part and a danger are (the user's choices, 2026-11-09). Release 12c plan, step 11 (QA answer 1): for an
+    // action no hook may approve, neither skips anything, and a hand-off's hook that asked (`asks`) has its one question
+    // put to the user in auto mode too, in place of the judge, with the hook's reason as its note (QD answer 1). `asks`
+    // on another action counts for nothing.
+    const marked = action.noHookApproval === true;
+    const asks = marked && this.#hook && "asks" in this.#hook ? this.#hook.asks : undefined;
+    const hooked = !marked && this.#hook !== undefined && !("asks" in this.#hook);
+    const ordinary = hooked ? action.kind === "write" && action.outside : needsApproval(mode, action);
     if (part === undefined && !found.length && !ordinary) return;
     const top = this.#parent ?? this;
-    // Headless never pauses: every refusal is final (Task 10).
-    const pause = mode === "auto" && !found.length && !this.options.headless ? top.#pause : null;
-    if (mode === "auto" && !found.length && pause === null) return this.#judged(action, signal ?? new AbortController().signal);
+    // Headless never pauses: every refusal is final (Task 10). A hook's question is not one under the pause.
+    const pause = mode === "auto" && !found.length && !this.options.headless && asks === undefined ? top.#pause : null;
+    if (mode === "auto" && !found.length && pause === null && asks === undefined) return this.#judged(action, signal ?? new AbortController().signal);
     const shown = visible(action.summary);
     const warnings = found.map((d) => visible(`Danger: ${named(d)}`));
-    // The question has one grey row: under a pause, the pause's line, as approving resumes auto mode; else an MCP call's
-    // tool's own words, cut to one screen row (choice 47).
-    const note = pause === null ? descriptionNote(action.note) : pauseNote(pause.count);
+    // The question has one grey row: the hook's reason, when a hand-off's hook asked; under a pause, the pause's line, as
+    // approving resumes auto mode; else an MCP call's tool's own words, cut to one screen row (choice 47).
+    const note = asks !== undefined ? hookNote(asks) : pause === null ? descriptionNote(action.note) : pauseNote(pause.count);
     // The call's PermissionRequest decider first, here and headless before the ask's refusal (release 8e plan, step 7). Its
     // allow skips the question, its red lines and -p's refusal of a danger, and lifts no pause: only the user's yes does
     // (Q6). A change of the mode or the rules while it ran, as while the judge decides, has the call decided again under
-    // what is in force now, its answer kept for the call, so it is not asked again (Codex review of 8e, point 1).
+    // what is in force now, its answer kept for the call, so it is not asked again (Codex review of 8e, point 1). For an
+    // action no hook may approve, its plain allow is taken as no decision (step 11).
     const version = top.#version;
     const allowed = await this.#decided(signal);
     if (top.#version !== version) return this.#required(action, signal);
-    if (allowed) return;
+    if (allowed && !marked) return;
     const oneRow = pause === null && action.kind === "mcp";
     const uncalled = this.#uncalled || undefined;
     const yes = await this.ask(shown, action.detail, undefined, undefined, warnings, note, oneRow, undefined, uncalled);

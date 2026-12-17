@@ -63,7 +63,8 @@ const WRITER = "general-purpose";
 export const agentType = (writes: boolean | undefined) => (writes ? WRITER : READER);
 
 // `agent`: the delegate's `write` as the Agent call's `subagent_type`, sent always, as it says which subagent runs.
-type Kind = "text" | "path" | "count" | "flag" | "ms" | "todos" | "agent";
+// `worker`: the delegate's worker, sent as it came, which a rewrite may not change, add or remove (fromClaude).
+type Kind = "text" | "path" | "count" | "flag" | "ms" | "todos" | "agent" | "worker";
 interface Field { ours: string; theirs: string; kind: Kind; required?: true }
 // A field Claude Code's tool has and Tachikoma's has not (choice 14): taken only at Tachikoma's own way (`only`), never
 // (`never`), or, for a label that changes nothing about the call, as any text, then left out.
@@ -140,6 +141,9 @@ const TOOLS: Record<string, Spec> = {
       // general-purpose for write: true and Explore without; a rewrite to either sets write to match, and any other
       // name is refused with W90 (release 12b plan, step 23).
       { ours: "write", theirs: "subagent_type", kind: "agent" },
+      // Release 12c plan, step 11 (QA answer 1): sent under its own name when the call has one, so a hook can tell a
+      // hand-off to Claude Code apart.
+      { ours: "worker", theirs: "worker", kind: "worker" },
     ],
     extra: { model: { never: "a subagent runs on the model --worker names, or else the lead's" } },
   },
@@ -220,7 +224,9 @@ export function toClaude(call: { name: string; input: unknown }, paths: Paths): 
 // cannot be: the words of a `problem` name the field. A field set to null is not set, as answer.ts reads one.
 // An MCP call's rewrite is its new arguments whole (choice 19): the server's own schema says what it takes, and the
 // session's question and its check of the tool's definition still come after.
-export function fromClaude(name: string, input: unknown, paths: Paths): { input: unknown } | { problem: string } {
+// `worker`: the original call's (workerOf), which a delegate's rewrite must keep as it is, neither changed, removed nor
+// added (release 12c plan, step 11; QA answer 1; W127).
+export function fromClaude(name: string, input: unknown, paths: Paths, worker?: unknown): { input: unknown } | { problem: string } {
   const spec = own(TOOLS, name);
   if (!spec && !isMcp(name)) return { problem: "Tachikoma takes rewrites only for its own tools" };
   if (!isObject(input)) return { problem: '"updatedInput" must be an object' };
@@ -228,6 +234,12 @@ export function fromClaude(name: string, input: unknown, paths: Paths): { input:
   const out: Record<string, unknown> = {};
   for (const f of spec.fields) {
     const v = input[f.theirs];
+    if (f.kind === "worker") {
+      const problem = workerProblem(v, worker);
+      if (problem) return { problem };
+      if (worker != null) out[f.ours] = worker;
+      continue;
+    }
     if (v == null) {
       if (f.required) return { problem: `"updatedInput" has no "${f.theirs}"` };
       continue;
@@ -243,6 +255,16 @@ export function fromClaude(name: string, input: unknown, paths: Paths): { input:
     if (problem) return { problem };
   }
   return { input: out };
+}
+
+// A delegate call's worker, as the model sent it, for fromClaude and for the session's view of a hand-off.
+export const workerOf = (input: unknown): unknown => (isObject(input) ? input.worker : undefined);
+
+// W127 (release 12c plan, step 11), in extraProblem's two forms: a rewrite whose worker is not the original call's, one
+// that changes or removes it (a), or one that sets it on a call that had none (b). Null is not set, as for any field.
+function workerProblem(v: unknown, worker: unknown): string | undefined {
+  if (worker == null) return v == null ? undefined : extraProblem("worker", v, { never: "a hook cannot hand a task to Claude Code" });
+  return extraProblem("worker", v, { only: worker, as: "a hook cannot change which worker a task goes to" });
 }
 
 function extraProblem(key: string, v: unknown, extra: Extra | undefined): string | undefined {
@@ -276,6 +298,9 @@ function take(f: Field, v: unknown, paths: Paths): { value: unknown } | { proble
       if (v === WRITER) return { value: true };
       if (v === READER) return { value: undefined };
       return { problem: notSubagentType(v) };
+    // Not reached: fromClaude takes a worker by the original call's (workerProblem).
+    case "worker":
+      return { value: v };
   }
 }
 

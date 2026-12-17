@@ -302,6 +302,37 @@ describe("fromClaude: a rewrite Tachikoma cannot take", () => {
   });
 });
 
+// Release 12c plan, step 11 (QA answer 1): a delegate call's `worker` is sent to hooks under its own name when the call
+// has one, and a rewrite may not change, remove or add it (W127), the original call's worker given by the caller.
+describe("a delegate call's worker", () => {
+  const W127a = (worker: string) => `"worker" must be ${JSON.stringify(worker)}, as a hook cannot change which worker a task goes to`;
+  const W127b = '"worker" cannot be set, as a hook cannot hand a task to Claude Code';
+
+  it("is sent to hooks under its own name when the call has one, and not when it has none", () => {
+    expect(toClaude({ name: "delegate", input: { description: "d", task: "t", worker: "claude-code" } }, HOST).tool_input).toEqual({
+      description: "d", prompt: "t", subagent_type: "Explore", worker: "claude-code" });
+    expect(toClaude({ name: "delegate", input: { description: "d", task: "t" } }, HOST).tool_input).toEqual({
+      description: "d", prompt: "t", subagent_type: "Explore" });
+  });
+
+  it("is kept when a rewrite carries it unchanged, the task's text and subagent_type still taken", () => {
+    const back = fromClaude("delegate", { description: "d", prompt: "new", subagent_type: "general-purpose", worker: "claude-code-api:opus" }, HOST, "claude-code-api:opus");
+    expect(back).toEqual({ input: { description: "d", task: "new", write: true, worker: "claude-code-api:opus" } });
+    expect(fromClaude("delegate", { description: "d", prompt: "p" }, HOST, undefined)).toEqual({ input: { description: "d", task: "p" } });
+  });
+
+  it("refuses a rewrite that changes or removes it with W127a", () => {
+    expect(fromClaude("delegate", { description: "d", prompt: "p", worker: "claude-code-api" }, HOST, "claude-code")).toEqual({ problem: W127a("claude-code") });
+    expect(fromClaude("delegate", { description: "d", prompt: "p" }, HOST, "claude-code")).toEqual({ problem: W127a("claude-code") });
+    expect(fromClaude("delegate", { description: "d", prompt: "p", worker: null }, HOST, "claude-code")).toEqual({ problem: W127a("claude-code") });
+  });
+
+  it("refuses a rewrite that adds it to a call that had none with W127b", () => {
+    expect(fromClaude("delegate", { description: "d", prompt: "p", worker: "claude-code" }, HOST)).toEqual({ problem: W127b });
+    expect(fromClaude("delegate", { description: "d", prompt: "p", worker: "claude-code" }, HOST, undefined)).toEqual({ problem: W127b });
+  });
+});
+
 describe("responseOf and errorOf: what PostToolUse and PostToolUseFailure are sent", () => {
   it("gives Bash's shape from the shell's parts", () => {
     expect(responseOf("shell", "exit code: 0\n...", { stdout: "hi\n", stderr: "", code: 0 })).toEqual({

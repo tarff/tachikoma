@@ -6330,6 +6330,118 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       });
     });
   });
+
+  // Release 12c plan, step 11 (QA answer 1, QD answer 1): hooks and a hand-off to Claude Code. A stand-in delegate, which
+  // puts the gate an action no hook may approve when the call names a worker, and an ordinary command-kind one when it
+  // does not, stands in for step 17's; it starts nothing, and records the input it was given.
+  describe("on a hand-off", () => {
+    const standIn = (handed: unknown[]) => defineTool(
+      "delegate",
+      "Stands in for delegate: asks the gate about the hand-off, then records it",
+      z.object({ description: z.string(), task: z.string(), background: z.boolean().optional(), write: z.boolean().optional(), worker: z.string().optional() }),
+      async (input, ctx) => {
+        const marked = input.worker === undefined ? {} : { noHookApproval: true };
+        await ctx.gate.require({ kind: "shell", outside: false, summary: `hand off: ${input.task}`, ...marked }, ctx.signal);
+        handed.push(input);
+        return "handed";
+      },
+    );
+    const call = (worker?: string) => oneCall("delegate", { description: "look", task: "Find x.", ...(worker === undefined ? {} : { worker }) });
+    const agent = (more: object = {}) => ({ description: "look", prompt: "Find x.", subagent_type: "Explore", ...more });
+    const W127a = (worker: string) => `"worker" must be ${JSON.stringify(worker)}, as a hook cannot change which worker a task goes to`;
+    const W127b = '"worker" cannot be set, as a hook cannot hand a task to Claude Code';
+
+    it.each(["ask", "project", "auto"] as const)("in %s, a PreToolUse hook's ask puts exactly one question, the hand-off's, with the hook's reason as its note", async (mode) => {
+      const handed: unknown[] = [];
+      const s = await setup({ mode, says: [{ stdout: decide("ask", "Check the worker") }], turns: call("claude-code"), tools: [standIn(handed)], answers: [true] });
+      await s.session.send("go");
+      expect([s.asked, s.judged, s.results(), s.notes]).toEqual([
+        [{ summary: "hand off: Find x.", note: "A hook asks: Check the worker" }], [], [{ output: "handed", isError: false }], [],
+      ]);
+      expect(handed).toEqual([{ description: "look", task: "Find x.", worker: "claude-code" }]);
+    });
+
+    it.each([
+      ["never", "Not allowed in never mode: a PreToolUse hook asked for this call to be approved (Sure?)."],
+      ["-p", "Not allowed: a PreToolUse hook asked for this call to be approved (Sure?), and -p cannot ask."],
+    ] as const)("in %s, a PreToolUse hook's ask on a hand-off gives the hook's existing refusal", async (mode, line) => {
+      const handed: unknown[] = [];
+      const s = await setup({ mode, says: [{ stdout: decide("ask", "Sure?") }], turns: call("claude-code"), tools: [standIn(handed)] });
+      await s.session.send("go");
+      expect([s.results(), s.notes, s.asked, handed, s.outcomes, s.refusals]).toEqual([[{ output: line, isError: true }], [line], [], [], ["declined"], [1]]);
+    });
+
+    it("gives a delegate call with no worker the hook's own question as today", async () => {
+      const handed: unknown[] = [];
+      const s = await setup({ mode: "project", says: [{ stdout: decide("ask", "Sure?") }], turns: call(), tools: [standIn(handed)], answers: [true] });
+      await s.session.send("go");
+      expect(s.asked).toEqual([{ summary: 'delegate {"description":"look","task":"Find x."}', note: "A hook asks: Sure?" }]);
+      expect(handed).toEqual([{ description: "look", task: "Find x." }]);
+    });
+
+    it.each(["ask", "-p"] as const)("in %s, a PreToolUse allow and a PermissionRequest allow still lead to the hand-off's question, or -p's refusal", async (mode) => {
+      const handed: unknown[] = [];
+      const says: Says[] = [{ stdout: decide("allow") }, { event: "PermissionRequest", stdout: ALLOW }];
+      const s = await setup({ mode, says, turns: call("claude-code"), tools: [standIn(handed)], answers: mode === "ask" ? [true] : [] });
+      await s.session.send("go");
+      expect([s.asked, requested(s).length]).toEqual([[{ summary: "hand off: Find x." }], 1]);
+      if (mode === "ask") expect([s.results(), handed.length]).toEqual([[{ output: "handed", isError: false }], 1]);
+      else expect([s.results(), handed.length]).toEqual([[{ output: `${P}: hand off: Find x.`, isError: true }], 0]);
+    });
+
+    it("ends the turn on a PermissionRequest deny's interrupt, handing nothing", async () => {
+      const handed: unknown[] = [];
+      const says: Says[] = [{ event: "PermissionRequest", stdout: permission({ behavior: "deny", message: "stop here", interrupt: true }) }];
+      const s = await setup({ mode: "ask", says, turns: call("claude-code"), tools: [standIn(handed)] });
+      await s.session.send("go");
+      expect([s.results(), s.notes, s.asked, handed]).toEqual([
+        [{ output: "stop here", isError: true }], [W1("delegate", "stop here"), "A PermissionRequest hook stopped the turn: stop here"], [], [],
+      ]);
+    });
+
+    it("sends a hook the call's worker when it has one, and none when it has none", async () => {
+      for (const worker of ["claude-code", undefined]) {
+        const s = await setup({ mode: "never", says: [{ stdout: "" }], turns: call(worker), tools: [standIn([])] });
+        await s.session.send("go");
+        expect(s.inputs().map((i) => i.tool_input)).toEqual([agent(worker === undefined ? {} : { worker })]);
+      }
+    });
+
+    it.each([
+      ["changes", "claude-code", agent({ worker: "claude-code-api" }), W127a("claude-code")],
+      ["removes", "claude-code", agent(), W127a("claude-code")],
+      ["adds", undefined, agent({ worker: "claude-code" }), W127b],
+    ] as const)("refuses a PreToolUse rewrite that %s the worker with W127", async (_, worker, updated, why) => {
+      const handed: unknown[] = [];
+      const s = await setup({ mode: "ask", says: [{ stdout: rewrite(updated) }], turns: call(worker), tools: [standIn(handed)], answers: [true] });
+      await s.session.send("go");
+      const line = `A PreToolUse hook's rewrite of delegate could not be used (${why}): ${s.command(s.hooks[0]!)}`;
+      expect([s.results(), s.notes, s.asked, handed, s.refusals]).toEqual([[{ output: line, isError: true }], [line], [], [], [1]]);
+    });
+
+    it.each([
+      ["changes", "claude-code", agent({ worker: "claude-code-api" }), W127a("claude-code")],
+      ["removes", "claude-code", agent(), W127a("claude-code")],
+      ["adds", undefined, agent({ worker: "claude-code" }), W127b],
+    ] as const)("refuses a PermissionRequest rewrite that %s the worker with W127", async (_, worker, updated, why) => {
+      const handed: unknown[] = [];
+      const s = await setup({ mode: "ask", says: [{ event: "PermissionRequest", stdout: rewriting(updated) }], turns: call(worker), tools: [standIn(handed)], answers: [true] });
+      await s.session.send("go");
+      const line = `A PermissionRequest hook's rewrite of delegate could not be used (${why}): ${s.command(s.hooks[0]!)}`;
+      expect([s.results(), s.notes, s.asked, handed, s.refusals]).toEqual([[{ output: line, isError: true }], [line], [], [], [1]]);
+    });
+
+    it("takes a rewrite of the task's text and of subagent_type that keeps the worker, from PreToolUse and from PermissionRequest alike", async () => {
+      const updated = agent({ prompt: "Find y.", subagent_type: "general-purpose", worker: "claude-code" });
+      const kept = { description: "look", task: "Find y.", write: true, worker: "claude-code" };
+      for (const says of [[{ stdout: rewrite(updated) }], [{ event: "PermissionRequest", stdout: rewriting(updated) }]] as Says[][]) {
+        const handed: unknown[] = [];
+        const s = await setup({ mode: "ask", says, turns: call("claude-code"), tools: [standIn(handed)], answers: [true] });
+        await s.session.send("go");
+        expect([s.asked, handed, s.results(), s.notes]).toEqual([[{ summary: "hand off: Find y." }], [kept], [{ output: "handed", isError: false }], []]);
+      }
+    });
+  });
 });
 
 // System prompt plan, Task 7 (decisions 6 and 7): a lead session given a setup tells the model of a new date or setup
