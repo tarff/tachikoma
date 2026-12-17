@@ -157,11 +157,35 @@ describe("checkSignIn on answers given by hand", () => {
     );
   });
 
-  it("a readable answer decides, whatever the exit code", async () => {
+  // Answer 24 (answers.md): a good answer passes only with exit code 0.
+  it("a good answer with a non-zero exit or a signal cannot be read; a wrong one names its source", async () => {
     const plan = JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty" });
-    expect(await checkSignIn(answered(plan, 1), "plan")).toBeUndefined();
+    const key = JSON.stringify({ loggedIn: true, authMethod: "api_key", apiProvider: "firstParty" });
+    expect(await checkSignIn(answered(plan, 1), "plan")).toBe("claude auth status could not be read (exit code 1)");
+    expect(await checkSignIn(answered(key, 2), "key")).toBe("claude auth status could not be read (exit code 2)");
+    expect(await checkSignIn(answered(plan, "SIGTERM"), "plan")).toBe(
+      "claude auth status could not be read (exit code SIGTERM)",
+    );
     expect(await checkSignIn(answered(plan, 1), "key")).toBe(
       "Claude Code would sign in with claude.ai, not the API key",
+    );
+  });
+
+  // Answer 24 (answers.md): authMethod and apiProvider are used only when made of letters, digits, '.', '_' and '-'.
+  it("an authMethod or apiProvider with any other character cannot be read", async () => {
+    const unread = "claude auth status could not be read (exit code 0)";
+    const odd = ["claude.ai\nmade-up-user@example.com", "claude ai", `${"a".repeat(200)}/`, ""];
+    for (const value of odd) {
+      for (const form of ["plan", "key"] as const) {
+        const method = JSON.stringify({ loggedIn: true, authMethod: value, apiProvider: "firstParty" });
+        expect(await checkSignIn(answered(method), form), JSON.stringify(value)).toBe(unread);
+        const provider = JSON.stringify({ loggedIn: true, authMethod: "oauth_token", apiProvider: value });
+        expect(await checkSignIn(answered(provider), form), JSON.stringify(value)).toBe(unread);
+      }
+    }
+    const fine = JSON.stringify({ loggedIn: true, authMethod: "third_party", apiProvider: "made-up.Provider_2" });
+    expect(await checkSignIn(answered(fine), "plan")).toBe(
+      "Claude Code would sign in with third_party (made-up.Provider_2), not the Claude plan",
     );
   });
 
