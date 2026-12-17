@@ -35,6 +35,8 @@
 //   auth-held           a line of error output, then held open until the file the test names appears, then the plan's
 //                       answer
 // A run in an auth mode is a plain success. Any other mode is the test's mistake: said on error output, exit 2.
+// TACHI_TEST_STANDIN_CLAUDE_AUTH, when set, is the mode `auth status` answers in, the run keeping
+// TACHI_TEST_STANDIN_CLAUDE's, so a run mode can follow a sign-in other than the plan's (release 12c plan, step 18).
 //
 // TACHI_TEST_STANDIN_CLAUDE_FILE names the file of the "child", "wait-file", "writer" and "auth-held" modes; with none
 // named, those modes say so on error output and exit 2. "writer" writes that file (a relative name in its working
@@ -53,6 +55,7 @@ const FAKE_KEY = "made-up-key-for-the-claude-stand-in";
 const MAX_TOOL_OUTPUT = 30_000;
 
 const mode = process.env.TACHI_TEST_STANDIN_CLAUDE ?? "";
+const authMode = process.env.TACHI_TEST_STANDIN_CLAUDE_AUTH || mode;
 const file = process.env.TACHI_TEST_STANDIN_CLAUDE_FILE;
 const args = process.argv.slice(2);
 const log = process.env.TACHI_TEST_STANDIN_CLAUDE_LOG;
@@ -111,7 +114,7 @@ const AUTH = {
 };
 const OTHER_AUTH = ["auth-not-json", "auth-fail", "auth-held"];
 
-async function auth() {
+async function auth(mode) {
   const answer = (name) => out(JSON.stringify(AUTH[name], null, 2));
   if (mode === "auth-fail") return 1;
   if (mode === "auth-not-json") {
@@ -361,11 +364,11 @@ const isAuth = mode in AUTH || OTHER_AUTH.includes(mode);
 if (!isAuth && !RUN.includes(mode)) {
   await err(`the stand-in claude has no mode "${mode}"\n`);
   process.exitCode = 2;
-} else if (!file && (args[0] === "auth" ? mode === "auth-held" : ["child", "wait-file", "writer"].includes(mode))) {
-  await err(`the stand-in claude's mode "${mode}" needs TACHI_TEST_STANDIN_CLAUDE_FILE\n`);
+} else if (!file && (args[0] === "auth" ? authMode === "auth-held" : ["child", "wait-file", "writer"].includes(mode))) {
+  await err(`the stand-in claude's mode "${args[0] === "auth" ? authMode : mode}" needs TACHI_TEST_STANDIN_CLAUDE_FILE\n`);
   process.exitCode = 2;
 } else if (args[0] === "auth") {
-  process.exitCode = await auth();
+  process.exitCode = await auth(authMode);
 } else {
   process.exitCode = await run(isAuth ? "" : mode);
 }

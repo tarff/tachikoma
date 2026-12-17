@@ -14,7 +14,15 @@
 // "held-kill" (release 12a plan, step 20's re-check; answers.md items 47 and 51): a box command `sleep ...` runs until
 // it is stopped, its docker exec then rejecting as the real runner's does (sandbox/docker.ts), and the stop's kill in
 // the box (killInBox) is held until the file TACHI_TEST_STANDIN_RELEASE names is there, when ["released"] is logged.
+// "claude-box" (release 12c plan, step 18): a `docker exec` whose program is `claude` (argvInGroup,
+// sandbox/executor.ts) runs the stand-in claude (claude.mjs) with the same arguments, with this machine's Node, as
+// "host-box" runs Node, given only the variables the call passes by name (`-e NAME`, the value from the docker
+// program's own environment, as Docker takes it) and the stand-in's own switches (TACHI_TEST_STANDIN_CLAUDE...),
+// without the names the call removes (`env -u NAME`), so the stand-in's log shows the environment the program in the
+// box would get. Every other call is answered as with no mode given.
+import { spawn } from "node:child_process";
 import { appendFileSync, existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 export const { dockerState, HostFileError, lineSplitter, launch, ReaderStopped } =
   await import(new URL("sandbox/docker.js", process.env.TACHI_TEST_BUILD).href);
@@ -72,6 +80,26 @@ let check = "";
 // The host folder the box was started with at /work ("host-box").
 let work = "";
 
+// The stand-in claude in a box ("claude-box"): its pieces of output to the runner's receivers as they come, and its
+// exit code, as the real runner gives them; a stop kills it and rejects, as the real runner's does.
+const CLAUDE = fileURLToPath(new URL("./claude.mjs", import.meta.url));
+const inBox = (args, env, opts) =>
+  new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLAUDE, ...args], { env, signal: opts.signal, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    child.stdout.setEncoding("utf8").on("data", (d) => {
+      out += d;
+      opts.stdout?.(d);
+    });
+    child.stderr.setEncoding("utf8").on("data", (d) => {
+      err += d;
+      opts.stderr?.(d);
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code: code ?? 1, out, err }));
+  });
+
 export const docker = async (args, opts = {}) => {
   const log = process.env.TACHI_TEST_STANDIN_LOG;
   if (log) appendFileSync(log, `${JSON.stringify(args)}\n`);
@@ -116,6 +144,15 @@ export const docker = async (args, opts = {}) => {
         look();
       });
     }
+  }
+  const end = args.indexOf("--");
+  if (verb === "exec" && process.env.TACHI_TEST_STANDIN_DOCKER === "claude-box" && end !== -1 && args[end + 1] === "claude") {
+    const named = (flag, list) => list.flatMap((a, i) => (list[i - 1] === flag ? [a] : []));
+    const passed = named("-e", args.slice(0, args.indexOf("bash")));
+    const removed = named("-u", args.slice(args.indexOf("env"), end));
+    const own = (name) => passed.includes(name) || name.startsWith("TACHI_TEST_STANDIN_CLAUDE");
+    const env = Object.fromEntries(Object.entries({ ...process.env, ...opts.env }).filter(([name]) => own(name) && !removed.includes(name)));
+    return inBox(args.slice(end + 2), env, opts);
   }
   if (verb === "exec" && args[1] === "-w") return ok("v24.22.2 function"); // the node check
   if (verb === "exec" && args[1] === "-i" && process.env.TACHI_TEST_STANDIN_DOCKER === "host-box") {
