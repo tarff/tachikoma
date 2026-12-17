@@ -33,6 +33,25 @@ describe("delegate", () => {
     await expect(tool.run({ task: "find y" }, ctx)).rejects.toThrow("Invalid input for delegate");
   });
 
+  // Release 12c plan, step 11's review (answers.md, answer 32): fail closed. A gate that carries a PreToolUse hook's ask
+  // no marked action put puts the hook's own question before any task starts, in the foreground and the background; a no
+  // starts nothing.
+  it("puts a hook's ask left open on its gate as the hook's own question before starting the task, and starts nothing on a no", async () => {
+    const call = 'delegate {"description":"find x","task":"find x","worker":"claude-code"}';
+    for (const background of [false, true]) {
+      for (const answer of [true, false]) {
+        const { tool, ctx, tasks } = await setup(new FakeProvider("w", [reply("found")]));
+        const asked: [string, string | undefined][] = [];
+        const gate = new PermissionGate("ask", async (summary, _detail, _owner, _plain, _warnings, note) => (asked.push([summary, note]), answer));
+        const run = tool.run({ description: "find x", task: "find x", background }, { ...ctx, gate: gate.withHook({ asks: "Sure?", summary: call }) });
+        if (answer) await run;
+        else await expect(run).rejects.toThrow(`The user declined: ${call}`);
+        expect([background, answer, asked, tasks.all.length]).toEqual([background, answer, [[call, "A hook asks: Sure?"]], answer ? 1 : 0]);
+        await Promise.all(tasks.all.map((t) => t.done));
+      }
+    }
+  });
+
   it("waits for the subagent and returns its answer", async () => {
     const { tool, ctx } = await setup(new FakeProvider("w", [reply("It is in src/auth.ts:12")]));
     expect(await tool.run({ description: "find the login code", task: "find the login code" }, ctx)).toBe("It is in src/auth.ts:12");

@@ -6333,19 +6333,41 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
 
   // Release 12c plan, step 11 (QA answer 1, QD answer 1): hooks and a hand-off to Claude Code. A stand-in delegate, which
   // puts the gate an action no hook may approve when the call names a worker, and an ordinary command-kind one when it
-  // does not, stands in for step 17's; it starts nothing, and records the input it was given.
+  // does not, stands in for step 17's; it starts nothing, and records the input it was given. It says it hands off a
+  // call that names a worker (Tool.handsOff), as step 17's will for a worker it takes (answers.md, answer 32).
   describe("on a hand-off", () => {
-    const standIn = (handed: unknown[]) => defineTool(
-      "delegate",
-      "Stands in for delegate: asks the gate about the hand-off, then records it",
-      z.object({ description: z.string(), task: z.string(), background: z.boolean().optional(), write: z.boolean().optional(), worker: z.string().optional() }),
-      async (input, ctx) => {
-        const marked = input.worker === undefined ? {} : { noHookApproval: true };
-        await ctx.gate.require({ kind: "shell", outside: false, summary: `hand off: ${input.task}`, ...marked }, ctx.signal);
-        handed.push(input);
-        return "handed";
-      },
-    );
+    const standIn = (handed: unknown[]): Tool => ({
+      ...defineTool(
+        "delegate",
+        "Stands in for delegate: asks the gate about the hand-off, then records it",
+        z.object({ description: z.string(), task: z.string(), background: z.boolean().optional(), write: z.boolean().optional(), worker: z.string().optional() }),
+        async (input, ctx) => {
+          const marked = input.worker === undefined ? {} : { noHookApproval: true };
+          await ctx.gate.require({ kind: "shell", outside: false, summary: `hand off: ${input.task}`, ...marked }, ctx.signal);
+          handed.push(input);
+          return "handed";
+        },
+      ),
+      handsOff: (input) => typeof input === "object" && input !== null && "worker" in input,
+    });
+
+    // Step 11's review (answers.md, answer 32): the real delegate tool takes no worker until step 17, so a model-sent
+    // `worker` is no hand-off, and a PreToolUse hook's ask on the call puts the hook's own question, once, as before.
+    it.each(["ask", "project", "auto"] as const)("in %s, with the real delegate tool and a model-sent worker, a PreToolUse hook's ask puts the hook's own question, once", async (mode) => {
+      const s = await setup({ mode, says: [{ stdout: decide("ask", "Sure?") }], turns: call("claude-code"), worker: new FakeProvider("w", [reply("found it")]), answers: [true] });
+      await s.session.send("go");
+      const summary = 'delegate {"description":"look","task":"Find x.","worker":"claude-code"}';
+      expect([s.asked, s.judged, s.results()]).toEqual([[{ summary, note: "A hook asks: Sure?" }], [], [{ output: "found it", isError: false }]]);
+    });
+
+    it.each([
+      ["never", "Not allowed in never mode: a PreToolUse hook asked for this call to be approved (Sure?)."],
+      ["-p", "Not allowed: a PreToolUse hook asked for this call to be approved (Sure?), and -p cannot ask."],
+    ] as const)("in %s, with the real delegate tool and a model-sent worker, a PreToolUse hook's ask gives its existing refusal", async (mode, line) => {
+      const s = await setup({ mode, says: [{ stdout: decide("ask", "Sure?") }], turns: call("claude-code"), worker: new FakeProvider("w", [reply("found it")]) });
+      await s.session.send("go");
+      expect([s.results(), s.notes, s.asked, s.tasks!.all.length]).toEqual([[{ output: line, isError: true }], [line], [], 0]);
+    });
     const call = (worker?: string) => oneCall("delegate", { description: "look", task: "Find x.", ...(worker === undefined ? {} : { worker }) });
     const agent = (more: object = {}) => ({ description: "look", prompt: "Find x.", subagent_type: "Explore", ...more });
     const W127a = (worker: string) => `"worker" must be ${JSON.stringify(worker)}, as a hook cannot change which worker a task goes to`;

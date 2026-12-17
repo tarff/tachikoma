@@ -327,6 +327,17 @@ describe("a delegate call's worker", () => {
     expect(fromClaude("delegate", { description: "d", prompt: "p", worker: null }, HOST, "claude-code")).toEqual({ problem: W127a("claude-code") });
   });
 
+  // Step 11's review (answers.md, answer 32): by value, so a hook that echoes back a worker that is not text, unchanged,
+  // as a new object, is not refused.
+  it("compares it by value, keeping an unchanged worker that is not text and refusing a changed one with W127a", () => {
+    const worker = { name: "claude-code", models: ["opus"] };
+    const echoed = JSON.parse(JSON.stringify(worker)) as unknown;
+    expect(fromClaude("delegate", { description: "d", prompt: "p", worker: echoed }, HOST, worker)).toEqual({ input: { description: "d", task: "p", worker } });
+    const changed = { name: "claude-code", models: ["haiku"] };
+    expect(fromClaude("delegate", { description: "d", prompt: "p", worker: changed }, HOST, worker)).toEqual({
+      problem: `"worker" must be ${JSON.stringify(worker)}, as a hook cannot change which worker a task goes to` });
+  });
+
   it("refuses a rewrite that adds it to a call that had none with W127b", () => {
     expect(fromClaude("delegate", { description: "d", prompt: "p", worker: "claude-code" }, HOST)).toEqual({ problem: W127b });
     expect(fromClaude("delegate", { description: "d", prompt: "p", worker: "claude-code" }, HOST, undefined)).toEqual({ problem: W127b });

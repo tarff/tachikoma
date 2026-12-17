@@ -934,6 +934,9 @@ describe("an action no hook may approve", () => {
   const ASKED = "asked: hand a task to Claude Code: look | Task: look";
   const JUDGED = "judged: hand a task to Claude Code: look";
   const outsideRead: Action = { kind: "read", outside: true, summary: "read /q/a.txt" };
+  // A hand-off's PreToolUse hook's ask, as the session gives it: the hook's reason, and the call as its own question names it.
+  const CALL = 'delegate {"description":"look","task":"look","worker":"claude-code"}';
+  const asks = (reason: string) => ({ asks: reason, summary: CALL });
 
   it("with a PreToolUse allow, is still asked in ask and project, still judged in auto, and passes in never", async () => {
     for (const mode of ["ask", "project"] as const) {
@@ -987,25 +990,25 @@ describe("an action no hook may approve", () => {
 
   it.each(["ask", "project", "auto"] as const)("in %s, after a PreToolUse hook's ask, puts its one question to the user with the hook's reason as its note", async (mode) => {
     const { gate, log, decider } = gateIn(mode);
-    await gate.withHook({ asks: "Check the worker" }).require(handOff);
-    await gate.withHook({ asks: "" }).require(handOff);
-    await gate.deciding(decider({ allow: true })).withHook({ asks: "Sure?" }).require(handOff);
+    await gate.withHook(asks("Check the worker")).require(handOff);
+    await gate.withHook(asks("")).require(handOff);
+    await gate.deciding(decider({ allow: true })).withHook(asks("Sure?")).require(handOff);
     expect(log).toEqual([`${ASKED} | A hook asks: Check the worker`, `${ASKED} | A hook asks.`, "decider", `${ASKED} | A hook asks: Sure?`]);
   });
 
   it("in auto under a pause, puts the hook's note, not the pause's, and a yes leaves the pause", async () => {
     const { gate, log } = gateIn("auto");
     for (let i = 0; i < 3; i++) await expect(gate.require(outsideRead)).rejects.toThrow("The judge refused: No.");
-    await gate.withHook({ asks: "Sure?" }).require(handOff);
+    await gate.withHook(asks("Sure?")).require(handOff);
     await gate.require(outsideRead); // still paused: the user is asked, with the pause's line
     expect(log.slice(3)).toEqual([`${ASKED} | A hook asks: Sure?`, "asked: read /q/a.txt | undefined | Auto mode paused after 3 refusals; approving this resumes it."]);
   });
 
   it("leaves an unmarked action after a PreToolUse hook's ask to the mode, as without a hook", async () => {
     const ask = gateIn("ask");
-    await ask.gate.withHook({ asks: "Sure?" }).require(unmarked);
+    await ask.gate.withHook(asks("Sure?")).require(unmarked);
     const auto = gateIn("auto");
-    await expect(auto.gate.withHook({ asks: "Sure?" }).require(unmarked)).rejects.toThrow(new Declined("The judge refused: No."));
+    await expect(auto.gate.withHook(asks("Sure?")).require(unmarked)).rejects.toThrow(new Declined("The judge refused: No."));
     expect([ask.log, auto.log]).toEqual([[ASKED], [JUDGED]]);
   });
 
@@ -1030,6 +1033,46 @@ describe("an action no hook may approve", () => {
       expect(await shown.gate.deciding(shown.decider({ allow: true })).handOffHookAsk("Sure?")).toBeUndefined();
       expect([mode, shown.log]).toEqual([mode, []]);
     }
+  });
+
+  // Step 11's review (answers.md, answer 32): fail closed. A hook's ask no marked action put is put at the task's start
+  // as the hook's own question, by putHookAsk's path; once put, or with no hook's ask, nothing.
+  it("puts a hook's ask that no marked action put as the hook's own question at the task's start, once", async () => {
+    for (const mode of ["ask", "project", "auto"] as const) {
+      const { gate, log } = gateIn(mode);
+      const call = gate.withHook(asks("Sure?"));
+      await call.hookAskFirst();
+      await call.hookAskFirst();
+      expect([mode, log]).toEqual([mode, [`asked: ${CALL} | undefined | A hook asks: Sure?`]]);
+    }
+  });
+
+  it("refuses the task on a no to the hook's own question at its start, and asks its decider first, as putHookAsk does", async () => {
+    const no = new PermissionGate("ask", async () => false);
+    await expect(no.withHook(asks("Sure?")).hookAskFirst()).rejects.toThrow(new Declined(`The user declined: ${CALL}`));
+    const { gate, log, decider } = gateIn("ask");
+    await gate.deciding(decider({ allow: true })).withHook(asks("Sure?")).hookAskFirst();
+    expect(log).toEqual(["decider"]);
+  });
+
+  it("puts nothing at the task's start once a marked action put its question, or with no hook's ask", async () => {
+    const { gate, log } = gateIn("ask");
+    const call = gate.withHook(asks("Sure?"));
+    await call.require(handOff);
+    await call.hookAskFirst();
+    await gate.hookAskFirst();
+    await gate.withHook({ allow: true }).hookAskFirst();
+    expect(log).toEqual([`${ASKED} | A hook asks: Sure?`]);
+  });
+
+  it("refuses the task at its start with the hook's never refusal when the mode became never", async () => {
+    const refused: number[] = [];
+    const gate = new PermissionGate("ask", async () => true, undefined, { hookRefused: () => void refused.push(1) });
+    const call = gate.withHook(asks("Sure?"));
+    gate.mode = "never";
+    await call.require(handOff); // never mode passes the marked action unasked, so the hook's ask is still open
+    await expect(call.hookAskFirst()).rejects.toThrow(new Declined(NEVER));
+    expect(refused).toEqual([1]);
   });
 });
 

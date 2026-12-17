@@ -2969,19 +2969,21 @@ export class Session {
     const named = toClaude({ name: call.name, input }, paths);
     if (hooks.has("PermissionRequest", named.tool_name)) gate = given.deciding(() => this.#permissionRequest(hooks, call, named, offered, round));
     // The question names the call that would run, by its name and input, as Ctrl+O does (choice 15). Release 12c plan,
-    // step 11 (QD answer 1): on a delegate call that names a worker, a hand-off, the hook's own question is not put; the
-    // hand-off's one question carries its reason (withHook({ asks })), or, where it could not be put, the hook's
-    // existing refusal is given.
-    if (c.decision === "ask" && own && call.name === "delegate" && workerOf(input) != null) {
+    // step 11 (QD answer 1): on a hand-off, a call its own tool says it hands to Claude Code (Tool.handsOff; answers.md,
+    // answer 32), the hook's own question is not put; the hand-off's one question carries its reason (withHook({ asks
+    // })), or, where it could not be put, the hook's existing refusal is given. The call as the hook's question names it
+    // goes with it, for the question the task's start puts if no hand-off's question did (hookAskFirst).
+    const summary = `${call.name} ${JSON.stringify(input)}`;
+    const handsOff = this.opts.tools.find((t) => t.spec.name === call.name)?.handsOff?.(input) === true;
+    if (c.decision === "ask" && handsOff) {
       const cannot = await gate.handOffHookAsk(c.reason ?? "", signal);
       if (cannot !== undefined) return refused(cannot);
-      gate = gate.withHook({ asks: c.reason ?? "" });
+      gate = gate.withHook({ asks: c.reason ?? "", summary });
     } else if (c.decision === "ask") {
       // Where nobody can be asked, in never and -p, the refusal is a grey line too, as a deny's is (the user's choice,
       // 2026-11-09); an MCP call's, the request's own MCP tool, is asked in never (release 8c plan, choice 47), except
       // a box server's while the box's network is off (8c-2a plan, choice 7). The decider comes first where the question
       // would be put, -p included (release 8e plan, step 7).
-      const summary = `${call.name} ${JSON.stringify(input)}`;
       // In a writer's copy, the path the file or search tool would act on, resolved as the tool resolves it, so one
       // outside the copy is refused before the question (putHookAsk; release 12b plan, step 18, answer 12). A path the
       // workspace refuses (the data folder) throws its own words here, as the tool would.

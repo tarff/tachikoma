@@ -115,6 +115,13 @@ export class StartAgain extends Error {
   }
 }
 
+// A hand-off's PreToolUse hook's ask, its question not yet put (PermissionGate's #hook; release 12c plan, step 11).
+interface HookAsk {
+  asks: string;
+  summary: string;
+  put: boolean;
+}
+
 // The PermissionRequest decider of one call (release 8e plan, step 7; design, "The permission events"), which its maker
 // (the session, step 8) binds to the call and the input that would run, so the gate hands it nothing: no decision, an
 // allow, a deny with the words the model is told, or a new input.
@@ -225,8 +232,9 @@ export class PermissionGate {
   #version = 0;
   // Set on a gate made for one call a PreToolUse hook allowed, or whose question the user said yes to (withHook); or
   // whose PreToolUse hook asked, its question not put, on a hand-off (`asks`, the hook's reason; release 12c plan, step
-  // 11; QD answer 1).
-  #hook: { allow: true } | { asked: true } | { asks: string } | undefined;
+  // 11; QD answer 1), with the call as the hook's question names it (`summary`) and whether a question for it has been
+  // put (`put`), shared by the call's copies (answers.md, answer 32; hookAskFirst).
+  #hook: { allow: true } | { asked: true } | HookAsk | undefined;
   // Set on a gate for one call given its PermissionRequest decider (deciding), and passed on to the call's copies
   // (noting, withHook), so the decider is asked once for the call (release 8e plan, step 7; Q5).
   #request: Request | undefined;
@@ -329,14 +337,15 @@ export class PermissionGate {
   // is this gate's, its questions, mode, rules, protection and auto mode's counts. The two are alike here: a yes to the
   // hook's question was about the call, so it stands in for the mode's question, as an allow does, and for nothing else.
   // Neither skips anything for an action no hook may approve. `asks`: a hand-off's PreToolUse hook asked
-  // (handOffHookAsk), and its action's one question goes to the user with the hook's reason (#required).
-  withHook(h: { allow: true } | { asked: true } | { asks: string }): PermissionGate {
+  // (handOffHookAsk), and its action's one question goes to the user with the hook's reason (#required), or, if none
+  // was put by the task's start, the hook's own question about `summary` (hookAskFirst).
+  withHook(h: { allow: true } | { asked: true } | { asks: string; summary: string }): PermissionGate {
     const gate = new PermissionGate(this.#mode, this.ask, this.refusal, this.options);
     gate.#parent = this.#parent ?? this;
     if (this.#own) gate.#own = this.#own;
     gate.#owner = this.#owner;
     gate.#copy = this.#copy;
-    gate.#hook = h;
+    gate.#hook = "asks" in h ? { ...h, put: false } : h;
     gate.#request = this.#request;
     gate.#base = this.#base;
     gate.#admit = this.#admit;
@@ -500,6 +509,20 @@ export class PermissionGate {
     return hookHeadlessRefusal(reason);
   }
 
+  // Fail closed (release 12c plan, step 11; answers.md, answer 32), called just before a task starts: a hand-off's
+  // PreToolUse hook's ask that no question has put yet, as no action no hook may approve came, is put now as the hook's
+  // own question about the call, by putHookAsk's path and words; its refusal, where nobody can answer, is thrown and
+  // counted as a hook's refusal. Once only; nothing on a gate with no such ask.
+  async hookAskFirst(signal?: AbortSignal): Promise<void> {
+    const h = this.#hook;
+    if (!h || !("asks" in h) || h.put) return;
+    h.put = true;
+    const cannot = await this.putHookAsk(h.summary, h.asks, false, false, signal);
+    if (cannot === undefined) return;
+    this.hookRefused();
+    throw new Declined(cannot);
+  }
+
   // A PreToolUse hook's ask, where it can be put (hookCannotAsk): one question, the call named by `summary`, with the
   // hook's reason as its grey note; a no declines as any no does. A yes returns, and the call runs with
   // withHook({ asked: true }).
@@ -554,7 +577,8 @@ export class PermissionGate {
     // put to the user in auto mode too, in place of the judge, with the hook's reason as its note (QD answer 1). `asks`
     // on another action counts for nothing.
     const marked = action.noHookApproval === true;
-    const asks = marked && this.#hook && "asks" in this.#hook ? this.#hook.asks : undefined;
+    const hookAsk = marked && this.#hook && "asks" in this.#hook ? this.#hook : undefined;
+    const asks = hookAsk?.asks;
     const hooked = !marked && this.#hook !== undefined && !("asks" in this.#hook);
     const ordinary = hooked ? action.kind === "write" && action.outside : needsApproval(mode, action);
     if (part === undefined && !found.length && !ordinary) return;
@@ -578,6 +602,7 @@ export class PermissionGate {
     if (allowed && !marked) return;
     const oneRow = pause === null && action.kind === "mcp";
     const uncalled = this.#uncalled || undefined;
+    if (hookAsk) hookAsk.put = true; // the hook's ask is put with this question, so the task's start puts nothing more
     const yes = await this.ask(shown, action.detail, undefined, undefined, warnings, note, oneRow, undefined, uncalled);
     // Headless, the ask is the launch's report of a refusal (cli.tsx), so the run fails and says so; a danger is
     // refused whatever it answers.
