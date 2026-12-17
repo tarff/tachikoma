@@ -35,6 +35,7 @@ import { gitFolderOutside, type GitSettings, gitSettings, hasSubmodules, within 
 import { NO_RULES, type UserRules } from "./safety/rules.js";
 import { type Shell, shellOf } from "./safety/split.js";
 import { BoxWorkspace } from "./sandbox/boxWorkspace.js";
+import type { ClaudeBoxInfo } from "./sandbox/claudeBox.js";
 import { docker } from "./sandbox/docker.js";
 import {
   BOX_HOME, boxLimits, boxUser, CHECK_LIMIT_MS, DockerExecutor, dockerRoom, memoryText, NO_DOCKER, type Room,
@@ -46,7 +47,6 @@ import { CASE_REFUSED, ignoresCase, liveMounts, type Mount, sessionSettings } fr
 import type { Site } from "./sandbox/sites.js";
 import { checkSites, holdLine, leftLine, removeSitesNet, startSitesNet } from "./sandbox/sitesNet.js";
 import { MANIFEST, type Manifest, PENDING, removeCopySync, snapshot } from "./sandbox/snapshot.js";
-import type { WriterBoxInfo } from "./sandbox/writerBox.js";
 import type { SandboxLimits, Settings } from "./settings.js";
 import type { Skill } from "./skills/load.js";
 import type { ToolContext } from "./tools/tool.js";
@@ -556,7 +556,9 @@ export interface Started {
   copy?: Copied;
   // What a writer's own box needs (release 12b plan, step 26; writerBox.ts): the image, the limits in force, Docker's
   // room, the user, copy mode's git settings, the network kind (the launch's sites network itself) and a test's labels.
-  writer: WriterBoxInfo;
+  // Release 12c plan, step 15: and, for a Claude Code task's box (claudeBox.ts), whether the image is a project's own and
+  // the lead's box's mounts, both as the launch had them.
+  writer: ClaudeBoxInfo;
 }
 
 // Choice 24: the box makes /work a new git repository and commits the snapshot as one commit, by Tachikoma, each git run
@@ -792,6 +794,10 @@ export async function sandboxStart(
       env: sessionSettings({ "safe.directory": BOX_ROOT }),
       network: net ?? (opts.network as "off" | "on"),
       ...(opts.labels ? { labels: opts.labels } : {}),
+      // From the launch's own image tag, which ends in -project for a project's Dockerfile (image.ts, imageFor), so a
+      // Dockerfile added or removed later changes nothing; and the very list the lead's box was started with.
+      project: ready.tag.endsWith("-project"),
+      mounts: ready.mounts,
     },
   };
 }

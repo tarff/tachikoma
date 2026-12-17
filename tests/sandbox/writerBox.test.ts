@@ -800,6 +800,38 @@ describe("startWriterBox", () => {
     atExit.boxes.delete("w0x");
   });
 
+  // Release 12c plan, step 15: the start's optional settings, which a Claude Code task's box (claudeBox.ts) gives and
+  // today's callers do not: a list of mounts in place of the empty one, and a read-only folder with no repository in it.
+  it("mounts the list it is given, as given, in place of the empty one", async () => {
+    const work = path.join(tempDir("tachi-writerbox-start-"), "work");
+    const login = path.join(tempDir("tachi-writerbox-login-"), ".credentials.json");
+    const d = fake();
+    const got = await startWriterBox(INFO, { work }, "t3", "s1", d.run, {
+      mounts: [{ host: login, box: "/tmp/.claude/.credentials.json", readOnly: true }, { box: "/work/.tachikoma", hidden: true }],
+    });
+    if ("refused" in got) throw new Error(got.refused);
+    const run = d.calls[0]!;
+    expect(run.filter((a, i) => run[i - 1] === "-v")).toEqual([`${work}:/work`, `${login}:/tmp/.claude/.credentials.json:ro`]);
+    expect(run.filter((a, i) => run[i - 1] === "--tmpfs")).toEqual(["/work/.tachikoma"]);
+    expect(d.calls.filter((c) => c[0] === "exec" && c.includes("git"))).toHaveLength(3);
+    await got.stop();
+  });
+
+  it("with the folder read-only, mounts it, every visible place and every hidden one read-only, and makes no repository", async () => {
+    const work = path.join(tempDir("tachi-writerbox-start-"), "work");
+    const d = fake();
+    const got = await startWriterBox(INFO, { work }, "t3", "s1", d.run, {
+      mounts: [{ host: path.join(work, "pinned"), box: "/work/pinned", readOnly: false }, { box: "/work/.tachikoma", hidden: true }],
+      readOnly: true,
+    });
+    if ("refused" in got) throw new Error(got.refused);
+    const run = d.calls[0]!;
+    expect(run.filter((a, i) => run[i - 1] === "-v")).toEqual([`${work}:/work:ro`, `${path.join(work, "pinned")}:/work/pinned:ro`]);
+    expect(run.filter((a, i) => run[i - 1] === "--tmpfs")).toEqual(["/work/.tachikoma:ro"]);
+    expect(d.calls.filter((c) => c[0] === "exec" && c.includes("git"))).toEqual([]);
+    await got.stop();
+  });
+
   it("takes a path that leaves /work by its text as outside, for the gate's W64, before the box is asked", async () => {
     const calls: string[][] = [];
     const ws = new WriterWorkspace("w0x", async (args) => (calls.push(args), { code: 0, out: "", err: "" }));

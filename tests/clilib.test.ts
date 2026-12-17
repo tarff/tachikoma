@@ -56,6 +56,7 @@ import {
   resumeArgs,
   type Ready,
   type Sandbox,
+  sandboxReady,
   sandboxStart,
   screenMode,
   SITES_NOTE,
@@ -80,9 +81,12 @@ import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "../src/tools/commands.
 import { writeFileTool } from "../src/tools/files.js";
 import { finishingMerge, mergeUnderWay, NOT_MERGED, nothingMerged, WHERE } from "../src/core/writerText.js";
 import { type Kit, mergeCopy } from "../src/core/writer.js";
+import { startClaudeBox } from "../src/sandbox/claudeBox.js";
+import type { DockerRun } from "../src/sandbox/docker.js";
 import { inMergeLock, mergeLockFile } from "../src/sandbox/mergeLock.js";
 import { keptCopies } from "../src/sandbox/writerCopy.js";
 import { WRITER_TOOLS } from "../src/tools/index.js";
+import { NOT_HANDED } from "../src/workers/claudeText.js";
 import { SEGMENTS } from "../src/tui/segments.js";
 import { callTool, FakeProvider, fakeWorkspace, fileTempDir, reply, standInRun, tempContext, tempDir, usage } from "./helpers.js";
 import { standinBox } from "./mcp/fake.js";
@@ -3253,5 +3257,103 @@ describe("a sites launch", () => {
     expect(running.log.kept()).toBe(SITES_NOTE);
     const fine = await r.started.executor.exec("echo ok", "/work");
     expect(fine.stderr).toBe("");
+  });
+});
+
+// Release 12c plan, step 15: what the launch hands on for a Claude Code task's box (WriterBoxInfo): the mounts it started
+// the lead's box with, and whether the sandbox image it chose is a project's own, both fixed at the launch. Docker is a
+// stand-in that records each call; git's settings, submodules and the letter-case check are given, as the launch tests
+// in cli.test.ts give them.
+describe("Claude Code box: what the launch hands on", () => {
+  type Answer = { code: number; out: string; err: string } | "missing";
+  const ok = (out = ""): Answer => ({ code: 0, out, err: "" });
+  const INFO = JSON.stringify({ NCPU: 24, MemTotal: 33518923776, SecurityOptions: [], MemoryLimit: true, CpuCfsQuota: true, PidsLimit: true });
+  const OWN = "FROM example.test/base:1\n";
+
+  function stand() {
+    const calls: string[][] = [];
+    let boxes = 0;
+    const run: DockerRun = async (args) => {
+      calls.push(args);
+      const [verb] = args;
+      if (verb === "version") return ok("linux\n");
+      if (verb === "image") return ok("sha256:0\n");
+      if (verb === "info") return ok(`${INFO}\n`);
+      if (verb === "run") return ok(`b${boxes++}x\n`);
+      if (verb === "exec" && args.includes("/sys/fs/cgroup/memory.events")) return ok("oom_kill 0\n");
+      if (verb === "exec" && args[1] === "-w" && args.at(-1)!.startsWith("node -e")) return ok("v24.22.2 function");
+      return ok();
+    };
+    return { run, calls };
+  }
+
+  // A launch over a project folder of the test's own: live link, or copy mode; `own`, a project Dockerfile in it.
+  async function launch(mode: "live" | "copy", own: boolean) {
+    const top = tempDir("tachi-claude-box-launch-");
+    const root = path.join(top, "project");
+    mkdirSync(path.join(root, ".git"), { recursive: true });
+    writeFileSync(path.join(root, "a.txt"), "made-up text\n");
+    if (own) {
+      mkdirSync(path.join(root, ".tachikoma"));
+      writeFileSync(path.join(root, ".tachikoma", "sandbox.Dockerfile"), OWN);
+    }
+    const data = path.join(top, "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    const s = stand();
+    const lines: string[] = [];
+    const io = {
+      out: (line: string) => lines.push(line),
+      err: (line: string) => lines.push(line),
+      signal: new AbortController().signal,
+      run: s.run,
+      gitSettings: async () => ({ files: [], hooksPaths: [], gitDirs: [], problems: [], lineEndings: {} }),
+      ignoresCase: () => false,
+      submodules: async () => false,
+    };
+    const ready = await sandboxReady(root, io, mode === "copy" ? { session: "s1" } : undefined);
+    if ("exit" in ready) throw new Error(lines.join("\n"));
+    const started = await sandboxStart(root, ready, { network: "on", limits: undefined, session: "s1", data }, io);
+    if ("exit" in started) throw new Error(lines.join("\n"));
+    onTestFinished(async () => void (await started.box.stop()));
+    return { root, ready, started, calls: s.calls, run: s.run };
+  }
+
+  it("hands on, in live mode, the mounts it started the lead's box with, and in copy mode none", async () => {
+    const live = await launch("live", false);
+    const lead = live.calls.find((c) => c[0] === "run")!;
+    expect(live.started.writer.mounts).toEqual(live.ready.mounts);
+    expect(live.started.writer.mounts).toEqual([
+      { host: path.join(realpathSync.native(live.root), ".git"), box: "/work/.git", readOnly: true },
+      { box: "/work/.tachikoma", hidden: true },
+    ]);
+    expect(lead.filter((_, i) => lead[i - 1] === "-v").slice(1)).toEqual([`${path.join(realpathSync.native(live.root), ".git")}:/work/.git:ro`]);
+    expect(lead.filter((_, i) => lead[i - 1] === "--tmpfs")).toEqual(["/work/.tachikoma"]);
+    expect(live.started.writer.project).toBe(false);
+    const copy = await launch("copy", false);
+    expect(copy.started.writer.mounts).toEqual([]);
+    expect(copy.started.writer.project).toBe(false);
+  });
+
+  it("hands on a project's own image as such, and removing its Dockerfile afterwards changes neither that nor the refusal", async () => {
+    for (const mode of ["live", "copy"] as const) {
+      const r = await launch(mode, true);
+      expect(r.started.writer.project).toBe(true);
+      unlinkSync(path.join(r.root, ".tachikoma", "sandbox.Dockerfile"));
+      expect(r.started.writer.project).toBe(true);
+      const before = r.calls.length;
+      const got = await startClaudeBox(r.started.writer, { worker: { form: "key", key: "made-up" }, folder: r.root, writes: false }, "t1", "s1", r.run);
+      expect(got).toEqual({ refused: NOT_HANDED.projectImage, gone: true });
+      expect(r.calls).toHaveLength(before);
+    }
+  });
+
+  it("hands on the shipped image as not a project's, and adding a project Dockerfile afterwards brings no refusal", async () => {
+    const r = await launch("live", false);
+    writeFileSync(path.join(r.root, ".tachikoma", "sandbox.Dockerfile"), OWN);
+    expect(r.started.writer.project).toBe(false);
+    const got = await startClaudeBox(r.started.writer, { worker: { form: "key", key: "made-up" }, folder: r.root, writes: false }, "t1", "s1", r.run);
+    if ("refused" in got) throw new Error(got.refused);
+    expect(r.calls.filter((c) => c[0] === "run")).toHaveLength(2);
+    await expect(got.stop()).resolves.toBe(true);
   });
 });

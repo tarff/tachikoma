@@ -37,8 +37,8 @@ export interface ClaudeRunOptions {
 // What is wrong with a start-up event, in W100's words, or nothing. Missing or malformed evidence is never read as
 // permission (A6); any MCP server or mcp__ tool stops it, as does any tool it was not given. W100b names the MCP
 // servers that have a name and the mcp__ tools; with servers but nothing to name it is W100c, never W100b with nothing
-// named (answers.md, 25 and 26).
-function startProblem(e: Extract<ClaudeEvent, { kind: "start" }>, given: string[]): string | undefined {
+// named (answers.md, 25 and 26). A box's run uses it too (src/sandbox/claudeBox.ts, step 15).
+export function startProblem(e: Extract<ClaudeEvent, { kind: "start" }>, given: string[]): string | undefined {
   if (e.tools === "malformed" || e.mcpServers === "malformed") return NO_TOOLS_REPORTED;
   const mcp = [...e.mcpServers.filter((s): s is string => s !== null), ...e.tools.filter((t) => t.startsWith("mcp__"))];
   if (mcp.length) return mcpStarted(mcp);
@@ -49,7 +49,7 @@ function startProblem(e: Extract<ClaudeEvent, { kind: "start" }>, given: string[
 }
 
 // The keeper's text as lines, without the line ending after the last.
-const lines = (text: string) => (text === "" ? [] : text.replace(/\r?\n$/, "").split(/\r?\n/));
+export const lines = (text: string) => (text === "" ? [] : text.replace(/\r?\n$/, "").split(/\r?\n/));
 
 // Starts the program in `cwd` with no input, in its own process group as src/exec/local.ts starts commands, and in the
 // running set, so Tachikoma's exit kills its tree. Its ordinary output goes to step 4's reader; its error output only

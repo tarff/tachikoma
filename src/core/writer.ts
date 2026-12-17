@@ -12,6 +12,7 @@ import type { Workspace } from "../exec/workspace.js";
 import type { McpBox } from "../mcp/box.js";
 import { protectedPart } from "../safety/protected.js";
 import { changes } from "../sandbox/changes.js";
+import type { ClaudeBox, ClaudeBoxTask } from "../sandbox/claudeBox.js";
 import { isBinary } from "../sandbox/diff.js";
 import { type BackupsFor, backupsPlace, checkMerge, type MergePlan, type Planned, type Target, writeMerge, type Written } from "../sandbox/merge.js";
 import { inMergeLock } from "../sandbox/mergeLock.js";
@@ -78,12 +79,15 @@ export interface Kit {
 // lead's box's workspace, through which a writer's copy is taken (step 9, in step 25b's batched form), as `folder` is the
 // folder that box runs over; `shell`, the shell the shell tool names; `start`, a writer's own box over its copy's work/
 // (writerBox.ts), or why it could not start, in W72's words, and whether no box is left. Step 27: `fits`, whether one more
-// writer's box may start beside `running` writers' boxes (writerBox.ts, writerFits).
+// writer's box may start beside `running` writers' boxes (writerBox.ts, writerFits). Release 12c plan, step 15:
+// `claude`, a Claude Code task's own box (claudeBox.ts), or why it was not started, and whether no box is left; given
+// by cli.tsx from step 17, left out until then.
 export interface BoxKit {
   lead: Workspace;
   shell: string;
   start(copy: WriterCopy, id: string): Promise<WriterBox | { refused: string; gone: boolean }>;
   fits(running: number): boolean;
+  claude?(task: ClaudeBoxTask, id: string): Promise<ClaudeBox | { refused: string; gone: boolean }>;
 }
 
 // A writer's running box: its commands' executor, its workspace on /work, and its stop, which gives whether the box is known
