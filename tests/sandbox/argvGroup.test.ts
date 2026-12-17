@@ -106,4 +106,46 @@ describe("argvInGroup, a program and its arguments as a list in the box (release
     ).rejects.toThrow("ANTHROPIC_API_KEY");
     expect(fake.calls).toEqual([]);
   });
+
+  // Answer 38 (1): the answer's out and err are cut, as inGroup's are; the receivers still carry the whole stream.
+  it("asks the runner to cut the answer's output while the receivers still get every piece", async () => {
+    const pieces = Array.from({ length: 50 }, (_, i) => `{"n":${i}}\n`);
+    const out: string[] = [];
+    const err: string[] = [];
+    const fake = runner(async (opts) => {
+      for (const p of pieces) opts.stdout!(p);
+      opts.stderr!("e1\n");
+      opts.stderr!("e2\n");
+      return ok("cut head");
+    });
+    await argvInGroup(fake.run, "box1", "claude", [], { cwd: "/work", stdout: (t) => out.push(t), stderr: (t) => err.push(t) });
+    expect(fake.calls[0]!.opts!.cut).toBe(true);
+    expect(out).toEqual(pieces);
+    expect(err).toEqual(["e1\n", "e2\n"]);
+  });
+
+  // Answer 38 (2): a name that is not a plain name (letters, digits, underscore, not starting with a digit) is the
+  // caller's mistake, refused before Docker is called; one holding "=" would carry a value into the arguments.
+  it.each([
+    ["passed", { env: { "ANTHROPIC_API_KEY=made-up": "x" } }],
+    ["passed", { env: { "1NAME": "x" } }],
+    ["passed", { env: { "": "x" } }],
+    ["removed", { remove: ["NAME=made-up"] }],
+    ["removed", { remove: ["A-B"] }],
+    ["removed", { remove: ["9X"] }],
+    ["removed", { remove: [""] }],
+    ["removed", { remove: ["A B"] }],
+  ])("refuses a %s name that is not a plain name before Docker is called (%j)", async (_, extra) => {
+    const fake = runner(async () => ok());
+    const refused = await argvInGroup(fake.run, "box1", "claude", [], { cwd: "/work", ...extra }).catch((e: Error) => e);
+    expect(refused).toBeInstanceOf(RangeError);
+    expect((refused as Error).message.includes("made-up")).toBe(false);
+    expect(fake.calls).toEqual([]);
+  });
+
+  it("takes plain names with letters, digits and underscores", async () => {
+    const fake = runner(async () => ok());
+    await argvInGroup(fake.run, "box1", "claude", [], { cwd: "/work", env: { _A1: "x" }, remove: ["lower_case2", "B"] });
+    expect(fake.calls).toHaveLength(1);
+  });
 });

@@ -504,10 +504,13 @@ export async function inGroup(
 // inGroup's twin for a Claude Code task (release 12c plan, step 14): `program` and `args` run as a list, as rawInGroup
 // passes `"$@"`, never as a command string, so a model-written task reaches the program unchanged; in `cwd`, in a group
 // of its own with Esc's kill the same, and with the same answers. Its output is handed to `stdout` and `stderr` apart as
-// it arrives (docker.ts), with no end signal. Each variable of `env` is named by `-e NAME` alone, its value going only to
-// the docker program's own environment (A4); the names in `remove` are taken out of the program's environment in the box
-// by `env -u`. So the program has the box's environment, plus `env`, less `remove`. A name in both is the caller's
-// mistake, refused before Docker is called: Docker puts the variable in before `env -u` runs, which would take it out.
+// it arrives (docker.ts), with no end signal: the receivers carry the whole stream, while the answer's `out` and `err`
+// are cut, as inGroup's are (answer 38), so they are never the whole output. Each variable of `env` is named by `-e NAME`
+// alone, its value going only to the docker program's own environment (A4); the names in `remove` are taken out of the
+// program's environment in the box by `env -u`. So the program has the box's environment, plus `env`, less `remove`.
+// The caller's mistakes, refused before Docker is called: a name that is not a plain one (letters, digits and
+// underscores, not starting with a digit; one holding "=" would carry a value into the arguments), and a name in both,
+// as Docker puts the variable in before `env -u` runs, which would take it out.
 export async function argvInGroup(
   run: DockerRun,
   id: string,
@@ -525,6 +528,9 @@ export async function argvInGroup(
   const { signal } = opts;
   const passed = Object.keys(opts.env ?? {});
   const remove = opts.remove ?? [];
+  const bad = [...passed, ...remove].find((name) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+  // Not named in the error: a name holding "=" may hold a value after it.
+  if (bad !== undefined) throw new RangeError("a variable's name must be letters, digits and underscores, not starting with a digit");
   const both = passed.find((name) => remove.includes(name));
   if (both !== undefined) throw new Error(`a variable cannot be both passed into the box and removed there: ${both}`);
   const group = `/tmp/tachikoma-${randomUUID()}`;
@@ -543,7 +549,7 @@ export async function argvInGroup(
         "exec", "-w", opts.cwd, ...passed.flatMap((name) => ["-e", name]), id, "bash", "-c", wrapper, "_",
         "env", ...remove.flatMap((name) => ["-u", name]), "--", program, ...args,
       ],
-      { signal, stdout: opts.stdout, stderr: opts.stderr, env: opts.env },
+      { signal, cut: true, stdout: opts.stdout, stderr: opts.stderr, env: opts.env },
     );
   } catch (err) {
     if (signal?.aborted) {
