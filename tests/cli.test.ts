@@ -188,6 +188,53 @@ describe("tachi", { timeout: 15_000 }, () => {
     expect(tachi("--lead", "ollama:none", "-p", "hi", { TACHI_WORKER: "nope" }).stderr).toMatch(/^--worker: /);
   });
 
+  // Release 12c plan, step 2 (Q5 answer 1): W112 after the --worker line.
+  it("lists --workers in the help after --worker", () => {
+    expect(tachi("--help").stdout).toContain(
+      [
+        "  --worker <spec>   the model subagents run on (or set TACHI_WORKER); the lead's model unless set",
+        "  --workers <list>  Claude Code workers the lead may hand tasks to, comma-separated:",
+        "                    claude-code[:<model>] uses your Claude plan, claude-code-api[:<model>]",
+        "                    your ANTHROPIC_API_KEY (none unless set)",
+        "  --max-tasks",
+      ].join("\n"),
+    );
+  });
+
+  it("takes --workers, and stops on an entry that is not one of the workers (W113)", () => {
+    let r = tachi("--lead", "ollama:none", "--workers", "claude-code,claude-code-api:opus");
+    expect(r.stderr).not.toContain("--workers");
+    expect(r.stderr).toContain("Interactive mode needs a terminal; use -p");
+    r = tachi("--lead", "ollama:none", "--workers", "claude-code,codex", "-p", "hi");
+    expect(r.code).toBe(1);
+    expect(r.stderr).toBe(
+      '--workers: "codex" is not a Claude Code worker; use claude-code, claude-code:<model>, claude-code-api or ' +
+        "claude-code-api:<model>\n",
+    );
+  });
+
+  // Release 12c plan, step 2 (Q5 answer 1): a Claude Code name as the lead, fallback, worker or judge stops the launch
+  // with W114, before a model is made from it; a variable is named by its flag, as a bad one is (above).
+  it("stops the launch with W114 when --lead, --fallback, --worker or --judge names one of the workers", () => {
+    const w114 = (where: string, spec: string) =>
+      `${where}${spec} is a Claude Code worker, which only the lead can hand tasks to; list it in --workers (or ` +
+      '"workers" in settings.json)\n';
+    const cases: [string[], Record<string, string>, string][] = [
+      [["--lead", "claude-code"], {}, w114("--lead ", "claude-code")],
+      [[], { TACHI_LEAD: "claude-code-api" }, w114("--lead ", "claude-code-api")],
+      [["--lead", "ollama:none", "--fallback", "claude-code-api:opus"], {}, w114("--fallback ", "claude-code-api:opus")],
+      [["--lead", "ollama:none", "--worker", "claude-code"], {}, w114("--worker ", "claude-code")],
+      [["--lead", "ollama:none"], { TACHI_WORKER: "claude-code:opus" }, w114("--worker ", "claude-code:opus")],
+      [["--lead", "ollama:none", "--judge", "claude-code"], {}, w114("--judge ", "claude-code")],
+      [["--lead", "ollama:none"], homeWith('{"worker": "claude-code"}'), w114('settings.json: "worker": ', "claude-code")],
+    ];
+    for (const [args, env, said] of cases) {
+      const r = tachi(...args, "-p", "hi", env);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toBe(said);
+    }
+  });
+
   it("takes --max-tasks only as a whole number from 1", () => {
     for (const bad of ["0", "x", "1.5", "1e1", " 8 ", "0x10"]) {
       const r = tachi("--lead", "ollama:none", "--max-tasks", bad, "-p", "hi");
@@ -1573,6 +1620,21 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     expect(sent).toHaveLength(1);
     const rows = readFileSync(projectFile("errors", proj, data), "utf8").trim().split("\n");
     expect(rows.map((row) => JSON.parse(row).session)).toEqual(["gone"]);
+  });
+
+  // Release 12c plan, step 2 (answers.md item 14): a saved lead that is a Claude Code name gives way to the launch's lead
+  // as any saved lead that is not set up does, W114 with nothing before it as the reason; the launch goes on.
+  it("falls back to the launch's lead when the saved one is one of the workers, with W114 as the reason", async () => {
+    const { url, sent } = await standIn(400);
+    const { proj, data, dir } = place();
+    write(dir, "cc", [start("cc", "claude-code"), message("user", "first"), message("assistant", "one")]);
+    const r = await tachiLater("-p", "next", "-r", "cc", where(proj, data, url));
+    const w114 =
+      'claude-code is a Claude Code worker, which only the lead can hand tasks to; list it in --workers (or "workers" in ' +
+      "settings.json)";
+    const line = `The session's lead, claude-code, is not set up (${w114}); openai:lead leads instead.`;
+    expect(r.stderr).toBe(`Resumed: first.\n${line}\nprovider: 400 the stand-in refused\n`);
+    expect(sent).toHaveLength(1);
   });
 
   it("resumes a transcript with a torn last line, whose next lines are read whole afterwards", async () => {

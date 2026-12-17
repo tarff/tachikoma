@@ -9897,6 +9897,13 @@ describe("App's live settings", () => {
     expect(top()).toBe(from - 1);
   });
 
+  // Release 12c plan, step 2 (answers.md item 15): workers is read at the launch only, so a live edit says W115.
+  it("says an edit to workers waits for the next launch", async () => {
+    const a = await watching([], {});
+    a.write({ workers: ["claude-code"] });
+    await sees(a.app, '"workers" changes in settings.json take effect at the next launch');
+  });
+
   // Release 9 plan, step 2 and question Q3 (a): file copies for rewinding are read at the launch only, so a live edit says so.
   it("says an edit to fileCheckpointingEnabled waits for the next launch", async () => {
     const a = await watching([], {});

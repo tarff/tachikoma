@@ -13,6 +13,7 @@ import { EFFORTS, type Effort } from "./providers/anthropic.js";
 import { rules, type Site } from "./sandbox/sites.js";
 import { type Kind, KINDS, type UserRules } from "./safety/rules.js";
 import type { Segment } from "./tui/StatusLine.js";
+import { workerList } from "./workers/names.js";
 
 // The names live beside the data folder's, so the file tools can refuse them without loading this module.
 export { SETTINGS, settingsDir };
@@ -84,6 +85,9 @@ export interface Settings {
   // How --max-time counts, working or wall-clock time, kept for every launch; the --time-counts flag wins for one (release
   // 12a plan, step 8; answers.md item 3). Read at the launch only, so a live edit says it waits for the next one.
   timeLimitCounts?: TimeCounts;
+  // The Claude Code workers the lead may hand tasks to, each once, as --workers gives them (release 12c plan, step 2; Q5
+  // answer 1). Read at the launch only, so a live edit says it waits for the next one (W115).
+  workers?: string[];
 }
 
 // The box's limits as the user wrote them (release 7 plan, Task 12): memory in Docker's own units, g or m. Each one
@@ -143,6 +147,12 @@ export function readSettings(text: string, env: NodeJS.ProcessEnv = process.env)
         const read = rules.readList(value);
         warnings.push(...read.left);
         settings.allowedSites = read.sites;
+      } else if (name === "workers") {
+        // W116 for a value that is not a list of names, W113 for a name that is not a worker's (release 12c plan, step 2).
+        if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) {
+          throw wrongType(entry, 'a list of worker names, such as ["claude-code", "claude-code:opus"]', value);
+        }
+        settings.workers = workerList(value, entry);
       }
       else if (name === "hooks") settings.hooks = readHooks(entry, value, warnings, (hooksLeftOut = []));
       else if (

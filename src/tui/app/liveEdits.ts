@@ -11,6 +11,7 @@ import { NO_RULES } from "../../safety/rules.js";
 import { rules } from "../../sandbox/sites.js";
 import { SEARCH_WORDS } from "../../search/words.js";
 import { hooksOf, type Loaded, SETTINGS, type Settings, settingsDir } from "../../settings.js";
+import { WORKERS_LIVE } from "../../workers/claudeText.js";
 import type { Fns } from "../App.js";
 import { editorCommand } from "../external.js";
 import { start as vimStart } from "../vim.js";
@@ -41,7 +42,7 @@ const fixedBy = (ui: UI, key: (typeof LIVE)[number]) =>
 // The entries whose edit only says it takes effect at the next launch (applyEntry).
 const NEXT_LAUNCH: readonly (typeof LIVE)[number][] = [
   "mode", "sandbox", "network", "judge", "allowedSites", "memory", "fileCheckpointingEnabled", "superpowers", "search",
-  "theme", "timeLimitCounts"];
+  "theme", "timeLimitCounts", "workers"];
 
 // ConfigChange before a read of the settings file applies (release 8e plan, step 16; design, "Notification,
 // InstructionsLoaded, ConfigChange"), `fns` the latest drawing's (App.tsx). Its hooks in force decide, sent the source and
@@ -217,6 +218,9 @@ export const liveEdits = (ui: UI, fns: Fns) => {
     } else if (key === "timeLimitCounts") {
       // Read at the launch only, with W40 (release 12a plan, step 8; the plan's A11).
       fns.note(gray(TIME_COUNTS_LIVE));
+    } else if (key === "workers") {
+      // Read at the launch only, with W115 (release 12c plan, step 2).
+      fns.note(gray(WORKERS_LIVE));
     } else if (key === "fileCheckpointingEnabled") {
       // Read at the launch only, with the same line (release 9 plan, step 2 and question Q3).
       fns.note(gray(`"fileCheckpointingEnabled" changes in ${SETTINGS} take effect at the next launch`));

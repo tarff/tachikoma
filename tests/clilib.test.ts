@@ -1367,6 +1367,24 @@ describe("resolve", () => {
     expect(resolve({}, {}, {}).worker).toBeUndefined();
   });
 
+  // Release 12c plan, step 2 (Q5 answer 1): --workers, comma-separated, wins over the file; no TACHI_WORKERS variable.
+  it("takes the workers from --workers, then the file, then none", () => {
+    const file = { workers: ["claude-code-api"] };
+    expect(resolve({ workers: "claude-code, claude-code:opus,claude-code" }, {}, file).workers).toEqual([
+      "claude-code",
+      "claude-code:opus",
+    ]);
+    expect(resolve({}, {}, file).workers).toEqual(["claude-code-api"]);
+    expect(resolve({}, { TACHI_WORKERS: "claude-code" }, {}).workers).toEqual([]);
+    expect(resolve({}, {}, {}).workers).toEqual([]);
+  });
+
+  it("refuses a --workers entry that is not a Claude Code worker (W113)", () => {
+    const use = "use claude-code, claude-code:<model>, claude-code-api or claude-code-api:<model>";
+    expect(() => resolve({ workers: "claude-code,codex" }, {}, {})).toThrow(`--workers: "codex" is not a Claude Code worker; ${use}`);
+    expect(() => resolve({ workers: "claude-code:" }, {}, {})).toThrow(`--workers: "claude-code:" is not a Claude Code worker; ${use}`);
+  });
+
   it("takes mode, effort and fallback from the flag, then the file, then the default", () => {
     expect(resolve({ mode: "project" }, {}, { mode: "never" }).mode).toBe("project");
     expect(resolve({}, {}, { mode: "never" }).mode).toBe("never");

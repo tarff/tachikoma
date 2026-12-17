@@ -57,6 +57,7 @@ import { leftOut, notRemoved, removing } from "./tui/reviewWords.js";
 import { SEGMENTS } from "./tui/segments.js";
 import type { Segment } from "./tui/StatusLine.js";
 import { writeBestEffort } from "./tui/terminal.js";
+import { workerList } from "./workers/names.js";
 
 // Headless output reaches the terminal too, so model and provider text gets the scrollback's escaping.
 export const prose = (text: string) => screen({ text }).text;
@@ -171,6 +172,7 @@ export interface Flags {
   effort?: string;
   fallback?: string;
   worker?: string;
+  workers?: string; // comma-separated (release 12c plan, step 2)
   "max-tasks"?: string;
   status?: string;
   classic?: boolean;
@@ -206,6 +208,9 @@ export function resolve(flags: Flags, env: NodeJS.ProcessEnv, settings: Settings
     effort: oneOf<Effort>("--effort", flags.effort, EFFORTS) ?? settings.effort,
     fallback: flags.fallback ?? settings.fallback,
     worker: flags.worker ?? (env.TACHI_WORKER || undefined) ?? settings.worker,
+    // Release 12c plan, step 2 (Q5 answer 1): the Claude Code workers from --workers, then the file, then none; there is
+    // no TACHI_WORKERS variable. Kept for the hand-off, which nothing reads yet.
+    workers: flags.workers === undefined ? (settings.workers ?? []) : workerList(flags.workers.split(","), "--workers"),
     sandbox: oneOf<Sandbox>("--sandbox", flags.sandbox, SANDBOXES) ?? settings.sandbox ?? "off",
     network: oneOf<Network>("--network", flags.network, NETWORKS) ?? settings.network ?? "off",
     judge: flags.judge ?? settings.judge, // unset, the lead's model judges (release 7 design, "The modes")

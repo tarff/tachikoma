@@ -396,6 +396,34 @@ describe("readSettings", () => {
     });
   });
 
+  // Release 12c plan, step 2 (Q5 answer 1): the Claude Code workers the lead may hand tasks to, as --workers takes them.
+  describe("workers", () => {
+    it("reads a list of the four forms, each once, and leaves it unset when absent", () => {
+      const workers = ["claude-code", "claude-code:opus", "claude-code-api", "claude-code-api:opus"];
+      expect(read({ workers })).toEqual({ settings: { workers }, warnings: [] });
+      expect(read({ workers: ["claude-code", "claude-code"] })).toEqual({ settings: { workers: ["claude-code"] }, warnings: [] });
+      expect(read({ workers: [] })).toEqual({ settings: { workers: [] }, warnings: [] });
+      expect(read({})).toEqual({ settings: {}, warnings: [] });
+    });
+
+    it("refuses a value that is not a list of names (W116)", () => {
+      for (const bad of ["claude-code", 1, null, {}, [1], ["claude-code", true]]) {
+        expect(problem({ workers: bad })).toBe(
+          `settings.json: "workers" must be a list of worker names, such as ["claude-code", "claude-code:opus"] (got ${JSON.stringify(bad)})`,
+        );
+      }
+    });
+
+    it("refuses an entry that is not a Claude Code worker (W113)", () => {
+      for (const bad of ["codex", "claude-code:", "anthropic:claude-opus-5-5"]) {
+        expect(problem({ workers: ["claude-code", bad] })).toBe(
+          `settings.json: "workers": "${bad}" is not a Claude Code worker; use claude-code, claude-code:<model>, ` +
+            "claude-code-api or claude-code-api:<model>",
+        );
+      }
+    });
+  });
+
   // Release 8b plan, Task 1: the hooks themselves are read in src/hooks/config.ts (tests/hooks/config.test.ts).
   describe("hooks and disableAllHooks", () => {
     it("applies the other entries when hooks holds only events Tachikoma does not run", () => {

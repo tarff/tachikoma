@@ -134,6 +134,8 @@ import { programRunning } from "./tui/owner.js";
 import { SEGMENTS } from "./tui/segments.js";
 import { restoreOnExit, restoreWhenInkEnds, Screen, writeBestEffort } from "./tui/terminal.js";
 import { textWidth } from "./tui/view.js";
+import { workerAsModel } from "./workers/claudeText.js";
+import { isClaudeCode } from "./workers/names.js";
 
 // When the launch started, before anything is read or chosen (-r's list among them): wall-clock time runs from here
 // (the design: "Wall-clock time runs from launch"; release 12a plan, step 13's review, answers.md item 32).
@@ -167,6 +169,9 @@ sites allows only the settings' "allowedSites"
   --effort <level>  Anthropic models only: ${EFFORTS.join(" | ")}
   --fallback <spec> retry a turn the lead refuses on this model, e.g. openai:<model> (off unless set)
   --worker <spec>   the model subagents run on (or set TACHI_WORKER); the lead's model unless set
+  --workers <list>  Claude Code workers the lead may hand tasks to, comma-separated:
+                    claude-code[:<model>] uses your Claude plan, claude-code-api[:<model>]
+                    your ANTHROPIC_API_KEY (none unless set)
   --max-tasks <n>   how many subagents run at once (default: ${MAX_TASKS})
   --status <list>   status line parts, comma-separated: ${SEGMENTS.join(",")}
   --classic         use the terminal's own scrollback, not the full screen (or set TACHI_CLASSIC=1)
@@ -350,6 +355,7 @@ try {
       effort: { type: "string" },
       fallback: { type: "string" },
       worker: { type: "string" },
+      workers: { type: "string" }, // checked by resolve (release 12c plan, step 2)
       "max-tasks": { type: "string" },
       status: { type: "string" },
       classic: { type: "boolean" },
@@ -470,7 +476,13 @@ const fromFile = (flag: string | undefined, variable?: string) => flag === undef
 // A spec the settings file gave names its entry, as one from a flag or variable names the flag (the plan's choice 8). Each
 // caller escapes the whole message with visible(), as the spec may come from the file (choice 30).
 const named = (entry: string, file: boolean, flag = "") => (file ? `${SETTINGS}: "${entry}": ` : flag);
+// A Claude Code worker's name where a model is to be made ends the launch with W114 before the model is made, named as a
+// bad spec is, a variable by its flag (release 12c plan, step 2; Q5 answer 1).
+const notAWorker = (entry: string, spec: string, file: boolean) => {
+  if (isClaudeCode(spec)) fail(visible(workerAsModel(named(entry, file, `--${entry} `), spec)));
+};
 const launchLead = (): Provider => {
+  notAWorker("lead", leadSpec, fromFile(parsed.lead, process.env.TACHI_LEAD));
   try {
     return makeProvider(leadSpec);
   } catch (err) {
@@ -483,13 +495,20 @@ const savedLead = parsed.lead === undefined ? saved?.read.lead : undefined;
 let leadLine: string | undefined;
 let lead: Provider;
 let fallback: Provider | undefined;
+// A saved lead that is a Claude Code worker's name is not set up either, W114 with nothing before it the reason (release
+// 12c plan, step 2; answers.md item 14).
+const savedProvider = (spec: string): Provider => {
+  if (isClaudeCode(spec)) throw new Error(workerAsModel("", spec));
+  return makeProvider(spec);
+};
 try {
-  lead = savedLead !== undefined && savedLead !== leadSpec ? makeProvider(savedLead) : launchLead();
+  lead = savedLead !== undefined && savedLead !== leadSpec ? savedProvider(savedLead) : launchLead();
 } catch (err) {
   leadLine = leadGone(savedLead!, err, leadSpec); // only the saved lead's failure comes here: launchLead's ends the launch
   lead = launchLead();
 }
 try {
+  if (options.fallback) notAWorker("fallback", options.fallback, fromFile(parsed.fallback));
   if (options.fallback) fallback = makeProvider(options.fallback);
 } catch (err) {
   fail(visible(`${named("fallback", fromFile(parsed.fallback), "--fallback: ")}${errorText(err)}`)); // otherwise it reads like a bad lead
@@ -497,6 +516,7 @@ try {
 // Without --worker, a subagent uses the model leading when it starts.
 let worker: Provider | undefined;
 try {
+  if (options.worker) notAWorker("worker", options.worker, fromFile(parsed.worker, process.env.TACHI_WORKER));
   if (options.worker) worker = makeProvider(options.worker);
 } catch (err) {
   fail(visible(`${named("worker", fromFile(parsed.worker, process.env.TACHI_WORKER), "--worker: ")}${errorText(err)}`));
@@ -506,6 +526,7 @@ try {
 // (judgeOf), as a subagent gets the lead leading when it starts.
 let judgeProvider: Provider | undefined;
 try {
+  if (options.judge) notAWorker("judge", options.judge, fromFile(parsed.judge));
   if (options.judge) judgeProvider = makeProvider(options.judge);
 } catch (err) {
   fail(visible(`${named("judge", fromFile(parsed.judge), "--judge: ")}${errorText(err)}`));
