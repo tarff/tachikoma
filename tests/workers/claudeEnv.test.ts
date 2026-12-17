@@ -24,6 +24,9 @@ const given = (key = "ANTHROPIC_API_KEY"): NodeJS.ProcessEnv => ({
 
 const upper = (env: NodeJS.ProcessEnv) => Object.keys(env).map((name) => name.toUpperCase());
 
+// "No key", checked by the result's names only, so a failure never prints an environment's values (step 3 review).
+const expectNoKey = (out: ReturnType<typeof workerEnv>) => expect(Object.keys(out)).toEqual(["noKey"]);
+
 describe("NEVER_INHERITED", () => {
   it("is the design's list", () => {
     expect(NEVER_INHERITED).toEqual(NAMES);
@@ -65,7 +68,7 @@ describe("workerEnv", () => {
         const env = given();
         delete env.ANTHROPIC_API_KEY;
         if (key !== undefined) env.ANTHROPIC_API_KEY = key;
-        expect(workerEnv("key", env, platform)).toEqual({ noKey: true });
+        expectNoKey(workerEnv("key", env, platform));
       }
     });
   }
@@ -78,7 +81,7 @@ describe("workerEnv", () => {
   });
 
   it("takes only the exact name elsewhere, which is the only one Claude Code reads there", () => {
-    expect(workerEnv("key", { anthropic_api_key: FAKE_KEY }, "linux")).toEqual({ noKey: true });
+    expectNoKey(workerEnv("key", { anthropic_api_key: FAKE_KEY }, "linux"));
   });
 
   it("leaves the given environment as it was", () => {
@@ -86,7 +89,8 @@ describe("workerEnv", () => {
     const before = { ...env };
     workerEnv("plan", env, "win32");
     workerEnv("key", env, "win32");
-    expect(env).toEqual(before);
+    expect(Object.keys(env)).toEqual(Object.keys(before));
+    expect(Object.keys(env).filter((name) => env[name] !== before[name])).toEqual([]);
   });
 });
 

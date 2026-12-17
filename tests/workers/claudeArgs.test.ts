@@ -64,6 +64,16 @@ describe("runArgs", () => {
     }
   });
 
+  it("writes a cap of zero units as 0", () => {
+    expect(runArgs({ kind: "reader", task: "t", cap: 0 }).at(-3)).toBe("0");
+  });
+
+  it("refuses a cap that is not a whole number of units of zero or more, as a caller's mistake", () => {
+    for (const cap of [0.5, -5, -1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+      expect(() => runArgs({ kind: "reader", task: "t", cap })).toThrow(/^the cap must be a whole number of units/);
+    }
+  });
+
   it("never holds --bare or a skip-safety option", () => {
     for (const kind of KINDS) {
       for (const args of [runArgs({ kind, task: "t" }), runArgs({ kind, task: "t", model: "m", cap: 1 })]) {

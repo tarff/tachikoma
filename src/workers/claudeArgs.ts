@@ -15,8 +15,12 @@ export const TOOLS: Record<TaskKind, string[]> = {
 };
 
 // A money cap in the budget's whole units as an exact decimal of dollars, worked in whole numbers so no fraction can
-// drift: the whole dollars, then the rest without its trailing zeros.
+// drift: the whole dollars, then the rest without its trailing zeros. A cap that is not a safe whole number of units of
+// zero or more is the caller's mistake (step 3 review).
 function usd(units: number): string {
+  if (!Number.isSafeInteger(units) || units < 0) {
+    throw new RangeError(`the cap must be a whole number of units, zero or more (got ${units})`);
+  }
   const u = BigInt(UNITS_PER_DOLLAR);
   const rest = (BigInt(units) % u).toString().padStart(String(UNITS_PER_DOLLAR).length - 1, "0").replace(/0+$/, "");
   return `${BigInt(units) / u}${rest && `.${rest}`}`;
