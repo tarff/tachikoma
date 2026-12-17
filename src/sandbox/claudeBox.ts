@@ -20,11 +20,12 @@ import type { AuthStatusRun } from "../workers/claudeAuth.js";
 import { boxRemoved } from "../workers/claudeEnv.js";
 import { type Allowance, type ClaudeRunEnd, type ClaudeRunOptions, lines, type RunWay, startProblem } from "../workers/claudeRun.js";
 import { claudeStream } from "../workers/claudeStream.js";
-import { NO_TOOLS_REPORTED, NOT_HANDED, noAnswer, notStarted, reportedError } from "../workers/claudeText.js";
+import { NO_TOOLS_REPORTED, NOT_HANDED, noAnswer, notStarted, reportedError, siteMissing, type WorkerForm } from "../workers/claudeText.js";
 import { claudeImageFor } from "./claudeImage.js";
 import { docker, type DockerRun } from "./docker.js";
 import { argvInGroup, BOX_HOME, NO_DOCKER } from "./executor.js";
 import type { Mount } from "./mounts.js";
+import { rules, type Site } from "./sites.js";
 import { startWriterBox, type WriterBoxInfo } from "./writerBox.js";
 
 // What the launch hands on, with the two things a Claude Code box needs given (the launch always gives them).
@@ -51,33 +52,58 @@ export interface ClaudeBox {
 export const LOGIN_IN_BOX = path.posix.join(BOX_HOME, ".claude", ".credentials.json");
 const ROOT = "/work";
 
-// The box, or why it was not started, in W98's words (W98f, W98k, W98h, W98i, in the hand-off's order; nothing started,
-// and the network off asks Docker nothing), or in W72's words (startWriterBox's, or Docker unreachable at the image's
-// look), with whether no box is left. The image is never built here. The login file is only checked to exist (`home`'s
-// .claude/.credentials.json), never read.
+// The one site Claude Code must reach under the allowed sites (Q3 answer 1): Anthropic's API, on an https address's
+// port.
+const ANTHROPIC: Site = { name: "api.anthropic.com", port: 443 };
+
+// The look before a Claude Code task's box, shared by the hand-off (delegate.ts) and the box's start below (step 17's
+// review, answer 42): why no box can be given, in W98's words in the hand-off's order (W98f, W98g, W98k, W98h, W98i;
+// the network off or a site missing asks Docker nothing), or in W72's words with Docker's own (Docker unreachable at
+// the image's look), or else the Claude Code image's tag. `sites`: the allowed sites in force, read only under the
+// network "sites", matched by name and port with the existing `listed` rule. Nothing is started or built. The login
+// file is only checked to exist (`home`'s .claude/.credentials.json), never read.
+export async function claudeBoxLook(
+  info: ClaudeBoxInfo,
+  sites: readonly Site[],
+  form: WorkerForm,
+  run: DockerRun = docker,
+  home: string = os.homedir(),
+): Promise<{ refused: string } | { tag: string }> {
+  if (info.network === "off") return { refused: NOT_HANDED.networkOff };
+  if (typeof info.network === "object" && !rules.listed(sites, ANTHROPIC.name, ANTHROPIC.port)) return { refused: siteMissing(rules.siteText(ANTHROPIC)) };
+  // Docker's words, as W72 gives them: trimmed, without a last full stop.
+  const words = (text: string) => containerWhy(text.trim().replace(/\.$/, ""));
+  const image = await claudeImageFor({ tag: info.image, project: info.project }, run).catch((err: unknown) => ({ failed: errorText(err) }));
+  if (image === "project") return { refused: NOT_HANDED.projectImage };
+  if ("failed" in image) return { refused: words(image.failed) };
+  if (!image.built) {
+    // The look counts a Docker it cannot reach as "not built" too (claudeImageFor), and Docker is checked only at the
+    // launch: one stopped, or gone from PATH, since then is said in W72's words with Docker's own, as a writer's box
+    // says it (startWriterBox), never as an image to build (step 15 review, answer 40).
+    const up = await run(["version", "--format", "{{.Server.Os}}"]).catch((err: Error) => ({ code: 1, out: "", err: errorText(err) }));
+    if (up === "missing") return { refused: containerWhy(NO_DOCKER) };
+    if (up.code !== 0) return { refused: words(up.err.trim() || `exit code ${up.code}`) };
+    return { refused: NOT_HANDED.imageNotBuilt };
+  }
+  if (form === "plan" && !existsSync(path.join(home, ".claude", ".credentials.json"))) return { refused: NOT_HANDED.noLoginFile };
+  return { tag: image.tag };
+}
+
+// The box, or why it was not started (claudeBoxLook's words, or startWriterBox's in W72's), with whether no box is
+// left. The image is never built here.
 export async function startClaudeBox(
   info: ClaudeBoxInfo,
+  sites: readonly Site[],
   task: ClaudeBoxTask,
   id: string,
   session: string,
   run: DockerRun = docker,
   home: string = os.homedir(),
 ): Promise<ClaudeBox | { refused: string; gone: boolean }> {
-  if (info.network === "off") return { refused: NOT_HANDED.networkOff, gone: true };
-  const image = await claudeImageFor({ tag: info.image, project: info.project }, run);
-  if (image === "project") return { refused: NOT_HANDED.projectImage, gone: true };
-  if (!image.built) {
-    // The look counts a Docker it cannot reach as "not built" too (claudeImageFor), and Docker is checked only at the
-    // launch: one stopped, or gone from PATH, since then is said in W72's words with Docker's own, as a writer's box
-    // says it (startWriterBox), never as an image to build (step 15 review, answer 40).
-    const up = await run(["version", "--format", "{{.Server.Os}}"]).catch((err: Error) => ({ code: 1, out: "", err: errorText(err) }));
-    if (up === "missing") return { refused: containerWhy(NO_DOCKER), gone: true };
-    if (up.code !== 0) return { refused: containerWhy((up.err.trim() || `exit code ${up.code}`).replace(/\.$/, "")), gone: true };
-    return { refused: NOT_HANDED.imageNotBuilt, gone: true };
-  }
   const { worker } = task;
+  const image = await claudeBoxLook(info, sites, worker.form, run, home);
+  if ("refused" in image) return { refused: image.refused, gone: true };
   const login = path.join(home, ".claude", ".credentials.json");
-  if (worker.form === "plan" && !existsSync(login)) return { refused: NOT_HANDED.noLoginFile, gone: true };
   // A reader's: the lead's mounts, each visible one made read-only itself (the box's read-only option makes them so too).
   const seen = task.writes ? [] : info.mounts.map((m): Mount => ("hidden" in m ? m : { ...m, readOnly: true }));
   const mounts = [...seen, ...(worker.form === "plan" ? [{ host: login, box: LOGIN_IN_BOX, readOnly: true }] : [])];

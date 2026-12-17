@@ -14,14 +14,14 @@ import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Event, Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
-import type { ClaudeBoxInfo } from "../../src/sandbox/claudeBox.js";
+import { type ClaudeBoxInfo, startClaudeBox } from "../../src/sandbox/claudeBox.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import type { SitesNet } from "../../src/sandbox/executor.js";
 import type { Site } from "../../src/sandbox/sites.js";
 import { delegateTool, type HandOffs } from "../../src/tools/delegate.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import type { Program } from "../../src/workers/claudeProgram.js";
-import { DELEGATE_WORKER_READ, DELEGATE_WORKER_WRITE, planList, workerChoice } from "../../src/workers/claudeText.js";
+import { DELEGATE_WORKER_READ, DELEGATE_WORKER_WRITE, notHandedTo, planList, workerChoice } from "../../src/workers/claudeText.js";
 import { Bus, callTool, FakeProvider, fileTempDir, reply, tempDir } from "../helpers.js";
 
 // Release 12c plan, step 17: the hand-off itself. The lead's delegate tool given the user's list of Claude Code workers
@@ -75,13 +75,15 @@ const INFO: ClaudeBoxInfo = {
 const SITES_NET: SitesNet = { network: "made-up-net", proxy: "made-up-proxy", address: "made-up-address", port: 1, folder: "made-up", check: "made-up" };
 
 // The stand-in Docker for the box's look: `built` false, the Claude Code image is not there; `down`, Docker is gone
-// from PATH ("missing") or does not answer ("stopped"). It records every call.
+// from PATH ("missing"), does not answer ("stopped"), or its runner fails ("rejects", as the real one does when docker
+// cannot be started). It records every call.
 type Answer = Awaited<ReturnType<DockerRun>>;
-function standInDocker(o: { built?: boolean; down?: "missing" | "stopped" }) {
+function standInDocker(o: { built?: boolean; down?: "missing" | "stopped" | "rejects" }) {
   const calls: string[][] = [];
   const run: DockerRun = async (args) => {
     calls.push(args);
     if (o.down === "missing") return "missing";
+    if (o.down === "rejects") throw new Error("made-up: docker could not be run.");
     if (args[0] === "version") {
       return o.down === "stopped" ? { code: 1, out: "", err: "made-up: the engine does not answer.\n" } : ({ code: 0, out: "linux\n", err: "" } as Answer);
     }
@@ -104,7 +106,7 @@ interface WorldOptions {
   budget?: Budget;
   where?: "project" | "copy";
   // In a box, over the stand-in Docker: the box's information, the sites in force, and the login file left out.
-  box?: { info?: Partial<ClaudeBoxInfo>; sites?: Site[]; built?: boolean; down?: "missing" | "stopped"; noLogin?: boolean };
+  box?: { info?: Partial<ClaudeBoxInfo>; sites?: Site[]; built?: boolean; down?: "missing" | "stopped" | "rejects"; noLogin?: boolean };
   judge?: Judge;
   answers?: boolean[];
   subagents?: Provider; // Tachikoma's own subagents' model
@@ -306,6 +308,18 @@ describe("delegate's worker: what the lead is offered", () => {
     expect([w.lines(), w.asked]).toEqual([[], []]);
   });
 
+  // Step 17's review (answer 42): an empty name is no worker given, so the default worker answers.
+  it("takes an empty worker as none given, the task going to a Tachikoma subagent, nothing asked and no Claude Code started", async () => {
+    const w = world();
+    expect(w.tool.handsOff?.({ description: "look", task: "x", worker: "" })).toBe(false);
+    expect(await run(w, { worker: "" })).toBe("a subagent's answer");
+    expect([w.tasks.all[0]!.kind === "subagent" && w.tasks.all[0]!.claude, w.tasks.all[0]!.kind === "subagent" && w.tasks.all[0]!.model]).toEqual([
+      undefined,
+      "fake:w",
+    ]);
+    expect([w.lines(), w.asked]).toEqual([[], []]);
+  });
+
   // A writer's own delegate (tasks.ts, ownDelegate) is given no list: its subagent's worker is dropped.
   it("drops a worker in a writer's own delegate, its subagent a Tachikoma one and no Claude Code started (A18)", async () => {
     const turns: Turn[] = [callTool("c1", "delegate", { description: "look", task: "Find x.", worker: "claude-code" }), reply("found"), reply("done")];
@@ -388,6 +402,40 @@ describe("delegate's worker: the refusals before the task is made", () => {
     expect([missing.nothing(), stopped.nothing(), missing.asked, stopped.asked]).toEqual([missing.NOTHING, stopped.NOTHING, [], []]);
   });
 
+  // Step 17's review (answer 42): Docker's runner failing while the image is looked at is said in W97's frame with
+  // W72's words and Docker's own, never as a raw error; nothing is started.
+  it("in a box, says Docker's runner failing at the image's look in W72's words, starting nothing", async () => {
+    const w = world({ box: { down: "rejects" } });
+    expect(await message(run(w, { worker: "claude-code" }))).toBe("Not handed to Claude Code: its container could not start: made-up: docker could not be run.");
+    expect([w.nothing(), w.asked]).toEqual([w.NOTHING, []]);
+  });
+
+  // Step 17's review (answer 42): the hand-off's look in a box is startClaudeBox's own, so the two refuse alike, in the
+  // same words, for every reason the look has.
+  it("refuses in a box exactly as the Claude Code box's own start does", async () => {
+    const anthropic = [{ name: "api.anthropic.com", port: 443 }];
+    const cases: [string, NonNullable<WorldOptions["box"]>, "plan" | "key"][] = [
+      ["network off", { info: { network: "off" } }, "plan"],
+      ["site missing", { info: { network: SITES_NET }, sites: [] }, "plan"],
+      ["site on another port", { info: { network: SITES_NET }, sites: [{ name: "api.anthropic.com", port: 8443 }] }, "key"],
+      ["project's image", { info: { network: SITES_NET, project: true }, sites: anthropic }, "plan"],
+      ["not built", { built: false }, "key"],
+      ["Docker gone", { down: "missing" }, "plan"],
+      ["Docker not answering", { down: "stopped" }, "key"],
+      ["Docker's runner failing", { down: "rejects" }, "plan"],
+      ["no login file", { noLogin: true }, "plan"],
+    ];
+    for (const [name, box, form] of cases) {
+      const w = world({ box });
+      const said = await message(run(w, { worker: form === "plan" ? "claude-code" : "claude-code-api" }));
+      const task = { worker: form === "plan" ? { form } : { form, key: FAKE_KEY }, folder: w.project, writes: false } as const;
+      const own = await startClaudeBox({ ...INFO, ...box.info }, box.sites ?? [], task, "t9", "s1", w.docker!.run, path.join(w.top, "home"));
+      if (!("refused" in own)) throw new Error(`${name}: the box's own start did not refuse`);
+      expect([name, said, own.gone]).toEqual([name, notHandedTo(form === "plan" ? "Claude Code" : "Claude Code on the API key", own.refused), true]);
+      expect([name, w.nothing(), w.asked]).toEqual([name, w.NOTHING, []]);
+    }
+  });
+
   it("in a box, refuses the plan form when the login file is absent (W98i), but not the key form", async () => {
     const w = world({ box: { noLogin: true } });
     expect(await message(run(w, { worker: "claude-code" }))).toBe(W98.i);
@@ -410,15 +458,20 @@ describe("delegate's worker: the refusals before the task is made", () => {
   });
 
   // Step 8's review (carry-forward): with spending alone at the limit, the look's list of tasks is empty; the cost stop
-  // is given, as 12a's subagent refusal, never W98j with nothing after "set aside for".
-  it("gives the cost limit's own refusal, never an empty W98j, when spending alone has reached the limit", async () => {
+  // is given, as 12a's subagent refusal, never W98j with nothing after "set aside for". Step 17's review (answer 42):
+  // like a reached time or request limit, it is refused after the question, by the task's start (A21).
+  it("gives the cost limit's own refusal after the question, never an empty W98j, when spending alone has reached the limit", async () => {
     const budget = new Budget({ limits: { cost: 10 * U, time: HOUR } });
     budget.settle({ usd: 10 });
-    const w = world({ budget });
+    const w = world({ budget, answers: [true] });
     const got = await run(w, { worker: "claude-code-api" }).catch((e: unknown) => e);
     expect(got).toBeInstanceOf(BudgetRefusal);
     expect([(got as BudgetRefusal).reason, (got as BudgetRefusal).refused]).toEqual(["cost", "subagent"]);
-    expect([w.nothing(), w.asked]).toEqual([w.NOTHING, []]);
+    expect([w.nothing(), w.asked.map((a) => a.summary)]).toEqual([w.NOTHING, ["hand a task to Claude Code on the API key: look"]]);
+    // A no comes first, and is the call's answer.
+    const no = world({ budget });
+    expect(await message(run(no, { worker: "claude-code-api" }))).toBe("The user declined: hand a task to Claude Code on the API key: look");
+    expect(no.nothing()).toEqual(no.NOTHING);
   });
 
   it("gives the first refusal in the plan's order when two apply", async () => {

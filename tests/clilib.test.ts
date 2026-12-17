@@ -3341,7 +3341,7 @@ describe("Claude Code box: what the launch hands on", () => {
       unlinkSync(path.join(r.root, ".tachikoma", "sandbox.Dockerfile"));
       expect(r.started.writer.project).toBe(true);
       const before = r.calls.length;
-      const got = await startClaudeBox(r.started.writer, { worker: { form: "key", key: "made-up" }, folder: r.root, writes: false }, "t1", "s1", r.run);
+      const got = await startClaudeBox(r.started.writer, [], { worker: { form: "key", key: "made-up" }, folder: r.root, writes: false }, "t1", "s1", r.run);
       expect(got).toEqual({ refused: NOT_HANDED.projectImage, gone: true });
       expect(r.calls).toHaveLength(before);
     }
@@ -3351,7 +3351,7 @@ describe("Claude Code box: what the launch hands on", () => {
     const r = await launch("live", false);
     writeFileSync(path.join(r.root, ".tachikoma", "sandbox.Dockerfile"), OWN);
     expect(r.started.writer.project).toBe(false);
-    const got = await startClaudeBox(r.started.writer, { worker: { form: "key", key: "made-up" }, folder: r.root, writes: false }, "t1", "s1", r.run);
+    const got = await startClaudeBox(r.started.writer, [], { worker: { form: "key", key: "made-up" }, folder: r.root, writes: false }, "t1", "s1", r.run);
     if ("refused" in got) throw new Error(got.refused);
     expect(r.calls.filter((c) => c[0] === "run")).toHaveLength(2);
     await expect(got.stop()).resolves.toBe(true);

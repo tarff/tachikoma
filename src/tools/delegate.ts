@@ -1,17 +1,11 @@
-import { existsSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { z } from "zod";
 import type { Budget } from "../core/budget.js";
 import { truncateLeaving } from "../core/session.js";
 import type { Tasks } from "../core/tasks.js";
-import { errorText } from "../core/types.js";
-import { containerWhy, DELEGATE_DESCRIPTION, type WHERE } from "../core/writerText.js";
-import type { ClaudeBoxInfo } from "../sandbox/claudeBox.js";
-import { claudeImageFor } from "../sandbox/claudeImage.js";
-import { docker, type DockerRun } from "../sandbox/docker.js";
-import { NO_DOCKER } from "../sandbox/executor.js";
-import { rules, type Site } from "../sandbox/sites.js";
+import { DELEGATE_DESCRIPTION, type WHERE } from "../core/writerText.js";
+import { claudeBoxLook, type ClaudeBoxInfo } from "../sandbox/claudeBox.js";
+import type { DockerRun } from "../sandbox/docker.js";
+import type { Site } from "../sandbox/sites.js";
 import { workerEnv } from "../workers/claudeEnv.js";
 import type { Program } from "../workers/claudeProgram.js";
 import {
@@ -24,8 +18,6 @@ import {
   notHandedTo,
   nothingLeft,
   notOnList,
-  siteMissing,
-  type WorkerForm,
   workerChoice,
   workerName,
 } from "../workers/claudeText.js";
@@ -46,30 +38,6 @@ export interface HandOffs {
   budget?: Budget;
   where: keyof typeof WHERE;
   box?: { info: ClaudeBoxInfo; sites: readonly Site[]; run?: DockerRun; home?: string };
-}
-
-// The one site Claude Code must reach under the allowed sites (Q3 answer 1): Anthropic's API, on an https address's
-// port.
-const ANTHROPIC: Site = { name: "api.anthropic.com", port: 443 };
-
-// In a box, why it could not be given one, in W98's words in the plan's order (f, g, k, h, i), or undefined; nothing is
-// started or built. As startClaudeBox looks (src/sandbox/claudeBox.ts): Docker gone or not answering since the launch,
-// which the image's look counts as "not built", is said in W72's words with Docker's own, never as an image to build
-// (step 15's review, answer 40). The login file is only checked to exist, never read.
-async function boxRefusal(box: NonNullable<HandOffs["box"]>, form: WorkerForm): Promise<string | undefined> {
-  const { info, sites, run = docker, home = os.homedir() } = box;
-  if (info.network === "off") return NOT_HANDED.networkOff;
-  if (typeof info.network === "object" && !rules.listed(sites, ANTHROPIC.name, ANTHROPIC.port)) return siteMissing(rules.siteText(ANTHROPIC));
-  const image = await claudeImageFor({ tag: info.image, project: info.project }, run);
-  if (image === "project") return NOT_HANDED.projectImage;
-  if (!image.built) {
-    const up = await run(["version", "--format", "{{.Server.Os}}"]).catch((err: Error) => ({ code: 1, out: "", err: errorText(err) }));
-    if (up === "missing") return containerWhy(NO_DOCKER);
-    if (up.code !== 0) return containerWhy((up.err.trim() || `exit code ${up.code}`).replace(/\.$/, ""));
-    return NOT_HANDED.imageNotBuilt;
-  }
-  if (form === "plan" && !existsSync(path.join(home, ".claude", ".credentials.json"))) return NOT_HANDED.noLoginFile;
-  return undefined;
 }
 
 // The lead's delegate tool (release 4 design, "Subagents and the delegate tool"). Several calls in one
@@ -102,15 +70,14 @@ export function delegateTool(tasks: Tasks, opts: { headless: boolean; parent?: s
     if (form === "key" && !("env" in workerEnv("key", h!.env))) throw refused(NOT_HANDED.noKey);
     const limits = h!.budget?.snapshot();
     if (limits && limits.time.max === undefined && (limits.requests.max !== undefined || limits.cost.max !== undefined)) throw refused(NOT_HANDED.timeNeeded);
-    const inBox = h!.box ? await boxRefusal(h!.box, form) : undefined;
-    if (inBox !== undefined) throw refused(inBox);
-    // Step 8's look. With nothing set aside, nothing left means spending alone has reached the limit: the admission
-    // then throws that limit's own refusal (12a's), so W98j is never said with no task after "set aside for".
+    // In a box, the box's own look (claudeBoxLook, shared with startClaudeBox; step 17's review, answer 42).
+    const inBox = h!.box ? await claudeBoxLook(h!.box.info, h!.box.sites, form, h!.box.run, h!.box.home) : undefined;
+    if (inBox && "refused" in inBox) throw refused(inBox.refused);
+    // Step 8's look. With nothing set aside, nothing left means spending alone has reached the limit: that is left to
+    // the task's start, after the question, whose admission refuses it with 12a's words as it does a reached time or
+    // request limit (A21; answer 42), so W98j is never said with no task after "set aside for".
     const short = form === "key" ? h!.budget?.keyMoney() : undefined;
-    if (short) {
-      if (!short.tasks.length) h!.budget!.admitKey();
-      throw refused(nothingLeft(short.spent, short.aside, short.tasks));
-    }
+    if (short?.tasks.length) throw refused(nothingLeft(short.spent, short.aside, short.tasks));
     const detail = handOffDetail({ task: input.task, writer, where: h!.where, box: h!.box !== undefined, form });
     await ctx.gate.require({ kind: "shell", outside: false, summary: handOffSummary(shown, input.description), detail, noHookApproval: true }, ctx.signal);
     return { worker: { form, ...(model === undefined ? {} : { model }) }, shown };
@@ -124,7 +91,8 @@ export function delegateTool(tasks: Tasks, opts: { headless: boolean; parent?: s
       const writes = "write" in input && input.write === true ? { writes: true } : {};
       const parent = opts.parent === undefined ? {} : { parent: opts.parent };
       const raw = (input as { worker?: string }).worker; // text or none, where the schema offers it
-      const claude = h && raw !== undefined ? await handOff(raw, input, writes.writes === true, ctx) : undefined;
+      // An empty name is none given (answer 42): the default worker.
+      const claude = h && raw ? await handOff(raw, input, writes.writes === true, ctx) : undefined;
       const worker = claude ? { worker: claude.worker } : {};
       // Fail closed (release 12c plan, step 11; answers.md, answer 32): a PreToolUse hook's ask left open on the call's
       // gate, which no hand-off's question put, is put as the hook's own question before any task starts.

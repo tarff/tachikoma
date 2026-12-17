@@ -964,7 +964,7 @@ const kit: Kit | undefined =
           start: (copy, id) => startWriterBox(boxed.writer, copy, id, session.id),
           fits: writerFits(boxed.writer),
           // A Claude Code task's own box (release 12c plan, steps 15 and 16).
-          claude: (task, id) => startClaudeBox(boxed.writer, task, id, session.id),
+          claude: (task, id) => startClaudeBox(boxed.writer, sites, task, id, session.id),
         },
         merge: (copy, answer, writer) =>
           mergeCopy(copy, answer, writer, {

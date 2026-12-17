@@ -229,7 +229,7 @@ function boxDocker() {
       start: async (_copy, id) => (s.starts.push(id), { refused: "made-up: not a Claude Code task's box", gone: true }),
       claude: async (task, id) => {
         if (s.refuse) return s.refuse;
-        const got = await startClaudeBox(BOX_INFO, task, id, "s1", run, home);
+        const got = await startClaudeBox(BOX_INFO, [], task, id, "s1", run, home);
         if ("refused" in got || !s.runThrows) return got;
         return {
           ...got,

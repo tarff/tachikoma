@@ -5,7 +5,7 @@ import { containerWhy } from "../../src/core/writerText.js";
 import { type DockerRun, type RunOptions } from "../../src/sandbox/docker.js";
 import { claudeImageFor } from "../../src/sandbox/claudeImage.js";
 import { type ClaudeBox, type ClaudeBoxInfo, LOGIN_IN_BOX, startClaudeBox } from "../../src/sandbox/claudeBox.js";
-import { atExit, killLine, NO_DOCKER, type Room } from "../../src/sandbox/executor.js";
+import { atExit, killLine, NO_DOCKER, type Room, type SitesNet } from "../../src/sandbox/executor.js";
 import type { Mount } from "../../src/sandbox/mounts.js";
 import { checkSignIn } from "../../src/workers/claudeAuth.js";
 import { NEVER_INHERITED } from "../../src/workers/claudeEnv.js";
@@ -60,13 +60,15 @@ const untilStopped = (opts: RunOptions) =>
 
 // The stand-in. `built`: whether the Claude Code image is there; `auth`: the sign-in check's answer, given piece by piece
 // to the stdout receiver; `claude`: the run's, given its options (by default a reader's good run).
-// `down`: Docker itself not there ("missing": no docker program) or not answering ("stopped", as `docker` says when
-// its engine is not running: every call fails with that line).
-function fakeDocker(o: { built?: boolean; auth?: string; claude?: (opts: RunOptions) => Promise<Answer>; down?: "missing" | "stopped" } = {}) {
+// `down`: Docker itself not there ("missing": no docker program), not answering ("stopped", as `docker` says when
+// its engine is not running: every call fails with that line), or its runner failing ("rejects", as the real one does
+// when docker cannot be started).
+function fakeDocker(o: { built?: boolean; auth?: string; claude?: (opts: RunOptions) => Promise<Answer>; down?: "missing" | "stopped" | "rejects" } = {}) {
   const calls: { args: string[]; opts?: RunOptions }[] = [];
   const run: DockerRun = async (args, opts) => {
     calls.push({ args, opts });
     if (o.down === "missing") return "missing";
+    if (o.down === "rejects") throw new Error("made-up: docker could not be run.");
     if (o.down === "stopped") return { code: 1, out: "", err: "error during connect: the made-up engine is not running.\n" };
     if (args[0] === "version") return ok("linux\n");
     if (args[0] === "image") return o.built === false ? { code: 1, out: "", err: "Error: No such image\n" } : ok("sha256:0\n");
@@ -113,11 +115,11 @@ const claudeTag = async () => {
 // Starts a box, stopping it once the test ends.
 async function started(
   info: ClaudeBoxInfo,
-  task: Parameters<typeof startClaudeBox>[1],
+  task: Parameters<typeof startClaudeBox>[2],
   fake = fakeDocker(),
   at = home().home,
 ): Promise<{ box: ClaudeBox; calls: typeof fake.calls }> {
-  const got = await startClaudeBox(info, task, "t4", "s1", fake.run, at);
+  const got = await startClaudeBox(info, [], task, "t4", "s1", fake.run, at);
   if ("refused" in got) throw new Error(got.refused);
   return { box: got, calls: fake.calls };
 }
@@ -227,21 +229,44 @@ describe("a Claude Code task's own box (release 12c plan, step 15)", () => {
 
   it("starts nothing with the network off, refusing with W98f", async () => {
     const fake = fakeDocker();
-    const got = await startClaudeBox({ ...INFO, network: "off" }, { worker: { form: "plan" }, folder: folder(), writes: false }, "t4", "s1", fake.run, home().home);
+    const got = await startClaudeBox({ ...INFO, network: "off" }, [], { worker: { form: "plan" }, folder: folder(), writes: false }, "t4", "s1", fake.run, home().home);
     expect(got).toEqual({ refused: NOT_HANDED.networkOff, gone: true });
     expect(fake.calls).toEqual([]);
   });
 
+  // Step 17's review (answer 42): the hand-off's look and this start share one look, which checks the allowed sites
+  // too.
+  it("under allowed sites, refuses with W98g unless api.anthropic.com on port 443 is listed, asking Docker nothing", async () => {
+    const net: SitesNet = { network: "made-up-net", proxy: "made-up-proxy", address: "made-up-address", port: 1, folder: "made-up", check: "made-up" };
+    for (const sites of [[], [{ name: "api.anthropic.com", port: 8443 }]]) {
+      const fake = fakeDocker();
+      const got = await startClaudeBox({ ...INFO, network: net }, sites, { worker: { form: "key", key: KEY }, folder: folder(), writes: false }, "t4", "s1", fake.run);
+      expect(got).toEqual({ refused: "the sandbox's allowed sites do not include api.anthropic.com, which Claude Code must reach", gone: true });
+      expect(fake.calls).toEqual([]);
+    }
+    // Listed, the look goes on to the image: here not built, so W98h.
+    const fake = fakeDocker({ built: false });
+    const got = await startClaudeBox({ ...INFO, network: net }, [{ name: "api.anthropic.com", port: 443 }], { worker: { form: "key", key: KEY }, folder: folder(), writes: false }, "t4", "s1", fake.run);
+    expect(got).toEqual({ refused: NOT_HANDED.imageNotBuilt, gone: true });
+  });
+
+  it("gives W72's words with Docker's own when Docker's runner fails at the image's look, starting nothing", async () => {
+    const fake = fakeDocker({ down: "rejects" });
+    const got = await startClaudeBox(INFO, [], { worker: { form: "key", key: KEY }, folder: folder(), writes: true }, "t4", "s1", fake.run);
+    expect(got).toEqual({ refused: containerWhy("made-up: docker could not be run"), gone: true });
+    expect(fake.calls.map((c) => c.args.slice(0, 2))).toEqual([["image", "inspect"]]);
+  });
+
   it("refuses a launch that chose a project's own image with W98k, asking Docker nothing", async () => {
     const fake = fakeDocker();
-    const got = await startClaudeBox({ ...INFO, image: `${INFO.image}-project`, project: true }, { worker: { form: "key", key: KEY }, folder: folder(), writes: false }, "t4", "s1", fake.run);
+    const got = await startClaudeBox({ ...INFO, image: `${INFO.image}-project`, project: true }, [], { worker: { form: "key", key: KEY }, folder: folder(), writes: false }, "t4", "s1", fake.run);
     expect(got).toEqual({ refused: NOT_HANDED.projectImage, gone: true });
     expect(fake.calls).toEqual([]);
   });
 
   it("refuses with W98h when the Claude Code image is not built, building nothing and starting no box", async () => {
     const fake = fakeDocker({ built: false });
-    const got = await startClaudeBox(INFO, { worker: { form: "key", key: KEY }, folder: folder(), writes: true }, "t4", "s1", fake.run);
+    const got = await startClaudeBox(INFO, [], { worker: { form: "key", key: KEY }, folder: folder(), writes: true }, "t4", "s1", fake.run);
     expect(got).toEqual({ refused: NOT_HANDED.imageNotBuilt, gone: true });
     expect(fake.calls.map((c) => c.args.slice(0, 2))).toEqual([["image", "inspect"], ["version", "--format"]]);
   });
@@ -251,7 +276,7 @@ describe("a Claude Code task's own box (release 12c plan, step 15)", () => {
   it("gives W72's words with Docker's own, not W98h, when Docker stopped or left PATH since the launch", async () => {
     for (const [down, words] of [["stopped", "error during connect: the made-up engine is not running"], ["missing", NO_DOCKER]] as const) {
       const fake = fakeDocker({ down });
-      const got = await startClaudeBox(INFO, { worker: { form: "key", key: KEY }, folder: folder(), writes: true }, "t4", "s1", fake.run);
+      const got = await startClaudeBox(INFO, [], { worker: { form: "key", key: KEY }, folder: folder(), writes: true }, "t4", "s1", fake.run);
       expect(got).toEqual({ refused: containerWhy(words), gone: true });
       expect(fake.calls.map((c) => c.args.slice(0, 2))).toEqual([["image", "inspect"], ["version", "--format"]]);
     }
@@ -259,7 +284,7 @@ describe("a Claude Code task's own box (release 12c plan, step 15)", () => {
 
   it("refuses the plan form with W98i when the login file is not there, starting nothing", async () => {
     const fake = fakeDocker();
-    const got = await startClaudeBox(INFO, { worker: { form: "plan" }, folder: folder(), writes: false }, "t4", "s1", fake.run, home(false).home);
+    const got = await startClaudeBox(INFO, [], { worker: { form: "plan" }, folder: folder(), writes: false }, "t4", "s1", fake.run, home(false).home);
     expect(got).toEqual({ refused: NOT_HANDED.noLoginFile, gone: true });
     expect(fake.calls.filter((c) => c.args[0] !== "image")).toEqual([]);
   });
