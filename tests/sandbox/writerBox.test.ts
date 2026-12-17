@@ -114,6 +114,11 @@ function shellOf(order: string[]) {
   return { executor, ran };
 }
 
+// The box kit's Claude Code box (release 12c plan, step 16), which no task here asks for.
+const notClaude = async (): Promise<never> => {
+  throw new Error("not used");
+};
+
 const results = (messages: Message[]) => messages.at(-1)!.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []));
 const turns = (...t: Turn[]) => t;
 // Each copy through the stand-in starts a few Node processes, so the wait is longer than vi.waitFor's own second.
@@ -172,7 +177,7 @@ async function world(o: {
     session: () => "s1",
     tools: WRITER_TOOLS,
     instructions: "",
-    box: { lead: box.workspace, shell: "bash", start, fits: o.fits ?? (() => true) },
+    box: { lead: box.workspace, shell: "bash", start, fits: o.fits ?? (() => true), claude: notClaude },
     merge: (copy, answer, writer) => {
       order.push(`merge ${writer.id}`);
       return mergeCopy(copy, answer, writer, { gate, folder: lead, box: box.workspace, data, where: WHERE.copy, filesChanged: () => {}, say: () => {}, backups: { kind: "session", data } });

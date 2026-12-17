@@ -93,6 +93,7 @@ import { memoryPaths, roomName } from "./memory/paths.js";
 import { Saver } from "./memory/saver.js";
 import { listModels } from "./providers/models.js";
 import { createProvider } from "./providers/registry.js";
+import { startClaudeBox } from "./sandbox/claudeBox.js";
 import { boxCheck, dropIfNothing, reviewCommand } from "./sandbox/copies.js";
 import { docker } from "./sandbox/docker.js";
 import { sandboxCommand } from "./sandbox/image.js";
@@ -956,7 +957,14 @@ const kit: Kit | undefined =
         ...(copyMode ? { copy: sessionId } : {}),
         tools: remembering ? [...WRITER_TOOLS, remembering.search] : WRITER_TOOLS,
         instructions: instructions.text,
-        box: { lead: boxed.workspace, shell: "bash", start: (copy, id) => startWriterBox(boxed.writer, copy, id, session.id), fits: writerFits(boxed.writer) },
+        box: {
+          lead: boxed.workspace,
+          shell: "bash",
+          start: (copy, id) => startWriterBox(boxed.writer, copy, id, session.id),
+          fits: writerFits(boxed.writer),
+          // A Claude Code task's own box (release 12c plan, steps 15 and 16).
+          claude: (task, id) => startClaudeBox(boxed.writer, task, id, session.id),
+        },
         merge: (copy, answer, writer) =>
           mergeCopy(copy, answer, writer, {
             gate,

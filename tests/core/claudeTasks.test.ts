@@ -9,7 +9,7 @@ import { type Result, type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Provider } from "../../src/core/types.js";
 import { type BoxKit, type Kit, mergeCopy } from "../../src/core/writer.js";
-import { conflictOff, NOT_MERGED, nothingMerged, WHERE } from "../../src/core/writerText.js";
+import { conflictOff, containerWhy, NOT_MERGED, nothingMerged, WHERE } from "../../src/core/writerText.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace, running } from "../../src/exec/local.js";
 import type { Servers } from "../../src/mcp/servers.js";
@@ -163,7 +163,9 @@ const stopped = (opts: RunOptions) =>
 
 // The stand-in's state, which a test sets: `auth`, the sign-in check's answer in place of the form's own; `wait`, a run
 // that, once it has said something, waits for go() or its stop; `write`, a file a run writes in its /work (the host
-// folder bound there); `starting` and `removing`, held answers to `docker run` and `docker rm`. It records every call,
+// folder bound there); `starting` and `removing`, held answers to `docker run` and `docker rm`; `stopFails`, a
+// `docker rm` that fails, so no box is known gone; `refuse`, the kit's Claude Code box refused with these words in
+// place of a box; `runThrows`, a box whose run throws (step 16's review, answer 41). It records every call,
 // each box's /work folder by its id, each start of a writer's box the kit is asked for (`starts`) and each walk of the
 // lead's box (`walks`).
 function boxDocker() {
@@ -175,6 +177,9 @@ function boxDocker() {
     write: undefined as string | undefined,
     starting: undefined as Promise<void> | undefined,
     removing: undefined as Promise<void> | undefined,
+    stopFails: false,
+    refuse: undefined as { refused: string; gone: boolean } | undefined,
+    runThrows: false,
     starts: [] as string[],
     walks: 0,
     go: () => {},
@@ -193,7 +198,7 @@ function boxDocker() {
     }
     if (args[0] === "rm") {
       await s.removing;
-      return ok();
+      return s.stopFails ? { code: 1, out: "", err: "made-up: could not remove\n" } : ok();
     }
     const call = inBox(args);
     if (call?.program[0] === "claude" && call.program[1] === "auth") {
@@ -222,7 +227,17 @@ function boxDocker() {
       shell: "bash",
       fits,
       start: async (_copy, id) => (s.starts.push(id), { refused: "made-up: not a Claude Code task's box", gone: true }),
-      claude: (task, id) => startClaudeBox(BOX_INFO, task, id, "s1", run, home),
+      claude: async (task, id) => {
+        if (s.refuse) return s.refuse;
+        const got = await startClaudeBox(BOX_INFO, task, id, "s1", run, home);
+        if ("refused" in got || !s.runThrows) return got;
+        return {
+          ...got,
+          run: async () => {
+            throw new Error("made-up run failure");
+          },
+        };
+      },
     };
   };
   return Object.assign(s, { kit });
@@ -245,6 +260,7 @@ function world(o: {
   merge?: (merge: Kit["merge"], project: string) => Kit["merge"];
   noProgram?: true;
   box?: BoxDocker;
+  noClaudeBox?: true;
   fits?: (running: number) => boolean;
 } = {}) {
   const top = tempDir("tachi-claude-tasks-");
@@ -263,6 +279,7 @@ function world(o: {
     TACHI_TEST_STANDIN_CLAUDE_FILE: file,
     ...o.env,
   };
+  let finds = 0; // the host program finder's calls
   const bus = new Bus();
   const stats = new Stats(bus);
   const usage: unknown[] = [];
@@ -276,6 +293,8 @@ function world(o: {
     mkdirSync(path.join(home, ".claude"), { recursive: true });
     writeFileSync(path.join(home, ".claude", ".credentials.json"), "made-up");
     kit.box = o.box.kit(project, home, o.fits);
+    // A box kit with no Claude Code box, as the type no longer allows (step 16's review, answer 41).
+    if (o.noClaudeBox) delete (kit.box as Partial<BoxKit>).claude;
   }
   const tasks = new Tasks({
     bus,
@@ -286,7 +305,7 @@ function world(o: {
     ctx: { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate },
     kit,
     env,
-    claudeProgram: () => (o.noProgram ? undefined : PROGRAM),
+    claudeProgram: () => (finds++, o.noProgram ? undefined : PROGRAM),
     ...(o.budget ? { budget: o.budget } : {}),
     ...(o.fallback ? { fallback: o.fallback } : {}),
     ...(o.transcript ? { transcript: o.transcript } : {}),
@@ -300,7 +319,7 @@ function world(o: {
   const runs = () => lines().filter((l) => l.args[0] !== "auth");
   // The stand-in run of a task now running, by its arguments: the sign-in check's process has none of a run's.
   const process_ = () => [...running].find((c) => c.spawnargs.includes(PROGRAM.args[0]!) && c.spawnargs.includes("-p"));
-  return { top, project, data, log, file, env, bus, stats, usage, tasks, lines, runs, runProcess: process_, copyOf: (id = "t1") => path.join(data, "writers", "s1", id) };
+  return { top, project, data, log, file, env, bus, stats, usage, tasks, lines, runs, runProcess: process_, copyOf: (id = "t1") => path.join(data, "writers", "s1", id), finds: () => finds };
 }
 type World = ReturnType<typeof world>;
 
@@ -1060,5 +1079,106 @@ describe("a Claude Code task in a box", () => {
     expect((await t.done).state).toBe("stopped");
     expect(budget.snapshot()).toMatchObject({ keyRunning: false, aside: [], counted: [{ id: "t1", units: 6 * U }], cost: { used: 10 * U } });
     expect(removed(d)).toEqual(ids(d));
+  });
+
+  // Step 16's review (answers.md 41): a box kit with no Claude Code box, which BoxKit's type no longer allows, fails
+  // the task before anything is looked for or run, never falling back to the host.
+  it.each([
+    ["a reader", (w: World) => reader(w)],
+    ["a writer", (w: World) => writer(w)],
+  ] as const)("fails %s with a caller's mistake, starting nothing on the host, when the box kit has no Claude Code box", async (_name, start) => {
+    const d = boxDocker();
+    const w = world({ box: d, noClaudeBox: true });
+    const r = await start(w).done;
+    expect([r.state, r.text.split("\n")[0]]).toEqual(["failed", "a box kit was given with no Claude Code box"]);
+    expect(r).not.toHaveProperty("notStarted");
+    expect(w.finds()).toBe(0);
+    expect(w.lines()).toEqual([]);
+    expect(d.calls).toEqual([]);
+    expect(d.starts).toEqual([]);
+  });
+
+  // Whether the container room the last task took is still taken: with room for one box, a reader started now waits
+  // for a container only then. It is stopped either way.
+  const roomKept = async (w: World) => {
+    const next = reader(w);
+    const kept = next.stage === "container";
+    w.tasks.stop(next.id);
+    await next.done;
+    return kept;
+  };
+
+  it.each([
+    ["a reader", true, reader, ""],
+    ["a reader", false, reader, ""],
+    ["a writer", true, writer, `\n\n${nothingMerged("t1", NOT_MERGED.failed, false)}`],
+    ["a writer", false, writer, `\n\n${nothingMerged("t1", NOT_MERGED.unconfirmed, false)}`],
+  ] as const)("ends %s whose box was refused (no box left: %s) as not started, its room and copy kept only while a box may be left", async (_name, gone, start, after_) => {
+    const d = boxDocker();
+    const words = containerWhy("made-up Docker words");
+    d.refuse = { refused: words, gone };
+    const w = world({ box: d, fits: (running) => running < 1 });
+    const t = start(w);
+    expect(await t.done).toEqual({ state: "failed", text: `t1 was not started: ${words}.${after_}`, notStarted: true });
+    expect(w.lines()).toEqual([]);
+    expect(await roomKept(w)).toBe(!gone);
+    if (t.writes) {
+      expect(existsSync(w.copyOf())).toBe(!gone);
+      expect(await keptCopies("s1", w.data)).toEqual([]);
+    }
+  });
+
+  it.each([
+    ["a reader", reader],
+    ["a writer", writer],
+  ] as const)("keeps %s's room, and a writer's copy unread, when its box's removal fails", async (name, start) => {
+    const d = boxDocker();
+    d.stopFails = true;
+    if (name === "a writer") d.write = "new.txt";
+    const w = world({ box: d, fits: (running) => running < 1 });
+    const r = await start(w).done;
+    expect(r.state).toBe("done");
+    if (name === "a writer") {
+      expect(r.text.endsWith(`\n\n${nothingMerged("t1", NOT_MERGED.unconfirmed, false)}`)).toBe(true);
+      expect(existsSync(path.join(w.project, "new.txt"))).toBe(false);
+      expect(existsSync(path.join(w.copyOf(), "work", "new.txt"))).toBe(true);
+    } else expect(r.text).toMatch(after(workerName("plan"), planList(COST)));
+    expect(ids(d)).toHaveLength(1);
+    expect(removed(d)).toEqual(ids(d));
+    expect(await roomKept(w)).toBe(true);
+  });
+
+  it("stops the box when ending a key task's hold throws every time", async () => {
+    const budget = new Budget({ limits: { cost: 10 * U, time: HOUR } });
+    budget.settle({ usd: 4 });
+    const start = budget.startClaude.bind(budget);
+    budget.startClaude = (id, form): ReturnType<Budget["startClaude"]> => {
+      const s = start(id, form);
+      if ("refused" in s) return s;
+      return {
+        cap: s.cap,
+        end: (): void => {
+          throw new Error("made-up end failure");
+        },
+      };
+    };
+    const d = boxDocker();
+    const w = world({ budget, box: d });
+    expect(await reader(w, key).done).toEqual({ state: "failed", text: "made-up end failure" });
+    expect(ids(d)).toHaveLength(1);
+    expect(removed(d)).toEqual(ids(d));
+    expect(atExit.boxes.has(ids(d)[0]!)).toBe(false);
+  });
+
+  it("stops the box and ends the hold when a key task's run in the box throws", async () => {
+    const budget = new Budget({ limits: { cost: 10 * U, time: HOUR } });
+    budget.settle({ usd: 4 });
+    const d = boxDocker();
+    d.runThrows = true;
+    const w = world({ budget, box: d });
+    expect(await reader(w, key).done).toEqual({ state: "failed", text: "made-up run failure" });
+    expect(ids(d)).toHaveLength(1);
+    expect(removed(d)).toEqual(ids(d));
+    expect(budget.snapshot()).toMatchObject({ aside: [], keyRunning: false, counted: [{ id: "t1", units: 6 * U }] });
   });
 });

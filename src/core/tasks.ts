@@ -683,11 +683,10 @@ export class Tasks {
   }
 
   // Whether a task runs in a container of its own, whose room it takes with its place: a writer with the sandbox live
-  // or copy (release 12b plan, step 27); a Claude Code task, reader or writer, when the box kit has a Claude Code
-  // task's box (release 12c plan, step 16), never otherwise, as without that box it runs on the host.
+  // or copy (release 12b plan, step 27); a Claude Code task, reader or writer, too (release 12c plan, step 16), which
+  // with a box kit never runs on the host (#claude).
   #needsRoom(t: SubagentTask): boolean {
-    const box = this.opts.kit?.box;
-    return t.claude ? box?.claude !== undefined : t.writes === true && box !== undefined;
+    return this.opts.kit?.box !== undefined && (t.claude !== undefined || t.writes === true);
   }
 
   // A subagent's admission, or a key task's through the key admission (release 12c plan, step 8, A21).
@@ -711,8 +710,8 @@ export class Tasks {
   // a place back only when it holds one.
   // Release 12c plan, step 9: a Claude Code writer (no `provider`) goes the same way, its run (#claude) in its copy's
   // work/ in place of the session, with no subagents of its own and no MCP servers. Release 12c plan, step 16: with a
-  // box kit that has a Claude Code task's box, its run is in that box over its copy's work/ (#claude), never in step
-  // 26's writer box; its copy is read for its merge only once that box is known gone.
+  // box kit, its run is in a Claude Code task's box over its copy's work/ (#claude), never in step 26's writer box;
+  // its copy is read for its merge only once that box is known gone.
   async #writer(
     t: SubagentTask,
     provider: Provider | undefined,
@@ -1153,7 +1152,7 @@ export class Tasks {
   // cut so W101 after it always survives, W101's time counted from the task's making; a failure is W100's line alone.
   // The program not found and the key not set, which the hand-off refuses before the task is made (step 17), end it as
   // not started with W98c's or W98d's text too (step 9's review fixes).
-  // Release 12c plan, step 16: with a box kit that has a Claude Code task's box, never on the host: once the key is
+  // Release 12c plan, step 16: with a box kit (the sandbox live or copy), never on the host: once the key is
   // found, its own box is started (W76's `starting its container`), a reader's read-only over the folder the lead's box
   // runs over, a writer's over its copy's work/, its room taken with its place (#needsRoom); a refusal ends it as not
   // started with the box's words. The sign-in check and the run are that box's (claudeBox.ts), with no MCP server, and
@@ -1171,10 +1170,13 @@ export class Tasks {
     let end: ClaudeRunEnd | undefined;
     let tokens: Usage | undefined;
     const kit = this.opts.kit;
-    const inBox = kit?.box?.claude !== undefined;
+    const inBox = kit?.box !== undefined;
     let box: ClaudeBox | undefined;
     let left = false; // a box of its may still be there, its stop not confirmed
     try {
+      // A box kit with no Claude Code box is a caller's mistake (BoxKit requires it): the task fails before anything is
+      // looked for or run, never falling back to the host (step 16's review, answer 41).
+      if (inBox && typeof kit!.box!.claude !== "function") throw new Error("a box kit was given with no Claude Code box");
       const from = this.opts.env ?? process.env;
       const made = workerEnv(form, from);
       if (!("env" in made)) return notStarted(writerNotStarted(t.id, NOT_HANDED.noKey));
@@ -1187,7 +1189,7 @@ export class Tasks {
         this.#changed();
         let started: ClaudeBox | { refused: string; gone: boolean };
         try {
-          started = await kit!.box!.claude!({ worker, folder: copy?.work ?? kit!.folder, writes: copy !== undefined }, t.id);
+          started = await kit!.box!.claude({ worker, folder: copy?.work ?? kit!.folder, writes: copy !== undefined }, t.id);
         } finally {
           delete t.stage;
           this.#changed();

@@ -207,6 +207,10 @@ async function world(o: {
     };
     return { executor, workspace: mapped(_copy.work), stop, mcp };
   };
+  // The box kit's Claude Code box (release 12c plan, step 16), which no task here asks for.
+  const notClaude = async (): Promise<never> => {
+    throw new Error("not used");
+  };
   const workspace = boxed ? leadBox(lead) : new LocalWorkspace(lead);
   const kit: Kit = {
     folder: lead,
@@ -214,7 +218,7 @@ async function world(o: {
     session: () => "s1",
     tools: WRITER_TOOLS,
     instructions: "",
-    ...(boxed && { box: { lead: workspace, shell: "bash", start, fits: o.fits ?? (() => true) } }),
+    ...(boxed && { box: { lead: workspace, shell: "bash", start, fits: o.fits ?? (() => true), claude: notClaude } }),
     merge: async (_copy, answer, writer) => (order.push(`merge ${writer.id}`), { text: answer, keep: false }),
   };
   const where: Where = { sessionId: () => "s1", transcript: () => undefined, root: dir, mode: () => mode, effort: () => undefined, lead: () => "fake:lead" };

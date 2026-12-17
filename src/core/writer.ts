@@ -81,13 +81,14 @@ export interface Kit {
 // (writerBox.ts), or why it could not start, in W72's words, and whether no box is left. Step 27: `fits`, whether one more
 // writer's box may start beside `running` writers' boxes (writerBox.ts, writerFits). Release 12c plan, step 15:
 // `claude`, a Claude Code task's own box (claudeBox.ts), or why it was not started, and whether no box is left; given
-// by cli.tsx from step 17, left out until then.
+// by cli.tsx, and required, so a box kit without it fails the type check, as a Claude Code task must never run on the
+// host with the sandbox on (step 16's review, answer 41).
 export interface BoxKit {
   lead: Workspace;
   shell: string;
   start(copy: WriterCopy, id: string): Promise<WriterBox | { refused: string; gone: boolean }>;
   fits(running: number): boolean;
-  claude?(task: ClaudeBoxTask, id: string): Promise<ClaudeBox | { refused: string; gone: boolean }>;
+  claude(task: ClaudeBoxTask, id: string): Promise<ClaudeBox | { refused: string; gone: boolean }>;
 }
 
 // A writer's running box: its commands' executor, its workspace on /work, and its stop, which gives whether the box is known
