@@ -2,10 +2,11 @@
 // the plan's section 5, approved by the user with the plan on 2026-12-17, copied as written. `file` is the settings
 // file as messages show it. W116, W118 and W128 come with the settings and the provider in later steps.
 
-// Each server's name in the words, and its settings entry.
+// Each server's name in the words, its settings entry, and the article W122 puts before its name (answers.md item 13,
+// the user's fix at step 1's review).
 export const SERVERS = {
-  llamacpp: { name: "llama.cpp", entry: "llamaServer" },
-  ollama: { name: "Ollama", entry: "ollamaServer" },
+  llamacpp: { name: "llama.cpp", entry: "llamaServer", a: "a" },
+  ollama: { name: "Ollama", entry: "ollamaServer", a: "an" },
 } as const;
 export type ServerKind = keyof typeof SERVERS;
 
@@ -23,7 +24,7 @@ export const ready = (kind: ServerKind) => `The ${SERVERS[kind].name} server is 
 
 // W122: error, something else answers.
 export const notThatServer = (kind: ServerKind, address: string, file: string) =>
-  `${address} answers, but not as a ${SERVERS[kind].name} server, so it is not used. Check "${SERVERS[kind].entry}" in ${file}.`;
+  `${address} answers, but not as ${SERVERS[kind].a} ${SERVERS[kind].name} server, so it is not used. Check "${SERVERS[kind].entry}" in ${file}.`;
 
 // W123: error, nothing answers at an address on this PC and there is no command.
 export const nothingAnswers = (kind: ServerKind, address: string, file: string) =>

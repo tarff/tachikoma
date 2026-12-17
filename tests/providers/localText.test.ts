@@ -30,12 +30,13 @@ describe("localText: starting and stopping a server (W120 to W126)", () => {
     expect(T.ready("ollama")).toBe("The Ollama server is ready.");
   });
 
+  // W122's article goes with the server's name (answers.md item 13, the user's fix at step 1's review).
   it("says something else answers (W122)", () => {
     expect(T.notThatServer("llamacpp", ADDRESS, FILE)).toBe(
       `${ADDRESS} answers, but not as a llama.cpp server, so it is not used. Check "llamaServer" in ${FILE}.`,
     );
     expect(T.notThatServer("ollama", ADDRESS, FILE)).toBe(
-      `${ADDRESS} answers, but not as a Ollama server, so it is not used. Check "ollamaServer" in ${FILE}.`,
+      `${ADDRESS} answers, but not as an Ollama server, so it is not used. Check "ollamaServer" in ${FILE}.`,
     );
   });
 
