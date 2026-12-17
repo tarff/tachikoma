@@ -1065,6 +1065,24 @@ describe("an action no hook may approve", () => {
     expect(log).toEqual([`${ASKED} | A hook asks: Sure?`]);
   });
 
+  // Step 17's window test (answers.md, answer 43): with no hook question waiting, nothing to wait for, so a task starts
+  // in the same tick; with one waiting, the question's promise, as before.
+  it("gives nothing to wait for with no hook question waiting, and the question's promise with one", async () => {
+    const { gate, log } = gateIn("ask");
+    expect([gate.hookAskFirst(), gate.withHook({ allow: true }).hookAskFirst(), gate.withHook({ asked: true }).hookAskFirst()]).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    const put = gate.withHook(asks("Sure?"));
+    await put.require(handOff);
+    expect(put.hookAskFirst()).toBeUndefined();
+    const waiting = gate.withHook(asks("Sure?")).hookAskFirst();
+    expect(waiting).toBeInstanceOf(Promise);
+    await waiting;
+    expect(log).toEqual([`${ASKED} | A hook asks: Sure?`, `asked: ${CALL} | undefined | A hook asks: Sure?`]);
+  });
+
   it("refuses the task at its start with the hook's never refusal when the mode became never", async () => {
     const refused: number[] = [];
     const gate = new PermissionGate("ask", async () => true, undefined, { hookRefused: () => void refused.push(1) });
@@ -1078,9 +1096,9 @@ describe("an action no hook may approve", () => {
   // Step 11's second review (answers.md, answer 33): the refusal is a hook's, which the session also says as a grey line,
   // in never and in -p alike.
   it("throws its refusal in never and -p as a hook's refusal, which the session says", async () => {
-    const never = await new PermissionGate("never", async () => true).withHook(asks("Sure?")).hookAskFirst().catch((e: unknown) => e);
+    const never = await new PermissionGate("never", async () => true).withHook(asks("Sure?")).hookAskFirst()?.catch((e: unknown) => e);
     const headless = gateIn("project", true).gate;
-    const p = await headless.withHook(asks("Sure?")).hookAskFirst().catch((e: unknown) => e);
+    const p = await headless.withHook(asks("Sure?")).hookAskFirst()?.catch((e: unknown) => e);
     for (const [err, line] of [[never, NEVER], [p, HEADLESS]] as const) {
       expect(err).toBeInstanceOf(HookRefusal);
       expect((err as Error).message).toBe(line);

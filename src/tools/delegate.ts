@@ -95,8 +95,10 @@ export function delegateTool(tasks: Tasks, opts: { headless: boolean; parent?: s
       const claude = h && raw ? await handOff(raw, input, writes.writes === true, ctx) : undefined;
       const worker = claude ? { worker: claude.worker } : {};
       // Fail closed (release 12c plan, step 11; answers.md, answer 32): a PreToolUse hook's ask left open on the call's
-      // gate, which no hand-off's question put, is put as the hook's own question before any task starts.
-      await ctx.gate.hookAskFirst(ctx.signal);
+      // gate, which no hand-off's question put, is put as the hook's own question before any task starts. Waited for
+      // only when there is one, so a task otherwise starts in this tick (answers.md, answer 43).
+      const first = ctx.gate.hookAskFirst(ctx.signal);
+      if (first) await first;
       if (background && !opts.headless) {
         const { id } = tasks.start(task, { description, background: true, ...writes, ...parent, ...worker });
         ctx.running?.(); // not a call that worked, for the lesson ask (the user's choice "Yes, exclude it", 2026-11-22)

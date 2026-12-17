@@ -517,9 +517,15 @@ export class PermissionGate {
   // PreToolUse hook's ask that no question has put yet, as no action no hook may approve came, is put now as the hook's
   // own question about the call, by putHookAsk's path and words; its refusal, where nobody can answer, is thrown as a
   // HookRefusal, which the session says, and counted as a hook's refusal. Once only; nothing on a gate with no such ask.
-  async hookAskFirst(signal?: AbortSignal): Promise<void> {
+  // With no such ask it gives nothing to wait for, so the caller starts its task in the same tick (answers.md, answer
+  // 43: a background task's failure at once reaches the lead's next request); with one, the question's promise.
+  hookAskFirst(signal?: AbortSignal): Promise<void> | undefined {
     const h = this.#hook;
-    if (!h || !("asks" in h) || h.put) return;
+    if (!h || !("asks" in h) || h.put) return undefined;
+    return this.#hookAskNow(h, signal);
+  }
+
+  async #hookAskNow(h: HookAsk, signal?: AbortSignal): Promise<void> {
     h.put = true;
     const cannot = await this.putHookAsk(h.summary, h.asks, false, false, signal);
     if (cannot === undefined) return;
