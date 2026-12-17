@@ -338,6 +338,17 @@ describe("a delegate call's worker", () => {
       problem: `"worker" must be ${JSON.stringify(worker)}, as a hook cannot change which worker a task goes to` });
   });
 
+  // Step 11's second review (answers.md, answer 33): an object's keys in another order are the same worker; a list's
+  // items in another order are not.
+  it("compares it ignoring the order of an object's keys, and not of a list's items", () => {
+    const worker = { name: "claude-code", options: { model: "opus", effort: "high" }, models: ["opus", "haiku"] };
+    const reordered = JSON.parse('{"models":["opus","haiku"],"options":{"effort":"high","model":"opus"},"name":"claude-code"}') as unknown;
+    expect(fromClaude("delegate", { description: "d", prompt: "p", worker: reordered }, HOST, worker)).toEqual({ input: { description: "d", task: "p", worker } });
+    const swapped = { ...worker, models: ["haiku", "opus"] };
+    expect(fromClaude("delegate", { description: "d", prompt: "p", worker: swapped }, HOST, worker)).toEqual({
+      problem: `"worker" must be ${JSON.stringify(worker)}, as a hook cannot change which worker a task goes to` });
+  });
+
   it("refuses a rewrite that adds it to a call that had none with W127b", () => {
     expect(fromClaude("delegate", { description: "d", prompt: "p", worker: "claude-code" }, HOST)).toEqual({ problem: W127b });
     expect(fromClaude("delegate", { description: "d", prompt: "p", worker: "claude-code" }, HOST, undefined)).toEqual({ problem: W127b });

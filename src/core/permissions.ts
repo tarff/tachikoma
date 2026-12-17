@@ -97,6 +97,10 @@ export class Declined extends Error {
   }
 }
 
+// A PreToolUse hook's ask refused at a task's start where nobody could answer it (hookAskFirst; release 12c plan, step
+// 11; answers.md, answer 33): a refusal as any, which the session also says as a grey line, as its other hook refusals.
+export class HookRefusal extends Declined {}
+
 // Thrown for a yes given after the turn was stopped, or a stop while the judge decides, so the session tells the model
 // the call was not run, not stopped while it ran (release 8b plan, Task 7's re-check).
 export class StoppedFirst extends Error {
@@ -511,8 +515,8 @@ export class PermissionGate {
 
   // Fail closed (release 12c plan, step 11; answers.md, answer 32), called just before a task starts: a hand-off's
   // PreToolUse hook's ask that no question has put yet, as no action no hook may approve came, is put now as the hook's
-  // own question about the call, by putHookAsk's path and words; its refusal, where nobody can answer, is thrown and
-  // counted as a hook's refusal. Once only; nothing on a gate with no such ask.
+  // own question about the call, by putHookAsk's path and words; its refusal, where nobody can answer, is thrown as a
+  // HookRefusal, which the session says, and counted as a hook's refusal. Once only; nothing on a gate with no such ask.
   async hookAskFirst(signal?: AbortSignal): Promise<void> {
     const h = this.#hook;
     if (!h || !("asks" in h) || h.put) return;
@@ -520,7 +524,7 @@ export class PermissionGate {
     const cannot = await this.putHookAsk(h.summary, h.asks, false, false, signal);
     if (cannot === undefined) return;
     this.hookRefused();
-    throw new Declined(cannot);
+    throw new HookRefusal(cannot);
   }
 
   // A PreToolUse hook's ask, where it can be put (hookCannotAsk): one question, the call named by `summary`, with the

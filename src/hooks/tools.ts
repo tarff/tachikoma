@@ -262,11 +262,13 @@ export const workerOf = (input: unknown): unknown => (isObject(input) ? input.wo
 
 // W127 (release 12c plan, step 11), in extraProblem's two forms: a rewrite whose worker is not the original call's, one
 // that changes or removes it (a), or one that sets it on a call that had none (b). Null is not set, as for any field.
-// Compared by value, as JSON, so a hook that echoes back an unchanged worker that is not text keeps it (answers.md,
-// answer 32).
+// Compared by value, as JSON with each object's keys in one order (a list keeps its own), so a hook that echoes back an
+// unchanged worker that is not text keeps it, its keys in any order (answers.md, answers 32 and 33).
+const canonical = (v: unknown): unknown =>
+  Array.isArray(v) ? v.map(canonical) : isObject(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical(v[k])])) : v;
 function workerProblem(v: unknown, worker: unknown): string | undefined {
   if (worker == null) return v == null ? undefined : extraProblem("worker", v, { never: "a hook cannot hand a task to Claude Code" });
-  if (v != null && JSON.stringify(v) === JSON.stringify(worker)) return undefined;
+  if (v != null && JSON.stringify(canonical(v)) === JSON.stringify(canonical(worker))) return undefined;
   return extraProblem("worker", v, { only: worker, as: "a hook cannot change which worker a task goes to" });
 }
 

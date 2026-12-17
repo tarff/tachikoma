@@ -6360,6 +6360,22 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       expect([s.asked, s.judged, s.results()]).toEqual([[{ summary, note: "A hook asks: Sure?" }], [], [{ output: "found it", isError: false }]]);
     });
 
+    // Step 11's second review (answers.md, answer 33): a hook's ask left open on a call's gate and refused at the task's
+    // start (hookAskFirst) is said as a grey line once, as the session's other hook refusals are, and told to the model.
+    // A stand-in tool leaves the ask open on its own gate, as a hand-off whose question never came would.
+    it.each([
+      ["never", "Not allowed in never mode: a PreToolUse hook asked for this call to be approved (Sure?)."],
+      ["-p", "Not allowed: a PreToolUse hook asked for this call to be approved (Sure?), and -p cannot ask."],
+    ] as const)("in %s, says the refusal of a hook's ask left open at a task's start as a grey line, once", async (mode, line) => {
+      const opener = defineTool("opener", "Leaves a hook's ask open on its gate, then starts a task", z.object({}), async (_input, ctx) => {
+        await ctx.gate.withHook({ asks: "Sure?", summary: "delegate {}" }).hookAskFirst(ctx.signal);
+        return "started";
+      });
+      const s = await setup({ mode, says: [], turns: oneCall("opener", {}), tools: [opener] });
+      await s.session.send("go");
+      expect([s.results(), s.notes, s.refusals, s.outcomes]).toEqual([[{ output: line, isError: true }], [line], [1], ["declined"]]);
+    });
+
     it.each([
       ["never", "Not allowed in never mode: a PreToolUse hook asked for this call to be approved (Sure?)."],
       ["-p", "Not allowed: a PreToolUse hook asked for this call to be approved (Sure?), and -p cannot ask."],

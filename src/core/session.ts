@@ -30,7 +30,7 @@ import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
 import { type Announced, type Checkpoints, type Ending, type Kept, LIST, type Recorded } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
-import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
+import { type Ask, type Decision, Declined, HookRefusal, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
 import { begin, check, liveBoxStopped, type Outcome, putBack, restoreCode as putCodeBack, type RestoreHooks, type Restored } from "./restore.js";
 import { REWIND_WORDS } from "./rewindWords.js";
 import { CHECKPOINTS } from "./sessions.js";
@@ -2549,6 +2549,9 @@ export class Session {
       // Cut as a failure's is: a hook's question names the call with its whole input, a write's content included. The
       // judge's refusal first goes to the PermissionDenied hooks, and a retry's sentence is kept whole after the cut.
       if (err instanceof Declined) {
+        // A hook's ask refused at a task's start is said grey too, as #preToolUse says a hook's refusal (release 12c
+        // plan, step 11; answers.md, answer 33).
+        if (err instanceof HookRefusal) this.opts.bus.emit("hook-note", err.message);
         const retry = hooks && err.judged ? await this.#permissionDenied(hooks, call, entry, err.judged, round) : false;
         const told = retry ? `${truncateLeaving(err.message, RETRY.length + 1)} ${RETRY}` : truncate(err.message);
         return [result(call, told, true), signal.aborted ? "cancelled" : "declined"];

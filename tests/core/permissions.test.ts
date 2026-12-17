@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Bus } from "../../src/core/bus.js";
-import { type Action, type Ask, type Decider, type Decision, Declined, type Judge, type MergeChanges, type Mode, needsApproval, type Own, type Owner, PermissionGate, StartAgain, StoppedFirst, visible } from "../../src/core/permissions.js";
+import { type Action, type Ask, type Decider, type Decision, Declined, HookRefusal, type Judge, type MergeChanges, type Mode, needsApproval, type Own, type Owner, PermissionGate, StartAgain, StoppedFirst, visible } from "../../src/core/permissions.js";
 import { outsideCopy } from "../../src/core/writerText.js";
 
 const act = (kind: Action["kind"], outside = false): Action => ({ kind, outside, summary: `${kind}${outside ? " outside" : ""}` });
@@ -1073,6 +1073,18 @@ describe("an action no hook may approve", () => {
     await call.require(handOff); // never mode passes the marked action unasked, so the hook's ask is still open
     await expect(call.hookAskFirst()).rejects.toThrow(new Declined(NEVER));
     expect(refused).toEqual([1]);
+  });
+
+  // Step 11's second review (answers.md, answer 33): the refusal is a hook's, which the session also says as a grey line,
+  // in never and in -p alike.
+  it("throws its refusal in never and -p as a hook's refusal, which the session says", async () => {
+    const never = await new PermissionGate("never", async () => true).withHook(asks("Sure?")).hookAskFirst().catch((e: unknown) => e);
+    const headless = gateIn("project", true).gate;
+    const p = await headless.withHook(asks("Sure?")).hookAskFirst().catch((e: unknown) => e);
+    for (const [err, line] of [[never, NEVER], [p, HEADLESS]] as const) {
+      expect(err).toBeInstanceOf(HookRefusal);
+      expect((err as Error).message).toBe(line);
+    }
   });
 });
 
