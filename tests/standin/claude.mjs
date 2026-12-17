@@ -36,8 +36,10 @@
 //                       answer
 // A run in an auth mode is a plain success. Any other mode is the test's mistake: said on error output, exit 2.
 //
-// TACHI_TEST_STANDIN_CLAUDE_FILE names the file of the "child", "wait-file", "writer" and "auth-held" modes ("writer"
-// takes it from the working folder). Waits end only on that file or a kill: no timer of its own.
+// TACHI_TEST_STANDIN_CLAUDE_FILE names the file of the "child", "wait-file", "writer" and "auth-held" modes; with none
+// named, those modes say so on error output and exit 2. "writer" writes that file (a relative name in its working
+// folder) and names it by its full path, as the real program does. Waits end only on that file or a kill: no timer of
+// its own.
 // When TACHI_TEST_STANDIN_CLAUDE_LOG names a file, each start appends one JSON line to it: its arguments, its working
 // folder, the names of its environment variables, and whether ANTHROPIC_API_KEY equals FAKE_KEY ("yes" or "no"), never
 // a value. Its own variable: the Docker stand-in writes to TACHI_TEST_STANDIN_LOG (tests/standin/docker.mjs).
@@ -81,22 +83,17 @@ function appears(name) {
 }
 
 const AUTH = {
+  // The fields the design's checks kept (check-d-out.txt, D2 A2a), and two made-up extras, an email and an
+  // organisation, for the tests that show the answer's own text is never shown (release 12c plan, step 5). The real
+  // answer has both names (check-a1-out.txt lists its field names); their values here are invented.
   "auth-plan": {
     loggedIn: true,
     authMethod: "claude.ai",
     apiProvider: "firstParty",
-    analyticsDisabled: false,
-    projectsDirectory: "/made-up/projects",
-    configDirectory: "/made-up/config",
-    loginExpiresAt: "2000-01-01T00:00:00.000Z",
-    consoleProfileSignInOffered: false,
-    email: "made-up-user@example.com",
-    orgId: "made-up-organisation-id",
-    orgName: "Made-up Organisation",
-    subscriptionType: "max",
-    storedClaudeAiLogin: true,
+    subscriptionType: "made-up-subscription",
     planTier: "made-up-tier",
-    storedLoginOrganizationUuid: "made-up-organisation-id",
+    email: "made-up-user@example.com",
+    orgName: "Made-up Organisation",
   },
   "auth-api-key": {
     loggedIn: true,
@@ -106,6 +103,8 @@ const AUTH = {
   },
   "auth-oauth-token": { loggedIn: true, authMethod: "oauth_token", apiProvider: "firstParty" },
   "auth-bedrock": { loggedIn: true, authMethod: "third_party", apiProvider: "bedrock" },
+  // Invented, never measured: the real signed-out answer and its exit code (0 here) are measured in step 26 (answers.md
+  // item 20).
   "auth-logged-out": { loggedIn: false, authMethod: "none", apiProvider: "firstParty" },
   "auth-no-logged-in": { authMethod: "claude.ai", apiProvider: "firstParty" },
   "auth-no-method": { loggedIn: true, apiProvider: "firstParty" },
@@ -229,6 +228,8 @@ async function run(mode) {
     case "mcp-not-list": {
       const start = {
         "extra-tool": { tools: [...tools, "WebFetch"].sort() },
+        // Invented, never measured: a start-up event with an MCP server under these options. The entry's fields are
+        // those of check-d-out.txt's hand-added note, from an earlier run; step 26 measures one (answers.md item 20).
         "mcp-server": { mcp_servers: [{ name: "made-up server", status: "connected", source: "made-up" }] },
         "mcp-tool": { tools: [...tools, "mcp__made_up__lookup"] },
         "no-tools": { tools: undefined },
@@ -319,7 +320,12 @@ async function run(mode) {
       return 0;
     }
     case "child": {
-      const child = spawn(process.execPath, ["-e", FOREVER], { stdio: "ignore", windowsHide: true });
+      // It holds this program's error output open, so a reader's close of that output comes only once it has ended too.
+      // On Windows Node puts each child it starts in a job that ends it with its parent; detached keeps it out, so only
+      // a tree kill (taskkill /T, which goes by parent) ends it. Elsewhere it stays in this program's process group.
+      const stdio = ["ignore", "ignore", "inherit"];
+      const detached = process.platform === "win32";
+      const child = spawn(process.execPath, ["-e", FOREVER], { stdio, detached, windowsHide: true });
       writeFileSync(file, String(child.pid));
       await out(init());
       await out(text("made-up work"));
@@ -333,14 +339,18 @@ async function run(mode) {
       await out(text("hello"));
       await out(result());
       return 0;
-    case "writer":
+    case "writer": {
       await out(init());
-      writeFileSync(path.resolve(file), "made-up text\n");
-      await out(toolUse("Write", { file_path: file, content: "made-up text\n" }));
-      await out(toolResult(`File created successfully at: ${file}`));
+      const full = path.resolve(file);
+      writeFileSync(full, "made-up text\n");
+      await out(toolUse("Write", { file_path: full, content: "made-up text\n" }));
+      // The real program's words (check-d-out.txt, D1 P2).
+      const note = "(file state is current in your context \u2014 no need to Read it back)";
+      await out(toolResult(`File created successfully at: ${full} ${note}`));
       await out(text("done"));
       await out(result({ result: "done", num_turns: 2 }));
       return 0;
+    }
   }
 }
 
@@ -350,6 +360,9 @@ const RUN = ["", "talk", "extra-tool", "mcp-server", "mcp-tool", "no-tools", "to
 const isAuth = mode in AUTH || OTHER_AUTH.includes(mode);
 if (!isAuth && !RUN.includes(mode)) {
   await err(`the stand-in claude has no mode "${mode}"\n`);
+  process.exitCode = 2;
+} else if (!file && (args[0] === "auth" ? mode === "auth-held" : ["child", "wait-file", "writer"].includes(mode))) {
+  await err(`the stand-in claude's mode "${mode}" needs TACHI_TEST_STANDIN_CLAUDE_FILE\n`);
   process.exitCode = 2;
 } else if (args[0] === "auth") {
   process.exitCode = await auth();

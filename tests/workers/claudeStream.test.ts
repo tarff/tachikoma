@@ -220,6 +220,7 @@ function standIn(args: string[], env: Record<string, string | undefined>, cwd: s
 }
 
 const reader = runArgs({ kind: "reader", task: "Read hello.txt" });
+const AUTH_ARGS = ["auth", "status", "--json"];
 const READER_TOOLS = [...TOOLS.reader].sort();
 async function runMode(mode: string, args = reader) {
   const dir = tempDir("tachi-claude-");
@@ -327,6 +328,14 @@ describe("claudeStream on the stand-in's output", () => {
     const r = await s.done;
     expect(readFileSync(path.join(dir, "note.txt"), "utf8")).toBe("made-up text\n");
     expect(resultOf(r.end).answer).toBe("done");
+    // The tool call and its result name the file by its full path, as the real program's do (check-d-out.txt, D1 P2).
+    const call = s.events.flatMap((e) => (e.kind === "message" ? e.toolCalls : []))[0]!;
+    const written = (call.input as { file_path: string }).file_path;
+    expect(path.isAbsolute(written)).toBe(true);
+    expect(realpathSync(written)).toBe(realpathSync(path.join(dir, "note.txt")));
+    const done = s.events.find((e) => e.kind === "toolResult");
+    expect(done).toMatchObject({ text: `File created successfully at: ${written} ` +
+      "(file state is current in your context \u2014 no need to Read it back)" });
   });
 
   it("wait-file: writes its own text, then answers only once the named file appears", async () => {
@@ -351,10 +360,16 @@ describe("claudeStream on the stand-in's output", () => {
     const told = new Promise<void>((resolve) => s.on((e) => e.kind === "message" && resolve()));
     await told;
     const pid = Number(readFileSync(pidFile, "utf8"));
+    // Running: off Windows a process that has ended but is not yet collected (state Z in /proc) is not running.
     const alive = () => {
       try {
         process.kill(pid, 0);
-        return true;
+      } catch {
+        return false;
+      }
+      if (process.platform !== "linux") return true;
+      try {
+        return readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "")[0] !== "Z";
       } catch {
         return false;
       }
@@ -364,9 +379,21 @@ describe("claudeStream on the stand-in's output", () => {
       if (alive()) process.kill(pid);
     });
     killTree(s.child);
+    // The child holds the stand-in's error output open, so its close comes only once the child has ended too.
     const r = await s.done;
+    expect(alive()).toBe(false);
     expect(r.end).toBe("no result");
     expect(kinds(s.events)).toEqual(["start", "message"]);
+  });
+
+  it("a mode that needs the named file, with none named, says so and exits 2", async () => {
+    const modes = [["child", reader], ["wait-file", reader], ["writer", reader], ["auth-held", AUTH_ARGS]] as const;
+    for (const [mode, args] of modes) {
+      const r = await runMode(mode, args);
+      expect(r.code).toBe(2);
+      expect(r.err()).toBe(`the stand-in claude's mode "${mode}" needs TACHI_TEST_STANDIN_CLAUDE_FILE\n`);
+      expect(r.raw()).toBe("");
+    }
   });
 
   it("an unknown mode is refused, so a test's typo cannot pass as a success", async () => {
@@ -409,8 +436,7 @@ describe("the stand-in's log", () => {
 });
 
 describe("the stand-in's auth status --json", () => {
-  const AUTH = ["auth", "status", "--json"];
-  const auth = (mode: string) => runMode(mode, AUTH);
+  const auth = (mode: string) => runMode(mode, AUTH_ARGS);
   const answer = async (mode: string) => {
     const r = await auth(mode);
     expect(r.code).toBe(0);
@@ -422,6 +448,9 @@ describe("the stand-in's auth status --json", () => {
     const madeUp = { email: "made-up-user@example.com", orgName: "Made-up Organisation" };
     expect(await answer("")).toMatchObject({ ...plan, ...madeUp });
     expect(await answer("auth-plan")).toMatchObject({ ...plan, ...madeUp });
+    // Only the fields the design's checks show (check-d-out.txt, D2 A2a), and the made-up email and organisation.
+    const fields = ["loggedIn", "authMethod", "apiProvider", "subscriptionType", "planTier", "email", "orgName"];
+    expect(Object.keys(await answer("auth-plan")).sort()).toEqual(fields.sort());
     const key = { loggedIn: true, authMethod: "api_key", apiProvider: "firstParty", apiKeySource: "ANTHROPIC_API_KEY" };
     expect(await answer("auth-api-key")).toEqual(key);
     const token = { loggedIn: true, authMethod: "oauth_token", apiProvider: "firstParty" };
@@ -450,7 +479,8 @@ describe("the stand-in's auth status --json", () => {
   it("held: answers only once the named file appears", async () => {
     const dir = tempDir("tachi-claude-");
     const release = path.join(dir, "release");
-    const s = standIn(AUTH, { TACHI_TEST_STANDIN_CLAUDE: "auth-held", TACHI_TEST_STANDIN_CLAUDE_FILE: release }, dir);
+    const env = { TACHI_TEST_STANDIN_CLAUDE: "auth-held", TACHI_TEST_STANDIN_CLAUDE_FILE: release };
+    const s = standIn(AUTH_ARGS, env, dir);
     s.child.stderr!.once("data", () => {
       expect(s.raw()).toBe("");
       writeFileSync(release, "");
