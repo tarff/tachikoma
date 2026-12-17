@@ -135,6 +135,7 @@ import { programRunning } from "./tui/owner.js";
 import { SEGMENTS } from "./tui/segments.js";
 import { restoreOnExit, restoreWhenInkEnds, Screen, writeBestEffort } from "./tui/terminal.js";
 import { textWidth } from "./tui/view.js";
+import { claudeProgram } from "./workers/claudeProgram.js";
 import { workerAsModel } from "./workers/claudeText.js";
 import { isClaudeCode } from "./workers/names.js";
 
@@ -1021,6 +1022,10 @@ const tasks = new Tasks({
   budget, // asked before each subagent and command starts (release 12a plan, steps 16 and 17)
   interactive, // how each subagent tells its model the limits (release 12a plan, step 25)
   ...(kit && { kit }),
+  // A Claude Code task's program finder and the environment its own is made from (release 12c plan, steps 9 and 17),
+  // the same the lead's delegate looks with before a hand-off.
+  claudeProgram,
+  env: process.env,
 });
 // The launch's stopper (release 12a plan, step 18): at a hard stop the budget stops every subagent and background
 // command through Tasks, each recorded with the limit (W31, W32). The promise of that stop is kept here, undefined until
@@ -1105,7 +1110,19 @@ const superpowers = sessionStart({
 const tools = [
   ...TOOLS.flatMap((t) => (t === editFileTool ? [t, ...commandTools] : [t])),
   todoTool((items) => bus.emit("todo", items)),
-  delegateTool(tasks, { headless: !interactive }),
+  // The user's Claude Code workers, the lead's alone (release 12c plan, step 17): with the sandbox on, its Claude Code
+  // box's information and the allowed sites in force, which the hand-off looks at before any box starts.
+  delegateTool(tasks, {
+    headless: !interactive,
+    handOffs: {
+      workers: options.workers,
+      program: claudeProgram,
+      env: process.env,
+      budget,
+      where: copyMode ? "copy" : "project",
+      ...(boxed ? { box: { info: boxed.writer, sites } } : {}),
+    },
+  }),
   skill,
   ...(remembering ? [remembering.search, remembering.save, remembering.lesson] : []), // last, on at the launch (Q1)
   // SearchCode whenever the setting is on, the lead's alone (release 11 plan, step 16; 2b item 11).

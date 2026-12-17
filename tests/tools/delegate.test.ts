@@ -114,6 +114,19 @@ describe("delegate", () => {
     expect(said).toEqual(["waiting", "done", "waiting", "done"]);
   });
 
+  // Release 12c plan, step 17 (A18): given an empty list of Claude Code workers, or as a writer's own delegate, the
+  // tool is today's, byte for byte, and no call hands off.
+  it("is today's tool with an empty list of workers, and as a writer's own delegate with any list", async () => {
+    const { tasks } = await setup(hanging());
+    const today = JSON.stringify(delegateTool(tasks, { headless: false }).spec);
+    expect(JSON.parse(today)).toMatchObject({ name: "delegate", description: READER_DESCRIPTION });
+    const handOffs = (workers: string[]) => ({ workers, program: () => undefined, env: {}, where: "project" as const });
+    for (const tool of [delegateTool(tasks, { headless: false, handOffs: handOffs([]) }), delegateTool(tasks, { headless: false, parent: "t1", handOffs: handOffs(["claude-code"]) })]) {
+      expect(JSON.stringify(tool.spec)).toBe(today);
+      expect(tool.handsOff).toBeUndefined();
+    }
+  });
+
   it("runs beside the reply's other delegate calls, and gives subagents only the reading tools", async () => {
     const { tool } = await setup(hanging());
     expect(tool.parallel).toBe(true);
