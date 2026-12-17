@@ -1,6 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
@@ -305,5 +306,32 @@ describe("claudeProgram", () => {
     if (windows) writeFileSync(path.join(dir, "claude.cmd"), "");
     expect(claudeProgram({ PATH: dir })).toBeUndefined();
     expect(claudeProgram({})).toBeUndefined();
+  });
+});
+
+// Step 7: a whole launch with the stand-ins registered (tests/standin/register.mjs) gets the stand-in program finder.
+describe("the stand-ins' resolve hook", () => {
+  it("swaps the build's claudeProgram module for the stand-in's, and leaves any other module alone", async () => {
+    const before = process.env.TACHI_TEST_BUILD;
+    onTestFinished(() => {
+      if (before === undefined) delete process.env.TACHI_TEST_BUILD;
+      else process.env.TACHI_TEST_BUILD = before;
+    });
+    const build = `${pathToFileURL(path.resolve("made-up-build")).href}/`;
+    process.env.TACHI_TEST_BUILD = build;
+    const { resolve } = await import(pathToFileURL(path.resolve("tests/standin/hooks.mjs")).href);
+    const from = (url: string) =>
+      resolve("./x.js", { parentURL: new URL("cli.js", build).href }, async () => ({ url, format: "module" }));
+    expect(await from(new URL("workers/claudeProgram.js", build).href)).toEqual({
+      url: pathToFileURL(path.resolve("tests/standin/claudeProgram.mjs")).href,
+      format: "module",
+      shortCircuit: true,
+    });
+    for (const other of ["workers/claudeRun.js", "workers/claudeProgram.ts", "cli.js"]) {
+      const url = new URL(other, build).href;
+      expect(await from(url)).toEqual({ url, format: "module" });
+    }
+    const elsewhere = pathToFileURL(path.resolve("other-build/workers/claudeProgram.js")).href;
+    expect(await from(elsewhere)).toEqual({ url: elsewhere, format: "module" });
   });
 });
