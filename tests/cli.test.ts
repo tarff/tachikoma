@@ -227,10 +227,26 @@ describe("tachi", { timeout: 15_000 }, () => {
       [["--lead", "ollama:none"], { TACHI_WORKER: "claude-code:opus" }, w114("--worker ", "claude-code:opus")],
       [["--lead", "ollama:none", "--judge", "claude-code"], {}, w114("--judge ", "claude-code")],
       [["--lead", "ollama:none"], homeWith('{"worker": "claude-code"}'), w114('settings.json: "worker": ', "claude-code")],
-      // Release 12c plan, step 2's review (answers.md item 16): an empty model is a Claude Code name here too.
-      [["--lead", "claude-code:"], {}, w114("--lead ", "claude-code:")],
-      [["--lead", "ollama:none", "--worker", "claude-code-api:"], {}, w114("--worker ", "claude-code-api:")],
-      [["--lead", "ollama:none"], { TACHI_WORKER: "claude-code:" }, w114("--worker ", "claude-code:")],
+    ];
+    for (const [args, env, said] of cases) {
+      const r = tachi(...args, "-p", "hi", env);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toBe(said);
+    }
+  });
+
+  // Release 12c plan, step 2's second review (answers.md item 17): claude-code: and claude-code-api:, with no model, are
+  // not among the workers (W113 refuses them in --workers), so W114 would send the user in a loop; each place gives the
+  // error it gave before.
+  it("gives a name of the workers with nothing after the colon the error a bad spec gets", () => {
+    const bad = (spec: string) => `Expected <provider>:<model>, e.g. anthropic:claude-opus-5-5 (got "${spec}")\n`;
+    const cases: [string[], Record<string, string>, string][] = [
+      [["--lead", "claude-code:"], {}, bad("claude-code:")],
+      [[], { TACHI_LEAD: "claude-code-api:" }, bad("claude-code-api:")],
+      [["--lead", "ollama:none", "--fallback", "claude-code:"], {}, `--fallback: ${bad("claude-code:")}`],
+      [["--lead", "ollama:none", "--worker", "claude-code-api:"], {}, `--worker: ${bad("claude-code-api:")}`],
+      [["--lead", "ollama:none"], { TACHI_WORKER: "claude-code:" }, `--worker: ${bad("claude-code:")}`],
+      [["--lead", "ollama:none", "--judge", "claude-code-api:"], {}, `--judge: ${bad("claude-code-api:")}`],
     ];
     for (const [args, env, said] of cases) {
       const r = tachi(...args, "-p", "hi", env);
@@ -1282,6 +1298,19 @@ process.stdin.resume().on("end", () => {
       expect(r.sent).toEqual([]);
     });
 
+  // Release 12c plan, step 2's second review (answers.md item 18): a skill whose model is one of the workers' names
+  // stays on the lead, W114 with nothing before it the reason in the existing "not set up" line.
+  it("with -p, keeps a typed skill whose model is one of the workers on the lead, W114 the reason", { timeout: 60_000 },
+    async () => {
+      const skills = { alpha: skillText("alpha", "model: claude-code\n", "alpha $ARGUMENTS\n") };
+      const r = await typedRun({ prompt: "/alpha now", skills });
+      expect([r.code, r.stdout, r.sent.length]).toEqual([0, "done\n", 1]);
+      expect(r.stderr.split("\n")).toContain(
+        "note: /alpha stays on the lead: claude-code is not set up (claude-code is a Claude Code worker, which only the " +
+          'lead can hand tasks to; list it in --workers (or "workers" in settings.json)).',
+      );
+    });
+
   // Step 12's review: with -p the skills skipped at load are said on the error output, grey as the launch's other
   // lines, and a skill's lines as notes; here a skill naming another provider's model stays on the lead, with its line.
   it("with -p, says the skills skipped at load and a typed skill's lines on its error output", { timeout: 60_000 },
@@ -1639,6 +1668,17 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     const line = `The session's lead, claude-code, is not set up (${w114}); openai:lead leads instead.`;
     expect(r.stderr).toBe(`Resumed: first.\n${line}\nprovider: 400 the stand-in refused\n`);
     expect(sent).toHaveLength(1);
+  });
+
+  // Release 12c plan, step 2's second review (answers.md item 17): with nothing after the colon, the old error.
+  it("falls back to the launch's lead when the saved one is claude-code: with no model, with the old error (workers)", async () => {
+    const { url } = await standIn(400);
+    const { proj, data, dir } = place();
+    write(dir, "cc0", [start("cc0", "claude-code:"), message("user", "first"), message("assistant", "one")]);
+    const r = await tachiLater("-p", "next", "-r", "cc0", where(proj, data, url));
+    const bad = 'Expected <provider>:<model>, e.g. anthropic:claude-opus-5-5 (got "claude-code:")';
+    expect(r.stderr).toBe(`Resumed: first.\nThe session's lead, claude-code:, is not set up (${bad}); openai:lead leads instead.\n` +
+      "provider: 400 the stand-in refused\n");
   });
 
   it("resumes a transcript with a torn last line, whose next lines are read whole afterwards", async () => {

@@ -742,6 +742,15 @@ describe("App", () => {
     expect(made).toEqual([]);
   });
 
+  // Release 12c plan, step 2's second review (answers.md item 17): with nothing after the colon, /lead makes it as before.
+  it("hands /lead to a name of the workers with nothing after the colon to makeProvider, as before", async () => {
+    const made: string[] = [];
+    const { app, session } = await mount([], { made });
+    await type(app, "/lead claude-code:");
+    await waitFor(() => session.lead.id === "fake:b");
+    expect(made).toEqual(["claude-code:"]);
+  });
+
   it("switches the lead with /lead", async () => {
     const { app, session } = await mount([]);
     await type(app, "/lead fake:b");
@@ -9785,12 +9794,23 @@ describe("App's live settings", () => {
     const w114 = (spec: string) => `${spec} is a Claude Code worker, which only the lead can hand tasks to; list it in --workers (or "workers" in settings.json)`;
     const made: string[] = [];
     const { app, session, write } = await watching([], {}, { made });
-    write({ lead: "claude-code", fallback: "claude-code-api:", worker: "claude-code:opus" });
+    write({ lead: "claude-code", fallback: "claude-code-api:opus", worker: "claude-code:opus" });
     await sees(app, `settings.json: "lead": ${w114("claude-code")}`);
-    await sees(app, `settings.json: "fallback": ${w114("claude-code-api:")}`);
+    await sees(app, `settings.json: "fallback": ${w114("claude-code-api:opus")}`);
     await sees(app, `settings.json: "worker": ${w114("claude-code:opus")}`);
     expect(session.lead.id).toBe("fake:a");
     expect(made).toEqual([]);
+  });
+
+  // Release 12c plan, step 2's second review (answers.md item 17): with nothing after the colon a name is not one of the
+  // workers, so it goes to the launch's makeProvider as before, which gives its own error (the stand-in here makes it).
+  it("hands a name of the workers with nothing after the colon to makeProvider, as before", async () => {
+    const made: string[] = [];
+    const { app, write } = await watching([], {}, { made });
+    write({ fallback: "claude-code-api:", worker: "claude-code:" });
+    await sees(app, `fallback is now fake:b ${FROM}`);
+    await sees(app, `worker is now fake:b ${FROM}`);
+    expect(made.sort()).toEqual(["claude-code-api:", "claude-code:"].sort());
   });
 
   // Release 12c plan, step 2's review (answers.md item 16): with --workers given at launch, a live edit of the workers

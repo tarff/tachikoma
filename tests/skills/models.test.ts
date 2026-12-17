@@ -104,6 +104,17 @@ describe("specOf", () => {
     expect(specOf("claude-haiku-4-5-20251001", GPT)).toBe("anthropic:claude-haiku-4-5-20251001");
   });
 
+  // Release 12c plan, step 2's second review (answers.md item 18): a Claude Code worker's name, one of the four forms,
+  // is kept as it is, so making it gives W114; every other name starting claude- is still Anthropic's.
+  it("reads one of the Claude Code workers' names as it is, and any other claude- name as Anthropic's", () => {
+    for (const name of ["claude-code", "claude-code:opus", "claude-code-api", "claude-code-api:opus"]) {
+      expect(specOf(name, GPT)).toBe(name);
+    }
+    for (const name of ["claude-code:", "claude-code-api:", "claude-codex", "claude-opus-5-5"]) {
+      expect(specOf(name, GPT)).toBe(`anthropic:${name}`);
+    }
+  });
+
   it("reads provider:model as it is, a colon inside the model kept", () => {
     expect(specOf("openai:gpt-5.5", OPUS)).toBe("openai:gpt-5.5");
     expect(specOf("ollama:qwen3:8b", OPUS)).toBe("ollama:qwen3:8b");

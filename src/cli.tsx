@@ -135,7 +135,7 @@ import { SEGMENTS } from "./tui/segments.js";
 import { restoreOnExit, restoreWhenInkEnds, Screen, writeBestEffort } from "./tui/terminal.js";
 import { textWidth } from "./tui/view.js";
 import { workerAsModel } from "./workers/claudeText.js";
-import { namesClaudeCode } from "./workers/names.js";
+import { isClaudeCode } from "./workers/names.js";
 
 // When the launch started, before anything is read or chosen (-r's list among them): wall-clock time runs from here
 // (the design: "Wall-clock time runs from launch"; release 12a plan, step 13's review, answers.md item 32).
@@ -479,7 +479,7 @@ const named = (entry: string, file: boolean, flag = "") => (file ? `${SETTINGS}:
 // A Claude Code worker's name where a model is to be made ends the launch with W114 before the model is made, named as a
 // bad spec is, a variable by its flag (release 12c plan, step 2; Q5 answer 1).
 const notAWorker = (entry: string, spec: string, file: boolean) => {
-  if (namesClaudeCode(spec)) fail(visible(workerAsModel(named(entry, file, `--${entry} `), spec)));
+  if (isClaudeCode(spec)) fail(visible(workerAsModel(named(entry, file, `--${entry} `), spec)));
 };
 const launchLead = (): Provider => {
   notAWorker("lead", leadSpec, fromFile(parsed.lead, process.env.TACHI_LEAD));
@@ -495,14 +495,14 @@ const savedLead = parsed.lead === undefined ? saved?.read.lead : undefined;
 let leadLine: string | undefined;
 let lead: Provider;
 let fallback: Provider | undefined;
-// A saved lead that is a Claude Code worker's name is not set up either, W114 with nothing before it the reason (release
-// 12c plan, step 2; answers.md item 14).
-const savedProvider = (spec: string): Provider => {
-  if (namesClaudeCode(spec)) throw new Error(workerAsModel("", spec));
+// A saved lead or a skill's model that is a Claude Code worker's name is not set up either, W114 with nothing before it
+// the reason (release 12c plan, step 2; answers.md items 14 and 18).
+const makeNotWorker = (spec: string): Provider => {
+  if (isClaudeCode(spec)) throw new Error(workerAsModel("", spec));
   return makeProvider(spec);
 };
 try {
-  lead = savedLead !== undefined && savedLead !== leadSpec ? savedProvider(savedLead) : launchLead();
+  lead = savedLead !== undefined && savedLead !== leadSpec ? makeNotWorker(savedLead) : launchLead();
 } catch (err) {
   leadLine = leadGone(savedLead!, err, leadSpec); // only the saved lead's failure comes here: launchLead's ends the launch
   lead = launchLead();
@@ -1066,7 +1066,7 @@ const skill = skillTool({
     // with the skill's model and everyone taking part now (release 12a plan, step 21; A18): the lead, its fallback, the
     // worker, the judge, and each running or waiting subagent's model and fallback.
     models: {
-      lead: session.lead, lastReply: session.lastReply, make: makeProvider, contextTokens: stats.context,
+      lead: session.lead, lastReply: session.lastReply, make: makeNotWorker, contextTokens: stats.context,
       effortNow: () => session.effortNow,
       unpriced: (spec: string) => {
         const now = [session.lead, session.fallback, tasks.worker, judgeProvider].flatMap((p) => (p ? [p.id] : []));

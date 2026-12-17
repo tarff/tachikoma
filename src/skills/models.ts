@@ -5,6 +5,7 @@ import type { Hooks } from "../hooks/hooks.js";
 import { type Effort, EFFORTS } from "../providers/anthropic.js";
 import { parseLead } from "../providers/registry.js";
 import { canonicalName, type LastReply, switchFields } from "../providers/switching.js";
+import { isClaudeCode } from "../workers/names.js";
 import type { Skill } from "./load.js";
 
 // A skill's `model` and `effort`, for the one turn the user types it in (release 10 plan, step 16; design, "`model` and
@@ -26,6 +27,9 @@ export const SHORT_NAMES: Record<string, string> = {
 export function specOf(model: string, lead: string): string | undefined {
   if (model === "inherit") return lead;
   if (Object.hasOwn(SHORT_NAMES, model)) return `anthropic:${SHORT_NAMES[model]}`;
+  // One of the Claude Code workers' four names as it is, so making it gives W114 (release 12c plan, step 2's second
+  // review; answers.md item 18).
+  if (isClaudeCode(model)) return model;
   if (model.startsWith("claude-")) return `anthropic:${model}`;
   try {
     parseLead(model);
@@ -35,7 +39,7 @@ export function specOf(model: string, lead: string): string | undefined {
   }
 }
 
-// What choosing needs from the launch: the session's lead now, how a provider is made (cli.tsx's makeProvider, which
+// What choosing needs from the launch: the session's lead now, how a provider is made (cli.tsx's makeNotWorker, which
 // says when one is not set up), and the lead's last reply and the status line's context number, for PreModelSwitch's
 // prompt_cache_warm, context_tokens and estimated_cache_write_usd, as /lead sends them (step 16's review).
 // `effortNow`: the effort set live in the window since the launch, if it was (Session.effortNow). `unpriced`: the
