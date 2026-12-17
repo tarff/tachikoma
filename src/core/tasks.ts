@@ -8,6 +8,7 @@ import { type Paths, pathsFor } from "../hooks/tools.js";
 import type { Servers } from "../mcp/servers.js";
 import { approveOf, mcpTools } from "../mcp/tools.js";
 import { charged } from "../providers/pricing.js";
+import type { ClaudeBox } from "../sandbox/claudeBox.js";
 import { inMergeLock } from "../sandbox/mergeLock.js";
 import { shellTools } from "../tools/commands.js";
 import { delegateTool } from "../tools/delegate.js";
@@ -592,8 +593,9 @@ export class Tasks {
     // A Claude Code task's file says so first, as only its end line shows it finished (transcript.ts, finished; release
     // 12c plan, step 9).
     if (t.claude) own?.write({ t: "worker", worker: t.model });
-    // A writer with its own container takes its room with its place (release 12b plan, step 27).
-    const placed = await this.#place(signal, t.writes && this.opts.kit?.box ? t : undefined);
+    // A writer with its own container takes its room with its place (release 12b plan, step 27), and so does a Claude
+    // Code task in its own box (release 12c plan, step 16).
+    const placed = await this.#place(signal, this.#needsRoom(t) ? t : undefined);
     // Anything #work throws, its place and time report already ended (a controller that fails at the second ask, a
     // SubagentStart hook's error), ends it as failed with the error's message, as any failure does (answers.md item 36).
     // Awaited directly, not through .catch: its extra step put a failure's note to the lead before the tool result of the
@@ -680,6 +682,14 @@ export class Tasks {
     return provider ? this.#session(t, provider, fallback, signal, own, takenAway) : this.#claude(t, signal, own);
   }
 
+  // Whether a task runs in a container of its own, whose room it takes with its place: a writer with the sandbox live
+  // or copy (release 12b plan, step 27); a Claude Code task, reader or writer, when the box kit has a Claude Code
+  // task's box (release 12c plan, step 16), never otherwise, as without that box it runs on the host.
+  #needsRoom(t: SubagentTask): boolean {
+    const box = this.opts.kit?.box;
+    return t.claude ? box?.claude !== undefined : t.writes === true && box !== undefined;
+  }
+
   // A subagent's admission, or a key task's through the key admission (release 12c plan, step 8, A21).
   #admit(form: WorkerForm | undefined): void {
     if (form === "key") this.opts.budget?.admitKey();
@@ -700,7 +710,9 @@ export class Tasks {
   // merge (answer 70). Its end gives
   // a place back only when it holds one.
   // Release 12c plan, step 9: a Claude Code writer (no `provider`) goes the same way, its run (#claude) in its copy's
-  // work/ in place of the session, with no subagents of its own and no MCP servers.
+  // work/ in place of the session, with no subagents of its own and no MCP servers. Release 12c plan, step 16: with a
+  // box kit that has a Claude Code task's box, its run is in that box over its copy's work/ (#claude), never in step
+  // 26's writer box; its copy is read for its merge only once that box is known gone.
   async #writer(
     t: SubagentTask,
     provider: Provider | undefined,
@@ -748,7 +760,9 @@ export class Tasks {
       // request as the lead's are at the launch, still shown starting, until a stop. Their red lines reach the lead's bus
       // named with it, as `t1: <line>` (answers.md, answer 98), and fail nothing, so it goes on without one that failed;
       // their grey lines are not passed on (answer 96). Its box is kept from here, so a failure on the way still stops it.
-      if (kit.box) {
+      // Release 12c plan, step 16: a Claude Code writer never gets this box, nor any MCP server; its own box, if any,
+      // is #claude's.
+      if (kit.box && provider) {
         t.stage = "starting";
         this.#changed();
         let started: WriterBox | { refused: string; gone: boolean };
@@ -830,16 +844,20 @@ export class Tasks {
       };
       let r: (Result & { hook?: string }) | null;
       const seen: { own?: Own; limited?: boolean } = {};
+      // A Claude Code writer's own box, stopped by #claude before it returns: whether it is known gone (release 12c
+      // plan, step 16).
+      const boxed = { gone: true };
       try {
-        r = provider ? await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen, { late, placed }) : await this.#claude(t, signal, own, copy);
+        r = provider ? await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen, { late, placed }) : await this.#claude(t, signal, own, copy, boxed);
       } catch (err) {
         r = { state: "failed", text: errorText(err) };
       }
       await children();
       // Step 26: before its copy is read for the merge, its own background commands are stopped and waited for, then its
       // box, which must be known gone; if that cannot be confirmed its copy is not read, here or at the session's end:
-      // nothing merges, the copy keeps its holding name, unlisted (A19), and the lead gets W71's last reason.
-      if (!(await this.#unbox(t.id, mine))) {
+      // nothing merges, the copy keeps its holding name, unlisted (A19), and the lead gets W71's last reason. A Claude
+      // Code writer's box the same (release 12c plan, step 16).
+      if (!(await this.#unbox(t.id, mine)) || !boxed.gone) {
         left = true;
         this.#unmerged.set(t.id, nothingMerged(t.id, NOT_MERGED.unconfirmed, false));
         return r;
@@ -1135,7 +1153,14 @@ export class Tasks {
   // cut so W101 after it always survives, W101's time counted from the task's making; a failure is W100's line alone.
   // The program not found and the key not set, which the hand-off refuses before the task is made (step 17), end it as
   // not started with W98c's or W98d's text too (step 9's review fixes).
-  async #claude(t: SubagentTask, signal: AbortSignal, own: Transcript | undefined, copy?: WriterCopy): Promise<Result | null> {
+  // Release 12c plan, step 16: with a box kit that has a Claude Code task's box, never on the host: once the key is
+  // found, its own box is started (W76's `starting its container`), a reader's read-only over the folder the lead's box
+  // runs over, a writer's over its copy's work/, its room taken with its place (#needsRoom); a refusal ends it as not
+  // started with the box's words. The sign-in check and the run are that box's (claudeBox.ts), with no MCP server, and
+  // no program looked for on the host. However it ends, the box is stopped after its run, whose stop kills the run's
+  // group in the box first; its room is given back once the box is known gone, before its place. A writer's `boxed`
+  // says whether it is, for #writer, which reads the copy only then.
+  async #claude(t: SubagentTask, signal: AbortSignal, own: Transcript | undefined, copy?: WriterCopy, boxed?: { gone: boolean }): Promise<Result | null> {
     const { form, model } = readWorker(t.model)!;
     const notStarted = (text: string): Result => ({ state: "failed", text, notStarted: true });
     t.state = "running";
@@ -1145,16 +1170,43 @@ export class Tasks {
     let held: { cap: number | undefined; end: (how: ClaudeEnd) => void } | undefined;
     let end: ClaudeRunEnd | undefined;
     let tokens: Usage | undefined;
+    const kit = this.opts.kit;
+    const inBox = kit?.box?.claude !== undefined;
+    let box: ClaudeBox | undefined;
+    let left = false; // a box of its may still be there, its stop not confirmed
     try {
       const from = this.opts.env ?? process.env;
       const made = workerEnv(form, from);
       if (!("env" in made)) return notStarted(writerNotStarted(t.id, NOT_HANDED.noKey));
-      const program = (this.opts.claudeProgram ?? claudeProgram)(from);
-      if (!program) return notStarted(writerNotStarted(t.id, NOT_HANDED.noProgram));
+      let auth: AuthStatusRun;
+      let program: Program | undefined;
       const cwd = copy?.work ?? this.opts.ctx.root;
+      if (inBox) {
+        const worker = form === "key" ? { form, key: made.env.ANTHROPIC_API_KEY! } : { form };
+        t.stage = "starting";
+        this.#changed();
+        let started: ClaudeBox | { refused: string; gone: boolean };
+        try {
+          started = await kit!.box!.claude!({ worker, folder: copy?.work ?? kit!.folder, writes: copy !== undefined }, t.id);
+        } finally {
+          delete t.stage;
+          this.#changed();
+        }
+        if ("refused" in started) {
+          if (!started.gone) left = true;
+          return notStarted(writerNotStarted(t.id, started.refused));
+        }
+        box = started;
+        if (signal.aborted) return null;
+        auth = box.signIn(signal);
+      } else {
+        program = (this.opts.claudeProgram ?? claudeProgram)(from);
+        if (!program) return notStarted(writerNotStarted(t.id, NOT_HANDED.noProgram));
+        auth = hostAuth(program, cwd, made.env, signal);
+      }
       let refused: string | undefined;
       try {
-        refused = await checkSignIn(hostAuth(program, cwd, made.env, signal), form);
+        refused = await checkSignIn(auth, form);
       } catch (err) {
         if (signal.aborted) return null;
         throw err;
@@ -1172,17 +1224,14 @@ export class Tasks {
         return notStarted(writerNotStarted(t.id, start.refused === "time" ? NOT_HANDED.timeNeeded : nothingLeft(start.spent, start.aside, start.tasks)));
       }
       held = start;
-      end = await claudeRun({
-        program,
-        cwd,
-        env: made.env,
-        run: { kind: copy ? "hostWriter" : "reader", task: t.task, ...(model === undefined ? {} : { model }), ...(start.cap === undefined ? {} : { cap: start.cap }) },
-        signal,
-        onEvent: (e) => {
-          if (e.kind === "result") tokens = e.tokens;
-          this.#step(t, e, own);
-        },
-      });
+      const run = { task: t.task, ...(model === undefined ? {} : { model }), ...(start.cap === undefined ? {} : { cap: start.cap }) };
+      const onEvent = (e: ClaudeEvent) => {
+        if (e.kind === "result") tokens = e.tokens;
+        this.#step(t, e, own);
+      };
+      end = box
+        ? await box.run({ run, signal, onEvent })
+        : await claudeRun({ program: program!, cwd, env: made.env, run: { kind: copy ? "hostWriter" : "reader", ...run }, signal, onEvent });
       // The hold is ended first and only then let go of, and its usage event sent last: an end that throws is tried
       // again on the way out, and a usage listener that throws never has the hold ended, or the event sent, twice.
       const { line: cost, usage } = this.#settle(t, form, start, end, tokens);
@@ -1195,9 +1244,16 @@ export class Tasks {
     } finally {
       // Ended on every way out: a hold never ended would keep its money set aside, and the lead refused, for good. A
       // hold still here was never ended, or its end threw: it is ended now, and its usage event sent.
-      if (held) {
-        const { usage } = this.#settle(t, form, held, end, tokens);
-        if (usage) this.opts.bus.emit("usage", usage);
+      // Its box is stopped even if that end throws again (step 16).
+      try {
+        if (held) {
+          const { usage } = this.#settle(t, form, held, end, tokens);
+          if (usage) this.opts.bus.emit("usage", usage);
+        }
+      } finally {
+        if (box && !(await box.stop().catch(() => false))) left = true;
+        if (boxed && left) boxed.gone = false;
+        if (inBox && !left) this.#unroom(t.id);
       }
       working?.();
       if (!copy) this.#release(); // a writer's, after its copy's end (#writer)
