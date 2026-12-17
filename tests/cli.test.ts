@@ -227,6 +227,10 @@ describe("tachi", { timeout: 15_000 }, () => {
       [["--lead", "ollama:none"], { TACHI_WORKER: "claude-code:opus" }, w114("--worker ", "claude-code:opus")],
       [["--lead", "ollama:none", "--judge", "claude-code"], {}, w114("--judge ", "claude-code")],
       [["--lead", "ollama:none"], homeWith('{"worker": "claude-code"}'), w114('settings.json: "worker": ', "claude-code")],
+      // Release 12c plan, step 2's review (answers.md item 16): an empty model is a Claude Code name here too.
+      [["--lead", "claude-code:"], {}, w114("--lead ", "claude-code:")],
+      [["--lead", "ollama:none", "--worker", "claude-code-api:"], {}, w114("--worker ", "claude-code-api:")],
+      [["--lead", "ollama:none"], { TACHI_WORKER: "claude-code:" }, w114("--worker ", "claude-code:")],
     ];
     for (const [args, env, said] of cases) {
       const r = tachi(...args, "-p", "hi", env);

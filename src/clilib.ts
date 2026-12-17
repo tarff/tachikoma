@@ -253,6 +253,7 @@ const GIVERS: [keyof Settings, keyof Flags, string?][] = [
   ["sandbox", "sandbox"],
   ["network", "network"],
   ["judge", "judge"],
+  ["workers", "workers"], // release 12c plan, step 2's review (answers.md item 16)
 ];
 export function givenBy(flags: Flags, env: NodeJS.ProcessEnv): Given {
   const given: Given = {};

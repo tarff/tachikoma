@@ -732,6 +732,16 @@ describe("App", () => {
     expect(app.lastFrame()).not.toContain("declined");
   });
 
+  // Release 12c plan, step 2's review (answers.md item 16): /lead to a Claude Code name says W114, the lead staying.
+  it("refuses /lead to one of the workers with W114, keeping the lead", async () => {
+    const made: string[] = [];
+    const { app, session } = await mount([], { made });
+    await type(app, "/lead claude-code");
+    await untilOnScreen(app, 'claude-code is a Claude Code worker, which only the lead can hand tasks to; list it in --workers (or "workers" in settings.json)');
+    expect(session.lead.id).toBe("fake:a");
+    expect(made).toEqual([]);
+  });
+
   it("switches the lead with /lead", async () => {
     const { app, session } = await mount([]);
     await type(app, "/lead fake:b");
@@ -9768,6 +9778,28 @@ describe("App's live settings", () => {
     await sees(app, 'settings.json: "fallback": no such model');
     await sees(app, 'settings.json: "worker": no such model');
     expect(session.lead.id).toBe("fake:a");
+  });
+
+  // Release 12c plan, step 2's review (answers.md item 16): a Claude Code name is not made; W114 is the reason.
+  it("says W114 when the file names one of the workers as the lead, fallback or worker, and keeps the ones before", async () => {
+    const w114 = (spec: string) => `${spec} is a Claude Code worker, which only the lead can hand tasks to; list it in --workers (or "workers" in settings.json)`;
+    const made: string[] = [];
+    const { app, session, write } = await watching([], {}, { made });
+    write({ lead: "claude-code", fallback: "claude-code-api:", worker: "claude-code:opus" });
+    await sees(app, `settings.json: "lead": ${w114("claude-code")}`);
+    await sees(app, `settings.json: "fallback": ${w114("claude-code-api:")}`);
+    await sees(app, `settings.json: "worker": ${w114("claude-code:opus")}`);
+    expect(session.lead.id).toBe("fake:a");
+    expect(made).toEqual([]);
+  });
+
+  // Release 12c plan, step 2's review (answers.md item 16): with --workers given at launch, a live edit of the workers
+  // is left as the flag set it, as any entry a flag gave is.
+  it("leaves the workers as --workers set them on a live edit", async () => {
+    const { app, write } = await watching([], {}, {}, { workers: "--workers" });
+    write({ workers: ["claude-code"] });
+    await sees(app, `settings.json's "workers" was left as --workers set it for this session`);
+    expect(flat(app)).not.toContain('"workers" changes in settings.json take effect at the next launch');
   });
 
   // Release 12a plan, step 21 (A18): a lead, fallback or worker the file names that a dollar limit standing alone

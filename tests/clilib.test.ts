@@ -1564,6 +1564,12 @@ describe("givenBy", () => {
     expect(givenBy({}, { TACHI_LEAD: "", TACHI_WORKER: "", TACHI_CLASSIC: "0", TACHI_SCROLL_SPEED: "" })).toEqual({});
     expect(givenBy({}, {})).toEqual({});
   });
+
+  // Release 12c plan, step 2's review (answers.md item 16): --workers fixes the workers for the session.
+  it("names --workers when it gave the workers", () => {
+    expect(givenBy({ workers: "claude-code" }, {})).toEqual({ workers: "--workers" });
+    expect(givenBy({}, { TACHI_WORKERS: "claude-code" })).toEqual({});
+  });
 });
 
 // Release 8a plan, Task 6 and choice 11: parseArgs cannot take an optional value, so a -r or --resume with none, last or

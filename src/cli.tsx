@@ -135,7 +135,7 @@ import { SEGMENTS } from "./tui/segments.js";
 import { restoreOnExit, restoreWhenInkEnds, Screen, writeBestEffort } from "./tui/terminal.js";
 import { textWidth } from "./tui/view.js";
 import { workerAsModel } from "./workers/claudeText.js";
-import { isClaudeCode } from "./workers/names.js";
+import { namesClaudeCode } from "./workers/names.js";
 
 // When the launch started, before anything is read or chosen (-r's list among them): wall-clock time runs from here
 // (the design: "Wall-clock time runs from launch"; release 12a plan, step 13's review, answers.md item 32).
@@ -479,7 +479,7 @@ const named = (entry: string, file: boolean, flag = "") => (file ? `${SETTINGS}:
 // A Claude Code worker's name where a model is to be made ends the launch with W114 before the model is made, named as a
 // bad spec is, a variable by its flag (release 12c plan, step 2; Q5 answer 1).
 const notAWorker = (entry: string, spec: string, file: boolean) => {
-  if (isClaudeCode(spec)) fail(visible(workerAsModel(named(entry, file, `--${entry} `), spec)));
+  if (namesClaudeCode(spec)) fail(visible(workerAsModel(named(entry, file, `--${entry} `), spec)));
 };
 const launchLead = (): Provider => {
   notAWorker("lead", leadSpec, fromFile(parsed.lead, process.env.TACHI_LEAD));
@@ -498,7 +498,7 @@ let fallback: Provider | undefined;
 // A saved lead that is a Claude Code worker's name is not set up either, W114 with nothing before it the reason (release
 // 12c plan, step 2; answers.md item 14).
 const savedProvider = (spec: string): Provider => {
-  if (isClaudeCode(spec)) throw new Error(workerAsModel("", spec));
+  if (namesClaudeCode(spec)) throw new Error(workerAsModel("", spec));
   return makeProvider(spec);
 };
 try {

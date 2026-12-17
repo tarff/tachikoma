@@ -1,3 +1,5 @@
+import { workerAsModel } from "../../workers/claudeText.js";
+import { namesClaudeCode } from "../../workers/names.js";
 import type { Fns } from "../App.js";
 import { gapped, type Line, notice, screen as escaped, withoutTrailingRows } from "../describe.js";
 import { arrived, FOLLOWING } from "../view.js";
@@ -52,8 +54,11 @@ export const output = (ui: UI, fns: Fns) => {
     if (lines.length) fns.say(...lines);
     if (under) ui.toolLine.current = asked!;
   };
-  // Every model made in the session takes a changed effort (release 6 plan, Task 9).
+  // Every model made in the session takes a changed effort (release 6 plan, Task 9). A Claude Code name is not made: W114,
+  // with nothing before it, is the reason inside each caller's frame (a live edit's, /lead's, /resume's), the model
+  // before kept (release 12c plan, step 2's review; answers.md item 16).
   const make = (spec: string) => {
+    if (namesClaudeCode(spec)) throw new Error(workerAsModel("", spec));
     const provider = ui.makeProvider(spec);
     if (ui.effortNow.current) provider.setEffort?.(ui.effortNow.current.effort);
     return provider;

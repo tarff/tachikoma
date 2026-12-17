@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isClaudeCode, readWorker, workerList } from "../../src/workers/names.js";
+import { isClaudeCode, namesClaudeCode, readWorker, workerList } from "../../src/workers/names.js";
 
 // Release 12c plan, step 2 (answers.md item 7, Q5 answer 1): a worker name is one of four forms, claude-code and
 // claude-code-api, each with an optional model after a colon that must not be empty.
@@ -31,6 +31,22 @@ describe("readWorker", () => {
   it("says each of the four forms is a Claude Code name", () => {
     for (const name of ["claude-code", "claude-code:opus", "claude-code-api", "claude-code-api:opus"]) {
       expect(isClaudeCode(name)).toBe(true);
+    }
+  });
+});
+
+// Release 12c plan, step 2's review (answers.md item 16): a spec for a model Tachikoma makes is a Claude Code name for
+// W114 with an empty model too, while a list still refuses one (W113).
+describe("namesClaudeCode", () => {
+  it("takes the four forms and the two with nothing after the colon", () => {
+    for (const name of ["claude-code", "claude-code:opus", "claude-code-api", "claude-code-api:opus", "claude-code:", "claude-code-api:"]) {
+      expect(namesClaudeCode(name)).toBe(true);
+    }
+  });
+
+  it("takes no other name", () => {
+    for (const other of ["codex", "claude", "Claude-Code", "claude-code-apix", "claude-codex", "", " claude-code", "anthropic:x"]) {
+      expect(namesClaudeCode(other)).toBe(false);
     }
   });
 });
