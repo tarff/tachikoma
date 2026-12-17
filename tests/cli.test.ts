@@ -315,7 +315,13 @@ describe("tachi", { timeout: 15_000 }, () => {
   it("explains tachi sandbox's usage, before any launch check", () => {
     const r = tachi("sandbox", "make");
     expect(r.code).toBe(1);
-    expect(r.stderr.trim()).toBe("Usage: tachi sandbox build");
+    expect(r.stderr.trim()).toBe("Usage: tachi sandbox build [claude-code]");
+  });
+
+  it("lists tachi sandbox's usage in the help, with claude-code", () => {
+    expect(tachi("--help").stdout).toContain(
+      "\n  tachi sandbox build [claude-code]                  build the sandbox's image, or the image Claude Code tasks use in it, after asking\n",
+    );
   });
 
   it("with -p, leaves out instruction files from outside the project and says which, printing nothing about the rest", () => {

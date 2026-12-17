@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { dataDir, SETTINGS_DIR, settingsDir } from "../core/datadir.js";
 import { visible } from "../core/permissions.js";
 import { within } from "../safety/gitconfig.js";
+import { CLAUDE_CODE, claudeArchitecture, claudeImageFor } from "./claudeImage.js";
 import { docker, type DockerRun, dockerState, type DockerState } from "./docker.js";
 
 // Shipped with Tachikoma (package.json's `files`), beside src and dist alike.
@@ -44,7 +45,14 @@ const LAUNCH_LINES: DockerLines = { missing: NOT_INSTALLED, stopped: NOT_RUNNING
 const BUILD_LINES: DockerLines = { missing: BUILD_NOT_INSTALLED, stopped: BUILD_NOT_RUNNING, denied: BUILD_NOT_ALLOWED, windows: BUILD_WINDOWS_CONTAINERS };
 // Ctrl-C's exit, 128 + SIGINT's number, as the launch's other Ctrl-C exits are. A stop prints nothing more.
 const STOP = 128 + os.constants.signals.SIGINT;
-const USAGE = "Usage: tachi sandbox build";
+const USAGE = "Usage: tachi sandbox build [claude-code]";
+// `tachi sandbox build claude-code`'s own lines (release 12c plan, W117c to W117g; Q2 and QB, answer 1).
+export const claudeQuestion = (version: string): string =>
+  "Claude Code tasks in the sandbox need an image of their own, built here once on top of the sandbox's image. " +
+  `It downloads Claude Code ${version} from npm. Build it now? [y/n]`;
+export const CLAUDE_UNBUILT = "Not built; Claude Code tasks in the sandbox need it.";
+export const CLAUDE_PROJECT =
+  "The Claude Code image is built only on Tachikoma's own sandbox image, and this project builds the sandbox from its own .tachikoma/sandbox.Dockerfile.";
 
 // `text` is the Dockerfile as read once, with LF line endings (choice 68): what its tag hashes, what the question
 // names and what the build is given, so the user approves, builds and tags the same file.
@@ -133,7 +141,12 @@ export function buildQuestion(images: string[], project: boolean): string {
 // Builds from an empty folder of its own as the context, so the build cannot copy any of the project's files into the
 // image (choice 16), and the Dockerfile given on stdin as the text its tag hashes (choice 68). Each line of the build's
 // output goes to `out` as it comes. Rejects when the build fails.
-export async function buildImage(info: ImageInfo, out: (line: string) => void, signal: AbortSignal, run: DockerRun = docker): Promise<void> {
+export async function buildImage(
+  info: Pick<ImageInfo, "tag" | "text">,
+  out: (line: string) => void,
+  signal: AbortSignal,
+  run: DockerRun = docker,
+): Promise<void> {
   const context = await mkdtemp(path.join(os.tmpdir(), "tachi-build-"));
   try {
     const got = await run(["build", "--tag", info.tag, "--file", "-", context], { line: out, input: info.text, signal, tree: true });
@@ -158,13 +171,15 @@ export async function prepareImage(root: string, io: ImageIo): Promise<{ tag: st
     io.err(NOT_BUILT);
     return { exit: 1 };
   }
-  return askAndBuild(info, io.ask, io, run);
+  return askAndBuild(info, sandboxQuestion(info), UNBUILT, io.ask, io, run);
 }
 
 // `tachi sandbox build`: the launch's steps, with its own lines for Docker (choice 71), saying so when the image is up
 // to date. Choice 13's refusal comes first, as at the launch, so a Dockerfile in the settings folder is never read.
+// `tachi sandbox build claude-code` (release 12c plan, step 13; Q2-1) builds the Claude Code image instead.
 export async function sandboxCommand(args: string[], root: string, io: ImageIo): Promise<number> {
-  if (args.length !== 1 || args[0] !== "build") {
+  const claude = args.length === 2 && args[1] === "claude-code";
+  if (args[0] !== "build" || !(args.length === 1 || claude)) {
     io.err(USAGE);
     return 1;
   }
@@ -178,6 +193,7 @@ export async function sandboxCommand(args: string[], root: string, io: ImageIo):
   if (stopped !== undefined) return stopped;
   const info = await imageFor(root, run);
   if (io.signal.aborted) return STOP;
+  if (claude) return claudeCommand(info, io, run);
   if (info.built) {
     io.out(`The sandbox's image is up to date (${info.tag}).`);
     return 0;
@@ -186,8 +202,50 @@ export async function sandboxCommand(args: string[], root: string, io: ImageIo):
     io.err(NO_TERMINAL);
     return 1;
   }
-  const done = await askAndBuild(info, io.ask, io, run);
+  const done = await askAndBuild(info, sandboxQuestion(info), UNBUILT, io.ask, io, run);
   return "exit" in done ? done.exit : 0;
+}
+
+// The Claude Code image's steps, once Docker is ready: refused on a project's own sandbox image (QB-1); the sandbox's
+// image must be built first, as the Claude Code image is built on it; then up to date, or refused on a kind of computer
+// with no fixed hash, or asked about and built on a yes. A no is not a failure, as the sandbox image's is not.
+async function claudeCommand(info: ImageInfo, io: ImageIo, run: DockerRun): Promise<number> {
+  const claude = await claudeImageFor(info, run);
+  if (io.signal.aborted) return STOP;
+  if (claude === "project") {
+    io.err(CLAUDE_PROJECT);
+    return 1;
+  }
+  if (!info.built) {
+    io.err(NOT_BUILT);
+    return 1;
+  }
+  if (claude.built) {
+    io.out(`The Claude Code image is up to date (${claude.tag}).`);
+    return 0;
+  }
+  const architecture = await claudeArchitecture(info.tag, run);
+  if (io.signal.aborted) return STOP;
+  // Docker not saying what the image it just found is made for is not expected; the build is then not tried.
+  if (architecture === undefined) {
+    io.err(BUILD_FAILED);
+    return 1;
+  }
+  if (!Object.hasOwn(CLAUDE_CODE.platforms, architecture)) {
+    io.err(visible(`The Claude Code image cannot be built on this kind of computer (${architecture}).`));
+    return 1;
+  }
+  if (!io.ask) {
+    io.err(NO_TERMINAL);
+    return 1;
+  }
+  const done = await askAndBuild(claude, claudeQuestion(CLAUDE_CODE.version), CLAUDE_UNBUILT, io.ask, io, run);
+  return "exit" in done ? done.exit : 0;
+}
+
+// The sandbox image's question, from the images its Dockerfile names.
+function sandboxQuestion(info: ImageInfo): string {
+  return buildQuestion(downloads(info.text.toString("utf8")), info.project);
 }
 
 // Choice 13: what must never be in the box, by real place where it exists: the home folder when the project is it
@@ -234,16 +292,18 @@ async function dockerReady(run: DockerRun, io: ImageIo, lines: DockerLines): Pro
   return 1;
 }
 
-// The question, then the build on a yes. What a project's Dockerfile names, and what its build prints, are escaped, so
-// neither can act on the terminal.
+// The question, then the build on a yes, or `notBuilt` on a no. What a project's Dockerfile names, and what its build
+// prints, are escaped, so neither can act on the terminal.
 async function askAndBuild(
-  info: ImageInfo,
+  info: Pick<ImageInfo, "tag" | "text">,
+  question: string,
+  notBuilt: string,
   ask: (question: string) => Promise<boolean>,
   io: ImageIo,
   run: DockerRun,
 ): Promise<{ tag: string } | { exit: number }> {
-  if (!(await ask(visible(buildQuestion(downloads(info.text.toString("utf8")), info.project))))) {
-    io.out(UNBUILT);
+  if (!(await ask(visible(question)))) {
+    io.out(notBuilt);
     return { exit: 0 };
   }
   // Stopping the build takes 2-4 s on Windows (docker.ts), so a Ctrl-C during it says so first. Added before the docker

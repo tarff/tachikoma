@@ -149,7 +149,8 @@ Usage:
   tachi login chatgpt [--new | --account <number>]   sign in to use your ChatGPT plan;
                       [--keychain]                   --keychain seals the tokens with a key in the keychain
   tachi logout chatgpt                               sign out of ChatGPT
-  tachi sandbox build                                build the sandbox's image, after asking
+  tachi sandbox build [claude-code]                  build the sandbox's image, or the image Claude Code tasks use in it, \
+after asking
   tachi review [<name> [--discard]]                  list the copies kept for review, open one, or discard one
 
 Options:
@@ -294,7 +295,8 @@ if (verb === "login" || verb === "logout") {
 }
 
 // `tachi sandbox build` builds the sandbox's image after asking, or says it is up to date, then exits (release 7 plan,
-// Task 11). The question needs a terminal; with none, nothing is built.
+// Task 11); `tachi sandbox build claude-code` does the same for the Claude Code image (release 12c plan, step 13). The
+// question needs a terminal; with none, nothing is built.
 if (verb === "sandbox") {
   const stop = new AbortController();
   // Ctrl-C while the build runs, with raw mode off. `on`, not `once`: a second Ctrl-C while the build is being stopped
