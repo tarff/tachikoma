@@ -32,9 +32,16 @@ import { collect, killTree } from "../exec/local.js";
 // while the program does not read; stdin is ended when the pieces end. Once the program has ended, the caller's pieces
 // are stopped (its iterator's return), and the run gives the program's own exit code and error output. The caller's
 // pieces failing stops the program, as the host's file failing does.
+// `env` is variables for the docker program itself, on top of the environment commands get, so a caller can pass
+// `-e NAME` with no value in its arguments and docker takes the value from its own environment (release 12c plan, step
+// 12; A4). `stdout` and `stderr` get each piece of that stream alone as it arrives, decoded, beside `data`, which gets
+// both; on the `to` and `read` routes stdout's bytes go there instead.
 export interface RunOptions {
   line?: (line: string) => void;
   data?: (text: string) => void;
+  stdout?: (text: string) => void;
+  stderr?: (text: string) => void;
+  env?: Record<string, string>;
   input?: Buffer;
   from?: string;
   to?: string;
@@ -91,7 +98,7 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
   }
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, {
-      env: commandEnv(),
+      env: { ...commandEnv(), ...opts.env },
       windowsHide: true,
       signal: tree ? undefined : opts.signal,
       stdio: [opts.input === undefined && !from && !opts.feed ? "ignore" : "pipe", "pipe", "pipe"],
@@ -166,12 +173,14 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
       child.stdout!.setEncoding("utf8").on("data", (d: string) => {
         if (!outCut) out += d;
         outLines?.add(d);
+        opts.stdout?.(d);
         opts.data?.(d);
       });
     }
     child.stderr!.setEncoding("utf8").on("data", (d: string) => {
       if (!errCut) err += d;
       errLines?.add(d);
+      opts.stderr?.(d);
       opts.data?.(d);
     });
     // A docker that exits before reading all its stdin makes the write fail; its exit code says what went wrong.

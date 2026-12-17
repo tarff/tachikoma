@@ -296,6 +296,46 @@ describe("launch, the caller's pieces route", () => {
   });
 });
 
+// Release 12c plan, step 12: variables for the started program itself, on top of the environment commands get, so a
+// caller can pass `-e NAME` with no value in the arguments (A4); and its ordinary and error output received apart, as they
+// arrive, `data` still getting both. Node's own program stands in for Docker. The program is given only PATH, SystemRoot
+// and the made-up variable (answer 31): the test's environment is swapped for that short list while launch starts it.
+describe("launch, a variable by name and output in two streams", () => {
+  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+  function started<T>(start: () => T): T {
+    const saved = process.env;
+    process.env = { PATH: path.dirname(process.execPath), ...(saved.SystemRoot !== undefined && { SystemRoot: saved.SystemRoot }) };
+    try {
+      return start();
+    } finally {
+      process.env = saved;
+    }
+  }
+
+  it("gives the program a variable it is given, which is in no argument, even one commands never get", async () => {
+    const value = "made-up-value-not-a-key";
+    // The program says only the variable's hash, so a failure never shows it.
+    const args = ["-e", 'process.stdout.write(require("node:crypto").createHash("sha256").update(process.env.ANTHROPIC_API_KEY ?? "").digest("hex"))'];
+    const got = await started(() => launch(process.execPath, args, { env: { ANTHROPIC_API_KEY: value } }));
+    expect(got.out).toBe(hash(value));
+    expect(args.some((a) => a.includes(value))).toBe(false);
+  });
+
+  it("hands ordinary and error output to their own receivers as they arrive, and data still gets both", async () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const data: string[] = [];
+    const program = 'process.stdout.write("to out");process.stderr.write("to err")';
+    const got = await started(() =>
+      launch(process.execPath, ["-e", program], { stdout: (t) => out.push(t), stderr: (t) => err.push(t), data: (t) => data.push(t) }),
+    );
+    expect(out.join("")).toBe("to out");
+    expect(err.join("")).toBe("to err");
+    expect([...data].sort()).toEqual(["to err", "to out"]);
+    expect(got).toEqual({ code: 0, out: "to out", err: "to err" });
+  });
+});
+
 describe("lineSplitter", () => {
   it("gives each whole line as it comes, then what is left at the end", () => {
     const lines: string[] = [];

@@ -39,6 +39,11 @@ export interface BoxOptions {
   // A writer's box with the network on joins a network of its own in place of Docker's `bridge`, where boxes reach each
   // other (release 12b plan, step 28; writerBox.ts makes and removes it).
   ownNetwork?: string;
+  // A Claude Code reader's box (release 12c plan, step 12): its folder at /work read-only, and, with QG's answer 1, each
+  // hidden place an empty in-memory folder that is read-only too, so nothing in the box is writable. It still carries
+  // the folder's label, so it counts as a box over that folder (boxOver; answer 34).
+  readOnly?: boolean;
+  hiddenReadOnly?: boolean;
 }
 // The launch's own network and its proxy (8c-2b plan, Step 5; sitesNet.ts made them): the network's and the proxy's
 // names, the proxy's address on the network and its port, its folder on this computer and the check's made-up name.
@@ -321,7 +326,9 @@ export class DockerExecutor implements Executor {
     const { memory, cpus, pids } = opts.limits;
     const unlimited = opts.unlimited ?? [];
     const limit = (what: Unlimited, flags: string[]) => (unlimited.includes(what) ? [] : flags);
-    const mounts = opts.mounts.flatMap((m) => ("hidden" in m ? ["--tmpfs", m.box] : ["-v", `${m.host}:${m.box}${m.readOnly ? ":ro" : ""}`]));
+    const mounts = opts.mounts.flatMap((m) =>
+      "hidden" in m ? ["--tmpfs", `${m.box}${opts.hiddenReadOnly ? ":ro" : ""}`] : ["-v", `${m.host}:${m.box}${m.readOnly ? ":ro" : ""}`],
+    );
     // A sites box (8c-2b plan, Step 5): the launch's own network, the proxy as its lookup server, and the proxy
     // variables by its address, Node's own included (decision 11, measured at Step 1).
     const sites = typeof opts.network === "object" ? opts.network : undefined;
@@ -343,7 +350,7 @@ export class DockerExecutor implements Executor {
       "--security-opt", "no-new-privileges", "--network", ...network,
       ...limit("memory", ["--memory", String(memory), "--memory-swap", String(memory)]), ...limit("CPUs", ["--cpus", String(cpus)]),
       ...limit("processes", ["--pids-limit", String(pids)]),
-      "-v", `${opts.folder}:/work`, ...mounts, "-w", "/work",
+      "-v", `${opts.folder}:/work${opts.readOnly ? ":ro" : ""}`, ...mounts, "-w", "/work",
       "--label", `tachikoma.session=${opts.session}`, "--label", `tachikoma.host=${HOST}`, "--label", `tachikoma.pid=${process.pid}`,
       "--label", `${FOLDER_LABEL}=${folderHash(opts.folder)}`, ...(opts.writer === undefined ? [] : ["--label", `${SUBAGENT_LABEL}=${opts.writer}`]),
       ...Object.entries(opts.labels ?? {}).flatMap(([name, value]) => ["--label", `${name}=${value}`]),
