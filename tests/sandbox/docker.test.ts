@@ -3,7 +3,7 @@ import { createReadStream, existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
-import { type DockerRun, dockerState, HostFileError, launch, lineSplitter } from "../../src/sandbox/docker.js";
+import { type DockerRun, dockerState, HostFileError, launch, lineSplitter, mergedEnv } from "../../src/sandbox/docker.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // A stand-in for Docker (release 7 plan, choice 69): it records each call's arguments and gives a set answer. No file is
@@ -333,6 +333,32 @@ describe("launch, a variable by name and output in two streams", () => {
     expect(err.join("")).toBe("to err");
     expect([...data].sort()).toEqual(["to err", "to out"]);
     expect(got).toEqual({ code: 0, out: "to out", err: "to err" });
+  });
+});
+
+// Answer 35: a variable given to the runner replaces the one of the same name; on Windows, where names are one variable
+// whatever their letter case, also one spelled otherwise, so the program never gets both `Path` and `PATH`. Only names
+// are compared, never values shown.
+describe("mergedEnv", () => {
+  const base = { PATH: "made-up-path", Other: "made-up-other" };
+
+  it("replaces a variable whose name differs only in letter case on Windows", () => {
+    const got = mergedEnv(base, { Path: "made-up-given" }, "win32");
+    expect(Object.keys(got).sort()).toEqual(["Other", "Path"]);
+    expect(got.Path === "made-up-given").toBe(true);
+  });
+
+  it("keeps both spellings elsewhere, where they are two variables", () => {
+    expect(Object.keys(mergedEnv(base, { Path: "made-up-given" }, "linux")).sort()).toEqual(["Other", "PATH", "Path"]);
+  });
+
+  it("replaces the same name on every system, and gives the environment as it was without variables", () => {
+    for (const platform of ["win32", "linux"] as const) {
+      const got = mergedEnv(base, { PATH: "made-up-given" }, platform);
+      expect(Object.keys(got).sort()).toEqual(["Other", "PATH"]);
+      expect(got.PATH === "made-up-given").toBe(true);
+      expect(mergedEnv(base, undefined, platform)).toBe(base);
+    }
   });
 });
 

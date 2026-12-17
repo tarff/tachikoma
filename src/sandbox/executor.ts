@@ -39,9 +39,10 @@ export interface BoxOptions {
   // A writer's box with the network on joins a network of its own in place of Docker's `bridge`, where boxes reach each
   // other (release 12b plan, step 28; writerBox.ts makes and removes it).
   ownNetwork?: string;
-  // A Claude Code reader's box (release 12c plan, step 12): its folder at /work read-only, and, with QG's answer 1, each
-  // hidden place an empty in-memory folder that is read-only too, so nothing in the box is writable. It still carries
-  // the folder's label, so it counts as a box over that folder (boxOver; answer 34).
+  // A Claude Code reader's box (release 12c plan, step 12): with `readOnly`, its folder at /work and every visible mount
+  // are read-only, whatever each mount says (answer 35), so the box can write to no host folder; with `hiddenReadOnly`
+  // (QG's answer 1), each hidden place is an empty in-memory folder that is read-only too. It still carries the
+  // folder's label, so it counts as a box over that folder (boxOver; answer 34).
   readOnly?: boolean;
   hiddenReadOnly?: boolean;
 }
@@ -327,7 +328,7 @@ export class DockerExecutor implements Executor {
     const unlimited = opts.unlimited ?? [];
     const limit = (what: Unlimited, flags: string[]) => (unlimited.includes(what) ? [] : flags);
     const mounts = opts.mounts.flatMap((m) =>
-      "hidden" in m ? ["--tmpfs", `${m.box}${opts.hiddenReadOnly ? ":ro" : ""}`] : ["-v", `${m.host}:${m.box}${m.readOnly ? ":ro" : ""}`],
+      "hidden" in m ? ["--tmpfs", `${m.box}${opts.hiddenReadOnly ? ":ro" : ""}`] : ["-v", `${m.host}:${m.box}${opts.readOnly || m.readOnly ? ":ro" : ""}`],
     );
     // A sites box (8c-2b plan, Step 5): the launch's own network, the proxy as its lookup server, and the proxy
     // variables by its address, Node's own included (decision 11, measured at Step 1).

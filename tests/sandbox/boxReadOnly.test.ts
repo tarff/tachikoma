@@ -53,6 +53,20 @@ describe("a box over a read-only folder (release 12c plan, step 12)", () => {
     expect(run.slice(run.indexOf(`${OPTS.folder}:/work:ro`) - 1, run.indexOf(`${OPTS.folder}:/work:ro`) + 1)).toEqual(["-v", `${OPTS.folder}:/work:ro`]);
   });
 
+  // Answer 35: fail closed. A visible mount given as writable (live mode's, mounts.ts) is read-only too in a read-only box.
+  it("mounts every visible place read-only in a read-only box, even one given as writable", async () => {
+    const writable = { host: path.join(OPTS.folder, "pinned"), box: "/work/pinned", readOnly: false };
+    const run = await runArgs({ ...OPTS, mounts: [...OPTS.mounts, writable], readOnly: true });
+    const binds = run.filter((_, i) => run[i - 1] === "-v");
+    expect(binds).toEqual([`${OPTS.folder}:/work:ro`, `${path.join(OPTS.folder, "web")}:/work/web:ro`, `${path.join(OPTS.folder, "pinned")}:/work/pinned:ro`]);
+  });
+
+  it("keeps a writable visible place writable without the read-only option, as today", async () => {
+    const writable = { host: path.join(OPTS.folder, "pinned"), box: "/work/pinned", readOnly: false };
+    const run = await runArgs({ ...OPTS, mounts: [writable] });
+    expect(run.filter((_, i) => run[i - 1] === "-v")).toEqual([`${OPTS.folder}:/work`, `${path.join(OPTS.folder, "pinned")}:/work/pinned`]);
+  });
+
   // Answer 34: a reader's read-only box counts as a box over its folder, so it keeps the folder's label (boxOver).
   it("keeps the folder's label on a read-only box", async () => {
     const run = await runArgs({ ...OPTS, readOnly: true });

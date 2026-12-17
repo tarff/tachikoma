@@ -36,6 +36,8 @@ import { collect, killTree } from "../exec/local.js";
 // `-e NAME` with no value in its arguments and docker takes the value from its own environment (release 12c plan, step
 // 12; A4). `stdout` and `stderr` get each piece of that stream alone as it arrives, decoded, beside `data`, which gets
 // both; on the `to` and `read` routes stdout's bytes go there instead.
+// A variable given in `env` replaces the one of the same name, on Windows also one spelled in another letter case, as
+// Windows takes them as one variable (answer 35; mergedEnv).
 export interface RunOptions {
   line?: (line: string) => void;
   data?: (text: string) => void;
@@ -98,7 +100,7 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
   }
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, {
-      env: { ...commandEnv(), ...opts.env },
+      env: mergedEnv(commandEnv(), opts.env),
       windowsHide: true,
       signal: tree ? undefined : opts.signal,
       stdio: [opts.input === undefined && !from && !opts.feed ? "ignore" : "pipe", "pipe", "pipe"],
@@ -251,6 +253,16 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
       else void settle(undefined, { code, out: outCut ? outCut() : out, err: errCut ? errCut() : err });
     });
   });
+}
+
+// `base` with the variables of `extra`, each replacing one of the same name: on Windows, whose variable names are the
+// same whatever their letter case, also one spelled otherwise, so the program never gets both `Path` and `PATH`
+// (answer 35). Without `extra`, `base` as it is.
+export function mergedEnv(base: NodeJS.ProcessEnv, extra: Record<string, string> | undefined, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  if (!extra) return base;
+  const fold = (name: string) => (platform === "win32" ? name.toUpperCase() : name);
+  const given = new Set(Object.keys(extra).map(fold));
+  return { ...Object.fromEntries(Object.entries(base).filter(([name]) => !given.has(fold(name)))), ...extra };
 }
 
 export type DockerState = "ready" | "missing" | "stopped" | "denied" | "windows";
