@@ -36,7 +36,8 @@
 //                       answer
 // A run in an auth mode is a plain success. Any other mode is the test's mistake: said on error output, exit 2.
 // TACHI_TEST_STANDIN_CLAUDE_AUTH, when set, is the mode `auth status` answers in, the run keeping
-// TACHI_TEST_STANDIN_CLAUDE's, so a run mode can follow a sign-in other than the plan's (release 12c plan, step 18).
+// TACHI_TEST_STANDIN_CLAUDE's, so a run mode can follow a sign-in other than the plan's (release 12c plan, step 18). A
+// value that is no auth mode is the test's mistake, at any start: said on error output, exit 2.
 //
 // TACHI_TEST_STANDIN_CLAUDE_FILE names the file of the "child", "wait-file", "writer" and "auth-held" modes; with none
 // named, those modes say so on error output and exit 2. "writer" writes that file (a relative name in its working
@@ -363,6 +364,9 @@ const RUN = ["", "talk", "extra-tool", "mcp-server", "mcp-tool", "no-tools", "to
 const isAuth = mode in AUTH || OTHER_AUTH.includes(mode);
 if (!isAuth && !RUN.includes(mode)) {
   await err(`the stand-in claude has no mode "${mode}"\n`);
+  process.exitCode = 2;
+} else if (process.env.TACHI_TEST_STANDIN_CLAUDE_AUTH && !(authMode in AUTH || OTHER_AUTH.includes(authMode))) {
+  await err(`the stand-in claude has no sign-in mode "${authMode}"\n`);
   process.exitCode = 2;
 } else if (!file && (args[0] === "auth" ? authMode === "auth-held" : ["child", "wait-file", "writer"].includes(mode))) {
   await err(`the stand-in claude's mode "${args[0] === "auth" ? authMode : mode}" needs TACHI_TEST_STANDIN_CLAUDE_FILE\n`);

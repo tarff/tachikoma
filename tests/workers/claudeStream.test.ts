@@ -503,4 +503,18 @@ describe("the stand-in's auth status --json", () => {
     expect(r.code).toBe(0);
     expect(kinds(r.events)).toEqual(["start", "message", "result"]);
   });
+
+  // Release 12c plan, step 18's review (answers.md, answer 45): TACHI_TEST_STANDIN_CLAUDE_AUTH picks the sign-in answer
+  // apart from the run's mode; a value that is no sign-in mode is the test's mistake, at any start, so a typo cannot
+  // pass as the plan's answer.
+  it("answers in the sign-in mode TACHI_TEST_STANDIN_CLAUDE_AUTH names, and refuses a value that is none", async () => {
+    const dir = tempDir("tachi-claude-");
+    const key = standIn(AUTH_ARGS, { TACHI_TEST_STANDIN_CLAUDE: "no-result", TACHI_TEST_STANDIN_CLAUDE_AUTH: "auth-api-key" }, dir);
+    expect([(await key.done).code, JSON.parse(key.raw()).authMethod]).toEqual([0, "api_key"]);
+    for (const [value, args] of [["auth-made-up", AUTH_ARGS], ["no-result", AUTH_ARGS], ["auth-made-up", reader]] as const) {
+      const s = standIn(args, { TACHI_TEST_STANDIN_CLAUDE_AUTH: value }, dir);
+      const r = await s.done;
+      expect([r.code, s.err(), s.raw()]).toEqual([2, `the stand-in claude has no sign-in mode "${value}"\n`, ""]);
+    }
+  });
 });

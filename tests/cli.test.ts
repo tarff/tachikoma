@@ -4362,6 +4362,34 @@ describe("tachi handing a task to Claude Code, with the stand-in claude and Dock
         "t1, whose cost was not reported\n",
     );
   });
+
+  // Answers.md, answers 45 and 46: a key task whose run finishes with a cost that cannot be read (the stand-in's
+  // cost-not-number) ends its answer with W101d. The whole sum set aside is counted, which reaches the cost limit, so
+  // the lead is sent no next request; W101d is the tool result the saved session records for the lead.
+  it("(7) the key form with --max-cost and --max-time, a finished run whose cost cannot be read: the lead's tool " +
+    "result, as saved, ends with W101d", async () => {
+    const r = await handOff({
+      call: { ...look, worker: "claude-code-api" }, flags: [...auto, "--max-cost", "1", "--max-time", "1h"],
+      env: { TACHI_TEST_STANDIN_CLAUDE_AUTH: "auth-api-key", TACHI_TEST_STANDIN_CLAUDE: "cost-not-number", ANTHROPIC_API_KEY: KEY },
+    });
+    expect(r.started.map((s) => s.args)).toEqual([AUTH, run("Read,Glob,Grep", ["--max-budget-usd", "1"])]);
+    expect([r.code, r.stdout, r.result, r.sent.filter(isLead).length]).toEqual([3, "", undefined, 1]);
+    expect(r.stderr.trimEnd().split("\n").at(-1)).toBe(
+      "Cost: $1.00 confirmed of $1.00, $0.00 left, and 2 requests whose charge was not reported, with $1.00 counted for " +
+        "t1, whose cost was not reported",
+    );
+    const dir = sessionsDir(r.proj, path.join(path.dirname(r.proj), "data"));
+    const [file, ...more] = readdirSync(dir).filter((n) => n.endsWith(".jsonl"));
+    expect(more).toEqual([]);
+    const read = readTranscript(path.join(dir, file!), sessionPaths(dir, path.basename(file!, ".jsonl")).pictures);
+    if ("problem" in read) throw new Error(read.problem);
+    const results = read.messages.flatMap((m) => m.parts.filter((p) => p.type === "tool_result"));
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ callId: "c1", isError: false });
+    expect((results[0] as { output: string }).output).toMatch(
+      /^hello\n\[Claude Code on the API key · (<1s|\d+s) · cost not reported; the \$1\.00 set aside for it counts as spent\]$/,
+    );
+  });
 });
 
 // Task 21: `tachi review` run as the real command, with no terminal, so the list and what refuses without one; opening and
