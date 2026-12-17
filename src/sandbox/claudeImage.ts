@@ -87,8 +87,9 @@ export async function claudeImageFor(
 }
 
 // The base image's kind of computer, as Docker names it (amd64, arm64, ...): the one the build's `dpkg` will see. Undefined
-// when Docker cannot say.
+// when Docker cannot say, or says nothing.
 export async function claudeArchitecture(base: string, run: DockerRun = docker): Promise<string | undefined> {
   const got = await run(["image", "inspect", "--format", "{{.Architecture}}", base]);
-  return got !== "missing" && got.code === 0 ? got.out.trim() : undefined;
+  const architecture = got !== "missing" && got.code === 0 ? got.out.trim() : "";
+  return architecture || undefined;
 }

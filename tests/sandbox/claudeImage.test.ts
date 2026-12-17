@@ -108,4 +108,8 @@ describe("claudeArchitecture", () => {
   it("is undefined when Docker cannot say", async () => {
     expect(await claudeArchitecture(BASE, fakeDocker({ inspectCode: 1 }).run)).toBeUndefined();
   });
+
+  it("is undefined when Docker's answer is empty", async () => {
+    expect(await claudeArchitecture(BASE, fakeDocker({ architecture: " \t" }).run)).toBeUndefined();
+  });
 });

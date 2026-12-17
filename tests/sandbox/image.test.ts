@@ -45,7 +45,7 @@ const shipped = () => Buffer.from(readFileSync(SHIPPED, "utf8").replaceAll("\r\n
 // A stand-in for Docker (choice 69): it records each call and its stdin, and answers by the call's first words. Docker
 // is running, with Linux containers, unless told otherwise; an image is built when it is in `built`; a build gives `lines`, then runs `during`
 // with its context folder, as if Docker were still building, and exits `buildCode`. `version` and `inspect` run during
-// those calls. An image's architecture is `architecture`, amd64 unless told otherwise.
+// those calls. An image's architecture is `architecture`, amd64 unless told otherwise, asked with exit `architectureCode`.
 function fakeDocker(
   opts: {
     state?: "missing" | "stopped" | "denied" | "windows";
@@ -56,6 +56,7 @@ function fakeDocker(
     version?: () => void;
     inspect?: () => void;
     architecture?: string;
+    architectureCode?: number;
   } = {},
 ) {
   const calls: { args: string[]; input?: string; signal?: AbortSignal; tree?: boolean; context?: string[] }[] = [];
@@ -76,7 +77,9 @@ function fakeDocker(
       }
       return { code: 0, out: opts.state === "windows" ? "windows\n" : "linux\n", err: "" };
     }
-    if (args[0] === "image" && args[1] === "inspect" && args[3] === "{{.Architecture}}") return { code: 0, out: `${opts.architecture ?? "amd64"}\n`, err: "" };
+    if (args[0] === "image" && args[1] === "inspect" && args[3] === "{{.Architecture}}") {
+      return { code: opts.architectureCode ?? 0, out: `${opts.architecture ?? "amd64"}\n`, err: "" };
+    }
     if (args[0] === "image" && args[1] === "inspect") {
       opts.inspect?.();
       return { code: opts.built?.includes(args.at(-1)!) ? 0 : 1, out: "", err: "" };
@@ -543,6 +546,17 @@ describe("tachi sandbox build claude-code", () => {
     expect(t.printed).toEqual(["err: The Claude Code image cannot be built on this kind of computer (riscv64)."]);
     expect(t.asked).toEqual([]);
     expect(docker.builds()).toEqual([]);
+  });
+
+  it("says the image could not be built, and builds nothing, when Docker cannot say or says nothing of the base's architecture", async () => {
+    for (const opts of [{ architectureCode: 1 }, { architecture: "" }]) {
+      const docker = fakeDocker({ built: [SANDBOX()], ...opts });
+      const t = terminal([true]);
+      expect(await sandboxCommand(["build", "claude-code"], project(), { ...t, signal: new AbortController().signal, run: docker.run })).toBe(1);
+      expect(t.printed).toEqual(["err: The image could not be built."]);
+      expect(t.asked).toEqual([]);
+      expect(docker.builds()).toEqual([]);
+    }
   });
 
   it("asks on an ARM computer too, as its hash is fixed", async () => {

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { dataDir, SETTINGS_DIR, settingsDir } from "../core/datadir.js";
 import { visible } from "../core/permissions.js";
 import { within } from "../safety/gitconfig.js";
+import { buildQuestion as claudeQuestion, IMAGE_NOT_BUILT, IMAGE_PROJECT, IMAGE_USAGE, imageUpToDate, noBuildHere } from "../workers/claudeText.js";
 import { CLAUDE_CODE, claudeArchitecture, claudeImageFor } from "./claudeImage.js";
 import { docker, type DockerRun, dockerState, type DockerState } from "./docker.js";
 
@@ -45,14 +46,6 @@ const LAUNCH_LINES: DockerLines = { missing: NOT_INSTALLED, stopped: NOT_RUNNING
 const BUILD_LINES: DockerLines = { missing: BUILD_NOT_INSTALLED, stopped: BUILD_NOT_RUNNING, denied: BUILD_NOT_ALLOWED, windows: BUILD_WINDOWS_CONTAINERS };
 // Ctrl-C's exit, 128 + SIGINT's number, as the launch's other Ctrl-C exits are. A stop prints nothing more.
 const STOP = 128 + os.constants.signals.SIGINT;
-const USAGE = "Usage: tachi sandbox build [claude-code]";
-// `tachi sandbox build claude-code`'s own lines (release 12c plan, W117c to W117g; Q2 and QB, answer 1).
-export const claudeQuestion = (version: string): string =>
-  "Claude Code tasks in the sandbox need an image of their own, built here once on top of the sandbox's image. " +
-  `It downloads Claude Code ${version} from npm. Build it now? [y/n]`;
-export const CLAUDE_UNBUILT = "Not built; Claude Code tasks in the sandbox need it.";
-export const CLAUDE_PROJECT =
-  "The Claude Code image is built only on Tachikoma's own sandbox image, and this project builds the sandbox from its own .tachikoma/sandbox.Dockerfile.";
 
 // `text` is the Dockerfile as read once, with LF line endings (choice 68): what its tag hashes, what the question
 // names and what the build is given, so the user approves, builds and tags the same file.
@@ -180,7 +173,7 @@ export async function prepareImage(root: string, io: ImageIo): Promise<{ tag: st
 export async function sandboxCommand(args: string[], root: string, io: ImageIo): Promise<number> {
   const claude = args.length === 2 && args[1] === "claude-code";
   if (args[0] !== "build" || !(args.length === 1 || claude)) {
-    io.err(USAGE);
+    io.err(IMAGE_USAGE);
     return 1;
   }
   const held = heldLine(root);
@@ -213,7 +206,7 @@ async function claudeCommand(info: ImageInfo, io: ImageIo, run: DockerRun): Prom
   const claude = await claudeImageFor(info, run);
   if (io.signal.aborted) return STOP;
   if (claude === "project") {
-    io.err(CLAUDE_PROJECT);
+    io.err(IMAGE_PROJECT);
     return 1;
   }
   if (!info.built) {
@@ -221,7 +214,7 @@ async function claudeCommand(info: ImageInfo, io: ImageIo, run: DockerRun): Prom
     return 1;
   }
   if (claude.built) {
-    io.out(`The Claude Code image is up to date (${claude.tag}).`);
+    io.out(imageUpToDate(claude.tag));
     return 0;
   }
   const architecture = await claudeArchitecture(info.tag, run);
@@ -232,14 +225,14 @@ async function claudeCommand(info: ImageInfo, io: ImageIo, run: DockerRun): Prom
     return 1;
   }
   if (!Object.hasOwn(CLAUDE_CODE.platforms, architecture)) {
-    io.err(visible(`The Claude Code image cannot be built on this kind of computer (${architecture}).`));
+    io.err(visible(noBuildHere(architecture)));
     return 1;
   }
   if (!io.ask) {
     io.err(NO_TERMINAL);
     return 1;
   }
-  const done = await askAndBuild(claude, claudeQuestion(CLAUDE_CODE.version), CLAUDE_UNBUILT, io.ask, io, run);
+  const done = await askAndBuild(claude, claudeQuestion(CLAUDE_CODE.version), IMAGE_NOT_BUILT, io.ask, io, run);
   return "exit" in done ? done.exit : 0;
 }
 
