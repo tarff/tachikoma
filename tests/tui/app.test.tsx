@@ -20836,6 +20836,21 @@ describe("budget in the window", () => {
     await untilOnScreen(second.app, "The cost limit ran out: $2.03 of $2.00. Raise it with /budget to go on.");
   });
 
+  // Release 12c plan, step 8's review (answers.md item 28 (d)): money set aside is also sent as "cost" with the dollars
+  // not run out, and the window says W106 with its window-only ending, not the unknown charge's line.
+  it("budget: says the set-aside line when the rest of the cost limit is set aside for a Claude Code task", async () => {
+    const budget = new Budget({ limits: { cost: 10 * UNITS_PER_DOLLAR, time: 3_600_000 } });
+    const { app } = await mount([], { budget });
+    budget.settle({ usd: 4 });
+    budget.startClaude("t1", "key");
+    await type(app, "hello");
+    await untilOnScreen(
+      app,
+      "The rest of the cost limit is set aside for t1 until it ends: $4.00 spent and $6.00 set aside, of $10.00. Stop " +
+        "it with /tasks stop, or raise the limit with /budget, to go on.",
+    );
+  });
+
   // A18: the check counts each running or waiting subagent's own model, not only the worker a new one would get.
   it("budget: removing the time limit while a running subagent's model has no price and the cost limit stands is refused " +
     "with W22 naming that model", async () => {

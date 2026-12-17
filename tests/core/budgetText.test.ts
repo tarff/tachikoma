@@ -490,6 +490,13 @@ describe("budgetText: money set aside, in the lines (W105 to W109, W111)", () =>
     expect(T.budgetLines(aside([]), "working")[2]).toBe("Cost: $4.00 confirmed of $10.00, $6.00 left");
   });
 
+  // Step 8 review (answers.md item 28 (f)): money still held after the dollar limit was removed.
+  it("adds the set-aside after no limit (W107) when there is no dollar limit", () => {
+    expect(T.budgetLines({ ...aside([["t1", usd(600)]]), cost: { used: usd(400), max: undefined } }, "working")[2]).toBe(
+      "Cost: $4.00 confirmed, no limit, $6.00 set aside for t1",
+    );
+  });
+
   it("writes the status line's cost part with the set-aside (W109)", () => {
     expect(T.costPart("anthropic:claude-opus-5-5", aside([["t3", usd(600)]]))).toBe("$4.00 + $6.00 set aside of $10.00");
     expect(T.costPart("anthropic:claude-opus-5-5", aside([]))).toBe("$4.00 of $10.00");

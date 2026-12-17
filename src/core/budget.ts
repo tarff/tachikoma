@@ -160,7 +160,8 @@ export class Budget {
   #requests = 0;
   #units = 0;
   #unknown = 0;
-  #keys = new Map<string, number | undefined>(); // running key tasks by id: the sum set aside, none with no cap
+  // Running key tasks, one hold per start (an id may repeat): its id and the sum set aside, none with no cap.
+  #keys = new Set<{ id: string; cap: number | undefined }>();
   #counted: { id: string; units: number }[] = []; // whole sums counted for key tasks whose cost was not reported
   #stop = new AbortController();
   #stopped = false; // a hard stop has been carried out and is still in force
@@ -283,17 +284,22 @@ export class Budget {
   }
 
   // A Claude Code task's start, right before its run, with no wait inside: refused for W98e when a limit is set and no
-  // time limit is, either form; then, a key task under a dollar limit is given all that is left, set aside, or refused
-  // with W98j's figures when nothing is; with no dollar limit it runs with no cap. From here a key task counts as running
-  // for /budget's rules until its end is called. A plan task sets nothing aside, and its end does nothing.
+  // time limit is, either form; then, when a time, request or cost limit has run out, the existing refusal is thrown, as
+  // a key task's admission throws it (the step 8 review, answers.md item 28 (a)); then, a key task under a dollar limit
+  // is given all that is left, set aside, or refused with W98j's figures when nothing is; with no dollar limit it runs
+  // with no cap. From here a key task counts as running for /budget's rules until its end is called. A plan task sets
+  // nothing aside, and its end does nothing. Each start's end lets go only of that start's own hold, though an id
+  // repeats (item 28 (b)).
   startClaude(id: string, form: ClaudeForm): ClaudeStart {
     const l = this.#limits;
     if (l.time === undefined && (l.requests !== undefined || l.cost !== undefined)) return { refused: "time" };
+    this.admitKey();
     if (form === "plan") return { cap: undefined, end: () => {} };
     const short = this.keyMoney();
     if (short) return { refused: "money", ...short };
     const cap = l.cost === undefined ? undefined : l.cost - this.#units - sum(this.#asides());
-    this.#keys.set(id, cap);
+    const hold = { id, cap };
+    this.#keys.add(hold);
     this.#reported.delete("aside"); // a new set-aside can block anew
     this.#changed();
     let open = true;
@@ -302,7 +308,7 @@ export class Budget {
       end: (how) => {
         if (!open) return;
         open = false;
-        this.#endKey(id, cap, how);
+        this.#endKey(hold, how);
       },
     };
   }
@@ -312,12 +318,12 @@ export class Budget {
   // limit below spending plus every sum set aside; a dollar limit while a task with no cap runs; removing the time limit
   // while another limit stays; a request limit while no time limit is set. A plan task never breaks them.
   keyTaskBreaks(kind: LimitKind, value: number | undefined): KeyBreak | undefined {
-    const first = [...this.#keys.keys()][0];
+    const first = [...this.#keys][0]?.id;
     if (first === undefined) return undefined;
     const l = this.#limits;
     if (kind === "cost" && value !== undefined) {
-      const uncapped = [...this.#keys].find(([, units]) => units === undefined);
-      if (uncapped) return { rule: "uncapped", id: uncapped[0] };
+      const uncapped = [...this.#keys].find((k) => k.cap === undefined);
+      if (uncapped) return { rule: "uncapped", id: uncapped.id };
       const aside = this.#asides();
       const least = this.#units + sum(aside);
       if (aside[0] && value < least) {
@@ -417,7 +423,7 @@ export class Budget {
       aside: this.#asides(),
       counted: [...this.#counted],
       keyRunning: this.#keys.size > 0,
-      uncappedRunning: [...this.#keys.values()].includes(undefined),
+      uncappedRunning: [...this.#keys].some((k) => k.cap === undefined),
     };
   }
 
@@ -562,14 +568,15 @@ export class Budget {
 
   // The sums set aside for running key tasks, by id, in the order they started.
   #asides(): { id: string; units: number }[] {
-    return [...this.#keys].flatMap(([id, units]) => (units === undefined ? [] : [{ id, units }]));
+    return [...this.#keys].flatMap(({ id, cap }) => (cap === undefined ? [] : [{ id, units: cap }]));
   }
 
   // A key task's end (release 12c plan, step 8): a reported cost is counted; never started counts nothing; a lost cost,
   // or one that is not a finite number of zero or more, counts the whole sum set aside, remembered as not reported, or
   // with no cap one unknown charge, as settle("unknown") counts it. What is set aside is let go either way.
-  #endKey(id: string, cap: number | undefined, how: ClaudeEnd): void {
-    this.#keys.delete(id);
+  #endKey(hold: { id: string; cap: number | undefined }, how: ClaudeEnd): void {
+    const { id, cap } = hold;
+    this.#keys.delete(hold);
     const units = typeof how === "object" ? dollarUnits(how.usd) : undefined;
     if (units !== undefined) this.#units += units;
     else if (how === "never started") {

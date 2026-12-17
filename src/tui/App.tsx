@@ -576,12 +576,15 @@ export function App(props: AppProps) {
     };
     ui.bus.on("offer", onOffer);
     // A limit that stopped or refused work (release 12a plan, step 20): its line (W1 to W4), red, from the controller's
-    // figures. The event names the unknown path "cost" (cli.tsx), so a "cost" whose dollars have not run out is it.
+    // figures. The event names the unknown path "cost" (cli.tsx), so a "cost" whose dollars have not run out is it, or
+    // money set aside for a Claude Code task when that is what blocks (W106; release 12c plan, step 8's review,
+    // answers.md item 28 (d)). The event is sent while the controller still names it.
     const onLimit = ({ limit }: Events["limit"][0]) => {
       const b = ui.budget;
       if (!b) return;
       const s = b.controller.snapshot();
-      const reason = limit === "cost" && !(s.cost.max !== undefined && s.cost.used >= s.cost.max) ? "unknown" : limit;
+      const notSpent = limit === "cost" && !(s.cost.max !== undefined && s.cost.used >= s.cost.max);
+      const reason = notSpent ? (s.blocked === "aside" ? "aside" : "unknown") : limit;
       latest.current.endRun();
       latest.current.say({ text: limitLine(reason, s, b.controller.counts), color: "error", block: true });
     };

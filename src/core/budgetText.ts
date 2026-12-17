@@ -80,8 +80,9 @@ export function limitLine(reason: Reason, s: BudgetSnapshot, counts: TimeCounts,
   return `A request's charge was not reported, so the cost limit cannot be counted on alone: ${of} confirmed, ${plural(s.unknown, "request")} unknown. ${then}`;
 }
 
-// W10 to W13 (and W9, -p's totals): /budget's three lines, always. Money set aside goes after "left" (W107), sums
-// counted for tasks whose cost was not reported at the end (W108) (release 12c plan, step 8).
+// W10 to W13 (and W9, -p's totals): /budget's three lines, always. Money set aside goes after "left", or after "no
+// limit" (W107; the step 8 review, answers.md item 28 (f)), sums counted for tasks whose cost was not reported at the
+// end (W108) (release 12c plan, step 8).
 export function budgetLines(s: BudgetSnapshot, counts: TimeCounts): string[] {
   const t = timeUsed(s.time.used, s.time.max);
   const time = s.time.max === undefined ? `Time: ${t.text}, no limit` : `Time: ${t.text} of ${timeText(s.time.max)}, ${t.left} left`;
@@ -90,7 +91,7 @@ export function budgetLines(s: BudgetSnapshot, counts: TimeCounts): string[] {
   const c = s.cost;
   const aside = total(s.aside) > 0 ? asideFor(total(s.aside), idsOf(s.aside)) : "";
   const cost = c.max === undefined
-    ? `Cost: ${dollars(c.used)} confirmed, no limit`
+    ? `Cost: ${dollars(c.used)} confirmed, no limit${aside}`
     : `Cost: ${dollars(c.used)} confirmed of ${dollars(c.max)}, ${dollarsLeft(c.used, c.max)} left${aside}`;
   const unknown = s.unknown > 0 ? `, and ${plural(s.unknown, "request")} whose charge was not reported` : "";
   const counted = total(s.counted) > 0 ? countedFor(total(s.counted), idsOf(s.counted)) : "";

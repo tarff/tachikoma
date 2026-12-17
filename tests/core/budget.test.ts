@@ -1036,11 +1036,13 @@ describe("Budget: Claude Code tasks", () => {
     expect(b.snapshot().aside).toEqual([{ id: "t1", units: 6 * USD }]);
   });
 
-  // Carry-forward from step 3: a cap of 0 never reaches a run, as the start refuses when nothing is left.
+  // Carry-forward from step 3: a cap of 0 never reaches a run, as the start refuses when nothing is left: with the
+  // limit spent, by the cost limit's own refusal (the step 8 review, answers.md item 28 (a)).
   it("never gives a cap of 0: with nothing left the start is refused, and with one unit left it gives that unit", () => {
     const { b } = spent4();
     b.settle({ usd: 6 });
-    expect(b.startClaude("t1", "key")).toEqual({ refused: "money", spent: 10 * USD, aside: 0, tasks: [] });
+    expect(refusal(() => b.startClaude("t1", "key"))).toMatchObject({ reason: "cost", refused: "subagent" });
+    expect(b.snapshot().aside).toEqual([]);
     const one = spent4().b;
     one.settle({ units: 6 * USD - 1 });
     expect(started(one, "t1", "key").cap).toBe(1);
@@ -1060,9 +1062,11 @@ describe("Budget: Claude Code tasks", () => {
     t.advance(60_000);
     expect(refusal(() => timed.admitKey())).toMatchObject({ reason: "time", refused: "subagent" });
 
-    const counted = spent4({ requests: 1 }).b;
+    // The request limit reached after the start, as a start is refused once it is (answers.md item 28 (a)).
+    const counted = spent4().b;
     counted.takeRequest();
     started(counted, "t1", "key");
+    counted.set("requests", 1);
     expect(refusal(() => counted.admitKey())).toMatchObject({ reason: "requests", refused: "subagent" });
   });
 
@@ -1217,5 +1221,42 @@ describe("Budget: Claude Code tasks", () => {
       started(plan, "p1", "plan");
       expect(plan.keyTaskBreaks("requests", 10)).toBeUndefined();
     });
+
+    // Step 8 review (answers.md item 28 (c)): the rule holds for a key task with a cap too.
+    it("refuses a request limit while a capped key task runs with no time limit", () => {
+      const { b } = spent4();
+      expect(started(b, "t1", "key").cap).toBe(6 * USD);
+      b.set("cost", undefined);
+      b.set("time", undefined);
+      expect(b.keyTaskBreaks("requests", 10)).toEqual({ rule: "requests", id: "t1" });
+    });
+  });
+
+  // Step 8 review (answers.md item 28 (a)): a stop already in force refuses either form's start with the existing
+  // refusal, as the admission gives it, and nothing is held.
+  it("refuses either form's start with the existing refusal when time, requests or the cost limit has run out", () => {
+    for (const form of ["plan", "key"] as const) {
+      const t = fakeTime();
+      const timed = spent4({ t, time: 60_000 }).b;
+      t.advance(60_000);
+      const counted = spent4({ requests: 1 }).b;
+      counted.takeRequest();
+      const spent = spent4().b;
+      spent.settle({ usd: 6 });
+      for (const [b, reason] of [[timed, "time"], [counted, "requests"], [spent, "cost"]] as const) {
+        expect([form, refusal(() => b.startClaude("t1", form))]).toMatchObject([form, { reason, refused: "subagent" }]);
+        expect(b.snapshot()).toMatchObject({ aside: [], keyRunning: false });
+      }
+    }
+  });
+
+  // Step 8 review (answers.md item 28 (b)): each start's handle lets go only of what that start holds.
+  it("lets go only of its own hold when a task id repeats", () => {
+    const { b } = spent4();
+    const first = started(b, "t1", "key");
+    b.set("cost", 20 * USD);
+    expect(started(b, "t1", "key").cap).toBe(10 * USD);
+    first.end({ usd: 0 });
+    expect(b.snapshot()).toMatchObject({ aside: [{ id: "t1", units: 10 * USD }], keyRunning: true });
   });
 });
