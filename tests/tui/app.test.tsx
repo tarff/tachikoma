@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameS
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { type Instance, render as renderInk } from "ink";
 import { render } from "ink-testing-library";
@@ -101,6 +102,7 @@ import { FIRST_SCREEN, MOUSE_OFF, MOUSE_ON, PASTE_OFF, PASTE_ON, SECOND_SCREEN, 
 import { startBox } from "../../src/tui/startup.js";
 import { type Look, look, palette, type Theme, ThemeContext } from "../../src/tui/theme.js";
 import { textWidth, wrap } from "../../src/tui/view.js";
+import type { Program } from "../../src/workers/claudeProgram.js";
 import { Bus, FakeProvider, Held, callTool, fakeWorkspace, fileTempDir, reply, standInEditor, standInRun, tempContext, tempDir, texts, usage } from "../helpers.js";
 import { type FakeOptions, fakeServer, httpFake, readLog, signInFake, standinBox } from "../mcp/fake.js";
 
@@ -310,6 +312,9 @@ async function mount(
     // its copies in session s1's folder of a data folder of the mount's own, which TACHI_DATA_DIR names, merged into the
     // project through the mount's gate; none when not given.
     writes?: boolean;
+    // The program a Claude Code task starts and the environment its own is made from (release 12c plan, step 10);
+    // Tachikoma's own finder and the test's environment when not given.
+    claude?: { program: Program; env: NodeJS.ProcessEnv };
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -370,6 +375,7 @@ async function mount(
     ...(hooks ? { hooks } : {}),
     ...(opts.budget ? { budget: opts.budget } : {}),
     ...(kit ? { kit } : {}),
+    ...(opts.claude ? { claudeProgram: () => opts.claude!.program, env: opts.claude.env } : {}),
   });
   // The launch's controller as cli.tsx wires it (release 12a plan, step 20): its hits become the `limit` event, in the
   // plan's section 3.10 form, and its stopper stops the tasks, the stop kept until it settles for the window's close.
@@ -20849,6 +20855,130 @@ describe("budget in the window", () => {
       "The rest of the cost limit is set aside for t1 until it ends: $4.00 spent and $6.00 set aside, of $10.00. Stop " +
         "it with /tasks stop, or raise the limit with /budget, to go on.",
     );
+  });
+
+  // Release 12c plan, step 10: /budget refuses a change that would break a running key task's rules, with W110, red,
+  // changing nothing; QE's answer 1 (answers.md item 8). Each task is a Claude Code task on the stand-in `claude`
+  // (tests/standin/claude.mjs), through a small script that answers the sign-in check as the real program would for the
+  // environment it was given (api_key when it holds ANTHROPIC_API_KEY, the plan otherwise), as
+  // tests/core/claudeTasks.test.ts's does. Its run writes its own text, then waits for a file no test makes, until the
+  // tasks are closed at the test's end. The leads are named `ollama:`, so the dollar-limit check before it refuses
+  // nothing.
+  function claudeCode() {
+    const top = tempDir("tachi-app-claude-");
+    const script = path.join(top, "claude.mjs");
+    const standin = pathToFileURL(path.resolve("tests/standin/claude.mjs")).href;
+    writeFileSync(
+      script,
+      'if (process.argv[2] === "auth") process.env.TACHI_TEST_STANDIN_CLAUDE = process.env.ANTHROPIC_API_KEY ? "auth-api-key" : "auth-plan";\n' +
+        `await import(${JSON.stringify(standin)});\n`,
+    );
+    const theirs = /^(anthropic_api_key|tachi_test_standin_claude.*)$/i;
+    const env: NodeJS.ProcessEnv = {
+      ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !theirs.test(k))),
+      ANTHROPIC_API_KEY: "made-up-key-for-the-claude-stand-in", // FAKE_KEY in tests/standin/claude.mjs
+      TACHI_TEST_STANDIN_CLAUDE: "wait-file",
+      TACHI_TEST_STANDIN_CLAUDE_FILE: path.join(top, "never"),
+    };
+    return { program: { file: process.execPath, args: [script] }, env };
+  }
+  // Starts a Claude Code task in the background and waits until its run has written its text; for a key task, the
+  // budget then counts it as running.
+  async function claudeTask(tasks: Tasks, worker: { form: "plan" | "key"; model?: string }) {
+    onTestFinished(async () => {
+      tasks.close();
+      await tasks.finishing();
+    });
+    const t = tasks.start("Read a.txt", { description: "look", background: true, worker });
+    await vi.waitFor(() => expect(t.messages.length).toBeGreaterThan(0), { timeout: 10_000, interval: 20 });
+    return t;
+  }
+  const priced = () => ({ lead: new Held("ollama:a"), worker: new Held("ollama:w"), claude: claudeCode() });
+
+  it("budget: a lower cost limit is refused with W110a while a key task holds money set aside, the limit unchanged", async () => {
+    const budget = new Budget({ limits: { time: 3_600_000, cost: 10 * UNITS_PER_DOLLAR } });
+    budget.settle({ usd: 4 });
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    await claudeTask(tasks, { form: "key", model: "opus" });
+    await type(app, "/budget cost 7");
+    await untilOnScreen(
+      app,
+      "The cost limit was not changed: t1 (Claude Code on the API key (opus)) is running with $6.00 set aside, so the " +
+        "limit must be at least $10.00 ($4.00 spent plus $6.00 set aside). Stop it with /tasks stop t1 to go lower.",
+    );
+    expect(budget.snapshot().cost.max).toBe(10 * UNITS_PER_DOLLAR);
+    expect(flat(app)).not.toContain("Cost limit set to");
+  });
+
+  it("budget: a cost limit is refused with W110b while a key task started with no cost cap runs, none set", async () => {
+    const budget = new Budget();
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    await claudeTask(tasks, { form: "key" });
+    await type(app, "/budget cost 5");
+    await untilOnScreen(
+      app,
+      "The cost limit was not set: t1 (Claude Code on the API key) was started with no cost cap and is still running. " +
+        "Stop it with /tasks stop t1 first.",
+    );
+    expect(budget.snapshot().cost.max).toBeUndefined();
+    expect(flat(app)).not.toContain("Cost limit set to");
+  });
+
+  it("budget: removing the time limit is refused with W110c while a key task runs and the cost limit stays", async () => {
+    const budget = new Budget({ limits: { time: 3_600_000, cost: 10 * UNITS_PER_DOLLAR } });
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    await claudeTask(tasks, { form: "key" });
+    await type(app, "/budget time off");
+    await untilOnScreen(
+      app,
+      "The time limit was not removed: t1 (Claude Code on the API key) is running, and with another limit set, time is " +
+        "the only limit Tachikoma can enforce on it. Stop it with /tasks stop t1 first.",
+    );
+    expect(budget.snapshot().time.max).toBe(3_600_000);
+    expect(flat(app)).not.toContain("Time limit removed.");
+  });
+
+  it("budget: a request limit is refused with W110d, red, while a key task runs with no time limit, and goes through " +
+    "once /budget time set one first", async () => {
+    await inColour(1, async () => {
+      const budget = new Budget();
+      const { app, tasks } = await mount([], { budget, ...priced() });
+      await claudeTask(tasks, { form: "key" });
+      await type(app, "/budget requests 10");
+      await untilOnScreen(
+        app,
+        "The request limit was not set: t1 (Claude Code on the API key) is running with no time limit, and time is the " +
+          "only limit Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks stop t1.",
+      );
+      expect(app.lastFrame()).toContain("\u001b[31mThe request limit was not set:");
+      expect(budget.snapshot().requests.max).toBeUndefined();
+      await type(app, "/budget time 1h");
+      await untilOnScreen(app, "Time limit set to 1h (working time).");
+      await type(app, "/budget requests 10");
+      await untilOnScreen(app, "Request limit set to 10.");
+      expect([budget.snapshot().time.max, budget.snapshot().requests.max]).toEqual([3_600_000, 10]);
+    });
+  });
+
+  it("budget: removing the time limit goes through while only a plan task runs, the cost limit staying", async () => {
+    const budget = new Budget({ limits: { time: 3_600_000, cost: 10 * UNITS_PER_DOLLAR } });
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    await claudeTask(tasks, { form: "plan" });
+    await type(app, "/budget time off");
+    await untilOnScreen(app, "Time limit removed.");
+    expect([budget.snapshot().time.max, budget.snapshot().cost.max]).toEqual([undefined, 10 * UNITS_PER_DOLLAR]);
+  });
+
+  // The subagents' fallback has no price; a Claude Code task takes no part in it (step 9), so it alone names no model.
+  it("budget: a cost limit alone is not refused for no price while a Claude Code task runs and the subagents' fallback " +
+    "has none", async () => {
+    const budget = new Budget();
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    tasks.setFallback(new Held("fake:fb"));
+    await claudeTask(tasks, { form: "plan" });
+    await type(app, "/budget cost 5");
+    await untilOnScreen(app, "Cost limit set to $5.00.");
+    expect(budget.snapshot().cost.max).toBe(5 * UNITS_PER_DOLLAR);
   });
 
   // A18: the check counts each running or waiting subagent's own model, not only the worker a new one would get.

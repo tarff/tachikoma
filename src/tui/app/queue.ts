@@ -3,10 +3,10 @@ import path from "node:path";
 import type { Prompt } from "@modelcontextprotocol/client";
 import { withLock } from "../../auth/lock.js";
 import { leadGone, type Opened, tidyOpened } from "../../clilib.js";
-import { BudgetRefusal } from "../../core/budget.js";
+import { BudgetRefusal, type KeyBreak } from "../../core/budget.js";
 import {
-  BUDGET_NAMES, BUDGET_USAGE, budgetLines, costNotSet, limitRemoved, limitSet, notLead, notRemoved, parseCost,
-  parseRequests, parseTime,
+  BUDGET_NAMES, BUDGET_USAGE, budgetLines, costCapMissing, costNotChanged, costNotSet, limitRemoved, limitSet, notLead,
+  notRemoved, parseCost, parseRequests, parseTime, requestsNeedTime, timeStays,
 } from "../../core/budgetText.js";
 import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
@@ -40,6 +40,8 @@ import { draftAfterCommand, draftAfterOffer, type Drafted, NOTHING_TO_DRAFT } fr
 import { type Offer, offerQuestion } from "../../skills/offer.js";
 import { firstLine } from "../../tools/commands.js";
 import { failed, HELD, late, LESSON_TOO_LONG, lessonLabel, NOT_READY, OFF, refused } from "../../tools/memory.js";
+import { workerName } from "../../workers/claudeText.js";
+import { readWorker } from "../../workers/names.js";
 import type { Fns, WindowMemory } from "../App.js";
 import { typeOf, unquoted } from "../clipboard.js";
 import { asBlock, callLines, type Line } from "../describe.js";
@@ -73,6 +75,16 @@ const takingPart = (ui: UI) =>
 // first, so a refusal names it. One the change replaces is still counted, which refuses nothing: it passed this check
 // when it began to take part, and no limit can be removed past it since (budgetCommand).
 export const unpricedWith = (ui: UI, id: string) => ui.budget?.controller.unpriced([id, ...takingPart(ui)]);
+// W110 (release 12c plan, step 10): the line of a /budget change that would break a running key task's rules, naming
+// the task and its worker as W91 shows it. The budget holds key tasks only; the model, if any, is read from the task's
+// `model` (step 9).
+const keyTaskBroken = (ui: UI, b: KeyBreak) => {
+  const t = ui.tasks.get(b.id);
+  const worker = workerName("key", readWorker(t?.kind === "subagent" ? t.model : "")?.model);
+  if (b.rule === "lower") return costNotChanged(b.id, worker, b.aside, b.least, b.spent, b.allAside);
+  if (b.rule === "uncapped") return costCapMissing(b.id, worker);
+  return b.rule === "time" ? timeStays(b.id, worker) : requestsNeedTime(b.id, worker);
+};
 
 export const queue = (ui: UI, fns: Fns) => {
   // Called without await, so nothing may escape: an unhandled rejection ends the program. The queue
@@ -879,6 +891,8 @@ export const queue = (ui: UI, fns: Fns) => {
   // judge, and each running or waiting subagent's model and fallback), which refuses it with W21 or W22, red, nothing
   // changed. The change's line (W14 to W17) is said grey before the change is made, so a limit set at or below what is
   // used says its limit's line after it (App.tsx, onLimit; the plan's 3.4). A bad value says W19, anything else W18.
+  // After the dollar-limit check, a change that would break a running key task's rules is refused with W110, red,
+  // nothing changed (release 12c plan, step 10); a plan task never blocks one (QE's answer 1, answers.md item 8).
   const budgetCommand = (b: NonNullable<UI["budget"]>, words: string[]) => {
     const { controller } = b;
     if (!words.length) return fns.say(...budgetLines(controller.snapshot(), controller.counts).map(gray));
@@ -894,6 +908,8 @@ export const queue = (ui: UI, fns: Fns) => {
     }
     const model = controller.unpriced(takingPart(ui), { kind, value: limit });
     if (model !== undefined) return fns.say({ text: kind === "cost" ? costNotSet(model) : notRemoved(kind, model), color: "error" });
+    const broken = controller.keyTaskBreaks(kind, limit);
+    if (broken) return fns.say({ text: keyTaskBroken(ui, broken), color: "error" });
     fns.say(gray(limit === undefined ? limitRemoved(kind) : limitSet(kind, limit, controller.counts)));
     controller.set(kind, limit);
   };
