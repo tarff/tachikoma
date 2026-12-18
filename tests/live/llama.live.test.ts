@@ -27,14 +27,16 @@ import { tempDir, texts } from "../helpers.js";
 // before the start, look for other heavy work and refuse to start if any is found; record free RAM and GPU memory every
 // 2 s from before the start until after the stop, every sample kept in the file; stop the server at once when free RAM
 // goes below the stop line; at least 10 s between runs, kept here by watching on for 10 s after the stop before the
-// test ends. Every llama.cpp program that appears after the test's start is the test's (it refuses to start while one
-// runs), so each is recorded and, at a breach of the stop line and at the test's end, killed by its whole process tree
-// besides what the server object stopped: a command that only launches the server and exits leaves the server object
-// nothing to stop (step 25 review, answers.md item 71). That clean-up is registered before the start, so a test that
-// fails still runs it; a run cut off by Ctrl-C or killed outright may not, and the user then looks for llama-server by
-// hand. The last look for what is left kills and fails, never waits for good. No time limit (Q10, answers.md item
-// 70), as the real-Docker and real-MemPalace groups have none: the user's Ctrl-C and the stop line end a run that
-// hangs.
+// test ends. The test refuses to start while a llama.cpp program runs, and treats every one that appears after its
+// start as its own, one the user starts meanwhile included (answers.md item 73: so the stop line always holds): each is
+// recorded and, at a breach of the stop line and at the test's end, killed by its whole process tree besides what the
+// server object stopped, as a command that only launches the server and exits leaves the server object nothing to stop
+// (step 25 review, answers.md item 71). Such a command passes when the server answered, was stopped and nothing is
+// left; a command still running at the stop must have been stopped by the server object. That clean-up is registered
+// before the start, so a test that fails still runs it; a run cut off by Ctrl-C or killed outright may not, and the
+// user then looks for llama-server by hand. The last look for what is left kills and fails, never waits for good. No
+// time limit (Q10, answers.md item 70), as the real-Docker and real-MemPalace groups have none: the user's Ctrl-C and
+// the stop line end a run that hangs.
 
 const RUN = process.env.TACHI_LIVE_LLAMA === "1";
 
@@ -140,14 +142,15 @@ function killById(pid: number, list: Running[]): void {
   }
 }
 
-// The test's own llama.cpp programs: `record` notes each one running now; `stopAll` stops what the server object
-// started and kills every one running now by its tree, by name, never by an id seen earlier, which may since belong to
-// another program; `leftovers` kills what is still running, looks once more after one sample's pause, kills again, and
-// gives what it found the first time, so the caller fails on it instead of waiting.
+// The test's own llama.cpp programs, every one running while it runs: `record` notes each one in a process listing;
+// `stopAll` stops what the server object started at once, then kills every one in a listing (a new one unless given)
+// by its tree, by name, never by an id seen earlier, which may since belong to another program, and gives those it
+// found; `leftovers` kills what is still running, looks once more after one sample's pause, kills again, and gives
+// what it found the first time, so the caller fails on it instead of waiting.
 function processWatch(servers: LocalServers) {
   const seen = new Set<number>();
-  const kill = async () => {
-    const list = await processes();
+  const kill = async (listing: Promise<Running[]> = processes()) => {
+    const list = await listing;
     const found = list.filter(llamaProgram);
     for (const p of found) {
       seen.add(p.pid);
@@ -157,12 +160,12 @@ function processWatch(servers: LocalServers) {
   };
   return {
     seen,
-    record: async () => {
-      for (const p of (await processes()).filter(llamaProgram)) seen.add(p.pid);
+    record: async (listing: Promise<Running[]>) => {
+      for (const p of (await listing).filter(llamaProgram)) seen.add(p.pid);
     },
-    stopAll: async () => {
+    stopAll: (listing?: Promise<Running[]>) => {
       servers.stop();
-      await kill();
+      return kill(listing);
     },
     leftovers: async () => {
       const left = await kill();
@@ -239,14 +242,17 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
     let lowest = Infinity;
     let peak: number | null = null;
     // One sample: free RAM, checked against the stop line before anything else, then GPU memory, then its line in the
-    // file, then the llama.cpp programs running now, recorded.
+    // file, then the llama.cpp programs running now, recorded. One process listing per sample serves both the record
+    // and, at a breach, the kill.
     const sample = async () => {
       const free = os.freemem();
       lowest = Math.min(lowest, free);
+      const listing = processes();
+      listing.catch(() => {}); // a list that cannot be read fails the last look below instead
       if (free < stopLine && low === undefined) {
         low = free;
         stop.abort();
-        void watch.stopAll();
+        void watch.stopAll(listing).catch(() => {});
       }
       const gpu = await gpuNow();
       if (gpu !== null) peak = Math.max(peak ?? gpu, gpu);
@@ -254,7 +260,7 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
       const ram = `free RAM ${free} bytes (${(free / GB).toFixed(1)} GB)`;
       const used = `GPU memory used ${gpu ?? "unread"} MiB`;
       if (!closed) writeSync(out, `${new Date().toISOString()} +${at}s ${ram}, ${used}\n`);
-      await watch.record().catch(() => {}); // a list that cannot be read fails the last look below instead
+      await watch.record(listing).catch(() => {});
     };
     await sample(); // before the start
     timer = setInterval(() => void sample(), SAMPLE_MS);
@@ -265,7 +271,7 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
       .catch((err: unknown) => (err instanceof Error ? err : new Error(String(err))));
     const started = servers.started;
     const stoppedAt = Date.now();
-    await watch.stopAll();
+    const killed = await watch.stopAll();
     // Nothing left: whatever is still running is killed and named, and the test fails on it; nothing waits for good.
     const left = await watch.leftovers();
     const still = await answers(server.address);
@@ -285,10 +291,18 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
     expect(named, "still running after the stop, so killed now").toBe("");
     expect(still, `something still answers at ${server.address} after the stop`).toBe(false);
     if (reply instanceof Error) throw reply;
-    // A command that started the server and ended leaves no start on the record: a launcher, whose server Tachikoma
-    // does not stop (the plan's A20).
-    expect(started, "the start command was not running at the stop").toHaveLength(1);
-    expect(lines).toEqual([starting("llamacpp", server.address), ready("llamacpp"), stoppedServer("llamacpp")]);
+    const answered = [starting("llamacpp", server.address), ready("llamacpp")];
+    if (started.length) {
+      // A command still running at the stop: the server object stopped it, and said so.
+      expect(started).toHaveLength(1);
+      expect(lines).toEqual([...answered, stoppedServer("llamacpp")]);
+    } else {
+      // A command that started the server and ended, as a launcher does, leaves the server object nothing to stop (the
+      // plan's A20): the server was stopped by the test's kill.
+      expect(lines).toEqual(answered);
+      const stopped = killed.map((p) => `${p.name} (${p.pid})`);
+      expect(stopped, "no llama.cpp program was running at the stop for the test to stop").not.toEqual([]);
+    }
     expect(texts({ role: "assistant", parts: reply.parts }).join("").trim()).not.toBe("");
   });
 });

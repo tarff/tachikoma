@@ -314,11 +314,15 @@ $repo`), each switch set for its own run and cleared after:
 
    It refuses if another llama.cpp program, a Docker build or another vitest run is running, or if free memory is
    already below the line. Those three are all it looks for: before you start it, make sure no other Python or GPU job
-   is running yourself. It records free memory and GPU memory every 2 seconds into the file, stops the server, and
-   every llama.cpp program that appeared since its start, at once if free memory goes below the line, and watches on
-   for 10 seconds after the stop. Its last lines give the lowest free memory and the llama.cpp programs it saw. The
-   test passes, and `Get-Process llama-server -ErrorAction SilentlyContinue` prints nothing. Use a new file name for
-   each run.
+   is running yourself. Do not start any llama-server, or other llama.cpp program, while it runs: it treats every one
+   that appears as its own and kills it.
+
+   It records free memory and GPU memory every 2 seconds into the file. At once if free memory goes below the line, it
+   stops the server and every llama.cpp program that appeared since its start. It then watches on for 10 seconds after
+   the stop. Its last lines give the lowest free memory and the llama.cpp programs it saw. The test passes when the
+   server answered, was stopped and nothing is left running, whether your command keeps running while the server does
+   or only starts it and ends. Afterwards `Get-Process llama-server -ErrorAction SilentlyContinue` prints nothing. Use
+   a new file name for each run.
 
    **After any run that was cut off** (Ctrl-C, a closed window, a crash), the test may not have stopped the server:
    run `Get-Process llama-server -ErrorAction SilentlyContinue`, and if it lists one, stop it yourself with
