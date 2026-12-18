@@ -93,27 +93,37 @@ const RETRY = { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS };
 // the second Tachikoma process (SESSION).
 const OURS = () => [path.resolve("tests/standin"), "SharedArrayBuffer", LAUNCHER, "made-up: after the launcher", SESSION];
 
+// Every id found running but not marked as started here, with its command line, never killed: the file's end fails on
+// them, so one of this file's own processes that shows no mark is never left running unseen (answers.md item 74).
+const unmarked = new Map<number, string>();
+
 // Kills every recorded process and every one in the pid files by its id, if its command line shows it is one started
-// here (answers.md item 73), and waits until each is gone; any other is let go, never ended. The files are read again
-// after each round (tests/providers/standinServers.test.ts). `ended` gives the ids it killed.
+// here (answers.md item 73), and waits until each is gone; any other is let go, never ended, and kept in `unmarked`.
+// The files are read again after each round (tests/providers/standinServers.test.ts). `ended` gives the ids it killed
+// and the others it found running.
 async function ended() {
   const killed: number[] = [];
+  const others: { pid: number; line: string }[] = [];
   collect();
   while (recorded.size) {
     const ids = [...recorded];
-    const ours = marked(ids.filter(alive), OURS());
-    for (const pid of ours) process.kill(pid);
-    killed.push(...ours);
-    await vi.waitFor(() => expect(ours.filter(alive)).toEqual([]), RETRY);
+    const found = marked(ids.filter(alive), OURS());
+    for (const pid of found.ours) process.kill(pid);
+    killed.push(...found.ours);
+    others.push(...found.others);
+    for (const p of found.others) unmarked.set(p.pid, p.line);
+    await vi.waitFor(() => expect(found.ours.filter(alive)).toEqual([]), RETRY);
     for (const pid of ids) recorded.delete(pid);
     collect();
   }
-  return killed;
+  return { killed, unmarked: others };
 }
 const endAll = async () => void (await ended());
 
 afterAll(async () => {
-  expect(await ended()).toEqual([]);
+  expect((await ended()).killed).toEqual([]);
+  const named = [...unmarked].map(([pid, line]) => `${pid}: ${line}`);
+  expect(named, "running when recorded but not marked as started here, so not killed").toEqual([]);
 });
 
 async function freePort(): Promise<number> {
@@ -834,7 +844,20 @@ describe("the clean-up", () => {
     const pids = path.join(mkdtempSync(path.join(FILES, "start-")), "pids");
     writeFileSync(pids, `${other.pid}\n`);
     pidFiles.set(pids, 0);
-    await endAll();
+    // It is named as running but not marked, for the file's end to fail on; this test lets it go.
+    expect((await ended()).unmarked.map((p) => p.pid)).toEqual([other.pid]);
+    unmarked.delete(other.pid!);
     expect(alive(other.pid!)).toBe(true);
+  });
+
+  it("kills a stand-in and its child on a pid file line, each marked as started here", async () => {
+    const p = await place(LLAMA, "child");
+    spawn(process.execPath, [LLAMA.file, String(p.port)], { env: p.env, stdio: "ignore", windowsHide: true });
+    await written(p.files.out, STARTED);
+    const ids = idsIn(p.files.pids);
+    expect(ids).toHaveLength(2);
+    const { killed } = await ended();
+    expect(killed.sort((x, y) => x - y)).toEqual(ids.sort((x, y) => x - y));
+    expect(ids.filter(alive)).toEqual([]);
   });
 });

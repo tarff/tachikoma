@@ -242,12 +242,13 @@ export function fileTempDir(prefix: string): string {
   return dir;
 }
 
-// Of `pids`, those running now whose command line holds one of `marks`. The stand-in tests' clean-ups end only these,
-// as an id recorded earlier may since belong to another program, which is never ended (answers.md item 73). One listing
-// for all of them: on Windows, Windows PowerShell's process list, by its full path, with the environment commands get;
-// elsewhere ps, which ends with code 1 when none of them runs.
-export function marked(pids: number[], marks: string[]): number[] {
-  if (!pids.length) return [];
+// Of `pids`, those running now whose command line holds one of `marks` (`ours`), and the others running now, with their
+// command lines (`others`). The stand-in tests' clean-ups end only `ours`, as an id recorded earlier may since belong
+// to another program, which is never ended (answers.md item 73), and fail at the file's end on `others` (answers.md
+// item 74). One listing for all of them: on Windows, Windows PowerShell's process list, by its full path, with the
+// environment commands get; elsewhere ps, which ends with code 1 when none of them runs.
+export function marked(pids: number[], marks: string[]): { ours: number[]; others: { pid: number; line: string }[] } {
+  if (!pids.length) return { ours: [], others: [] };
   let lines: { pid: number; line: string }[];
   if (process.platform === "win32") {
     const filter = pids.map((pid) => `ProcessId=${pid}`).join(" OR ");
@@ -268,7 +269,9 @@ export function marked(pids: number[], marks: string[]): number[] {
       return m ? [{ pid: Number(m[1]), line: m[2]! }] : [];
     });
   }
-  return lines.filter((p) => pids.includes(p.pid) && marks.some((mark) => p.line.includes(mark))).map((p) => p.pid);
+  const running = lines.filter((p) => pids.includes(p.pid));
+  const isOurs = (p: { line: string }) => marks.some((mark) => p.line.includes(mark));
+  return { ours: running.filter(isOurs).map((p) => p.pid), others: running.filter((p) => !isOurs(p)) };
 }
 
 // What a tachi child started by a test (tests/cli.test.ts's launch(), tests/skills/packed.test.ts's run) is not given of

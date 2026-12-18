@@ -664,16 +664,19 @@ describe("the llamacpp provider, and ollama through its setting", () => {
   };
   // Kills every process in the pid files by its id, if its command line shows a stand-in (answers.md item 73; any other
   // is let go, never ended), and waits until each is gone, with the tests' retry (tests/helpers.ts), reading the files
-  // again after each round. `ended` gives the ids it killed.
+  // again after each round. `ended` gives the ids it killed. An id found running but not marked is never killed; the
+  // file's end fails on it, with its command line (answers.md item 74).
+  const unmarked = new Map<number, string>();
   async function ended() {
     const killed: number[] = [];
     collect();
     while (recorded.size) {
       const ids = [...recorded];
-      const ours = marked(ids.filter(alive), [path.resolve("tests/standin")]);
-      for (const pid of ours) process.kill(pid);
-      killed.push(...ours);
-      await vi.waitFor(() => expect(ours.filter(alive)).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+      const found = marked(ids.filter(alive), [path.resolve("tests/standin")]);
+      for (const pid of found.ours) process.kill(pid);
+      killed.push(...found.ours);
+      for (const p of found.others) unmarked.set(p.pid, p.line);
+      await vi.waitFor(() => expect(found.ours.filter(alive)).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
       for (const pid of ids) recorded.delete(pid);
       collect();
     }
@@ -682,6 +685,8 @@ describe("the llamacpp provider, and ollama through its setting", () => {
   const endAll = async () => void (await ended());
   afterAll(async () => {
     expect(await ended()).toEqual([]);
+    const named = [...unmarked].map(([pid, line]) => `${pid}: ${line}`);
+    expect(named, "running when recorded but not marked as started here, so not killed").toEqual([]);
   });
   afterEach(() => {
     vi.restoreAllMocks();

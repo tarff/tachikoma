@@ -82,16 +82,19 @@ const OURS = [path.resolve("tests/standin"), "SharedArrayBuffer"];
 // here (answers.md item 73; any other is let go, never ended), and waits until each is gone, checking again after each
 // pause of the retry (the one clock wait here: it waits on the system to end a killed process). The files are read
 // again after each round, as a launcher killed while starting may have written its child's id meanwhile. `ended` gives
-// the ids it killed.
+// the ids it killed. An id found running but not marked is never killed; the file's end fails on it, with its command
+// line (answers.md item 74).
+const unmarked = new Map<number, string>();
 async function ended() {
   const killed: number[] = [];
   collect();
   while (recorded.size) {
     const ids = [...recorded];
-    const ours = marked(ids.filter(alive), OURS);
-    for (const pid of ours) process.kill(pid);
-    killed.push(...ours);
-    await vi.waitFor(() => expect(ours.filter(alive)).toEqual([]), RETRY);
+    const found = marked(ids.filter(alive), OURS);
+    for (const pid of found.ours) process.kill(pid);
+    killed.push(...found.ours);
+    for (const p of found.others) unmarked.set(p.pid, p.line);
+    await vi.waitFor(() => expect(found.ours.filter(alive)).toEqual([]), RETRY);
     for (const pid of ids) recorded.delete(pid);
     collect();
   }
@@ -101,6 +104,8 @@ const endAll = async () => void (await ended());
 
 afterAll(async () => {
   expect(await ended()).toEqual([]);
+  const named = [...unmarked].map(([pid, line]) => `${pid}: ${line}`);
+  expect(named, "running when recorded but not marked as started here, so not killed").toEqual([]);
 });
 
 // A port free now: the system picks one for a listener that is then closed.
