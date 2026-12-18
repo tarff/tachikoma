@@ -45,6 +45,39 @@ describe("listModels", () => {
     expect(seen).toEqual(["http://localhost:11434/v1/models"]);
   });
 
+  // Release 12c plan, step 23: the list is given the two settings' addresses. llamacpp is asked only at its setting's
+  // address plus /v1, and left out when nothing answers there, as Ollama is; Ollama at its own setting's when set. The
+  // list has only the addresses, never the server object, so it cannot start a server.
+  it("asks nothing for llamacpp without a llamaServer address", async () => {
+    emptyData();
+    const seen = providers({ "http://localhost:11434/v1/models": () => json({ data: [{ id: "qwen3:8b" }] }) });
+    expect(await listModels(undefined, {}, () => {}, {})).toEqual([{ provider: "ollama", models: ["qwen3:8b"] }]);
+    expect(seen).toEqual(["http://localhost:11434/v1/models"]);
+  });
+
+  it("asks llamacpp at its setting's address plus /v1, and Ollama at its own when set", async () => {
+    emptyData();
+    const seen = providers({
+      "http://127.0.0.1:8001/v1/models": () => json({ data: [{ id: "made-up-model.gguf", meta: { n_ctx: 32768 } }] }),
+      "http://127.0.0.1:8002/v1/models": () => json({ data: [{ id: "qwen3:8b" }] }),
+    });
+    const addresses = { llamaServer: "http://127.0.0.1:8001", ollamaServer: "http://127.0.0.1:8002" };
+    expect(await listModels(undefined, {}, () => {}, addresses)).toEqual([
+      { provider: "ollama", models: ["qwen3:8b"] },
+      { provider: "llamacpp", models: ["made-up-model.gguf"] },
+    ]);
+    expect(seen.sort()).toEqual(["http://127.0.0.1:8001/v1/models", "http://127.0.0.1:8002/v1/models"]);
+  });
+
+  it("leaves llamacpp out when nothing answers at its setting's address, and shows another failure", async () => {
+    emptyData();
+    const seen = providers({ "http://localhost:11434/v1/models": () => json({ data: [] }) });
+    expect(await listModels(undefined, {}, () => {}, { llamaServer: "http://127.0.0.1:8001" })).toEqual([{ provider: "ollama", models: [] }]);
+    expect(seen.sort()).toEqual(["http://127.0.0.1:8001/v1/models", "http://localhost:11434/v1/models"]);
+    providers({ "http://127.0.0.1:8001/v1/models": () => json({}, 500) });
+    expect(await listModels(undefined, {}, () => {}, { llamaServer: "http://127.0.0.1:8001" })).toEqual([{ provider: "llamacpp", error: "HTTP 500" }]);
+  });
+
   it("shows a provider that fails, with the reason", async () => {
     emptyData();
     providers({ "https://api.openai.com/v1/models": () => json({ error: {} }, 401) });

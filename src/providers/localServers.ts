@@ -126,6 +126,12 @@ export class LocalServers {
     return s && { address: s.address ?? OLLAMA_ADDRESS, command: s.command };
   }
 
+  // A kind's address when its setting is there, Ollama's default when its setting gives none; undefined with no
+  // setting. The provider sends to it (release 12c plan, step 23).
+  address(kind: ServerKind): string | undefined {
+    return this.#server(kind)?.address;
+  }
+
   // "Is it ready now?", for the model list and the context size: one ask; it never starts anything, never waits for a
   // loading server and never says a line. With no setting there is nothing to check, and the caller goes on as today.
   async look(kind: ServerKind, signal: AbortSignal): Promise<boolean> {

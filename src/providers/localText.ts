@@ -18,6 +18,10 @@ export const noServerSetting = (file: string) =>
   `llamacpp: needs "llamaServer" in ${file}, such as {"llamaServer": {"address": "http://127.0.0.1:<port>", ` +
   '"command": "<your llama-server start command>"}}';
 
+// llamacpp alone with no model name to read (release 12c plan, step 23; approved by the user at answers.md item 65):
+// the reason is the model list's own words (src/providers/models.ts).
+export const noModelName = (reason: string) => `llamacpp: could not read the name of the model the server is serving (${reason})`;
+
 // W120, W121: grey, when a start begins and when it answers ready.
 export const starting = (kind: ServerKind, address: string) => `Starting the ${SERVERS[kind].name} server at ${address}...`;
 export const ready = (kind: ServerKind) => `The ${SERVERS[kind].name} server is ready.`;

@@ -265,6 +265,15 @@ describe("Meter: settling", () => {
     expect(b.snapshot()).toMatchObject({ requests: { used: 5 }, cost: { used: 0 }, unknown: 0 });
   });
 
+  // Release 12c plan, step 23: llamacpp as ollama, under the bare name too, whose kind is the whole name.
+  it.each(["llamacpp", "llamacpp:qwen3.gguf"])("settles every outcome of a %s call at no cost, never unknown", async (id) => {
+    const b = new Budget();
+    const { m, log } = recorded(b);
+    await outcomes(id, m);
+    expect(log.filter((l) => l.startsWith("settle"))).toEqual(Array(5).fill('settle {"units":0}'));
+    expect(b.snapshot()).toMatchObject({ requests: { used: 5 }, cost: { used: 0 }, unknown: 0 });
+  });
+
   it("settles no outcome of a chatgpt: call at all", async () => {
     const b = new Budget();
     const { m, log } = recorded(b);

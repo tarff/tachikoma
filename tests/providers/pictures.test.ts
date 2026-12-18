@@ -102,6 +102,11 @@ describe("prepare", () => {
     }
   });
 
+  // Release 12c plan, step 23: llama.cpp's limits are Ollama's (none, every format), under its own name.
+  it("gives llamacpp Ollama's limits and formats, named llama.cpp", () => {
+    expect(LIMITS.llamacpp).toEqual({ ...LIMITS.ollama, name: "llama.cpp" });
+  });
+
   it("sends a WebP as PNG to a provider whose formats leave out WebP", async () => {
     const webp: Picture = { mediaType: "image/webp", data: await solid(30, 20).webp().toBuffer() };
     const limits: Limits = { name: "Somewhere", formats: ["image/png", "image/jpeg"] };

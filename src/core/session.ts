@@ -1717,6 +1717,18 @@ export class Session {
       }
       // A typed skill's model for this turn, when it names one (step 16), its window, size check, requests and usage.
       const lead = this.#leading;
+      // A local server is got ready right before the size lookup, so one stopped since the last turn is started and its
+      // size known for the check (release 12c plan, step 23, QC answer 2); only here. Its failure is the request's: the
+      // turn ends as a failed request's does, with nothing sent.
+      if (lead.ready) {
+        try {
+          await lead.ready(signal);
+        } catch (err) {
+          if (signal?.aborted) return;
+          const failed = this.#failed(lead, err);
+          return this.opts.subagent ? undefined : this.#stopFailure(failureKind(failed.status), lineOf(failed), failed.message, signal);
+        }
+      }
       // Not waited for when the lead has no window to look up. A test-timing constraint: app.test.tsx's "hands the lead a
       // failure during its turn" has a subagent whose request fails at once reach the lead's next request, which an extra
       // wait before that subagent's request would make it miss.

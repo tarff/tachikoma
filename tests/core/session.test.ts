@@ -1712,6 +1712,61 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect(usages.map((u) => u.summary ?? false)).toEqual([false, true, false]);
   });
 
+  // Release 12c plan, step 23 (QC answer 2): a lead's optional get-ready step is called right before the size lookup
+  // for a request, so a local server stopped since the ratio was learned is started and its size known before the
+  // check.
+  describe("a lead whose server stopped", () => {
+    // A lead whose size is known only while its server runs; `ready`, when given, starts it.
+    const stopping = (turns: Script[], withReady: boolean) => {
+      const server = { running: true, starts: 0 };
+      const lead = Object.assign(new Lead("fake:a", turns), {
+        contextWindow: async () => (server.running ? 700 : null),
+        ...(withReady && {
+          ready: async () => {
+            if (server.running) return;
+            server.running = true;
+            server.starts++;
+          },
+        }),
+      });
+      return { lead, server };
+    };
+
+    it("starts it before the next turn's size check, learns the size and shortens before the request", async () => {
+      const { lead, server } = stopping([measured("noted"), summaryOf("The user sent many x."), reply("done")], true);
+      const { session, errors, summaries } = await setup(lead);
+      await session.send(big);
+      server.running = false;
+      await session.send("now this");
+      expect(server.starts).toBe(1);
+      expect(lead.seen).toHaveLength(3);
+      expect(isSummary(lead.seen[1]!)).toBe(true);
+      expect(lead.seen[2]!.messages).toEqual([typed(shortened("The user sent many x.", "now this"))]);
+      expect([summaries, errors]).toEqual([["The user sent many x."], []]);
+    });
+
+    it("sends a lead without the step the request as before, its size unknown", async () => {
+      const { lead } = stopping([measured("noted"), reply("done")], false);
+      const { session, errors, summaries } = await setup(lead);
+      await session.send(big);
+      lead.contextWindow = async () => null;
+      await session.send("now this");
+      expect(lead.seen).toHaveLength(2);
+      expect(isSummary(lead.seen[1]!)).toBe(false);
+      expect([summaries, errors]).toEqual([[], []]);
+    });
+
+    it("ends the turn with the step's failure as the request's, sending nothing", async () => {
+      const lead = Object.assign(new Lead("fake:a", [reply("not asked")], 700), {
+        ready: async () => Promise.reject(new Error("Nothing answers at http://127.0.0.1:1")),
+      });
+      const { session, errors } = await setup(lead);
+      await session.send("hi");
+      expect(lead.seen).toHaveLength(0);
+      expect(errors).toEqual([{ kind: "provider", attempted: "request to fake:a", message: "Nothing answers at http://127.0.0.1:1", lead: "fake:a" }]);
+    });
+  });
+
   it("shortens and sends once more after a reply cut off at the window, never storing that reply", async () => {
     const lead = new Lead("fake:a", [measured("noted"), cutAtWindow, summaryOf("Many x."), reply("whole")], 1_000_000);
     const { session, errors, summaries } = await setup(lead);

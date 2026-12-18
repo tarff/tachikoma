@@ -365,10 +365,13 @@ function localServer(name: "llamaServer" | "ollamaServer", entry: string, value:
   return server;
 }
 
-// An http:// or https:// address with no user name or password, kept as written with a trailing slash dropped.
+// An http:// or https:// address with no user name or password, kept as written with a trailing slash dropped. It is
+// the server's base, with nothing after the port but that slash (A14): Tachikoma adds /v1 itself (release 12c plan,
+// step 23; answers.md item 65), so a path, a query or a fragment, even an empty one, is refused.
 function serverAddress(part: string, value: unknown): string {
   const url = typeof value === "string" ? URL.parse(value) : null;
-  if (!url || (url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) {
+  const based = url?.pathname === "/" && !/[?#]/.test(value as string);
+  if (!url || (url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || !based) {
     throw new Error(`${part} must be an http:// or https:// address in quotes, with no user name or password, such as "http://127.0.0.1:<port>"`);
   }
   return (value as string).replace(/\/$/, "");

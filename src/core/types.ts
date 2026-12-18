@@ -170,6 +170,9 @@ export interface Provider {
   readonly id: string; // "<provider>:<model>", e.g. "anthropic:claude-opus-5-5"
   complete(req: CompletionRequest): Promise<Turn>;
   contextWindow?(signal?: AbortSignal): Promise<number | null>; // the signal stops the lookup (review fixes plan, fix 5)
+  // Gets a local server ready for a request: started when stopped, refused when it is another (release 12c plan, step
+  // 23, QC answer 2). The session calls it right before a request's size lookup; llamacpp's and a set ollama's only.
+  readonly ready?: (signal?: AbortSignal) => Promise<void>;
   setEffort?(effort: Effort | undefined): void; // Anthropic's only, as --effort is
   readonly effort?: Effort | undefined; // the effort in force, which hooks are sent (release 8b plan, Task 6); Anthropic's only
   // Whether `err`, as complete() threw it, says the request was too long for the model (release 8a plan, choice 20).
