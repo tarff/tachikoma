@@ -637,13 +637,19 @@ describe("tachi", { timeout: 15_000 }, () => {
       tachi("-p", "hi", homeWith(`{"lead": "${osc}"}`)),
       tachi("--lead", "ollama:none", "-p", "hi", homeWith(`{"fallback": "${osc}"}`)),
       tachi("--lead", "ollama:none", "-p", "", homeWith(`{"${osc}": 1}`)), // a warning, then -p's own problem
-      tachi("--lead", "ollama:none", "-p", "hi", homeWith("\u001b]52;c;ZWNobyBwd25lZA==\u0007")), // not JSON: the parser quotes its first 10 characters
     ];
+    // Not JSON: the line and column only, none of the file's text (release 12c plan, step 20, answers 52 and 53;
+    // this expectation from step 28).
+    const notJson = tachi("--lead", "ollama:none", "-p", "hi", homeWith("\u001b]52;c;ZWNobyBwd25lZA==\u0007"));
     for (const r of runs) {
       expect(r.code).toBe(1);
       expect(r.stderr).toContain("\\u001b]52;c;ZWN");
       expect(r.stderr).not.toMatch(/[\u001b\u0007]/);
     }
+    expect(notJson.code).toBe(1);
+    expect(notJson.stderr).toContain("settings.json is not valid JSON: line 1, column 1");
+    expect(notJson.stderr).not.toContain("ZWN");
+    expect(notJson.stderr).not.toMatch(/[\u001b\u0007]/);
   });
 
   it("warns of an unknown settings entry on stderr, and starts", () => {
