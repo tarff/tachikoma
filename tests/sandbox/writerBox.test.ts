@@ -822,6 +822,20 @@ describe("startWriterBox", () => {
     expect(atExit.boxes.has("w0x")).toBe(false);
   });
 
+  // Codex review fix (answers.md item 98 (2)): no docker program found at the removal ("missing") is not the box gone,
+  // so it stays for the exit's removal, which runs docker only when it is on PATH then.
+  it("keeps a box in the exit's removal when no docker program was found to remove it", async () => {
+    const work = path.join(tempDir("tachi-writerbox-start-"), "work");
+    const d = fake();
+    const run: DockerRun = async (args, o) => (args[0] === "rm" ? (d.calls.push(args), "missing") : d.run(args, o));
+    onTestFinished(() => void atExit.boxes.delete("w0x"));
+    const got = await startWriterBox(INFO, { work }, "t3", "s1", run);
+    if ("refused" in got) throw new Error(got.refused);
+    await got.stop();
+    expect(d.calls).toContainEqual(["rm", "-f", "w0x"]);
+    expect(atExit.boxes.has("w0x")).toBe(true);
+  });
+
   // Release 12c plan, step 15: the start's optional settings, which a Claude Code task's box (claudeBox.ts) gives and
   // today's callers do not: a list of mounts in place of the empty one, and a read-only folder with no repository in it.
   it("mounts the list it is given, as given, in place of the empty one", async () => {
