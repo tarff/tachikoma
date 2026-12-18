@@ -45,7 +45,7 @@ const GAP_MS = 10_000;
 // taken from those notes, means the same here.
 const GB = 1024 ** 3;
 
-export interface Running {
+interface Running {
   pid: number;
   ppid: number;
   name: string;
@@ -140,16 +140,15 @@ function killById(pid: number, list: Running[]): void {
   }
 }
 
-// The test's own llama.cpp programs, `ours` telling them apart (a llama.cpp program by its name, outside a check of the
-// watch itself): `record` notes each one running now; `stopAll` stops what the server object started and kills every
-// one running now by its tree, by name, never by an id seen earlier, which may since belong to another program;
-// `leftovers` kills what is still running, looks once more after one sample's pause, kills again, and gives what it
-// found the first time, so the caller fails on it instead of waiting.
-export function processWatch(servers: LocalServers, ours: (p: Running) => boolean = llamaProgram) {
+// The test's own llama.cpp programs: `record` notes each one running now; `stopAll` stops what the server object
+// started and kills every one running now by its tree, by name, never by an id seen earlier, which may since belong to
+// another program; `leftovers` kills what is still running, looks once more after one sample's pause, kills again, and
+// gives what it found the first time, so the caller fails on it instead of waiting.
+function processWatch(servers: LocalServers) {
   const seen = new Set<number>();
   const kill = async () => {
     const list = await processes();
-    const found = list.filter(ours);
+    const found = list.filter(llamaProgram);
     for (const p of found) {
       seen.add(p.pid);
       killById(p.pid, list);
@@ -159,7 +158,7 @@ export function processWatch(servers: LocalServers, ours: (p: Running) => boolea
   return {
     seen,
     record: async () => {
-      for (const p of (await processes()).filter(ours)) seen.add(p.pid);
+      for (const p of (await processes()).filter(llamaProgram)) seen.add(p.pid);
     },
     stopAll: async () => {
       servers.stop();
