@@ -9,7 +9,7 @@ import { type Result, type SubagentTask, Tasks } from "../../src/core/tasks.js";
 import { readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Provider } from "../../src/core/types.js";
 import { type BoxKit, type Kit, mergeCopy } from "../../src/core/writer.js";
-import { conflictOff, containerWhy, NOT_MERGED, nothingMerged, WHERE } from "../../src/core/writerText.js";
+import { conflictOff, containerWhy, NOT_MERGED, nothingChanged, nothingMerged, WHERE } from "../../src/core/writerText.js";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace, running } from "../../src/exec/local.js";
 import type { Servers } from "../../src/mcp/servers.js";
@@ -385,6 +385,21 @@ describe("a Claude Code reader on the host", () => {
     const [line] = w.tasks.take();
     expect(line).toBe(`Background task ${back.id} (look) finished:\n${back.answer}`);
     expect(line).toMatch(after(workerName("plan"), planList(COST)));
+  });
+
+  // Codex review fix (answers.md item 95 (2)): a background writer's long answer is cut before W101, so W101 and the
+  // merge's outcome after it reach the lead whole, as the foreground hand-off cuts it (delegate.ts).
+  it("keeps W101 and the merge's outcome after a background writer's answer longer than the output limit", async () => {
+    const w = world({ env: { TACHI_TEST_TASKS_LONG: String(MAX_TOOL_OUTPUT + 1000) } });
+    const t = writer(w, plan, { background: true });
+    await t.done;
+    const [line] = w.tasks.take();
+    const head = `Background task ${t.id} (edit) finished:\n`;
+    expect(line!.startsWith(head)).toBe(true);
+    expect(line!.slice(-200)).toMatch(new RegExp(`\\]\\n\\n${esc(nothingChanged(t.id))}$`));
+    expect(line!.length - head.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT);
+    expect(line).toContain("\n[cut: ");
+    expect(line).toMatch(new RegExp(`\\n\\[${esc(workerName("plan"))} \\u00b7 [^\\n]*\\]\\n\\n`));
   });
 
   it("keeps its text, calls and results as its messages, in order, its latest call, tokens and allowance", async () => {

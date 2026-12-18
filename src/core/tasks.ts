@@ -640,7 +640,12 @@ export class Tasks {
     // A writer's own subagent's entries are that writer's (release 12b plan, step 24; A16).
     const { id, kind } = t;
     const to = t.parent === undefined ? {} : { to: t.parent };
-    if (t.background && r.state === "done") this.#inbox.push({ id, kind, text: `${name} finished:\n${truncate(r.text)}`, wake: true, ...to });
+    // A Claude Code task's answer is cut before its last W101 line, so that line and a writer's merge text after it are
+    // left whole, as the foreground hand-off cuts it (delegate.ts; Codex review, answers.md item 95 (2)).
+    const worker = t.claude ? readWorker(t.model) : undefined;
+    const at = worker ? r.text.lastIndexOf(`\n[${workerName(worker.form, worker.model)} · `) : -1;
+    const answer = at >= 0 ? `${truncateLeaving(r.text.slice(0, at), r.text.length - at)}${r.text.slice(at)}` : truncate(r.text);
+    if (t.background && r.state === "done") this.#inbox.push({ id, kind, text: `${name} finished:\n${answer}`, wake: true, ...to });
     if (t.background && r.state === "failed") this.#inbox.push({ id, kind, text: `${name} failed: ${r.text}`, wake: !limit, ...to });
     // Waking the lead, as a failure does; after an answer, the answer as a finished one's, then the stop's line (the user's
     // choices, 2026-11-09).
