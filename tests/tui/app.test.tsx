@@ -21417,6 +21417,56 @@ describe("Claude Code on screen", () => {
     await untilOnScreen(app, "t1 (look), done: 2 tool calls\nI will read a.txt.", true); // its heading built again too
   });
 
+  // Step 19's review (answers.md item 48): a search kept, or still being typed, counts the matches of the lines built
+  // again, so its count, its marks and n go by them.
+  it("Claude Code on screen: a kept search in the view of a running Claude Code task goes by its rebuilt lines", async () => {
+    const { app, tasks, bus } = await mount([], { full: true, rows: 20 });
+    const t1 = subagent("t1", {
+      model: "claude-code", claude: "plan",
+      messages: [said("hello one"), called("c1", "Read", { file_path: "a.txt" }), answered("c1", "hello two")],
+    });
+    tasks.all.push(t1);
+    await type(app, "/tasks t1");
+    await untilOnScreen(app, "t1 (look), running: 1 tool call", true);
+    await press(app, "/", "hello", "\r");
+    await until(app, '"hello": 1 of 2');
+    t1.messages.push(said("hello three"));
+    bus.emit("tasks");
+    await until(app, '"hello": 1 of 3');
+    await press(app, "n", "n");
+    await until(app, '"hello": 3 of 3');
+  });
+
+  it("Claude Code on screen: a search being typed in the view of a running Claude Code task finds a match that arrives", async () => {
+    const { app, tasks, bus } = await mount([], { full: true, rows: 20 });
+    const t1 = subagent("t1", { model: "claude-code", claude: "plan", messages: [said("I will look.")] });
+    tasks.all.push(t1);
+    await type(app, "/tasks t1");
+    await untilOnScreen(app, "t1 (look), running: 0 tool calls\nI will look.", true);
+    await press(app, "/", "zzz");
+    await until(app, "/zzz (no match)");
+    t1.messages.push(said("zzz found"));
+    bus.emit("tasks");
+    await gone(app, "/zzz (no match)");
+    expect(app.lastFrame()).toContain("/zzz");
+  });
+
+  // Step 19's review (answers.md item 48): each report is numbered as it arrives, so of two reports between two
+  // drawings the later is shown, whichever task is first on the list.
+  it("Claude Code on screen: the status line shows the later of two reports that came between drawings", async () => {
+    const { app, tasks, bus } = await mount([], { segments: ["tasks"] });
+    const t1 = plan("t1");
+    const t2 = plan("t2");
+    tasks.all.push(t1, t2);
+    bus.emit("tasks");
+    await untilOnScreen(app, "2 running");
+    t2.allowance = { fiveHour: 0.3, sevenDay: 0.4 };
+    bus.emit("tasks");
+    t1.allowance = { fiveHour: 0.9, sevenDay: 0.1 };
+    bus.emit("tasks");
+    await untilOnScreen(app, "2 running · plan 5h 90% · 7d 10%");
+  });
+
   it("Claude Code on screen: a Tachikoma subagent's open view is not built again when it changes", async () => {
     const { app, tasks, bus } = await mount([], { full: true });
     const t1 = subagent("t1", { messages: [said("I will look."), called("c1", "read_file", { path: "a.txt" }), answered("c1", "hello")] });

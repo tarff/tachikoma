@@ -8,8 +8,10 @@ import { first, type Pos, Rows, scrollTo, type View } from "./view.js";
 
 // The detail view (release 5 design, "The detail view"; plan, Task 12): Ctrl+O's last turn or `/tasks t3`'s record, in
 // the conversation's place, with rows and a view of its own. Its lines are fixed when it opens (plan, choice 12), so
-// none arrive and it never counts new lines. `search` is `/`'s: what is typed, its matches, the one brought into view,
-// whether it is still being typed (Enter keeps it), and where the view was when `/` was pressed, for Esc.
+// none arrive and it never counts new lines; but a running Claude Code task's record is built again as the task
+// changes, its place and search kept (release 12c plan, step 19; app/handover.tsx, refreshDetail). `search` is `/`'s:
+// what is typed, its matches, the one brought into view, whether it is still being typed (Enter keeps it), and where
+// the view was when `/` was pressed, for Esc.
 // `printed`: what `[` prints where it differs from what the view draws, `/tasks t3`'s answer laid out as without
 // colour, as the print-out draws no styles or band (the whole PR's review, the user's choice, 2026-11-16: "Keep the
 // marks").

@@ -6,6 +6,7 @@ import { settingsDir, shownFile } from "../../settings.js";
 import type { Fns } from "../App.js";
 import { type Line, screen as escaped } from "../describe.js";
 import { type Detail, opened } from "../DetailView.js";
+import { find } from "../find.js";
 import { change } from "../editor.js";
 import { editFile, editorCommand, editText, NOT_FOUND } from "../external.js";
 import { readOut } from "../input.js";
@@ -47,6 +48,15 @@ export const handover = (ui: UI, fns: Fns) => {
     if (!task) return;
     d.rows.replace(0, d.rows.lines.length, fns.recordOf(task).map(escaped));
     d.printed?.replace(0, d.printed.lines.length, fns.recordPrinted(task).map(escaped));
+    // A search kept or being typed goes by the new lines: its matches found again, the one it was on kept where it is
+    // still there, otherwise the nearest place in the new list (step 19's review, answers.md item 48).
+    const s = d.search;
+    if (s) {
+      const was = s.found[s.at];
+      s.found = find(d.rows.lines, s.query);
+      const same = was ? s.found.findIndex((m) => m.line === was.line && m.start === was.start) : -1;
+      s.at = same !== -1 ? same : Math.max(0, Math.min(s.at, s.found.length - 1));
+    }
     if (task.state !== "running" && task.state !== "waiting") live.delete(d);
   };
   const closeDetail = () => {

@@ -278,8 +278,8 @@ export function App(props: AppProps) {
   const ui = useAppState(props);
   const theme = useContext(ThemeContext); // for the status line's rows (statusLines), as it reads the theme itself
   const statusHeld = useRef<number | null>(null); // the width the status line last needed two rows at (statusRows)
-  // The plan's allowance figures each Claude Code plan task last reported, numbered in the order they came, for the
-  // status line (release 12c plan, step 19): Tasks puts a new object on the task at each report (#step).
+  // The plan's allowance figures each running Claude Code plan task last reported, numbered in the order they came, for
+  // the status line (release 12c plan, step 19): Tasks puts a new object on the task at each report (#step).
   const reported = useRef(new Map<string, { figures: NonNullable<SubagentTask["allowance"]>; order: number }>());
   const reports = useRef(0);
   // Every area's functions, made again at each drawing, as App's own were: each reads this drawing's `ui` and calls
@@ -512,7 +512,20 @@ export function App(props: AppProps) {
     // A background subagent's or command's ending is shown when it comes, in the same words (background commands plan,
     // Task 9): a command is `done` (finished) at exit code 0, `failed` at any other end of its own, `stopped` when stopped.
     // Its answer or output is read at once when idle.
+    // Each report numbered as it arrives, as Tasks says on the bus at each (#step); a task no longer running is dropped
+    // (step 19's review, answers.md item 48).
+    const numberReports = () => {
+      const running = new Set<string>();
+      for (const t of ui.tasks.all) {
+        if (t.kind !== "subagent" || t.claude !== "plan" || t.state !== "running") continue;
+        running.add(t.id);
+        if (t.allowance && reported.current.get(t.id)?.figures !== t.allowance)
+          reported.current.set(t.id, { figures: t.allowance, order: ++reports.current });
+      }
+      for (const id of reported.current.keys()) if (!running.has(id)) reported.current.delete(id);
+    };
     const onTasks = () => {
+      numberReports();
       for (const t of ui.tasks.all) {
         if (!t.background || t.state === "running" || t.state === "waiting" || ui.announced.current.has(t.id)) continue;
         ui.announced.current.add(t.id);
@@ -973,11 +986,8 @@ export function App(props: AppProps) {
   const laid = layout(prompt.text, promptWidth(ui.columns));
   const offered = ui.full && ui.picker ? listRows(ui.picker, "") : [];
   // While a Claude Code task runs, the latest figures any running plan task reported, once it has reported both (W103;
-  // answers.md item 47). Worked out while drawing, as `statusHeld` below.
+  // answers.md item 47), as numbered on arrival (onTasks).
   const claudeTasks = ui.tasks.all.filter((t): t is SubagentTask => t.kind === "subagent" && t.claude !== undefined && t.state === "running");
-  for (const t of claudeTasks)
-    if (t.claude === "plan" && t.allowance && reported.current.get(t.id)?.figures !== t.allowance)
-      reported.current.set(t.id, { figures: t.allowance, order: ++reports.current });
   const allowance = claudeTasks
     .flatMap((t) => {
       const r = t.claude === "plan" ? reported.current.get(t.id) : undefined;

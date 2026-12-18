@@ -257,13 +257,17 @@ describe("taskRows", () => {
       }
     });
 
+    // The figure as Tasks marks it reported (step 19's review, answers.md item 48), so a reported $0 is shown too.
     it("shows a plan task's cost as plan alone until a figure is reported, then plan · list {dollars}", () => {
       expect(taskRows([claude("claude-code", ended)], 10, now)[1]!.text).toBe("⎿ Claude Code · 10s · ↓ 1.2k tokens · plan");
-      expect(taskRows([claude("claude-code", { ...ended, cost: 0.4213 })], 10, now)[1]!.text).toBe(
+      expect(taskRows([claude("claude-code", { ...ended, cost: 0.4213, listReported: true })], 10, now)[1]!.text).toBe(
         "⎿ Claude Code · 10s · ↓ 1.2k tokens · plan · list $0.42",
       );
-      expect(taskRows([claude("claude-code:opus", { cost: 1.5 })], 10, now)[1]!.text).toBe(
+      expect(taskRows([claude("claude-code:opus", { cost: 1.5, listReported: true })], 10, now)[1]!.text).toBe(
         "⎿ Claude Code (opus) · 12s · ↓ 1.2k tokens · plan · list $1.50 · read_file src/auth/oauth.ts",
+      );
+      expect(taskRows([claude("claude-code", { ...ended, listReported: true })], 10, now)[1]!.text).toBe(
+        "⎿ Claude Code · 10s · ↓ 1.2k tokens · plan · list $0.00",
       );
     });
 

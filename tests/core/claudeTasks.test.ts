@@ -349,6 +349,7 @@ describe("a Claude Code reader on the host", () => {
     expect(r.text).toMatch(/^hello\n/);
     expect(r.text).toMatch(after(workerName("plan"), planList(COST)));
     expect([t.cost, t.costUnknown, t.output]).toEqual([0.0012, false, 20]);
+    expect(t.listReported).toBe(true); // the row's W102 figure (release 12c plan, step 19's review, answers.md item 48)
     expect(budget.snapshot().cost.used).toBe(0);
     expect(w.usage).toEqual([]);
   });
@@ -607,6 +608,7 @@ describe("a Claude Code task's money", () => {
     expect(budget.snapshot()).toMatchObject({ cost: { used: 4 * U + COST }, aside: [], counted: [], keyRunning: false });
     expect(w.usage).toEqual([{ provider: "claude-code-api", usage: TOKENS, cost: 0.0012, task: "t1" }]);
     expect(t.cost).toBe(0.0012);
+    expect(t.listReported).toBeUndefined(); // a plan task's mark only
   });
 
   it("gives the money to only one of two key tasks started at once, the other not started with W98j", async () => {
@@ -756,6 +758,7 @@ describe("a Claude Code task's money", () => {
     const t = reader(w);
     expect((await t.done).text).toMatch(after(workerName("plan"), RUN_COST.plan));
     expect(t.cost).toBe(0);
+    expect(t.listReported).toBeUndefined();
   });
 });
 

@@ -75,6 +75,9 @@ export interface SubagentTask {
   // worker's name as listed; and the plan's allowance figures it last reported, for the status line.
   claude?: WorkerForm;
   allowance?: Allowance;
+  // A plan task whose list price Claude Code reported, `cost` holding it, $0 included (release 12c plan, step 19's
+  // review, answers.md item 48): its row shows the figure.
+  listReported?: true;
 }
 
 // One background command, a task of its own kind (background commands plan, choice 5): `running`, then `done` for exit
@@ -1297,6 +1300,7 @@ export class Tasks {
     if (form === "plan") {
       if (usd === undefined) return { line: RUN_COST.plan };
       t.cost = usd;
+      t.listReported = true;
       return { line: planList(units(usd)) };
     }
     if (end && !end.started) {
