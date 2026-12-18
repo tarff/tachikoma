@@ -21460,7 +21460,7 @@ describe("Claude Code on screen", () => {
     const t1 = subagent("t1", { model: "claude-code", claude: "plan", messages });
     tasks.all.push(t1);
     await type(app, "/tasks t1");
-    await untilOnScreen(app, "t1 (look), running: 1 tool call", true);
+    await untilOnScreen(app, "t1 (look), running: ", true);
     await press(app, "/", "hello", "\r");
     await until(app, '"hello": 1 of 1');
     return { app, bus, mouse, t1 };
@@ -21499,6 +21499,21 @@ describe("Claude Code on screen", () => {
     bus.emit("tasks");
     await untilOnScreen(app, "line 40\nMore.\n(still running)", true);
     expect(shown(app)[0]).not.toBe("hello one");
+  });
+
+  // Answers.md item 51: following the bottom with the match on screen, output that grows until the match scrolls off
+  // the top leaves the view following.
+  it("Claude Code on screen: a rebuild leaves a view following the bottom following as a kept search's match scrolls off the top", async () => {
+    const { app, bus, t1 } = await kept([said("hello one"), said("short")]);
+    await press(app, "G");
+    expect(shown(app).slice(0, 3)).toEqual(["t1 (look), running: 0 tool calls", "hello one", "short"]);
+    t1.messages.push(said(lines40));
+    bus.emit("tasks");
+    await untilOnScreen(app, "line 39\nline 40\n(still running)", true);
+    expect(shown(app).slice(0, 18).join("\n")).not.toContain("hello one");
+    t1.messages.push(said("newest"));
+    bus.emit("tasks");
+    await untilOnScreen(app, "line 40\nnewest\n(still running)", true);
   });
 
   // Answers.md item 49: on a match after the first, a step that adds a match before it (a call's result coming in,

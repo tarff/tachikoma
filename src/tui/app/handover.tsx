@@ -67,13 +67,15 @@ export const handover = (ui: UI, fns: Fns) => {
     d.printed?.replace(0, d.printed.lines.length, fns.recordPrinted(task).map(escaped));
     // A search kept or being typed goes by the new lines: its matches found again, the one it was on kept where it is
     // still there, otherwise the nearest place in the new list (step 19's review, answers.md item 48), and brought into
-    // view as n brings one only when the rebuild moved it off screen: a view the user scrolled away from it, or one
-    // following the bottom with it above, stays as it is (items 49 and 50).
+    // view as n brings one only when the rebuild moved it off screen: a view the user scrolled away from it stays as it
+    // is, and one following the bottom keeps following (items 49, 50 and 51).
     if (s) {
       s.found = find(d.rows.lines, s.query);
       const same = was && s.found.filter(like)[nth];
       s.at = same ? s.found.indexOf(same) : Math.max(0, Math.min(s.at, s.found.length - 1));
-      if (wasShown && s.found.length) bring(d, s.at, d.view.current, height); // which leaves it where it is on screen
+      // bring leaves the view where it is while the match is on screen; a view following the bottom (at null) is not
+      // moved.
+      if (wasShown && d.view.current.at !== null && s.found.length) bring(d, s.at, d.view.current, height);
     }
     if (task.state !== "running" && task.state !== "waiting") live.delete(d);
   };
