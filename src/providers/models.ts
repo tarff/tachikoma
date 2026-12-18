@@ -61,9 +61,11 @@ export async function modelEntries(base: string, key: string | undefined, signal
   return entries;
 }
 
-// The two server settings' addresses as listModels takes them (release 12c plan, step 24; answers.md item 68): each only
-// when its setting gives one, as written, as listModels adds the /v1 itself.
-export function serverAddresses(s: Pick<Settings, "llamaServer" | "ollamaServer">): { llamaServer?: string; ollamaServer?: string } {
+// The two server settings' addresses as listModels takes them (release 12c plan, step 24; answers.md item 68): each
+// only when its setting gives one, as written, as listModels adds the /v1 itself.
+export function serverAddresses(
+  s: Pick<Settings, "llamaServer" | "ollamaServer">,
+): { llamaServer?: string; ollamaServer?: string } {
   return {
     ...(s.llamaServer && { llamaServer: s.llamaServer.address }),
     ...(s.ollamaServer?.address !== undefined && { ollamaServer: s.ollamaServer.address }),
