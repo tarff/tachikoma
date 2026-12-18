@@ -780,6 +780,27 @@ describe("readSettings", () => {
     expect(mode(`${":@".repeat(500_000)}x`)).toBe(got("…@x"));
   });
 
+  // Answer 57: runs of text end at white space only, so a password holding a quote is hidden too, in a value shown in a
+  // frame and in a line that holds the value JSON-quoted. A frame's opening quote may go with it.
+  it("shows a login with a quote in its password as …@", () => {
+    const frame = (value: string) => problem({ mode: value });
+    const got = (shown: string) => `settings.json: "mode" must be one of: ask, project, auto, never (got "${shown}")`;
+    expect(frame('http://alice:pa"ss@127.0.0.1')).toBe(got("http://…@127.0.0.1"));
+    expect(frame("alice:pa'ss@host")).toBe(got("…@host"));
+    expect(problem({ search: 'http://alice:pa"ss@127.0.0.1' })).toBe(
+      'settings.json: "search" must be true or false, without quotes (got "http://…@127.0.0.1")',
+    );
+    // A hook's matcher line is hidden whole, after the value is JSON-quoted (a quote in it written \").
+    const matcher = (value: string) => problem({ hooks: { PreToolUse: [{ matcher: value, hooks: [{ type: "command", command: "x" }] }] } });
+    for (const value of ['(http://alice:pa"ss@127.0.0.1', "(alice:pa'ss@127.0.0.1", '(alice:pa"ss@127.0.0.1']) {
+      const said = matcher(value)!;
+      expect(said).toContain("…@127.0.0.1");
+      for (const s of ["alice", 'pa"', "pa'", 'pa\\"']) expect(said).not.toContain(s);
+    }
+    expect(frame('"me@example.com"')).toBe(got('"me@example.com"'));
+    expect(frame("curl 'http://alice:pw@127.0.0.1:8080'")).toBe(got("curl 'http://…@127.0.0.1:8080'"));
+  });
+
   // Windows PowerShell 5.1's Out-File and Set-Content -Encoding utf8 begin the file with one.
   it("reads past a byte-order mark at the start", () => {
     expect(readSettings(`${BOM}{"lead": "ollama:a"}`)).toEqual({ settings: { lead: "ollama:a" }, warnings: [] });

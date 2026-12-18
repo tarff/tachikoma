@@ -26,12 +26,13 @@ export const gotValue = (value: unknown) =>
   : typeof value === "object" && value !== null ? "an object"
   : JSON.stringify(typeof value === "string" ? hideLogin(value) : value);
 
-// Text as a line shows it (answers 55 and 56): in each run of text with no space or quote in it, a login is "…@" up to
+// Text as a line shows it (answers 55 to 57): in each run of text with no white space in it, a login is "…@" up to
 // the run's last "@": after a "://" before it, or with no scheme, from the run's start when a ":" comes before that "@".
-// So a password holding "/", "#" or "?" is hidden too, and an e-mail-like "me@example.com" is not. Each run is looked at
+// So a password holding "/", "#", "?" or a quote is hidden too, and an e-mail-like "me@example.com" is not; a quote
+// before the login, as a frame's, may go with it, and a password holding a space still shows. Each run is looked at
 // once, by its places of "@", "://" and ":", so long text is not slow.
 export const hideLogin = (text: string) =>
-  text.replace(/[^\s"']+/g, (run) => {
+  text.replace(/\S+/g, (run) => {
     const at = run.lastIndexOf("@");
     if (at < 0) return run;
     const scheme = run.indexOf("://");
