@@ -598,6 +598,27 @@ describe("the box check before a review", () => {
     expect(r.opened).toEqual([]);
   });
 
+  // Final review fix (answers.md items 92 (3) and 93, option B): Docker answered the first listing, so a failed listing
+  // after the removal (an exit code or a runner failure) cannot say the box is gone, and the copy is not opened. A
+  // failed first listing keeps release 7's rule (the next test).
+  it("does not open when the listing after removing the box fails", async () => {
+    const w = world();
+    w.copy("s1", { "a.txt": "made-up a\n" }, { pid: await deadPid() });
+    const failures: (() => Promise<Awaited<ReturnType<DockerRun>>>)[] = [
+      async () => ({ code: 1, out: "", err: "made-up: listing failed\n" }),
+      async () => Promise.reject(new Error("made-up: docker could not be run")),
+    ];
+    for (const fail of failures) {
+      const docker = dockerWith({ b0x: true });
+      const run: DockerRun = async (args, o) => (args[0] === "ps" && docker.calls.some((c) => c[0] === "rm") ? fail() : docker.run(args, o));
+      const r = io(w.data, { terminal: true, run });
+      expect(await reviewCommand(["s1"], r.io)).toBe(1);
+      expect(docker.calls).toContainEqual(["rm", "-f", "b0x"]);
+      expect(r.err).toEqual(["The box could not be removed, so the copy was not reviewed."]);
+      expect(r.opened).toEqual([]);
+    }
+  });
+
   it("goes on when Docker is not running or not installed, as no box can be running", async () => {
     const w = world();
     w.copy("s1", { "a.txt": "made-up a\n" }, { pid: liveSession() });
