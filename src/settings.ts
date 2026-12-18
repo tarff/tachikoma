@@ -104,13 +104,14 @@ export interface LocalServer {
 }
 
 // Ollama's address when its setting gives none: today's, PRESETS.ollama's base (src/providers/openai.ts) without its /v1
-// (A14).
-const OLLAMA_ADDRESS = "http://localhost:11434";
+// (A14). Also the server object's (src/providers/localServers.ts).
+export const OLLAMA_ADDRESS = "http://localhost:11434";
 
 // Where a server's address points, so two of them compare by scheme, machine and port (answer 52): localhost, 127.0.0.1
 // and [::1] are one machine, this PC, and no name is looked up; a port left out is the scheme's own, 80 or 443, which URL
-// leaves out too. The address has been checked (serverAddress).
-const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
+// leaves out too. The address has been checked (serverAddress). The server object starts a server only at these
+// (src/providers/localServers.ts).
+export const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
 function placeOf(address: string): string {
   const url = URL.parse(address)!;
   return `${url.protocol}//${LOOPBACK.includes(url.hostname) ? "localhost" : url.hostname}:${url.port}`;
