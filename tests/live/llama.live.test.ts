@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { closeSync, openSync, writeSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -18,17 +18,23 @@ import { tempDir, texts } from "../helpers.js";
 // their settings file: one start, one one-line request, one stop, and nothing left running. It runs only with
 // TACHI_LIVE_LLAMA=1, a switch of its own, so the TACHI_LIVE tests, which spend on real APIs, never run with it; CI
 // never sets it. It also needs the free-RAM stop line, in GB, in TACHI_LIVE_LLAMA_STOP_GB (Q8: the user gives it for
-// each run; this test has none of its own), and a new file for the load watch's samples in TACHI_LIVE_LLAMA_SAMPLES. In
-// Windows PowerShell, in the foreground, with nothing else heavy running:
+// each run; this test has none of its own), and a new file for the load watch's samples in
+// TACHI_LIVE_LLAMA_SAMPLES_FILE. In Windows PowerShell, in the foreground, with nothing else heavy running:
 //   $env:TACHI_LIVE_LLAMA="1"; $env:TACHI_LIVE_LLAMA_STOP_GB="<your stop line>"
-//   $env:TACHI_LIVE_LLAMA_SAMPLES="<new file>"; node node_modules/vitest/vitest.mjs run tests/live/llama.live.test.ts
+//   $env:TACHI_LIVE_LLAMA_SAMPLES_FILE="<new file>"
+//   node node_modules/vitest/vitest.mjs run tests/live/llama.live.test.ts
 // The load watch is the user's rule as recorded (the release 12c design's checks, checks-a-results.md, "Load watch"):
 // before the start, look for other heavy work and refuse to start if any is found; record free RAM and GPU memory every
 // 2 s from before the start until after the stop, every sample kept in the file; stop the server at once when free RAM
 // goes below the stop line; at least 10 s between runs, kept here by watching on for 10 s after the stop before the
-// test ends. The clean-up that stops what Tachikoma started, by its whole process tree, is registered before the
-// start, so a test cut off at any point still stops it. No time limit (Q10, answers.md item 70), as the real-Docker and
-// real-MemPalace groups have none: the user's Ctrl-C and the stop line end a run that hangs.
+// test ends. Every llama.cpp program that appears after the test's start is the test's (it refuses to start while one
+// runs), so each is recorded and, at a breach of the stop line and at the test's end, killed by its whole process tree
+// besides what the server object stopped: a command that only launches the server and exits leaves the server object
+// nothing to stop (step 25 review, answers.md item 71). That clean-up is registered before the start, so a test that
+// fails still runs it; a run cut off by Ctrl-C or killed outright may not, and the user then looks for llama-server by
+// hand. The last look for what is left kills and fails, never waits for good. No time limit (Q10, answers.md item
+// 70), as the real-Docker and real-MemPalace groups have none: the user's Ctrl-C and the stop line end a run that
+// hangs.
 
 const RUN = process.env.TACHI_LIVE_LLAMA === "1";
 
@@ -39,7 +45,7 @@ const GAP_MS = 10_000;
 // taken from those notes, means the same here.
 const GB = 1024 ** 3;
 
-interface Running {
+export interface Running {
   pid: number;
   ppid: number;
   name: string;
@@ -108,6 +114,66 @@ function heavy(list: Running[]): Running[] {
   return list.filter((p) => !ours.has(p.pid) && (llamaProgram(p) || build(p) || /vitest/i.test(p.line)));
 }
 
+// Kills a process and everything under it: on Windows by taskkill's tree, as src/exec/local.ts's killTree does;
+// elsewhere it and each process below it in `list`.
+function killById(pid: number, list: Running[]): void {
+  if (process.platform === "win32") {
+    spawnSync(system32("taskkill.exe"), ["/pid", String(pid), "/T", "/F"], { windowsHide: true, env: commandEnv() });
+    return;
+  }
+  const under = new Set([pid]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const p of list) {
+      if (!under.has(p.pid) && under.has(p.ppid)) {
+        under.add(p.pid);
+        grew = true;
+      }
+    }
+  }
+  for (const id of under) {
+    try {
+      process.kill(id, "SIGKILL");
+    } catch {
+      // gone already
+    }
+  }
+}
+
+// The test's own llama.cpp programs, `ours` telling them apart (a llama.cpp program by its name, outside a check of the
+// watch itself): `record` notes each one running now; `stopAll` stops what the server object started and kills every
+// one running now by its tree, by name, never by an id seen earlier, which may since belong to another program;
+// `leftovers` kills what is still running, looks once more after one sample's pause, kills again, and gives what it
+// found the first time, so the caller fails on it instead of waiting.
+export function processWatch(servers: LocalServers, ours: (p: Running) => boolean = llamaProgram) {
+  const seen = new Set<number>();
+  const kill = async () => {
+    const list = await processes();
+    const found = list.filter(ours);
+    for (const p of found) {
+      seen.add(p.pid);
+      killById(p.pid, list);
+    }
+    return found;
+  };
+  return {
+    seen,
+    record: async () => {
+      for (const p of (await processes()).filter(ours)) seen.add(p.pid);
+    },
+    stopAll: async () => {
+      servers.stop();
+      await kill();
+    },
+    leftovers: async () => {
+      const left = await kill();
+      await pause(SAMPLE_MS);
+      await kill();
+      return left;
+    },
+  };
+}
+
 // GPU memory in use, in MiB, read as the design's checks read it (check-c.mjs, gpuNow): nvidia-smi's first GPU; null
 // when it cannot be read.
 const gpuNow = () =>
@@ -137,8 +203,8 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
     if (!Number.isFinite(stopGb) || stopGb <= 0) {
       throw new Error("Give the free-RAM stop line, in GB, in TACHI_LIVE_LLAMA_STOP_GB; this test has none of its own");
     }
-    const file = process.env.TACHI_LIVE_LLAMA_SAMPLES;
-    if (!file) throw new Error("Name a new file for the load watch's samples in TACHI_LIVE_LLAMA_SAMPLES");
+    const file = process.env.TACHI_LIVE_LLAMA_SAMPLES_FILE;
+    if (!file) throw new Error("Name a new file for the load watch's samples in TACHI_LIVE_LLAMA_SAMPLES_FILE");
     const loaded = loadSettings();
     if ("problem" in loaded) throw new Error(loaded.problem);
     const server = loaded.settings.llamaServer;
@@ -159,12 +225,13 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
     const lines: string[] = [];
     const cwd = tempDir("tachi-live-llama-");
     const servers = new LocalServers({ llamaServer: server, grey: (line) => lines.push(line), cwd });
+    const watch = processWatch(servers);
     let timer: NodeJS.Timeout | undefined;
-    onTestFinished(() => {
-      servers.stop();
+    onTestFinished(async () => {
       clearInterval(timer);
       closed = true;
       closeSync(out);
+      await watch.stopAll();
     });
 
     const stop = new AbortController();
@@ -173,14 +240,14 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
     let lowest = Infinity;
     let peak: number | null = null;
     // One sample: free RAM, checked against the stop line before anything else, then GPU memory, then its line in the
-    // file.
+    // file, then the llama.cpp programs running now, recorded.
     const sample = async () => {
       const free = os.freemem();
       lowest = Math.min(lowest, free);
       if (free < stopLine && low === undefined) {
         low = free;
-        servers.stop();
         stop.abort();
+        void watch.stopAll();
       }
       const gpu = await gpuNow();
       if (gpu !== null) peak = Math.max(peak ?? gpu, gpu);
@@ -188,6 +255,7 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
       const ram = `free RAM ${free} bytes (${(free / GB).toFixed(1)} GB)`;
       const used = `GPU memory used ${gpu ?? "unread"} MiB`;
       if (!closed) writeSync(out, `${new Date().toISOString()} +${at}s ${ram}, ${used}\n`);
+      await watch.record().catch(() => {}); // a list that cannot be read fails the last look below instead
     };
     await sample(); // before the start
     timer = setInterval(() => void sample(), SAMPLE_MS);
@@ -198,27 +266,29 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
       .catch((err: unknown) => (err instanceof Error ? err : new Error(String(err))));
     const started = servers.started;
     const stoppedAt = Date.now();
-    servers.stop();
-    // Nothing left: looked for at the samples' pace until no llama.cpp program and nothing Tachikoma started is running
-    // and nothing answers at the address.
-    for (;;) {
-      const left = (await processes()).filter((p) => started.includes(p.pid) || llamaProgram(p));
-      if (!left.length && !(await answers(server.address))) break;
-      await pause(SAMPLE_MS);
-    }
+    await watch.stopAll();
+    // Nothing left: whatever is still running is killed and named, and the test fails on it; nothing waits for good.
+    const left = await watch.leftovers();
+    const still = await answers(server.address);
     const gap = stoppedAt + GAP_MS - Date.now();
     if (gap > 0) await pause(gap);
     clearInterval(timer);
     await sample(); // after the stop and the gap
     const gpu = `highest GPU memory used ${peak ?? "unread"} MiB`;
     console.log(`Samples in ${file}. Lowest free RAM ${(lowest / GB).toFixed(1)} GB (stop line ${stopGb} GB); ${gpu}.`);
+    console.log(`llama.cpp programs seen: ${[...watch.seen].join(", ") || "none"}.`);
 
     if (low !== undefined) {
       const was = (low / GB).toFixed(1);
       throw new Error(`Free RAM went below the stop line (${was} GB against ${stopGb} GB), so the server was stopped`);
     }
+    const named = left.map((p) => `${p.name} (${p.pid})`).join(", ");
+    expect(named, "still running after the stop, so killed now").toBe("");
+    expect(still, `something still answers at ${server.address} after the stop`).toBe(false);
     if (reply instanceof Error) throw reply;
-    expect(started).toHaveLength(1);
+    // A command that started the server and ended leaves no start on the record: a launcher, whose server Tachikoma
+    // does not stop (the plan's A20).
+    expect(started, "the start command was not running at the stop").toHaveLength(1);
     expect(lines).toEqual([starting("llamacpp", server.address), ready("llamacpp"), stoppedServer("llamacpp")]);
     expect(texts({ role: "assistant", parts: reply.parts }).join("").trim()).not.toBe("");
   });

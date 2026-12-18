@@ -248,11 +248,11 @@ downloads or builds that one).
    story, giving it this task: read a.txt and b.txt, then tell me a long story about them. Do nothing else
    yourself.` The question names `Claude Code on the API key (haiku)`. Press `y`.
 3. While it runs, quickly: the status line's cost part reads `$<spent> + $<set aside> set aside of $0.50`. Type
-   `/budget cost 0.10`: refused in red, `The cost limit was not changed: t1 (Claude Code on the API key (haiku)) is
-   running with $<sum> set aside, so the limit must be at least $<least> (...). Stop it with /tasks stop t1 to go
-   lower.` Type `/budget time off`: refused, `The time limit was not removed: t1 (Claude Code on the API key (haiku))
-   is running, and with another limit set, time is the only limit Tachikoma can enforce on it. Stop it with /tasks
-   stop t1 first.` If t1 ended before you typed them, ask again.
+   `/budget cost <value>` with any value below that spent-plus-set-aside sum: refused in red, `The cost limit was not
+   changed: t1 (Claude Code on the API key (haiku)) is running with $<sum> set aside, so the limit must be at least
+   $<least> (...). Stop it with /tasks stop t1 to go lower.` Type `/budget time off`: refused, `The time limit was not
+   removed: t1 (Claude Code on the API key (haiku)) is running, and with another limit set, time is the only limit
+   Tachikoma can enforce on it. Stop it with /tasks stop t1 first.` If t1 ended before you typed them, ask again.
 4. When it ends, its answer's last line reads `[Claude Code on the API key (haiku) · <time> · cost $<cost>]`, and
    `/budget`'s cost counts that cost. Type `/exit`.
 
@@ -307,16 +307,22 @@ $repo`), each switch set for its own run and cleared after:
    refuses to start without your stop line, in GB, and a file name for its samples that does not exist yet:
 
    ```
-   $env:TACHI_LIVE_LLAMA="1"; $env:TACHI_LIVE_LLAMA_STOP_GB="<your stop line>"; $env:TACHI_LIVE_LLAMA_SAMPLES="$env:TEMP\llama-samples-1.txt"
+   $env:TACHI_LIVE_LLAMA="1"; $env:TACHI_LIVE_LLAMA_STOP_GB="<your stop line>"; $env:TACHI_LIVE_LLAMA_SAMPLES_FILE="$env:TEMP\llama-samples-1.txt"
    node node_modules/vitest/vitest.mjs run tests/live/llama.live.test.ts
-   Remove-Item Env:TACHI_LIVE_LLAMA, Env:TACHI_LIVE_LLAMA_STOP_GB, Env:TACHI_LIVE_LLAMA_SAMPLES
+   Remove-Item Env:TACHI_LIVE_LLAMA, Env:TACHI_LIVE_LLAMA_STOP_GB, Env:TACHI_LIVE_LLAMA_SAMPLES_FILE
    ```
 
-   It refuses if another llama.cpp program, a Docker build or another test run is running, or if free memory is
-   already below the line. It records free memory and GPU memory every 2 seconds into the file, stops the server at
-   once if free memory goes below the line, and watches on for 10 seconds after the stop. Its last line gives the
-   lowest free memory. The test passes, and `Get-Process llama-server -ErrorAction SilentlyContinue` prints nothing.
-   Use a new file name for each run.
+   It refuses if another llama.cpp program, a Docker build or another vitest run is running, or if free memory is
+   already below the line. Those three are all it looks for: before you start it, make sure no other Python or GPU job
+   is running yourself. It records free memory and GPU memory every 2 seconds into the file, stops the server, and
+   every llama.cpp program that appeared since its start, at once if free memory goes below the line, and watches on
+   for 10 seconds after the stop. Its last lines give the lowest free memory and the llama.cpp programs it saw. The
+   test passes, and `Get-Process llama-server -ErrorAction SilentlyContinue` prints nothing. Use a new file name for
+   each run.
+
+   **After any run that was cut off** (Ctrl-C, a closed window, a crash), the test may not have stopped the server:
+   run `Get-Process llama-server -ErrorAction SilentlyContinue`, and if it lists one, stop it yourself with
+   `Stop-Process -Name llama-server`.
 
 ## Cleaning up
 
