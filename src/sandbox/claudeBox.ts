@@ -75,7 +75,8 @@ export async function claudeBoxLook(
   const words = (text: string) => containerWhy(text.trim().replace(/\.$/, ""));
   const image = await claudeImageFor({ tag: info.image, project: info.project }, run).catch((err: unknown) => ({ failed: errorText(err) }));
   if (image === "project") return { refused: NOT_HANDED.projectImage };
-  if ("failed" in image) return { refused: words(image.failed) };
+  // A failure with no message says the exit code, as the check below counts a failure (final review, answer 92 (5)).
+  if ("failed" in image) return { refused: words(image.failed.trim() || "exit code 1") };
   if (!image.built) {
     // The look counts a Docker it cannot reach as "not built" too (claudeImageFor), and Docker is checked only at the
     // launch: one stopped, or gone from PATH, since then is said in W72's words with Docker's own, as a writer's box

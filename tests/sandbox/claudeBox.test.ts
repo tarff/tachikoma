@@ -257,6 +257,16 @@ describe("a Claude Code task's own box (release 12c plan, step 15)", () => {
     expect(fake.calls.map((c) => c.args.slice(0, 2))).toEqual([["image", "inspect"]]);
   });
 
+  // Final review fix (answers.md item 92 (5)): a runner failure with no message says the exit code, as the Docker check
+  // after it does for one (a failure there counts as exit code 1), never W72 with nothing after its colon.
+  it("gives W72 with the exit code when Docker's runner fails at the image's look with no message", async () => {
+    const run: DockerRun = async () => {
+      throw new Error("");
+    };
+    const got = await startClaudeBox(INFO, [], { worker: { form: "key", key: KEY }, folder: folder(), writes: true }, "t4", "s1", run);
+    expect(got).toEqual({ refused: containerWhy("exit code 1"), gone: true });
+  });
+
   it("refuses a launch that chose a project's own image with W98k, asking Docker nothing", async () => {
     const fake = fakeDocker();
     const got = await startClaudeBox({ ...INFO, image: `${INFO.image}-project`, project: true }, [], { worker: { form: "key", key: KEY }, folder: folder(), writes: false }, "t4", "s1", fake.run);
