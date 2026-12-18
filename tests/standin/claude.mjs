@@ -27,7 +27,8 @@
 // and what `auth status --json` answers, each answer of Part D's table (a run mode answers as `auth-plan`):
 //   auth-plan (also unset)  the plan's sign-in, with a made-up email and organisation
 //   auth-api-key, auth-oauth-token, auth-bedrock, auth-logged-out
-//                       a key, a token, Bedrock, not logged in (exit 0: the real program's code here was not measured)
+//                       a key, a token, Bedrock, not logged in (exit 1, as the real program answered when signed out
+//                       in release 12c step 26)
 //   auth-not-json       a first line holding the made-up email and organisation, then text that is not JSON
 //   auth-no-logged-in   JSON with `loggedIn` missing
 //   auth-no-method      JSON with `authMethod` missing
@@ -107,8 +108,9 @@ const AUTH = {
   },
   "auth-oauth-token": { loggedIn: true, authMethod: "oauth_token", apiProvider: "firstParty" },
   "auth-bedrock": { loggedIn: true, authMethod: "third_party", apiProvider: "bedrock" },
-  // Invented, never measured: the real signed-out answer and its exit code (0 here) are measured in step 26 (answers.md
-  // item 20).
+  // The real signed-out answer's fields, measured in release 12c step 26 (the host's `claude auth status --json`
+  // with an empty CLAUDE_CONFIG_DIR): these three, besides fields Tachikoma does not read; its exit code, 1, is
+  // given in auth().
   "auth-logged-out": { loggedIn: false, authMethod: "none", apiProvider: "firstParty" },
   "auth-no-logged-in": { authMethod: "claude.ai", apiProvider: "firstParty" },
   "auth-no-method": { loggedIn: true, apiProvider: "firstParty" },
@@ -128,7 +130,7 @@ async function auth(mode) {
     await appears(file);
   }
   await answer(AUTH[mode] ? mode : "auth-plan");
-  return 0;
+  return mode === "auth-logged-out" ? 1 : 0;
 }
 
 // The options before `--`; the task after it is never read as one.

@@ -464,7 +464,10 @@ describe("the stand-in's auth status --json", () => {
     const token = { loggedIn: true, authMethod: "oauth_token", apiProvider: "firstParty" };
     expect(await answer("auth-oauth-token")).toEqual(token);
     expect(await answer("auth-bedrock")).toEqual({ loggedIn: true, authMethod: "third_party", apiProvider: "bedrock" });
-    expect(await answer("auth-logged-out")).toMatchObject({ loggedIn: false });
+    // Signed out, exit code 1, as the real program answered in release 12c step 26.
+    const out = await auth("auth-logged-out");
+    expect(out.code).toBe(1);
+    expect(JSON.parse(out.raw())).toMatchObject({ loggedIn: false });
     expect(await answer("auth-no-logged-in")).not.toHaveProperty("loggedIn");
     expect(await answer("auth-no-method")).not.toHaveProperty("authMethod");
     expect(await answer("talk")).toMatchObject({ authMethod: "claude.ai" });
