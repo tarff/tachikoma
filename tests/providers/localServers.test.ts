@@ -539,7 +539,8 @@ const answerLoading = (res: http.ServerResponse) => res.writeHead(503, { server:
 const drop = (req: http.IncomingMessage) => req.socket.destroy();
 
 // A launcher in A20's form, written for these tests: it starts a child that inherits its output, records both ids,
-// says its last line and exits. The child, once its go file appears, writes one line on that output and records
+// says its last line and exits, at once or, given a fourth argument, once that file appears. The child, once its go
+// file appears, writes one line on that output and records
 // whether the write went through; it then stays until killed (its watch keeps it).
 const CHILD = [
   'const fs = require("node:fs"), path = require("node:path");',
@@ -559,11 +560,14 @@ writeFileSync(
   LAUNCHER,
   [
     'import { spawn } from "node:child_process";',
-    'import { appendFileSync } from "node:fs";',
-    "const [pids, go, result] = process.argv.slice(2);",
+    'import { appendFileSync, existsSync, watch } from "node:fs";',
+    'import { dirname } from "node:path";',
+    "const [pids, go, result, hold] = process.argv.slice(2);",
     `const child = spawn(process.execPath, ["-e", ${JSON.stringify(CHILD)}, go, result], { stdio: "inherit", detached: true, windowsHide: true });`,
     "appendFileSync(pids, `${process.pid} ${child.pid}\\n`);",
-    'process.stdout.write("made-up: launched\\n", () => process.exit(0));',
+    "const leave = () => process.exit(0);",
+    "const held = () => { const look = () => existsSync(hold) && leave(); watch(dirname(hold), look); look(); };",
+    'process.stdout.write("made-up: launched\\n", () => (hold ? held() : leave()));',
   ].join("\n"),
 );
 
@@ -738,6 +742,68 @@ describe("review fixes: llama.cpp", () => {
     const request = failure(s.ready(k.kind, live()));
     await server.asked(2);
     s.stop();
+    expect(await request).toBe(T.stoppedWaiting(k.kind));
+  });
+});
+
+// Review fixes (answers.md item 63).
+
+describe.each([LLAMA, OLLAMA])("re-check fixes: $kind", (k) => {
+  it("ends the last check after the command ends within one pause: W124, and the shared start is cleared", async () => {
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    const program = await place(k, "");
+    const { s, said } = servers(k, { address, command: program.command }, program.env);
+    const request = failure(s.ready(k.kind, live()));
+    await said(T.starting(k.kind, address));
+    // Something that holds the port open and never answers, as a launcher's silent child would.
+    const server = await inProcess(() => {}, port);
+    await server.asked(1);
+    writeFileSync(program.files.exit, "");
+    shownLines(await request, k, 0);
+    expect(server.count()).toBe(2);
+    // A later request asks again rather than joining the old start: its own stop ends its first ask as a stopped
+    // request, where a joined wait would give W125.
+    const caller = new AbortController();
+    const later = s.ready(k.kind, caller.signal);
+    await server.asked(3);
+    caller.abort();
+    await expect(later).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("W124 holds the last line of a program that printed well over the limit and then ended", async () => {
+    // Ten times the limit: the reviewer's "several hundred KB" (answers.md item 63). On this PC it passes with W124's
+    // wait for the output removed too (the last check takes long enough for the output to arrive), so it pins the
+    // last line shown, not that wait.
+    const code = `process.stdout.write('x'.repeat(${10 * MAX_TOOL_OUTPUT}) + '\\nmade-up: the last line\\n')`;
+    const command = commandOf(process.execPath, "-e", code);
+    const address = `http://127.0.0.1:${await freePort()}`;
+    const { s } = servers(k, { address, command }, BASE_ENV);
+    expect(await failure(s.ready(k.kind, live()))).toBe(T.startEnded(k.kind, 0, ["made-up: the last line"]));
+  });
+});
+
+// llama.cpp only: the last check's "loading" answer, after which the pause begins, is llama.cpp's.
+describe("re-check fixes: llama.cpp", () => {
+  const k = LLAMA;
+
+  it("the session's end during the W124 pause gives W125", async () => {
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    const p = await place(k, "");
+    const hold = path.join(p.dir, "hold");
+    const command = commandOf(process.execPath, LAUNCHER, p.files.pids, path.join(p.dir, "go"), path.join(p.dir, "result"), hold);
+    const { s, said } = servers(k, { address, command }, BASE_ENV);
+    const request = failure(s.ready(k.kind, live()));
+    await said(T.starting(k.kind, address));
+    // Every check is answered "loading". The last one, the only one that comes once the program has left the record, is
+    // read and its connection let go before the pause starts; when that connection closes here, the session ends. The
+    // launcher's child holds the output open, so the pause is not cut short by it closing.
+    await inProcess((req, res) => {
+      if (s.started.length === 0) req.socket.once("close", () => s.stop());
+      answerLoading(res);
+    }, port);
+    writeFileSync(hold, "");
     expect(await request).toBe(T.stoppedWaiting(k.kind));
   });
 });

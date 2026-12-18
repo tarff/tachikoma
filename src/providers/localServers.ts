@@ -242,15 +242,19 @@ export class LocalServers {
       if (seen === "stopped" || !(await rest(until))) break;
     }
     if (this.#closed.signal.aborted) throw new Error(stoppedWaiting(kind));
-    // The command has ended: one last ask, which only the session's end stops, so a server it left ready is used
-    // (A20; answers.md item 62).
-    const last = await ask(kind, address, this.#closed.signal);
-    if (last === "ready") return this.#o.grey(readyLine(kind));
-    if (last === "other") throw new Error(notThatServer(kind, address, shownFile()));
-    if (last === "stopped") throw new Error(stoppedWaiting(kind));
+    // The command has ended: one last ask, so a server it left ready is used (A20; answers.md item 62). No check
+    // outlives the program, so it gets at most one pause (Q6), and the session's end stops it too (answers.md item 63).
+    const bound = new AbortController();
+    const last = AbortSignal.any([this.#closed.signal, bound.signal]);
+    const seen = await Promise.race([ask(kind, address, last), rest(last).then(() => "stopped" as const)]);
+    bound.abort();
+    if (seen === "ready") return this.#o.grey(readyLine(kind));
+    if (seen === "other") throw new Error(notThatServer(kind, address, shownFile()));
+    if (this.#closed.signal.aborted) throw new Error(stoppedWaiting(kind));
     // What it sent last may still be on its way: its output is given until both streams close, for at most one pause
     // (Q6; answers.md item 62).
     await Promise.race([left.closed, rest(this.#closed.signal)]);
+    if (this.#closed.signal.aborted) throw new Error(stoppedWaiting(kind));
     throw new Error(startEnded(kind, await left.code, lines(left.kept())));
   }
 
