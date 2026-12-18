@@ -21451,6 +21451,79 @@ describe("Claude Code on screen", () => {
     expect(app.lastFrame()).toContain("/zzz");
   });
 
+  // Step 19's second review round (answers.md item 49): the match a kept search is on, off screen after the rebuild, is
+  // brought into view as n brings one; on screen, the view stays where it is.
+  it("Claude Code on screen: a rebuild brings a kept search's match into view when it is off screen", async () => {
+    const { app, tasks, bus, mouse } = await mount([], { full: true, rows: 20 });
+    const lines = Array.from({ length: 40 }, (_, n) => `line ${n + 1}`).join("\n");
+    const t1 = subagent("t1", {
+      model: "claude-code", claude: "plan",
+      messages: [said("hello one"), called("c1", "Read", { file_path: "a.txt" }), answered("c1", lines)],
+    });
+    tasks.all.push(t1);
+    await type(app, "/tasks t1");
+    await untilOnScreen(app, "t1 (look), running: 1 tool call\nhello one", true);
+    await press(app, "/", "hello", "\r");
+    await until(app, '"hello": 1 of 1');
+    // On screen, under the heading, the view is left where it is.
+    t1.messages.push(said("It says line 1 to line 40."));
+    bus.emit("tasks");
+    for (let i = 0; i < 4; i++) await tick();
+    expect(shown(app).slice(0, 2)).toEqual(["t1 (look), running: 1 tool call", "hello one"]);
+    // Scrolled away from it, the next rebuild brings it back, on the view's top row as n puts it.
+    await wheel(mouse, "down", 3);
+    expect(shown(app).slice(0, 18).join("\n")).not.toContain("hello one");
+    t1.messages.push(said("More."));
+    bus.emit("tasks");
+    await waitFor(() => shown(app)[0] === "hello one");
+  });
+
+  // Answers.md item 49: on a match after the first, a step that adds a match before it (a call's result coming in,
+  // two lines long) leaves the search on the same match, its count moved, the marks on the new lines' text.
+  it("Claude Code on screen: a kept search stays on the same match when a match comes in before it", async () => {
+    await inColour(1, async () => {
+      const { app, tasks, bus } = await mount([], { full: true, rows: 20 });
+      const t1 = subagent("t1", {
+        model: "claude-code", claude: "plan",
+        messages: [said("hello one"), called("c1", "Read", { file_path: "a.txt" }), said("hello two")],
+      });
+      tasks.all.push(t1);
+      await type(app, "/tasks t1");
+      await untilOnScreen(app, "t1 (look), running: 1 tool call\nhello one", true);
+      await press(app, "/", "hello", "\r", "n");
+      await until(app, '"hello": 2 of 2');
+      t1.messages.push(answered("c1", "hello three\nand more"));
+      bus.emit("tasks");
+      await until(app, '"hello": 3 of 3');
+      const rows = app.lastFrame()!.split("\n").map((r) => stripVTControlCharacters(r).slice(0, 99).trimEnd());
+      const marks = reversed(app);
+      for (const text of ["hello one", "  ⎿ hello three", "hello two"]) expect(marks[rows.indexOf(text)]).toBe("hello");
+      expect(marks[rows.indexOf("and more")]).toBe("");
+      await press(app, "N");
+      await until(app, '"hello": 2 of 3');
+    });
+  });
+
+  // Answers.md item 49: other tasks' changes leave a running plan task's figures as they are. (That an ended task's
+  // entry is dropped from the numbering cannot be seen from outside: only running tasks' entries are read.)
+  it("Claude Code on screen: a running plan task's figures stay through other tasks' changes", async () => {
+    const { app, tasks, bus } = await mount([], { segments: ["tasks"] });
+    const t1 = plan("t1", { fiveHour: 0.25, sevenDay: 0.5 });
+    const t2 = subagent("t2", { model: "claude-code-api", claude: "key" });
+    const t3 = subagent("t3", {});
+    tasks.all.push(t1, t2, t3);
+    bus.emit("tasks");
+    await untilOnScreen(app, "3 running · plan 5h 25% · 7d 50%");
+    t2.messages.push(said("key work"));
+    bus.emit("tasks");
+    t3.messages.push(said("subagent work"));
+    bus.emit("tasks");
+    t3.state = "done";
+    t3.ended = Date.now();
+    bus.emit("tasks");
+    await untilOnScreen(app, "2 running · plan 5h 25% · 7d 50%");
+  });
+
   // Step 19's review (answers.md item 48): each report is numbered as it arrives, so of two reports between two
   // drawings the later is shown, whichever task is first on the list.
   it("Claude Code on screen: the status line shows the later of two reports that came between drawings", async () => {

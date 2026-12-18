@@ -35,8 +35,9 @@ export function opened(lines: Line[], width: number, printed?: Line[]): Detail {
 }
 
 // Match `i` brought into view from the view `from`: left where it is when its row is on screen, otherwise its row on the
-// view's top row (plan, choice 12), or as near as the last screenful lets it.
-function bring(d: Detail, i: number, from: View, height: number) {
+// view's top row (plan, choice 12), or as near as the last screenful lets it. Also after a running Claude Code task's
+// record is built again (app/handover.tsx, refreshDetail).
+export function bring(d: Detail, i: number, from: View, height: number) {
   const m = d.search!.found[i]!;
   const row = d.rows.rowOf({ line: m.line, offset: m.start });
   const top = first(d.rows, from, height);
