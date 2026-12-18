@@ -33,6 +33,12 @@ describe("modelName", () => {
     expect(modelName(OPUS)).toBe("claude-opus-5-5");
     expect(modelName("ollama:qwen3:8b")).toBe("qwen3:8b");
   });
+
+  // Release 12c plan, step 24: a switch from or to llamacpp alone, which names no model of its own (step 23).
+  it("gives llamacpp alone no name", () => {
+    expect(modelName("llamacpp")).toBe("");
+    expect(canonicalName("llamacpp")).toBeUndefined();
+  });
 });
 
 describe("switchFields", () => {

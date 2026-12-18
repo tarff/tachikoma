@@ -38,6 +38,7 @@ import { readyFile } from "../src/memory/install.js";
 import { LESSON_REQUEST } from "../src/memory/lessons.js";
 import { NO_UV } from "../src/memory/memory.js";
 import { memoryPaths, roomName } from "../src/memory/paths.js";
+import { noServerSetting, ready as readyLine, starting, stoppedServer } from "../src/providers/localText.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
 import { NOT_BUILT, NOT_INSTALLED, NOT_RUNNING } from "../src/sandbox/image.js";
 import { inMergeLock } from "../src/sandbox/mergeLock.js";
@@ -47,8 +48,9 @@ import { envPython, type Ready } from "../src/search/install.js";
 import { ENCODER, indexFolder, lockFolder, searchPaths } from "../src/search/paths.js";
 import { SearchProcess } from "../src/search/process.js";
 import { SEARCH_WORDS } from "../src/search/words.js";
+import { shownFile } from "../src/settings.js";
 import { OFFER_REQUEST } from "../src/skills/offer.js";
-import { removeTree, tempDir, USERS } from "./helpers.js";
+import { removeTree, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, USERS } from "./helpers.js";
 import { type FakeOptions, fakeHelper, fakeServer, httpFake, readLog, signInFake } from "./mcp/fake.js";
 
 // The build every start runs (cleanup plan, step 14d): each run of this file builds Tachikoma, once before its first
@@ -5709,5 +5711,114 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
     writeFileSync(c.sigint, "");
     expect(await r.closed).toBe(128 + constants.signals.SIGINT);
     expect(alive(pid)).toBe(false);
+  });
+});
+
+// Release 12c plan, step 24: a llamacpp lead made with the launch's server object, against step 21's stand-in llama.cpp
+// server (tests/standin/llama.mjs) on 127.0.0.1 at a port free at the time. Every stand-in a case starts, or the launch
+// starts for it, is ended by its process id at the case's end.
+describe("tachi with a llamacpp lead and the stand-in llama.cpp server", { timeout: 60_000 }, () => {
+  const STANDIN = path.resolve("tests/standin/llama.mjs");
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const goneSoon = (ids: number[]) =>
+    vi.waitFor(() => expect(ids.filter(alive)).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+  // Ends the ids still running at the case's end, read then, and waits until each is gone.
+  const endAtEnd = (ids: () => number[]) =>
+    onTestFinished(async () => {
+      const left = ids().filter(alive);
+      for (const pid of left) process.kill(pid);
+      await goneSoon(left);
+    });
+  async function freePort(): Promise<number> {
+    const server = http.createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise((resolve) => server.close(resolve));
+    return port;
+  }
+  // The stand-in's place: a port free now, its files in a folder of the case's own (the ready file made already), and
+  // the settings naming its address and its start command (on Windows through PowerShell's call operator, as the server
+  // object's tests write it), with the stand-in's switches for the launch to pass on to the command.
+  async function place(mode: string) {
+    const top = tempDir("tachi-cli-llama-");
+    const files = { ready: path.join(top, "ready"), pids: path.join(top, "pids") };
+    writeFileSync(files.ready, "");
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    const program = `"${process.execPath}" "${STANDIN}" ${port}`;
+    const command = process.platform === "win32" ? `& ${program}` : program;
+    const env = {
+      ...homeWith(JSON.stringify({ llamaServer: { address, command } })),
+      TACHI_TEST_STANDIN_LLAMA: mode,
+      TACHI_TEST_STANDIN_LLAMA_READY: files.ready,
+      TACHI_TEST_STANDIN_LLAMA_PIDS: files.pids,
+    };
+    // The process ids of the command's starts, one line a start.
+    const starts = () => (existsSync(files.pids) ? readFileSync(files.pids, "utf8").split("\n").filter(Boolean) : []);
+    const pids = () => starts().flatMap((line) => line.split(" ").map(Number));
+    endAtEnd(pids);
+    return { port, address, env, files, starts, pids };
+  }
+
+  it("starts the llamacpp server for a -p run, says so on stderr, and stops it and its child at the end", async () => {
+    const p = await place("child");
+    const r = await tachiLater("--lead", "llamacpp", "--no-memory", "-p", "hi", p.env);
+    expect(r.stdout).toBe("hello\n");
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain(`note: ${starting("llamacpp", p.address)}\nnote: ${readyLine("llamacpp")}\n`);
+    expect(r.stderr).toContain(`note: ${stoppedServer("llamacpp")}\n`);
+    expect(p.starts()).toHaveLength(1);
+    const ids = p.pids();
+    expect(ids).toHaveLength(2); // the stand-in and its child
+    await goneSoon(ids);
+  });
+
+  it("uses a llamacpp server the case started itself for a -p run, and leaves it running", async () => {
+    const p = await place("");
+    // Only PATH, SystemRoot and PATHEXT of the case's own, with the stand-in's switches (answers.md item 31); no pid
+    // file, so the command's file counts the launch's starts alone.
+    const env = {
+      SystemRoot: process.env.SystemRoot, PATH: path.dirname(process.execPath), PATHEXT: process.env.PATHEXT,
+      TACHI_TEST_STANDIN_LLAMA: "", TACHI_TEST_STANDIN_LLAMA_READY: p.files.ready,
+    };
+    const own = spawn(process.execPath, [STANDIN, String(p.port)], { env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    endAtEnd(() => [own.pid!]);
+    let out = "";
+    own.stdout.setEncoding("utf8").on("data", (d: string) => (out += d));
+    await vi.waitFor(() => expect(out).toContain("made-up: listening on"), { timeout: 15_000 });
+    const r = await tachiLater("--lead", "llamacpp", "--no-memory", "-p", "hi", p.env);
+    expect(r.stdout).toBe("hello\n");
+    expect(r.code).toBe(0);
+    expect(r.stderr).not.toContain(starting("llamacpp", p.address));
+    expect(r.stderr).not.toContain(stoppedServer("llamacpp"));
+    expect(p.starts()).toEqual([]);
+    expect(alive(own.pid!)).toBe(true);
+  });
+
+  it("ends the launch with W119 for --lead llamacpp with no llamaServer setting", () => {
+    const r = tachi("--lead", "llamacpp", "-p", "hi");
+    expect(r.code).toBe(1);
+    expect(r.stderr).toBe(`${noServerSetting(shownFile())}\n`);
+  });
+
+  it("holds W118 in the help: llamacpp in the --lead list, with its lines under it", () => {
+    expect(tachi("--help").stdout).toContain(
+      [
+        "  --lead <spec>     anthropic:<model> | chatgpt:<model> | openai:<model> | openrouter:<model>",
+        "                    | kimi:<model> | ollama:<model> | llamacpp[:<model>] (or set TACHI_LEAD)",
+        '                    llamacpp uses the llama.cpp server at "llamaServer" in settings.json;',
+        '                    ollama uses the one at "ollamaServer" when settings.json has it. Each',
+        '                    holds an "address" and may hold a "command": Tachikoma starts the server',
+        "                    with it when nothing answers, and stops at the end what it started",
+        "                    chatgpt: uses your ChatGPT plan; openai: uses OPENAI_API_KEY",
+      ].join("\n"),
+    );
   });
 });

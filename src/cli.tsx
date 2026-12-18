@@ -91,6 +91,7 @@ import { readyFile, uvProgram } from "./memory/install.js";
 import { Memory, type MemoryState, NO_UV } from "./memory/memory.js";
 import { memoryPaths, roomName } from "./memory/paths.js";
 import { Saver } from "./memory/saver.js";
+import { LocalServers } from "./providers/localServers.js";
 import { listModels } from "./providers/models.js";
 import { createProvider } from "./providers/registry.js";
 import { startClaudeBox } from "./sandbox/claudeBox.js";
@@ -157,7 +158,11 @@ after asking
 
 Options:
   --lead <spec>     anthropic:<model> | chatgpt:<model> | openai:<model> | openrouter:<model>
-                    | kimi:<model> | ollama:<model> (or set TACHI_LEAD)
+                    | kimi:<model> | ollama:<model> | llamacpp[:<model>] (or set TACHI_LEAD)
+                    llamacpp uses the llama.cpp server at "llamaServer" in settings.json;
+                    ollama uses the one at "ollamaServer" when settings.json has it. Each
+                    holds an "address" and may hold a "command": Tachikoma starts the server
+                    with it when nothing answers, and stops at the end what it started
                     chatgpt: uses your ChatGPT plan; openai: uses OPENAI_API_KEY
   --mode <mode>     when to ask before acting (default: ask):
                     ask: before each write and shell command, and before anything outside the project
@@ -474,7 +479,19 @@ budget.onHit((reason) => {
   else bus.emit("limit", { limit: "cost", used: s.cost.used / UNITS_PER_DOLLAR, max: s.cost.max! / UNITS_PER_DOLLAR });
 });
 if (!interactive) budget.onFault((e) => console.error(visible(stopFault(errorText(e), true))));
-const makeProvider = (spec: string): Provider => createProvider(spec, { effort, budget });
+// The launch's one server object (release 12c plan, step 24), made from the two settings and given to every provider
+// made here or later, so a llamacpp or ollama lead starts its server when nothing answers. Its grey lines are notes, as
+// W78's are: grey in the window, on stderr with -p; once the window has closed, on stderr. A start command runs in the
+// project folder. It is stopped at every end of the session (below), and a crash leaves what it started to the exit's
+// kill (exec/local.ts, running).
+let serverNote: (line: string) => void = (line) => void bus.emit("note", line);
+const localServers = new LocalServers({
+  ...(loaded.settings.llamaServer && { llamaServer: loaded.settings.llamaServer }),
+  ...(loaded.settings.ollamaServer && { ollamaServer: loaded.settings.ollamaServer }),
+  grey: (line) => serverNote(line),
+  cwd: root,
+});
+const makeProvider = (spec: string): Provider => createProvider(spec, { effort, budget, servers: localServers });
 // A value came from the settings file when no flag gave it, nor a variable where it has one (an empty variable is unset).
 const fromFile = (flag: string | undefined, variable?: string) => flag === undefined && !variable;
 // A spec the settings file gave names its entry, as one from a flag or variable names the flag (the plan's choice 8). Each
@@ -562,10 +579,12 @@ let mcpServers: Servers | undefined;
 let memoryKilled: (() => void) | undefined;
 // And search is closed beside the servers, its process stopped (release 11 plan, step 16), once it is made (below).
 let searchClose: (() => Promise<void>) | undefined;
-const stopServers = () =>
-  Promise.all([mcpServers ? stopSoon(mcpServers) : undefined, searchClose?.()])
+const stopServers = () => {
+  localServers.stop(); // and the local model servers it started (release 12c plan, step 24)
+  return Promise.all([mcpServers ? stopSoon(mcpServers) : undefined, searchClose?.()])
     .then(() => {})
     .finally(() => memoryKilled?.());
+};
 for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning, stopServers));
 // Copy mode's copy is removed when the launch ends before the session starts, however it ends (clilib.ts, dropOnExit).
 // From the image's steps until the box has started, Ctrl-C, with raw mode off, ends the launch through process.exit, so
@@ -1435,6 +1454,7 @@ if (parsed.print !== undefined) {
     aborted ||= stop.signal.aborted;
   }
   await servers.stopAll();
+  localServers.stop(); // the local model servers too, beside the MCP servers (release 12c plan, step 24)
   // Nobody can review here, so the copy is kept (choice 29), unless it has nothing to review: then, as at the session's
   // end in the interface (queue.ts, leave), once the box is gone and under the copy's lock, it is removed (choice 121).
   if (box?.copy) {
@@ -1589,7 +1609,12 @@ if (parsed.print !== undefined) {
       segments,
       makeProvider,
       login: accountCommand,
-      listModels: (signal, warn) => listModels(signal, process.env, warn),
+      // With the two server settings' addresses (release 12c plan, step 24); the list never starts a server.
+      listModels: (signal, warn) =>
+        listModels(signal, process.env, warn, {
+          ...(loaded.settings.llamaServer && { llamaServer: loaded.settings.llamaServer.address }),
+          ...(loaded.settings.ollamaServer?.address !== undefined && { ollamaServer: loaded.settings.ollamaServer.address }),
+        }),
       bindAsk: (fn) => {
         ask = fn;
       },
@@ -1693,6 +1718,10 @@ if (parsed.print !== undefined) {
     )
     .then(() => hooks.stopAsync())
     .then(() => servers.stopAll())
+    .then(() => {
+      serverNote = (line) => console.error(gray(line)); // the window has closed
+      localServers.stop();
+    })
     .then(async () => {
       if (!kit) return;
       await tasks.finishing();

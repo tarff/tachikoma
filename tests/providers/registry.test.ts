@@ -20,8 +20,14 @@ describe("parseLead", () => {
     expect(parseLead("ollama:qwen3:8b")).toEqual({ kind: "ollama", model: "qwen3:8b" });
   });
 
-  it.each(["claude", ":model", "openai:"])("rejects %s", (spec) => {
+  it.each(["claude", ":model", "openai:", "llamacpp:"])("rejects %s", (spec) => {
     expect(() => parseLead(spec)).toThrow("Expected <provider>:<model>");
+  });
+
+  // Release 12c plan, step 24: llamacpp alone, the one name with no colon (step 23), is taken wherever a provider:model
+  // is, with no model.
+  it("takes llamacpp alone, with no model", () => {
+    expect(parseLead("llamacpp")).toEqual({ kind: "llamacpp", model: "" });
   });
 });
 

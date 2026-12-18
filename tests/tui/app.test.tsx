@@ -1,7 +1,9 @@
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
+import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -66,8 +68,10 @@ import { type Ran, runHook } from "../../src/hooks/run.js";
 import { readKeybindings } from "../../src/keybindings.js";
 import { History } from "../../src/tui/history.js";
 import { AnthropicProvider } from "../../src/providers/anthropic.js";
-import type { ModelGroup } from "../../src/providers/models.js";
+import { LocalServers } from "../../src/providers/localServers.js";
+import { listModels, type ModelGroup } from "../../src/providers/models.js";
 import { OpenAIProvider } from "../../src/providers/openai.js";
+import { createProvider } from "../../src/providers/registry.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { dangers, NO_RULES } from "../../src/safety/rules.js";
 import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
@@ -103,7 +107,7 @@ import { startBox } from "../../src/tui/startup.js";
 import { type Look, look, palette, type Theme, ThemeContext } from "../../src/tui/theme.js";
 import { textWidth, wrap } from "../../src/tui/view.js";
 import type { Program } from "../../src/workers/claudeProgram.js";
-import { Bus, FakeProvider, Held, callTool, fakeWorkspace, fileTempDir, reply, standInEditor, standInRun, tempContext, tempDir, texts, usage } from "../helpers.js";
+import { Bus, FakeProvider, Held, RETRY_LIMIT_MS, RETRY_PAUSE_MS, callTool, fakeWorkspace, fileTempDir, reply, standInEditor, standInRun, tempContext, tempDir, texts, usage } from "../helpers.js";
 import { type FakeOptions, fakeServer, httpFake, readLog, signInFake, standinBox } from "../mcp/fake.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 50));
@@ -241,6 +245,9 @@ async function mount(
     note?: string;
     slow?: boolean;
     listing?: Promise<void>; // what the model lists' read waits on before it answers; nothing when not given
+    // The model lists' read itself, in place of the one made of `models`, `note`, `slow` and `listing` (release 12c
+    // plan, step 24).
+    listModels?: AppProps["listModels"];
     made?: string[];
     segments?: Segment[];
     branches?: string[];
@@ -514,12 +521,12 @@ async function mount(
         return opts.makeLead?.(spec) ?? opts.newLead ?? new FakeProvider("b", []);
       }}
       login={opts.login ?? (async () => {})}
-      listModels={async (signal, warn) => {
+      listModels={opts.listModels ?? (async (signal, warn) => {
         if (opts.note) warn(opts.note);
         if (opts.slow) await new Promise((resolve) => signal.addEventListener("abort", resolve)); // until Ctrl-C
         await opts.listing;
         return opts.models ?? [];
-      }}
+      })}
       bindAsk={(fn) => {
         ask = fn;
       }}
@@ -22291,5 +22298,112 @@ describe("no switching while a writer runs or merges", () => {
     free();
     await lock;
     await writer(m.tasks).done;
+  });
+});
+
+// Release 12c plan, step 24: the window with a llamacpp lead made with a server object, and the model picker given the
+// settings' addresses as cli.tsx gives them, against step 21's stand-in llama.cpp server (tests/standin/llama.mjs) on
+// 127.0.0.1 at a port free at the time. The server object's command would start the stand-in, each start recorded in a
+// pid file; every stand-in is ended by its process id at the test's end.
+describe("the window with a llamacpp lead and the stand-in llama.cpp server", () => {
+  const STANDIN = path.resolve("tests/standin/llama.mjs");
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // Ends the ids still running at the test's end, read then, and waits until each is gone.
+  const endAtEnd = (ids: () => number[]) =>
+    onTestFinished(async () => {
+      const left = ids().filter(alive);
+      for (const pid of left) process.kill(pid);
+      await vi.waitFor(() => expect(left.filter(alive)).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+    });
+  async function freePort(): Promise<number> {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise((resolve) => server.close(resolve));
+    return port;
+  }
+  // A stand-in's place: a port free now, its files in a folder of the test's own (the ready file made already), its
+  // environment (only PATH, SystemRoot and PATHEXT of the test's own plus the stand-in's switches; answers.md item 31),
+  // and a llamacpp lead made with a server object whose llamaServer setting has its address and start command. `run`
+  // starts the stand-in from the test itself, with no pid file, so the file counts the server object's starts alone.
+  async function place() {
+    const dir = tempDir("tachi-app-llama-");
+    const files = { ready: path.join(dir, "ready"), pids: path.join(dir, "pids") };
+    writeFileSync(files.ready, "");
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    const own = {
+      SystemRoot: process.env.SystemRoot, PATH: path.dirname(process.execPath), PATHEXT: process.env.PATHEXT,
+      TACHI_TEST_STANDIN_LLAMA: "", TACHI_TEST_STANDIN_LLAMA_READY: files.ready,
+    };
+    const program = `"${process.execPath}" "${STANDIN}" ${port}`;
+    const command = process.platform === "win32" ? `& ${program}` : program;
+    const env = { ...own, TACHI_TEST_STANDIN_LLAMA_PIDS: files.pids };
+    const servers = new LocalServers({ llamaServer: { address, command }, grey: () => {}, env, cwd: dir });
+    const starts = () => (existsSync(files.pids) ? readFileSync(files.pids, "utf8").split("\n").filter(Boolean) : []);
+    endAtEnd(() => starts().flatMap((line) => line.split(" ").map(Number)));
+    onTestFinished(() => servers.stop());
+    const run = async () => {
+      const child = spawn(process.execPath, [STANDIN, String(port)], { env: own, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+      endAtEnd(() => [child.pid!]);
+      let out = "";
+      child.stdout.setEncoding("utf8").on("data", (d: string) => (out += d));
+      await vi.waitFor(() => expect(out).toContain("made-up: listening on"), { timeout: 10_000 });
+    };
+    return { address, servers, lead: createProvider("llamacpp", { servers }), starts, run };
+  }
+  // The model lists' read as cli.tsx makes it, with the settings' two addresses: no keys, a data folder of the test's
+  // own (so no ChatGPT sign-in of the user's is read), and Ollama at an address where nothing answers, so nothing else
+  // is asked.
+  async function picker(address: string): Promise<AppProps["listModels"]> {
+    vi.stubEnv("TACHI_DATA_DIR", path.join(tempDir("tachi-app-llama-"), "data"));
+    const nothing = `http://127.0.0.1:${await freePort()}`;
+    return (signal, warn) => listModels(signal, {}, warn, { llamaServer: address, ollamaServer: nothing });
+  }
+
+  it("opens with a llamacpp lead and a stopped server, starting nothing and showing no context size", async () => {
+    const p = await place();
+    const asked: Promise<number | null>[] = [];
+    const window = p.lead.contextWindow!.bind(p.lead);
+    p.lead.contextWindow = () => {
+      const answer = window();
+      asked.push(answer);
+      return answer;
+    };
+    const { app } = await mount([], { lead: p.lead });
+    await waitFor(() => asked.length > 0);
+    expect(await asked[0]).toBeNull();
+    await tick();
+    expect(app.lastFrame()).toContain("lead llamacpp");
+    expect(app.lastFrame()).toContain("ctx 0 ");
+    expect(app.lastFrame()).not.toMatch(/\d+% left/);
+    expect(p.starts()).toEqual([]);
+    expect(p.servers.started).toEqual([]);
+  });
+
+  it("lists the stand-in's model in the model picker while it runs, starting nothing", async () => {
+    const p = await place();
+    await p.run();
+    const { app } = await mount([], { lead: p.lead, listModels: await picker(p.address) });
+    await type(app, "/model");
+    await until(app, "llamacpp:made-up-model.gguf");
+    expect(p.starts()).toEqual([]);
+  });
+
+  it("lists nothing for llamacpp in the model picker while nothing answers at its address, starting nothing", async () => {
+    const p = await place();
+    const { app } = await mount([], { lead: p.lead, listModels: await picker(p.address) });
+    await type(app, "/model");
+    await until(app, "No models to pick from.");
+    expect(app.lastFrame()).not.toContain("llamacpp:");
+    expect(p.starts()).toEqual([]);
+    expect(p.servers.started).toEqual([]);
   });
 });
