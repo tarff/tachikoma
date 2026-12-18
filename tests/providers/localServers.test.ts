@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -155,7 +155,7 @@ async function place(k: Kind, mode: string, port?: number) {
   // Its starts, one line each in its pid file; its requests, one JSON line each.
   const starts = () => text(files.pids).split("\n").filter(Boolean).length;
   const log = () => text(files.log).split("\n").filter(Boolean).map((line) => JSON.parse(line) as { path: string });
-  return { k, files, port: p, env, command, address: `http://127.0.0.1:${p}`, starts, log };
+  return { k, dir, files, port: p, env, command, address: `http://127.0.0.1:${p}`, starts, log };
 }
 
 // Starts a stand-in at its place as the test itself, not through Tachikoma, and waits until its port is open (Ollama
@@ -175,7 +175,7 @@ async function own(p: Place) {
 
 // The server object for one kind's setting, with its grey lines kept. At the test's end it is stopped, every program it
 // started has ended (its record is empty), and every stand-in in a pid file is ended.
-function servers(k: Kind, setting?: { address: string; command?: string }, env?: NodeJS.ProcessEnv) {
+function servers(k: Kind, setting?: { address: string; command?: string }, env?: NodeJS.ProcessEnv, cwd = FILES) {
   const lines: string[] = [];
   const waits = new Set<() => void>();
   const s = new LocalServers({
@@ -185,6 +185,7 @@ function servers(k: Kind, setting?: { address: string; command?: string }, env?:
       for (const look of waits) look();
     },
     env,
+    cwd,
   });
   onTestFinished(async () => {
     s.stop();
@@ -487,5 +488,256 @@ describe("a loading llama.cpp server Tachikoma did not start", () => {
     const { s } = servers(k, { address: theirs.address });
     expect(await s.look(k.kind, live())).toBe(false);
     expect(theirs.log().map((r) => r.path)).toEqual(["/health"]);
+  });
+});
+
+// Review fixes (answers.md item 62).
+
+// Only what starts a program on this system: PATH, SystemRoot and PATHEXT of the test's own (answers.md item 31).
+const BASE_ENV: NodeJS.ProcessEnv = {
+  SystemRoot: process.env.SystemRoot,
+  PATH: path.dirname(process.execPath),
+  PATHEXT: process.env.PATHEXT,
+};
+// A command line for the shell commands run in: the program and its arguments, each in double quotes.
+const commandOf = (...parts: string[]) => {
+  const line = parts.map((part) => `"${part}"`).join(" ");
+  return process.platform === "win32" ? `& ${line}` : line;
+};
+
+// A server in this test's own process, on 127.0.0.1 at `port` (free now unless given). `answer` takes each request and
+// its number, from 1;
+// `asked(n)` resolves once n requests have come. Its connections are cut and it is closed at the test's end.
+async function inProcess(answer: (req: http.IncomingMessage, res: http.ServerResponse, n: number) => void, port = 0) {
+  let count = 0;
+  const waits = new Set<() => void>();
+  const server = http.createServer((req, res) => {
+    count++;
+    for (const look of waits) look();
+    answer(req, res, count);
+  });
+  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+  onTestFinished(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const asked = (n: number) =>
+    new Promise<void>((resolve) => {
+      const look = () => count >= n && (waits.delete(look), resolve());
+      waits.add(look);
+      look();
+    });
+  return { address: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`, asked, count: () => count };
+}
+// Each kind's ready answer, as its stand-in gives it.
+const answerReady = (k: Kind, res: http.ServerResponse) =>
+  k === LLAMA ? res.writeHead(200, { server: "llama.cpp" }).end('{"status":"ok"}') : res.writeHead(200).end(OLLAMA_TEXT);
+const OLLAMA_TEXT = "Ollama is running";
+// llama.cpp's loading answer (Part C2's status and mark).
+const answerLoading = (res: http.ServerResponse) => res.writeHead(503, { server: "llama.cpp" }).end();
+// A connection that opens and then ends with no answer.
+const drop = (req: http.IncomingMessage) => req.socket.destroy();
+
+// A launcher in A20's form, written for these tests: it starts a child that inherits its output, records both ids,
+// says its last line and exits. The child, once its go file appears, writes one line on that output and records
+// whether the write went through; it then stays until killed (its watch keeps it).
+const CHILD = [
+  'const fs = require("node:fs"), path = require("node:path");',
+  "const [go, result] = process.argv.slice(1);",
+  "process.stdout.on('error', () => {});",
+  "let wrote = false;",
+  "const look = () => {",
+  "  if (wrote || !fs.existsSync(go)) return;",
+  "  wrote = true;",
+  "  process.stdout.write('made-up: after the launcher\\n', (e) => fs.appendFileSync(result, 'done: ' + (e ? 'error ' + e.code : 'ok')));",
+  "};",
+  "fs.watch(path.dirname(go), look);",
+  "look();",
+].join("\n");
+const LAUNCHER = path.join(FILES, "launcher.mjs");
+writeFileSync(
+  LAUNCHER,
+  [
+    'import { spawn } from "node:child_process";',
+    'import { appendFileSync } from "node:fs";',
+    "const [pids, go, result] = process.argv.slice(2);",
+    `const child = spawn(process.execPath, ["-e", ${JSON.stringify(CHILD)}, go, result], { stdio: "inherit", detached: true, windowsHide: true });`,
+    "appendFileSync(pids, `${process.pid} ${child.pid}\\n`);",
+    'process.stdout.write("made-up: launched\\n", () => process.exit(0));',
+  ].join("\n"),
+);
+
+// A second Tachikoma process that makes one setting's address ready, prints what that gave and ends its session
+// (tests/providers/localServers-child.ts).
+const SESSION = path.resolve("tests/providers/localServers-child.ts");
+
+describe.each([LLAMA, OLLAMA])("review fixes: $kind", (k) => {
+  it("uses the server when the program ends while a check is in flight and the server is ready (A20)", async () => {
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    const program = await place(k, "");
+    const { s, lines, said } = servers(k, { address, command: program.command }, program.env);
+    const request = s.ready(k.kind, live());
+    await said(T.starting(k.kind, address));
+    let held = false;
+    const server = await inProcess((_, res) => {
+      if (held) return void answerReady(k, res);
+      held = true; // the first check is held with no answer
+    }, port);
+    await server.asked(1);
+    writeFileSync(program.files.exit, "");
+    await request;
+    expect(lines).toEqual([T.starting(k.kind, address), T.ready(k.kind)]);
+    expect(server.count()).toBe(2);
+  });
+
+  it("keeps reading a launcher's output: its last line is in W124, and its child can still write", async () => {
+    const p = await place(k, "");
+    const go = path.join(p.dir, "go");
+    const result = path.join(p.dir, "result");
+    const command = commandOf(process.execPath, LAUNCHER, p.files.pids, go, result);
+    const { s } = servers(k, { address: p.address, command }, BASE_ENV);
+    const shown = shownLines(await failure(s.ready(k.kind, live())), k, 0);
+    expect(shown.split("\n")).toContain("made-up: launched");
+    const child = idsIn(p.files.pids)[1]!;
+    writeFileSync(go, "");
+    await written(result, "done: ");
+    expect(text(result)).toBe("done: ok");
+    expect(alive(child)).toBe(true);
+  });
+
+  it("lets the session's process end though a launcher's child still holds the start command's output", async () => {
+    const p = await place(k, "");
+    const command = commandOf(process.execPath, LAUNCHER, p.files.pids, path.join(p.dir, "go"), path.join(p.dir, "result"));
+    const args = ["--import", "tsx", SESSION, k.kind, p.address, command, FILES];
+    const session = spawn(process.execPath, args, { env: BASE_ENV, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const pid = session.pid!;
+    recorded.add(pid);
+    onTestFinished(endAll);
+    let out = "";
+    session.stdout!.setEncoding("utf8").on("data", (d: string) => (out += d));
+    session.stderr!.setEncoding("utf8").on("data", (d: string) => (out += d));
+    // It ends by itself, or the test runs out of its time.
+    const code = await new Promise((resolve) => session.on("exit", resolve));
+    recorded.delete(pid);
+    gone.add(pid);
+    expect(out).toContain(T.startEnded(k.kind, 0, []));
+    expect(code).toBe(0);
+    expect(alive(idsIn(p.files.pids)[1]!)).toBe(true);
+  });
+
+  it("refuses another server answering during its own start with W122, and stops the program at once", async () => {
+    const program = await place(otherKind(k), "");
+    writeFileSync(program.files.ready, "");
+    const { s, lines } = servers(k, { address: program.address, command: program.command }, program.env);
+    expect(await failure(s.ready(k.kind, live()))).toBe(T.notThatServer(k.kind, program.address, file));
+    expect(lines).toEqual([T.starting(k.kind, program.address)]);
+    const ids = idsIn(program.files.pids);
+    expect(ids).toHaveLength(1);
+    await vi.waitFor(() => expect(ids.filter(alive)).toEqual([]), RETRY);
+    await vi.waitFor(() => expect(s.started).toEqual([]), RETRY);
+  });
+
+  it('counts "command": "" as no command: W123, nothing started', async () => {
+    const address = `http://127.0.0.1:${await freePort()}`;
+    const { s, lines } = servers(k, { address, command: "" }, BASE_ENV);
+    expect(await failure(s.ready(k.kind, live()))).toBe(T.nothingAnswers(k.kind, address, file));
+    expect(lines).toEqual([]);
+    expect(s.started).toEqual([]);
+  });
+
+  it("runs the command in the folder it is given", async () => {
+    const where = mkdtempSync(path.join(FILES, "cwd-"));
+    const out = path.join(mkdtempSync(path.join(FILES, "out-")), "cwd").replaceAll("\\", "/");
+    const command = commandOf(process.execPath, "-e", `require('fs').writeFileSync('${out}', process.cwd())`);
+    const address = `http://127.0.0.1:${await freePort()}`;
+    const { s } = servers(k, { address, command }, BASE_ENV, where);
+    expect(await failure(s.ready(k.kind, live()))).toBe(T.startEnded(k.kind, 0, []));
+    expect(realpathSync.native(text(out))).toBe(realpathSync.native(where));
+  });
+
+  it("goes on with no start when the first ask's connection ends with no answer", async () => {
+    const server = await inProcess(drop);
+    const program = await place(k, "");
+    const { s, lines } = servers(k, { address: server.address, command: program.command }, program.env);
+    await s.ready(k.kind, live());
+    expect(lines).toEqual([]);
+    expect(program.starts()).toBe(0);
+  });
+
+  it("keeps waiting on its own start when a check's connection ends with no answer", async () => {
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    const program = await place(k, "");
+    const { s, lines, said } = servers(k, { address, command: program.command }, program.env);
+    const request = s.ready(k.kind, live());
+    await said(T.starting(k.kind, address));
+    const server = await inProcess((req, res, n) => (n === 1 ? drop(req) : answerReady(k, res)), port);
+    await request;
+    expect(server.count()).toBe(2);
+    expect(lines).toEqual([T.starting(k.kind, address), T.ready(k.kind)]);
+  });
+
+  it("the session's end during the first check stops the request, starting nothing", async () => {
+    const server = await inProcess(() => {});
+    const program = await place(k, "");
+    const { s, lines } = servers(k, { address: server.address, command: program.command }, program.env);
+    const request = s.ready(k.kind, live());
+    await server.asked(1);
+    s.stop();
+    await expect(request).rejects.toMatchObject({ name: "AbortError" });
+    expect(lines).toEqual([]);
+    expect(program.starts()).toBe(0);
+  });
+});
+
+// llama.cpp only: Ollama has no loading answer (answers.md item 60), and its check is not by status.
+describe("review fixes: llama.cpp", () => {
+  const k = LLAMA;
+
+  it("refuses a 500 with the llama.cpp mark with W122; only 503 is loading", async () => {
+    const theirs = await place(k, "error");
+    await own(theirs);
+    const health = await new Promise<http.IncomingMessage>((resolve, reject) =>
+      http.get(`${theirs.address}/health`, { agent: false }, (res) => (res.resume(), resolve(res))).on("error", reject),
+    );
+    expect([health.statusCode, health.headers.server]).toEqual([500, "llama.cpp"]);
+    const mine = await place(k, "", theirs.port);
+    const { s, lines } = serversAt(mine);
+    expect(await failure(s.ready(k.kind, live()))).toBe(T.notThatServer(k.kind, mine.address, file));
+    expect(lines).toEqual([]);
+    expect(mine.starts()).toBe(0);
+  });
+
+  it("says W121 when a loading server it did not start becomes ready after a wait", async () => {
+    const theirs = await place(k, "");
+    await own(theirs);
+    const mine = await place(k, "", theirs.port);
+    const { s, lines } = serversAt(mine);
+    const request = s.ready(k.kind, live());
+    await written(theirs.files.log, '"path":"/health"');
+    writeFileSync(theirs.files.ready, "");
+    await request;
+    expect(lines).toEqual([T.ready(k.kind)]);
+    expect(mine.starts()).toBe(0);
+  });
+
+  it("ends the wait on a loading server it did not start when a check's connection ends with no answer", async () => {
+    const server = await inProcess((req, res, n) => (n === 1 ? answerLoading(res) : drop(req)));
+    const program = await place(k, "");
+    const { s, lines } = servers(k, { address: server.address, command: program.command }, program.env);
+    await s.ready(k.kind, live());
+    expect(server.count()).toBe(2);
+    expect(lines).toEqual([]);
+    expect(program.starts()).toBe(0);
+  });
+
+  it("the session's end during a wait on a loading server it did not start gives W125", async () => {
+    const server = await inProcess((_, res) => answerLoading(res));
+    const { s } = servers(k, { address: server.address });
+    const request = failure(s.ready(k.kind, live()));
+    await server.asked(2);
+    s.stop();
+    expect(await request).toBe(T.stoppedWaiting(k.kind));
   });
 });

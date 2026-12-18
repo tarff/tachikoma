@@ -25,6 +25,8 @@
 //   redirect    answers every path with a redirect (307, as tests/mcp/fake.ts's redirect does) to /elsewhere
 //   status      answers every path with 404, the status the tests' stand-ins give a path they do not serve
 //               (tests/mcp/fake.ts, tests/memory/standin.mjs), with no identity: no `server` header, no body
+//   error       answers every path with 500 and its mark (llama.cpp), no body: a status that is neither ready nor
+//               loading (500 from the step 22 review, answers.md item 62)
 // Files the test names, by the same name with these endings (none is made here, and no timer runs: only these files and
 // a kill move it on):
 //   _READY  ready once it exists (needed by the plain mode, late-open, child and launcher)
@@ -65,6 +67,7 @@ const NEEDS = {
   silent: [],
   redirect: [],
   status: [],
+  error: [],
 };
 
 const write = (stream, text) => new Promise((resolve) => stream.write(text, resolve));
@@ -130,6 +133,7 @@ function reply(req, res) {
     res.writeHead(status, { ...mark, "content-type": "application/json" }).end(JSON.stringify(body));
   if (mode === "silent") return void say(`made-up: holding ${req.method} ${req.url}`);
   if (mode === "status") return void res.writeHead(404).end();
+  if (mode === "error") return void res.writeHead(500, mark).end();
   if (mode === "redirect") return void res.writeHead(307, { ...mark, location: "/elsewhere" }).end();
   // Ollama's port opens only once it is ready (UNMEASURED, an assumption: see the header).
   if (kind === "llama" && !existsSync(files.READY)) return void json(503, LOADING);
