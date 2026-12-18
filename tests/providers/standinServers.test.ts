@@ -1,12 +1,12 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, watch, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { afterAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { fromOpenAI } from "../../src/providers/openai.js";
-import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
+import { fileTempDir, RETRY_LIMIT_MS, RETRY_PAUSE_MS } from "../helpers.js";
 
 // Release 12c plan, step 21: the stand-in servers (tests/standin/llama.mjs and tests/standin/ollama.mjs), each started
 // on a port free at the time and ended by the test at its end by its recorded process ids, leaving no process.
@@ -25,8 +25,30 @@ const OK = '{"status":"ok"}';
 const RUNNING = "Ollama is running";
 const PATHS = ["/", "/health", "/v1/models", "/v1/chat/completions"];
 
+// Every start's files live here until the file's tests end, so its pid file can still be read after a test fails.
+const FILES = fileTempDir("tachi-server-");
+const startDir = () => mkdtempSync(path.join(FILES, "start-"));
 // Every process id a test has started or read from a pid file and not yet seen gone.
 const recorded = new Set<number>();
+// Every start's pid file, read again by each clean-up, so ids no test has read are ended too.
+const pidFiles = new Set<string>();
+// Ids seen gone, never recorded again: each may since belong to another program.
+const gone = new Set<number>();
+
+// A file's text, or nothing if it is not there yet.
+function text(file: string) {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+const idsIn = (file: string) => text(file).split(/\s+/).filter(Boolean).map(Number);
+
+// Records every id in every start's pid file that was not seen gone.
+function collect() {
+  for (const file of pidFiles) for (const id of idsIn(file)) if (!gone.has(id)) recorded.add(id);
+}
 
 // Running: off Windows a process that has ended but is not yet collected (state Z in /proc) is not running
 // (tests/workers/claudeRun.test.ts).
@@ -47,15 +69,25 @@ function alive(pid: number) {
 // The tests' retry (tests/helpers.ts): every 50 ms, for up to 2 s.
 const RETRY = { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS };
 
-// Kills every recorded process by its id and waits until each is gone, checking again after each pause of the retry.
+// Kills every recorded process and every one in the pid files by its id, and waits until each is gone, checking again
+// after each pause of the retry (the one clock wait here: it waits on the system to end a killed process). The files
+// are read again after each round, as a launcher killed while starting may have written its child's id meanwhile.
 async function endAll() {
-  const ids = [...recorded];
-  for (const pid of ids) if (alive(pid)) process.kill(pid);
-  await vi.waitFor(() => expect(ids.filter(alive)).toEqual([]), RETRY);
-  for (const pid of ids) recorded.delete(pid);
+  collect();
+  while (recorded.size) {
+    const ids = [...recorded];
+    for (const pid of ids) if (alive(pid)) process.kill(pid);
+    await vi.waitFor(() => expect(ids.filter(alive)).toEqual([]), RETRY);
+    for (const pid of ids) {
+      recorded.delete(pid);
+      gone.add(pid);
+    }
+    collect();
+  }
 }
 
 afterAll(async () => {
+  collect();
   const left = [...recorded].filter(alive);
   await endAll();
   expect(left).toEqual([]);
@@ -72,12 +104,14 @@ async function freePort(): Promise<number> {
 
 type Started = Awaited<ReturnType<typeof start>>;
 
-// Starts a stand-in in `mode` with its four files named in `dir` (none made), and only PATH and SystemRoot of the
+// Starts a stand-in in `mode` with its six files named in `dir` (none made), and only PATH and SystemRoot of the
 // test's own environment (answers.md item 31).
 async function start(k: Kind, mode: string, o: { dir?: string; env?: Record<string, string> } = {}) {
-  const dir = o.dir ?? tempDir("tachi-server-");
-  const files = { ready: path.join(dir, "ready"), open: path.join(dir, "open"), exit: path.join(dir, "exit") };
-  const pids = path.join(dir, "pids");
+  const dir = o.dir ?? startDir();
+  const at = (name: string) => path.join(dir, name);
+  const files = { ready: at("ready"), open: at("open"), exit: at("exit"), out: at("out"), log: at("log") };
+  const pids = at("pids");
+  pidFiles.add(pids);
   const port = await freePort();
   const env = {
     SystemRoot: process.env.SystemRoot,
@@ -87,6 +121,8 @@ async function start(k: Kind, mode: string, o: { dir?: string; env?: Record<stri
     [`${k.name}_OPEN`]: files.open,
     [`${k.name}_EXIT`]: files.exit,
     [`${k.name}_PIDS`]: pids,
+    [`${k.name}_OUT`]: files.out,
+    [`${k.name}_LOG`]: files.log,
     ...o.env,
   };
   const child = spawn(process.execPath, [k.file, String(port)], {
@@ -103,14 +139,14 @@ async function start(k: Kind, mode: string, o: { dir?: string; env?: Record<stri
   child.stderr!.setEncoding("utf8").on("data", (d: string) => (err += d));
   // Its code once it has ended and its output is closed.
   const closed = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
-  child.on("exit", () => recorded.delete(pid));
-  // The ids its starts wrote, each recorded for the end.
-  const ids = () => {
-    const read = readFileSync(pids, "utf8").split(/\s+/).filter(Boolean).map(Number);
-    for (const id of read) if (id !== pid) recorded.add(id);
-    return read;
-  };
-  return { child, port, dir, files, closed, ids, out: () => out, err: () => err, pids };
+  child.on("exit", () => {
+    recorded.delete(pid);
+    gone.add(pid);
+  });
+  // The ids its starts wrote (each clean-up reads them itself); the requests it logged.
+  const ids = () => idsIn(pids);
+  const log = () => text(files.log).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return { child, port, dir, files, closed, ids, log, out: () => out, err: () => err, pids };
 }
 
 // Resolves once the stand-in has said `text` on ordinary output; fails if it ends first.
@@ -137,10 +173,20 @@ function ask(port: number, at: string, method = "GET", body?: string): Promise<A
 }
 const refused = (port: number, at: string) => expect(ask(port, at)).rejects.toMatchObject({ code: "ECONNREFUSED" });
 const CHAT = JSON.stringify({ model: "made-up", messages: [{ role: "user", content: "hi" }] });
-// Waits for an answer from a process the test did not start itself (a launcher's child), checking again after each
-// pause of the tests' retry.
-const until = (port: number, at: string, status: number) =>
-  vi.waitFor(async () => expect((await ask(port, at)).status).toBe(status), RETRY);
+// Resolves once `file` holds `text` (a launcher's child's out file), told by a watch on its folder, as the stand-ins
+// wait on files, and looked at once more after the watch starts.
+function written(file: string, said: string): Promise<void> {
+  return new Promise((resolve) => {
+    const watcher = watch(path.dirname(file), () => look());
+    onTestFinished(() => watcher.close());
+    const look = () => {
+      if (!text(file).includes(said)) return;
+      watcher.close();
+      resolve();
+    };
+    look();
+  });
+}
 
 describe("the llama.cpp stand-in", () => {
   it("answers as Part C2 recorded: loading, then ready, every reply marked llama.cpp", async () => {
@@ -163,6 +209,10 @@ describe("the llama.cpp stand-in", () => {
     expect(fromOpenAI(JSON.parse(chat.body), "llamacpp").parts).toEqual([{ type: "text", text: "hello" }]);
     const other = await ask(s.port, "/made-up");
     expect([other.status, other.headers.server]).toEqual([404, "llama.cpp"]);
+    const logged = s.log();
+    expect(logged).toHaveLength(PATHS.length + 4);
+    expect(logged[0]).toEqual({ method: "GET", path: "/", body: "" });
+    expect(logged.at(-2)).toEqual({ method: "POST", path: "/v1/chat/completions", body: CHAT });
     expect(s.ids()).toEqual([s.child.pid]);
     await endAll();
   });
@@ -183,6 +233,11 @@ describe("the Ollama stand-in", () => {
     const chat = await ask(s.port, "/v1/chat/completions", "POST", CHAT);
     expect([chat.status, chat.headers.server]).toEqual([200, undefined]);
     expect(fromOpenAI(JSON.parse(chat.body), "ollama").parts).toEqual([{ type: "text", text: "hello" }]);
+    expect(s.log()).toEqual([
+      { method: "GET", path: "/", body: "" },
+      { method: "GET", path: "/v1/models", body: "" },
+      { method: "POST", path: "/v1/chat/completions", body: CHAT },
+    ]);
     expect(s.ids()).toEqual([s.child.pid]);
     await endAll();
   });
@@ -240,15 +295,21 @@ describe.each([LLAMA, OLLAMA])("both stand-ins' modes: $kind", (k) => {
     const ids = s.ids();
     expect(ids).toHaveLength(2);
     expect(ids[0]).toBe(s.child.pid);
-    if (k === LLAMA) await until(s.port, "/health", 503);
+    if (k === LLAMA) {
+      await written(s.files.out, listening(s.port));
+      expect((await ask(s.port, "/health")).status).toBe(503);
+    }
     writeFileSync(s.files.exit, "");
     expect(await s.closed).toBe(0);
     expect(alive(ids[1]!)).toBe(true);
     if (k === LLAMA) expect((await ask(s.port, "/health")).body).toBe(LOADING);
     else await refused(s.port, "/");
     writeFileSync(s.files.ready, "");
-    await until(s.port, r.at, 200);
-    expect((await ask(s.port, r.at)).body).toBe(r.body);
+    if (k === OLLAMA) await written(s.files.out, listening(s.port));
+    const a = await ask(s.port, r.at);
+    expect([a.status, a.body]).toEqual([200, r.body]);
+    // The child's requests are logged too.
+    expect(s.log().at(-1)).toEqual({ method: "GET", path: r.at, body: "" });
     // Its child counts no start of its own.
     expect(readFileSync(s.pids, "utf8").trim().split("\n")).toHaveLength(1);
     await endAll();
@@ -260,7 +321,8 @@ describe.each([LLAMA, OLLAMA])("both stand-ins' modes: $kind", (k) => {
     await says(s, STARTED);
     const ids = s.ids();
     writeFileSync(s.files.ready, "");
-    await until(s.port, r.at, 200);
+    await written(s.files.out, listening(s.port));
+    expect((await ask(s.port, r.at)).status).toBe(200);
     writeFileSync(s.files.exit, "");
     expect(await s.closed).toBe(0);
     const a = await ask(s.port, r.at);
@@ -318,15 +380,14 @@ describe.each([LLAMA, OLLAMA])("both stand-ins' modes: $kind", (k) => {
   });
 
   it("counts its starts in the file the test names, one line each", async () => {
-    const dir = tempDir("tachi-server-");
+    const dir = startDir();
     const first = await start(k, "", { dir });
     await says(first, STARTED);
     await endAll();
     const second = await start(k, "", { dir });
     await says(second, STARTED);
-    // Read without recording: the first one's id was seen gone, and may since belong to another program.
-    const lines = readFileSync(second.pids, "utf8").trim().split(/\s+/).map(Number);
-    expect(lines).toEqual([first.child.pid, second.child.pid]);
+    expect(second.ids()).toEqual([first.child.pid, second.child.pid]);
+    expect(text(second.pids).trim().split("\n")).toHaveLength(2);
     await endAll();
   });
 

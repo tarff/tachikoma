@@ -7,8 +7,9 @@
 //
 // tests/standin/ollama.mjs is this same program, told apart by the name of the file Node was started with: it answers
 // `/` with "Ollama is running" (the plan's Q9, from Ollama's documentation, not measured) and has no "loading" answer,
-// so its port stays closed until the ready file exists. Its model list and chat reply are invented, never measured, and
-// its replies carry no `server` header.
+// so its port stays closed until the ready file exists. That is UNMEASURED, an assumption: Ollama is not installed on
+// this PC, so how it answers while loading was never seen (answers.md item 60). Its model list and chat reply are
+// invented, never measured, and its replies carry no `server` header.
 //
 // TACHI_TEST_STANDIN_LLAMA (TACHI_TEST_STANDIN_OLLAMA for ollama.mjs) picks the mode:
 //   (unset)     as above
@@ -19,7 +20,7 @@
 //   child       starts a child of its own, which waits until killed, and records both process ids
 //   launcher    starts this program again as a detached child in the plain mode, records both process ids and opens no
 //               port itself; it exits when the exit file appears, which the test makes while the child still loads or
-//               after it answers ready. The child is given neither the exit file nor the pid file.
+//               after it answers ready. The child is given neither the exit file nor the pid file, and no output.
 //   silent      accepts a connection and never answers; for each request it says `made-up: holding <method> <path>`
 //   redirect    answers every path with a redirect (307, as tests/mcp/fake.ts's redirect does) to /elsewhere
 //   status      answers every path with 404, the status the tests' stand-ins give a path they do not serve
@@ -31,6 +32,11 @@
 //   _EXIT   in every mode, the program exits with code 0 once it exists (needed by launcher)
 //   _PIDS   each start appends one line to it: its own process id, then its child's in child and launcher modes; so its
 //           lines count the starts (needed by child and launcher)
+//   _OUT    each line said on ordinary output is also appended to it, the file opened and closed for each, so a watch
+//           on its folder sees it on Windows too (an append through a handle held open was not seen there); for the
+//           launcher's child, which has no output (needed by launcher, and kept for its child)
+//   _LOG    each request, once its body is read and before it is answered, appends one JSON line to it: its method,
+//           path and body (the launcher's child keeps it)
 // On ordinary output it says `made-up: started` once its ids are written and its exit file watched, and
 // `made-up: listening on http://127.0.0.1:<port>` once its port is open. An unknown mode, no port, or a needed file
 // not named is the test's mistake: said on error output, exit 2.
@@ -43,7 +49,8 @@ const kind = path.basename(process.argv[1]) === "ollama.mjs" ? "ollama" : "llama
 const NAME = `TACHI_TEST_STANDIN_${kind.toUpperCase()}`;
 const mode = process.env[NAME] ?? "";
 const named = (ending) => process.env[`${NAME}_${ending}`] || undefined;
-const files = { READY: named("READY"), OPEN: named("OPEN"), EXIT: named("EXIT"), PIDS: named("PIDS") };
+const ENDINGS = ["READY", "OPEN", "EXIT", "PIDS", "OUT", "LOG"];
+const files = Object.fromEntries(ENDINGS.map((ending) => [ending, named(ending)]));
 const port = process.argv[2] ?? "";
 // The cut for program output (MAX_TOOL_OUTPUT in src/exec/executor.ts); a test checks the flood passes it.
 const MAX_TOOL_OUTPUT = 30_000;
@@ -54,14 +61,17 @@ const NEEDS = {
   fail: [],
   flood: [],
   child: ["READY", "PIDS"],
-  launcher: ["READY", "PIDS", "EXIT"],
+  launcher: ["READY", "PIDS", "EXIT", "OUT"],
   silent: [],
   redirect: [],
   status: [],
 };
 
 const write = (stream, text) => new Promise((resolve) => stream.write(text, resolve));
-const say = (text) => write(process.stdout, `${text}\n`);
+async function say(text) {
+  if (files.OUT) appendFileSync(files.OUT, `${text}\n`);
+  await write(process.stdout, `${text}\n`);
+}
 // Blocks for good: only a kill ends it.
 const FOREVER = "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)";
 // Resolves once `name` is there, told by a watch on its folder, looked at once more after the watch starts.
@@ -106,14 +116,22 @@ const CHAT = {
 };
 
 function answer(req, res) {
-  req.resume();
+  let body = "";
+  req.setEncoding("utf8").on("data", (d) => (body += d));
+  req.on("end", () => {
+    if (files.LOG) appendFileSync(files.LOG, `${JSON.stringify({ method: req.method, path: req.url, body })}\n`);
+    reply(req, res);
+  });
+}
+
+function reply(req, res) {
   const mark = kind === "llama" ? { server: "llama.cpp" } : {};
   const json = (status, body) =>
     res.writeHead(status, { ...mark, "content-type": "application/json" }).end(JSON.stringify(body));
   if (mode === "silent") return void say(`made-up: holding ${req.method} ${req.url}`);
   if (mode === "status") return void res.writeHead(404).end();
   if (mode === "redirect") return void res.writeHead(307, { ...mark, location: "/elsewhere" }).end();
-  // Ollama's port opens only once it is ready.
+  // Ollama's port opens only once it is ready (UNMEASURED, an assumption: see the header).
   if (kind === "llama" && !existsSync(files.READY)) return void json(503, LOADING);
   const at = new URL(req.url, "http://127.0.0.1").pathname;
   if (kind === "llama" && at === "/health") return void json(200, { status: "ok" });
