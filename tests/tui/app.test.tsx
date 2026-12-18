@@ -20864,6 +20864,26 @@ describe("budget in the window", () => {
     );
   });
 
+  // Final review fix (answers.md item 92 (1)): with an unknown charge blocking too, named first among the blocks, the
+  // window still says W106 when the money set aside reaches the limit, deciding by the figures (spent plus set aside, in
+  // the same units as the limit), not by the name the controller keeps. The time limit is removed on the controller
+  // directly, as /budget refuses that while a key task runs, so the unknown path blocks beside the set-aside.
+  it("budget: says the set-aside line when money set aside reaches the limit, though an unknown charge blocks too", async () => {
+    const budget = new Budget({ limits: { cost: 10 * UNITS_PER_DOLLAR, time: 3_600_000 } });
+    const { app } = await mount([], { budget });
+    budget.settle({ usd: 4 });
+    budget.settle("unknown");
+    budget.startClaude("t1", "key");
+    budget.set("time", undefined);
+    expect(budget.snapshot().blocked).toBe("unknown");
+    await type(app, "hello");
+    await untilOnScreen(
+      app,
+      "The rest of the cost limit is set aside for t1 until it ends: $4.00 spent and $6.00 set aside, of $10.00. Stop " +
+        "it with /tasks stop, or raise the limit with /budget, to go on.",
+    );
+  });
+
   // Release 12c plan, step 10: /budget refuses a change that would break a running key task's rules, with W110, red,
   // changing nothing; QE's answer 1 (answers.md item 8). Each task is a Claude Code task on the stand-in `claude`
   // (tests/standin/claude.mjs), through a small script that answers the sign-in check as the real program would for the

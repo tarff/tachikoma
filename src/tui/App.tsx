@@ -598,13 +598,17 @@ export function App(props: AppProps) {
     // A limit that stopped or refused work (release 12a plan, step 20): its line (W1 to W4), red, from the controller's
     // figures. The event names the unknown path "cost" (cli.tsx), so a "cost" whose dollars have not run out is it, or
     // money set aside for a Claude Code task when that is what blocks (W106; release 12c plan, step 8's review,
-    // answers.md item 28 (d)). The event is sent while the controller still names it.
+    // answers.md item 28 (d)). The event is sent while the controller still names it. Set aside is told by the figures,
+    // spent plus set aside reaching the limit, all in the controller's units, as its own block is (budget.ts, #blockers),
+    // so an unknown charge named first does not hide it (final review, answers.md item 92 (1)).
     const onLimit = ({ limit }: Events["limit"][0]) => {
       const b = ui.budget;
       if (!b) return;
       const s = b.controller.snapshot();
       const notSpent = limit === "cost" && !(s.cost.max !== undefined && s.cost.used >= s.cost.max);
-      const reason = notSpent ? (s.blocked === "aside" ? "aside" : "unknown") : limit;
+      const aside = (s.aside ?? []).reduce((n, a) => n + a.units, 0);
+      const asideHit = aside > 0 && s.cost.max !== undefined && s.cost.used + aside >= s.cost.max;
+      const reason = notSpent ? (asideHit ? "aside" : "unknown") : limit;
       latest.current.endRun();
       latest.current.say({ text: limitLine(reason, s, b.controller.counts), color: "error", block: true });
     };
