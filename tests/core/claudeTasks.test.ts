@@ -1151,6 +1151,7 @@ describe("a Claude Code task in a box", () => {
   ] as const)("keeps %s's room, and a writer's copy unread, when its box's removal fails", async (name, start) => {
     const d = boxDocker();
     d.stopFails = true;
+    onTestFinished(() => ids(d).forEach((id) => atExit.boxes.delete(id))); // held for the exit's removal (answer 92 (2))
     if (name === "a writer") d.write = "new.txt";
     const w = world({ box: d, fits: (running) => running < 1 });
     const r = await start(w).done;
@@ -1162,6 +1163,7 @@ describe("a Claude Code task in a box", () => {
     } else expect(r.text).toMatch(after(workerName("plan"), planList(COST)));
     expect(ids(d)).toHaveLength(1);
     expect(removed(d)).toEqual(ids(d));
+    expect(atExit.boxes.has(ids(d)[0]!)).toBe(true);
     expect(await roomKept(w)).toBe(true);
   });
 

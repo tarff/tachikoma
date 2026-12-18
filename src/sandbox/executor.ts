@@ -434,13 +434,13 @@ export class DockerExecutor implements Executor {
     return { log, done, stop: () => stopping.abort(), stopsLater: true };
   }
 
-  // Removes the box. What it held that is kept lives in /work, a host folder (choice 18). A removal that fails leaves the
-  // box to the next launch's sweep; one that worked is recorded in the state (BoxState.removed). Gives whether the box is
-  // known gone, as BoxState.stopped tells it (release 12b plan, step 17): its removal worked, or Docker says it is not
-  // running; asked once the rest is removed.
+  // Removes the box. What it held that is kept lives in /work, a host folder (choice 18). A removal that fails stays for
+  // the exit's removal, then the next launch's sweep (final review, answers.md item 92 (2)); one that worked is recorded
+  // in the state (BoxState.removed). Gives whether the box is known gone, as BoxState.stopped tells it (release 12b plan,
+  // step 17): its removal worked, or Docker says it is not running; asked once the rest is removed.
   async stop(): Promise<boolean> {
-    boxes.delete(this.id);
     const got = await this.run(["rm", "-f", this.id]).catch(() => undefined);
+    if (got === "missing" || (got && got.code === 0)) boxes.delete(this.id);
     if (got && got !== "missing" && got.code === 0) this.state.removed = true;
     // Then the proxy, then the network, which Docker refuses while a container is joined to it (8c-2b plan, Step 5).
     // One that fails is left to the next launch's sweep.

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { Budget } from "../../src/core/budget.js";
 import { type Mode, PermissionGate } from "../../src/core/permissions.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
@@ -803,6 +803,23 @@ describe("startWriterBox", () => {
     const why = `${containerWhy("fatal: made-up failure")}. ${leftLine(["w0x"]).replace(/\.$/, "")}`;
     expect(await startWriterBox(INFO, { work }, "t3", "s1", run)).toEqual({ refused: why, gone: false });
     atExit.boxes.delete("w0x");
+  });
+
+  // Final review fix (answers.md item 92 (2)): a box whose removal Docker refused (an exit code, not a throw) stays in
+  // the exit's removal, so Tachikoma's end tries it again; one removed leaves it.
+  it("keeps a box whose removal Docker refused in the exit's removal, and lets go of one removed", async () => {
+    const work = path.join(tempDir("tachi-writerbox-start-"), "work");
+    let refuse = true;
+    const d = fake((a) => (a[0] === "rm" && refuse ? "Error: made-up refusal" : undefined));
+    onTestFinished(() => void atExit.boxes.delete("w0x"));
+    const got = await startWriterBox(INFO, { work }, "t3", "s1", d.run);
+    if ("refused" in got) throw new Error(got.refused);
+    await got.stop();
+    expect(d.calls).toContainEqual(["rm", "-f", "w0x"]);
+    expect(atExit.boxes.has("w0x")).toBe(true);
+    refuse = false;
+    await got.stop();
+    expect(atExit.boxes.has("w0x")).toBe(false);
   });
 
   // Release 12c plan, step 15: the start's optional settings, which a Claude Code task's box (claudeBox.ts) gives and

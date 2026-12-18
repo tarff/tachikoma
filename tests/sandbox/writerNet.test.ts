@@ -380,9 +380,11 @@ describe("a writer's network that cannot be set up", () => {
     const got = await startWriterBox(info(net), copy(), "t1", "s1", w.run);
     const own = w.created()[1]!;
     onTestFinished(() => void atExit.networks.delete(own));
+    onTestFinished(() => void atExit.boxes.delete("box-t1"));
     const why = `${networkWhy("the box's lookup did not reach the proxy")}. ${leftLine(["box-t1", own]).replace(/\.$/, "")}`;
     expect(got).toEqual({ refused: why, gone: false });
     expect(atExit.networks.has(own)).toBe(true);
+    expect(atExit.boxes.has("box-t1")).toBe(true);
   });
 
   it("names a network it could not remove after a box that would not start", async () => {
