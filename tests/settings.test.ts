@@ -424,6 +424,116 @@ describe("readSettings", () => {
     });
   });
 
+  // Release 12c plan, step 20 (A14, QF answer 1): the two local model servers, each an address and a start command. No
+  // mistake inside either shows the value, as an address may hold a password.
+  describe("local servers", () => {
+    const OBJECT = 'must be an object, such as {"address": "http://127.0.0.1:<port>", "command": "<your start command>"}';
+    const ADDRESS =
+      'must be an http:// or https:// address in quotes, with no user name or password, such as "http://127.0.0.1:<port>"';
+    const COMMAND = "must be your start command, as text in quotes";
+    const SAME = 'settings.json: "llamaServer" and "ollamaServer" have the same address; each needs its own';
+
+    it("local servers: reads both entries, the address required for llamaServer only", () => {
+      const llamaServer = { address: "http://127.0.0.1:8080", command: "llama-server -m model.gguf --port 8080" };
+      expect(read({ llamaServer, ollamaServer: { address: "https://127.0.0.1:9000" } })).toEqual({
+        settings: { llamaServer, ollamaServer: { address: "https://127.0.0.1:9000" } },
+        warnings: [],
+      });
+      expect(read({ llamaServer: { address: "http://127.0.0.1:8080" } })).toEqual({
+        settings: { llamaServer: { address: "http://127.0.0.1:8080" } },
+        warnings: [],
+      });
+      expect(read({ ollamaServer: {} })).toEqual({ settings: { ollamaServer: {} }, warnings: [] });
+      expect(read({ ollamaServer: { command: "ollama serve" } })).toEqual({ settings: { ollamaServer: { command: "ollama serve" } }, warnings: [] });
+      expect(read({})).toEqual({ settings: {}, warnings: [] });
+    });
+
+    it("local servers: keeps the command character for character", () => {
+      const command = '  "C:\\Program Files\\llama\\llama-server.exe"  -m "D:\\models\\qwen é.gguf" --port 8080\t--ctx-size 4096 \'x\'  ';
+      const r = readSettings(JSON.stringify({ llamaServer: { address: "http://127.0.0.1:8080", command } }));
+      expect("settings" in r && r.settings.llamaServer?.command).toBe(command);
+      const empty = read({ ollamaServer: { command: "" } });
+      expect("settings" in empty && empty.settings.ollamaServer?.command).toBe("");
+    });
+
+    it("local servers: says each W116 line exactly, with no value shown", () => {
+      for (const name of ["llamaServer", "ollamaServer"]) {
+        for (const bad of ["http://127.0.0.1:8080", 1, null, true, [], ["http://127.0.0.1:8080"]]) {
+          expect(problem({ [name]: bad })).toBe(`settings.json: "${name}" ${OBJECT}`);
+        }
+        for (const bad of [8080, null, true, {}, ["http://127.0.0.1:8080"], "", "127.0.0.1:8080", "localhost", "ftp://127.0.0.1:21", "file:///x", "http://"]) {
+          expect(problem({ [name]: { address: bad } })).toBe(`settings.json: "${name}.address" ${ADDRESS}`);
+        }
+        for (const bad of [1, null, false, [], ["llama-server"], { run: "llama-server" }]) {
+          expect(problem({ [name]: { address: "http://127.0.0.1:8080", command: bad } })).toBe(`settings.json: "${name}.command" ${COMMAND}`);
+        }
+      }
+      expect(problem({ llamaServer: {} })).toBe('settings.json: "llamaServer" needs an "address"');
+      expect(problem({ llamaServer: { command: "llama-server" } })).toBe('settings.json: "llamaServer" needs an "address"');
+      expect(problem({ llamaServer: { address: "http://127.0.0.1:8080" }, ollamaServer: { address: "http://127.0.0.1:8080" } })).toBe(SAME);
+    });
+
+    it("local servers: never shows an address's user name or password", () => {
+      const secret = ["alice", "s3cr3t-pw"];
+      const addresses = ["http://alice:s3cr3t-pw@127.0.0.1:8080", "https://alice@127.0.0.1:8080", "http://:s3cr3t-pw@127.0.0.1:8080"];
+      for (const name of ["llamaServer", "ollamaServer"]) {
+        for (const address of addresses) {
+          const said = [
+            problem({ [name]: { address } }),
+            // Wrong in another way while the address holds them: its command, its type, the whole object's.
+            problem({ [name]: { address, command: 5 } }),
+            problem({ [name]: { command: [address], address } }),
+            problem({ [name]: [address] }),
+            problem({ [name]: address }),
+          ];
+          for (const text of said) {
+            expect(text).toBeTruthy();
+            for (const s of secret) expect(text).not.toContain(s);
+          }
+        }
+      }
+    });
+
+    it("local servers: reads an address with a trailing slash as the one without", () => {
+      expect(read({ llamaServer: { address: "http://127.0.0.1:8080/" } })).toEqual(read({ llamaServer: { address: "http://127.0.0.1:8080" } }));
+      expect(read({ ollamaServer: { address: "http://127.0.0.1:9000/" } })).toEqual({
+        settings: { ollamaServer: { address: "http://127.0.0.1:9000" } },
+        warnings: [],
+      });
+    });
+
+    it("local servers: reads http://[::1]:<port>", () => {
+      expect(read({ llamaServer: { address: "http://[::1]:8080" } })).toEqual({
+        settings: { llamaServer: { address: "http://[::1]:8080" } },
+        warnings: [],
+      });
+    });
+
+    it("local servers: refuses the two settings at one address, Ollama's default when it gives none", () => {
+      expect(problem({ llamaServer: { address: "http://127.0.0.1:8080/" }, ollamaServer: { address: "http://127.0.0.1:8080" } })).toBe(SAME);
+      expect(problem({ ollamaServer: { address: "http://127.0.0.1:8080" }, llamaServer: { address: "http://127.0.0.1:8080/" } })).toBe(SAME);
+      expect(problem({ llamaServer: { address: "http://localhost:11434/" }, ollamaServer: {} })).toBe(SAME);
+      expect(read({ llamaServer: { address: "http://localhost:11434" } })).toEqual({
+        settings: { llamaServer: { address: "http://localhost:11434" } },
+        warnings: [],
+      });
+      expect(read({ llamaServer: { address: "http://127.0.0.1:8080" }, ollamaServer: {} })).toEqual({
+        settings: { llamaServer: { address: "http://127.0.0.1:8080" }, ollamaServer: {} },
+        warnings: [],
+      });
+    });
+
+    it("local servers: leaves out a name it does not know, with a warning, and keeps the rest", () => {
+      expect(read({ llamaServer: { address: "http://127.0.0.1:8080", port: 8080 }, ollamaServer: { model: "x" } })).toEqual({
+        settings: { llamaServer: { address: "http://127.0.0.1:8080" }, ollamaServer: {} },
+        warnings: [
+          'settings.json: "llamaServer.port" is not a setting; it was left out',
+          'settings.json: "ollamaServer.model" is not a setting; it was left out',
+        ],
+      });
+    });
+  });
+
   // Release 8b plan, Task 1: the hooks themselves are read in src/hooks/config.ts (tests/hooks/config.test.ts).
   describe("hooks and disableAllHooks", () => {
     it("applies the other entries when hooks holds only events Tachikoma does not run", () => {

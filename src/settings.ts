@@ -88,7 +88,23 @@ export interface Settings {
   // The Claude Code workers the lead may hand tasks to, each once, as --workers gives them (release 12c plan, step 2; Q5
   // answer 1). Read at the launch only, so a live edit says it waits for the next one (W115).
   workers?: string[];
+  // The local model servers (release 12c plan, step 20; A14): llama.cpp's always has its address, Ollama's may leave it
+  // to Ollama's default. Read at the launch only, so a live edit says it waits for the next one (W115).
+  llamaServer?: LocalServer & { address: string };
+  ollamaServer?: LocalServer;
 }
+
+// A local model server as the user wrote it (release 12c plan, step 20): its address, the server's base with no /v1 and
+// no user name or password, a trailing slash dropped so two spellings of one place compare equal; and the user's own
+// start command, kept exactly as written.
+export interface LocalServer {
+  address?: string;
+  command?: string;
+}
+
+// Ollama's address when its setting gives none: today's, PRESETS.ollama's base (src/providers/openai.ts) without its /v1
+// (A14).
+const OLLAMA_ADDRESS = "http://localhost:11434";
 
 // The box's limits as the user wrote them (release 7 plan, Task 12): memory in Docker's own units, g or m. Each one
 // left out is the default for the Docker in use, and each one given is checked against it at the launch (choice 75,
@@ -154,6 +170,8 @@ export function readSettings(text: string, env: NodeJS.ProcessEnv = process.env)
         }
         settings.workers = workerList(value, entry);
       }
+      else if (name === "llamaServer") settings.llamaServer = localServer(name, entry, value, warnings) as LocalServer & { address: string };
+      else if (name === "ollamaServer") settings.ollamaServer = localServer(name, entry, value, warnings);
       else if (name === "hooks") settings.hooks = readHooks(entry, value, warnings, (hooksLeftOut = []));
       else if (
         name === "disableAllHooks" || name === "fileCheckpointingEnabled" || name === "superpowers" || name === "search"
@@ -163,6 +181,11 @@ export function readSettings(text: string, env: NodeJS.ProcessEnv = process.env)
       } else if (name === "mcpServers") settings.mcpServers = readServers(SETTINGS, value, env, warnings);
       else if (name === "memory") settings.memory = memory(entry, value, warnings);
       else warnings.push(`${entry} is not a setting; it was left out`);
+    }
+    // W116's last line: one address for both servers, Ollama's default where its setting gives none.
+    const { llamaServer: llama, ollamaServer: ollama } = settings;
+    if (llama && ollama && llama.address === (ollama.address ?? OLLAMA_ADDRESS)) {
+      throw new Error(`${SETTINGS}: "llamaServer" and "ollamaServer" have the same address; each needs its own`);
     }
   } catch (err) {
     return { problem: errorText(err) };
@@ -308,4 +331,33 @@ function memory(entry: string, value: unknown, warnings: string[]): boolean | { 
     throw wrongType(`${entry}: "use"`, "the full path to your mempalace-mcp program", use);
   }
   return { use };
+}
+
+// A local model server (release 12c plan, step 20; A14): an object with an address, needed for llamaServer only, and a
+// start command. Other names in it are left out with a warning, as the file's own are. A mistake inside it is said in
+// W116's form with no value shown (QF answer 1), never through wrongType, as an address may hold a password.
+function localServer(name: "llamaServer" | "ollamaServer", entry: string, value: unknown, warnings: string[]): LocalServer {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${entry} must be an object, such as {"address": "http://127.0.0.1:<port>", "command": "<your start command>"}`);
+  }
+  const server: LocalServer = {};
+  for (const [inner, v] of Object.entries(value)) {
+    const part = `${SETTINGS}: ${JSON.stringify(`${name}.${inner}`)}`;
+    if (inner === "address") server.address = serverAddress(part, v);
+    else if (inner === "command") {
+      if (typeof v !== "string") throw new Error(`${part} must be your start command, as text in quotes`);
+      server.command = v;
+    } else warnings.push(`${part} is not a setting; it was left out`);
+  }
+  if (name === "llamaServer" && server.address === undefined) throw new Error(`${entry} needs an "address"`);
+  return server;
+}
+
+// An http:// or https:// address with no user name or password, kept as written with a trailing slash dropped.
+function serverAddress(part: string, value: unknown): string {
+  const url = typeof value === "string" ? URL.parse(value) : null;
+  if (!url || (url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) {
+    throw new Error(`${part} must be an http:// or https:// address in quotes, with no user name or password, such as "http://127.0.0.1:<port>"`);
+  }
+  return (value as string).replace(/\/$/, "");
 }

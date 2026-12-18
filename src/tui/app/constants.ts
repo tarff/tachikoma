@@ -183,12 +183,13 @@ export const isCommand = (text: string, skill: (first: string) => boolean = () =
 // launch too (release 10 plan, step 7 and question Q13). search is release 11's, here for its line, as it waits for
 // the next launch too (release 11 plan, step 16). timeLimitCounts is release 12a's, here for its line, as it waits for
 // the next launch too (release 12a plan, step 8; the plan's A11). workers is release 12c's, here for its line, as it
-// waits for the next launch too (release 12c plan, step 2; W115).
+// waits for the next launch too (release 12c plan, step 2; W115). llamaServer and ollamaServer are release 12c's too, here
+// for their line, as they wait for the next launch (release 12c plan, step 20; W115).
 export const LIVE = [
   "lead", "mode", "sandbox", "network", "allowedSites", "judge", "effort", "fallback", "worker", "maxTasks",
   "status", "screen", "scrollSpeed", "editorMode", "vimInsertModeRemaps", "editor", "dangerousCommands", "autoCompactWindow",
   "hooks", "disableAllHooks", "mcpServers", "theme", "memory", "fileCheckpointingEnabled", "superpowers", "search",
-  "timeLimitCounts", "workers",
+  "timeLimitCounts", "workers", "llamaServer", "ollamaServer",
 ] as const;
 export const FROM = ` (from ${SETTINGS})`;
 
