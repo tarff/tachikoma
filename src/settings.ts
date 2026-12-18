@@ -368,10 +368,11 @@ function localServer(name: "llamaServer" | "ollamaServer", entry: string, value:
 // An http:// or https:// address with no user name or password, kept as written with a trailing slash dropped. It is
 // the server's base, with nothing after the port but that slash (A14): Tachikoma adds /v1 itself (release 12c plan,
 // step 23; answers.md item 65), so a path, a query or a fragment, even an empty one, is refused. So is any "\", which
-// the reader takes for "/" and the drop below keeps (answers.md item 66).
+// the reader takes for "/" and the drop below keeps (answers.md item 66), and any white space or control character
+// before or after it, which the reader drops and the address kept would hold (Codex review, answers.md item 98 (3)).
 function serverAddress(part: string, value: unknown): string {
   const url = typeof value === "string" ? URL.parse(value) : null;
-  const based = url?.pathname === "/" && !/[?#\\]/.test(value as string);
+  const based = url?.pathname === "/" && !/[?#\\]|^[\x00-\x20]|[\x00-\x20]$/.test(value as string);
   if (!url || (url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || !based) {
     throw new Error(`${part} must be an http:// or https:// address in quotes, with no user name or password, such as "http://127.0.0.1:<port>"`);
   }

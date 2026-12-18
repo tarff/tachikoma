@@ -522,6 +522,17 @@ describe("readSettings", () => {
       }
     });
 
+    // Codex review fix (answers.md item 98 (3)): the address reader drops white space around an address, which the
+    // address kept as written would still hold, so any is refused with W116's address line.
+    it("local servers: refuses an address with white space before or after it", () => {
+      const spaced = ["http://127.0.0.1:8080 ", " http://127.0.0.1:8080", "http://127.0.0.1:8080\t", "\nhttp://127.0.0.1:8080", "http://127.0.0.1:8080/ "];
+      for (const name of ["llamaServer", "ollamaServer"]) {
+        for (const address of spaced) {
+          expect([address, problem({ [name]: { address } })]).toEqual([address, `settings.json: "${name}.address" ${ADDRESS}`]);
+        }
+      }
+    });
+
     it("local servers: reads http://[::1]:<port>", () => {
       expect(read({ llamaServer: { address: "http://[::1]:8080" } })).toEqual({
         settings: { llamaServer: { address: "http://[::1]:8080" } },
