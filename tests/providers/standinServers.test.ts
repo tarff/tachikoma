@@ -30,10 +30,9 @@ const FILES = fileTempDir("tachi-server-");
 const startDir = () => mkdtempSync(path.join(FILES, "start-"));
 // Every process id a test has started or read from a pid file and not yet seen gone.
 const recorded = new Set<number>();
-// Every start's pid file, read again by each clean-up, so ids no test has read are ended too.
-const pidFiles = new Set<string>();
-// Ids seen gone, never recorded again: each may since belong to another program.
-const gone = new Set<number>();
+// Every start's pid file, with how many of its lines were read, read again by each clean-up, so ids no test has read
+// are ended too.
+const pidFiles = new Map<string, number>();
 
 // A file's text, or nothing if it is not there yet.
 function text(file: string) {
@@ -45,9 +44,15 @@ function text(file: string) {
 }
 const idsIn = (file: string) => text(file).split(/\s+/).filter(Boolean).map(Number);
 
-// Records every id in every start's pid file that was not seen gone.
+// Records the ids on each start's pid file's whole lines not read before. Each line is read once, so an id already
+// ended is never recorded again, as it may since belong to another program, while a later start the system gives the
+// same id is still recorded (tests/providers/localServers.test.ts, answers.md item 72).
 function collect() {
-  for (const file of pidFiles) for (const id of idsIn(file)) if (!gone.has(id)) recorded.add(id);
+  for (const [file, read] of pidFiles) {
+    const lines = text(file).split("\n").slice(0, -1);
+    for (const line of lines.slice(read)) for (const id of line.split(/\s+/).filter(Boolean)) recorded.add(Number(id));
+    pidFiles.set(file, lines.length);
+  }
 }
 
 // Running: off Windows a process that has ended but is not yet collected (state Z in /proc) is not running
@@ -78,10 +83,7 @@ async function endAll() {
     const ids = [...recorded];
     for (const pid of ids) if (alive(pid)) process.kill(pid);
     await vi.waitFor(() => expect(ids.filter(alive)).toEqual([]), RETRY);
-    for (const pid of ids) {
-      recorded.delete(pid);
-      gone.add(pid);
-    }
+    for (const pid of ids) recorded.delete(pid);
     collect();
   }
 }
@@ -111,7 +113,7 @@ async function start(k: Kind, mode: string, o: { dir?: string; env?: Record<stri
   const at = (name: string) => path.join(dir, name);
   const files = { ready: at("ready"), open: at("open"), exit: at("exit"), out: at("out"), log: at("log") };
   const pids = at("pids");
-  pidFiles.add(pids);
+  pidFiles.set(pids, 0);
   const port = await freePort();
   const env = {
     SystemRoot: process.env.SystemRoot,
@@ -139,9 +141,10 @@ async function start(k: Kind, mode: string, o: { dir?: string; env?: Record<stri
   child.stderr!.setEncoding("utf8").on("data", (d: string) => (err += d));
   // Its code once it has ended and its output is closed.
   const closed = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+  // Its own pid file line, written before it could exit, is read first, so its id is not recorded again.
   child.on("exit", () => {
+    collect();
     recorded.delete(pid);
-    gone.add(pid);
   });
   // The ids its starts wrote (each clean-up reads them itself); the requests it logged.
   const ids = () => idsIn(pids);

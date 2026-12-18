@@ -43,11 +43,10 @@ const FAIL_LINES = ["made-up: loading the model", "made-up: the model could not 
 
 // Every start's files live here until the file's tests end, so a pid file can still be read after a test fails.
 const FILES = fileTempDir("tachi-server-");
-// Every process id read from a pid file or started here and not yet seen gone; every pid file; ids seen gone, never
-// recorded again, as each may since belong to another program.
+// Every process id read from a pid file or started here and not yet seen gone; every pid file, with how many of its
+// lines were read.
 const recorded = new Set<number>();
-const pidFiles = new Set<string>();
-const gone = new Set<number>();
+const pidFiles = new Map<string, number>();
 
 function text(file: string) {
   try {
@@ -58,8 +57,16 @@ function text(file: string) {
 }
 const idsIn = (file: string) => text(file).split(/\s+/).filter(Boolean).map(Number);
 
+// Records the ids on each pid file's whole lines not read before. Each line is read once, so an id already ended is
+// never recorded again, as it may since belong to another program, while a later start the system gives the same id
+// is still recorded: the system gives ids again within one run of this file, and a launcher's child left out that way
+// was left running (answers.md item 72).
 function collect() {
-  for (const file of pidFiles) for (const id of idsIn(file)) if (!gone.has(id)) recorded.add(id);
+  for (const [file, read] of pidFiles) {
+    const lines = text(file).split("\n").slice(0, -1);
+    for (const line of lines.slice(read)) for (const id of line.split(/\s+/).filter(Boolean)) recorded.add(Number(id));
+    pidFiles.set(file, lines.length);
+  }
 }
 
 // Running: off Windows a process that has ended but is not yet collected (state Z in /proc) is not running
@@ -89,10 +96,7 @@ async function endAll() {
     const ids = [...recorded];
     for (const pid of ids) if (alive(pid)) process.kill(pid);
     await vi.waitFor(() => expect(ids.filter(alive)).toEqual([]), RETRY);
-    for (const pid of ids) {
-      recorded.delete(pid);
-      gone.add(pid);
-    }
+    for (const pid of ids) recorded.delete(pid);
     collect();
   }
 }
@@ -136,7 +140,7 @@ async function place(k: Kind, mode: string, port?: number) {
   const dir = mkdtempSync(path.join(FILES, "start-"));
   const at = (name: string) => path.join(dir, name);
   const files = { ready: at("ready"), open: at("open"), exit: at("exit"), pids: at("pids"), out: at("out"), log: at("log") };
-  pidFiles.add(files.pids);
+  pidFiles.set(files.pids, 0);
   const p = port ?? (await freePort());
   const env: NodeJS.ProcessEnv = {
     SystemRoot: process.env.SystemRoot,
@@ -164,9 +168,10 @@ async function own(p: Place) {
   const child = spawn(process.execPath, [p.k.file, String(p.port)], { env: p.env, stdio: "ignore", windowsHide: true });
   const pid = child.pid!;
   recorded.add(pid);
+  // Its own pid file line, written before it could exit, is read first, so its id is not recorded again.
   child.on("exit", () => {
+    collect();
     recorded.delete(pid);
-    gone.add(pid);
   });
   onTestFinished(endAll);
   await written(p.files.out, listening(p.port));
@@ -624,7 +629,6 @@ describe.each([LLAMA, OLLAMA])("review fixes: $kind", (k) => {
     // It ends by itself, or the test runs out of its time.
     const code = await new Promise((resolve) => session.on("exit", resolve));
     recorded.delete(pid);
-    gone.add(pid);
     expect(out).toContain(T.startEnded(k.kind, 0, []));
     expect(code).toBe(0);
     expect(alive(idsIn(p.files.pids)[1]!)).toBe(true);

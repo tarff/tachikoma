@@ -637,8 +637,9 @@ describe("the llamacpp provider, and ollama through its setting", () => {
   const N_CTX = 32768;
   const FILES = fileTempDir("tachi-server-");
   const recorded = new Set<number>();
-  const pidFiles = new Set<string>();
-  const gone = new Set<number>();
+  // Every pid file, with how many of its lines were read: each line once, so an ended id is never recorded again while
+  // a later start given the same id still is (tests/providers/localServers.test.ts, answers.md item 72).
+  const pidFiles = new Map<string, number>();
   const text = (file: string) => {
     try {
       return readFileSync(file, "utf8");
@@ -647,7 +648,11 @@ describe("the llamacpp provider, and ollama through its setting", () => {
     }
   };
   const collect = () => {
-    for (const file of pidFiles) for (const id of text(file).split(/\s+/).filter(Boolean).map(Number)) if (!gone.has(id)) recorded.add(id);
+    for (const [file, read] of pidFiles) {
+      const lines = text(file).split("\n").slice(0, -1);
+      for (const line of lines.slice(read)) for (const id of line.split(/\s+/).filter(Boolean)) recorded.add(Number(id));
+      pidFiles.set(file, lines.length);
+    }
   };
   const alive = (pid: number) => {
     try {
@@ -665,10 +670,7 @@ describe("the llamacpp provider, and ollama through its setting", () => {
       const ids = [...recorded];
       for (const pid of ids) if (alive(pid)) process.kill(pid);
       await vi.waitFor(() => expect(ids.filter(alive)).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
-      for (const pid of ids) {
-        recorded.delete(pid);
-        gone.add(pid);
-      }
+      for (const pid of ids) recorded.delete(pid);
       collect();
     }
   }
@@ -699,7 +701,7 @@ describe("the llamacpp provider, and ollama through its setting", () => {
     const dir = mkdtempSync(path.join(FILES, "start-"));
     const files = { ready: path.join(dir, "ready"), pids: path.join(dir, "pids"), log: path.join(dir, "log") };
     writeFileSync(files.ready, "");
-    pidFiles.add(files.pids);
+    pidFiles.set(files.pids, 0);
     const port = await freePort();
     const env: NodeJS.ProcessEnv = {
       SystemRoot: process.env.SystemRoot,
