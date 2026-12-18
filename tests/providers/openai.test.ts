@@ -769,6 +769,16 @@ describe("the llamacpp provider, and ollama through its setting", () => {
     expect(provider.id).toBe("llamacpp:my-model");
   });
 
+  // Codex review fix (answers.md item 95 (1)): a request the session has made ready already (madeReady, set right after
+  // its own readiness step) is sent with no second readiness check, so a server that has gone since is not started
+  // during that request: the request fails as one to a server not there, and only a next request may start it.
+  it("starts nothing for a request the session made ready already, failing as nothing answers", async () => {
+    const s = await standIn(LLAMA);
+    const provider = createProvider("llamacpp:my-model", { servers: s.servers });
+    await expect(provider.complete({ ...req, madeReady: true })).rejects.toThrow(`Could not reach ${s.address}/v1 (`);
+    expect([s.starts(), s.lines]).toEqual([0, []]);
+  });
+
   // Answers.md item 65 (Q23-2, Q23-3): the first listed id, read after the server is made ready, before every request;
   // the listing is not a request the budget counts, and each reply settles at $0 under the id as written.
   it("sends llamacpp alone the listed model name, read before every request, its id kept as written", async () => {

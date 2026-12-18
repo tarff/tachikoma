@@ -2031,7 +2031,10 @@ export class Session {
       // The line for pictures left out (release 6 design, "The whole request"); the conversation keeps them all.
       const leftOut = (n: number, over: string) =>
         bus.emit("note", `${n} ${n === 1 ? "picture was" : "pictures were"} left out of this request to fit ${over}.`);
-      const turn = await provider.complete({ ...req, leftOut });
+      // The turn's own request follows the lead's get-ready step (above, before the size lookup), so it is marked made
+      // ready; a rescue's, sent with its own history, never had the step (Codex review, answers.md item 95 (1)).
+      const madeReady = history === undefined && provider.ready ? { madeReady: true } : {};
+      const turn = await provider.complete({ ...req, leftOut, ...madeReady });
       // By the model that answered, so a fallback's numbers never become the lead's ratio (choice 17).
       this.#sizes.learn(turn.servedBy ?? provider.id, chars, turn.usage);
       for (const d of turn.declined ?? []) bus.emit("usage", d);

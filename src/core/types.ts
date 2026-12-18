@@ -164,6 +164,10 @@ export interface CompletionRequest {
   // An optional request (the lesson question, the skill offer): the budget's refusal of it is not reported as hitting
   // the limit (release 12a plan, step 9; A10).
   optional?: boolean;
+  // The session made the provider's server ready for this request right before its size lookup (Provider.ready), so
+  // the provider does not ask again within it; a server gone since is then found by the next request (Codex review,
+  // answers.md item 95 (1)). Every other caller leaves it out and keeps the provider's own check.
+  madeReady?: boolean;
 }
 
 export interface Provider {

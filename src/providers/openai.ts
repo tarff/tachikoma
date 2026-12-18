@@ -179,10 +179,11 @@ export class OpenAIProvider implements Provider {
   }
 
   // The request is fitted before the meter's run, as Anthropic's is (release 12a plan, step 10), so only the sending is
-  // inside it. A local server is made ready first, and llamacpp alone's model name read then, before every request
-  // (answers.md item 65): neither is a request the budget counts.
+  // inside it. A local server is made ready first, unless the session just did for this request (madeReady), and
+  // llamacpp alone's model name read then, before every request (answers.md item 65): neither is a request the budget
+  // counts.
   async complete(req: CompletionRequest): Promise<Turn> {
-    await this.ready?.(req.signal);
+    if (!req.madeReady) await this.ready?.(req.signal);
     const model = this.model || (await this.#served(req.signal));
     const { system, messages, tools } = req;
     const specs: ChatCompletionTool[] = tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.inputSchema } }));

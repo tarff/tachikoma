@@ -1756,6 +1756,18 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       expect([summaries, errors]).toEqual([[], []]);
     });
 
+    // Codex review fix (answers.md item 95 (1)): the request right after the step is marked as made ready, so the
+    // provider does not ask again within it; a lead without the step gets no mark.
+    it("marks the request after the step as made ready, and a lead without the step's not", async () => {
+      for (const withReady of [true, false]) {
+        const { lead } = stopping([reply("done")], withReady);
+        const { session } = await setup(lead);
+        await session.send("hi");
+        expect(lead.seen).toHaveLength(1);
+        expect(lead.seen[0]!.madeReady).toBe(withReady ? true : undefined);
+      }
+    });
+
     it("ends the turn with the step's failure as the request's, sending nothing", async () => {
       const lead = Object.assign(new Lead("fake:a", [reply("not asked")], 700), {
         ready: async () => Promise.reject(new Error("Nothing answers at http://127.0.0.1:1")),
