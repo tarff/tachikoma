@@ -20988,6 +20988,29 @@ describe("budget in the window", () => {
     });
   });
 
+  // Codex review fix (answers.md items 98 (1) and 99): with the dollar limit and then the time limit removed while a
+  // capped key task runs, setting the dollar limit again is refused with W110e, red, the limits unchanged.
+  it("budget: a dollar limit set again is refused with W110e, red, while a capped key task runs with no time limit", async () => {
+    await inColour(1, async () => {
+      const budget = new Budget({ limits: { cost: 10 * UNITS_PER_DOLLAR, time: 3_600_000 } });
+      const { app, tasks } = await mount([], { budget, ...priced() });
+      await claudeTask(tasks, { form: "key" });
+      expect(budget.snapshot().aside).toEqual([{ id: "t1", units: 10 * UNITS_PER_DOLLAR }]);
+      await type(app, "/budget cost off");
+      await untilOnScreen(app, "Cost limit removed.");
+      await type(app, "/budget time off");
+      await untilOnScreen(app, "Time limit removed.");
+      await type(app, "/budget cost 10");
+      await untilOnScreen(
+        app,
+        "The cost limit was not set: t1 (Claude Code on the API key) is running with no time limit, and time is the " +
+          "only limit Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks stop t1.",
+      );
+      expect(app.lastFrame()).toContain("\u001b[31mThe cost limit was not set:");
+      expect([budget.snapshot().cost.max, budget.snapshot().time.max]).toEqual([undefined, undefined]);
+    });
+  });
+
   it("budget: removing the time limit goes through while only a plan task runs, the cost limit staying", async () => {
     const budget = new Budget({ limits: { time: 3_600_000, cost: 10 * UNITS_PER_DOLLAR } });
     const { app, tasks } = await mount([], { budget, ...priced() });

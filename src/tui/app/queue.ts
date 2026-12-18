@@ -5,8 +5,8 @@ import { withLock } from "../../auth/lock.js";
 import { leadGone, type Opened, tidyOpened } from "../../clilib.js";
 import { BudgetRefusal, type KeyBreak } from "../../core/budget.js";
 import {
-  BUDGET_NAMES, BUDGET_USAGE, budgetLines, costCapMissing, costNotChanged, costNotSet, limitRemoved, limitSet, notLead,
-  notRemoved, parseCost, parseRequests, parseTime, requestsNeedTime, timeStays,
+  BUDGET_NAMES, BUDGET_USAGE, budgetLines, costCapMissing, costNeedsTime, costNotChanged, costNotSet, limitRemoved, limitSet,
+  notLead, notRemoved, parseCost, parseRequests, parseTime, requestsNeedTime, timeStays,
 } from "../../core/budgetText.js";
 import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
@@ -83,6 +83,7 @@ const keyTaskBroken = (ui: UI, b: KeyBreak) => {
   const worker = workerName("key", readWorker(t?.kind === "subagent" ? t.model : "")?.model);
   if (b.rule === "lower") return costNotChanged(b.id, worker, b.aside, b.least, b.spent, b.allAside);
   if (b.rule === "uncapped") return costCapMissing(b.id, worker);
+  if (b.rule === "costTime") return costNeedsTime(b.id, worker);
   return b.rule === "time" ? timeStays(b.id, worker) : requestsNeedTime(b.id, worker);
 };
 

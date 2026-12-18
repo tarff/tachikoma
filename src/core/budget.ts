@@ -131,7 +131,7 @@ export type ClaudeStart =
 // A /budget change that would break a running key task's rules (W110), and the task to name.
 export type KeyBreak =
   | { rule: "lower"; id: string; aside: number; least: number; spent: number; allAside: number }
-  | { rule: "uncapped" | "time" | "requests"; id: string };
+  | { rule: "uncapped" | "costTime" | "time" | "requests"; id: string };
 
 const HARD: readonly Reason[] = ["time", "cost"];
 const sum = (a: { units: number }[]) => a.reduce((n, x) => n + x.units, 0);
@@ -316,7 +316,8 @@ export class Budget {
   // Whether a /budget change, `kind` set to `value` (undefined removes it), would break a running key task's rules, and
   // which task to name (release 12c plan, step 8; the design's section 4; QE's answer 1, answers.md item 8): a dollar
   // limit below spending plus every sum set aside; a dollar limit while a task with no cap runs; removing the time limit
-  // while another limit stays; a request limit while no time limit is set. A plan task never breaks them.
+  // while another limit stays; a request limit, or a dollar limit (W110e, after the uncapped rule; Codex review,
+  // answers.md item 99), while no time limit is set. A plan task never breaks them.
   keyTaskBreaks(kind: LimitKind, value: number | undefined): KeyBreak | undefined {
     const first = [...this.#keys][0]?.id;
     if (first === undefined) return undefined;
@@ -324,6 +325,7 @@ export class Budget {
     if (kind === "cost" && value !== undefined) {
       const uncapped = [...this.#keys].find((k) => k.cap === undefined);
       if (uncapped) return { rule: "uncapped", id: uncapped.id };
+      if (l.time === undefined) return { rule: "costTime", id: first };
       const aside = this.#asides();
       const least = this.#units + sum(aside);
       if (aside[0] && value < least) {

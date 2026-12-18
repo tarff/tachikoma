@@ -1222,6 +1222,27 @@ describe("Budget: Claude Code tasks", () => {
       expect(plan.keyTaskBreaks("requests", 10)).toBeUndefined();
     });
 
+    // Codex review fix (answers.md items 98 (1) and 99): a dollar limit set again while a capped key task runs with no
+    // time limit is refused too (W110e), after the uncapped rule; a time limit set allows it, and a plan task never blocks.
+    it("refuses a dollar limit set again while a capped key task runs with no time limit, after the uncapped rule", () => {
+      const b = new Budget({ limits: { cost: 10 * USD, time: HOUR }, now: () => 0, ...NO_TIMER });
+      expect(started(b, "t1", "key").cap).toBe(10 * USD);
+      expect(b.keyTaskBreaks("cost", undefined)).toBeUndefined();
+      b.set("cost", undefined);
+      expect(b.keyTaskBreaks("time", undefined)).toBeUndefined();
+      b.set("time", undefined);
+      expect(b.keyTaskBreaks("cost", 10 * USD)).toEqual({ rule: "costTime", id: "t1" });
+      expect(b.keyTaskBreaks("time", HOUR)).toBeUndefined();
+      b.set("time", HOUR);
+      expect(b.keyTaskBreaks("cost", 10 * USD)).toBeUndefined();
+      const uncapped = new Budget({ now: () => 0, ...NO_TIMER });
+      started(uncapped, "u1", "key");
+      expect(uncapped.keyTaskBreaks("cost", 5 * USD)).toEqual({ rule: "uncapped", id: "u1" });
+      const plan = new Budget({ now: () => 0, ...NO_TIMER });
+      started(plan, "p1", "plan");
+      expect(plan.keyTaskBreaks("cost", 5 * USD)).toBeUndefined();
+    });
+
     // Step 8 review (answers.md item 28 (c)): the rule holds for a key task with a cap too.
     it("refuses a request limit while a capped key task runs with no time limit", () => {
       const { b } = spent4();

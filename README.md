@@ -1124,6 +1124,10 @@ The figures in these lines are made up to show the form.
   - a request limit added while a task with no time limit runs: `The request limit was not set: t1
     (Claude Code on the API key (haiku)) is running with no time limit, and time is the only limit
     Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks
+    stop t1.`;
+  - a dollar limit set again while a task with no time limit runs: `The cost limit was not set: t1
+    (Claude Code on the API key (haiku)) is running with no time limit, and time is the only limit
+    Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks
     stop t1.`
 
 The rarer cases are under [Claude Code workers' limits](#claude-code-workers-limits).

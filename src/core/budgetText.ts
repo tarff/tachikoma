@@ -295,8 +295,13 @@ export const timeStays = (id: string, worker: string) =>
   `The time limit was not removed: ${id} (${worker}) is running, and with another limit set, time is the only limit ` +
   `Tachikoma can enforce on it. Stop it with /tasks stop ${id} first.`;
 export const requestsNeedTime = (id: string, worker: string) =>
-  `The request limit was not set: ${id} (${worker}) is running with no time limit, and time is the only limit Tachikoma can ` +
-  `enforce on it. Set a time limit with /budget time first, or stop it with /tasks stop ${id}.`;
+  `The request limit was not set: ${needsTime(id, worker)}`;
+// W110e (Codex review fix, answers.md item 99): a dollar limit set again while a capped key task runs with no time limit.
+export const costNeedsTime = (id: string, worker: string) => `The cost limit was not set: ${needsTime(id, worker)}`;
+// What W110d and W110e share after their first words.
+const needsTime = (id: string, worker: string) =>
+  `${id} (${worker}) is running with no time limit, and time is the only limit Tachikoma can enforce on it. Set a time ` +
+  `limit with /budget time first, or stop it with /tasks stop ${id}.`;
 
 // W111: added to W55's cost part while a sum is set aside.
 export const asideNote = (aside: number) => `; ${dollars(aside)} of what is left is set aside for a Claude Code task`;

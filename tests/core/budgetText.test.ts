@@ -448,6 +448,10 @@ describe("budgetText: money set aside for a Claude Code task (W105 to W111)", ()
     expect(T.requestsNeedTime("t3", shown)).toBe(
       "The request limit was not set: t3 (Claude Code on the API key (opus)) is running with no time limit, and time is the only limit Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks stop t3.",
     );
+    // W110e (Codex review fix, answers.md item 99).
+    expect(T.costNeedsTime("t3", shown)).toBe(
+      "The cost limit was not set: t3 (Claude Code on the API key (opus)) is running with no time limit, and time is the only limit Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks stop t3.",
+    );
   });
 });
 
