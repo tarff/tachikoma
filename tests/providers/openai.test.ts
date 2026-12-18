@@ -20,7 +20,7 @@ import { LIMITS } from "../../src/providers/pictures.js";
 import { createProvider } from "../../src/providers/registry.js";
 import { shownFile } from "../../src/settings.js";
 import { defineTool } from "../../src/tools/tool.js";
-import { Bus, callTool, collectErrors, FakeProvider, fileTempDir, RETRY_LIMIT_MS, RETRY_PAUSE_MS, reply, tempContext, tempDir } from "../helpers.js";
+import { Bus, callTool, collectErrors, FakeProvider, fileTempDir, marked, RETRY_LIMIT_MS, RETRY_PAUSE_MS, reply, tempContext, tempDir } from "../helpers.js";
 
 function completion(message: Record<string, unknown>, finish_reason = "stop", usage?: Record<string, unknown>): ChatCompletion {
   return {
@@ -662,23 +662,26 @@ describe("the llamacpp provider, and ollama through its setting", () => {
       return false;
     }
   };
-  // Kills every process in the pid files by its id and waits until each is gone, with the tests' retry
-  // (tests/helpers.ts), reading the files again after each round.
-  async function endAll() {
+  // Kills every process in the pid files by its id, if its command line shows a stand-in (answers.md item 73; any other
+  // is let go, never ended), and waits until each is gone, with the tests' retry (tests/helpers.ts), reading the files
+  // again after each round. `ended` gives the ids it killed.
+  async function ended() {
+    const killed: number[] = [];
     collect();
     while (recorded.size) {
       const ids = [...recorded];
-      for (const pid of ids) if (alive(pid)) process.kill(pid);
-      await vi.waitFor(() => expect(ids.filter(alive)).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+      const ours = marked(ids.filter(alive), [path.resolve("tests/standin")]);
+      for (const pid of ours) process.kill(pid);
+      killed.push(...ours);
+      await vi.waitFor(() => expect(ours.filter(alive)).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
       for (const pid of ids) recorded.delete(pid);
       collect();
     }
+    return killed;
   }
+  const endAll = async () => void (await ended());
   afterAll(async () => {
-    collect();
-    const left = [...recorded].filter(alive);
-    await endAll();
-    expect(left).toEqual([]);
+    expect(await ended()).toEqual([]);
   });
   afterEach(() => {
     vi.restoreAllMocks();

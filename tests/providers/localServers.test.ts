@@ -8,7 +8,7 @@ import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { LocalServers } from "../../src/providers/localServers.js";
 import * as T from "../../src/providers/localText.js";
 import { shownFile } from "../../src/settings.js";
-import { fileTempDir, RETRY_LIMIT_MS, RETRY_PAUSE_MS } from "../helpers.js";
+import { fileTempDir, marked, RETRY_LIMIT_MS, RETRY_PAUSE_MS } from "../helpers.js";
 
 // Release 12c plan, step 22: finding, starting and stopping a local server, with step 21's stand-ins
 // (tests/standin/llama.mjs, tests/standin/ollama.mjs) on 127.0.0.1 at ports free at the time. Every process started
@@ -88,24 +88,32 @@ function alive(pid: number) {
 // The tests' retry (tests/helpers.ts): every 50 ms, for up to 2 s; it waits on the system to end a process.
 const RETRY = { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS };
 
-// Kills every recorded process and every one in the pid files by its id, and waits until each is gone; the files are
-// read again after each round (tests/providers/standinServers.test.ts).
-async function endAll() {
+// What the processes started here show on their command lines: a stand-in's file (its children in launcher mode too),
+// a stand-in's child in child mode (tests/standin/llama.mjs, FOREVER), this file's launcher and its child (CHILD), and
+// the second Tachikoma process (SESSION).
+const OURS = () => [path.resolve("tests/standin"), "SharedArrayBuffer", LAUNCHER, "made-up: after the launcher", SESSION];
+
+// Kills every recorded process and every one in the pid files by its id, if its command line shows it is one started
+// here (answers.md item 73), and waits until each is gone; any other is let go, never ended. The files are read again
+// after each round (tests/providers/standinServers.test.ts). `ended` gives the ids it killed.
+async function ended() {
+  const killed: number[] = [];
   collect();
   while (recorded.size) {
     const ids = [...recorded];
-    for (const pid of ids) if (alive(pid)) process.kill(pid);
-    await vi.waitFor(() => expect(ids.filter(alive)).toEqual([]), RETRY);
+    const ours = marked(ids.filter(alive), OURS());
+    for (const pid of ours) process.kill(pid);
+    killed.push(...ours);
+    await vi.waitFor(() => expect(ours.filter(alive)).toEqual([]), RETRY);
     for (const pid of ids) recorded.delete(pid);
     collect();
   }
+  return killed;
 }
+const endAll = async () => void (await ended());
 
 afterAll(async () => {
-  collect();
-  const left = [...recorded].filter(alive);
-  await endAll();
-  expect(left).toEqual([]);
+  expect(await ended()).toEqual([]);
 });
 
 async function freePort(): Promise<number> {
@@ -809,5 +817,24 @@ describe("re-check fixes: llama.cpp", () => {
     }, port);
     writeFileSync(hold, "");
     expect(await request).toBe(T.stoppedWaiting(k.kind));
+  });
+});
+
+// The clean-up itself (answers.md item 73): an id left recorded may since belong to another program, which is never
+// ended.
+describe("the clean-up", () => {
+  it("leaves running a process on a pid file line whose command line shows no stand-in", async () => {
+    // Another program, started here so nothing outside the test is touched: it waits on its input until that closes.
+    const other = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
+    const exited = new Promise((resolve) => other.once("exit", resolve));
+    onTestFinished(async () => {
+      other.kill();
+      await exited;
+    });
+    const pids = path.join(mkdtempSync(path.join(FILES, "start-")), "pids");
+    writeFileSync(pids, `${other.pid}\n`);
+    pidFiles.set(pids, 0);
+    await endAll();
+    expect(alive(other.pid!)).toBe(true);
   });
 });
