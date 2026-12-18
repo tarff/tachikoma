@@ -495,7 +495,10 @@ describe("readSettings", () => {
     });
 
     it("local servers: reads an address with a trailing slash as the one without", () => {
-      expect(read({ llamaServer: { address: "http://127.0.0.1:8080/" } })).toEqual(read({ llamaServer: { address: "http://127.0.0.1:8080" } }));
+      expect(read({ llamaServer: { address: "http://127.0.0.1:8080/" } })).toEqual({
+        settings: { llamaServer: { address: "http://127.0.0.1:8080" } },
+        warnings: [],
+      });
       expect(read({ ollamaServer: { address: "http://127.0.0.1:9000/" } })).toEqual({
         settings: { ollamaServer: { address: "http://127.0.0.1:9000" } },
         warnings: [],
@@ -521,6 +524,23 @@ describe("readSettings", () => {
         settings: { llamaServer: { address: "http://127.0.0.1:8080" }, ollamaServer: {} },
         warnings: [],
       });
+    });
+
+    // Answer 52 (3): this PC's three names are one machine, with the same scheme and port; no name is looked up.
+    it("local servers: counts localhost, 127.0.0.1 and [::1] as one machine at the same scheme and port", () => {
+      const both = (llama: string, ollama?: string) => problem({ llamaServer: { address: llama }, ollamaServer: ollama ? { address: ollama } : {} });
+      const loop = ["localhost", "127.0.0.1", "[::1]", "LOCALHOST"];
+      for (const a of loop) {
+        for (const b of loop) expect(both(`http://${a}:8080`, `http://${b}:8080/`)).toBe(SAME);
+        expect(both(`http://${a}:11434`)).toBe(SAME); // Ollama's default, http://localhost:11434
+        expect(both(`http://${a}`, `http://${loop[(loop.indexOf(a) + 1) % loop.length]}:80`)).toBe(SAME); // http's own port is 80
+        expect(both(`https://${a}:443`, `https://${a}`)).toBe(SAME); // https's is 443
+      }
+      expect(both("http://localhost:8080", "http://127.0.0.1:8081")).toBeUndefined();
+      expect(both("http://localhost:8080", "https://127.0.0.1:8080")).toBeUndefined();
+      expect(both("http://[::1]", "https://[::1]")).toBeUndefined(); // 80 and 443
+      expect(both("http://127.0.0.2:8080", "http://127.0.0.1:8080")).toBeUndefined();
+      expect(both("http://example.test:8080", "http://localhost:8080")).toBeUndefined();
     });
 
     it("local servers: leaves out a name it does not know, with a warning, and keeps the rest", () => {
@@ -630,19 +650,42 @@ describe("readSettings", () => {
     });
   });
 
-  it("says when the file is not valid JSON, in the parser's words", () => {
-    let words = "";
-    try {
-      JSON.parse("{");
-    } catch (err) {
-      words = (err as Error).message;
-    }
-    expect(readSettings("{")).toEqual({ problem: `settings.json is not valid JSON: ${words}` });
+  // Answer 52 (2): where the parser stopped, as a line and a column, never the parser's words, which quote the file.
+  it("says where the file is not valid JSON, by line and column only", () => {
+    expect(readSettings("{")).toEqual({ problem: "settings.json is not valid JSON: line 1, column 2" });
+    expect(readSettings('{"mode": ')).toEqual({ problem: "settings.json is not valid JSON: line 1, column 10" });
+    expect(readSettings('{\r\n  "mode": "ask",\r\n}')).toEqual({ problem: "settings.json is not valid JSON: line 3, column 1" });
+    expect(readSettings(`${BOM}{"mode" "ask"}`)).toEqual({ problem: "settings.json is not valid JSON: line 1, column 9" });
   });
 
-  it("refuses a file that is not one object", () => {
-    for (const text of ["[]", '"lead"', "null", "5"]) {
-      expect(readSettings(text)).toEqual({ problem: `settings.json must be one object, such as {"lead": "ollama:qwen3:8b"} (got ${text})` });
+  // Where the parser itself gives a line and a column, they are the same.
+  it("says the parser's own line and column where it gives them", () => {
+    const texts = ['{"a":1,}', '{"a" 1}', "[1,2", '{"a":"x"} junk', '{\n  "a": 1\n  "b": 2\n}', '{"a": "x\ny"}', '{"a": "\\q"}', '{"a": -}', '{"a": 01}', '{"a": 1.}', '{"a": 1e}'];
+    for (const text of texts) {
+      let at = "";
+      try {
+        JSON.parse(text);
+      } catch (err) {
+        const m = /\(line (\d+) column (\d+)\)/.exec((err as Error).message);
+        at = m ? `line ${m[1]}, column ${m[2]}` : "";
+      }
+      expect(at).not.toBe("");
+      expect(readSettings(text)).toEqual({ problem: `settings.json is not valid JSON: ${at}` });
+    }
+  });
+
+  it("never quotes the file when it is not valid JSON", () => {
+    const text = `{\n  "lead": "llamacpp:x",\n  "llamaServer": {"address": 'http://alice:s3cr3t-pw@127.0.0.1:8080'}\n}`;
+    const r = readSettings(text);
+    expect(r).toEqual({ problem: "settings.json is not valid JSON: line 3, column 30" });
+    for (const s of ["alice", "s3cr3t-pw", "http"]) expect(JSON.stringify(r)).not.toContain(s);
+  });
+
+  it("refuses a file that is not one object, without quoting it", () => {
+    for (const text of ["[]", '"lead"', "null", "5", '[{"llamaServer": {"address": "http://alice:s3cr3t-pw@127.0.0.1:8080"}}]']) {
+      const r = readSettings(text);
+      expect(r).toEqual({ problem: 'settings.json must be one object, such as {"lead": "ollama:qwen3:8b"}' });
+      for (const s of ["alice", "s3cr3t-pw"]) expect(JSON.stringify(r)).not.toContain(s);
     }
   });
 

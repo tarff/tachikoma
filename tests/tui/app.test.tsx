@@ -9962,6 +9962,19 @@ describe("App's live settings", () => {
     await sees(a.app, '"workers" changes in settings.json take effect at the next launch');
   });
 
+  // Release 12c plan, step 20 (answer 52): the two local servers are read at the launch only, so a live edit says W115,
+  // each with its own entry's name.
+  it("says an edit to llamaServer or ollamaServer waits for the next launch", async () => {
+    const a = await watching([], {});
+    a.write({ llamaServer: { address: "http://127.0.0.1:8080" } });
+    await sees(a.app, '"llamaServer" changes in settings.json take effect at the next launch');
+    expect(flat(a.app)).not.toContain('"ollamaServer" changes');
+    const b = await watching([], {});
+    b.write({ ollamaServer: { address: "http://127.0.0.1:9000" } });
+    await sees(b.app, '"ollamaServer" changes in settings.json take effect at the next launch');
+    expect(flat(b.app)).not.toContain('"llamaServer" changes');
+  });
+
   // Release 9 plan, step 2 and question Q3 (a): file copies for rewinding are read at the launch only, so a live edit says so.
   it("says an edit to fileCheckpointingEnabled waits for the next launch", async () => {
     const a = await watching([], {});
@@ -10471,13 +10484,8 @@ describe("App's live settings", () => {
   });
 
   it("keeps the last good settings through a broken edit, says what is wrong once, and applies good text after", async () => {
-    let words = "";
-    try {
-      JSON.parse('{"mode": ');
-    } catch (err) {
-      words = (err as Error).message;
-    }
-    const line = `settings.json is not valid JSON: ${words}; the last good settings still apply`;
+    // Where the parser stopped, never its words (answer 52).
+    const line = "settings.json is not valid JSON: line 1, column 10; the last good settings still apply";
     const { app, write, where } = await watching([], { mode: "project" }, { mode: "project" });
     write('{"mode": ');
     await sees(app, line);

@@ -106,6 +106,15 @@ export interface LocalServer {
 // (A14).
 const OLLAMA_ADDRESS = "http://localhost:11434";
 
+// Where a server's address points, so two of them compare by scheme, machine and port (answer 52): localhost, 127.0.0.1
+// and [::1] are one machine, this PC, and no name is looked up; a port left out is the scheme's own, 80 or 443, which URL
+// leaves out too. The address has been checked (serverAddress).
+const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
+function placeOf(address: string): string {
+  const url = URL.parse(address)!;
+  return `${url.protocol}//${LOOPBACK.includes(url.hostname) ? "localhost" : url.hostname}:${url.port}`;
+}
+
 // The box's limits as the user wrote them (release 7 plan, Task 12): memory in Docker's own units, g or m. Each one
 // left out is the default for the Docker in use, and each one given is checked against it at the launch (choice 75,
 // src/sandbox/executor.ts, boxLimits).
@@ -184,7 +193,7 @@ export function readSettings(text: string, env: NodeJS.ProcessEnv = process.env)
     }
     // W116's last line: one address for both servers, Ollama's default where its setting gives none.
     const { llamaServer: llama, ollamaServer: ollama } = settings;
-    if (llama && ollama && llama.address === (ollama.address ?? OLLAMA_ADDRESS)) {
+    if (llama && ollama && placeOf(llama.address) === placeOf(ollama.address ?? OLLAMA_ADDRESS)) {
       throw new Error(`${SETTINGS}: "llamaServer" and "ollamaServer" have the same address; each needs its own`);
     }
   } catch (err) {
@@ -217,13 +226,109 @@ function entriesOf(text: string): Record<string, unknown> {
   let data: unknown;
   try {
     data = JSON.parse(text);
-  } catch (err) {
-    throw new Error(`${SETTINGS} is not valid JSON: ${errorText(err)}`);
+  } catch {
+    // Never the parser's words, which quote the file, nor the file itself: it may hold a password (answer 52).
+    const at = mistakeAt(text);
+    if (at === undefined) throw new Error(`${SETTINGS} is not valid JSON.`);
+    const before = text.slice(0, at).split("\n");
+    throw new Error(`${SETTINGS} is not valid JSON: line ${before.length}, column ${before.at(-1)!.length + 1}`);
   }
   if (typeof data !== "object" || data === null || Array.isArray(data)) {
-    throw new Error(`${SETTINGS} must be one object, such as {"lead": "ollama:qwen3:8b"} (got ${JSON.stringify(data)})`);
+    throw new Error(`${SETTINGS} must be one object, such as {"lead": "ollama:qwen3:8b"}`);
   }
   return data as Record<string, unknown>;
+}
+
+// Where JSON.parse stopped in `text`, which it refused: the offset of the first character JSON cannot take there, or the
+// text's length where it ends too soon; undefined if none is found (answer 52). Only JSON's own grammar (ECMA-404).
+function mistakeAt(text: string): number | undefined {
+  let i = 0;
+  const stop = (): never => {
+    throw i;
+  };
+  const space = () => {
+    while (text[i] === " " || text[i] === "\t" || text[i] === "\n" || text[i] === "\r") i++;
+  };
+  const digits = () => {
+    if (!(text[i]! >= "0" && text[i]! <= "9")) stop();
+    while (text[i]! >= "0" && text[i]! <= "9") i++;
+  };
+  const string = () => {
+    i++;
+    for (;;) {
+      const c = text[i];
+      if (c === undefined || c < " ") stop();
+      i++;
+      if (c === '"') return;
+      if (c === "\\") {
+        if (text[i] === "u") {
+          for (let k = 0; k < 4; k++) {
+            i++;
+            if (!/[0-9a-fA-F]/.test(text[i] ?? "")) stop();
+          }
+        } else if (!'"\\/bfnrt'.includes(text[i] ?? "_")) stop();
+        i++;
+      }
+    }
+  };
+  // An object's or a list's members, `close` its last character, `member` one entry.
+  const members = (close: string, member: () => void) => {
+    i++;
+    space();
+    if (text[i] === close) return void i++;
+    for (;;) {
+      member();
+      space();
+      if (text[i] === close) return void i++;
+      if (text[i] !== ",") stop();
+      i++;
+    }
+  };
+  const value = (): void => {
+    space();
+    const c = text[i];
+    if (c === "{") {
+      return members("}", () => {
+        space();
+        if (text[i] !== '"') stop();
+        string();
+        space();
+        if (text[i] !== ":") stop();
+        i++;
+        value();
+      });
+    }
+    if (c === "[") return members("]", value);
+    if (c === '"') return string();
+    for (const word of ["true", "false", "null"]) {
+      if (c !== word[0]) continue;
+      for (const w of word) {
+        if (text[i] !== w) stop();
+        i++;
+      }
+      return;
+    }
+    if (text[i] === "-") i++;
+    if (text[i] === "0") i++;
+    else digits();
+    if (text[i] === ".") {
+      i++;
+      digits();
+    }
+    if (text[i] === "e" || text[i] === "E") {
+      i++;
+      if (text[i] === "+" || text[i] === "-") i++;
+      digits();
+    }
+  };
+  try {
+    value();
+    space();
+    if (i < text.length) return i;
+  } catch (at) {
+    if (typeof at === "number") return at;
+  }
+  return undefined;
 }
 
 const wrongType = (entry: string, what: string, value: unknown) => new Error(`${entry} must be ${what} (got ${JSON.stringify(value)})`);
