@@ -509,14 +509,16 @@ describe("readSettings", () => {
     });
 
     // Release 12c plan, step 23 (answers.md item 65, Q23-1): the address is the server's base; Tachikoma adds /v1
-    // itself, so anything after the port but one trailing slash is refused with W116's address line.
-    it("local servers: refuses an address with a path, a query or a fragment after the port", () => {
-      const after = ["/v1", "/v1/", "/foo", "//", "/?", "?x=1", "?", "#top", "#", "\\v1"];
+    // itself, so anything after the port but one trailing slash is refused with W116's address line. So is any "\",
+    // which the address reader takes for "/" and the trailing slash's drop keeps (answers.md item 66).
+    it("local servers: refuses an address with a path, a query or a fragment after the port, or a backslash", () => {
+      const after = ["/v1", "/v1/", "/foo", "//", "/?", "?x=1", "?", "#top", "#", "\\v1", "\\", "/\\", "\\\\"];
       for (const name of ["llamaServer", "ollamaServer"]) {
         for (const rest of after) {
           expect([rest, problem({ [name]: { address: `http://127.0.0.1:8080${rest}` } })]).toEqual([rest, `settings.json: "${name}.address" ${ADDRESS}`]);
         }
         expect(problem({ [name]: { address: "https://localhost/v1" } })).toBe(`settings.json: "${name}.address" ${ADDRESS}`);
+        expect(problem({ [name]: { address: "http:\\\\127.0.0.1:8080" } })).toBe(`settings.json: "${name}.address" ${ADDRESS}`);
       }
     });
 

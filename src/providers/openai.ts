@@ -240,12 +240,13 @@ export class OpenAIProvider implements Provider {
   }
 
   // llamacpp alone's model name: the first the server lists (answers.md item 65); with none, the request fails with
-  // why, in the model list's words, and a stop as it came.
+  // why: a list with no model in it says so (answers.md item 66), any other failure in the model list's words, and a
+  // stop as it came.
   async #served(signal?: AbortSignal): Promise<string> {
     try {
       const first = (await this.#listed(signal))[0];
       if (first) return first.id;
-      throw new Error("the answer was not a model list");
+      throw new Error("the server lists no model");
     } catch (err) {
       if (signal?.aborted) throw err;
       throw new Error(noModelName(reason(err)), { cause: err });

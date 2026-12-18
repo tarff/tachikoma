@@ -54,7 +54,7 @@ export const LIMITS: Record<"anthropic" | "openai" | "kimi" | "openrouter" | "ol
   openrouter: { name: "OpenRouter", formats: ["image/png", "image/jpeg", "image/webp", "image/gif"] },
   // docs.ollama.com/api/openai-compatibility documents no limits or formats.
   ollama: { name: "Ollama", formats: ALL },
-  // Ollama's, under its own name (release 12c plan, step 23): llama.cpp's server documents no limits either.
+  // Ollama's, under its own name (release 12c plan, step 23).
   llamacpp: { name: "llama.cpp", formats: ALL },
   // The ChatGPT plan's route documents nothing public of its own. It reaches OpenAI's models through the Responses API,
   // whose images-vision guide (above) takes only "non-animated GIF".

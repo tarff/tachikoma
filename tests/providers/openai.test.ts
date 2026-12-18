@@ -794,13 +794,14 @@ describe("the llamacpp provider, and ollama through its setting", () => {
     expect(s.starts()).toBe(1);
   });
 
-  // Answers.md item 65 (Q23-2): with no name to read, the request fails with the approved line, its reason the model
-  // list's own words (src/providers/models.ts), and nothing is sent; an empty list is "not a model list" there too.
+  // Answers.md items 65 and 66 (Q23-2): with no name to read, the request fails with the approved line, and nothing is
+  // sent. A list with no model in it says so; the other reasons are the model list's own words
+  // (src/providers/models.ts).
   it.each([
-    ["an empty list", (res: http.ServerResponse) => res.end('{"object":"list","data":[]}'), "the answer was not a model list"],
+    ["an empty list", (res: http.ServerResponse) => res.end('{"object":"list","data":[]}'), "the server lists no model"],
     ["an error status", (res: http.ServerResponse) => ((res.statusCode = 500), res.end("{}")), "HTTP 500"],
     ["an answer that is not JSON", (res: http.ServerResponse) => res.end("<html>wifi</html>"), "the answer was not a model list"],
-    ["a list with no ids", (res: http.ServerResponse) => res.end('{"data":[{"name":"x"}]}'), "the answer was not a model list"],
+    ["a list with no ids", (res: http.ServerResponse) => res.end('{"data":[{"name":"x"}]}'), "the server lists no model"],
   ])("fails a request to llamacpp alone when the model list gives no name: %s", async (_, models, reason) => {
     const { servers, paths } = await inProcess(models);
     const provider = createProvider("llamacpp", { servers });
