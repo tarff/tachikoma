@@ -4117,6 +4117,8 @@ it says so.
 
 - **Docker unreachable reads as no box** (Docker paused, or another `DOCKER_HOST` or Docker context
   in the other terminal), so a running session's copy could be opened or discarded.
+- If Docker fails to answer when `tachi review` first looks for a session's box, the copy is opened
+  as if Docker were not running, even if that box is still running.
 - **A data folder shared across systems** (WSL beside Windows, a home folder on a network) can read
   a running session as gone, as there is no check of which machine a session runs on.
 - **A crashed session's box still running, whose process number another program now has,** refuses
