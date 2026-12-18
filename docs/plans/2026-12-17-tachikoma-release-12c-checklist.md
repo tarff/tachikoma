@@ -62,11 +62,11 @@ Step 27 puts these in the README. A check that runs into one of them has not fou
 Every window and `-p` run is saved as a session in Tachikoma's data folder, as any run is. A writer's copy lives
 there too until its merge, or until `tachi review` merges or discards it. The lead in every launch is Claude Haiku
 5.5 (`anthropic:claude-haiku-5-5`) on your Anthropic key, with `--max-cost 0.50 --max-time 10m` (and `--max-requests
-20` in section 6), figures 12b's and 12a's checklists used; they only bound a check and are not tuned. With any limit set, a hand-off also needs a
-time limit (section 3 shows the refusal), which is why `--max-time` is there. Each `claude-code:haiku` task runs on
-your Claude plan and uses its allowance, not your key. Section 7, the API-key form, spends on your key and is
-optional. The llama.cpp sections cost nothing but load this PC heavily. If long-term memory is on, add `--no-memory` to
-each launch.
+20` in section 6), figures 12b's and 12a's checklists used; they only bound a check and are not tuned. With any
+limit set, a hand-off also needs a time limit (section 3 shows the refusal), which is why `--max-time` is there. Each
+`claude-code:haiku` task runs on your Claude plan and uses its allowance, not your key. Section 7, the API-key form,
+spends on your key and is optional. The llama.cpp sections cost nothing but load this PC heavily. If long-term memory
+is on, add `--no-memory` to each launch.
 
 ## Before you start
 
