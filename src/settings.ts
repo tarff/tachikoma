@@ -8,6 +8,7 @@ import { SETTINGS, SETTINGS_DIR, settingsDir } from "./core/datadir.js";
 import { MODES, type Mode, OFFERED } from "./core/permissions.js";
 import { errorText } from "./core/types.js";
 import { type Hook, type HooksConfig, readHooks } from "./hooks/config.js";
+import { gotValue, notValidJson } from "./jsonWords.js";
 import { readServers, type ServerConfig } from "./mcp/config.js";
 import { EFFORTS, type Effort } from "./providers/anthropic.js";
 import { rules, type Site } from "./sandbox/sites.js";
@@ -228,10 +229,7 @@ function entriesOf(text: string): Record<string, unknown> {
     data = JSON.parse(text);
   } catch {
     // Never the parser's words, which quote the file, nor the file itself: it may hold a password (answer 52).
-    const at = mistakeAt(text);
-    if (at === undefined) throw new Error(`${SETTINGS} is not valid JSON.`);
-    const before = text.slice(0, at).split("\n");
-    throw new Error(`${SETTINGS} is not valid JSON: line ${before.length}, column ${before.at(-1)!.length + 1}`);
+    throw new Error(notValidJson(SETTINGS, text));
   }
   if (typeof data !== "object" || data === null || Array.isArray(data)) {
     throw new Error(`${SETTINGS} must be one object, such as {"lead": "ollama:qwen3:8b"}`);
@@ -239,99 +237,7 @@ function entriesOf(text: string): Record<string, unknown> {
   return data as Record<string, unknown>;
 }
 
-// Where JSON.parse stopped in `text`, which it refused: the offset of the first character JSON cannot take there, or the
-// text's length where it ends too soon; undefined if none is found (answer 52). Only JSON's own grammar (ECMA-404).
-function mistakeAt(text: string): number | undefined {
-  let i = 0;
-  const stop = (): never => {
-    throw i;
-  };
-  const space = () => {
-    while (text[i] === " " || text[i] === "\t" || text[i] === "\n" || text[i] === "\r") i++;
-  };
-  const digits = () => {
-    if (!(text[i]! >= "0" && text[i]! <= "9")) stop();
-    while (text[i]! >= "0" && text[i]! <= "9") i++;
-  };
-  const string = () => {
-    i++;
-    for (;;) {
-      const c = text[i];
-      if (c === undefined || c < " ") stop();
-      i++;
-      if (c === '"') return;
-      if (c === "\\") {
-        if (text[i] === "u") {
-          for (let k = 0; k < 4; k++) {
-            i++;
-            if (!/[0-9a-fA-F]/.test(text[i] ?? "")) stop();
-          }
-        } else if (!'"\\/bfnrt'.includes(text[i] ?? "_")) stop();
-        i++;
-      }
-    }
-  };
-  // An object's or a list's members, `close` its last character, `member` one entry.
-  const members = (close: string, member: () => void) => {
-    i++;
-    space();
-    if (text[i] === close) return void i++;
-    for (;;) {
-      member();
-      space();
-      if (text[i] === close) return void i++;
-      if (text[i] !== ",") stop();
-      i++;
-    }
-  };
-  const value = (): void => {
-    space();
-    const c = text[i];
-    if (c === "{") {
-      return members("}", () => {
-        space();
-        if (text[i] !== '"') stop();
-        string();
-        space();
-        if (text[i] !== ":") stop();
-        i++;
-        value();
-      });
-    }
-    if (c === "[") return members("]", value);
-    if (c === '"') return string();
-    for (const word of ["true", "false", "null"]) {
-      if (c !== word[0]) continue;
-      for (const w of word) {
-        if (text[i] !== w) stop();
-        i++;
-      }
-      return;
-    }
-    if (text[i] === "-") i++;
-    if (text[i] === "0") i++;
-    else digits();
-    if (text[i] === ".") {
-      i++;
-      digits();
-    }
-    if (text[i] === "e" || text[i] === "E") {
-      i++;
-      if (text[i] === "+" || text[i] === "-") i++;
-      digits();
-    }
-  };
-  try {
-    value();
-    space();
-    if (i < text.length) return i;
-  } catch (at) {
-    if (typeof at === "number") return at;
-  }
-  return undefined;
-}
-
-const wrongType = (entry: string, what: string, value: unknown) => new Error(`${entry} must be ${what} (got ${JSON.stringify(value)})`);
+const wrongType = (entry: string, what: string, value: unknown) => new Error(`${entry} must be ${what} (got ${gotValue(value)})`);
 
 function textOf(entry: string, value: unknown): string {
   if (typeof value !== "string") throw wrongType(entry, "text in quotes", value);
@@ -383,7 +289,7 @@ function userRules(entry: string, value: unknown, warnings: string[]): UserRules
       rules.add = [...new Set(list.map((v: string) => v.trim().split(/\s+/).join(" ")))]; // " make  deploy " is "make deploy"
     } else if (name === "off") {
       const bad = Array.isArray(list) ? list.find((v) => !(KINDS as readonly unknown[]).includes(v)) : list;
-      if (bad !== undefined) throw new Error(`${part} must be a list of: ${KINDS.join(", ")} (got ${JSON.stringify(bad)})`);
+      if (bad !== undefined) throw new Error(`${part} must be a list of: ${KINDS.join(", ")} (got ${gotValue(bad)})`);
       rules.off = [...new Set(list as Kind[])];
     } else warnings.push(`${part} is not a setting; it was left out`);
   }

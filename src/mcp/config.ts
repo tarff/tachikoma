@@ -5,6 +5,7 @@ import { SETTINGS } from "../core/datadir.js";
 import { visible } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
 import { API_KEYS } from "../exec/env.js";
+import { gotValue, notValidJson } from "../jsonWords.js";
 
 // The user's MCP servers, under "mcpServers" in the settings file or in a project's .mcp.json, in Claude Code's shape, so
 // an entry copies over unchanged (release 8c design, "The settings entry"). A bad server is left out with a warning and
@@ -132,8 +133,8 @@ export function readProjectFile(root: string, env: NodeJS.ProcessEnv, warnings: 
   let data: unknown;
   try {
     data = JSON.parse(text);
-  } catch (err) {
-    return broken(errorText(err));
+  } catch {
+    return broken(notValidJson(PROJECT, text)); // never the parser's words, which quote the file (answer 53)
   }
   if (!isObject(data)) return broken(`it must be one object, such as {"mcpServers": {}} (got ${typeOf(data)})`);
   if (data.mcpServers === undefined) return [];
@@ -244,7 +245,7 @@ const BREAKS = /[\r\n]/;
 const NO_NUL = "text without NUL characters";
 const NO_BREAKS = "text without line breaks";
 const badValue = (field: string, what: string, value: unknown) =>
-  new Left(`: ${quoted(field)} must be ${what} (got ${visible(JSON.stringify(value))})`);
+  new Left(`: ${quoted(field)} must be ${what} (got ${visible(gotValue(value))})`);
 
 // Claude Code's types: stdio by default, http also spelled streamable-http, and sse. As in Claude Code, a url with no type
 // is a mistake, since no type means a local server.

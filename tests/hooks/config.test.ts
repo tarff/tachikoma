@@ -17,6 +17,8 @@ const command = (more: Record<string, unknown> = {}) => ({ type: "command", comm
 const pre = (...hooks: unknown[]) => ({ PreToolUse: [{ matcher: "Bash", hooks }] });
 const hooksOf = (hooks: unknown) => readHooks('settings.json: "hooks"', hooks, []);
 const TIMEOUT = "a number of seconds above 0 and no more than 2147483, such as 30";
+// A wrong value as a problem shows it: an object or a list by its kind only, as it may hold a password (answer 53).
+const got = (v: unknown) => (Array.isArray(v) ? "a list" : typeof v === "object" && v !== null ? "an object" : JSON.stringify(v));
 // Release 8e plan, step 1: the nine events 8e adds, and the design's two warnings ("Two events get their own warning").
 const NEW = ["PermissionRequest", "PermissionDenied", "StopFailure", "Notification", "PreModelSwitch", "PostModelSwitch", "PostToolBatch",
   "InstructionsLoaded", "ConfigChange"];
@@ -151,7 +153,7 @@ describe("readHooks", () => {
     expect(problem({ hooks: pre({ type: "mcp_tool", tool: "search" }) })).toBe(`${place}: an "mcp_tool" hook must have "server", such as ${example}`);
     expect(problem({ hooks: pre({ type: "mcp_tool", server: "memory" }) })).toBe(`${place}: an "mcp_tool" hook must have "tool", such as ${example}`);
     expect(problem({ hooks: pre({ type: "mcp_tool", server: 3, tool: "t" }) })).toBe(`${place}: a hook's "server" must be text in quotes (got 3)`);
-    expect(problem({ hooks: pre({ type: "mcp_tool", server: "s", tool: ["t"] }) })).toBe(`${place}: a hook's "tool" must be text in quotes (got ["t"])`);
+    expect(problem({ hooks: pre({ type: "mcp_tool", server: "s", tool: ["t"] }) })).toBe(`${place}: a hook's "tool" must be text in quotes (got a list)`);
     expect(problem({ hooks: pre({ type: "mcp_tool", server: "s", tool: "t", input: "x" }) })).toBe(`${place}: a hook's "input" must be an object (got "x")`);
   });
 
@@ -220,7 +222,7 @@ describe("readHooks", () => {
     for (const bad of [[], "PreToolUse", null, 5]) {
       expect(problem({ hooks: bad })).toBe(
         'settings.json: "hooks" must be an object of events, each a list, such as ' +
-          `{"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]}]} (got ${JSON.stringify(bad)})`,
+          `{"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]}]} (got ${got(bad)})`,
       );
     }
   });
@@ -228,12 +230,12 @@ describe("readHooks", () => {
   it("refuses an event that is not a list, and a list entry that is not an object with a list of hooks", () => {
     expect(problem({ hooks: { PreToolUse: { hooks: [] } } })).toBe(
       'settings.json: "hooks": "PreToolUse" must be a list, such as [{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]}] ' +
-        '(got {"hooks":[]})',
+        '(got an object)',
     );
     for (const bad of [5, {}, { matcher: "Bash", hooks: command() }]) {
       expect(problem({ hooks: { PreToolUse: [bad] } })).toBe(
         'settings.json: "hooks": "PreToolUse": each entry must be an object with a list of "hooks", such as ' +
-          `{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]} (got ${JSON.stringify(bad)})`,
+          `{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]} (got ${got(bad)})`,
       );
     }
   });
@@ -294,7 +296,7 @@ describe("readHooks", () => {
       ["statusMessage", 5, "text in quotes"],
     ];
     for (const [field, value, what] of bad) {
-      expect(problem({ hooks: pre(command({ [field]: value })) })).toBe(`${at} "${field}" must be ${what} (got ${JSON.stringify(value)})`);
+      expect(problem({ hooks: pre(command({ [field]: value })) })).toBe(`${at} "${field}" must be ${what} (got ${got(value)})`);
     }
     expect(readSettings('{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "a", "timeout": 1e999}]}]}}')).toEqual({
       problem: `${at} "timeout" must be ${TIMEOUT} (got null)`,

@@ -1,0 +1,109 @@
+// How a JSON file's mistakes are said without quoting the file, which may hold a password or a key (release 12c plan,
+// step 20's review, answers.md items 52 and 53): where the parser stopped, by line and column, and an object or a list
+// by its kind. settings.ts, keybindings.ts, mcp/config.ts and hooks/config.ts say them; the last two are imported by
+// settings.ts, so these live apart from it.
+
+// A text JSON.parse refused: `{file} is not valid JSON: line {L}, column {C}`, never the parser's words, which quote the
+// file; the line alone when no place is found. A carriage return, a line feed, or the two together end a line.
+export function notValidJson(file: string, text: string): string {
+  const at = mistakeAt(text);
+  if (at === undefined) return `${file} is not valid JSON.`;
+  const before = text.slice(0, at).split(/\r\n|\r|\n/);
+  return `${file} is not valid JSON: line ${before.length}, column ${before.at(-1)!.length + 1}`;
+}
+
+// A value as a "(got ...)" shows it: an object or a list by its kind only, anything else as JSON writes it.
+export const gotValue = (value: unknown) =>
+  Array.isArray(value) ? "a list" : typeof value === "object" && value !== null ? "an object" : JSON.stringify(value);
+
+// Where JSON.parse stopped in `text`, which it refused: the offset of the first character JSON cannot take there, or the
+// text's length where it ends too soon; undefined if none is found (answer 52). Only JSON's own grammar (ECMA-404).
+function mistakeAt(text: string): number | undefined {
+  let i = 0;
+  const stop = (): never => {
+    throw i;
+  };
+  const space = () => {
+    while (text[i] === " " || text[i] === "\t" || text[i] === "\n" || text[i] === "\r") i++;
+  };
+  const digits = () => {
+    if (!(text[i]! >= "0" && text[i]! <= "9")) stop();
+    while (text[i]! >= "0" && text[i]! <= "9") i++;
+  };
+  const string = () => {
+    i++;
+    for (;;) {
+      const c = text[i];
+      if (c === undefined || c < " ") stop();
+      i++;
+      if (c === '"') return;
+      if (c === "\\") {
+        if (text[i] === "u") {
+          for (let k = 0; k < 4; k++) {
+            i++;
+            if (!/[0-9a-fA-F]/.test(text[i] ?? "")) stop();
+          }
+        } else if (!'"\\/bfnrt'.includes(text[i] ?? "_")) stop();
+        i++;
+      }
+    }
+  };
+  // An object's or a list's members, `close` its last character, `member` one entry.
+  const members = (close: string, member: () => void) => {
+    i++;
+    space();
+    if (text[i] === close) return void i++;
+    for (;;) {
+      member();
+      space();
+      if (text[i] === close) return void i++;
+      if (text[i] !== ",") stop();
+      i++;
+    }
+  };
+  const value = (): void => {
+    space();
+    const c = text[i];
+    if (c === "{") {
+      return members("}", () => {
+        space();
+        if (text[i] !== '"') stop();
+        string();
+        space();
+        if (text[i] !== ":") stop();
+        i++;
+        value();
+      });
+    }
+    if (c === "[") return members("]", value);
+    if (c === '"') return string();
+    for (const word of ["true", "false", "null"]) {
+      if (c !== word[0]) continue;
+      for (const w of word) {
+        if (text[i] !== w) stop();
+        i++;
+      }
+      return;
+    }
+    if (text[i] === "-") i++;
+    if (text[i] === "0") i++;
+    else digits();
+    if (text[i] === ".") {
+      i++;
+      digits();
+    }
+    if (text[i] === "e" || text[i] === "E") {
+      i++;
+      if (text[i] === "+" || text[i] === "-") i++;
+      digits();
+    }
+  };
+  try {
+    value();
+    space();
+    if (i < text.length) return i;
+  } catch (at) {
+    if (typeof at === "number") return at;
+  }
+  return undefined;
+}

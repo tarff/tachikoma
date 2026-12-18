@@ -10667,14 +10667,6 @@ describe("App's live settings", () => {
   const writeKeys = (home: string, data: object | string) => writeFileSync(keysIn(home), typeof data === "string" ? data : JSON.stringify(data));
   const globalKeys = (keys: Record<string, string | null>) => ({ bindings: [{ context: "Global", bindings: keys }] });
   const todo: TodoItem[] = [{ text: "write the fix", status: "pending" }];
-  const parserWords = (text: string) => {
-    try {
-      JSON.parse(text);
-    } catch (err) {
-      return (err as Error).message;
-    }
-    throw new Error("parsed");
-  };
 
   it("rebinds a key from the keys file without a restart, and ? follows it", async () => {
     const home = freshHome();
@@ -11266,14 +11258,14 @@ describe("App's live settings", () => {
     mkdirSync(settingsDir(home));
     writeKeys(home, '{"bindings": ');
     const { app, bus, where } = await watching([], {}, {}, {}, home);
-    await sees(app, `keybindings.json is not valid JSON: ${parserWords('{"bindings": ')}; the default keys apply`);
+    await sees(app, "keybindings.json is not valid JSON: line 1, column 14; the default keys apply");
     const reserved = 'keybindings.json: Global "ctrl+c" is a reserved key; it was left out';
     writeKeys(home, globalKeys({ "ctrl+t": null, "ctrl+c": null }));
     await sees(app, reserved);
     const read = readsOf(where);
     await read(() => writeKeys(home, globalKeys({ "ctrl+t": null, "ctrl+c": null, "ctrl+y": "app:toggleTodos" })));
     writeKeys(home, '{"bindings": [');
-    await sees(app, `keybindings.json is not valid JSON: ${parserWords('{"bindings": [')}; the last good keys still apply`);
+    await sees(app, "keybindings.json is not valid JSON: line 1, column 15; the last good keys still apply");
     expect(flat(app).split(reserved).length - 1).toBe(1);
     bus.emit("todo", todo);
     await tick();

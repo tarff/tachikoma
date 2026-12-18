@@ -1,4 +1,5 @@
 import { errorText } from "../core/types.js";
+import { gotValue } from "../jsonWords.js";
 import { commandOf, hookName } from "./answer.js";
 
 // The hooks entry of the settings file, in Claude Code's shape, so a hook made for Claude Code works unchanged (release 8b
@@ -36,7 +37,7 @@ export type Matcher = { all: true } | { names: string[] } | { regex: RegExp };
 export interface HooksConfig { hooks: Hook[]; off: boolean; leftOut: string[] } // leftOut: the warnings' words, for /hooks
 
 // As settings.ts's, whose words every entry's problems use; that module imports this one.
-const wrongType = (entry: string, what: string, value: unknown) => new Error(`${entry} must be ${what} (got ${JSON.stringify(value)})`);
+const wrongType = (entry: string, what: string, value: unknown) => new Error(`${entry} must be ${what} (got ${gotValue(value)})`);
 export const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const texts = (value: unknown): value is string[] => Array.isArray(value) && value.every((v) => typeof v === "string");
 

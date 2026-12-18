@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { KINDS } from "../src/safety/rules.js";
 import { hooksOf, loadSettings, readSettings, settingsDir, shownFile } from "../src/settings.js";
 import { tempDir } from "./helpers.js";
 
@@ -11,6 +12,8 @@ const problem = (data: unknown) => {
   return "problem" in r ? r.problem : undefined;
 };
 const temp = () => tempDir("tachi-settings-");
+// A wrong value as a problem shows it: an object or a list by its kind only, as it may hold a password (answer 53).
+const got = (v: unknown) => (Array.isArray(v) ? "a list" : typeof v === "object" && v !== null ? "an object" : JSON.stringify(v));
 const BOM = "\u{FEFF}";
 
 describe("readSettings", () => {
@@ -108,11 +111,11 @@ describe("readSettings", () => {
     }
     expect(problem({ lead: null })).toBe('settings.json: "lead" must be text in quotes (got null)');
     for (const bad of ["lead", [], ["lead", 5]]) {
-      expect(problem({ status: bad })).toBe(`settings.json: "status" must be a list of names, such as ["lead", "context"] (got ${JSON.stringify(bad)})`);
+      expect(problem({ status: bad })).toBe(`settings.json: "status" must be a list of names, such as ["lead", "context"] (got ${got(bad)})`);
     }
     for (const bad of ["jj", ["jj"], null]) {
       expect(problem({ vimInsertModeRemaps: bad })).toBe(
-        `settings.json: "vimInsertModeRemaps" must be an object, such as {"jj": "<Esc>"} (got ${JSON.stringify(bad)})`,
+        `settings.json: "vimInsertModeRemaps" must be an object, such as {"jj": "<Esc>"} (got ${got(bad)})`,
       );
     }
   });
@@ -201,7 +204,7 @@ describe("readSettings", () => {
     it("refuses a rule holding a quote", () => {
       for (const bad of ['git commit -m "wip"', "echo 'x'", 'say"hi']) {
         expect(problem({ dangerousCommands: { add: ["make deploy", bad] } })).toBe(
-          `settings.json: "dangerousCommands.add" rules are matched word by word and cannot hold quotes (got ${JSON.stringify(bad)})`,
+          `settings.json: "dangerousCommands.add" rules are matched word by word and cannot hold quotes (got ${got(bad)})`,
         );
       }
     });
@@ -209,7 +212,7 @@ describe("readSettings", () => {
     it("refuses a value that is not an object, and leaves out an unknown name in it with a warning", () => {
       for (const bad of ["installing software", ["installing software"], null]) {
         expect(problem({ dangerousCommands: bad })).toBe(
-          `settings.json: "dangerousCommands" must be an object, such as {"add": ["terraform apply"], "off": ["installing software"]} (got ${JSON.stringify(bad)})`,
+          `settings.json: "dangerousCommands" must be an object, such as {"add": ["terraform apply"], "off": ["installing software"]} (got ${got(bad)})`,
         );
       }
       expect(read({ dangerousCommands: { of: ["installing software"], add: ["make deploy"] } })).toEqual({
@@ -235,7 +238,7 @@ describe("readSettings", () => {
     it("allowedSites that is not a list is a problem for the file", () => {
       const w2 = 'settings.json: "allowedSites" must be a list of names, such as ["github.com", "example.com:8443"]';
       expect(problem({ allowedSites: "github.com" })).toBe(`${w2} (got "github.com")`);
-      expect(problem({ allowedSites: { github: true } })).toBe(`${w2} (got {"github":true})`);
+      expect(problem({ allowedSites: { github: true } })).toBe(`${w2} (got an object)`);
     });
 
     it("an empty list is read as no sites", () => {
@@ -274,17 +277,17 @@ describe("readSettings", () => {
       for (const bad of ["8", "8gb", "0g", "1.5g", "8G", 8, "-1m"]) {
         expect(problem({ sandboxLimits: { memory: bad } })).toBe(
           'settings.json: "sandboxLimits.memory" must be a whole number of gigabytes or megabytes in quotes, such as "8g" or "512m" ' +
-            `(got ${JSON.stringify(bad)})`,
+            `(got ${got(bad)})`,
         );
       }
       for (const bad of [0, -2, "4"]) {
         expect(problem({ sandboxLimits: { cpus: bad } })).toBe(
-          `settings.json: "sandboxLimits.cpus" must be a number of CPUs above 0, such as 2 or 1.5 (got ${JSON.stringify(bad)})`,
+          `settings.json: "sandboxLimits.cpus" must be a number of CPUs above 0, such as 2 or 1.5 (got ${got(bad)})`,
         );
       }
       for (const bad of [0, 1.5, -1, "1024"]) {
         expect(problem({ sandboxLimits: { pids: bad } })).toBe(
-          `settings.json: "sandboxLimits.pids" must be a whole number of processes from 1, such as 1024 (got ${JSON.stringify(bad)})`,
+          `settings.json: "sandboxLimits.pids" must be a whole number of processes from 1, such as 1024 (got ${got(bad)})`,
         );
       }
     });
@@ -326,13 +329,13 @@ describe("readSettings", () => {
 
     it("refuses what is not true, false, or an object with use", () => {
       for (const bad of ["false", 0, 1, null, [], ["x"], own, {}, { usee: own }]) {
-        expect(problem({ memory: bad })).toBe(`${WRONG} (got ${JSON.stringify(bad)})`);
+        expect(problem({ memory: bad })).toBe(`${WRONG} (got ${got(bad)})`);
       }
     });
 
     it("refuses a use that is not a full path", () => {
       for (const bad of ["mempalace-mcp", path.join("bin", "mempalace-mcp"), "", 5, null, true, [own]]) {
-        expect(problem({ memory: { use: bad } })).toBe(`${USE} (got ${JSON.stringify(bad)})`);
+        expect(problem({ memory: { use: bad } })).toBe(`${USE} (got ${got(bad)})`);
       }
     });
 
@@ -355,7 +358,7 @@ describe("readSettings", () => {
     it("refuses a value that is not true or false, with disableAllHooks's words", () => {
       for (const bad of ["no", "true", 0, null]) {
         expect(problem({ fileCheckpointingEnabled: bad })).toBe(
-          `settings.json: "fileCheckpointingEnabled" must be true or false, without quotes (got ${JSON.stringify(bad)})`,
+          `settings.json: "fileCheckpointingEnabled" must be true or false, without quotes (got ${got(bad)})`,
         );
       }
     });
@@ -373,7 +376,7 @@ describe("readSettings", () => {
     it("refuses a value that is not true or false, with disableAllHooks's words", () => {
       for (const bad of ["no", "false", 0, null, {}]) {
         expect(problem({ superpowers: bad })).toBe(
-          `settings.json: "superpowers" must be true or false, without quotes (got ${JSON.stringify(bad)})`,
+          `settings.json: "superpowers" must be true or false, without quotes (got ${got(bad)})`,
         );
       }
     });
@@ -390,7 +393,7 @@ describe("readSettings", () => {
     it("refuses a value that is not true or false, with disableAllHooks's words", () => {
       for (const bad of ["no", "false", 0, null, {}]) {
         expect(problem({ search: bad })).toBe(
-          `settings.json: "search" must be true or false, without quotes (got ${JSON.stringify(bad)})`,
+          `settings.json: "search" must be true or false, without quotes (got ${got(bad)})`,
         );
       }
     });
@@ -409,7 +412,7 @@ describe("readSettings", () => {
     it("refuses a value that is not a list of names (W116)", () => {
       for (const bad of ["claude-code", 1, null, {}, [1], ["claude-code", true]]) {
         expect(problem({ workers: bad })).toBe(
-          `settings.json: "workers" must be a list of worker names, such as ["claude-code", "claude-code:opus"] (got ${JSON.stringify(bad)})`,
+          `settings.json: "workers" must be a list of worker names, such as ["claude-code", "claude-code:opus"] (got ${got(bad)})`,
         );
       }
     });
@@ -568,7 +571,7 @@ describe("readSettings", () => {
       expect(read({ mode: "ask", hooks: [] })).toEqual({
         problem:
           'settings.json: "hooks" must be an object of events, each a list, such as ' +
-          '{"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]}]} (got [])',
+          '{"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]}]} (got a list)',
       });
     });
 
@@ -583,7 +586,7 @@ describe("readSettings", () => {
       });
       expect(read({ disableAllHooks: false })).toEqual({ settings: { disableAllHooks: false }, warnings: [] });
       for (const bad of ["true", 1, null]) {
-        expect(problem({ disableAllHooks: bad })).toBe(`settings.json: "disableAllHooks" must be true or false, without quotes (got ${JSON.stringify(bad)})`);
+        expect(problem({ disableAllHooks: bad })).toBe(`settings.json: "disableAllHooks" must be true or false, without quotes (got ${got(bad)})`);
       }
     });
 
@@ -660,7 +663,9 @@ describe("readSettings", () => {
 
   // Where the parser itself gives a line and a column, they are the same.
   it("says the parser's own line and column where it gives them", () => {
-    const texts = ['{"a":1,}', '{"a" 1}', "[1,2", '{"a":"x"} junk', '{\n  "a": 1\n  "b": 2\n}', '{"a": "x\ny"}', '{"a": "\\q"}', '{"a": -}', '{"a": 01}', '{"a": 1.}', '{"a": 1e}'];
+    const texts = ['{"a":1,}', '{"a" 1}', "[1,2", '{"a":"x"} junk', '{\n  "a": 1\n  "b": 2\n}', '{"a": "x\ny"}', '{"a": "\\q"}', '{"a": -}', '{"a": 01}', '{"a": 1.}', '{"a": 1e}',
+      // A lone carriage return is a line break too (answer 53).
+      "false\ra.]", '{"a": 1,\r"b" 2}', '{"a": 1,\r\n\r"b" 2}'];
     for (const text of texts) {
       let at = "";
       try {
@@ -687,6 +692,40 @@ describe("readSettings", () => {
       expect(r).toEqual({ problem: 'settings.json must be one object, such as {"lead": "ollama:qwen3:8b"}' });
       for (const s of ["alice", "s3cr3t-pw"]) expect(JSON.stringify(r)).not.toContain(s);
     }
+  });
+
+  // Answer 53 (1): an object or a list under an entry that takes something else is named by its kind, as it may hold a
+  // password; a plain value is shown as before.
+  it("names an object or a list by its kind under the wrong entry, never its contents", () => {
+    const server = { address: "http://alice:s3cr3t-pw@127.0.0.1:8080" };
+    const cases: [unknown, string][] = [
+      [{ lead: server }, 'settings.json: "lead" must be text in quotes (got an object)'],
+      [{ lead: [server.address] }, 'settings.json: "lead" must be text in quotes (got a list)'],
+      [{ mode: server }, 'settings.json: "mode" must be text in quotes (got an object)'],
+      [{ maxTasks: [server] }, 'settings.json: "maxTasks" must be a number, without quotes (got a list)'],
+      [{ status: server }, 'settings.json: "status" must be a list of names, such as ["lead", "context"] (got an object)'],
+      [{ allowedSites: server }, 'settings.json: "allowedSites" must be a list of names, such as ["github.com", "example.com:8443"] (got an object)'],
+      [{ workers: [server] }, 'settings.json: "workers" must be a list of worker names, such as ["claude-code", "claude-code:opus"] (got a list)'],
+      [{ search: server }, 'settings.json: "search" must be true or false, without quotes (got an object)'],
+      [{ vimInsertModeRemaps: [server] }, 'settings.json: "vimInsertModeRemaps" must be an object, such as {"jj": "<Esc>"} (got a list)'],
+      [{ dangerousCommands: { off: server } }, `settings.json: "dangerousCommands.off" must be a list of: ${KINDS.join(", ")} (got an object)`],
+      [{ dangerousCommands: { off: [server] } }, `settings.json: "dangerousCommands.off" must be a list of: ${KINDS.join(", ")} (got an object)`],
+      [{ sandboxLimits: { memory: [server.address] } }, 'settings.json: "sandboxLimits.memory" must be a whole number of gigabytes or megabytes in quotes, such as "8g" or "512m" (got a list)'],
+      [{ memory: { use: server } }, 'settings.json: "memory": "use" must be the full path to your mempalace-mcp program (got an object)'],
+      [{ hooks: [server] }, 'settings.json: "hooks" must be an object of events, each a list, such as {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]}]} (got a list)'],
+    ];
+    for (const [data, line] of cases) {
+      expect(problem(data)).toBe(line);
+      for (const s of ["alice", "s3cr3t-pw"]) expect(problem(data)).not.toContain(s);
+    }
+    // A hook's own fields too (src/hooks/config.ts, the same words).
+    const hook = problem({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: server }] }] } });
+    expect(hook).toMatch(/ \(got an object\)$/);
+    for (const s of ["alice", "s3cr3t-pw"]) expect(hook).not.toContain(s);
+    // Plain values as before.
+    expect(problem({ lead: 5 })).toBe('settings.json: "lead" must be text in quotes (got 5)');
+    expect(problem({ search: "no" })).toBe('settings.json: "search" must be true or false, without quotes (got "no")');
+    expect(problem({ maxTasks: null })).toBe('settings.json: "maxTasks" must be a number, without quotes (got null)');
   });
 
   // Windows PowerShell 5.1's Out-File and Set-Content -Encoding utf8 begin the file with one.
