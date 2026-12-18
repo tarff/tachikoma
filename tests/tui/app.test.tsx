@@ -21451,31 +21451,54 @@ describe("Claude Code on screen", () => {
     expect(app.lastFrame()).toContain("/zzz");
   });
 
-  // Step 19's second review round (answers.md item 49): the match a kept search is on, off screen after the rebuild, is
-  // brought into view as n brings one; on screen, the view stays where it is.
-  it("Claude Code on screen: a rebuild brings a kept search's match into view when it is off screen", async () => {
+  // Step 19's review rounds (answers.md items 49 and 50): the rebuild brings a kept search's match into view, as n
+  // brings one, only when the rebuild itself moved it off screen. A view the user scrolled away from it, or one
+  // following the bottom, stays as it is; on screen, the view stays where it is.
+  const lines40 = Array.from({ length: 40 }, (_, n) => `line ${n + 1}`).join("\n");
+  async function kept(messages: Message[]) {
     const { app, tasks, bus, mouse } = await mount([], { full: true, rows: 20 });
-    const lines = Array.from({ length: 40 }, (_, n) => `line ${n + 1}`).join("\n");
-    const t1 = subagent("t1", {
-      model: "claude-code", claude: "plan",
-      messages: [said("hello one"), called("c1", "Read", { file_path: "a.txt" }), answered("c1", lines)],
-    });
+    const t1 = subagent("t1", { model: "claude-code", claude: "plan", messages });
     tasks.all.push(t1);
     await type(app, "/tasks t1");
-    await untilOnScreen(app, "t1 (look), running: 1 tool call\nhello one", true);
+    await untilOnScreen(app, "t1 (look), running: 1 tool call", true);
     await press(app, "/", "hello", "\r");
     await until(app, '"hello": 1 of 1');
-    // On screen, under the heading, the view is left where it is.
-    t1.messages.push(said("It says line 1 to line 40."));
-    bus.emit("tasks");
-    for (let i = 0; i < 4; i++) await tick();
-    expect(shown(app).slice(0, 2)).toEqual(["t1 (look), running: 1 tool call", "hello one"]);
-    // Scrolled away from it, the next rebuild brings it back, on the view's top row as n puts it.
-    await wheel(mouse, "down", 3);
-    expect(shown(app).slice(0, 18).join("\n")).not.toContain("hello one");
+    return { app, bus, mouse, t1 };
+  }
+
+  it("Claude Code on screen: a rebuild brings a kept search's match back into view when a result pushes it off screen", async () => {
+    const { app, bus, t1 } = await kept([said("start"), called("c1", "Read", { file_path: "a.txt" }), said("hello here")]);
+    expect(shown(app).slice(0, 6)).toEqual(["t1 (look), running: 1 tool call", "start", "● Read", "  file_path: a.txt", "  ⎿ (not finished)", "hello here"]);
+    // On screen, a step added below leaves the view where it is.
     t1.messages.push(said("More."));
     bus.emit("tasks");
-    await waitFor(() => shown(app)[0] === "hello one");
+    for (let i = 0; i < 4; i++) await tick();
+    expect(shown(app)[0]).toBe("t1 (look), running: 1 tool call");
+    // The call's 40-line result comes in above it: pushed off screen, it is brought back, here in the last screenful.
+    t1.messages.push(answered("c1", lines40));
+    bus.emit("tasks");
+    await untilOnScreen(app, "line 40\nhello here\nMore.\n(still running)", true);
+  });
+
+  it("Claude Code on screen: a rebuild leaves a view the user scrolled away from a kept search's match where it is", async () => {
+    const { app, bus, mouse, t1 } = await kept([said("hello one"), called("c1", "Read", { file_path: "a.txt" }), answered("c1", lines40)]);
+    await wheel(mouse, "down", 3);
+    const top = shown(app)[0];
+    expect(top).toMatch(/^line \d+$/);
+    t1.messages.push(said("More."));
+    bus.emit("tasks");
+    for (let i = 0; i < 4; i++) await tick();
+    expect(shown(app)[0]).toBe(top);
+  });
+
+  it("Claude Code on screen: a rebuild leaves a view following the bottom following, a kept search's match above", async () => {
+    const { app, bus, t1 } = await kept([said("hello one"), called("c1", "Read", { file_path: "a.txt" }), answered("c1", lines40)]);
+    await press(app, "G");
+    await untilOnScreen(app, "line 40\n(still running)", true);
+    t1.messages.push(said("More."));
+    bus.emit("tasks");
+    await untilOnScreen(app, "line 40\nMore.\n(still running)", true);
+    expect(shown(app)[0]).not.toBe("hello one");
   });
 
   // Answers.md item 49: on a match after the first, a step that adds a match before it (a call's result coming in,

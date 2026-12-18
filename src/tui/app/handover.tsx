@@ -12,6 +12,7 @@ import { editFile, editorCommand, editText, NOT_FOUND } from "../external.js";
 import { readOut } from "../input.js";
 import { type Draft, spansIn } from "../pictures.js";
 import { PASTE_OFF, PASTE_ON } from "../terminal.js";
+import { first } from "../view.js";
 import { ERASE_LINE, FROM, type Printed, WAITING } from "./constants.js";
 import type { UI } from "./state.js";
 
@@ -53,16 +54,26 @@ export const handover = (ui: UI, fns: Fns) => {
     const text = was && d.rows.lines[was.line]!.text;
     const like = (m: Found) => d.rows.lines[m.line]!.text === text && m.start === was!.start;
     const nth = was ? s!.found.slice(0, s!.at).filter(like).length : 0;
+    // Whether a match's row is on screen in the view as it stands; for the one it was on, before the rebuild
+    // (answers.md item 50).
+    const height = ui.late.viewHeight;
+    const onScreen = (m: Found) => {
+      const row = d.rows.rowOf({ line: m.line, offset: m.start });
+      const top = first(d.rows, d.view.current, height);
+      return row >= top && row < top + height;
+    };
+    const wasShown = was !== undefined && onScreen(was);
     d.rows.replace(0, d.rows.lines.length, fns.recordOf(task).map(escaped));
     d.printed?.replace(0, d.printed.lines.length, fns.recordPrinted(task).map(escaped));
     // A search kept or being typed goes by the new lines: its matches found again, the one it was on kept where it is
     // still there, otherwise the nearest place in the new list (step 19's review, answers.md item 48), and brought into
-    // view as n brings one when it is off screen (item 49).
+    // view as n brings one only when the rebuild moved it off screen: a view the user scrolled away from it, or one
+    // following the bottom with it above, stays as it is (items 49 and 50).
     if (s) {
       s.found = find(d.rows.lines, s.query);
       const same = was && s.found.filter(like)[nth];
       s.at = same ? s.found.indexOf(same) : Math.max(0, Math.min(s.at, s.found.length - 1));
-      if (s.found.length) bring(d, s.at, d.view.current, ui.late.viewHeight);
+      if (wasShown && s.found.length) bring(d, s.at, d.view.current, height); // which leaves it where it is on screen
     }
     if (task.state !== "running" && task.state !== "waiting") live.delete(d);
   };
