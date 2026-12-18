@@ -8,7 +8,7 @@ import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { LocalServers } from "../../src/providers/localServers.js";
 import * as T from "../../src/providers/localText.js";
 import { shownFile } from "../../src/settings.js";
-import { fileTempDir, marked, RETRY_LIMIT_MS, RETRY_PAUSE_MS } from "../helpers.js";
+import { fileTempDir, marked, RETRY_LIMIT_MS, RETRY_PAUSE_MS, warnUnmarked } from "../helpers.js";
 
 // Release 12c plan, step 22: finding, starting and stopping a local server, with step 21's stand-ins
 // (tests/standin/llama.mjs, tests/standin/ollama.mjs) on 127.0.0.1 at ports free at the time. Every process started
@@ -93,12 +93,8 @@ const RETRY = { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS };
 // the second Tachikoma process (SESSION).
 const OURS = () => [path.resolve("tests/standin"), "SharedArrayBuffer", LAUNCHER, "made-up: after the launcher", SESSION];
 
-// Every id found running but not marked as started here, with its command line, never killed: the file's end fails on
-// them, so one of this file's own processes that shows no mark is never left running unseen (answers.md item 74).
-const unmarked = new Map<number, string>();
-
 // Kills every recorded process and every one in the pid files by its id, if its command line shows it is one started
-// here (answers.md item 73), and waits until each is gone; any other is let go, never ended, and kept in `unmarked`.
+// here (answers.md item 73), and waits until each is gone; any other is let go, never ended, with a warning.
 // The files are read again after each round (tests/providers/standinServers.test.ts). `ended` gives the ids it killed
 // and the others it found running.
 async function ended() {
@@ -111,7 +107,7 @@ async function ended() {
     for (const pid of found.ours) process.kill(pid);
     killed.push(...found.ours);
     others.push(...found.others);
-    for (const p of found.others) unmarked.set(p.pid, p.line);
+    warnUnmarked(found.others);
     await vi.waitFor(() => expect(found.ours.filter(alive)).toEqual([]), RETRY);
     for (const pid of ids) recorded.delete(pid);
     collect();
@@ -122,8 +118,6 @@ const endAll = async () => void (await ended());
 
 afterAll(async () => {
   expect((await ended()).killed).toEqual([]);
-  const named = [...unmarked].map(([pid, line]) => `${pid}: ${line}`);
-  expect(named, "running when recorded but not marked as started here, so not killed").toEqual([]);
 });
 
 async function freePort(): Promise<number> {
@@ -844,9 +838,13 @@ describe("the clean-up", () => {
     const pids = path.join(mkdtempSync(path.join(FILES, "start-")), "pids");
     writeFileSync(pids, `${other.pid}\n`);
     pidFiles.set(pids, 0);
-    // It is named as running but not marked, for the file's end to fail on; this test lets it go.
+    // It is reported, with a warning naming it and its command line, and not killed (answers.md item 75).
+    const warn = vi.spyOn(console, "warn");
+    onTestFinished(() => warn.mockRestore());
     expect((await ended()).unmarked.map((p) => p.pid)).toEqual([other.pid]);
-    unmarked.delete(other.pid!);
+    expect(warn.mock.calls.map((c) => String(c[0])).filter((line) => line.includes(`${other.pid}`))).toEqual([
+      expect.stringMatching(/^WARNING: .*process\.stdin\.resume\(\)/s),
+    ]);
     expect(alive(other.pid!)).toBe(true);
   });
 

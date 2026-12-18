@@ -20,7 +20,7 @@ import { LIMITS } from "../../src/providers/pictures.js";
 import { createProvider } from "../../src/providers/registry.js";
 import { shownFile } from "../../src/settings.js";
 import { defineTool } from "../../src/tools/tool.js";
-import { Bus, callTool, collectErrors, FakeProvider, fileTempDir, marked, RETRY_LIMIT_MS, RETRY_PAUSE_MS, reply, tempContext, tempDir } from "../helpers.js";
+import { Bus, callTool, collectErrors, FakeProvider, fileTempDir, marked, RETRY_LIMIT_MS, RETRY_PAUSE_MS, reply, tempContext, tempDir, warnUnmarked } from "../helpers.js";
 
 function completion(message: Record<string, unknown>, finish_reason = "stop", usage?: Record<string, unknown>): ChatCompletion {
   return {
@@ -662,20 +662,19 @@ describe("the llamacpp provider, and ollama through its setting", () => {
       return false;
     }
   };
-  // Kills every process in the pid files by its id, if its command line shows a stand-in (answers.md item 73; any other
-  // is let go, never ended), and waits until each is gone, with the tests' retry (tests/helpers.ts), reading the files
-  // again after each round. `ended` gives the ids it killed. An id found running but not marked is never killed; the
-  // file's end fails on it, with its command line (answers.md item 74).
-  const unmarked = new Map<number, string>();
+  // Kills every process in the pid files by its id, if its command line shows a stand-in or a stand-in's child in child
+  // mode (tests/standin/llama.mjs, FOREVER) (answers.md items 73 and 75; any other is let go, never ended, only warned
+  // of), and waits until each is gone, with the tests' retry (tests/helpers.ts), reading the files again after each
+  // round. `ended` gives the ids it killed.
   async function ended() {
     const killed: number[] = [];
     collect();
     while (recorded.size) {
       const ids = [...recorded];
-      const found = marked(ids.filter(alive), [path.resolve("tests/standin")]);
+      const found = marked(ids.filter(alive), [path.resolve("tests/standin"), "SharedArrayBuffer"]);
       for (const pid of found.ours) process.kill(pid);
       killed.push(...found.ours);
-      for (const p of found.others) unmarked.set(p.pid, p.line);
+      warnUnmarked(found.others);
       await vi.waitFor(() => expect(found.ours.filter(alive)).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
       for (const pid of ids) recorded.delete(pid);
       collect();
@@ -685,8 +684,6 @@ describe("the llamacpp provider, and ollama through its setting", () => {
   const endAll = async () => void (await ended());
   afterAll(async () => {
     expect(await ended()).toEqual([]);
-    const named = [...unmarked].map(([pid, line]) => `${pid}: ${line}`);
-    expect(named, "running when recorded but not marked as started here, so not killed").toEqual([]);
   });
   afterEach(() => {
     vi.restoreAllMocks();

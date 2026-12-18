@@ -244,9 +244,9 @@ export function fileTempDir(prefix: string): string {
 
 // Of `pids`, those running now whose command line holds one of `marks` (`ours`), and the others running now, with their
 // command lines (`others`). The stand-in tests' clean-ups end only `ours`, as an id recorded earlier may since belong
-// to another program, which is never ended (answers.md item 73), and fail at the file's end on `others` (answers.md
-// item 74). One listing for all of them: on Windows, Windows PowerShell's process list, by its full path, with the
-// environment commands get; elsewhere ps, which ends with code 1 when none of them runs.
+// to another program, which is never ended (answers.md item 73), and warn of `others` (warnUnmarked). One listing for
+// all of them: on Windows, Windows PowerShell's process list, by its full path, with the environment commands get;
+// elsewhere ps, which ends with code 1 when none of them runs.
 export function marked(pids: number[], marks: string[]): { ours: number[]; others: { pid: number; line: string }[] } {
   if (!pids.length) return { ours: [], others: [] };
   let lines: { pid: number; line: string }[];
@@ -272,6 +272,16 @@ export function marked(pids: number[], marks: string[]): { ours: number[]; other
   const running = lines.filter((p) => pids.includes(p.pid));
   const isOurs = (p: { line: string }) => marks.some((mark) => p.line.includes(mark));
   return { ours: running.filter(isOurs).map((p) => p.pid), others: running.filter((p) => !isOurs(p)) };
+}
+
+// Says, as a warning in the test output, each process a stand-in test's clean-up found running on a recorded id but
+// not marked as one the file started, with its command line. It is never killed and never fails the file: the system
+// may have given an ended process's id to another program (answers.md item 75).
+export function warnUnmarked(others: { pid: number; line: string }[]): void {
+  for (const p of others) {
+    const what = "was running on a recorded id but is not marked as started here, so it was not killed";
+    console.warn(`WARNING: ${p.pid} ${what}: ${p.line}`);
+  }
 }
 
 // What a tachi child started by a test (tests/cli.test.ts's launch(), tests/skills/packed.test.ts's run) is not given of
