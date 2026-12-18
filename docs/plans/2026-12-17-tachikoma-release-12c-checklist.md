@@ -61,8 +61,8 @@ Step 27 puts these in the README. A check that runs into one of them has not fou
 
 Every window and `-p` run is saved as a session in Tachikoma's data folder, as any run is. A writer's copy lives
 there too until its merge, or until `tachi review` merges or discards it. The lead in every launch is Claude Haiku
-5.5 (`anthropic:claude-haiku-5-5`) on your Anthropic key, with `--max-cost 0.50 --max-time 10m`, the figures 12b's
-and 12a's checklists used; they only bound a check and are not tuned. With any limit set, a hand-off also needs a
+5.5 (`anthropic:claude-haiku-5-5`) on your Anthropic key, with `--max-cost 0.50 --max-time 10m` (and `--max-requests
+20` in section 6), figures 12b's and 12a's checklists used; they only bound a check and are not tuned. With any limit set, a hand-off also needs a
 time limit (section 3 shows the refusal), which is why `--max-time` is there. Each `claude-code:haiku` task runs on
 your Claude plan and uses its allowance, not your key. Section 7, the API-key form, spends on your key and is
 optional. The llama.cpp sections cost nothing but load this PC heavily. If long-term memory is on, add `--no-memory` to
@@ -197,7 +197,7 @@ each launch.
    note.txt` in the second window shows `hello`.
 5. **A stopped writer keeps its copy.** Ask: `Use the delegate tool with worker set to claude-code:haiku, write set to
    true, background set to true and the description long one, giving it this task: read a.txt and b.txt, then write a
-   story of about 500 words into story.txt. Do nothing else yourself.` Press `y`, then as soon as it runs type `/tasks
+   long story about them into story.txt. Do nothing else yourself.` Press `y`, then as soon as it runs type `/tasks
    stop`. The lead is told nothing was merged because it was stopped, ending `Its copy is kept for the user's tachi
    review.` The Claude Code count of section 2, step 2, is back where it was.
 6. Type `/exit`. `Start-Tachi review` lists `<session>/t2 (long one)`; discard it with `Start-Tachi review <name>
@@ -245,8 +245,8 @@ downloads or builds that one).
 
 1. `Start-Tachi --lead anthropic:claude-haiku-5-5 --max-cost 0.50 --max-time 10m --workers claude-code-api:haiku`
 2. Ask: `Use the delegate tool with worker set to claude-code-api:haiku, background set to true and the description
-   story, giving it this task: read a.txt and b.txt, then tell me a story of about 500 words about them. Do nothing
-   else yourself.` The question names `Claude Code on the API key (haiku)`. Press `y`.
+   story, giving it this task: read a.txt and b.txt, then tell me a long story about them. Do nothing else
+   yourself.` The question names `Claude Code on the API key (haiku)`. Press `y`.
 3. While it runs, quickly: the status line's cost part reads `$<spent> + $<set aside> set aside of $0.50`. Type
    `/budget cost 0.10`: refused in red, `The cost limit was not changed: t1 (Claude Code on the API key (haiku)) is
    running with $<sum> set aside, so the limit must be at least $<least> (...). Stop it with /tasks stop t1 to go
