@@ -26,9 +26,18 @@ export const gotValue = (value: unknown) =>
   : typeof value === "object" && value !== null ? "an object"
   : JSON.stringify(typeof value === "string" ? hideLogin(value) : value);
 
-// Text as a line shows it (answer 55): an address's "user:password@" or "user@" after "://" is "…@", up to the last @
-// before the address's first /, ? or #, as URL reads it; the rest as written.
-export const hideLogin = (text: string) => text.replace(/:\/\/[^/?#\s]*@/g, "://…@");
+// Text as a line shows it (answers 55 and 56): in each run of text with no space or quote in it, a login is "…@" up to
+// the run's last "@": after a "://" before it, or with no scheme, from the run's start when a ":" comes before that "@".
+// So a password holding "/", "#" or "?" is hidden too, and an e-mail-like "me@example.com" is not. Each run is looked at
+// once, by its places of "@", "://" and ":", so long text is not slow.
+export const hideLogin = (text: string) =>
+  text.replace(/[^\s"']+/g, (run) => {
+    const at = run.lastIndexOf("@");
+    if (at < 0) return run;
+    const scheme = run.indexOf("://");
+    if (scheme >= 0 && scheme < at) return `${run.slice(0, scheme + 3)}…@${run.slice(at + 1)}`;
+    return run.lastIndexOf(":", at) >= 0 ? `…@${run.slice(at + 1)}` : run;
+  });
 
 // Where JSON.parse stopped in `text`, which it refused: the offset of the first character JSON cannot take there, or the
 // text's length where it ends too soon; undefined if none is found (answer 52). Only JSON's own grammar (ECMA-404).

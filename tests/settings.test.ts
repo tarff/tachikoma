@@ -734,7 +734,7 @@ describe("readSettings", () => {
     const cases: [unknown, string][] = [
       [{ mode: address }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "http://…@127.0.0.1:8080")'],
       [{ mode: "https://alice@127.0.0.1" }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "https://…@127.0.0.1")'],
-      [{ mode: "http://alice:s3cr3t@pw@127.0.0.1/x@y" }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "http://…@127.0.0.1/x@y")'],
+      [{ mode: "http://alice:s3cr3t@pw@127.0.0.1/x@y" }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "http://…@y")'], // up to the last "@", answer 56
       [{ status: ["lead", address] }, `settings.json: "status" must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, project, time, tasks, tools (got "http://…@127.0.0.1:8080")`],
       [{ timeLimitCounts: address }, 'settings.json: "timeLimitCounts" must be one of: working, wall (got "http://…@127.0.0.1:8080")'],
       [{ search: address }, 'settings.json: "search" must be true or false, without quotes (got "http://…@127.0.0.1:8080")'],
@@ -754,6 +754,30 @@ describe("readSettings", () => {
     for (const said of [matcher, JSON.stringify(kind)]) for (const s of ["alice", "s3cr3t"]) expect(said).not.toContain(s);
     // Text with no address in it is shown as before.
     expect(problem({ mode: "me@example.com" })).toBe('settings.json: "mode" must be one of: ask, project, auto, never (got "me@example.com")');
+  });
+
+  // Answer 56: up to the last "@" of a run of text with no space or quote in it, so a password holding "/", "#" or "?" is
+  // hidden too, and a "name:secret@" with no scheme in front; an e-mail-like name with no ":" before its "@" is not.
+  it("shows a login with / # or ? in its password, or with no scheme, as …@", () => {
+    const mode = (value: string) => problem({ mode: value });
+    const got = (shown: string) => `settings.json: "mode" must be one of: ask, project, auto, never (got "${shown}")`;
+    const cases: [string, string][] = [
+      ["http://alice:s3/cret@127.0.0.1", "http://…@127.0.0.1"],
+      ["http://alice:s3#cret@127.0.0.1", "http://…@127.0.0.1"],
+      ["https://alice:s3?cret@127.0.0.1:8080/v1", "https://…@127.0.0.1:8080/v1"],
+      ["alice:s3cr3t@127.0.0.1:8080", "…@127.0.0.1:8080"],
+      ["use alice:s3cr3t@127.0.0.1:8080 now", "use …@127.0.0.1:8080 now"],
+      ["http://[::1]:8080 http://alice:s3/cret@[::1]:8080 http://:s3cr3t@h http://alice:@h", "http://[::1]:8080 http://…@[::1]:8080 http://…@h http://…@h"],
+    ];
+    for (const [value, shown] of cases) {
+      expect(mode(value)).toBe(got(shown));
+      for (const s of ["alice", "s3", "cret"]) expect(mode(value)).not.toContain(s);
+    }
+    // An e-mail-like name with no ":" before its "@" stays as written.
+    expect(mode("me@example.com")).toBe(got("me@example.com"));
+    expect(mode("write to me@example.com")).toBe(got("write to me@example.com"));
+    // Long text with many ":" and "@" and no space is read once through, not tried from every place.
+    expect(mode(`${":@".repeat(500_000)}x`)).toBe(got("…@x"));
   });
 
   // Windows PowerShell 5.1's Out-File and Set-Content -Encoding utf8 begin the file with one.
