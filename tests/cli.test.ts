@@ -377,6 +377,27 @@ describe("tachi", { timeout: 15_000 }, () => {
     expect(help).toContain(`\n  Options --lead to --scroll-speed can also be set in ${file}; a flag or variable wins.\n`);
   });
 
+  // Release 12c plan, step 27: the README's help block is --help's whole text, compared as two
+  // complete texts after the same tidying of both (line endings, spaces at line ends, the last line
+  // break). --help names the settings file with this system's separator (shownFile); the README
+  // keeps its one spelling, put in before comparing.
+  it("prints the help exactly as the README's help block gives it", () => {
+    const readme = readFileSync(path.resolve("README.md"), "utf8");
+    const heading = readme.indexOf("Other commands and options, from `node dist/cli.js --help`:");
+    expect(heading).toBeGreaterThan(-1);
+    const open = readme.indexOf("```", heading);
+    const block = readme.slice(readme.indexOf("\n", open) + 1, readme.indexOf("```", open + 3));
+    const tidy = (text: string) =>
+      text
+        .replace(/\r\n/g, "\n")
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .join("\n")
+        .replace(/\n+$/, "");
+    const help = tachi("--help").stdout.replaceAll(shownFile(), "~/.tachikoma/settings.json");
+    expect(tidy(block)).toBe(tidy(help));
+  });
+
   it("lists --scroll-speed in the help, and stops on a bad one, from the option or, in interactive mode, TACHI_SCROLL_SPEED", () => {
     expect(tachi("--help").stdout).toMatch(/^ {2}--scroll-speed <n> /m);
     let r = tachi("--lead", "ollama:none", "--scroll-speed", "abc", "-p", "hi");

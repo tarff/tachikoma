@@ -250,6 +250,18 @@ runs its own copy of the agent loop with a fresh context, and only its final ans
 
 ### CLI workers: where they run and what they may do
 
+**Note (2026-12-18, release 12c):** release 12c built Claude Code as the only CLI worker. Codex was
+dropped (the user's choice): Tachikoma already signs in to the ChatGPT plan itself (`chatgpt:`,
+release 2), so a Codex worker would add only Codex's own loop and tools; and in the 12c checks its
+sandbox held on Windows only with four extra options, it changed Windows access lists on every run,
+and its own sandbox could not start inside a container. Kimi Code moved to the small release after
+release 12: every real call needs a paid login, so none of its checks could run. The checks' results
+("Still to measure" items 8, 9 and 10) are in the
+[release 12c design](2026-12-17-tachikoma-release-12c-design.md), "What the checks found", and what
+the build checked on the real programs is in the
+[release 12c checklist](2026-12-17-tachikoma-release-12c-checklist.md), "What the real checks
+found".
+
 **What each CLI can enforce** (each `--help`, checked 2026-10-22):
 
 | CLI | Limit its tools | Sandbox | Spending cap | Machine-readable output |

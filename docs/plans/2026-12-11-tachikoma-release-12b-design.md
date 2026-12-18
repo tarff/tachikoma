@@ -666,6 +666,13 @@ fork skills that start writing.
 ## Not in 12b
 
 - Claude Code, Codex and Kimi as workers: 12c.
+  **Note (2026-12-18):** release 12c built Claude Code only; a Claude Code writer works in its own
+  copy merged back through this design's path. Codex was dropped, as Tachikoma already signs in to
+  the ChatGPT plan itself and Codex's own sandbox did not hold on Windows without four extra
+  options; Kimi Code moved to the small release after release 12, as its checks need a paid login.
+  The checks' results are in the [release 12c design](2026-12-17-tachikoma-release-12c-design.md),
+  "What the checks found", and what the build checked on the real programs is in the
+  [release 12c checklist](2026-12-17-tachikoma-release-12c-checklist.md).
 - Nesting deeper than one level below the lead.
 - Acting on `allowed-tools` and `hooks` in skills, and reading `.claude/agents/` files.
 - Code search (`search_code`) for subagents, readers or writers.

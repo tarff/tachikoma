@@ -1,7 +1,7 @@
 # Release 12c checklist: Claude Code as a worker and local model servers, for you to run
 
-**First draft** (release 12c plan, step 25). Step 27 finishes it after the real checks of step 26, from what they
-found: sections may change, and parts step 26 does not run will be marked unchecked here.
+Drafted at step 25 of the release 12c plan and finished at step 27 from what the real checks of
+step 26 found (below).
 
 Every check here is for you to run in your own Windows PowerShell 5.1 window, on this PC. No builder ran any of them:
 they need the real `claude` program, a real llama-server, real Docker containers, or your own eyes on the screen. Each
@@ -9,26 +9,66 @@ flag, command, setting and quoted line below was looked up in the source before 
 lines are in `src/workers/claudeText.ts` and `src/providers/localText.ts`), so what you see should match the quoted
 lines, apart from names, ids, paths, times and figures, which depend on your run.
 
-## Read first: what no test has run
+## What the real checks found (step 26)
 
-1. **The real `claude` has never been run by a test.** Every Claude Code test uses a stand-in
-   (`tests/standin/claude.mjs`) that prints the shapes the design's checks recorded. The first real runs are the live
-   tests (section 10), with you, in step 26.
-2. **The Claude Code image has never been built or run.** It fixes Claude Code 2.1.345. Its every-run options, its
-   login mount at `/tmp/.claude` and the reader's read-only box are proved in a real box only in step 26 (b).
-3. **Tachikoma has never started a real llama-server.** Its start, wait and stop were tested against a stand-in
-   server; the real server's start was measured by hand in the design's checks only. Step 26 (c) is the first real
-   run, with the load watch.
-4. **Ollama is not installed here,** so starting an Ollama server follows Ollama's own documentation and is unchecked
-   on a real install.
-5. **Two answers of the real `claude` were never seen:** `claude auth status --json` when signed out (its exit code and
-   fields), and a start-up event that lists an MCP server. Tachikoma refuses in both cases; step 26 measures them.
-6. **Three big test files were not run whole on this PC:** `tests/cli.test.ts`, `tests/clilib.test.ts` and
-   `tests/tui/app.test.tsx`, only their groups touching this release, by name. Their first whole run is step 28's.
+Step 26 ran a fresh build of this branch against the real programs, on 2026-12-18, with your say-so.
+In short:
+
+1. **Claude Code on your machine, on your plan: passed.** The two live tests (section 10) passed: a
+   reader and a writer on haiku, each starting with exactly the tools it was given, no MCP server,
+   and the right answer.
+2. **One hand-off through the whole program: passed, with a scripted lead.** A stand-in on this PC
+   played the lead and the judge, asked once for `delegate` with `worker` `claude-code:haiku`, and
+   the real Claude Code read a file on your plan. The lead got back its answer and the line `[Claude
+   Code (haiku) · 3s · on the Claude plan; list price $0.00, not a charge]`. A real model choosing
+   to hand off was not tried: that is section 2 below.
+3. **Claude Code's own answers, measured:** signed out, `claude auth status --json` exits 1 with
+   `"loggedIn": false`, which Tachikoma reads as `Claude Code is not logged in`. A cap of
+   $0.000000001 is taken as written and stops the run after its first turn, so a run can go one turn
+   over its cap. An MCP server that reaches a run anyway adds its tools to the tools Claude Code
+   reports, and Tachikoma stopped that run, as it should.
+4. **The Claude Code image: built, and works.** It was built with the same `docker build` call
+   `tachi sandbox build claude-code` makes, as that command needs a terminal and the check had none;
+   both package hash checks passed, and `claude --version` in it prints `2.1.345 (Claude Code)`. On
+   Claude Code 2.1.345 in its container, a reader and a writer in copy mode both ran with
+   Tachikoma's every-run options, started with exactly the tools given, passed the sign-in check
+   with your login file mounted read-only, and answered; the writer's file merged. The command's own
+   question and its up-to-date line are a hand check (section 5, step 3).
+5. **Docker's read-only hiding works:** a hidden place mounted the way a reader's container mounts
+   it was empty, and nothing could be written in it or in the project. This was tried with Docker by
+   hand, not through a reader's container in live link.
+6. **The real llama.cpp start through Tachikoma: not completed.** The test started your server from
+   the `"llamaServer"` setting step 26 added at your request, but the server stayed at "Loading
+   model" for over 7 minutes, with the GPU at 100%, and the run was stopped by hand before any
+   answer. Tachikoma's start was compared by hand with the design's check script, which had the
+   server ready in about 8 to 20 seconds: that script removed the `LLAMA_*` environment variables
+   and Tachikoma does not, and that difference is not ruled out as a cause. Free memory stayed at
+   19.02 GB or more, above your 11.6 GB stop line.
+
+## Read first: what is still unchecked
+
+1. **A real model choosing to hand off.** Section 2 is the first time.
+2. **`tachi sandbox build claude-code` itself,** its question and its up-to-date line (section 5,
+   step 3).
+3. **A reader's container in live link,** and its hiding of `.tachikoma`. Live link is refused on
+   ordinary Windows folders, so this waits for a test on Linux, or on a folder that minds letter
+   case (section 5, step 8).
+4. **`--network sites` with Claude Code:** whether it gets through the allowed sites' proxy (section
+   5, step 6).
+5. **`claude-code-api` in a container,** which spends on your key; only the tests' stand-in has
+   shown how the key reaches the container (section 7, step 5).
+6. **A sign-in renewal falling due inside a container.**
+7. **The real llama.cpp start through Tachikoma** (sections 8 and 10).
+8. **Ollama:** not installed here, so starting an Ollama server follows Ollama's own documentation
+   and is unchecked on a real install.
+9. **Three big test files were not run whole on this PC:** `tests/cli.test.ts`,
+   `tests/clilib.test.ts` and `tests/tui/app.test.tsx`, only their groups touching this release, by
+   name. Their first whole run is step 28's.
 
 ## Known limits a tester should know
 
-Step 27 puts these in the README. A check that runs into one of them has not found a bug.
+These are in the README, under "Claude Code workers' limits", "Local model servers' limits" and
+"Spending limits' limits". A check that runs into one of them has not found a bug.
 
 - **Claude Code never gets a shell on your machine.** A writer on the host has Read, Glob, Grep, Write and Edit only;
   only a writer in a box can run commands, because the box keeps them inside its copy.
@@ -37,24 +77,54 @@ Step 27 puts these in the README. A check that runs into one of them has not fou
 - **A Claude Code writer in a box holds your Claude login file** (`claude-code`) **or your API key**
   (`claude-code-api`), can run shell commands, and with the network on could send either out. The design accepts
   this; the hand-off question says it before you answer.
+- **A Claude Code in a box cannot save a renewed login,** as its login file is mounted read-only. If
+  a boxed task is refused for its sign-in, run `claude` once in this window, which renews the login
+  here, then ask again.
 - **Claude Code's own turns are not counted against a request limit;** while it runs, the status line says the limit
   covers Tachikoma's own requests.
-- **A task on the API key can go over its money cap by up to one turn.**
+- **A task on the API key can go over its money cap by up to one turn.** Step 26 saw it on a run
+  on the plan given the same flag, `--max-budget-usd`, at a cap of $0.000000001.
 - **The box's Claude Code is version 2.1.345,** which may differ from the one you have installed.
 - **On Windows only `claude.exe` is found;** an install that is only a `.cmd` file counts as not found.
-- **A task whose start-up shows any MCP server or tool is stopped,** rather than kept from loading it (claude.ai
-  connectors that come with a login appeared once in the design's checks).
+- **A task the system refuses to start,** such as one too long for the system's command line, fails
+  with `Claude Code could not be started (<error>)`; nothing is cut, and no money is counted for it.
+- **A task whose start-up shows any MCP server or tool is stopped,** rather than kept from loading
+  it (claude.ai connectors that come with a login appeared once in the design's checks, and an MCP
+  server reaching a run adds its tools to the list).
+- **A task's row shows 0 output tokens** for a run that hit its money cap or failed.
+- **A hand-off under `-p` needs `--mode auto` or `never`:** in `ask` and `project` it is refused
+  (section 3, step 3), and `never` needs `--sandbox copy`.
+- **Under `-p`, an MCP server of yours that needs sign-in is left out,** with a note saying to sign
+  in from `/mcp` in the window; sign in once from an ordinary window, and later `-p` runs use it.
+  Step 26's `-p` runs printed that note for one of your servers.
+- **In copy mode, a Claude Code writer's changes merge into the session's copy,** not your folder;
+  you see them in the review at the end.
+- **A project with its own `.tachikoma/sandbox.Dockerfile` cannot hand a task to Claude Code in a
+  box,** and `tachi sandbox build claude-code` refuses there too.
+- **A boxed task on your plan needs the login file,** `.credentials.json` in `~\.claude`; without it
+  the hand-off is refused.
 - **A reader's container whose removal Docker cannot confirm** keeps its container room for the rest of the session,
   as 12b's writers do.
 - **`--workers ""` is refused** (the not-a-worker line), so one launch cannot switch off a `"workers"` list in your
   settings file.
-- **The context size of a llama.cpp model is unknown until a request has started its server,** and llama.cpp's "too
-  long" answer is not recognised, so a conversation that grows too long is not shortened on its own.
+- **A loading llama-server is waited for with no time limit;** Esc or Ctrl-C ends the wait, and each
+  readiness check has no time limit of its own either.
 - **A start command that starts the server in the background and exits** leaves a server Tachikoma does not stop.
+- **A server you started that stops answering while it loads** ends the request with the usual
+  connection error; nothing is started in its place during that wait.
+- **llama.cpp's "too long" answer is not recognised,** so a conversation that grows too long for the
+  server's window is not shortened on its own. The window shows the context left only while the
+  server runs.
+- **Before a session's first reply, the size check cannot tell whether a request fits,** as
+  Tachikoma learns how many tokens the model makes of its text only from a reply and cannot count
+  them ahead for llama.cpp. The first request of a new session (or after `/resume`, `/clear` or
+  `/branch`) that is too long for the server's window ends with the server's own error, and nothing
+  is shortened.
 - **In a running Claude Code task's view, the `/` search** can move to an identical line inserted above its match,
   and a match in the task's heading that changes at its end falls back to a nearby match.
 - **A settings error's echo hides an address's user name and password only up to a space,** so a password holding a
-  space still shows.
+  space still shows; it can also hide more, such as `command:http://bob@host` as `…@host` and
+  `ollama:qwen3@latest` as `…@latest`.
 - **Several of Tachikoma's own requests at once can together pass a dollar limit** (since 12a, unchanged).
 
 ## What these runs leave behind and what they cost
@@ -208,6 +278,9 @@ is on, add `--no-memory` to each launch.
 Optional, and only if you agree: building the Claude Code image downloads Claude Code 2.1.345 from npm inside
 Docker. Start Docker Desktop first; `docker image ls tachikoma-sandbox` must list the sandbox's image (nothing here
 downloads or builds that one).
+Step 26 already built the Claude Code image, `tachikoma-claude-code:b4f7af1ebec0`, with the same
+Docker call the build command makes, and left it in place, so step 2 is skipped unless you remove
+it.
 
 1. **The network off.** `Start-Tachi --lead anthropic:claude-haiku-5-5 --max-cost 0.50 --max-time 10m --workers
    claude-code:haiku --sandbox copy`, then ask as in section 2, step 3. The lead is told `Not handed to Claude Code
@@ -215,10 +288,15 @@ downloads or builds that one).
 2. **The image not built** (skip if `docker image ls tachikoma-claude-code` already lists one). Launch as in step 1
    with `--network on` added and ask the same. The lead is told `Not handed to Claude Code (haiku): the image its
    container needs is not built; the user can run tachi sandbox build claude-code.` Type `/exit`.
-3. **The build.** `Start-Tachi sandbox build claude-code`. It asks `Claude Code tasks in the sandbox need an image of
-   their own, built here once on top of the sandbox's image. It downloads Claude Code 2.1.345 from npm. Build it now?
-   [y/n]`. Press `y` to build, or `n` to skip the rest of this section. Run the same command again afterwards: `The
-   Claude Code image is up to date (tachikoma-claude-code:<12 hex>).`
+3. **The build command, never run by step 26.** `Start-Tachi sandbox build claude-code`. With the
+   image built, it prints `The Claude Code image is up to date (tachikoma-claude-code:<12 hex>).`
+   and asks nothing. Its question shows only when the image is missing. **Seeing it means deleting
+   the Claude Code image,** about 1 GB, and pressing `y` then downloads Claude Code from npm again
+   and builds the image anew (step 26's build took 26.6 s). Only if you want that: remove it with
+   `docker image rm <that name>` and run the command again. It asks `Claude Code tasks in the
+   sandbox need an image of their own, built here once on top of the sandbox's image. It downloads
+   Claude Code 2.1.345 from npm. Build it now? [y/n]`. Press `y` to build it again, or `n` to
+   skip the rest of this section.
 4. **A reader in its box.** Launch as in step 2 and ask the same. The question's lines read `Runs: in a container of
    its own` and `In its container it can read your Claude login file, .credentials.json.` Press `y`. While it runs,
    `docker ps --filter label=tachikoma.session` in the second window lists the lead's box and the task's own. The lead
@@ -232,8 +310,17 @@ downloads or builds that one).
    naming Anthropic, and ask as in step 4. The lead is told `Not handed to Claude Code (haiku): the sandbox's allowed
    sites do not include api.anthropic.com, which Claude Code must reach.` Then add `"allowedSites":
    ["api.anthropic.com"]` to your settings file (or add the name to your list, noting what to put back), launch again
-   and ask again: the task should run. Whether it really gets through the sites proxy is unchecked until step 26.
+   and ask again: the task should run.
+   Step 26 did not try this, so whether Claude Code gets through the allowed sites' proxy is first
+   seen here.
 7. `docker ps -aq --filter label=tachikoma.session` prints nothing once the window has closed. `Reset-Scratch`.
+8. **Optional, a reader in live link,** only on Linux or in a folder that minds letter case: on an
+   ordinary Windows folder, such as `$scratch`, the launch stops with `Live link is refused: this
+   folder ignores letter case` and the rest of that line. In such a folder, put a file in
+   `.tachikoma`, launch as in step 2 with `--sandbox live` in place of `--sandbox copy`, and ask for
+   a reader as in section 2, step 3, giving it this task: list every file, hidden ones too, and read
+   the file in .tachikoma. It should list the project's files, find `.tachikoma` empty and fail to
+   read the file. Step 26 could not run this on this PC.
 
 ## 6. The status line's request note
 
@@ -255,6 +342,10 @@ downloads or builds that one).
    Tachikoma can enforce on it. Stop it with /tasks stop t1 first.` If t1 ended before you typed them, ask again.
 4. When it ends, its answer's last line reads `[Claude Code on the API key (haiku) · <time> · cost $<cost>]`, and
    `/budget`'s cost counts that cost. Type `/exit`.
+5. **Optional, the key form in a box,** never run by step 26. Launch as in step 1 with `--sandbox
+   copy --network on` added, and ask as in step 2. The question's last line reads `Your Anthropic
+   API key goes into its container.` Press `y`; it runs and ends as in steps 3 and 4. Type `/exit`,
+   then `Reset-Scratch`.
 
 ## 8. A llama.cpp server started from your own command
 
@@ -262,14 +353,21 @@ Follow your load rule for every run here: nothing else heavy running (no other l
 run), Task Manager's memory open, Ctrl-C at once if free memory goes below your stop line, and at least 10 seconds
 between runs.
 
-1. **With no setting.** `Start-Tachi --lead llamacpp -p hi; $LASTEXITCODE` prints `llamacpp: needs "llamaServer" in
-   ~\.tachikoma\settings.json, such as {"llamaServer": {"address": "http://127.0.0.1:<port>", "command": "<your
-   llama-server start command>"}}` and `1`. Nothing is started.
-2. **Add the setting** to `~\.tachikoma\settings.json` (your other settings stay as they are): `"llamaServer":
-   {"address": "http://127.0.0.1:9931", "command": "<your llama-server start command>"}`. 9931 is your build's own
-   port (the design's checks: `llama-server --help` said "default: 9931"); use your command's port if it sets one. In
-   the JSON text, write each `\` of a Windows path as `\\`. The address takes nothing after the port: Tachikoma adds
-   `/v1` itself.
+Step 26's one real run through Tachikoma did not get past "Loading model" (see the top). If a run
+here hangs there, Ctrl-C ends it; then check `Get-Process llama-server -ErrorAction
+SilentlyContinue`, and stop any it lists yourself with `Stop-Process -Name llama-server`.
+
+1. **With no setting** (optional). Your settings file now holds the `"llamaServer"` entry step 26
+   added at your request; take it out for this step, keeping a copy, or skip the step. `Start-Tachi
+   --lead llamacpp -p hi; $LASTEXITCODE` prints `llamacpp: needs "llamaServer" in
+   ~\.tachikoma\settings.json, such as {"llamaServer": {"address": "http://127.0.0.1:<port>",
+   "command": "<your llama-server start command>"}}` and `1`. Nothing is started. Put the entry
+   back.
+2. **The setting** in `~\.tachikoma\settings.json` reads `"llamaServer": {"address":
+   "http://127.0.0.1:9931", "command": "<your llama-server start command>"}`. 9931 is your build's
+   own port (the design's checks: `llama-server --help` said "default: 9931"); use your command's
+   port if it sets one. In the JSON text, each `\` of a Windows path is written as `\\`. The address
+   takes nothing after the port: Tachikoma adds `/v1` itself.
 3. **A `-p` run.** `Start-Tachi --lead llamacpp -p "Say hello in one word."; $LASTEXITCODE`. Standard error says
    `note: Starting the llama.cpp server at http://127.0.0.1:9931...`, then `note: The llama.cpp server is ready.`; the
    answer prints; then `note: Stopped the llama.cpp server Tachikoma started.` and `0`. Then
@@ -292,8 +390,10 @@ not been checked on a real install; without that setting, `ollama:` works as bef
 
 ## 10. The live tests
 
-Step 26 runs these with you; this is how to run them again. In this repository's folder (`Set-Location -LiteralPath
-$repo`), each switch set for its own run and cleared after:
+Step 26 ran the first with you, and both its tests passed; it started the second once, and that run
+was stopped by hand while the server stayed at "Loading model". This is how to run them again. In
+this repository's folder (`Set-Location -LiteralPath $repo`), each switch set for its own run and
+cleared after:
 
 1. Claude Code on your plan, a reader and a writer on your machine, each a tiny read task on haiku:
 

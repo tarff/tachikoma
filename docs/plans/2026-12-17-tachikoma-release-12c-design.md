@@ -306,13 +306,13 @@ Scripts and full results are in the design notes folder (outside the repo), `che
   part beside "Subagents that write"; `llamacpp:` and the two server settings; the release list (12c
   done; the small release after 12 with the box merge's bytes stream, the `/resume` and `/branch`
   copies note, and Kimi Code).
-- **Known limits listed:** Claude Code never gets a shell on the host; a network limit refuses it on
-  the host; its own turns are not counted as requests; it can go over its money cap by one turn; a
-  sign-in renewal inside a box is unchecked; Ollama start-up is unchecked on a real install; the
-  box's Claude Code is a fixed version that may differ from the user's own; claude.ai connectors
-  that come with the login appeared once in the checks, and a task that shows any is stopped rather
-  than kept from loading them; several of Tachikoma's own requests at once can together pass a
-  dollar limit (12a, unchanged).
+- **Known limits listed:** Claude Code never gets a shell on the host; on the host a hand-off is not
+  limited by `--network`, which acts only with the sandbox on; its own turns are not counted as
+  requests; it can go over its money cap by one turn; a sign-in renewal inside a box is unchecked;
+  Ollama start-up is unchecked on a real install; the box's Claude Code is a fixed version that may
+  differ from the user's own; claude.ai connectors that come with the login appeared once in the
+  checks, and a task that shows any is stopped rather than kept from loading them; several of
+  Tachikoma's own requests at once can together pass a dollar limit (12a, unchanged).
 - **Design notes added** to the main design and the 12a and 12b designs: Codex dropped (and why),
   Kimi Code later, and the check results.
 

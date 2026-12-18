@@ -297,4 +297,11 @@ that read. The known limit "No budget limit (release 12)" is removed.
 - Claude Code, Codex and Kimi as workers: 12c, with Claude Code given what is left through
   `--max-budget-usd` and that sum set aside while it runs, and the time limit every such worker
   needs.
+  **Note (2026-12-18):** release 12c built Claude Code only. Codex was dropped, as Tachikoma already
+  signs in to the ChatGPT plan itself and Codex's own sandbox did not hold on Windows without four
+  extra options; Kimi Code moved to the small release after release 12, as its checks need a paid
+  login. The set-aside sum, the time limit and the plan's list price (shown, not counted) are in the
+  [release 12c design](2026-12-17-tachikoma-release-12c-design.md), with its checks' results under
+  "What the checks found"; what the build checked on the real programs is in the
+  [release 12c checklist](2026-12-17-tachikoma-release-12c-checklist.md).
 - Loops: release 13.
