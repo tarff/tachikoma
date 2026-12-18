@@ -5,7 +5,7 @@ import { SETTINGS } from "../core/datadir.js";
 import { visible } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
 import { API_KEYS } from "../exec/env.js";
-import { gotValue, notValidJson } from "../jsonWords.js";
+import { gotValue, jsonPlace } from "../jsonWords.js";
 
 // The user's MCP servers, under "mcpServers" in the settings file or in a project's .mcp.json, in Claude Code's shape, so
 // an entry copies over unchanged (release 8c design, "The settings entry"). A bad server is left out with a warning and
@@ -134,7 +134,9 @@ export function readProjectFile(root: string, env: NodeJS.ProcessEnv, warnings: 
   try {
     data = JSON.parse(text);
   } catch {
-    return broken(notValidJson(PROJECT, text)); // never the parser's words, which quote the file (answer 53)
+    // Never the parser's words, which quote the file (answers 53 and 54).
+    const place = jsonPlace(text);
+    return broken(place ? `it is not valid JSON: ${place}` : "it is not valid JSON");
   }
   if (!isObject(data)) return broken(`it must be one object, such as {"mcpServers": {}} (got ${typeOf(data)})`);
   if (data.mcpServers === undefined) return [];

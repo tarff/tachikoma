@@ -6,10 +6,17 @@
 // A text JSON.parse refused: `{file} is not valid JSON: line {L}, column {C}`, never the parser's words, which quote the
 // file; the line alone when no place is found. A carriage return, a line feed, or the two together end a line.
 export function notValidJson(file: string, text: string): string {
+  const place = jsonPlace(text);
+  return place ? `${file} is not valid JSON: ${place}` : `${file} is not valid JSON.`;
+}
+
+// `line {L}, column {C}` where JSON.parse stopped in a text it refused, or undefined when no place is found; .mcp.json's
+// line says it in its own frame (answer 54).
+export function jsonPlace(text: string): string | undefined {
   const at = mistakeAt(text);
-  if (at === undefined) return `${file} is not valid JSON.`;
+  if (at === undefined) return undefined;
   const before = text.slice(0, at).split(/\r\n|\r|\n/);
-  return `${file} is not valid JSON: line ${before.length}, column ${before.at(-1)!.length + 1}`;
+  return `line ${before.length}, column ${before.at(-1)!.length + 1}`;
 }
 
 // A value as a "(got ...)" shows it: an object or a list by its kind only, anything else as JSON writes it.

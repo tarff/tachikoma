@@ -512,11 +512,13 @@ describe("readProjectFile", () => {
   it("says when .mcp.json cannot be read, and leaves its servers out", async () => {
     const line = (reason: string) => [`.mcp.json could not be read (${reason}); its servers were left out`];
     // Where the parser stopped, never its words, which quote the file (answer 53).
-    expect(readIn(await project("{"))).toEqual({ kept: [], warnings: line(".mcp.json is not valid JSON: line 1, column 2") });
+    expect(readIn(await project("{"))).toEqual({ kept: [], warnings: line("it is not valid JSON: line 1, column 2") });
     const token = "sk-made-up-token-123";
     const quoted = readIn(await project(`{"mcpServers": {"s": {"type": "http", "url": "https://x.test",\n  "headers": {"Authorization": 'Bearer ${token}'}}}}`));
-    expect(quoted).toEqual({ kept: [], warnings: line(".mcp.json is not valid JSON: line 2, column 32") });
+    expect(quoted).toEqual({ kept: [], warnings: line("it is not valid JSON: line 2, column 32") });
     expect(JSON.stringify(quoted)).not.toContain(token);
+    // No place found: nested past what the scan can follow (answer 54).
+    expect(readIn(await project("[".repeat(1_000_000)))).toEqual({ kept: [], warnings: line("it is not valid JSON") });
     expect(readIn(await project('["sk-live-123"]')).warnings).toEqual(line('it must be one object, such as {"mcpServers": {}} (got a list)'));
     expect(readIn(await project('{"mcpServers": ["sk-live-123"]}')).warnings).toEqual(line('"mcpServers" must be an object of servers (got a list)'));
     expect(readIn(await project('"sk-live-123"')).warnings).toEqual(line('it must be one object, such as {"mcpServers": {}} (got text)'));
@@ -529,7 +531,7 @@ describe("readProjectFile", () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatch(/^\.mcp\.json could not be read \(.*\); its servers were left out$/);
     expect(warnings[0]).not.toMatch(/[\u001b\u0007]/);
-    expect(warnings[0]).toBe(".mcp.json could not be read (.mcp.json is not valid JSON: line 1, column 1); its servers were left out");
+    expect(warnings[0]).toBe(".mcp.json could not be read (it is not valid JSON: line 1, column 1); its servers were left out");
   });
 
   it("says when .mcp.json is a folder", async () => {
