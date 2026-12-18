@@ -206,7 +206,8 @@ describe("readKeybindings", () => {
     const { problems } = read(chat({ "ctrl+b": "http://bob:made-up-pw@127.0.0.1:9", "ctrl+g": "command:http://bob@127.0.0.1:9" }));
     expect(problems).toEqual([
       'keybindings.json: Chat "ctrl+b": "http://…@127.0.0.1:9" is not an action; it was left out',
-      `keybindings.json: Chat "ctrl+g": "command:http://…@127.0.0.1:9" is not a command a key can run (${KEY_COMMANDS.join(", ")}); it was left out`,
+      // The whole run before its last "@" when a ":" comes before the scheme (answer 58).
+      `keybindings.json: Chat "ctrl+g": "…@127.0.0.1:9" is not a command a key can run (${KEY_COMMANDS.join(", ")}); it was left out`,
     ]);
     for (const s of ["bob", "made-up-pw"]) expect(JSON.stringify(problems)).not.toContain(s);
     const block = read({ bindings: [{ context: "http://bob:made-up-pw@127.0.0.1:9", bindings: {} }] }).problems;

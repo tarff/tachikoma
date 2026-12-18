@@ -26,18 +26,19 @@ export const gotValue = (value: unknown) =>
   : typeof value === "object" && value !== null ? "an object"
   : JSON.stringify(typeof value === "string" ? hideLogin(value) : value);
 
-// Text as a line shows it (answers 55 to 57): in each run of text with no white space in it, a login is "…@" up to
-// the run's last "@": after a "://" before it, or with no scheme, from the run's start when a ":" comes before that "@".
-// So a password holding "/", "#", "?" or a quote is hidden too, and an e-mail-like "me@example.com" is not; a quote
-// before the login, as a frame's, may go with it, and a password holding a space still shows. Each run is looked at
-// once, by its places of "@", "://" and ":", so long text is not slow.
+// Text as a line shows it (answers 55 to 58): in each run of text with no white space in it that has a ":" before its
+// last "@" (a "://" holds one), everything from the run's start to that "@" is "…@", keeping only a leading text up to
+// the first "://" when nothing before it holds ":" or "@". So a password holding "/", "#", "?" or a quote is hidden, so
+// is a login glued before another in the same run, and an e-mail-like "me@example.com" is not. More may be hidden than
+// the login, as a frame's opening quote; a password holding a space still shows. Each run is looked at once, by its
+// places of "@", "://" and ":", so long text is not slow.
 export const hideLogin = (text: string) =>
   text.replace(/\S+/g, (run) => {
     const at = run.lastIndexOf("@");
-    if (at < 0) return run;
+    if (at < 0 || run.lastIndexOf(":", at) < 0) return run;
     const scheme = run.indexOf("://");
-    if (scheme >= 0 && scheme < at) return `${run.slice(0, scheme + 3)}…@${run.slice(at + 1)}`;
-    return run.lastIndexOf(":", at) >= 0 ? `…@${run.slice(at + 1)}` : run;
+    const kept = scheme >= 0 && !/[:@]/.test(run.slice(0, scheme)) ? run.slice(0, scheme + 3) : "";
+    return `${kept}…@${run.slice(at + 1)}`;
   });
 
 // Where JSON.parse stopped in `text`, which it refused: the offset of the first character JSON cannot take there, or the

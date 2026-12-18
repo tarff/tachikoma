@@ -801,6 +801,19 @@ describe("readSettings", () => {
     expect(frame("curl 'http://alice:pw@127.0.0.1:8080'")).toBe(got("curl 'http://…@127.0.0.1:8080'"));
   });
 
+  // Answer 58: no login stays before the run's last "@"; only a leading text up to the first "://" is kept, when nothing
+  // in it holds ":" or "@".
+  it("shows a login glued before an address in the same run as …@ too", () => {
+    const frame = (value: string) => problem({ mode: value });
+    const got = (shown: string) => `settings.json: "mode" must be one of: ask, project, auto, never (got "${shown}")`;
+    expect([frame("alice:pw@host,http://bob@c"), frame('alice:pw@h"http://x@y')]).toEqual([got("…@c"), got("…@y")]);
+    expect(frame("x=http://alice:pw@h")).toBe(got("x=http://…@h"));
+    expect(frame('"http://a:b@h')).toBe(got('"http://…@h'));
+    for (const value of ["alice:pw@host,http://bob@c", 'alice:pw@h"http://x@y']) {
+      for (const s of ["alice", "pw", "bob", "host", "x@"]) expect(frame(value)).not.toContain(s);
+    }
+  });
+
   // Windows PowerShell 5.1's Out-File and Set-Content -Encoding utf8 begin the file with one.
   it("reads past a byte-order mark at the start", () => {
     expect(readSettings(`${BOM}{"lead": "ollama:a"}`)).toEqual({ settings: { lead: "ollama:a" }, warnings: [] });
