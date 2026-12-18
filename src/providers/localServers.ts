@@ -55,9 +55,16 @@ function ask(kind: ServerKind, address: string, signal: AbortSignal): Promise<Se
         res.destroy();
         return resolve("other");
       }
+      // Refused once the text runs past Q9's or stops matching it, so an answer that never ends is not kept whole
+      // (Codex review, answers.md item 95 (3)).
       let body = "";
       res.setEncoding("utf8");
-      res.on("data", (d: string) => (body += d));
+      res.on("data", (d: string) => {
+        body += d;
+        if (OLLAMA_RUNNING.startsWith(body)) return;
+        resolve("other");
+        res.destroy();
+      });
       res.on("end", () => resolve(body === OLLAMA_RUNNING ? "ready" : "other"));
     });
     req.on("socket", (socket) => socket.once("connect", () => (connected = true)));

@@ -475,6 +475,19 @@ describe("an Ollama address answering 200 with other text", () => {
     expect(lines).toEqual([]);
     expect(mine.starts()).toBe(0);
   });
+
+  // Codex review fix (answers.md item 95 (3)): the answer is refused as soon as its text stops matching Q9's text or
+  // runs past it, never read to its end, so an answer that never ends is not kept whole. Each answer here never ends.
+  it("is refused while its answer still comes, once the text stops matching or runs past Q9's text", async () => {
+    for (const first of ["made-up", "Ollama is running and more"]) {
+      const server = http.createServer((_, res) => void res.writeHead(200).write(first));
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      onTestFinished(() => new Promise<void>((resolve) => (server.closeAllConnections(), server.close(() => resolve()))));
+      const mine = await place(OLLAMA, "", (server.address() as net.AddressInfo).port);
+      const { s } = serversAt(mine);
+      expect(await s.look("ollama", live())).toBe(false);
+    }
+  });
 });
 
 // llama.cpp only: Ollama's stand-in has no loading answer (answers.md item 60).
