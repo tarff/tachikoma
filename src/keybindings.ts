@@ -110,7 +110,7 @@ export function readKeybindings(text: string): KeysLoaded {
       continue;
     }
     if (!(CONTEXTS as readonly string[]).includes(context)) {
-      problems.push(`${KEYBINDINGS}: ${JSON.stringify(context)} is not a context; its block was left out`);
+      problems.push(`${KEYBINDINGS}: ${gotValue(context)} is not a context; its block was left out`);
       continue;
     }
     const keysOf = bound[context as Context];
@@ -128,9 +128,9 @@ export function readKeybindings(text: string): KeysLoaded {
         problems.push(`${where} must be an action's name in quotes, or null (got ${gotValue(action)}); it was left out`);
       } else if (action !== null && CLAUDE_CODE_ACTIONS.has(action)) skip(action);
       else if (action?.startsWith("command:") && !KEY_COMMANDS.includes(action.slice("command:".length))) {
-        problems.push(`${where}: ${JSON.stringify(action)} is not a command a key can run (${KEY_COMMANDS.join(", ")}); it was left out`);
+        problems.push(`${where}: ${gotValue(action)} is not a command a key can run (${KEY_COMMANDS.join(", ")}); it was left out`);
       } else if (action !== null && !action.startsWith("command:") && !ACTIONS.has(action)) {
-        problems.push(`${where}: ${JSON.stringify(action)} is not an action; it was left out`);
+        problems.push(`${where}: ${gotValue(action)} is not an action; it was left out`);
       } else if (keysOf.has(text)) problems.push(`${where} is bound twice in ${context}; the first stays`);
       else {
         keysOf.add(text);

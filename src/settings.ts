@@ -285,7 +285,7 @@ function userRules(entry: string, value: unknown, warnings: string[]): UserRules
       }
       // A command's words have their quotes taken off (split.ts), so a rule holding one could never match.
       const quoted = list.find((v: string) => /["']/.test(v));
-      if (quoted !== undefined) throw new Error(`${part} rules are matched word by word and cannot hold quotes (got ${JSON.stringify(quoted)})`);
+      if (quoted !== undefined) throw new Error(`${part} rules are matched word by word and cannot hold quotes (got ${gotValue(quoted)})`);
       rules.add = [...new Set(list.map((v: string) => v.trim().split(/\s+/).join(" ")))]; // " make  deploy " is "make deploy"
     } else if (name === "off") {
       const bad = Array.isArray(list) ? list.find((v) => !(KINDS as readonly unknown[]).includes(v)) : list;

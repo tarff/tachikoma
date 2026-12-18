@@ -1,3 +1,4 @@
+import { hideLogin } from "../jsonWords.js";
 import { notAWorker, type WorkerForm } from "./claudeText.js";
 
 // Claude Code workers by name (release 12c plan, step 2; answers.md item 7, Q5 answer 1): claude-code on the user's
@@ -23,7 +24,7 @@ export const isClaudeCode = (text: string) => readWorker(text) !== undefined;
 export function workerList(entries: readonly string[], where: string): string[] {
   const names = entries.map((entry) => {
     const name = entry.trim();
-    if (!isClaudeCode(name)) throw new Error(notAWorker(where, name));
+    if (!isClaudeCode(name)) throw new Error(notAWorker(where, hideLogin(name)));
     return name;
   });
   return [...new Set(names)];

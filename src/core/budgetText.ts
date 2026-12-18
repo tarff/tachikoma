@@ -1,3 +1,4 @@
+import { hideLogin } from "../jsonWords.js";
 import { type BudgetSnapshot, type LimitKind, type Reason, type TimeCounts, UNITS_PER_DOLLAR } from "./budget.js";
 
 // The words of the spending limits (release 12a plan, step 7): every line of the plan's section 3, W1 to W44 and W54,
@@ -156,7 +157,7 @@ export function parseCost(value: string, name: string): number {
 // W39: `oneOf` in src/clilib.ts words it the same).
 export function parseTimeCounts(value: string | undefined, name: string): TimeCounts | undefined {
   if (value === undefined) return undefined;
-  if (value !== "working" && value !== "wall") throw new Error(`${name} must be one of: working, wall (got "${value}")`);
+  if (value !== "working" && value !== "wall") throw new Error(`${name} must be one of: working, wall (got "${hideLogin(value)}")`);
   return value;
 }
 

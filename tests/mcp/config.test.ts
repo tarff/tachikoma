@@ -102,6 +102,9 @@ describe("readServers", () => {
       [local({ alwaysLoad: ["sk-made-up-token-123"] }), ': "alwaysLoad" must be true or false, without quotes (got a list); it was left out'],
       [local({ trustedTools: [1, "sk-made-up-token-123"] }), ': "trustedTools" must be a list of tool names in quotes (got a list); it was left out'],
       [local({ trusted: { key: "sk-made-up-token-123" } }), ': "trusted" must be "read-only" (got an object); it was left out'],
+      // Text with an address's user name and password in it shows them as "…@" (answer 55; made-up ones here).
+      [local({ trusted: "https://bob:made-up-pw@mcp.example.test/x" }), ': "trusted" must be "read-only" (got "https://…@mcp.example.test/x"); it was left out'],
+      [local({ timeout: "http://bob@127.0.0.1:9" }), `: "timeout" must be ${TIMEOUT} (got "http://…@127.0.0.1:9"); it was left out`],
       [remote({ url: 3 }), ': "url" must be text in quotes (got a number); it was left out'],
       [
         remote({ url: "not an address" }),

@@ -19,9 +19,16 @@ export function jsonPlace(text: string): string | undefined {
   return `line ${before.length}, column ${before.at(-1)!.length + 1}`;
 }
 
-// A value as a "(got ...)" shows it: an object or a list by its kind only, anything else as JSON writes it.
+// A value as a "(got ...)" shows it: an object or a list by its kind only, text with hideLogin, anything else as JSON
+// writes it.
 export const gotValue = (value: unknown) =>
-  Array.isArray(value) ? "a list" : typeof value === "object" && value !== null ? "an object" : JSON.stringify(value);
+  Array.isArray(value) ? "a list"
+  : typeof value === "object" && value !== null ? "an object"
+  : JSON.stringify(typeof value === "string" ? hideLogin(value) : value);
+
+// Text as a line shows it (answer 55): an address's "user:password@" or "user@" after "://" is "…@", up to the last @
+// before the address's first /, ? or #, as URL reads it; the rest as written.
+export const hideLogin = (text: string) => text.replace(/:\/\/[^/?#\s]*@/g, "://…@");
 
 // Where JSON.parse stopped in `text`, which it refused: the offset of the first character JSON cannot take there, or the
 // text's length where it ends too soon; undefined if none is found (answer 52). Only JSON's own grammar (ECMA-404).

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readKeybindings } from "../src/keybindings.js";
-import { Bindings, DEFAULTS, parseKeys, type Stroke, tableOf } from "../src/tui/bindings.js";
+import { Bindings, DEFAULTS, KEY_COMMANDS, parseKeys, type Stroke, tableOf } from "../src/tui/bindings.js";
 
 const CHAT = ["Chat", "Global"] as const;
 const stroke = (text: string) => (parseKeys(text) as Stroke[])[0]!;
@@ -199,5 +199,17 @@ describe("readKeybindings", () => {
       "keybindings.json: Chat \"ctrl+b\" must be an action's name in quotes, or null (got an object); it was left out",
       "keybindings.json: Chat \"ctrl+g\" must be an action's name in quotes, or null (got a list); it was left out",
     ]);
+  });
+
+  // Answer 55: an action's text with an address's user name and password in it shows them as "…@" (made-up ones here).
+  it("shows an action's address with its user name and password as …@", () => {
+    const { problems } = read(chat({ "ctrl+b": "http://bob:made-up-pw@127.0.0.1:9", "ctrl+g": "command:http://bob@127.0.0.1:9" }));
+    expect(problems).toEqual([
+      'keybindings.json: Chat "ctrl+b": "http://…@127.0.0.1:9" is not an action; it was left out',
+      `keybindings.json: Chat "ctrl+g": "command:http://…@127.0.0.1:9" is not a command a key can run (${KEY_COMMANDS.join(", ")}); it was left out`,
+    ]);
+    for (const s of ["bob", "made-up-pw"]) expect(JSON.stringify(problems)).not.toContain(s);
+    const block = read({ bindings: [{ context: "http://bob:made-up-pw@127.0.0.1:9", bindings: {} }] }).problems;
+    expect(block).toEqual(['keybindings.json: "http://…@127.0.0.1:9" is not a context; its block was left out']);
   });
 });

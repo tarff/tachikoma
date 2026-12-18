@@ -24,6 +24,7 @@ import { gitBash } from "./exec/env.js";
 import type { Executor } from "./exec/executor.js";
 import { headCommand } from "./exec/log.js";
 import type { Workspace } from "./exec/workspace.js";
+import { hideLogin } from "./jsonWords.js";
 import type { Answers } from "./mcp/answers.js";
 import { type ServerConfig, variables } from "./mcp/config.js";
 import { answerSetup, HOST_OFF, helperRuns, type McpSandbox, starts } from "./mcp/place.js";
@@ -109,7 +110,7 @@ export const MAX_TASKS = 8;
 // name, where a value is read but not offered.
 export function oneOf<T extends string>(name: string, value: string | undefined, allowed: readonly T[], shown: readonly T[] = allowed): T | undefined {
   if (value === undefined) return undefined;
-  if (!(allowed as readonly string[]).includes(value)) throw new Error(`${name} must be one of: ${shown.join(", ")} (got "${value}")`);
+  if (!(allowed as readonly string[]).includes(value)) throw new Error(`${name} must be one of: ${shown.join(", ")} (got "${hideLogin(value)}")`);
   return value as T;
 }
 
@@ -126,7 +127,7 @@ export function statusSegments(value: string | string[] | undefined, name = "--s
   if (value === undefined) return SEGMENTS;
   const names = (typeof value === "string" ? value.split(",") : value).map((s) => {
     const segment = s.trim();
-    if (!(SEGMENTS as string[]).includes(segment)) throw new Error(`${name} must be one of: ${SEGMENTS.join(", ")} (got "${segment}")`);
+    if (!(SEGMENTS as string[]).includes(segment)) throw new Error(`${name} must be one of: ${SEGMENTS.join(", ")} (got "${hideLogin(segment)}")`);
     return segment as Segment;
   });
   return [...new Set(names)];

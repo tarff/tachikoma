@@ -1,5 +1,5 @@
 import { errorText } from "../core/types.js";
-import { gotValue } from "../jsonWords.js";
+import { gotValue, hideLogin } from "../jsonWords.js";
 import { commandOf, hookName } from "./answer.js";
 
 // The hooks entry of the settings file, in Claude Code's shape, so a hook made for Claude Code works unchanged (release 8b
@@ -107,7 +107,8 @@ function groupMatcher(place: string, text: unknown): Matcher {
   try {
     return matcherOf(text);
   } catch (err) {
-    throw new Error(`${place}: "matcher" ${JSON.stringify(text)} is not a regular expression that can be read (${errorText(err)})`);
+    // The system's words quote the pattern too, so the whole line hides an address's user name and password (answer 55).
+    throw new Error(hideLogin(`${place}: "matcher" ${JSON.stringify(text)} is not a regular expression that can be read (${errorText(err)})`));
   }
 }
 
@@ -121,7 +122,7 @@ function hookOf(place: string, h: unknown, leave: Leave): Omit<Hook, "event" | "
   if (h.type === undefined) throw missing("type");
   if (typeof h.type !== "string") throw wrongType(field("type"), 'text in quotes, such as "command"', h.type);
   if (h.type !== "command" && h.type !== "mcp_tool") {
-    leave(`has a ${JSON.stringify(h.type)} hook; only "command" and "mcp_tool" hooks run, so it was left out`);
+    leave(`has a ${gotValue(h.type)} hook; only "command" and "mcp_tool" hooks run, so it was left out`);
     return undefined;
   }
   // The command and its args, or the server and tool, come before the warnings below, which end with them so that two

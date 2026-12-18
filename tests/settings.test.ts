@@ -728,6 +728,34 @@ describe("readSettings", () => {
     expect(problem({ maxTasks: null })).toBe('settings.json: "maxTasks" must be a number, without quotes (got null)');
   });
 
+  // Answer 55: text shown in a line keeps an address's "user:password@" or "user@" out, as "…@"; the rest as before.
+  it("shows text with an address's user name and password as …@", () => {
+    const address = "http://alice:s3cr3t-pw@127.0.0.1:8080";
+    const cases: [unknown, string][] = [
+      [{ mode: address }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "http://…@127.0.0.1:8080")'],
+      [{ mode: "https://alice@127.0.0.1" }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "https://…@127.0.0.1")'],
+      [{ mode: "http://alice:s3cr3t@pw@127.0.0.1/x@y" }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "http://…@127.0.0.1/x@y")'],
+      [{ status: ["lead", address] }, `settings.json: "status" must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, project, time, tasks, tools (got "http://…@127.0.0.1:8080")`],
+      [{ timeLimitCounts: address }, 'settings.json: "timeLimitCounts" must be one of: working, wall (got "http://…@127.0.0.1:8080")'],
+      [{ search: address }, 'settings.json: "search" must be true or false, without quotes (got "http://…@127.0.0.1:8080")'],
+      [{ workers: [address] }, 'settings.json: "workers": "http://…@127.0.0.1:8080" is not a Claude Code worker; use claude-code, claude-code:<model>, claude-code-api or claude-code-api:<model>'],
+      [{ dangerousCommands: { add: [`curl '${address}'`] } }, `settings.json: "dangerousCommands.add" rules are matched word by word and cannot hold quotes (got "curl 'http://…@127.0.0.1:8080'")`],
+      [{ dangerousCommands: { off: [address] } }, `settings.json: "dangerousCommands.off" must be a list of: ${KINDS.join(", ")} (got "http://…@127.0.0.1:8080")`],
+    ];
+    for (const [data, line] of cases) {
+      expect(problem(data)).toBe(line);
+      for (const s of ["alice", "s3cr3t", "pw"]) expect(problem(data)).not.toContain(s);
+    }
+    // A hook's matcher that is not a pattern, and a hook kind that does not run.
+    const matcher = problem({ hooks: { PreToolUse: [{ matcher: `(${address}`, hooks: [{ type: "command", command: "x" }] }] } });
+    expect(matcher).toContain("http://…@127.0.0.1:8080");
+    const kind = read({ hooks: { PreToolUse: [{ hooks: [{ type: address }] }] } });
+    expect(JSON.stringify(kind)).toContain("http://…@127.0.0.1:8080");
+    for (const said of [matcher, JSON.stringify(kind)]) for (const s of ["alice", "s3cr3t"]) expect(said).not.toContain(s);
+    // Text with no address in it is shown as before.
+    expect(problem({ mode: "me@example.com" })).toBe('settings.json: "mode" must be one of: ask, project, auto, never (got "me@example.com")');
+  });
+
   // Windows PowerShell 5.1's Out-File and Set-Content -Encoding utf8 begin the file with one.
   it("reads past a byte-order mark at the start", () => {
     expect(readSettings(`${BOM}{"lead": "ollama:a"}`)).toEqual({ settings: { lead: "ollama:a" }, warnings: [] });
