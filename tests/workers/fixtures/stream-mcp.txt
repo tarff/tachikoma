@@ -1,0 +1,1 @@
+{"type":"system","subtype":"init","cwd":"/made-up/work","session_id":"made-up-session","tools":["Glob","Grep","Read"],"mcp_servers":[{"name":"made-up connector one","status":"pending","source":"made-up"},{"name":"made-up connector two","status":"needs-auth","source":"made-up"}],"model":"made-up-model","permissionMode":"default","apiKeySource":"none","uuid":"made-up-uuid"}

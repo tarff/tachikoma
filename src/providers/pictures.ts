@@ -22,7 +22,7 @@ const ALL: Format[] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 // A megabyte here is 1,000,000 bytes: the pages say "MB" without saying which, and the smaller reading keeps a request
 // within either.
-export const LIMITS: Record<"anthropic" | "openai" | "kimi" | "openrouter" | "ollama" | "chatgpt", Limits> = {
+export const LIMITS: Record<"anthropic" | "openai" | "kimi" | "openrouter" | "ollama" | "llamacpp" | "chatgpt", Limits> = {
   // platform.claude.com/docs/en/build-with-claude/vision, "Request limits" and "Supported formats": each picture 10 MB
   // "(base64-encoded)" and 8000×8000 px; with "more than 20 images" in a request, earlier turns' included, 2000 px a
   // side; 600 pictures a request (100 for a 200k-token window, which anthropic.ts sets); 32 MB "for standard
@@ -54,6 +54,8 @@ export const LIMITS: Record<"anthropic" | "openai" | "kimi" | "openrouter" | "ol
   openrouter: { name: "OpenRouter", formats: ["image/png", "image/jpeg", "image/webp", "image/gif"] },
   // docs.ollama.com/api/openai-compatibility documents no limits or formats.
   ollama: { name: "Ollama", formats: ALL },
+  // Ollama's, under its own name (release 12c plan, step 23).
+  llamacpp: { name: "llama.cpp", formats: ALL },
   // The ChatGPT plan's route documents nothing public of its own. It reaches OpenAI's models through the Responses API,
   // whose images-vision guide (above) takes only "non-animated GIF".
   chatgpt: { name: "ChatGPT", formats: ALL, stillGif: true },

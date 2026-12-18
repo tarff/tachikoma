@@ -1003,3 +1003,281 @@ describe("Budget: time", () => {
     expect(b.snapshot().blocked).toBe("time");
   });
 });
+
+// Release 12c plan, step 8: money set aside for a Claude Code task on the API key (a key task), and a task on the Claude
+// plan (a plan task), which sets nothing aside. The limits and charges are the plan's own figures ($4 spent of $10),
+// test fixtures (the plan's A17).
+describe("Budget: Claude Code tasks", () => {
+  const USD = UNITS_PER_DOLLAR;
+  const HOUR = 3_600_000;
+  // A controller with a time and a dollar limit (W98e needs the time limit), $4 spent, with its hits recorded.
+  function spent4(more: { requests?: number; time?: number; t?: ReturnType<typeof fakeTime> } = {}) {
+    const limits = { cost: 10 * USD, time: more.time ?? HOUR, ...(more.requests !== undefined && { requests: more.requests }) };
+    const w = watched({ limits, counts: "wall", ...(more.t ? clock(more.t) : { now: () => 0, ...NO_TIMER }) });
+    w.b.settle({ usd: 4 });
+    return w;
+  }
+  // A start that went ahead.
+  function started(b: Budget, id: string, form: "plan" | "key") {
+    const s = b.startClaude(id, form);
+    if ("refused" in s) throw new Error(`refused: ${s.refused}`);
+    return s;
+  }
+
+  it("gives a key task's start all that is left, and refuses a second one, by the look and at its start, with the figures", () => {
+    const { b } = spent4();
+    expect(b.keyMoney()).toBeUndefined();
+    expect(started(b, "t1", "key").cap).toBe(6 * USD);
+    expect(b.snapshot()).toMatchObject({ aside: [{ id: "t1", units: 6 * USD }], keyRunning: true, uncappedRunning: false });
+    const figures = { spent: 4 * USD, aside: 6 * USD, tasks: ["t1"] };
+    expect(b.keyMoney()).toEqual(figures);
+    // Two tasks that both passed the look: the second start is refused all the same.
+    expect(b.startClaude("t2", "key")).toEqual({ refused: "money", ...figures });
+    expect(b.snapshot().aside).toEqual([{ id: "t1", units: 6 * USD }]);
+  });
+
+  // Carry-forward from step 3: a cap of 0 never reaches a run, as the start refuses when nothing is left: with the
+  // limit spent, by the cost limit's own refusal (the step 8 review, answers.md item 28 (a)).
+  it("never gives a cap of 0: with nothing left the start is refused, and with one unit left it gives that unit", () => {
+    const { b } = spent4();
+    b.settle({ usd: 6 });
+    expect(refusal(() => b.startClaude("t1", "key"))).toMatchObject({ reason: "cost", refused: "subagent" });
+    expect(b.snapshot().aside).toEqual([]);
+    const one = spent4().b;
+    one.settle({ units: 6 * USD - 1 });
+    expect(started(one, "t1", "key").cap).toBe(1);
+    expect(one.startClaude("t2", "key")).toMatchObject({ refused: "money" });
+  });
+
+  it("admits a key task while money is set aside, and refuses it with the existing refusal once a limit is reached", () => {
+    const { b } = spent4();
+    started(b, "t1", "key");
+    expect(refusal(() => b.admitKey())).toBeUndefined();
+    b.settle({ usd: 6 });
+    expect(refusal(() => b.admitKey())).toMatchObject({ reason: "cost", refused: "subagent" });
+
+    const t = fakeTime();
+    const timed = spent4({ t, time: 60_000 }).b;
+    started(timed, "t1", "key");
+    t.advance(60_000);
+    expect(refusal(() => timed.admitKey())).toMatchObject({ reason: "time", refused: "subagent" });
+
+    // The request limit reached after the start, as a start is refused once it is (answers.md item 28 (a)).
+    const counted = spent4().b;
+    counted.takeRequest();
+    started(counted, "t1", "key");
+    counted.set("requests", 1);
+    expect(refusal(() => counted.admitKey())).toMatchObject({ reason: "requests", refused: "subagent" });
+  });
+
+  it("refuses the lead's request and a new subagent with the set-aside reason, stopping nothing; tool calls still start", () => {
+    const { b, hits } = spent4();
+    let stopped = 0;
+    b.addStopper(() => stopped++);
+    started(b, "t1", "key");
+    expect(refusal(() => b.takeRequest())).toMatchObject({ reason: "aside", refused: "request" });
+    expect(refusal(() => b.admit("subagent"))).toMatchObject({ reason: "aside", refused: "subagent" });
+    for (const what of ["tool", "command", "hook"] as const) expect(refusal(() => b.admit(what))).toBeUndefined();
+    expect([stopped, b.signal.aborted, hits, b.turnRefusal(), b.snapshot().blocked]).toEqual([0, false, ["aside"], "aside", "aside"]);
+    expect(b.snapshot().requests.used).toBe(0);
+  });
+
+  it("reports the set-aside reason again for a later task's set-aside", () => {
+    const { b, hits } = spent4();
+    const t1 = started(b, "t1", "key");
+    refusal(() => b.takeRequest());
+    refusal(() => b.takeRequest());
+    expect(hits).toEqual(["aside"]);
+    t1.end({ usd: 0 });
+    expect(refusal(() => b.takeRequest())).toBeUndefined();
+    started(b, "t2", "key");
+    expect(refusal(() => b.takeRequest())).toMatchObject({ reason: "aside" });
+    expect(hits).toEqual(["aside", "aside"]);
+  });
+
+  it("sets nothing aside for a plan task", () => {
+    const { b } = spent4();
+    expect(started(b, "p1", "plan").cap).toBeUndefined();
+    expect(b.snapshot()).toMatchObject({ aside: [], keyRunning: false, uncappedRunning: false });
+    expect(b.keyMoney()).toBeUndefined();
+    expect(refusal(() => b.takeRequest())).toBeUndefined();
+  });
+
+  it("refuses either form's start when a limit is set and the time limit is off (W98e), and allows it with no limits", () => {
+    for (const limits of [{ requests: 5 }, { cost: 10 * USD }]) {
+      for (const form of ["plan", "key"] as const) {
+        const b = new Budget({ limits, ...NO_TIMER });
+        expect(b.startClaude("t1", form)).toEqual({ refused: "time" });
+        expect(b.snapshot()).toMatchObject({ aside: [], keyRunning: false });
+      }
+    }
+    const free = new Budget({ ...NO_TIMER });
+    expect(started(free, "p1", "plan").cap).toBeUndefined();
+    expect(started(free, "t1", "key").cap).toBeUndefined();
+    expect(free.snapshot()).toMatchObject({ aside: [], keyRunning: true, uncappedRunning: true });
+  });
+
+  it("ends with a reported cost, taking it and returning the rest, once", () => {
+    const { b } = spent4();
+    const s = started(b, "t1", "key");
+    s.end({ usd: 1 });
+    expect(b.snapshot()).toMatchObject({ cost: { used: 5 * USD }, aside: [], counted: [], keyRunning: false });
+    expect(refusal(() => b.takeRequest())).toBeUndefined();
+    s.end("lost");
+    expect(b.snapshot()).toMatchObject({ cost: { used: 5 * USD }, counted: [] });
+  });
+
+  it("ends never started, counting nothing", () => {
+    const { b } = spent4();
+    started(b, "t1", "key").end("never started");
+    expect(b.snapshot()).toMatchObject({ cost: { used: 4 * USD }, aside: [], counted: [], unknown: 0, keyRunning: false });
+  });
+
+  it("ends lost, counting the whole sum as not reported, which reaches the limit and runs the hard stop", () => {
+    const { b, hits } = spent4();
+    let stopped = 0;
+    b.addStopper(() => stopped++);
+    started(b, "t1", "key").end("lost");
+    expect(b.snapshot()).toMatchObject({ cost: { used: 10 * USD }, aside: [], counted: [{ id: "t1", units: 6 * USD }], unknown: 0 });
+    expect([stopped, b.signal.aborted, hits]).toEqual([1, true, ["cost"]]);
+  });
+
+  it("ends a negative, a non-number and a non-finite cost as lost", () => {
+    for (const usd of [-1, "1", Number.NaN, Number.POSITIVE_INFINITY, undefined]) {
+      const { b } = spent4();
+      started(b, "t1", "key").end({ usd });
+      expect(b.snapshot()).toMatchObject({ cost: { used: 10 * USD }, counted: [{ id: "t1", units: 6 * USD }] });
+    }
+  });
+
+  it("counts an uncapped task's lost cost as one unknown charge", () => {
+    for (const end of ["lost", { usd: -1 }] as const) {
+      const b = new Budget({ limits: { time: HOUR }, now: () => 0, ...NO_TIMER });
+      const s = started(b, "t1", "key");
+      expect(s.cap).toBeUndefined();
+      s.end(end);
+      expect(b.snapshot()).toMatchObject({ unknown: 1, cost: { used: 0 }, counted: [], keyRunning: false });
+    }
+  });
+
+  it("keeps a set-aside when the dollar limit is removed", () => {
+    const { b } = spent4();
+    const s = started(b, "t1", "key");
+    b.set("cost", undefined);
+    expect(b.snapshot().aside).toEqual([{ id: "t1", units: 6 * USD }]);
+    expect(refusal(() => b.takeRequest())).toBeUndefined();
+    s.end("lost");
+    expect(b.snapshot()).toMatchObject({ cost: { used: 10 * USD }, counted: [{ id: "t1", units: 6 * USD }] });
+  });
+
+  describe("whether a /budget change breaks a running key task", () => {
+    it("refuses a dollar limit below spending plus every set-aside, naming the task, and allows one at it", () => {
+      const { b } = spent4();
+      started(b, "t1", "key");
+      expect(b.keyTaskBreaks("cost", 7 * USD)).toEqual({
+        rule: "lower", id: "t1", aside: 6 * USD, least: 10 * USD, spent: 4 * USD, allAside: 6 * USD,
+      });
+      expect(b.keyTaskBreaks("cost", 10 * USD)).toBeUndefined();
+      // After a raise, a second task: the least is spending plus both sums.
+      b.set("cost", 20 * USD);
+      expect(started(b, "t2", "key").cap).toBe(10 * USD);
+      expect(b.keyTaskBreaks("cost", 20 * USD - 1)).toEqual({
+        rule: "lower", id: "t1", aside: 6 * USD, least: 20 * USD, spent: 4 * USD, allAside: 16 * USD,
+      });
+      expect(b.keyTaskBreaks("cost", 20 * USD)).toBeUndefined();
+      expect(b.keyTaskBreaks("cost", undefined)).toBeUndefined();
+    });
+
+    it("refuses adding a dollar limit while an uncapped key task runs", () => {
+      const b = new Budget({ limits: { time: HOUR }, now: () => 0, ...NO_TIMER });
+      started(b, "u1", "key");
+      expect(b.keyTaskBreaks("cost", 5 * USD)).toEqual({ rule: "uncapped", id: "u1" });
+    });
+
+    it("refuses removing the time limit while a key task runs and another limit stays, and allows it under a plan task", () => {
+      const { b } = spent4();
+      started(b, "t1", "key");
+      expect(b.keyTaskBreaks("time", undefined)).toEqual({ rule: "time", id: "t1" });
+      const plan = spent4().b;
+      started(plan, "p1", "plan");
+      expect(plan.keyTaskBreaks("time", undefined)).toBeUndefined();
+      const alone = new Budget({ limits: { time: HOUR }, now: () => 0, ...NO_TIMER });
+      started(alone, "u1", "key");
+      expect(alone.keyTaskBreaks("time", undefined)).toBeUndefined();
+      alone.set("requests", 10);
+      expect(alone.keyTaskBreaks("time", undefined)).toEqual({ rule: "time", id: "u1" });
+    });
+
+    // QE's answer 1 (answers.md item 8).
+    it("refuses a request limit while an uncapped key task runs with no time limit, allows it once one is set, and " +
+      "allows a time limit at any moment", () => {
+      const b = new Budget({ now: () => 0, ...NO_TIMER });
+      started(b, "u1", "key");
+      expect(b.keyTaskBreaks("requests", 10)).toEqual({ rule: "requests", id: "u1" });
+      expect(b.keyTaskBreaks("time", HOUR)).toBeUndefined();
+      b.set("time", HOUR);
+      expect(b.keyTaskBreaks("requests", 10)).toBeUndefined();
+      const plan = new Budget({ now: () => 0, ...NO_TIMER });
+      started(plan, "p1", "plan");
+      expect(plan.keyTaskBreaks("requests", 10)).toBeUndefined();
+    });
+
+    // Codex review fix (answers.md items 98 (1) and 99): a dollar limit set again while a capped key task runs with no
+    // time limit is refused too (W110e), after the uncapped rule; a time limit set allows it, and a plan task never blocks.
+    it("refuses a dollar limit set again while a capped key task runs with no time limit, after the uncapped rule", () => {
+      const b = new Budget({ limits: { cost: 10 * USD, time: HOUR }, now: () => 0, ...NO_TIMER });
+      expect(started(b, "t1", "key").cap).toBe(10 * USD);
+      expect(b.keyTaskBreaks("cost", undefined)).toBeUndefined();
+      b.set("cost", undefined);
+      expect(b.keyTaskBreaks("time", undefined)).toBeUndefined();
+      b.set("time", undefined);
+      expect(b.keyTaskBreaks("cost", 10 * USD)).toEqual({ rule: "costTime", id: "t1" });
+      expect(b.keyTaskBreaks("time", HOUR)).toBeUndefined();
+      b.set("time", HOUR);
+      expect(b.keyTaskBreaks("cost", 10 * USD)).toBeUndefined();
+      const uncapped = new Budget({ now: () => 0, ...NO_TIMER });
+      started(uncapped, "u1", "key");
+      expect(uncapped.keyTaskBreaks("cost", 5 * USD)).toEqual({ rule: "uncapped", id: "u1" });
+      const plan = new Budget({ now: () => 0, ...NO_TIMER });
+      started(plan, "p1", "plan");
+      expect(plan.keyTaskBreaks("cost", 5 * USD)).toBeUndefined();
+    });
+
+    // Step 8 review (answers.md item 28 (c)): the rule holds for a key task with a cap too.
+    it("refuses a request limit while a capped key task runs with no time limit", () => {
+      const { b } = spent4();
+      expect(started(b, "t1", "key").cap).toBe(6 * USD);
+      b.set("cost", undefined);
+      b.set("time", undefined);
+      expect(b.keyTaskBreaks("requests", 10)).toEqual({ rule: "requests", id: "t1" });
+    });
+  });
+
+  // Step 8 review (answers.md item 28 (a)): a stop already in force refuses either form's start with the existing
+  // refusal, as the admission gives it, and nothing is held.
+  it("refuses either form's start with the existing refusal when time, requests or the cost limit has run out", () => {
+    for (const form of ["plan", "key"] as const) {
+      const t = fakeTime();
+      const timed = spent4({ t, time: 60_000 }).b;
+      t.advance(60_000);
+      const counted = spent4({ requests: 1 }).b;
+      counted.takeRequest();
+      const spent = spent4().b;
+      spent.settle({ usd: 6 });
+      for (const [b, reason] of [[timed, "time"], [counted, "requests"], [spent, "cost"]] as const) {
+        expect([form, refusal(() => b.startClaude("t1", form))]).toMatchObject([form, { reason, refused: "subagent" }]);
+        expect(b.snapshot()).toMatchObject({ aside: [], keyRunning: false });
+      }
+    }
+  });
+
+  // Step 8 review (answers.md item 28 (b)): each start's handle lets go only of what that start holds.
+  it("lets go only of its own hold when a task id repeats", () => {
+    const { b } = spent4();
+    const first = started(b, "t1", "key");
+    b.set("cost", 20 * USD);
+    expect(started(b, "t1", "key").cap).toBe(10 * USD);
+    first.end({ usd: 0 });
+    expect(b.snapshot()).toMatchObject({ aside: [{ id: "t1", units: 10 * USD }], keyRunning: true });
+  });
+});

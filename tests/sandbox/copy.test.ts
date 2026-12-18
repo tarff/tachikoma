@@ -227,7 +227,8 @@ describe("tachi review and the copy's box, in real Docker", { timeout: 0 }, () =
     const c = await busyCopy(ctx);
     c.child.kill();
     await new Promise((resolve) => c.child.once("exit", resolve));
-    expect(await reviewCommand([c.session], c.io)).toBe(0);
+    // What tachi review said, shown on a failure, so it tells which refusal came (final review, answer 92).
+    expect(await reviewCommand([c.session], c.io), c.said.join("\n")).toBe(0);
     expect(c.opened).toEqual([c.session]);
     expect(await c.listed()).toBe("");
   });

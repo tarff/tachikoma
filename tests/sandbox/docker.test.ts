@@ -3,7 +3,7 @@ import { createReadStream, existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
-import { type DockerRun, dockerState, HostFileError, launch, lineSplitter } from "../../src/sandbox/docker.js";
+import { type DockerRun, dockerState, HostFileError, launch, lineSplitter, mergedEnv } from "../../src/sandbox/docker.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // A stand-in for Docker (release 7 plan, choice 69): it records each call's arguments and gives a set answer. No file is
@@ -293,6 +293,72 @@ describe("launch, the caller's pieces route", () => {
     const ran = await launch(process.execPath, ["-e", 'process.stderr.write("done early");process.exit(3)'], { feed: pieces(), read: async () => "more" });
     expect(ran).toEqual({ code: 3, out: "", err: "done early" });
     await until(() => stopped, "the caller's stop");
+  });
+});
+
+// Release 12c plan, step 12: variables for the started program itself, on top of the environment commands get, so a
+// caller can pass `-e NAME` with no value in the arguments (A4); and its ordinary and error output received apart, as they
+// arrive, `data` still getting both. Node's own program stands in for Docker. The program is given only PATH, SystemRoot
+// and the made-up variable (answer 31): the test's environment is swapped for that short list while launch starts it.
+describe("launch, a variable by name and output in two streams", () => {
+  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+  function started<T>(start: () => T): T {
+    const saved = process.env;
+    process.env = { PATH: path.dirname(process.execPath), ...(saved.SystemRoot !== undefined && { SystemRoot: saved.SystemRoot }) };
+    try {
+      return start();
+    } finally {
+      process.env = saved;
+    }
+  }
+
+  it("gives the program a variable it is given, which is in no argument, even one commands never get", async () => {
+    const value = "made-up-value-not-a-key";
+    // The program says only the variable's hash, so a failure never shows it.
+    const args = ["-e", 'process.stdout.write(require("node:crypto").createHash("sha256").update(process.env.ANTHROPIC_API_KEY ?? "").digest("hex"))'];
+    const got = await started(() => launch(process.execPath, args, { env: { ANTHROPIC_API_KEY: value } }));
+    expect(got.out).toBe(hash(value));
+    expect(args.some((a) => a.includes(value))).toBe(false);
+  });
+
+  it("hands ordinary and error output to their own receivers as they arrive, and data still gets both", async () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const data: string[] = [];
+    const program = 'process.stdout.write("to out");process.stderr.write("to err")';
+    const got = await started(() =>
+      launch(process.execPath, ["-e", program], { stdout: (t) => out.push(t), stderr: (t) => err.push(t), data: (t) => data.push(t) }),
+    );
+    expect(out.join("")).toBe("to out");
+    expect(err.join("")).toBe("to err");
+    expect([...data].sort()).toEqual(["to err", "to out"]);
+    expect(got).toEqual({ code: 0, out: "to out", err: "to err" });
+  });
+});
+
+// Answer 35: a variable given to the runner replaces the one of the same name; on Windows, where names are one variable
+// whatever their letter case, also one spelled otherwise, so the program never gets both `Path` and `PATH`. Only names
+// are compared, never values shown.
+describe("mergedEnv", () => {
+  const base = { PATH: "made-up-path", Other: "made-up-other" };
+
+  it("replaces a variable whose name differs only in letter case on Windows", () => {
+    const got = mergedEnv(base, { Path: "made-up-given" }, "win32");
+    expect(Object.keys(got).sort()).toEqual(["Other", "Path"]);
+    expect(got.Path === "made-up-given").toBe(true);
+  });
+
+  it("keeps both spellings elsewhere, where they are two variables", () => {
+    expect(Object.keys(mergedEnv(base, { Path: "made-up-given" }, "linux")).sort()).toEqual(["Other", "PATH", "Path"]);
+  });
+
+  it("replaces the same name on every system, and gives the environment as it was without variables", () => {
+    for (const platform of ["win32", "linux"] as const) {
+      const got = mergedEnv(base, { PATH: "made-up-given" }, platform);
+      expect(Object.keys(got).sort()).toEqual(["Other", "PATH"]);
+      expect(got.PATH === "made-up-given").toBe(true);
+      expect(mergedEnv(base, undefined, platform)).toBe(base);
+    }
   });
 });
 

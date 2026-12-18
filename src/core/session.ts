@@ -6,7 +6,7 @@ import { HEAD_COMMAND, headCommand } from "../exec/log.js";
 import { type Combined, commandOf } from "../hooks/answer.js";
 import type { Event } from "../hooks/config.js";
 import type { Hooks } from "../hooks/hooks.js";
-import { agentType, errorOf, fromClaude, isMcp, outputFrom, type Paths, pathsFor, responseOf, toClaude } from "../hooks/tools.js";
+import { agentType, errorOf, fromClaude, isMcp, outputFrom, type Paths, pathsFor, responseOf, toClaude, workerOf } from "../hooks/tools.js";
 import type { Offered, Servers } from "../mcp/servers.js";
 import type { McpTools } from "../mcp/tools.js";
 import type { Hit, Palace } from "../memory/client.js";
@@ -30,7 +30,7 @@ import type { Bus, ErrorEvent, ToolOutcome } from "./bus.js";
 import { type Announced, type Checkpoints, type Ending, type Kept, LIST, type Recorded } from "./checkpoints.js";
 import { characters, fits, Sizes } from "./fit.js";
 import type { InstructionFile } from "./instructions.js";
-import { type Ask, type Decision, Declined, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
+import { type Ask, type Decision, Declined, HookRefusal, type PermissionGate, StartAgain, StoppedFirst, visible } from "./permissions.js";
 import { begin, check, liveBoxStopped, type Outcome, putBack, restoreCode as putCodeBack, type RestoreHooks, type Restored } from "./restore.js";
 import { REWIND_WORDS } from "./rewindWords.js";
 import { CHECKPOINTS } from "./sessions.js";
@@ -1717,6 +1717,18 @@ export class Session {
       }
       // A typed skill's model for this turn, when it names one (step 16), its window, size check, requests and usage.
       const lead = this.#leading;
+      // A local server is got ready right before the size lookup, so one stopped since the last turn is started and its
+      // size known for the check (release 12c plan, step 23, QC answer 2); only here. Its failure is the request's: the
+      // turn ends as a failed request's does, with nothing sent.
+      if (lead.ready) {
+        try {
+          await lead.ready(signal);
+        } catch (err) {
+          if (signal?.aborted) return;
+          const failed = this.#failed(lead, err);
+          return this.opts.subagent ? undefined : this.#stopFailure(failureKind(failed.status), lineOf(failed), failed.message, signal);
+        }
+      }
       // Not waited for when the lead has no window to look up. A test-timing constraint: app.test.tsx's "hands the lead a
       // failure during its turn" has a subagent whose request fails at once reach the lead's next request, which an extra
       // wait before that subagent's request would make it miss.
@@ -2019,7 +2031,10 @@ export class Session {
       // The line for pictures left out (release 6 design, "The whole request"); the conversation keeps them all.
       const leftOut = (n: number, over: string) =>
         bus.emit("note", `${n} ${n === 1 ? "picture was" : "pictures were"} left out of this request to fit ${over}.`);
-      const turn = await provider.complete({ ...req, leftOut });
+      // The turn's own request follows the lead's get-ready step (above, before the size lookup), so it is marked made
+      // ready; a rescue's, sent with its own history, never had the step (Codex review, answers.md item 95 (1)).
+      const madeReady = history === undefined && provider.ready ? { madeReady: true } : {};
+      const turn = await provider.complete({ ...req, leftOut, ...madeReady });
       // By the model that answered, so a fallback's numbers never become the lead's ratio (choice 17).
       this.#sizes.learn(turn.servedBy ?? provider.id, chars, turn.usage);
       for (const d of turn.declined ?? []) bus.emit("usage", d);
@@ -2549,6 +2564,9 @@ export class Session {
       // Cut as a failure's is: a hook's question names the call with its whole input, a write's content included. The
       // judge's refusal first goes to the PermissionDenied hooks, and a retry's sentence is kept whole after the cut.
       if (err instanceof Declined) {
+        // A hook's ask refused at a task's start is said grey too, as #preToolUse says a hook's refusal (release 12c
+        // plan, step 11; answers.md, answer 33).
+        if (err instanceof HookRefusal) this.opts.bus.emit("hook-note", err.message);
         const retry = hooks && err.judged ? await this.#permissionDenied(hooks, call, entry, err.judged, round) : false;
         const told = retry ? `${truncateLeaving(err.message, RETRY.length + 1)} ${RETRY}` : truncate(err.message);
         return [result(call, told, true), signal.aborted ? "cancelled" : "declined"];
@@ -2956,7 +2974,7 @@ export class Session {
     // A rewrite is turned back into the tool's fields, and Tachikoma's checks look at it as if the model had sent it.
     let input = call.input;
     if (c.rewrite) {
-      const back = fromClaude(call.name, c.rewrite.input, paths);
+      const back = fromClaude(call.name, c.rewrite.input, paths, workerOf(call.input));
       if ("problem" in back) return refused(`A PreToolUse hook's rewrite of ${call.name} could not be used (${back.problem}): ${commandOf(c.rewrite.from)}`);
       input = back.input;
     }
@@ -2968,13 +2986,22 @@ export class Session {
     let gate = given;
     const named = toClaude({ name: call.name, input }, paths);
     if (hooks.has("PermissionRequest", named.tool_name)) gate = given.deciding(() => this.#permissionRequest(hooks, call, named, offered, round));
-    // The question names the call that would run, by its name and input, as Ctrl+O does (choice 15).
-    if (c.decision === "ask") {
+    // The question names the call that would run, by its name and input, as Ctrl+O does (choice 15). Release 12c plan,
+    // step 11 (QD answer 1): on a hand-off, a call its own tool says it hands to Claude Code (Tool.handsOff; answers.md,
+    // answer 32), the hook's own question is not put; the hand-off's one question carries its reason (withHook({ asks
+    // })), or, where it could not be put, the hook's existing refusal is given. The call as the hook's question names it
+    // goes with it, for the question the task's start puts if no hand-off's question did (hookAskFirst).
+    const summary = `${call.name} ${JSON.stringify(input)}`;
+    const handsOff = this.opts.tools.find((t) => t.spec.name === call.name)?.handsOff?.(input) === true;
+    if (c.decision === "ask" && handsOff) {
+      const cannot = await gate.handOffHookAsk(c.reason ?? "", signal);
+      if (cannot !== undefined) return refused(cannot);
+      gate = gate.withHook({ asks: c.reason ?? "", summary });
+    } else if (c.decision === "ask") {
       // Where nobody can be asked, in never and -p, the refusal is a grey line too, as a deny's is (the user's choice,
       // 2026-11-09); an MCP call's, the request's own MCP tool, is asked in never (release 8c plan, choice 47), except
       // a box server's while the box's network is off (8c-2a plan, choice 7). The decider comes first where the question
       // would be put, -p included (release 8e plan, step 7).
-      const summary = `${call.name} ${JSON.stringify(input)}`;
       // In a writer's copy, the path the file or search tool would act on, resolved as the tool resolves it, so one
       // outside the copy is refused before the question (putHookAsk; release 12b plan, step 18, answer 12). A path the
       // workspace refuses (the data folder) throws its own words here, as the tool would.
@@ -3037,7 +3064,7 @@ export class Session {
     // A rewrite is turned back into the tool's fields by 8b's rules, and the call starts again with it (#execute); one that
     // cannot be used refuses the call, said and told as at PreToolUse (W3), and a later hook's is ignored (W4) (release 8e
     // plan, step 9).
-    const back = fromClaude(call.name, c.rewrite.input, this.#hookPaths());
+    const back = fromClaude(call.name, c.rewrite.input, this.#hookPaths(), workerOf(call.input));
     if ("problem" in back) {
       const line = `A PermissionRequest hook's rewrite of ${call.name} could not be used (${back.problem}): ${commandOf(c.rewrite.from)}`;
       say(line);

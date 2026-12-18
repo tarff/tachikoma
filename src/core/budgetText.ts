@@ -1,3 +1,4 @@
+import { hideLogin } from "../jsonWords.js";
 import { type BudgetSnapshot, type LimitKind, type Reason, type TimeCounts, UNITS_PER_DOLLAR } from "./budget.js";
 
 // The words of the spending limits (release 12a plan, step 7): every line of the plan's section 3, W1 to W44 and W54,
@@ -57,11 +58,18 @@ export function reasonText(reason: Reason): string {
     requests: "the request limit ran out",
     cost: "the cost limit ran out",
     unknown: "a request's charge was not reported, and the cost limit cannot be counted on alone",
+    aside: ASIDE_REASON,
   }[reason];
 }
 
+// The sums of a snapshot's lists of money set aside or counted (release 12c plan, step 8), and their task ids.
+const total = (list: { units: number }[] = []) => list.reduce((n, x) => n + x.units, 0);
+const idsOf = (list: { id: string }[] = []) => list.map((x) => x.id);
+
 // W1 to W8: the line said when a limit stops work; in the window it says how to go on (3.1), with -p it does not (3.2).
+// Money set aside says W106 (release 12c plan, step 8).
 export function limitLine(reason: Reason, s: BudgetSnapshot, counts: TimeCounts, print = false): string {
+  if (reason === "aside") return asideLine(idsOf(s.aside), s.cost.used, total(s.aside), s.cost.max ?? 0, print);
   const raise = print ? "" : " Raise it with /budget to go on.";
   if (reason === "time") {
     return `The time limit ran out: ${timeUsed(s.time.used, s.time.max).text} of ${timeText(s.time.max ?? 0)} (${counting(counts)}).${raise}`;
@@ -73,18 +81,22 @@ export function limitLine(reason: Reason, s: BudgetSnapshot, counts: TimeCounts,
   return `A request's charge was not reported, so the cost limit cannot be counted on alone: ${of} confirmed, ${plural(s.unknown, "request")} unknown. ${then}`;
 }
 
-// W10 to W13 (and W9, -p's totals): /budget's three lines, always.
+// W10 to W13 (and W9, -p's totals): /budget's three lines, always. Money set aside goes after "left", or after "no
+// limit" (W107; the step 8 review, answers.md item 28 (f)), sums counted for tasks whose cost was not reported at the
+// end (W108) (release 12c plan, step 8).
 export function budgetLines(s: BudgetSnapshot, counts: TimeCounts): string[] {
   const t = timeUsed(s.time.used, s.time.max);
   const time = s.time.max === undefined ? `Time: ${t.text}, no limit` : `Time: ${t.text} of ${timeText(s.time.max)}, ${t.left} left`;
   const r = s.requests;
   const requests = r.max === undefined ? `Requests: ${r.used}, no limit` : `Requests: ${r.used} of ${r.max}, ${Math.max(0, r.max - r.used)} left`;
   const c = s.cost;
+  const aside = total(s.aside) > 0 ? asideFor(total(s.aside), idsOf(s.aside)) : "";
   const cost = c.max === undefined
-    ? `Cost: ${dollars(c.used)} confirmed, no limit`
-    : `Cost: ${dollars(c.used)} confirmed of ${dollars(c.max)}, ${dollarsLeft(c.used, c.max)} left`;
+    ? `Cost: ${dollars(c.used)} confirmed, no limit${aside}`
+    : `Cost: ${dollars(c.used)} confirmed of ${dollars(c.max)}, ${dollarsLeft(c.used, c.max)} left${aside}`;
   const unknown = s.unknown > 0 ? `, and ${plural(s.unknown, "request")} whose charge was not reported` : "";
-  return [`${time} (${counting(counts)})`, requests, `${cost}${unknown}`];
+  const counted = total(s.counted) > 0 ? countedFor(total(s.counted), idsOf(s.counted)) : "";
+  return [`${time} (${counting(counts)})`, requests, `${cost}${unknown}${counted}`];
 }
 
 // W14 to W17: /budget's changes. The value is in the controller's units: milliseconds, a count, or units of a dollar.
@@ -145,7 +157,7 @@ export function parseCost(value: string, name: string): number {
 // W39: `oneOf` in src/clilib.ts words it the same).
 export function parseTimeCounts(value: string | undefined, name: string): TimeCounts | undefined {
   if (value === undefined) return undefined;
-  if (value !== "working" && value !== "wall") throw new Error(`${name} must be one of: working, wall (got "${value}")`);
+  if (value !== "working" && value !== "wall") throw new Error(`${name} must be one of: working, wall (got "${hideLogin(value)}")`);
   return value;
 }
 
@@ -201,9 +213,12 @@ export const HELP_BUDGET =
 export const BUDGET_COMMAND = "/budget [time|requests|cost <value|off>]";
 export const BUDGET_MENU = { label: "/budget", note: "Show the limits and what is used; /budget cost 3 sets one, /budget cost off removes it" };
 
-// W41 to W43: the status line's parts, each only with its limit set.
+// W41 to W43: the status line's parts, each only with its limit set; the cost part W109 while money is set aside
+// (release 12c plan, step 8).
 export function costPart(lead: string, s: BudgetSnapshot): string {
-  const text = `${dollars(s.cost.used)}${s.unknown > 0 ? "+" : ""} of ${dollars(s.cost.max ?? 0)}`;
+  const text = total(s.aside) > 0
+    ? asideCostPart(s.cost.used, total(s.aside), s.cost.max ?? 0)
+    : `${dollars(s.cost.used)}${s.unknown > 0 ? "+" : ""} of ${dollars(s.cost.max ?? 0)}`;
   return lead.startsWith("chatgpt:") ? `ChatGPT plan + ${text}` : text;
 }
 
@@ -233,7 +248,8 @@ export function limitsText(s: BudgetSnapshot, counts: TimeCounts): string | unde
   if (c.max !== undefined) {
     const of = `${dollars(c.used)} ${s.unknown > 0 ? "confirmed" : "used"} of ${dollars(c.max)}, ${dollarsLeft(c.used, c.max)} left`;
     const unknown = s.unknown > 0 ? `, not counting ${plural(s.unknown, "request")} whose charge was not reported` : "";
-    parts.push(`cost ${of}${unknown}`);
+    // W111 while money is set aside (release 12c plan, step 8).
+    parts.push(`cost ${of}${unknown}${total(s.aside) > 0 ? asideNote(total(s.aside)) : ""}`);
   }
   if (!parts.length) return undefined;
   return (
@@ -242,3 +258,50 @@ export function limitsText(s: BudgetSnapshot, counts: TimeCounts): string | unde
     "because of these figures. Use what is left to do the task well."
   );
 }
+
+// Money set aside for a Claude Code task on the API key (release 12c plan, step 1): W105 to W111 of the plan's section 5,
+// approved by the user with the plan on 2026-12-17, W110d by QE's answer 1 (answers.md item 8). Sums are in the
+// controller's units; several task ids are listed with commas, as today's "still running" line lists them
+// (src/tui/app/queue.ts). `worker` is the task's name as W91 shows it (src/workers/claudeText.ts).
+const ids = (list: string[]) => list.join(", ");
+
+// W105: the reason inside W26 to W33's frames.
+export const ASIDE_REASON = "the rest of the cost limit is set aside for a Claude Code task";
+
+// W106: the line when that reason refuses a turn; in the window it says how to go on, with -p it does not.
+export const asideLine = (tasks: string[], spent: number, aside: number, limit: number, print = false) =>
+  `The rest of the cost limit is set aside for ${ids(tasks)} until it ends: ${dollars(spent)} spent and ${dollars(aside)} set aside, of ${dollars(limit)}.` +
+  (print ? "" : " Stop it with /tasks stop, or raise the limit with /budget, to go on.");
+
+// W107: /budget's cost line, after "left".
+export const asideFor = (aside: number, tasks: string[]) => `, ${dollars(aside)} set aside for ${ids(tasks)}`;
+
+// W108: /budget's cost line and -p's totals, at the end.
+export const countedFor = (counted: number, tasks: string[]) =>
+  `, with ${dollars(counted)} counted for ${ids(tasks)}, whose cost was not reported`;
+
+// W109: the status line's cost part while a sum is set aside.
+export const asideCostPart = (used: number, aside: number, limit: number) =>
+  `${dollars(used)} + ${dollars(aside)} set aside of ${dollars(limit)}`;
+
+// W110: /budget refused, red. a: a lower cost limit; b: a cost limit under a task with no cap; c: removing the time
+// limit; d: a request limit with no time limit.
+export const costNotChanged = (id: string, worker: string, aside: number, least: number, spent: number, allAside: number) =>
+  `The cost limit was not changed: ${id} (${worker}) is running with ${dollars(aside)} set aside, so the limit must be at least ` +
+  `${dollars(least)} (${dollars(spent)} spent plus ${dollars(allAside)} set aside). Stop it with /tasks stop ${id} to go lower.`;
+export const costCapMissing = (id: string, worker: string) =>
+  `The cost limit was not set: ${id} (${worker}) was started with no cost cap and is still running. Stop it with /tasks stop ${id} first.`;
+export const timeStays = (id: string, worker: string) =>
+  `The time limit was not removed: ${id} (${worker}) is running, and with another limit set, time is the only limit ` +
+  `Tachikoma can enforce on it. Stop it with /tasks stop ${id} first.`;
+export const requestsNeedTime = (id: string, worker: string) =>
+  `The request limit was not set: ${needsTime(id, worker)}`;
+// W110e (Codex review fix, answers.md item 99): a dollar limit set again while a capped key task runs with no time limit.
+export const costNeedsTime = (id: string, worker: string) => `The cost limit was not set: ${needsTime(id, worker)}`;
+// What W110d and W110e share after their first words.
+const needsTime = (id: string, worker: string) =>
+  `${id} (${worker}) is running with no time limit, and time is the only limit Tachikoma can enforce on it. Set a time ` +
+  `limit with /budget time first, or stop it with /tasks stop ${id}.`;
+
+// W111: added to W55's cost part while a sum is set aside.
+export const asideNote = (aside: number) => `; ${dollars(aside)} of what is left is set aside for a Claude Code task`;

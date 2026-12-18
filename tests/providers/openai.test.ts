@@ -1,8 +1,11 @@
 import OpenAI from "openai";
 import type { ChatCompletion } from "openai/resources/chat/completions";
 import { Completions } from "openai/resources/chat/completions";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import { Budget, BudgetRefusal, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { limitsText } from "../../src/core/budgetText.js";
@@ -10,10 +13,14 @@ import { Session } from "../../src/core/session.js";
 import { readTranscript, Transcript } from "../../src/core/transcript.js";
 import { type CompletionRequest, type Message, type Picture, type Prepared, type Provider, sentAll, type Turn } from "../../src/core/types.js";
 import { toAnthropic } from "../../src/providers/anthropic.js";
+import { LocalServers } from "../../src/providers/localServers.js";
+import * as L from "../../src/providers/localText.js";
 import { fromOpenAI, OpenAIProvider, PRESETS, toOpenAI } from "../../src/providers/openai.js";
 import { LIMITS } from "../../src/providers/pictures.js";
+import { createProvider } from "../../src/providers/registry.js";
+import { shownFile } from "../../src/settings.js";
 import { defineTool } from "../../src/tools/tool.js";
-import { Bus, callTool, collectErrors, FakeProvider, reply, tempContext, tempDir } from "../helpers.js";
+import { Bus, callTool, collectErrors, FakeProvider, fileTempDir, marked, RETRY_LIMIT_MS, RETRY_PAUSE_MS, reply, tempContext, tempDir, warnUnmarked } from "../helpers.js";
 
 function completion(message: Record<string, unknown>, finish_reason = "stop", usage?: Record<string, unknown>): ChatCompletion {
   return {
@@ -615,5 +622,245 @@ describe("the model's limits in the request body (release 12a plan, step 25)", (
     const { live, read } = await savedAndRead();
     expect(occurrences(live)).toBe(2);
     expect(await body({ system: "s", messages: sentAll(read), tools: [] })).toEqual(await body({ system: "s", messages: sentAll(live), tools: [] }));
+  });
+});
+
+// Release 12c plan, step 23: the llamacpp provider, and ollama through its setting (A13), with step 21's stand-ins
+// (tests/standin/llama.mjs, tests/standin/ollama.mjs) on 127.0.0.1 at ports free at the time, started through step 22's
+// server object, or a small server inside this process. Every process started here is ended by its recorded process id
+// at the test's end, and the file fails if one is left (as tests/providers/localServers.test.ts does).
+describe("the llamacpp provider, and ollama through its setting", () => {
+  const LLAMA = { kind: "llamacpp", file: path.resolve("tests/standin/llama.mjs"), name: "TACHI_TEST_STANDIN_LLAMA" } as const;
+  const OLLAMA = { kind: "ollama", file: path.resolve("tests/standin/ollama.mjs"), name: "TACHI_TEST_STANDIN_OLLAMA" } as const;
+  // The stand-in's one listed model and its size (tests/standin/llama.mjs).
+  const LISTED = "made-up-model.gguf";
+  const N_CTX = 32768;
+  const FILES = fileTempDir("tachi-server-");
+  const recorded = new Set<number>();
+  // Every pid file, with how many of its lines were read: each line once, so an ended id is never recorded again while
+  // a later start given the same id still is (tests/providers/localServers.test.ts, answers.md item 72).
+  const pidFiles = new Map<string, number>();
+  const text = (file: string) => {
+    try {
+      return readFileSync(file, "utf8");
+    } catch {
+      return "";
+    }
+  };
+  const collect = () => {
+    for (const [file, read] of pidFiles) {
+      const lines = text(file).split("\n").slice(0, -1);
+      for (const line of lines.slice(read)) for (const id of line.split(/\s+/).filter(Boolean)) recorded.add(Number(id));
+      pidFiles.set(file, lines.length);
+    }
+  };
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // Kills every process in the pid files by its id, if its command line shows a stand-in or a stand-in's child in child
+  // mode (tests/standin/llama.mjs, FOREVER) (answers.md items 73 and 75; any other is let go, never ended, only warned
+  // of), and waits until each is gone, with the tests' retry (tests/helpers.ts), reading the files again after each
+  // round. `ended` gives the ids it killed.
+  async function ended() {
+    const killed: number[] = [];
+    collect();
+    while (recorded.size) {
+      const ids = [...recorded];
+      const found = marked(ids.filter(alive), [path.resolve("tests/standin"), "SharedArrayBuffer"]);
+      for (const pid of found.ours) process.kill(pid);
+      killed.push(...found.ours);
+      warnUnmarked(found.others);
+      await vi.waitFor(() => expect(found.ours.filter(alive)).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+      for (const pid of ids) recorded.delete(pid);
+      collect();
+    }
+    return killed;
+  }
+  const endAll = async () => void (await ended());
+  afterAll(async () => {
+    expect(await ended()).toEqual([]);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  async function freePort(): Promise<number> {
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as net.AddressInfo;
+    await new Promise((resolve) => server.close(resolve));
+    return port;
+  }
+
+  // A stand-in's place, ready from its start: a free port, its files in a folder of its own, its environment (only
+  // PATH, SystemRoot and PATHEXT of the test's own plus its switches; answers.md item 31) and its start command. The
+  // server object made from it has its address and command, is stopped at the test's end, and every stand-in is then
+  // ended.
+  async function standIn(k: typeof LLAMA | typeof OLLAMA) {
+    const dir = mkdtempSync(path.join(FILES, "start-"));
+    const files = { ready: path.join(dir, "ready"), pids: path.join(dir, "pids"), log: path.join(dir, "log") };
+    writeFileSync(files.ready, "");
+    pidFiles.set(files.pids, 0);
+    const port = await freePort();
+    const env: NodeJS.ProcessEnv = {
+      SystemRoot: process.env.SystemRoot,
+      PATH: path.dirname(process.execPath),
+      PATHEXT: process.env.PATHEXT,
+      [k.name]: "",
+      [`${k.name}_READY`]: files.ready,
+      [`${k.name}_PIDS`]: files.pids,
+      [`${k.name}_LOG`]: files.log,
+    };
+    const program = `"${process.execPath}" "${k.file}" ${port}`;
+    const setting = { address: `http://127.0.0.1:${port}`, command: process.platform === "win32" ? `& ${program}` : program };
+    const lines: string[] = [];
+    const servers = new LocalServers({ [k === LLAMA ? "llamaServer" : "ollamaServer"]: setting, grey: (l) => lines.push(l), env, cwd: dir });
+    onTestFinished(async () => {
+      servers.stop();
+      await vi.waitFor(() => expect(servers.started).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+      await endAll();
+    });
+    const starts = () => text(files.pids).split("\n").filter(Boolean).length;
+    // The requests it was sent, but the server object's checks of /health and /.
+    const asked = () =>
+      text(files.log)
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { method: string; path: string; body: string })
+        .filter((r) => r.path !== "/health" && r.path !== "/");
+    return { servers, lines, starts, asked, address: setting.address };
+  }
+
+  // A llama.cpp server in this process, ready, its model list answered by `models`; no command, so nothing is started.
+  async function inProcess(models: (res: http.ServerResponse) => void) {
+    const paths: string[] = [];
+    const server = http.createServer((req, res) => {
+      paths.push(req.url ?? "");
+      res.setHeader("server", "llama.cpp");
+      if (req.url === "/health") return void res.end('{"status":"ok"}');
+      if (req.url === "/v1/models") return models(res);
+      res.statusCode = 404;
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const address = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+    const servers = new LocalServers({ llamaServer: { address }, grey: () => {}, cwd: FILES });
+    onTestFinished(() => servers.stop());
+    return { servers, paths };
+  }
+
+  const req = { system: "s", messages: [{ role: "user", parts: [{ type: "text", text: "hi" }] }] as Message[], tools: [] };
+  const said = (turn: Turn) => turn.parts.flatMap((p) => (p.type === "text" ? [p.text] : []));
+  const modelOf = (r: { body: string }) => (JSON.parse(r.body) as { model: string }).model;
+
+  it("starts a stopped llama.cpp server for a request and gets the reply, the model sent as written", async () => {
+    const s = await standIn(LLAMA);
+    const provider = createProvider("llamacpp:my-model", { servers: s.servers });
+    expect(said(await provider.complete(req))).toEqual(["hello"]);
+    expect([s.starts(), s.lines]).toEqual([1, [L.starting("llamacpp", s.address), L.ready("llamacpp")]]);
+    expect(s.asked().map((r) => [r.method, r.path, modelOf(r)])).toEqual([["POST", "/v1/chat/completions", "my-model"]]);
+    expect(provider.id).toBe("llamacpp:my-model");
+  });
+
+  // Codex review fix (answers.md item 95 (1)): a request the session has made ready already (madeReady, set right after
+  // its own readiness step) is sent with no second readiness check, so a server that has gone since is not started
+  // during that request: the request fails as one to a server not there, and only a next request may start it.
+  it("starts nothing for a request the session made ready already, failing as nothing answers", async () => {
+    const s = await standIn(LLAMA);
+    const provider = createProvider("llamacpp:my-model", { servers: s.servers });
+    await expect(provider.complete({ ...req, madeReady: true })).rejects.toThrow(`Could not reach ${s.address}/v1 (`);
+    expect([s.starts(), s.lines]).toEqual([0, []]);
+  });
+
+  // Answers.md item 65 (Q23-2, Q23-3): the first listed id, read after the server is made ready, before every request;
+  // the listing is not a request the budget counts, and each reply settles at $0 under the id as written.
+  it("sends llamacpp alone the listed model name, read before every request, its id kept as written", async () => {
+    const s = await standIn(LLAMA);
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const provider = createProvider("llamacpp", { servers: s.servers, budget });
+    expect(provider.id).toBe("llamacpp");
+    await provider.complete(req);
+    await provider.complete(req);
+    const asked = s.asked();
+    expect(asked.map((r) => `${r.method} ${r.path}`)).toEqual(["GET /v1/models", "POST /v1/chat/completions", "GET /v1/models", "POST /v1/chat/completions"]);
+    expect([modelOf(asked[1]!), modelOf(asked[3]!)]).toEqual([LISTED, LISTED]);
+    expect(s.starts()).toBe(1);
+    expect(budget.snapshot()).toMatchObject({ requests: { used: 2 }, unknown: 0, cost: { used: 0 } });
+  });
+
+  // QC answer 2 and answers.md item 65 (Q23-4): the size is read only through the server object's look, so asking never
+  // starts a server; it is the meta.n_ctx of the entry whose id is the model's name, the first entry's for llamacpp
+  // alone.
+  it("gives the context size as unknown while the server is stopped, starting nothing, and the listed size after a request", async () => {
+    const s = await standIn(LLAMA);
+    const bare = createProvider("llamacpp", { servers: s.servers });
+    const named = createProvider(`llamacpp:${LISTED}`, { servers: s.servers });
+    const other = createProvider("llamacpp:another-model", { servers: s.servers });
+    expect(await bare.contextWindow!()).toBeNull();
+    expect(await named.contextWindow!()).toBeNull();
+    expect(s.starts()).toBe(0);
+    await bare.complete(req);
+    expect([await bare.contextWindow!(), await named.contextWindow!(), await other.contextWindow!()]).toEqual([N_CTX, N_CTX, null]);
+    expect(s.starts()).toBe(1);
+  });
+
+  // Answers.md items 65 and 66 (Q23-2): with no name to read, the request fails with the approved line, and nothing is
+  // sent. A list with no model in it says so; the other reasons are the model list's own words
+  // (src/providers/models.ts).
+  it.each([
+    ["an empty list", (res: http.ServerResponse) => res.end('{"object":"list","data":[]}'), "the server lists no model"],
+    ["an error status", (res: http.ServerResponse) => ((res.statusCode = 500), res.end("{}")), "HTTP 500"],
+    ["an answer that is not JSON", (res: http.ServerResponse) => res.end("<html>wifi</html>"), "the answer was not a model list"],
+    ["a list with no ids", (res: http.ServerResponse) => res.end('{"data":[{"name":"x"}]}'), "the server lists no model"],
+  ])("fails a request to llamacpp alone when the model list gives no name: %s", async (_, models, reason) => {
+    const { servers, paths } = await inProcess(models);
+    const provider = createProvider("llamacpp", { servers });
+    await expect(provider.complete(req)).rejects.toThrow(new Error(L.noModelName(reason)));
+    expect(L.noModelName(reason)).toBe(`llamacpp: could not read the name of the model the server is serving (${reason})`);
+    expect(paths.filter((p) => p !== "/health")).toEqual(["/v1/models"]);
+    expect(await provider.contextWindow!()).toBeNull();
+  });
+
+  it("sends ollama with no ollamaServer setting to today's address with no extra call, and gives it no get-ready step", async () => {
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+      sent.push(`${init?.method ?? "GET"} ${String(url)}`);
+      return new Response(JSON.stringify(completion({ content: "hello" })), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const servers = new LocalServers({ grey: () => {}, cwd: FILES });
+    const provider = createProvider("ollama:qwen3:8b", { servers });
+    expect(provider.ready).toBeUndefined();
+    expect(said(await provider.complete(req))).toEqual(["hello"]);
+    expect(sent).toEqual(["POST http://localhost:11434/v1/chat/completions"]);
+  });
+
+  it("sends ollama with an ollamaServer setting to the set address, starting the server there", async () => {
+    const s = await standIn(OLLAMA);
+    const provider = createProvider("ollama:made-up-model:latest", { servers: s.servers });
+    expect(provider.ready).toBeTypeOf("function");
+    expect(said(await provider.complete(req))).toEqual(["hello"]);
+    expect([s.starts(), s.lines]).toEqual([1, [L.starting("ollama", s.address), L.ready("ollama")]]);
+    expect(s.asked().map((r) => [r.method, r.path, modelOf(r)])).toEqual([["POST", "/v1/chat/completions", "made-up-model:latest"]]);
+    expect(await provider.contextWindow!()).toBeNull();
+  });
+
+  it("gives llamacpp a get-ready step that starts the server, and refuses another server at the address (W122)", async () => {
+    const s = await standIn(LLAMA);
+    const provider = createProvider("llamacpp", { servers: s.servers });
+    await provider.ready!(new AbortController().signal);
+    expect([s.starts(), s.asked()]).toEqual([1, []]);
+    const o = await standIn(OLLAMA);
+    await o.servers.ready("ollama", new AbortController().signal);
+    const wrong = new LocalServers({ llamaServer: { address: o.address }, grey: () => {}, cwd: FILES });
+    onTestFinished(() => wrong.stop());
+    await expect(createProvider("llamacpp", { servers: wrong }).complete(req)).rejects.toThrow(new Error(L.notThatServer("llamacpp", o.address, shownFile())));
+    expect(o.asked()).toEqual([]);
   });
 });

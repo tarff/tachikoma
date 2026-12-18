@@ -26,11 +26,16 @@ import {
   type SitesNet,
   tachiLabels,
 } from "./executor.js";
+import type { Mount } from "./mounts.js";
 import { checkSites, INTERNAL, leftLine } from "./sitesNet.js";
 
 // What a writer's box needs from the launch (sandboxStart, clilib.ts): the image's tag, the limits in force, Docker's
 // room (its limits Docker cannot apply among it), the user, the environment (copy mode's git settings: a writer's box
 // holds a repository of its own), the lead's network kind, and a test's own labels.
+// Release 12c plan, step 15: two things only the launch knows, fixed then and never read again from the project's files,
+// for a Claude Code task's box (claudeBox.ts): whether the sandbox image it chose is a project's own (imageFor's
+// `project`), and the mounts it started the lead's box with (live link's, mounts.ts; none in copy mode). The launch
+// always gives both; a test's own info may leave them out.
 export interface WriterBoxInfo {
   image: string;
   limits: Limits;
@@ -39,6 +44,9 @@ export interface WriterBoxInfo {
   env: Record<string, string>;
   network: "off" | "on" | SitesNet;
   labels?: Record<string, string>;
+  // Read only by a Claude Code task's box (claudeBox.ts); startWriterBox never reads them.
+  project?: boolean;
+  mounts?: Mount[];
 }
 
 const ROOT = "/work";
@@ -65,12 +73,16 @@ export const writerFits = (info: Pick<WriterBoxInfo, "limits" | "room" | "networ
 // removed at the writer's end after the box, the proxy taken off it first; the proxy itself is never removed here. A
 // failure removes what this writer made and names what could not be removed with W15's sentence after W72's reason
 // (answers.md, answer 94); one at the writer's end leaves it held for the exit's removal, saying nothing.
+// Release 12c plan, step 15: `opts`, which only a Claude Code task's box gives (claudeBox.ts, with its own image in
+// `info`): `mounts` in place of the empty list; `readOnly`, the folder, every visible mount and every hidden place
+// read-only (step 12; QG's answer 1), with no repository made in /work, as a read-only folder cannot hold one.
 export async function startWriterBox(
   info: WriterBoxInfo,
   copy: { work: string },
   id: string,
   session: string,
   run: DockerRun = docker,
+  opts: { mounts?: Mount[]; readOnly?: boolean } = {},
 ): Promise<WriterBox | { refused: string; gone: boolean }> {
   const why = (words: string) => containerWhy(words.replace(/^The sandbox could not start: /, "").replace(/\.$/, ""));
   const netWhy = (words: string) => networkWhy(words.replace(/\.$/, ""));
@@ -124,13 +136,14 @@ export async function startWriterBox(
         network,
         limits: info.limits,
         unlimited: info.room.unlimited,
-        mounts: [],
+        mounts: opts.mounts ?? [],
         env: info.env,
         session,
         user: info.user,
         writer: id,
         ...(own && !sites ? { ownNetwork: own } : {}),
         ...(info.labels ? { labels: info.labels } : {}),
+        ...(opts.readOnly ? { readOnly: true, hiddenReadOnly: true } : {}),
       },
       run,
     );
@@ -144,7 +157,7 @@ export async function startWriterBox(
     );
     if (ending) return refuse(netWhy(ending));
   }
-  for (const args of commitArgs(undefined)) {
+  for (const args of opts.readOnly ? [] : commitArgs(undefined)) {
     const made = await run(["exec", "-w", ROOT, box.id, "git", ...args]).catch((err: Error) => err);
     if (made !== "missing" && !(made instanceof Error) && made.code === 0) continue;
     const words = made === "missing" ? NO_DOCKER : made instanceof Error ? errorText(made) : made.err.trim() || `exit code ${made.code}`;

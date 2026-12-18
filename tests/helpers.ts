@@ -7,6 +7,7 @@ import { afterAll, onTestFinished } from "vitest";
 import { Bus, type ErrorEvent } from "../src/core/bus.js";
 import { type Mode, PermissionGate } from "../src/core/permissions.js";
 import type { CompletionRequest, Message, Part, Provider, Turn, Usage } from "../src/core/types.js";
+import { commandEnv, system32 } from "../src/exec/env.js";
 import type { ExecResult, Running } from "../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace } from "../src/exec/local.js";
 import { CommandLog } from "../src/exec/log.js";
@@ -239,6 +240,48 @@ export function fileTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
   fileFolders.push(dir);
   return dir;
+}
+
+// Of `pids`, those running now whose command line holds one of `marks` (`ours`), and the others running now, with their
+// command lines (`others`). The stand-in tests' clean-ups end only `ours`, as an id recorded earlier may since belong
+// to another program, which is never ended (answers.md item 73), and warn of `others` (warnUnmarked). One listing for
+// all of them: on Windows, Windows PowerShell's process list, by its full path, with the environment commands get;
+// elsewhere ps, which ends with code 1 when none of them runs.
+export function marked(pids: number[], marks: string[]): { ours: number[]; others: { pid: number; line: string }[] } {
+  if (!pids.length) return { ours: [], others: [] };
+  let lines: { pid: number; line: string }[];
+  if (process.platform === "win32") {
+    const filter = pids.map((pid) => `ProcessId=${pid}`).join(" OR ");
+    const list = `Get-CimInstance Win32_Process -Filter '${filter}' | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress`;
+    const shell = system32("WindowsPowerShell/v1.0/powershell.exe");
+    const out = execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command", list], { encoding: "utf8", env: commandEnv(), windowsHide: true });
+    const read = out.trim() ? ([JSON.parse(out)].flat() as { ProcessId: number; CommandLine: string | null }[]) : [];
+    lines = read.map((p) => ({ pid: Number(p.ProcessId), line: p.CommandLine ?? "" }));
+  } else {
+    let out = "";
+    try {
+      out = execFileSync("ps", ["-o", "pid=,args=", "-p", pids.join(",")], { encoding: "utf8" });
+    } catch {
+      // none of them runs
+    }
+    lines = out.split("\n").flatMap((row) => {
+      const m = /^\s*(\d+)\s+(.*)$/.exec(row);
+      return m ? [{ pid: Number(m[1]), line: m[2]! }] : [];
+    });
+  }
+  const running = lines.filter((p) => pids.includes(p.pid));
+  const isOurs = (p: { line: string }) => marks.some((mark) => p.line.includes(mark));
+  return { ours: running.filter(isOurs).map((p) => p.pid), others: running.filter((p) => !isOurs(p)) };
+}
+
+// Says, as a warning in the test output, each process a stand-in test's clean-up found running on a recorded id but
+// not marked as one the file started, with its command line. It is never killed and never fails the file: the system
+// may have given an ended process's id to another program (answers.md item 75).
+export function warnUnmarked(others: { pid: number; line: string }[]): void {
+  for (const p of others) {
+    const what = "was running on a recorded id but is not marked as started here, so it was not killed";
+    console.warn(`WARNING: ${p.pid} ${what}: ${p.line}`);
+  }
 }
 
 // What a tachi child started by a test (tests/cli.test.ts's launch(), tests/skills/packed.test.ts's run) is not given of

@@ -32,9 +32,18 @@ import { collect, killTree } from "../exec/local.js";
 // while the program does not read; stdin is ended when the pieces end. Once the program has ended, the caller's pieces
 // are stopped (its iterator's return), and the run gives the program's own exit code and error output. The caller's
 // pieces failing stops the program, as the host's file failing does.
+// `env` is variables for the docker program itself, on top of the environment commands get, so a caller can pass
+// `-e NAME` with no value in its arguments and docker takes the value from its own environment (release 12c plan, step
+// 12; A4). `stdout` and `stderr` get each piece of that stream alone as it arrives, decoded, beside `data`, which gets
+// both; on the `to` and `read` routes stdout's bytes go there instead.
+// A variable given in `env` replaces the one of the same name, on Windows also one spelled in another letter case, as
+// Windows takes them as one variable (answer 35; mergedEnv).
 export interface RunOptions {
   line?: (line: string) => void;
   data?: (text: string) => void;
+  stdout?: (text: string) => void;
+  stderr?: (text: string) => void;
+  env?: Record<string, string>;
   input?: Buffer;
   from?: string;
   to?: string;
@@ -91,7 +100,7 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
   }
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, {
-      env: commandEnv(),
+      env: mergedEnv(commandEnv(), opts.env),
       windowsHide: true,
       signal: tree ? undefined : opts.signal,
       stdio: [opts.input === undefined && !from && !opts.feed ? "ignore" : "pipe", "pipe", "pipe"],
@@ -166,12 +175,14 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
       child.stdout!.setEncoding("utf8").on("data", (d: string) => {
         if (!outCut) out += d;
         outLines?.add(d);
+        opts.stdout?.(d);
         opts.data?.(d);
       });
     }
     child.stderr!.setEncoding("utf8").on("data", (d: string) => {
       if (!errCut) err += d;
       errLines?.add(d);
+      opts.stderr?.(d);
       opts.data?.(d);
     });
     // A docker that exits before reading all its stdin makes the write fail; its exit code says what went wrong.
@@ -242,6 +253,16 @@ export async function launch(exe: string, args: string[], opts: RunOptions = {})
       else void settle(undefined, { code, out: outCut ? outCut() : out, err: errCut ? errCut() : err });
     });
   });
+}
+
+// `base` with the variables of `extra`, each replacing one of the same name: on Windows, whose variable names are the
+// same whatever their letter case, also one spelled otherwise, so the program never gets both `Path` and `PATH`
+// (answer 35). Without `extra`, `base` as it is.
+export function mergedEnv(base: NodeJS.ProcessEnv, extra: Record<string, string> | undefined, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  if (!extra) return base;
+  const fold = (name: string) => (platform === "win32" ? name.toUpperCase() : name);
+  const given = new Set(Object.keys(extra).map(fold));
+  return { ...Object.fromEntries(Object.entries(base).filter(([name]) => !given.has(fold(name)))), ...extra };
 }
 
 export type DockerState = "ready" | "missing" | "stopped" | "denied" | "windows";

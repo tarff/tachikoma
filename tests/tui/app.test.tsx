@@ -1,9 +1,12 @@
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
+import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { type Instance, render as renderInk } from "ink";
 import { render } from "ink-testing-library";
@@ -65,8 +68,10 @@ import { type Ran, runHook } from "../../src/hooks/run.js";
 import { readKeybindings } from "../../src/keybindings.js";
 import { History } from "../../src/tui/history.js";
 import { AnthropicProvider } from "../../src/providers/anthropic.js";
-import type { ModelGroup } from "../../src/providers/models.js";
+import { LocalServers } from "../../src/providers/localServers.js";
+import { listModels, type ModelGroup, serverAddresses } from "../../src/providers/models.js";
 import { OpenAIProvider } from "../../src/providers/openai.js";
+import { createProvider } from "../../src/providers/registry.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { dangers, NO_RULES } from "../../src/safety/rules.js";
 import { BoxWorkspace, RAW } from "../../src/sandbox/boxWorkspace.js";
@@ -101,7 +106,8 @@ import { FIRST_SCREEN, MOUSE_OFF, MOUSE_ON, PASTE_OFF, PASTE_ON, SECOND_SCREEN, 
 import { startBox } from "../../src/tui/startup.js";
 import { type Look, look, palette, type Theme, ThemeContext } from "../../src/tui/theme.js";
 import { textWidth, wrap } from "../../src/tui/view.js";
-import { Bus, FakeProvider, Held, callTool, fakeWorkspace, fileTempDir, reply, standInEditor, standInRun, tempContext, tempDir, texts, usage } from "../helpers.js";
+import type { Program } from "../../src/workers/claudeProgram.js";
+import { Bus, FakeProvider, Held, RETRY_LIMIT_MS, RETRY_PAUSE_MS, callTool, fakeWorkspace, fileTempDir, reply, standInEditor, standInRun, tempContext, tempDir, texts, usage } from "../helpers.js";
 import { type FakeOptions, fakeServer, httpFake, readLog, signInFake, standinBox } from "../mcp/fake.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 50));
@@ -239,6 +245,9 @@ async function mount(
     note?: string;
     slow?: boolean;
     listing?: Promise<void>; // what the model lists' read waits on before it answers; nothing when not given
+    // The model lists' read itself, in place of the one made of `models`, `note`, `slow` and `listing` (release 12c
+    // plan, step 24).
+    listModels?: AppProps["listModels"];
     made?: string[];
     segments?: Segment[];
     branches?: string[];
@@ -310,6 +319,9 @@ async function mount(
     // its copies in session s1's folder of a data folder of the mount's own, which TACHI_DATA_DIR names, merged into the
     // project through the mount's gate; none when not given.
     writes?: boolean;
+    // The program a Claude Code task starts and the environment its own is made from (release 12c plan, step 10);
+    // Tachikoma's own finder and the test's environment when not given.
+    claude?: { program: Program; env: NodeJS.ProcessEnv };
   } = {},
 ) {
   // Two levels inside a temp folder of the mount's own, so no mount saves into the user's data folder, and a case can
@@ -370,6 +382,7 @@ async function mount(
     ...(hooks ? { hooks } : {}),
     ...(opts.budget ? { budget: opts.budget } : {}),
     ...(kit ? { kit } : {}),
+    ...(opts.claude ? { claudeProgram: () => opts.claude!.program, env: opts.claude.env } : {}),
   });
   // The launch's controller as cli.tsx wires it (release 12a plan, step 20): its hits become the `limit` event, in the
   // plan's section 3.10 form, and its stopper stops the tasks, the stop kept until it settles for the window's close.
@@ -508,12 +521,12 @@ async function mount(
         return opts.makeLead?.(spec) ?? opts.newLead ?? new FakeProvider("b", []);
       }}
       login={opts.login ?? (async () => {})}
-      listModels={async (signal, warn) => {
+      listModels={opts.listModels ?? (async (signal, warn) => {
         if (opts.note) warn(opts.note);
         if (opts.slow) await new Promise((resolve) => signal.addEventListener("abort", resolve)); // until Ctrl-C
         await opts.listing;
         return opts.models ?? [];
-      }}
+      })}
       bindAsk={(fn) => {
         ask = fn;
       }}
@@ -730,6 +743,25 @@ describe("App", () => {
     await until(app, "written");
     expect(app.lastFrame()).toContain("  ⎿ You allowed this."); // under the call after its preview (TUI design pass, Task 8)
     expect(app.lastFrame()).not.toContain("declined");
+  });
+
+  // Release 12c plan, step 2's review (answers.md item 16): /lead to a Claude Code name says W114, the lead staying.
+  it("refuses /lead to one of the workers with W114, keeping the lead", async () => {
+    const made: string[] = [];
+    const { app, session } = await mount([], { made });
+    await type(app, "/lead claude-code");
+    await untilOnScreen(app, 'claude-code is a Claude Code worker, which only the lead can hand tasks to; list it in --workers (or "workers" in settings.json)');
+    expect(session.lead.id).toBe("fake:a");
+    expect(made).toEqual([]);
+  });
+
+  // Release 12c plan, step 2's second review (answers.md item 17): with nothing after the colon, /lead makes it as before.
+  it("hands /lead to a name of the workers with nothing after the colon to makeProvider, as before", async () => {
+    const made: string[] = [];
+    const { app, session } = await mount([], { made });
+    await type(app, "/lead claude-code:");
+    await waitFor(() => session.lead.id === "fake:b");
+    expect(made).toEqual(["claude-code:"]);
   });
 
   it("switches the lead with /lead", async () => {
@@ -9770,6 +9802,39 @@ describe("App's live settings", () => {
     expect(session.lead.id).toBe("fake:a");
   });
 
+  // Release 12c plan, step 2's review (answers.md item 16): a Claude Code name is not made; W114 is the reason.
+  it("says W114 when the file names one of the workers as the lead, fallback or worker, and keeps the ones before", async () => {
+    const w114 = (spec: string) => `${spec} is a Claude Code worker, which only the lead can hand tasks to; list it in --workers (or "workers" in settings.json)`;
+    const made: string[] = [];
+    const { app, session, write } = await watching([], {}, { made });
+    write({ lead: "claude-code", fallback: "claude-code-api:opus", worker: "claude-code:opus" });
+    await sees(app, `settings.json: "lead": ${w114("claude-code")}`);
+    await sees(app, `settings.json: "fallback": ${w114("claude-code-api:opus")}`);
+    await sees(app, `settings.json: "worker": ${w114("claude-code:opus")}`);
+    expect(session.lead.id).toBe("fake:a");
+    expect(made).toEqual([]);
+  });
+
+  // Release 12c plan, step 2's second review (answers.md item 17): with nothing after the colon a name is not one of the
+  // workers, so it goes to the launch's makeProvider as before, which gives its own error (the stand-in here makes it).
+  it("hands a name of the workers with nothing after the colon to makeProvider, as before", async () => {
+    const made: string[] = [];
+    const { app, write } = await watching([], {}, { made });
+    write({ fallback: "claude-code-api:", worker: "claude-code:" });
+    await sees(app, `fallback is now fake:b ${FROM}`);
+    await sees(app, `worker is now fake:b ${FROM}`);
+    expect(made.sort()).toEqual(["claude-code-api:", "claude-code:"].sort());
+  });
+
+  // Release 12c plan, step 2's review (answers.md item 16): with --workers given at launch, a live edit of the workers
+  // is left as the flag set it, as any entry a flag gave is.
+  it("leaves the workers as --workers set them on a live edit", async () => {
+    const { app, write } = await watching([], {}, {}, { workers: "--workers" });
+    write({ workers: ["claude-code"] });
+    await sees(app, `settings.json's "workers" was left as --workers set it for this session`);
+    expect(flat(app)).not.toContain('"workers" changes in settings.json take effect at the next launch');
+  });
+
   // Release 12a plan, step 21 (A18): a lead, fallback or worker the file names that a dollar limit standing alone
   // cannot count is not taken, W24 saying so for each, red as the line for one that cannot be made; with a request
   // limit as well each is taken. The limits are fixtures (A17).
@@ -9895,6 +9960,26 @@ describe("App's live settings", () => {
     const from = top();
     await wheel(mouse, "up");
     expect(top()).toBe(from - 1);
+  });
+
+  // Release 12c plan, step 2 (answers.md item 15): workers is read at the launch only, so a live edit says W115.
+  it("says an edit to workers waits for the next launch", async () => {
+    const a = await watching([], {});
+    a.write({ workers: ["claude-code"] });
+    await sees(a.app, '"workers" changes in settings.json take effect at the next launch');
+  });
+
+  // Release 12c plan, step 20 (answer 52): the two local servers are read at the launch only, so a live edit says W115,
+  // each with its own entry's name.
+  it("says an edit to llamaServer or ollamaServer waits for the next launch", async () => {
+    const a = await watching([], {});
+    a.write({ llamaServer: { address: "http://127.0.0.1:8080" } });
+    await sees(a.app, '"llamaServer" changes in settings.json take effect at the next launch');
+    expect(flat(a.app)).not.toContain('"ollamaServer" changes');
+    const b = await watching([], {});
+    b.write({ ollamaServer: { address: "http://127.0.0.1:9000" } });
+    await sees(b.app, '"ollamaServer" changes in settings.json take effect at the next launch');
+    expect(flat(b.app)).not.toContain('"llamaServer" changes');
   });
 
   // Release 9 plan, step 2 and question Q3 (a): file copies for rewinding are read at the launch only, so a live edit says so.
@@ -10406,13 +10491,8 @@ describe("App's live settings", () => {
   });
 
   it("keeps the last good settings through a broken edit, says what is wrong once, and applies good text after", async () => {
-    let words = "";
-    try {
-      JSON.parse('{"mode": ');
-    } catch (err) {
-      words = (err as Error).message;
-    }
-    const line = `settings.json is not valid JSON: ${words}; the last good settings still apply`;
+    // Where the parser stopped, never its words (answer 52).
+    const line = "settings.json is not valid JSON: line 1, column 10; the last good settings still apply";
     const { app, write, where } = await watching([], { mode: "project" }, { mode: "project" });
     write('{"mode": ');
     await sees(app, line);
@@ -10594,14 +10674,6 @@ describe("App's live settings", () => {
   const writeKeys = (home: string, data: object | string) => writeFileSync(keysIn(home), typeof data === "string" ? data : JSON.stringify(data));
   const globalKeys = (keys: Record<string, string | null>) => ({ bindings: [{ context: "Global", bindings: keys }] });
   const todo: TodoItem[] = [{ text: "write the fix", status: "pending" }];
-  const parserWords = (text: string) => {
-    try {
-      JSON.parse(text);
-    } catch (err) {
-      return (err as Error).message;
-    }
-    throw new Error("parsed");
-  };
 
   it("rebinds a key from the keys file without a restart, and ? follows it", async () => {
     const home = freshHome();
@@ -11193,14 +11265,14 @@ describe("App's live settings", () => {
     mkdirSync(settingsDir(home));
     writeKeys(home, '{"bindings": ');
     const { app, bus, where } = await watching([], {}, {}, {}, home);
-    await sees(app, `keybindings.json is not valid JSON: ${parserWords('{"bindings": ')}; the default keys apply`);
+    await sees(app, "keybindings.json is not valid JSON: line 1, column 14; the default keys apply");
     const reserved = 'keybindings.json: Global "ctrl+c" is a reserved key; it was left out';
     writeKeys(home, globalKeys({ "ctrl+t": null, "ctrl+c": null }));
     await sees(app, reserved);
     const read = readsOf(where);
     await read(() => writeKeys(home, globalKeys({ "ctrl+t": null, "ctrl+c": null, "ctrl+y": "app:toggleTodos" })));
     writeKeys(home, '{"bindings": [');
-    await sees(app, `keybindings.json is not valid JSON: ${parserWords('{"bindings": [')}; the last good keys still apply`);
+    await sees(app, "keybindings.json is not valid JSON: line 1, column 15; the last good keys still apply");
     expect(flat(app).split(reserved).length - 1).toBe(1);
     bus.emit("todo", todo);
     await tick();
@@ -20777,6 +20849,277 @@ describe("budget in the window", () => {
     await untilOnScreen(second.app, "The cost limit ran out: $2.03 of $2.00. Raise it with /budget to go on.");
   });
 
+  // Release 12c plan, step 8's review (answers.md item 28 (d)): money set aside is also sent as "cost" with the dollars
+  // not run out, and the window says W106 with its window-only ending, not the unknown charge's line.
+  it("budget: says the set-aside line when the rest of the cost limit is set aside for a Claude Code task", async () => {
+    const budget = new Budget({ limits: { cost: 10 * UNITS_PER_DOLLAR, time: 3_600_000 } });
+    const { app } = await mount([], { budget });
+    budget.settle({ usd: 4 });
+    budget.startClaude("t1", "key");
+    await type(app, "hello");
+    await untilOnScreen(
+      app,
+      "The rest of the cost limit is set aside for t1 until it ends: $4.00 spent and $6.00 set aside, of $10.00. Stop " +
+        "it with /tasks stop, or raise the limit with /budget, to go on.",
+    );
+  });
+
+  // Final review fix (answers.md item 92 (1)): with an unknown charge blocking too, named first among the blocks, the
+  // window still says W106 when the money set aside reaches the limit, deciding by the figures (spent plus set aside, in
+  // the same units as the limit), not by the name the controller keeps. The time limit is removed on the controller
+  // directly, as /budget refuses that while a key task runs, so the unknown path blocks beside the set-aside.
+  it("budget: says the set-aside line when money set aside reaches the limit, though an unknown charge blocks too", async () => {
+    const budget = new Budget({ limits: { cost: 10 * UNITS_PER_DOLLAR, time: 3_600_000 } });
+    const { app } = await mount([], { budget });
+    budget.settle({ usd: 4 });
+    budget.settle("unknown");
+    budget.startClaude("t1", "key");
+    budget.set("time", undefined);
+    expect(budget.snapshot().blocked).toBe("unknown");
+    await type(app, "hello");
+    await untilOnScreen(
+      app,
+      "The rest of the cost limit is set aside for t1 until it ends: $4.00 spent and $6.00 set aside, of $10.00. Stop " +
+        "it with /tasks stop, or raise the limit with /budget, to go on.",
+    );
+  });
+
+  // Release 12c plan, step 10: /budget refuses a change that would break a running key task's rules, with W110, red,
+  // changing nothing; QE's answer 1 (answers.md item 8). Each task is a Claude Code task on the stand-in `claude`
+  // (tests/standin/claude.mjs), through a small script that answers the sign-in check as the real program would for the
+  // environment it was given (api_key when it holds ANTHROPIC_API_KEY, the plan otherwise), as
+  // tests/core/claudeTasks.test.ts's does. Its run writes its own text, then waits until the file `go` names appears,
+  // which a test makes to end it, or until the tasks are closed at the test's end. Its environment holds only PATH and
+  // SystemRoot of the test's own (as tests/hooks/run.test.ts starts node), the made-up key and the stand-in's switches.
+  // The leads are named `ollama:`, so the dollar-limit check before it refuses nothing.
+  function claudeCode() {
+    const top = tempDir("tachi-app-claude-");
+    const script = path.join(top, "claude.mjs");
+    const standin = pathToFileURL(path.resolve("tests/standin/claude.mjs")).href;
+    writeFileSync(
+      script,
+      'if (process.argv[2] === "auth") process.env.TACHI_TEST_STANDIN_CLAUDE = process.env.ANTHROPIC_API_KEY ? "auth-api-key" : "auth-plan";\n' +
+        `await import(${JSON.stringify(standin)});\n`,
+    );
+    const go = path.join(top, "go");
+    const env: NodeJS.ProcessEnv = {
+      ...Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(path|systemroot)$/i.test(k))),
+      ANTHROPIC_API_KEY: "made-up-key-for-the-claude-stand-in", // FAKE_KEY in tests/standin/claude.mjs
+      TACHI_TEST_STANDIN_CLAUDE: "wait-file",
+      TACHI_TEST_STANDIN_CLAUDE_FILE: go,
+    };
+    return { program: { file: process.execPath, args: [script] }, env, go };
+  }
+  // Starts a Claude Code task in the background and waits until its run has written its text; for a key task, the
+  // budget then counts it as running.
+  async function claudeTask(tasks: Tasks, worker: { form: "plan" | "key"; model?: string }) {
+    onTestFinished(async () => {
+      tasks.close();
+      await tasks.finishing();
+    });
+    const t = tasks.start("Read a.txt", { description: "look", background: true, worker });
+    await vi.waitFor(() => expect(t.messages.length).toBeGreaterThan(0), { timeout: 10_000, interval: 20 });
+    return t;
+  }
+  const priced = (claude = claudeCode()) => ({ lead: new Held("ollama:a"), worker: new Held("ollama:w"), claude });
+
+  it("budget: a lower cost limit is refused with W110a while a key task holds money set aside, the limit unchanged", async () => {
+    const budget = new Budget({ limits: { time: 3_600_000, cost: 10 * UNITS_PER_DOLLAR } });
+    budget.settle({ usd: 4 });
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    await claudeTask(tasks, { form: "key", model: "opus" });
+    await type(app, "/budget cost 7");
+    await untilOnScreen(
+      app,
+      "The cost limit was not changed: t1 (Claude Code on the API key (opus)) is running with $6.00 set aside, so the " +
+        "limit must be at least $10.00 ($4.00 spent plus $6.00 set aside). Stop it with /tasks stop t1 to go lower.",
+    );
+    expect(budget.snapshot().cost.max).toBe(10 * UNITS_PER_DOLLAR);
+    expect(flat(app)).not.toContain("Cost limit set to");
+  });
+
+  it("budget: a cost limit is refused with W110b while a key task started with no cost cap runs, none set", async () => {
+    const budget = new Budget();
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    await claudeTask(tasks, { form: "key" });
+    await type(app, "/budget cost 5");
+    await untilOnScreen(
+      app,
+      "The cost limit was not set: t1 (Claude Code on the API key) was started with no cost cap and is still running. " +
+        "Stop it with /tasks stop t1 first.",
+    );
+    expect(budget.snapshot().cost.max).toBeUndefined();
+    expect(flat(app)).not.toContain("Cost limit set to");
+  });
+
+  it("budget: removing the time limit is refused with W110c while a key task runs and the cost limit stays", async () => {
+    const budget = new Budget({ limits: { time: 3_600_000, cost: 10 * UNITS_PER_DOLLAR } });
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    await claudeTask(tasks, { form: "key" });
+    await type(app, "/budget time off");
+    await untilOnScreen(
+      app,
+      "The time limit was not removed: t1 (Claude Code on the API key) is running, and with another limit set, time is " +
+        "the only limit Tachikoma can enforce on it. Stop it with /tasks stop t1 first.",
+    );
+    expect(budget.snapshot().time.max).toBe(3_600_000);
+    expect(flat(app)).not.toContain("Time limit removed.");
+  });
+
+  it("budget: a request limit is refused with W110d, red, while a key task runs with no time limit, and goes through " +
+    "once /budget time set one first", async () => {
+    await inColour(1, async () => {
+      const budget = new Budget();
+      const { app, tasks } = await mount([], { budget, ...priced() });
+      await claudeTask(tasks, { form: "key" });
+      await type(app, "/budget requests 10");
+      await untilOnScreen(
+        app,
+        "The request limit was not set: t1 (Claude Code on the API key) is running with no time limit, and time is the " +
+          "only limit Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks stop t1.",
+      );
+      expect(app.lastFrame()).toContain("\u001b[31mThe request limit was not set:");
+      expect(budget.snapshot().requests.max).toBeUndefined();
+      await type(app, "/budget time 1h");
+      await untilOnScreen(app, "Time limit set to 1h (working time).");
+      await type(app, "/budget requests 10");
+      await untilOnScreen(app, "Request limit set to 10.");
+      expect([budget.snapshot().time.max, budget.snapshot().requests.max]).toEqual([3_600_000, 10]);
+    });
+  });
+
+  // Codex review fix (answers.md items 98 (1) and 99): with the dollar limit and then the time limit removed while a
+  // capped key task runs, setting the dollar limit again is refused with W110e, red, the limits unchanged.
+  it("budget: a dollar limit set again is refused with W110e, red, while a capped key task runs with no time limit", async () => {
+    await inColour(1, async () => {
+      const budget = new Budget({ limits: { cost: 10 * UNITS_PER_DOLLAR, time: 3_600_000 } });
+      const { app, tasks } = await mount([], { budget, ...priced() });
+      await claudeTask(tasks, { form: "key" });
+      expect(budget.snapshot().aside).toEqual([{ id: "t1", units: 10 * UNITS_PER_DOLLAR }]);
+      await type(app, "/budget cost off");
+      await untilOnScreen(app, "Cost limit removed.");
+      await type(app, "/budget time off");
+      await untilOnScreen(app, "Time limit removed.");
+      await type(app, "/budget cost 10");
+      await untilOnScreen(
+        app,
+        "The cost limit was not set: t1 (Claude Code on the API key) is running with no time limit, and time is the " +
+          "only limit Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks stop t1.",
+      );
+      expect(app.lastFrame()).toContain("\u001b[31mThe cost limit was not set:");
+      expect([budget.snapshot().cost.max, budget.snapshot().time.max]).toEqual([undefined, undefined]);
+    });
+  });
+
+  it("budget: removing the time limit goes through while only a plan task runs, the cost limit staying", async () => {
+    const budget = new Budget({ limits: { time: 3_600_000, cost: 10 * UNITS_PER_DOLLAR } });
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    await claudeTask(tasks, { form: "plan" });
+    await type(app, "/budget time off");
+    await untilOnScreen(app, "Time limit removed.");
+    expect([budget.snapshot().time.max, budget.snapshot().cost.max]).toEqual([undefined, 10 * UNITS_PER_DOLLAR]);
+  });
+
+  // The subagents' fallback has no price; a Claude Code task takes no part in it (step 9), so it alone names no model.
+  it("budget: a cost limit alone is not refused for no price while a Claude Code task runs and the subagents' fallback " +
+    "has none", async () => {
+    const budget = new Budget();
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    tasks.setFallback(new Held("fake:fb"));
+    await claudeTask(tasks, { form: "plan" });
+    await type(app, "/budget cost 5");
+    await untilOnScreen(app, "Cost limit set to $5.00.");
+    expect(budget.snapshot().cost.max).toBe(5 * UNITS_PER_DOLLAR);
+  });
+
+  // Step 10's review (answers.md item 31): once a key task has ended, its money is let go and it blocks nothing. The
+  // lead reads its answer first, in a turn of its own.
+  it("budget: a lower cost limit goes through once the key task that held money set aside has ended", async () => {
+    const budget = new Budget({ limits: { time: 3_600_000, cost: 10 * UNITS_PER_DOLLAR } });
+    budget.settle({ usd: 4 });
+    const claude = claudeCode();
+    const lead = new Held("ollama:a");
+    const { app, tasks } = await mount([], { budget, ...priced(claude), lead });
+    const t = await claudeTask(tasks, { form: "key" });
+    writeFileSync(claude.go, "");
+    await t.done;
+    await tasks.finishing();
+    expect(budget.snapshot().keyRunning).toBe(false);
+    await waitFor(() => lead.asked.length === 1);
+    lead.answer("read it");
+    await until(app, "read it");
+    await type(app, "/budget cost 7");
+    await untilOnScreen(app, "Cost limit set to $7.00.");
+    expect(budget.snapshot().cost.max).toBe(7 * UNITS_PER_DOLLAR);
+  });
+
+  // Step 10's review (answers.md item 31): with two key tasks running, a refusal names the first started (budget.ts,
+  // keyTaskBreaks), and W110a the first with money set aside, counting both sums. The limit is raised between the two
+  // starts, so the second has money left to set aside.
+  it("budget: with two key tasks holding money set aside, W110a and W110c name the first started", async () => {
+    const budget = new Budget({ limits: { time: 3_600_000, cost: 10 * UNITS_PER_DOLLAR } });
+    budget.settle({ usd: 4 });
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    await claudeTask(tasks, { form: "key", model: "opus" });
+    await type(app, "/budget cost 20");
+    await untilOnScreen(app, "Cost limit set to $20.00.");
+    await claudeTask(tasks, { form: "key", model: "sonnet" });
+    expect(budget.snapshot().aside).toEqual([{ id: "t1", units: 6 * UNITS_PER_DOLLAR }, { id: "t2", units: 10 * UNITS_PER_DOLLAR }]);
+    await type(app, "/budget cost 15");
+    await untilOnScreen(
+      app,
+      "The cost limit was not changed: t1 (Claude Code on the API key (opus)) is running with $6.00 set aside, so the " +
+        "limit must be at least $20.00 ($4.00 spent plus $16.00 set aside). Stop it with /tasks stop t1 to go lower.",
+    );
+    await type(app, "/budget time off");
+    await untilOnScreen(
+      app,
+      "The time limit was not removed: t1 (Claude Code on the API key (opus)) is running, and with another limit set, " +
+        "time is the only limit Tachikoma can enforce on it. Stop it with /tasks stop t1 first.",
+    );
+    expect([budget.snapshot().time.max, budget.snapshot().cost.max]).toEqual([3_600_000, 20 * UNITS_PER_DOLLAR]);
+  });
+
+  it("budget: with two key tasks started with no cost cap, W110b and W110d name the first started", async () => {
+    const budget = new Budget();
+    const { app, tasks } = await mount([], { budget, ...priced() });
+    await claudeTask(tasks, { form: "key", model: "opus" });
+    await claudeTask(tasks, { form: "key", model: "sonnet" });
+    await type(app, "/budget cost 5");
+    await untilOnScreen(
+      app,
+      "The cost limit was not set: t1 (Claude Code on the API key (opus)) was started with no cost cap and is still " +
+        "running. Stop it with /tasks stop t1 first.",
+    );
+    await type(app, "/budget requests 10");
+    await untilOnScreen(
+      app,
+      "The request limit was not set: t1 (Claude Code on the API key (opus)) is running with no time limit, and time is " +
+        "the only limit Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks " +
+        "stop t1.",
+    );
+    expect([budget.snapshot().cost.max, budget.snapshot().requests.max]).toEqual([undefined, undefined]);
+  });
+
+  // Release 12c plan, step 19: with no cost limit the cost part reads the session's totals, which a key task started
+  // with no cost cap and ended with no cost reported marks as unknown (step 9's usage event), so it shows the `+`.
+  it("budget: Claude Code on screen: the cost part shows the unknown-cost mark once an uncapped key task ends with no " +
+    "cost, with no cost limit set", async () => {
+    const budget = new Budget();
+    const claude = claudeCode();
+    claude.env.TACHI_TEST_STANDIN_CLAUDE = "no-result"; // its text, then an exit with no result line
+    const { app, tasks } = await mount([], { budget, ...priced(claude), segments: ["cost", "mode"] });
+    onTestFinished(async () => {
+      tasks.close();
+      await tasks.finishing();
+    });
+    await untilOnScreen(app, " perm ask");
+    const t = tasks.start("Read a.txt", { description: "look", background: true, worker: { form: "key" } });
+    await t.done;
+    expect(t.state).toBe("failed");
+    await untilOnScreen(app, " $0.00+ | perm ask");
+  });
+
   // A18: the check counts each running or waiting subagent's own model, not only the worker a new one would get.
   it("budget: removing the time limit while a running subagent's model has no price and the cost limit stands is refused " +
     "with W22 naming that model", async () => {
@@ -21025,6 +21368,278 @@ describe("budget in the window", () => {
     expect(close).not.toHaveBeenCalled();
     kill();
     await waitFor(() => close.mock.calls.length === 1);
+  });
+});
+
+// Release 12c plan, step 19: a Claude Code task in the window, as Tasks keeps it (step 9): its form, the plan's
+// allowance figures it last reported, and its steps as messages. Each task here is put on the list as the writer test
+// above puts one (`says waiting in /tasks t1's record ...`), and changed as Tasks changes one, which then says so on
+// the bus.
+describe("Claude Code on screen", () => {
+  const subagent = (id: string, over: Partial<SubagentTask>): SubagentTask => ({
+    kind: "subagent", id, description: "look", task: "look", model: "fake:w", background: true, state: "running",
+    started: Date.now(), output: 0, cost: 0, costUnknown: false, lastTool: null, shown: true, messages: [],
+    done: new Promise<never>(() => {}), ...over,
+  });
+  const plan = (id: string, allowance?: SubagentTask["allowance"]) =>
+    subagent(id, { model: "claude-code", claude: "plan", ...(allowance && { allowance }) });
+  const said = (text: string): Message => ({ role: "assistant", parts: [{ type: "text", text }] });
+  const called = (id: string, name: string, input: unknown): Message => ({ role: "assistant", parts: [{ type: "tool_call", id, name, input }] });
+  const answered = (id: string, output: string): Message => ({ role: "user", parts: [{ type: "tool_result", callId: id, output, isError: false }] });
+  const flat = (app: ReturnType<typeof render>) => app.lastFrame()!.replaceAll(/ *\n */g, " ");
+
+  it("Claude Code on screen: the status line says W103 with the latest figures of a running plan task, and W104 " +
+    "with a request limit", async () => {
+    const budget = new Budget({ limits: { requests: 50 } });
+    const { app, tasks, bus } = await mount([], { budget, segments: ["requests", "tasks"] });
+    await untilOnScreen(app, " 0 of 50 requests");
+    const t1 = plan("t1", { fiveHour: 0.825, sevenDay: 0.004 });
+    tasks.all.push(t1);
+    bus.emit("tasks");
+    await untilOnScreen(app, " 0 of 50 requests (Tachikoma's own) | 1 running · plan 5h 83% · 7d 0%");
+    // A second plan task's later report is shown; then the first's newer one.
+    const t2 = plan("t2", { fiveHour: 0.3, sevenDay: 0.4 });
+    tasks.all.push(t2);
+    bus.emit("tasks");
+    await untilOnScreen(app, "2 running · plan 5h 30% · 7d 40%");
+    t1.allowance = { fiveHour: 0.9, sevenDay: 0.1 };
+    bus.emit("tasks");
+    await untilOnScreen(app, "2 running · plan 5h 90% · 7d 10%");
+    // Once the task that reported last has ended, the figures are those of the plan task still running.
+    t1.state = "done";
+    t1.ended = Date.now();
+    bus.emit("tasks");
+    await untilOnScreen(app, "1 running · plan 5h 30% · 7d 40%");
+    t2.state = "done";
+    t2.ended = Date.now();
+    bus.emit("tasks");
+    await waitFor(() => !flat(app).includes("Tachikoma's own"));
+    await untilOnScreen(app, " 0 of 50 requests");
+    expect(flat(app)).not.toContain("running");
+  });
+
+  it("Claude Code on screen: the tasks part stays as today for a plan task with one figure, and for a key task, which " +
+    "still turns the requests part to W104", async () => {
+    const budget = new Budget({ limits: { requests: 50 } });
+    const { app, tasks, bus } = await mount([], { budget, segments: ["requests", "tasks"] });
+    tasks.all.push(plan("t1", { fiveHour: 0.5 }), subagent("t2", { model: "claude-code-api", claude: "key" }));
+    bus.emit("tasks");
+    await untilOnScreen(app, " 0 of 50 requests (Tachikoma's own) | 2 running");
+    expect(flat(app)).not.toContain("plan 5h");
+  });
+
+  it("Claude Code on screen: without a Claude Code task the requests and tasks parts are as today", async () => {
+    const budget = new Budget({ limits: { requests: 50 } });
+    const { app, tasks, bus } = await mount([], { budget, segments: ["requests", "tasks"] });
+    tasks.all.push(subagent("t1", { allowance: { fiveHour: 0.5, sevenDay: 0.5 } }));
+    bus.emit("tasks");
+    await untilOnScreen(app, " 0 of 50 requests | 1 running");
+    expect(flat(app)).not.toContain("Tachikoma's own");
+  });
+
+  it("Claude Code on screen: the view of a running Claude Code task holds its steps in order, shows a later step " +
+    "without being reopened, and keeps the place it was scrolled to", async () => {
+    const { app, tasks, bus, mouse } = await mount([], { full: true, rows: 20 });
+    const lines = Array.from({ length: 40 }, (_, n) => `line ${n + 1}`).join("\n");
+    const t1 = subagent("t1", {
+      model: "claude-code:opus", claude: "plan",
+      messages: [said("I will read a.txt."), called("c1", "Read", { file_path: "a.txt" }), answered("c1", lines)],
+    });
+    tasks.all.push(t1);
+    await type(app, "/tasks t1");
+    await untilOnScreen(app, "t1 (look), running: 1 tool call\nI will read a.txt.\n● Read\n  file_path: a.txt\n  ⎿ line 1\nline 2", true);
+    await wheel(mouse, "down", 3);
+    const top = shown(app)[0];
+    expect(top).toMatch(/^line \d+$/);
+    t1.messages.push(said("It says line 1 to line 40."), called("c2", "Grep", { pattern: "x" }));
+    bus.emit("tasks");
+    await tick();
+    expect(shown(app)[0]).toBe(top); // the place kept
+    await wheel(mouse, "down", 20);
+    await untilOnScreen(app, "line 40\nIt says line 1 to line 40.\n● Grep\n  pattern: x\n  ⎿ (not finished)\n(still running)", true);
+    t1.messages.push(answered("c2", "no match"));
+    t1.state = "done";
+    t1.answer = "Nothing matches x.";
+    t1.ended = Date.now();
+    bus.emit("tasks");
+    await untilOnScreen(app, "  pattern: x\n  ⎿ no match\nAnswer:\n\nNothing matches x.", true);
+    await wheel(mouse, "up", 30);
+    await untilOnScreen(app, "t1 (look), done: 2 tool calls\nI will read a.txt.", true); // its heading built again too
+  });
+
+  // Step 19's review (answers.md item 48): a search kept, or still being typed, counts the matches of the lines built
+  // again, so its count, its marks and n go by them.
+  it("Claude Code on screen: a kept search in the view of a running Claude Code task goes by its rebuilt lines", async () => {
+    const { app, tasks, bus } = await mount([], { full: true, rows: 20 });
+    const t1 = subagent("t1", {
+      model: "claude-code", claude: "plan",
+      messages: [said("hello one"), called("c1", "Read", { file_path: "a.txt" }), answered("c1", "hello two")],
+    });
+    tasks.all.push(t1);
+    await type(app, "/tasks t1");
+    await untilOnScreen(app, "t1 (look), running: 1 tool call", true);
+    await press(app, "/", "hello", "\r");
+    await until(app, '"hello": 1 of 2');
+    t1.messages.push(said("hello three"));
+    bus.emit("tasks");
+    await until(app, '"hello": 1 of 3');
+    await press(app, "n", "n");
+    await until(app, '"hello": 3 of 3');
+  });
+
+  it("Claude Code on screen: a search being typed in the view of a running Claude Code task finds a match that arrives", async () => {
+    const { app, tasks, bus } = await mount([], { full: true, rows: 20 });
+    const t1 = subagent("t1", { model: "claude-code", claude: "plan", messages: [said("I will look.")] });
+    tasks.all.push(t1);
+    await type(app, "/tasks t1");
+    await untilOnScreen(app, "t1 (look), running: 0 tool calls\nI will look.", true);
+    await press(app, "/", "zzz");
+    await until(app, "/zzz (no match)");
+    t1.messages.push(said("zzz found"));
+    bus.emit("tasks");
+    await gone(app, "/zzz (no match)");
+    expect(app.lastFrame()).toContain("/zzz");
+  });
+
+  // Step 19's review rounds (answers.md items 49 and 50): the rebuild brings a kept search's match into view, as n
+  // brings one, only when the rebuild itself moved it off screen. A view the user scrolled away from it, or one
+  // following the bottom, stays as it is; on screen, the view stays where it is.
+  const lines40 = Array.from({ length: 40 }, (_, n) => `line ${n + 1}`).join("\n");
+  async function kept(messages: Message[]) {
+    const { app, tasks, bus, mouse } = await mount([], { full: true, rows: 20 });
+    const t1 = subagent("t1", { model: "claude-code", claude: "plan", messages });
+    tasks.all.push(t1);
+    await type(app, "/tasks t1");
+    await untilOnScreen(app, "t1 (look), running: ", true);
+    await press(app, "/", "hello", "\r");
+    await until(app, '"hello": 1 of 1');
+    return { app, bus, mouse, t1 };
+  }
+
+  it("Claude Code on screen: a rebuild brings a kept search's match back into view when a result pushes it off screen", async () => {
+    const { app, bus, t1 } = await kept([said("start"), called("c1", "Read", { file_path: "a.txt" }), said("hello here")]);
+    expect(shown(app).slice(0, 6)).toEqual(["t1 (look), running: 1 tool call", "start", "● Read", "  file_path: a.txt", "  ⎿ (not finished)", "hello here"]);
+    // On screen, a step added below leaves the view where it is.
+    t1.messages.push(said("More."));
+    bus.emit("tasks");
+    for (let i = 0; i < 4; i++) await tick();
+    expect(shown(app)[0]).toBe("t1 (look), running: 1 tool call");
+    // The call's 40-line result comes in above it: pushed off screen, it is brought back, here in the last screenful.
+    t1.messages.push(answered("c1", lines40));
+    bus.emit("tasks");
+    await untilOnScreen(app, "line 40\nhello here\nMore.\n(still running)", true);
+  });
+
+  it("Claude Code on screen: a rebuild leaves a view the user scrolled away from a kept search's match where it is", async () => {
+    const { app, bus, mouse, t1 } = await kept([said("hello one"), called("c1", "Read", { file_path: "a.txt" }), answered("c1", lines40)]);
+    await wheel(mouse, "down", 3);
+    const top = shown(app)[0];
+    expect(top).toMatch(/^line \d+$/);
+    t1.messages.push(said("More."));
+    bus.emit("tasks");
+    for (let i = 0; i < 4; i++) await tick();
+    expect(shown(app)[0]).toBe(top);
+  });
+
+  it("Claude Code on screen: a rebuild leaves a view following the bottom following, a kept search's match above", async () => {
+    const { app, bus, t1 } = await kept([said("hello one"), called("c1", "Read", { file_path: "a.txt" }), answered("c1", lines40)]);
+    await press(app, "G");
+    await untilOnScreen(app, "line 40\n(still running)", true);
+    t1.messages.push(said("More."));
+    bus.emit("tasks");
+    await untilOnScreen(app, "line 40\nMore.\n(still running)", true);
+    expect(shown(app)[0]).not.toBe("hello one");
+  });
+
+  // Answers.md item 51: following the bottom with the match on screen, output that grows until the match scrolls off
+  // the top leaves the view following.
+  it("Claude Code on screen: a rebuild leaves a view following the bottom following as a kept search's match scrolls off the top", async () => {
+    const { app, bus, t1 } = await kept([said("hello one"), said("short")]);
+    await press(app, "G");
+    expect(shown(app).slice(0, 3)).toEqual(["t1 (look), running: 0 tool calls", "hello one", "short"]);
+    t1.messages.push(said(lines40));
+    bus.emit("tasks");
+    await untilOnScreen(app, "line 39\nline 40\n(still running)", true);
+    expect(shown(app).slice(0, 18).join("\n")).not.toContain("hello one");
+    t1.messages.push(said("newest"));
+    bus.emit("tasks");
+    await untilOnScreen(app, "line 40\nnewest\n(still running)", true);
+  });
+
+  // Answers.md item 49: on a match after the first, a step that adds a match before it (a call's result coming in,
+  // two lines long) leaves the search on the same match, its count moved, the marks on the new lines' text.
+  it("Claude Code on screen: a kept search stays on the same match when a match comes in before it", async () => {
+    await inColour(1, async () => {
+      const { app, tasks, bus } = await mount([], { full: true, rows: 20 });
+      const t1 = subagent("t1", {
+        model: "claude-code", claude: "plan",
+        messages: [said("hello one"), called("c1", "Read", { file_path: "a.txt" }), said("hello two")],
+      });
+      tasks.all.push(t1);
+      await type(app, "/tasks t1");
+      await untilOnScreen(app, "t1 (look), running: 1 tool call\nhello one", true);
+      await press(app, "/", "hello", "\r", "n");
+      await until(app, '"hello": 2 of 2');
+      t1.messages.push(answered("c1", "hello three\nand more"));
+      bus.emit("tasks");
+      await until(app, '"hello": 3 of 3');
+      const rows = app.lastFrame()!.split("\n").map((r) => stripVTControlCharacters(r).slice(0, 99).trimEnd());
+      const marks = reversed(app);
+      for (const text of ["hello one", "  ⎿ hello three", "hello two"]) expect(marks[rows.indexOf(text)]).toBe("hello");
+      expect(marks[rows.indexOf("and more")]).toBe("");
+      await press(app, "N");
+      await until(app, '"hello": 2 of 3');
+    });
+  });
+
+  // Answers.md item 49: other tasks' changes leave a running plan task's figures as they are. (That an ended task's
+  // entry is dropped from the numbering cannot be seen from outside: only running tasks' entries are read.)
+  it("Claude Code on screen: a running plan task's figures stay through other tasks' changes", async () => {
+    const { app, tasks, bus } = await mount([], { segments: ["tasks"] });
+    const t1 = plan("t1", { fiveHour: 0.25, sevenDay: 0.5 });
+    const t2 = subagent("t2", { model: "claude-code-api", claude: "key" });
+    const t3 = subagent("t3", {});
+    tasks.all.push(t1, t2, t3);
+    bus.emit("tasks");
+    await untilOnScreen(app, "3 running · plan 5h 25% · 7d 50%");
+    t2.messages.push(said("key work"));
+    bus.emit("tasks");
+    t3.messages.push(said("subagent work"));
+    bus.emit("tasks");
+    t3.state = "done";
+    t3.ended = Date.now();
+    bus.emit("tasks");
+    await untilOnScreen(app, "2 running · plan 5h 25% · 7d 50%");
+  });
+
+  // Step 19's review (answers.md item 48): each report is numbered as it arrives, so of two reports between two
+  // drawings the later is shown, whichever task is first on the list.
+  it("Claude Code on screen: the status line shows the later of two reports that came between drawings", async () => {
+    const { app, tasks, bus } = await mount([], { segments: ["tasks"] });
+    const t1 = plan("t1");
+    const t2 = plan("t2");
+    tasks.all.push(t1, t2);
+    bus.emit("tasks");
+    await untilOnScreen(app, "2 running");
+    t2.allowance = { fiveHour: 0.3, sevenDay: 0.4 };
+    bus.emit("tasks");
+    t1.allowance = { fiveHour: 0.9, sevenDay: 0.1 };
+    bus.emit("tasks");
+    await untilOnScreen(app, "2 running · plan 5h 90% · 7d 10%");
+  });
+
+  it("Claude Code on screen: a Tachikoma subagent's open view is not built again when it changes", async () => {
+    const { app, tasks, bus } = await mount([], { full: true });
+    const t1 = subagent("t1", { messages: [said("I will look."), called("c1", "read_file", { path: "a.txt" }), answered("c1", "hello")] });
+    tasks.all.push(t1);
+    await type(app, "/tasks t1");
+    await untilOnScreen(app, "t1 (look), running: 1 tool call\n● read_file\n  path: a.txt\n  ⎿ hello\n(still running)", true);
+    t1.messages.push(called("c2", "find_files", { pattern: "*.ts" }));
+    bus.emit("tasks");
+    for (let i = 0; i < 4; i++) await tick();
+    expect(onScreen(app, "t1 (look), running: 1 tool call\n● read_file\n  path: a.txt\n  ⎿ hello\n(still running)", true)).toBe(true);
+    expect(flat(app)).not.toContain("find_files");
+    expect(flat(app)).not.toContain("I will look."); // a subagent's own text stays out, as today
   });
 });
 
@@ -21726,5 +22341,113 @@ describe("no switching while a writer runs or merges", () => {
     free();
     await lock;
     await writer(m.tasks).done;
+  });
+});
+
+// Release 12c plan, step 24: the window with a llamacpp lead made with a server object, and the model picker given the
+// settings' addresses as cli.tsx gives them, against step 21's stand-in llama.cpp server (tests/standin/llama.mjs) on
+// 127.0.0.1 at a port free at the time. The server object's command would start the stand-in, each start recorded in a
+// pid file; every stand-in is ended by its process id at the test's end.
+describe("the window with a llamacpp lead and the stand-in llama.cpp server", () => {
+  const STANDIN = path.resolve("tests/standin/llama.mjs");
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // Ends the ids still running at the test's end, read then, and waits until each is gone.
+  const endAtEnd = (ids: () => number[]) =>
+    onTestFinished(async () => {
+      const left = ids().filter(alive);
+      for (const pid of left) process.kill(pid);
+      await vi.waitFor(() => expect(left.filter(alive)).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+    });
+  async function freePort(): Promise<number> {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise((resolve) => server.close(resolve));
+    return port;
+  }
+  // A stand-in's place: a port free now, its files in a folder of the test's own (the ready file made already), its
+  // environment (only PATH, SystemRoot and PATHEXT of the test's own plus the stand-in's switches; answers.md item 31),
+  // and a llamacpp lead made with a server object whose llamaServer setting has its address and start command. `run`
+  // starts the stand-in from the test itself, with no pid file, so the file counts the server object's starts alone.
+  async function place() {
+    const dir = tempDir("tachi-app-llama-");
+    const files = { ready: path.join(dir, "ready"), pids: path.join(dir, "pids") };
+    writeFileSync(files.ready, "");
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    const own = {
+      SystemRoot: process.env.SystemRoot, PATH: path.dirname(process.execPath), PATHEXT: process.env.PATHEXT,
+      TACHI_TEST_STANDIN_LLAMA: "", TACHI_TEST_STANDIN_LLAMA_READY: files.ready,
+    };
+    const program = `"${process.execPath}" "${STANDIN}" ${port}`;
+    const command = process.platform === "win32" ? `& ${program}` : program;
+    const env = { ...own, TACHI_TEST_STANDIN_LLAMA_PIDS: files.pids };
+    const servers = new LocalServers({ llamaServer: { address, command }, grey: () => {}, env, cwd: dir });
+    const starts = () => (existsSync(files.pids) ? readFileSync(files.pids, "utf8").split("\n").filter(Boolean) : []);
+    endAtEnd(() => starts().flatMap((line) => line.split(" ").map(Number)));
+    onTestFinished(() => servers.stop());
+    const run = async () => {
+      const child = spawn(process.execPath, [STANDIN, String(port)], { env: own, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+      endAtEnd(() => [child.pid!]);
+      let out = "";
+      child.stdout.setEncoding("utf8").on("data", (d: string) => (out += d));
+      await vi.waitFor(() => expect(out).toContain("made-up: listening on"), { timeout: 10_000 });
+    };
+    return { address, servers, lead: createProvider("llamacpp", { servers }), starts, run };
+  }
+  // The model lists' read as cli.tsx makes it, with the settings' two addresses: no keys, a data folder of the test's
+  // own (so no ChatGPT sign-in of the user's is read), and Ollama at an address where nothing answers, so nothing else
+  // is asked.
+  async function picker(address: string): Promise<AppProps["listModels"]> {
+    vi.stubEnv("TACHI_DATA_DIR", path.join(tempDir("tachi-app-llama-"), "data"));
+    const nothing = `http://127.0.0.1:${await freePort()}`;
+    const addresses = serverAddresses({ llamaServer: { address }, ollamaServer: { address: nothing } });
+    return (signal, warn) => listModels(signal, {}, warn, addresses);
+  }
+
+  it("opens with a llamacpp lead and a stopped server, starting nothing and showing no context size", async () => {
+    const p = await place();
+    const asked: Promise<number | null>[] = [];
+    const window = p.lead.contextWindow!.bind(p.lead);
+    p.lead.contextWindow = () => {
+      const answer = window();
+      asked.push(answer);
+      return answer;
+    };
+    const { app } = await mount([], { lead: p.lead });
+    await waitFor(() => asked.length > 0);
+    expect(await asked[0]).toBeNull();
+    await tick();
+    expect(app.lastFrame()).toContain("lead llamacpp");
+    expect(app.lastFrame()).toContain("ctx 0 ");
+    expect(app.lastFrame()).not.toMatch(/\d+% left/);
+    expect(p.starts()).toEqual([]);
+    expect(p.servers.started).toEqual([]);
+  });
+
+  it("lists the stand-in's model in the model picker while it runs, starting nothing", async () => {
+    const p = await place();
+    await p.run();
+    const { app } = await mount([], { lead: p.lead, listModels: await picker(p.address) });
+    await type(app, "/model");
+    await until(app, "llamacpp:made-up-model.gguf");
+    expect(p.starts()).toEqual([]);
+  });
+
+  it("lists nothing for llamacpp in the model picker while nothing answers at its address, starting nothing", async () => {
+    const p = await place();
+    const { app } = await mount([], { lead: p.lead, listModels: await picker(p.address) });
+    await type(app, "/model");
+    await until(app, "No models to pick from.");
+    expect(app.lastFrame()).not.toContain("llamacpp:");
+    expect(p.starts()).toEqual([]);
+    expect(p.servers.started).toEqual([]);
   });
 });

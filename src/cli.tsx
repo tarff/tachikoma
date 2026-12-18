@@ -91,8 +91,10 @@ import { readyFile, uvProgram } from "./memory/install.js";
 import { Memory, type MemoryState, NO_UV } from "./memory/memory.js";
 import { memoryPaths, roomName } from "./memory/paths.js";
 import { Saver } from "./memory/saver.js";
-import { listModels } from "./providers/models.js";
+import { LocalServers } from "./providers/localServers.js";
+import { listModels, serverAddresses } from "./providers/models.js";
 import { createProvider } from "./providers/registry.js";
+import { startClaudeBox } from "./sandbox/claudeBox.js";
 import { boxCheck, dropIfNothing, reviewCommand } from "./sandbox/copies.js";
 import { docker } from "./sandbox/docker.js";
 import { sandboxCommand } from "./sandbox/image.js";
@@ -134,6 +136,9 @@ import { programRunning } from "./tui/owner.js";
 import { SEGMENTS } from "./tui/segments.js";
 import { restoreOnExit, restoreWhenInkEnds, Screen, writeBestEffort } from "./tui/terminal.js";
 import { textWidth } from "./tui/view.js";
+import { claudeProgram } from "./workers/claudeProgram.js";
+import { workerAsModel } from "./workers/claudeText.js";
+import { isClaudeCode } from "./workers/names.js";
 
 // When the launch started, before anything is read or chosen (-r's list among them): wall-clock time runs from here
 // (the design: "Wall-clock time runs from launch"; release 12a plan, step 13's review, answers.md item 32).
@@ -147,13 +152,18 @@ Usage:
   tachi login chatgpt [--new | --account <number>]   sign in to use your ChatGPT plan;
                       [--keychain]                   --keychain seals the tokens with a key in the keychain
   tachi logout chatgpt                               sign out of ChatGPT
-  tachi sandbox build                                build the sandbox's image, after asking
+  tachi sandbox build [claude-code]                  build the sandbox's image, or the image Claude Code tasks use in it, \
+after asking
   tachi review [<name> [--discard]]                  list the copies kept for review, open one, or discard one
 
 Options:
   --lead <spec>     anthropic:<model> | chatgpt:<model> | openai:<model> | openrouter:<model>
-                    | kimi:<model> | ollama:<model> (or set TACHI_LEAD)
+                    | kimi:<model> | ollama:<model> | llamacpp[:<model>] (or set TACHI_LEAD)
                     chatgpt: uses your ChatGPT plan; openai: uses OPENAI_API_KEY
+                    llamacpp uses the llama.cpp server at "llamaServer" in settings.json;
+                    ollama uses the one at "ollamaServer" when settings.json has it. Each
+                    holds an "address" and may hold a "command": Tachikoma starts the server
+                    with it when nothing answers, and stops at the end what it started
   --mode <mode>     when to ask before acting (default: ask):
                     ask: before each write and shell command, and before anything outside the project
                     project: before shell commands and anything outside the project
@@ -167,6 +177,9 @@ sites allows only the settings' "allowedSites"
   --effort <level>  Anthropic models only: ${EFFORTS.join(" | ")}
   --fallback <spec> retry a turn the lead refuses on this model, e.g. openai:<model> (off unless set)
   --worker <spec>   the model subagents run on (or set TACHI_WORKER); the lead's model unless set
+  --workers <list>  Claude Code workers the lead may hand tasks to, comma-separated:
+                    claude-code[:<model>] uses your Claude plan, claude-code-api[:<model>]
+                    your ANTHROPIC_API_KEY (none unless set)
   --max-tasks <n>   how many subagents run at once (default: ${MAX_TASKS})
   --status <list>   status line parts, comma-separated: ${SEGMENTS.join(",")}
   --classic         use the terminal's own scrollback, not the full screen (or set TACHI_CLASSIC=1)
@@ -289,7 +302,8 @@ if (verb === "login" || verb === "logout") {
 }
 
 // `tachi sandbox build` builds the sandbox's image after asking, or says it is up to date, then exits (release 7 plan,
-// Task 11). The question needs a terminal; with none, nothing is built.
+// Task 11); `tachi sandbox build claude-code` does the same for the Claude Code image (release 12c plan, step 13). The
+// question needs a terminal; with none, nothing is built.
 if (verb === "sandbox") {
   const stop = new AbortController();
   // Ctrl-C while the build runs, with raw mode off. `on`, not `once`: a second Ctrl-C while the build is being stopped
@@ -350,6 +364,7 @@ try {
       effort: { type: "string" },
       fallback: { type: "string" },
       worker: { type: "string" },
+      workers: { type: "string" }, // checked by resolve (release 12c plan, step 2)
       "max-tasks": { type: "string" },
       status: { type: "string" },
       classic: { type: "boolean" },
@@ -453,9 +468,9 @@ if (chosen !== undefined) {
 
 // The launch's one budget controller (release 12a plan, step 13), made from the limits and how time counts before any
 // provider is, so every provider made here or later (by /lead, a live edit or a skill) is metered by it. Its hit reports
-// become the `limit` event, in the plan's section 3.10 form: seconds, a count, or US dollars, the unknown path as "cost"
-// with the confirmed dollars (a limit is only hit while it is set). Its fault reporter says W44 on stderr with -p; the
-// window says it red itself (App.tsx; step 20).
+// become the `limit` event, in the plan's section 3.10 form: seconds, a count, or US dollars, the unknown path and money
+// set aside for a Claude Code task (release 12c plan, step 8) as "cost" with the confirmed dollars (a limit is only hit
+// while it is set). Its fault reporter says W44 on stderr with -p; the window says it red itself (App.tsx; step 20).
 const budget = new Budget({ limits: options.limits, counts: options.timeCounts, start: launched });
 budget.onHit((reason) => {
   const s = budget.snapshot();
@@ -464,13 +479,31 @@ budget.onHit((reason) => {
   else bus.emit("limit", { limit: "cost", used: s.cost.used / UNITS_PER_DOLLAR, max: s.cost.max! / UNITS_PER_DOLLAR });
 });
 if (!interactive) budget.onFault((e) => console.error(visible(stopFault(errorText(e), true))));
-const makeProvider = (spec: string): Provider => createProvider(spec, { effort, budget });
+// The launch's one server object (release 12c plan, step 24), made from the two settings and given to every provider
+// made here or later, so a llamacpp or ollama lead starts its server when nothing answers. Its grey lines are notes, as
+// W78's are: grey in the window, on stderr with -p; once the window has closed, on stderr. A start command runs in the
+// project folder. It is stopped at every end of the session (below), and a crash leaves what it started to the exit's
+// kill (exec/local.ts, running).
+let serverNote: (line: string) => void = (line) => void bus.emit("note", line);
+const localServers = new LocalServers({
+  ...(loaded.settings.llamaServer && { llamaServer: loaded.settings.llamaServer }),
+  ...(loaded.settings.ollamaServer && { ollamaServer: loaded.settings.ollamaServer }),
+  grey: (line) => serverNote(line),
+  cwd: root,
+});
+const makeProvider = (spec: string): Provider => createProvider(spec, { effort, budget, servers: localServers });
 // A value came from the settings file when no flag gave it, nor a variable where it has one (an empty variable is unset).
 const fromFile = (flag: string | undefined, variable?: string) => flag === undefined && !variable;
 // A spec the settings file gave names its entry, as one from a flag or variable names the flag (the plan's choice 8). Each
 // caller escapes the whole message with visible(), as the spec may come from the file (choice 30).
 const named = (entry: string, file: boolean, flag = "") => (file ? `${SETTINGS}: "${entry}": ` : flag);
+// A Claude Code worker's name where a model is to be made ends the launch with W114 before the model is made, named as a
+// bad spec is, a variable by its flag (release 12c plan, step 2; Q5 answer 1).
+const notAWorker = (entry: string, spec: string, file: boolean) => {
+  if (isClaudeCode(spec)) fail(visible(workerAsModel(named(entry, file, `--${entry} `), spec)));
+};
 const launchLead = (): Provider => {
+  notAWorker("lead", leadSpec, fromFile(parsed.lead, process.env.TACHI_LEAD));
   try {
     return makeProvider(leadSpec);
   } catch (err) {
@@ -483,13 +516,20 @@ const savedLead = parsed.lead === undefined ? saved?.read.lead : undefined;
 let leadLine: string | undefined;
 let lead: Provider;
 let fallback: Provider | undefined;
+// A saved lead or a skill's model that is a Claude Code worker's name is not set up either, W114 with nothing before it
+// the reason (release 12c plan, step 2; answers.md items 14 and 18).
+const makeNotWorker = (spec: string): Provider => {
+  if (isClaudeCode(spec)) throw new Error(workerAsModel("", spec));
+  return makeProvider(spec);
+};
 try {
-  lead = savedLead !== undefined && savedLead !== leadSpec ? makeProvider(savedLead) : launchLead();
+  lead = savedLead !== undefined && savedLead !== leadSpec ? makeNotWorker(savedLead) : launchLead();
 } catch (err) {
   leadLine = leadGone(savedLead!, err, leadSpec); // only the saved lead's failure comes here: launchLead's ends the launch
   lead = launchLead();
 }
 try {
+  if (options.fallback) notAWorker("fallback", options.fallback, fromFile(parsed.fallback));
   if (options.fallback) fallback = makeProvider(options.fallback);
 } catch (err) {
   fail(visible(`${named("fallback", fromFile(parsed.fallback), "--fallback: ")}${errorText(err)}`)); // otherwise it reads like a bad lead
@@ -497,6 +537,7 @@ try {
 // Without --worker, a subagent uses the model leading when it starts.
 let worker: Provider | undefined;
 try {
+  if (options.worker) notAWorker("worker", options.worker, fromFile(parsed.worker, process.env.TACHI_WORKER));
   if (options.worker) worker = makeProvider(options.worker);
 } catch (err) {
   fail(visible(`${named("worker", fromFile(parsed.worker, process.env.TACHI_WORKER), "--worker: ")}${errorText(err)}`));
@@ -506,6 +547,7 @@ try {
 // (judgeOf), as a subagent gets the lead leading when it starts.
 let judgeProvider: Provider | undefined;
 try {
+  if (options.judge) notAWorker("judge", options.judge, fromFile(parsed.judge));
   if (options.judge) judgeProvider = makeProvider(options.judge);
 } catch (err) {
   fail(visible(`${named("judge", fromFile(parsed.judge), "--judge: ")}${errorText(err)}`));
@@ -537,10 +579,12 @@ let mcpServers: Servers | undefined;
 let memoryKilled: (() => void) | undefined;
 // And search is closed beside the servers, its process stopped (release 11 plan, step 16), once it is made (below).
 let searchClose: (() => Promise<void>) | undefined;
-const stopServers = () =>
-  Promise.all([mcpServers ? stopSoon(mcpServers) : undefined, searchClose?.()])
+const stopServers = () => {
+  localServers.stop(); // and the local model servers it started (release 12c plan, step 24)
+  return Promise.all([mcpServers ? stopSoon(mcpServers) : undefined, searchClose?.()])
     .then(() => {})
     .finally(() => memoryKilled?.());
+};
 for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning, stopServers));
 // Copy mode's copy is removed when the launch ends before the session starts, however it ends (clilib.ts, dropOnExit).
 // From the image's steps until the box has started, Ctrl-C, with raw mode off, ends the launch through process.exit, so
@@ -933,7 +977,14 @@ const kit: Kit | undefined =
         ...(copyMode ? { copy: sessionId } : {}),
         tools: remembering ? [...WRITER_TOOLS, remembering.search] : WRITER_TOOLS,
         instructions: instructions.text,
-        box: { lead: boxed.workspace, shell: "bash", start: (copy, id) => startWriterBox(boxed.writer, copy, id, session.id), fits: writerFits(boxed.writer) },
+        box: {
+          lead: boxed.workspace,
+          shell: "bash",
+          start: (copy, id) => startWriterBox(boxed.writer, copy, id, session.id),
+          fits: writerFits(boxed.writer),
+          // A Claude Code task's own box (release 12c plan, steps 15 and 16).
+          claude: (task, id) => startClaudeBox(boxed.writer, sites, task, id, session.id),
+        },
         merge: (copy, answer, writer) =>
           mergeCopy(copy, answer, writer, {
             gate,
@@ -990,6 +1041,10 @@ const tasks = new Tasks({
   budget, // asked before each subagent and command starts (release 12a plan, steps 16 and 17)
   interactive, // how each subagent tells its model the limits (release 12a plan, step 25)
   ...(kit && { kit }),
+  // A Claude Code task's program finder and the environment its own is made from (release 12c plan, steps 9 and 17),
+  // the same the lead's delegate looks with before a hand-off.
+  claudeProgram,
+  env: process.env,
 });
 // The launch's stopper (release 12a plan, step 18): at a hard stop the budget stops every subagent and background
 // command through Tasks, each recorded with the limit (W31, W32). The promise of that stop is kept here, undefined until
@@ -1045,7 +1100,7 @@ const skill = skillTool({
     // with the skill's model and everyone taking part now (release 12a plan, step 21; A18): the lead, its fallback, the
     // worker, the judge, and each running or waiting subagent's model and fallback.
     models: {
-      lead: session.lead, lastReply: session.lastReply, make: makeProvider, contextTokens: stats.context,
+      lead: session.lead, lastReply: session.lastReply, make: makeNotWorker, contextTokens: stats.context,
       effortNow: () => session.effortNow,
       unpriced: (spec: string) => {
         const now = [session.lead, session.fallback, tasks.worker, judgeProvider].flatMap((p) => (p ? [p.id] : []));
@@ -1074,7 +1129,19 @@ const superpowers = sessionStart({
 const tools = [
   ...TOOLS.flatMap((t) => (t === editFileTool ? [t, ...commandTools] : [t])),
   todoTool((items) => bus.emit("todo", items)),
-  delegateTool(tasks, { headless: !interactive }),
+  // The user's Claude Code workers, the lead's alone (release 12c plan, step 17): with the sandbox on, its Claude Code
+  // box's information and the allowed sites in force, which the hand-off looks at before any box starts.
+  delegateTool(tasks, {
+    headless: !interactive,
+    handOffs: {
+      workers: options.workers,
+      program: claudeProgram,
+      env: process.env,
+      budget,
+      where: copyMode ? "copy" : "project",
+      ...(boxed ? { box: { info: boxed.writer, sites } } : {}),
+    },
+  }),
   skill,
   ...(remembering ? [remembering.search, remembering.save, remembering.lesson] : []), // last, on at the launch (Q1)
   // SearchCode whenever the setting is on, the lead's alone (release 11 plan, step 16; 2b item 11).
@@ -1387,6 +1454,7 @@ if (parsed.print !== undefined) {
     aborted ||= stop.signal.aborted;
   }
   await servers.stopAll();
+  localServers.stop(); // the local model servers too, beside the MCP servers (release 12c plan, step 24)
   // Nobody can review here, so the copy is kept (choice 29), unless it has nothing to review: then, as at the session's
   // end in the interface (queue.ts, leave), once the box is gone and under the copy's lock, it is removed (choice 121).
   if (box?.copy) {
@@ -1541,7 +1609,8 @@ if (parsed.print !== undefined) {
       segments,
       makeProvider,
       login: accountCommand,
-      listModels: (signal, warn) => listModels(signal, process.env, warn),
+      // With the two server settings' addresses (release 12c plan, step 24); the list never starts a server.
+      listModels: (signal, warn) => listModels(signal, process.env, warn, serverAddresses(loaded.settings)),
       bindAsk: (fn) => {
         ask = fn;
       },
@@ -1650,5 +1719,12 @@ if (parsed.print !== undefined) {
       await tasks.finishing();
       const kept = await endWriters({ data, boxes: sandbox !== "off" }).catch(() => 0);
       if (kept) console.error(keptLine(kept));
+    })
+    // The local model servers last, once the writers have ended (answers.md item 68): the close closes every task first
+    // (queue.ts, closeAll), but a window that ended without its close, its tasks still running, may have a writer on a
+    // llama.cpp worker. W126 goes to stderr, the window having gone.
+    .finally(() => {
+      serverNote = (line) => console.error(gray(line));
+      localServers.stop();
     });
 }

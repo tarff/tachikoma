@@ -16,7 +16,8 @@ export interface LastReply {
 const WARM_MS = 5 * 60_000;
 
 // A model's name without its provider, split at the first colon as parseLead splits it, so "ollama:qwen3:8b" is "qwen3:8b".
-export const modelName = (id: string): string => parseLead(id).model;
+// `llamacpp` alone, which names no model, is named as written (release 12c plan, step 24; answers.md item 68).
+export const modelName = (id: string): string => parseLead(id).model || id;
 
 // The name a switch hook's matcher is tried on (Q12): an `anthropic` model's name with a final -YYYYMMDD dropped; none for
 // any other provider's model, an Anthropic model reached through another provider included. For matching only: it never

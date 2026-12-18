@@ -39,6 +39,12 @@ export interface BoxOptions {
   // A writer's box with the network on joins a network of its own in place of Docker's `bridge`, where boxes reach each
   // other (release 12b plan, step 28; writerBox.ts makes and removes it).
   ownNetwork?: string;
+  // A Claude Code reader's box (release 12c plan, step 12): with `readOnly`, its folder at /work and every visible mount
+  // are read-only, whatever each mount says (answer 35), so the box can write to no host folder; with `hiddenReadOnly`
+  // (QG's answer 1), each hidden place is an empty in-memory folder that is read-only too. It still carries the
+  // folder's label, so it counts as a box over that folder (boxOver; answer 34).
+  readOnly?: boolean;
+  hiddenReadOnly?: boolean;
 }
 // The launch's own network and its proxy (8c-2b plan, Step 5; sitesNet.ts made them): the network's and the proxy's
 // names, the proxy's address on the network and its port, its folder on this computer and the check's made-up name.
@@ -321,7 +327,9 @@ export class DockerExecutor implements Executor {
     const { memory, cpus, pids } = opts.limits;
     const unlimited = opts.unlimited ?? [];
     const limit = (what: Unlimited, flags: string[]) => (unlimited.includes(what) ? [] : flags);
-    const mounts = opts.mounts.flatMap((m) => ("hidden" in m ? ["--tmpfs", m.box] : ["-v", `${m.host}:${m.box}${m.readOnly ? ":ro" : ""}`]));
+    const mounts = opts.mounts.flatMap((m) =>
+      "hidden" in m ? ["--tmpfs", `${m.box}${opts.hiddenReadOnly ? ":ro" : ""}`] : ["-v", `${m.host}:${m.box}${opts.readOnly || m.readOnly ? ":ro" : ""}`],
+    );
     // A sites box (8c-2b plan, Step 5): the launch's own network, the proxy as its lookup server, and the proxy
     // variables by its address, Node's own included (decision 11, measured at Step 1).
     const sites = typeof opts.network === "object" ? opts.network : undefined;
@@ -343,7 +351,7 @@ export class DockerExecutor implements Executor {
       "--security-opt", "no-new-privileges", "--network", ...network,
       ...limit("memory", ["--memory", String(memory), "--memory-swap", String(memory)]), ...limit("CPUs", ["--cpus", String(cpus)]),
       ...limit("processes", ["--pids-limit", String(pids)]),
-      "-v", `${opts.folder}:/work`, ...mounts, "-w", "/work",
+      "-v", `${opts.folder}:/work${opts.readOnly ? ":ro" : ""}`, ...mounts, "-w", "/work",
       "--label", `tachikoma.session=${opts.session}`, "--label", `tachikoma.host=${HOST}`, "--label", `tachikoma.pid=${process.pid}`,
       "--label", `${FOLDER_LABEL}=${folderHash(opts.folder)}`, ...(opts.writer === undefined ? [] : ["--label", `${SUBAGENT_LABEL}=${opts.writer}`]),
       ...Object.entries(opts.labels ?? {}).flatMap(([name, value]) => ["--label", `${name}=${value}`]),
@@ -426,14 +434,17 @@ export class DockerExecutor implements Executor {
     return { log, done, stop: () => stopping.abort(), stopsLater: true };
   }
 
-  // Removes the box. What it held that is kept lives in /work, a host folder (choice 18). A removal that fails leaves the
-  // box to the next launch's sweep; one that worked is recorded in the state (BoxState.removed). Gives whether the box is
+  // Removes the box. What it held that is kept lives in /work, a host folder (choice 18). A removal that fails, or finds
+  // no docker program, stays for the exit's removal, then the next launch's sweep (final review, answers.md item 92 (2);
+  // Codex review, item 98 (2)); one that worked is recorded in the state (BoxState.removed). Gives whether the box is
   // known gone, as BoxState.stopped tells it (release 12b plan, step 17): its removal worked, or Docker says it is not
   // running; asked once the rest is removed.
   async stop(): Promise<boolean> {
-    boxes.delete(this.id);
     const got = await this.run(["rm", "-f", this.id]).catch(() => undefined);
-    if (got && got !== "missing" && got.code === 0) this.state.removed = true;
+    if (got && got !== "missing" && got.code === 0) {
+      boxes.delete(this.id);
+      this.state.removed = true;
+    }
     // Then the proxy, then the network, which Docker refuses while a container is joined to it (8c-2b plan, Step 5).
     // One that fails is left to the next launch's sweep.
     const sites = this.sites;
@@ -483,6 +494,68 @@ export async function inGroup(
   } catch (err) {
     if (signal?.aborted) {
       // Said for a background command's stop as for Esc, so it names neither (user choice 39, PR #18 review).
+      const unreached = await kill;
+      return unreached !== undefined ? { unreached: `The stop could not reach the box (${unreached})` } : { cancelled: true };
+    }
+    return { unreached: (err as Error).message };
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+  return got === "missing" ? { unreached: NO_DOCKER } : got;
+}
+
+// inGroup's twin for a Claude Code task (release 12c plan, step 14): `program` and `args` run as a list, as rawInGroup
+// passes `"$@"`, never as a command string, so a model-written task reaches the program unchanged; in `cwd`, in a group
+// of its own with Esc's kill the same, and with the same answers. Its output is handed to `stdout` and `stderr` apart as
+// it arrives (docker.ts), with no end signal: the receivers carry the whole stream, while the answer's `out` and `err`
+// are cut, as inGroup's are (answer 38), so they are never the whole output. Each variable of `env` is named by `-e NAME`
+// alone, its value going only to the docker program's own environment (A4); the names in `remove` are taken out of the
+// program's environment in the box by `env -u`. So the program has the box's environment, plus `env`, less `remove`.
+// The caller's mistakes, refused before Docker is called: a name that is not a plain one (letters, digits and
+// underscores, not starting with a digit; one holding "=" would carry a value into the arguments), and a name in both,
+// as Docker puts the variable in before `env -u` runs, which would take it out.
+export async function argvInGroup(
+  run: DockerRun,
+  id: string,
+  program: string,
+  args: string[],
+  opts: {
+    cwd: string;
+    signal?: AbortSignal;
+    stdout?: (text: string) => void;
+    stderr?: (text: string) => void;
+    env?: Record<string, string>;
+    remove?: string[];
+  },
+): Promise<{ code: number; out: string; err: string } | { cancelled: true } | { unreached: string }> {
+  const { signal } = opts;
+  const passed = Object.keys(opts.env ?? {});
+  const remove = opts.remove ?? [];
+  const bad = [...passed, ...remove].find((name) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+  // Not named in the error: a name holding "=" may hold a value after it.
+  if (bad !== undefined) throw new RangeError("a variable's name must be letters, digits and underscores, not starting with a digit");
+  const both = passed.find((name) => remove.includes(name));
+  if (both !== undefined) throw new Error(`a variable cannot be both passed into the box and removed there: ${both}`);
+  const group = `/tmp/tachikoma-${randomUUID()}`;
+  const wrapper =
+    `exec 3>&2 2>/dev/null; setsid -w bash -c 'echo $$ > ${group}; [ -e ${group}.stop ] && exit; exec "$@"' _ "$@" 2>&3 3>&-; ` +
+    `s=$?; rm -f ${group} ${group}.stop; exit $s`;
+  let kill: Promise<string | undefined> | undefined;
+  const onAbort = () => {
+    kill = killInBox(run, id, group);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  let got: Awaited<ReturnType<DockerRun>>;
+  try {
+    got = await run(
+      [
+        "exec", "-w", opts.cwd, ...passed.flatMap((name) => ["-e", name]), id, "bash", "-c", wrapper, "_",
+        "env", ...remove.flatMap((name) => ["-u", name]), "--", program, ...args,
+      ],
+      { signal, cut: true, stdout: opts.stdout, stderr: opts.stderr, env: opts.env },
+    );
+  } catch (err) {
+    if (signal?.aborted) {
       const unreached = await kill;
       return unreached !== undefined ? { unreached: `The stop could not reach the box (${unreached})` } : { cancelled: true };
     }

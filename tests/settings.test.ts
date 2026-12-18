@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { KINDS } from "../src/safety/rules.js";
 import { hooksOf, loadSettings, readSettings, settingsDir, shownFile } from "../src/settings.js";
 import { tempDir } from "./helpers.js";
 
@@ -11,6 +12,8 @@ const problem = (data: unknown) => {
   return "problem" in r ? r.problem : undefined;
 };
 const temp = () => tempDir("tachi-settings-");
+// A wrong value as a problem shows it: an object or a list by its kind only, as it may hold a password (answer 53).
+const got = (v: unknown) => (Array.isArray(v) ? "a list" : typeof v === "object" && v !== null ? "an object" : JSON.stringify(v));
 const BOM = "\u{FEFF}";
 
 describe("readSettings", () => {
@@ -108,11 +111,11 @@ describe("readSettings", () => {
     }
     expect(problem({ lead: null })).toBe('settings.json: "lead" must be text in quotes (got null)');
     for (const bad of ["lead", [], ["lead", 5]]) {
-      expect(problem({ status: bad })).toBe(`settings.json: "status" must be a list of names, such as ["lead", "context"] (got ${JSON.stringify(bad)})`);
+      expect(problem({ status: bad })).toBe(`settings.json: "status" must be a list of names, such as ["lead", "context"] (got ${got(bad)})`);
     }
     for (const bad of ["jj", ["jj"], null]) {
       expect(problem({ vimInsertModeRemaps: bad })).toBe(
-        `settings.json: "vimInsertModeRemaps" must be an object, such as {"jj": "<Esc>"} (got ${JSON.stringify(bad)})`,
+        `settings.json: "vimInsertModeRemaps" must be an object, such as {"jj": "<Esc>"} (got ${got(bad)})`,
       );
     }
   });
@@ -201,7 +204,7 @@ describe("readSettings", () => {
     it("refuses a rule holding a quote", () => {
       for (const bad of ['git commit -m "wip"', "echo 'x'", 'say"hi']) {
         expect(problem({ dangerousCommands: { add: ["make deploy", bad] } })).toBe(
-          `settings.json: "dangerousCommands.add" rules are matched word by word and cannot hold quotes (got ${JSON.stringify(bad)})`,
+          `settings.json: "dangerousCommands.add" rules are matched word by word and cannot hold quotes (got ${got(bad)})`,
         );
       }
     });
@@ -209,7 +212,7 @@ describe("readSettings", () => {
     it("refuses a value that is not an object, and leaves out an unknown name in it with a warning", () => {
       for (const bad of ["installing software", ["installing software"], null]) {
         expect(problem({ dangerousCommands: bad })).toBe(
-          `settings.json: "dangerousCommands" must be an object, such as {"add": ["terraform apply"], "off": ["installing software"]} (got ${JSON.stringify(bad)})`,
+          `settings.json: "dangerousCommands" must be an object, such as {"add": ["terraform apply"], "off": ["installing software"]} (got ${got(bad)})`,
         );
       }
       expect(read({ dangerousCommands: { of: ["installing software"], add: ["make deploy"] } })).toEqual({
@@ -235,7 +238,7 @@ describe("readSettings", () => {
     it("allowedSites that is not a list is a problem for the file", () => {
       const w2 = 'settings.json: "allowedSites" must be a list of names, such as ["github.com", "example.com:8443"]';
       expect(problem({ allowedSites: "github.com" })).toBe(`${w2} (got "github.com")`);
-      expect(problem({ allowedSites: { github: true } })).toBe(`${w2} (got {"github":true})`);
+      expect(problem({ allowedSites: { github: true } })).toBe(`${w2} (got an object)`);
     });
 
     it("an empty list is read as no sites", () => {
@@ -274,17 +277,17 @@ describe("readSettings", () => {
       for (const bad of ["8", "8gb", "0g", "1.5g", "8G", 8, "-1m"]) {
         expect(problem({ sandboxLimits: { memory: bad } })).toBe(
           'settings.json: "sandboxLimits.memory" must be a whole number of gigabytes or megabytes in quotes, such as "8g" or "512m" ' +
-            `(got ${JSON.stringify(bad)})`,
+            `(got ${got(bad)})`,
         );
       }
       for (const bad of [0, -2, "4"]) {
         expect(problem({ sandboxLimits: { cpus: bad } })).toBe(
-          `settings.json: "sandboxLimits.cpus" must be a number of CPUs above 0, such as 2 or 1.5 (got ${JSON.stringify(bad)})`,
+          `settings.json: "sandboxLimits.cpus" must be a number of CPUs above 0, such as 2 or 1.5 (got ${got(bad)})`,
         );
       }
       for (const bad of [0, 1.5, -1, "1024"]) {
         expect(problem({ sandboxLimits: { pids: bad } })).toBe(
-          `settings.json: "sandboxLimits.pids" must be a whole number of processes from 1, such as 1024 (got ${JSON.stringify(bad)})`,
+          `settings.json: "sandboxLimits.pids" must be a whole number of processes from 1, such as 1024 (got ${got(bad)})`,
         );
       }
     });
@@ -326,13 +329,13 @@ describe("readSettings", () => {
 
     it("refuses what is not true, false, or an object with use", () => {
       for (const bad of ["false", 0, 1, null, [], ["x"], own, {}, { usee: own }]) {
-        expect(problem({ memory: bad })).toBe(`${WRONG} (got ${JSON.stringify(bad)})`);
+        expect(problem({ memory: bad })).toBe(`${WRONG} (got ${got(bad)})`);
       }
     });
 
     it("refuses a use that is not a full path", () => {
       for (const bad of ["mempalace-mcp", path.join("bin", "mempalace-mcp"), "", 5, null, true, [own]]) {
-        expect(problem({ memory: { use: bad } })).toBe(`${USE} (got ${JSON.stringify(bad)})`);
+        expect(problem({ memory: { use: bad } })).toBe(`${USE} (got ${got(bad)})`);
       }
     });
 
@@ -355,7 +358,7 @@ describe("readSettings", () => {
     it("refuses a value that is not true or false, with disableAllHooks's words", () => {
       for (const bad of ["no", "true", 0, null]) {
         expect(problem({ fileCheckpointingEnabled: bad })).toBe(
-          `settings.json: "fileCheckpointingEnabled" must be true or false, without quotes (got ${JSON.stringify(bad)})`,
+          `settings.json: "fileCheckpointingEnabled" must be true or false, without quotes (got ${got(bad)})`,
         );
       }
     });
@@ -373,7 +376,7 @@ describe("readSettings", () => {
     it("refuses a value that is not true or false, with disableAllHooks's words", () => {
       for (const bad of ["no", "false", 0, null, {}]) {
         expect(problem({ superpowers: bad })).toBe(
-          `settings.json: "superpowers" must be true or false, without quotes (got ${JSON.stringify(bad)})`,
+          `settings.json: "superpowers" must be true or false, without quotes (got ${got(bad)})`,
         );
       }
     });
@@ -390,9 +393,192 @@ describe("readSettings", () => {
     it("refuses a value that is not true or false, with disableAllHooks's words", () => {
       for (const bad of ["no", "false", 0, null, {}]) {
         expect(problem({ search: bad })).toBe(
-          `settings.json: "search" must be true or false, without quotes (got ${JSON.stringify(bad)})`,
+          `settings.json: "search" must be true or false, without quotes (got ${got(bad)})`,
         );
       }
+    });
+  });
+
+  // Release 12c plan, step 2 (Q5 answer 1): the Claude Code workers the lead may hand tasks to, as --workers takes them.
+  describe("workers", () => {
+    it("reads a list of the four forms, each once, and leaves it unset when absent", () => {
+      const workers = ["claude-code", "claude-code:opus", "claude-code-api", "claude-code-api:opus"];
+      expect(read({ workers })).toEqual({ settings: { workers }, warnings: [] });
+      expect(read({ workers: ["claude-code", "claude-code"] })).toEqual({ settings: { workers: ["claude-code"] }, warnings: [] });
+      expect(read({ workers: [] })).toEqual({ settings: { workers: [] }, warnings: [] });
+      expect(read({})).toEqual({ settings: {}, warnings: [] });
+    });
+
+    it("refuses a value that is not a list of names (W116)", () => {
+      for (const bad of ["claude-code", 1, null, {}, [1], ["claude-code", true]]) {
+        expect(problem({ workers: bad })).toBe(
+          `settings.json: "workers" must be a list of worker names, such as ["claude-code", "claude-code:opus"] (got ${got(bad)})`,
+        );
+      }
+    });
+
+    it("refuses an entry that is not a Claude Code worker (W113)", () => {
+      for (const bad of ["codex", "claude-code:", "anthropic:claude-opus-5-5"]) {
+        expect(problem({ workers: ["claude-code", bad] })).toBe(
+          `settings.json: "workers": "${bad}" is not a Claude Code worker; use claude-code, claude-code:<model>, ` +
+            "claude-code-api or claude-code-api:<model>",
+        );
+      }
+    });
+  });
+
+  // Release 12c plan, step 20 (A14, QF answer 1): the two local model servers, each an address and a start command. No
+  // mistake inside either shows the value, as an address may hold a password.
+  describe("local servers", () => {
+    const OBJECT = 'must be an object, such as {"address": "http://127.0.0.1:<port>", "command": "<your start command>"}';
+    const ADDRESS =
+      'must be an http:// or https:// address in quotes, with no user name or password, such as "http://127.0.0.1:<port>"';
+    const COMMAND = "must be your start command, as text in quotes";
+    const SAME = 'settings.json: "llamaServer" and "ollamaServer" have the same address; each needs its own';
+
+    it("local servers: reads both entries, the address required for llamaServer only", () => {
+      const llamaServer = { address: "http://127.0.0.1:8080", command: "llama-server -m model.gguf --port 8080" };
+      expect(read({ llamaServer, ollamaServer: { address: "https://127.0.0.1:9000" } })).toEqual({
+        settings: { llamaServer, ollamaServer: { address: "https://127.0.0.1:9000" } },
+        warnings: [],
+      });
+      expect(read({ llamaServer: { address: "http://127.0.0.1:8080" } })).toEqual({
+        settings: { llamaServer: { address: "http://127.0.0.1:8080" } },
+        warnings: [],
+      });
+      expect(read({ ollamaServer: {} })).toEqual({ settings: { ollamaServer: {} }, warnings: [] });
+      expect(read({ ollamaServer: { command: "ollama serve" } })).toEqual({ settings: { ollamaServer: { command: "ollama serve" } }, warnings: [] });
+      expect(read({})).toEqual({ settings: {}, warnings: [] });
+    });
+
+    it("local servers: keeps the command character for character", () => {
+      const command = '  "C:\\Program Files\\llama\\llama-server.exe"  -m "D:\\models\\qwen é.gguf" --port 8080\t--ctx-size 4096 \'x\'  ';
+      const r = readSettings(JSON.stringify({ llamaServer: { address: "http://127.0.0.1:8080", command } }));
+      expect("settings" in r && r.settings.llamaServer?.command).toBe(command);
+      const empty = read({ ollamaServer: { command: "" } });
+      expect("settings" in empty && empty.settings.ollamaServer?.command).toBe("");
+    });
+
+    it("local servers: says each W116 line exactly, with no value shown", () => {
+      for (const name of ["llamaServer", "ollamaServer"]) {
+        for (const bad of ["http://127.0.0.1:8080", 1, null, true, [], ["http://127.0.0.1:8080"]]) {
+          expect(problem({ [name]: bad })).toBe(`settings.json: "${name}" ${OBJECT}`);
+        }
+        for (const bad of [8080, null, true, {}, ["http://127.0.0.1:8080"], "", "127.0.0.1:8080", "localhost", "ftp://127.0.0.1:21", "file:///x", "http://"]) {
+          expect(problem({ [name]: { address: bad } })).toBe(`settings.json: "${name}.address" ${ADDRESS}`);
+        }
+        for (const bad of [1, null, false, [], ["llama-server"], { run: "llama-server" }]) {
+          expect(problem({ [name]: { address: "http://127.0.0.1:8080", command: bad } })).toBe(`settings.json: "${name}.command" ${COMMAND}`);
+        }
+      }
+      expect(problem({ llamaServer: {} })).toBe('settings.json: "llamaServer" needs an "address"');
+      expect(problem({ llamaServer: { command: "llama-server" } })).toBe('settings.json: "llamaServer" needs an "address"');
+      expect(problem({ llamaServer: { address: "http://127.0.0.1:8080" }, ollamaServer: { address: "http://127.0.0.1:8080" } })).toBe(SAME);
+    });
+
+    it("local servers: never shows an address's user name or password", () => {
+      const secret = ["alice", "s3cr3t-pw"];
+      const addresses = ["http://alice:s3cr3t-pw@127.0.0.1:8080", "https://alice@127.0.0.1:8080", "http://:s3cr3t-pw@127.0.0.1:8080"];
+      for (const name of ["llamaServer", "ollamaServer"]) {
+        for (const address of addresses) {
+          const said = [
+            problem({ [name]: { address } }),
+            // Wrong in another way while the address holds them: its command, its type, the whole object's.
+            problem({ [name]: { address, command: 5 } }),
+            problem({ [name]: { command: [address], address } }),
+            problem({ [name]: [address] }),
+            problem({ [name]: address }),
+          ];
+          for (const text of said) {
+            expect(text).toBeTruthy();
+            for (const s of secret) expect(text).not.toContain(s);
+          }
+        }
+      }
+    });
+
+    it("local servers: reads an address with a trailing slash as the one without", () => {
+      expect(read({ llamaServer: { address: "http://127.0.0.1:8080/" } })).toEqual({
+        settings: { llamaServer: { address: "http://127.0.0.1:8080" } },
+        warnings: [],
+      });
+      expect(read({ ollamaServer: { address: "http://127.0.0.1:9000/" } })).toEqual({
+        settings: { ollamaServer: { address: "http://127.0.0.1:9000" } },
+        warnings: [],
+      });
+    });
+
+    // Release 12c plan, step 23 (answers.md item 65, Q23-1): the address is the server's base; Tachikoma adds /v1
+    // itself, so anything after the port but one trailing slash is refused with W116's address line. So is any "\",
+    // which the address reader takes for "/" and the trailing slash's drop keeps (answers.md item 66).
+    it("local servers: refuses an address with a path, a query or a fragment after the port, or a backslash", () => {
+      const after = ["/v1", "/v1/", "/foo", "//", "/?", "?x=1", "?", "#top", "#", "\\v1", "\\", "/\\", "\\\\"];
+      for (const name of ["llamaServer", "ollamaServer"]) {
+        for (const rest of after) {
+          expect([rest, problem({ [name]: { address: `http://127.0.0.1:8080${rest}` } })]).toEqual([rest, `settings.json: "${name}.address" ${ADDRESS}`]);
+        }
+        expect(problem({ [name]: { address: "https://localhost/v1" } })).toBe(`settings.json: "${name}.address" ${ADDRESS}`);
+        expect(problem({ [name]: { address: "http:\\\\127.0.0.1:8080" } })).toBe(`settings.json: "${name}.address" ${ADDRESS}`);
+      }
+    });
+
+    // Codex review fix (answers.md item 98 (3)): the address reader drops white space around an address, which the
+    // address kept as written would still hold, so any is refused with W116's address line.
+    it("local servers: refuses an address with white space before or after it", () => {
+      const spaced = ["http://127.0.0.1:8080 ", " http://127.0.0.1:8080", "http://127.0.0.1:8080\t", "\nhttp://127.0.0.1:8080", "http://127.0.0.1:8080/ "];
+      for (const name of ["llamaServer", "ollamaServer"]) {
+        for (const address of spaced) {
+          expect([address, problem({ [name]: { address } })]).toEqual([address, `settings.json: "${name}.address" ${ADDRESS}`]);
+        }
+      }
+    });
+
+    it("local servers: reads http://[::1]:<port>", () => {
+      expect(read({ llamaServer: { address: "http://[::1]:8080" } })).toEqual({
+        settings: { llamaServer: { address: "http://[::1]:8080" } },
+        warnings: [],
+      });
+    });
+
+    it("local servers: refuses the two settings at one address, Ollama's default when it gives none", () => {
+      expect(problem({ llamaServer: { address: "http://127.0.0.1:8080/" }, ollamaServer: { address: "http://127.0.0.1:8080" } })).toBe(SAME);
+      expect(problem({ ollamaServer: { address: "http://127.0.0.1:8080" }, llamaServer: { address: "http://127.0.0.1:8080/" } })).toBe(SAME);
+      expect(problem({ llamaServer: { address: "http://localhost:11434/" }, ollamaServer: {} })).toBe(SAME);
+      expect(read({ llamaServer: { address: "http://localhost:11434" } })).toEqual({
+        settings: { llamaServer: { address: "http://localhost:11434" } },
+        warnings: [],
+      });
+      expect(read({ llamaServer: { address: "http://127.0.0.1:8080" }, ollamaServer: {} })).toEqual({
+        settings: { llamaServer: { address: "http://127.0.0.1:8080" }, ollamaServer: {} },
+        warnings: [],
+      });
+    });
+
+    // Answer 52 (3): this PC's three names are one machine, with the same scheme and port; no name is looked up.
+    it("local servers: counts localhost, 127.0.0.1 and [::1] as one machine at the same scheme and port", () => {
+      const both = (llama: string, ollama?: string) => problem({ llamaServer: { address: llama }, ollamaServer: ollama ? { address: ollama } : {} });
+      const loop = ["localhost", "127.0.0.1", "[::1]", "LOCALHOST"];
+      for (const a of loop) {
+        for (const b of loop) expect(both(`http://${a}:8080`, `http://${b}:8080/`)).toBe(SAME);
+        expect(both(`http://${a}:11434`)).toBe(SAME); // Ollama's default, http://localhost:11434
+        expect(both(`http://${a}`, `http://${loop[(loop.indexOf(a) + 1) % loop.length]}:80`)).toBe(SAME); // http's own port is 80
+        expect(both(`https://${a}:443`, `https://${a}`)).toBe(SAME); // https's is 443
+      }
+      expect(both("http://localhost:8080", "http://127.0.0.1:8081")).toBeUndefined();
+      expect(both("http://localhost:8080", "https://127.0.0.1:8080")).toBeUndefined();
+      expect(both("http://[::1]", "https://[::1]")).toBeUndefined(); // 80 and 443
+      expect(both("http://127.0.0.2:8080", "http://127.0.0.1:8080")).toBeUndefined();
+      expect(both("http://example.test:8080", "http://localhost:8080")).toBeUndefined();
+    });
+
+    it("local servers: leaves out a name it does not know, with a warning, and keeps the rest", () => {
+      expect(read({ llamaServer: { address: "http://127.0.0.1:8080", port: 8080 }, ollamaServer: { model: "x" } })).toEqual({
+        settings: { llamaServer: { address: "http://127.0.0.1:8080" }, ollamaServer: {} },
+        warnings: [
+          'settings.json: "llamaServer.port" is not a setting; it was left out',
+          'settings.json: "ollamaServer.model" is not a setting; it was left out',
+        ],
+      });
     });
   });
 
@@ -410,7 +596,7 @@ describe("readSettings", () => {
       expect(read({ mode: "ask", hooks: [] })).toEqual({
         problem:
           'settings.json: "hooks" must be an object of events, each a list, such as ' +
-          '{"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]}]} (got [])',
+          '{"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]}]} (got a list)',
       });
     });
 
@@ -425,7 +611,7 @@ describe("readSettings", () => {
       });
       expect(read({ disableAllHooks: false })).toEqual({ settings: { disableAllHooks: false }, warnings: [] });
       for (const bad of ["true", 1, null]) {
-        expect(problem({ disableAllHooks: bad })).toBe(`settings.json: "disableAllHooks" must be true or false, without quotes (got ${JSON.stringify(bad)})`);
+        expect(problem({ disableAllHooks: bad })).toBe(`settings.json: "disableAllHooks" must be true or false, without quotes (got ${got(bad)})`);
       }
     });
 
@@ -492,19 +678,164 @@ describe("readSettings", () => {
     });
   });
 
-  it("says when the file is not valid JSON, in the parser's words", () => {
-    let words = "";
-    try {
-      JSON.parse("{");
-    } catch (err) {
-      words = (err as Error).message;
-    }
-    expect(readSettings("{")).toEqual({ problem: `settings.json is not valid JSON: ${words}` });
+  // Answer 52 (2): where the parser stopped, as a line and a column, never the parser's words, which quote the file.
+  it("says where the file is not valid JSON, by line and column only", () => {
+    expect(readSettings("{")).toEqual({ problem: "settings.json is not valid JSON: line 1, column 2" });
+    expect(readSettings('{"mode": ')).toEqual({ problem: "settings.json is not valid JSON: line 1, column 10" });
+    expect(readSettings('{\r\n  "mode": "ask",\r\n}')).toEqual({ problem: "settings.json is not valid JSON: line 3, column 1" });
+    expect(readSettings(`${BOM}{"mode" "ask"}`)).toEqual({ problem: "settings.json is not valid JSON: line 1, column 9" });
   });
 
-  it("refuses a file that is not one object", () => {
-    for (const text of ["[]", '"lead"', "null", "5"]) {
-      expect(readSettings(text)).toEqual({ problem: `settings.json must be one object, such as {"lead": "ollama:qwen3:8b"} (got ${text})` });
+  // Where the parser itself gives a line and a column, they are the same.
+  it("says the parser's own line and column where it gives them", () => {
+    const texts = ['{"a":1,}', '{"a" 1}', "[1,2", '{"a":"x"} junk', '{\n  "a": 1\n  "b": 2\n}', '{"a": "x\ny"}', '{"a": "\\q"}', '{"a": -}', '{"a": 01}', '{"a": 1.}', '{"a": 1e}',
+      // A lone carriage return is a line break too (answer 53).
+      "false\ra.]", '{"a": 1,\r"b" 2}', '{"a": 1,\r\n\r"b" 2}'];
+    for (const text of texts) {
+      let at = "";
+      try {
+        JSON.parse(text);
+      } catch (err) {
+        const m = /\(line (\d+) column (\d+)\)/.exec((err as Error).message);
+        at = m ? `line ${m[1]}, column ${m[2]}` : "";
+      }
+      expect(at).not.toBe("");
+      expect(readSettings(text)).toEqual({ problem: `settings.json is not valid JSON: ${at}` });
+    }
+  });
+
+  it("never quotes the file when it is not valid JSON", () => {
+    const text = `{\n  "lead": "llamacpp:x",\n  "llamaServer": {"address": 'http://alice:s3cr3t-pw@127.0.0.1:8080'}\n}`;
+    const r = readSettings(text);
+    expect(r).toEqual({ problem: "settings.json is not valid JSON: line 3, column 30" });
+    for (const s of ["alice", "s3cr3t-pw", "http"]) expect(JSON.stringify(r)).not.toContain(s);
+  });
+
+  it("refuses a file that is not one object, without quoting it", () => {
+    for (const text of ["[]", '"lead"', "null", "5", '[{"llamaServer": {"address": "http://alice:s3cr3t-pw@127.0.0.1:8080"}}]']) {
+      const r = readSettings(text);
+      expect(r).toEqual({ problem: 'settings.json must be one object, such as {"lead": "ollama:qwen3:8b"}' });
+      for (const s of ["alice", "s3cr3t-pw"]) expect(JSON.stringify(r)).not.toContain(s);
+    }
+  });
+
+  // Answer 53 (1): an object or a list under an entry that takes something else is named by its kind, as it may hold a
+  // password; a plain value is shown as before.
+  it("names an object or a list by its kind under the wrong entry, never its contents", () => {
+    const server = { address: "http://alice:s3cr3t-pw@127.0.0.1:8080" };
+    const cases: [unknown, string][] = [
+      [{ lead: server }, 'settings.json: "lead" must be text in quotes (got an object)'],
+      [{ lead: [server.address] }, 'settings.json: "lead" must be text in quotes (got a list)'],
+      [{ mode: server }, 'settings.json: "mode" must be text in quotes (got an object)'],
+      [{ maxTasks: [server] }, 'settings.json: "maxTasks" must be a number, without quotes (got a list)'],
+      [{ status: server }, 'settings.json: "status" must be a list of names, such as ["lead", "context"] (got an object)'],
+      [{ allowedSites: server }, 'settings.json: "allowedSites" must be a list of names, such as ["github.com", "example.com:8443"] (got an object)'],
+      [{ workers: [server] }, 'settings.json: "workers" must be a list of worker names, such as ["claude-code", "claude-code:opus"] (got a list)'],
+      [{ search: server }, 'settings.json: "search" must be true or false, without quotes (got an object)'],
+      [{ vimInsertModeRemaps: [server] }, 'settings.json: "vimInsertModeRemaps" must be an object, such as {"jj": "<Esc>"} (got a list)'],
+      [{ dangerousCommands: { off: server } }, `settings.json: "dangerousCommands.off" must be a list of: ${KINDS.join(", ")} (got an object)`],
+      [{ dangerousCommands: { off: [server] } }, `settings.json: "dangerousCommands.off" must be a list of: ${KINDS.join(", ")} (got an object)`],
+      [{ sandboxLimits: { memory: [server.address] } }, 'settings.json: "sandboxLimits.memory" must be a whole number of gigabytes or megabytes in quotes, such as "8g" or "512m" (got a list)'],
+      [{ memory: { use: server } }, 'settings.json: "memory": "use" must be the full path to your mempalace-mcp program (got an object)'],
+      [{ hooks: [server] }, 'settings.json: "hooks" must be an object of events, each a list, such as {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]}]} (got a list)'],
+    ];
+    for (const [data, line] of cases) {
+      expect(problem(data)).toBe(line);
+      for (const s of ["alice", "s3cr3t-pw"]) expect(problem(data)).not.toContain(s);
+    }
+    // A hook's own fields too (src/hooks/config.ts, the same words).
+    const hook = problem({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: server }] }] } });
+    expect(hook).toMatch(/ \(got an object\)$/);
+    for (const s of ["alice", "s3cr3t-pw"]) expect(hook).not.toContain(s);
+    // Plain values as before.
+    expect(problem({ lead: 5 })).toBe('settings.json: "lead" must be text in quotes (got 5)');
+    expect(problem({ search: "no" })).toBe('settings.json: "search" must be true or false, without quotes (got "no")');
+    expect(problem({ maxTasks: null })).toBe('settings.json: "maxTasks" must be a number, without quotes (got null)');
+  });
+
+  // Answer 55: text shown in a line keeps an address's "user:password@" or "user@" out, as "…@"; the rest as before.
+  it("shows text with an address's user name and password as …@", () => {
+    const address = "http://alice:s3cr3t-pw@127.0.0.1:8080";
+    const cases: [unknown, string][] = [
+      [{ mode: address }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "http://…@127.0.0.1:8080")'],
+      [{ mode: "https://alice@127.0.0.1" }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "https://…@127.0.0.1")'],
+      [{ mode: "http://alice:s3cr3t@pw@127.0.0.1/x@y" }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "http://…@y")'], // up to the last "@", answer 56
+      [{ status: ["lead", address] }, `settings.json: "status" must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, project, time, tasks, tools (got "http://…@127.0.0.1:8080")`],
+      [{ timeLimitCounts: address }, 'settings.json: "timeLimitCounts" must be one of: working, wall (got "http://…@127.0.0.1:8080")'],
+      [{ search: address }, 'settings.json: "search" must be true or false, without quotes (got "http://…@127.0.0.1:8080")'],
+      [{ workers: [address] }, 'settings.json: "workers": "http://…@127.0.0.1:8080" is not a Claude Code worker; use claude-code, claude-code:<model>, claude-code-api or claude-code-api:<model>'],
+      [{ dangerousCommands: { add: [`curl '${address}'`] } }, `settings.json: "dangerousCommands.add" rules are matched word by word and cannot hold quotes (got "curl 'http://…@127.0.0.1:8080'")`],
+      [{ dangerousCommands: { off: [address] } }, `settings.json: "dangerousCommands.off" must be a list of: ${KINDS.join(", ")} (got "http://…@127.0.0.1:8080")`],
+    ];
+    for (const [data, line] of cases) {
+      expect(problem(data)).toBe(line);
+      for (const s of ["alice", "s3cr3t", "pw"]) expect(problem(data)).not.toContain(s);
+    }
+    // A hook's matcher that is not a pattern, and a hook kind that does not run.
+    const matcher = problem({ hooks: { PreToolUse: [{ matcher: `(${address}`, hooks: [{ type: "command", command: "x" }] }] } });
+    expect(matcher).toContain("http://…@127.0.0.1:8080");
+    const kind = read({ hooks: { PreToolUse: [{ hooks: [{ type: address }] }] } });
+    expect(JSON.stringify(kind)).toContain("http://…@127.0.0.1:8080");
+    for (const said of [matcher, JSON.stringify(kind)]) for (const s of ["alice", "s3cr3t"]) expect(said).not.toContain(s);
+    // Text with no address in it is shown as before.
+    expect(problem({ mode: "me@example.com" })).toBe('settings.json: "mode" must be one of: ask, project, auto, never (got "me@example.com")');
+  });
+
+  // Answer 56: up to the last "@" of a run of text with no space or quote in it, so a password holding "/", "#" or "?" is
+  // hidden too, and a "name:secret@" with no scheme in front; an e-mail-like name with no ":" before its "@" is not.
+  it("shows a login with / # or ? in its password, or with no scheme, as …@", () => {
+    const mode = (value: string) => problem({ mode: value });
+    const got = (shown: string) => `settings.json: "mode" must be one of: ask, project, auto, never (got "${shown}")`;
+    const cases: [string, string][] = [
+      ["http://alice:s3/cret@127.0.0.1", "http://…@127.0.0.1"],
+      ["http://alice:s3#cret@127.0.0.1", "http://…@127.0.0.1"],
+      ["https://alice:s3?cret@127.0.0.1:8080/v1", "https://…@127.0.0.1:8080/v1"],
+      ["alice:s3cr3t@127.0.0.1:8080", "…@127.0.0.1:8080"],
+      ["use alice:s3cr3t@127.0.0.1:8080 now", "use …@127.0.0.1:8080 now"],
+      ["http://[::1]:8080 http://alice:s3/cret@[::1]:8080 http://:s3cr3t@h http://alice:@h", "http://[::1]:8080 http://…@[::1]:8080 http://…@h http://…@h"],
+    ];
+    for (const [value, shown] of cases) {
+      expect(mode(value)).toBe(got(shown));
+      for (const s of ["alice", "s3", "cret"]) expect(mode(value)).not.toContain(s);
+    }
+    // An e-mail-like name with no ":" before its "@" stays as written.
+    expect(mode("me@example.com")).toBe(got("me@example.com"));
+    expect(mode("write to me@example.com")).toBe(got("write to me@example.com"));
+    // Long text with many ":" and "@" and no space is read once through, not tried from every place.
+    expect(mode(`${":@".repeat(500_000)}x`)).toBe(got("…@x"));
+  });
+
+  // Answer 57: runs of text end at white space only, so a password holding a quote is hidden too, in a value shown in a
+  // frame and in a line that holds the value JSON-quoted. A frame's opening quote may go with it.
+  it("shows a login with a quote in its password as …@", () => {
+    const frame = (value: string) => problem({ mode: value });
+    const got = (shown: string) => `settings.json: "mode" must be one of: ask, project, auto, never (got "${shown}")`;
+    expect(frame('http://alice:pa"ss@127.0.0.1')).toBe(got("http://…@127.0.0.1"));
+    expect(frame("alice:pa'ss@host")).toBe(got("…@host"));
+    expect(problem({ search: 'http://alice:pa"ss@127.0.0.1' })).toBe(
+      'settings.json: "search" must be true or false, without quotes (got "http://…@127.0.0.1")',
+    );
+    // A hook's matcher line is hidden whole, after the value is JSON-quoted (a quote in it written \").
+    const matcher = (value: string) => problem({ hooks: { PreToolUse: [{ matcher: value, hooks: [{ type: "command", command: "x" }] }] } });
+    for (const value of ['(http://alice:pa"ss@127.0.0.1', "(alice:pa'ss@127.0.0.1", '(alice:pa"ss@127.0.0.1']) {
+      const said = matcher(value)!;
+      expect(said).toContain("…@127.0.0.1");
+      for (const s of ["alice", 'pa"', "pa'", 'pa\\"']) expect(said).not.toContain(s);
+    }
+    expect(frame('"me@example.com"')).toBe(got('"me@example.com"'));
+    expect(frame("curl 'http://alice:pw@127.0.0.1:8080'")).toBe(got("curl 'http://…@127.0.0.1:8080'"));
+  });
+
+  // Answer 58: no login stays before the run's last "@"; only a leading text up to the first "://" is kept, when nothing
+  // in it holds ":" or "@".
+  it("shows a login glued before an address in the same run as …@ too", () => {
+    const frame = (value: string) => problem({ mode: value });
+    const got = (shown: string) => `settings.json: "mode" must be one of: ask, project, auto, never (got "${shown}")`;
+    expect([frame("alice:pw@host,http://bob@c"), frame('alice:pw@h"http://x@y')]).toEqual([got("…@c"), got("…@y")]);
+    expect(frame("x=http://alice:pw@h")).toBe(got("x=http://…@h"));
+    expect(frame('"http://a:b@h')).toBe(got('"http://…@h'));
+    for (const value of ["alice:pw@host,http://bob@c", 'alice:pw@h"http://x@y']) {
+      for (const s of ["alice", "pw", "bob", "host", "x@"]) expect(frame(value)).not.toContain(s);
     }
   });
 

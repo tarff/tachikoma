@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readKeybindings } from "../src/keybindings.js";
-import { Bindings, DEFAULTS, parseKeys, type Stroke, tableOf } from "../src/tui/bindings.js";
+import { Bindings, DEFAULTS, KEY_COMMANDS, parseKeys, type Stroke, tableOf } from "../src/tui/bindings.js";
 
 const CHAT = ["Chat", "Global"] as const;
 const stroke = (text: string) => (parseKeys(text) as Stroke[])[0]!;
@@ -12,14 +12,6 @@ const read = (file: object | string) => {
 };
 const chat = (keys: Record<string, unknown>) => ({ bindings: [{ context: "Chat", bindings: keys }] });
 const problemsOf = (file: object) => read(file).problems;
-const parserWords = (text: string) => {
-  try {
-    JSON.parse(text);
-  } catch (err) {
-    return (err as Error).message;
-  }
-  throw new Error("parsed");
-};
 
 // Release 6 plan, Task 11: the keys file in Claude Code's format, laid over the default table.
 describe("readKeybindings", () => {
@@ -183,10 +175,42 @@ describe("readKeybindings", () => {
     }
   });
 
+  // Answer 53 (2): where the parser stopped, never its words, and an object or a list by its kind, as the file may hold a
+  // key (a made-up one here).
   it("refuses a file that is not JSON, or not one object with a bindings list", () => {
-    expect(readKeybindings('{"bindings": ')).toEqual({ problem: `keybindings.json is not valid JSON: ${parserWords('{"bindings": ')}` });
+    expect(readKeybindings('{"bindings": ')).toEqual({ problem: "keybindings.json is not valid JSON: line 1, column 14" });
     const shape = 'keybindings.json must be one object with a "bindings" list, such as {"bindings": []}';
-    expect(readKeybindings("[]")).toEqual({ problem: `${shape} (got [])` });
-    expect(readKeybindings('{"bindings": {}}')).toEqual({ problem: `${shape} (got {"bindings":{}})` });
+    expect(readKeybindings("[]")).toEqual({ problem: `${shape} (got a list)` });
+    expect(readKeybindings('{"bindings": {}}')).toEqual({ problem: `${shape} (got an object)` });
+    expect(readKeybindings("5")).toEqual({ problem: `${shape} (got 5)` });
+  });
+
+  it("never quotes the file's text or an object or a list in it", () => {
+    const token = "sk-made-up-token-123";
+    const said = [
+      readKeybindings(`{"bindings": [{"context": "Chat", "bindings": {"ctrl+b": '${token}'}}]}`),
+      readKeybindings(JSON.stringify([{ token }])),
+      readKeybindings(JSON.stringify({ bindings: { token } })),
+    ];
+    expect(said[0]).toEqual({ problem: "keybindings.json is not valid JSON: line 1, column 58" });
+    for (const r of said) expect(JSON.stringify(r)).not.toContain(token);
+    const { problems } = read(chat({ "ctrl+b": { token }, "ctrl+g": [token] }));
+    expect(problems).toEqual([
+      "keybindings.json: Chat \"ctrl+b\" must be an action's name in quotes, or null (got an object); it was left out",
+      "keybindings.json: Chat \"ctrl+g\" must be an action's name in quotes, or null (got a list); it was left out",
+    ]);
+  });
+
+  // Answer 55: an action's text with an address's user name and password in it shows them as "…@" (made-up ones here).
+  it("shows an action's address with its user name and password as …@", () => {
+    const { problems } = read(chat({ "ctrl+b": "http://bob:made-up-pw@127.0.0.1:9", "ctrl+g": "command:http://bob@127.0.0.1:9" }));
+    expect(problems).toEqual([
+      'keybindings.json: Chat "ctrl+b": "http://…@127.0.0.1:9" is not an action; it was left out',
+      // The whole run before its last "@" when a ":" comes before the scheme (answer 58).
+      `keybindings.json: Chat "ctrl+g": "…@127.0.0.1:9" is not a command a key can run (${KEY_COMMANDS.join(", ")}); it was left out`,
+    ]);
+    for (const s of ["bob", "made-up-pw"]) expect(JSON.stringify(problems)).not.toContain(s);
+    const block = read({ bindings: [{ context: "http://bob:made-up-pw@127.0.0.1:9", bindings: {} }] }).problems;
+    expect(block).toEqual(['keybindings.json: "http://…@127.0.0.1:9" is not a context; its block was left out']);
   });
 });

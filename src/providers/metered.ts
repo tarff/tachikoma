@@ -38,7 +38,7 @@ interface Call {
 export class Meter {
   readonly fetch: typeof fetch;
   #budget: Meterable;
-  #kind: string; // the provider part of the id: "anthropic", "openrouter", "ollama", "chatgpt" ...
+  #kind: string; // the provider part of the id: "anthropic", "openrouter", "ollama", "llamacpp", "chatgpt" ...
   #calls = new AsyncLocalStorage<Call>();
 
   // `provider` is the adapter's own "<provider>:<model>" id. `base` is the fetch that really sends, by default the
@@ -49,7 +49,9 @@ export class Meter {
     base?: typeof fetch,
   ) {
     this.#budget = budget;
-    this.#kind = provider.slice(0, provider.indexOf(":"));
+    // The whole id when it has no colon: llamacpp alone (release 12c plan, step 23).
+    const colon = provider.indexOf(":");
+    this.#kind = colon < 0 ? provider : provider.slice(0, colon);
     this.fetch = (input, init) => this.#fetch(base ?? globalThis.fetch, input, init);
   }
 
@@ -123,20 +125,25 @@ export class Meter {
     return res;
   }
 
-  // What an attempt with no reply settles as: an Ollama attempt $0 (it runs locally), a ChatGPT-plan attempt nothing
-  // (A1, A4); for the others $0 only for an error on the provider's free list, else one unknown charge.
+  // What an attempt with no reply settles as: an Ollama or llama.cpp attempt $0 (it runs locally; release 12c plan,
+  // step 23), a ChatGPT-plan attempt nothing (A1, A4); for the others $0 only for an error on the provider's free list,
+  // else one unknown charge.
   #failed(free: boolean): Charge[] {
     if (this.#kind === "chatgpt") return [];
-    return this.#kind === "ollama" || free ? [{ units: 0 }] : ["unknown"];
+    return this.#local() || free ? [{ units: 0 }] : ["unknown"];
+  }
+
+  #local(): boolean {
+    return this.#kind === "ollama" || this.#kind === "llamacpp";
   }
 
   // What a reply settles as: each declined Anthropic fallback attempt in it is its own charge, priced by its own model
   // and usage, or unknown where its price is unknown; the reply itself is the cost it reported (unknown if that is not
-  // valid), else, with none reported, its usage priced by the model that served it, else unknown. Ollama and the
-  // ChatGPT plan as for no reply.
+  // valid), else, with none reported, its usage priced by the model that served it, else unknown. Ollama, llama.cpp and
+  // the ChatGPT plan as for no reply.
   #replied(turn: Turn): Charge[] {
     if (this.#kind === "chatgpt") return [];
-    if (this.#kind === "ollama") return [{ units: 0 }];
+    if (this.#local()) return [{ units: 0 }];
     const charges = (turn.declined ?? []).map((d) => (d.priceKnown ? priced(d.provider, d.usage) : ("unknown" as const)));
     // A reported cost that is not a finite number of zero or more is one unknown charge, which settle({ usd }) counts it
     // as; it is not priced from the usage instead (step 9 review, answers.md item 30; the plan's section 7, point 10).

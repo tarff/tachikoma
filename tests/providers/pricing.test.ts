@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { Budget, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { cost, hasPrice } from "../../src/providers/pricing.js";
+import { isClaudeCode } from "../../src/workers/names.js";
 
 // Release 12a plan, step 4: the price list. Every price below is copied from
 // docs/plans/2026-12-09-tachikoma-release-12a-checks.md, section 1 (USD per million tokens).
@@ -64,6 +66,32 @@ describe("hasPrice", () => {
   it("says yes for any OpenRouter model, whose replies report their cost", () => {
     expect(hasPrice("openrouter:anthropic/claude-haiku-5.5")).toBe(true);
     expect(hasPrice("openrouter:some/model")).toBe(true);
+  });
+
+  // Release 12c plan, step 8 (A15): a Claude Code worker counts as priced, its four names as src/workers/names.ts reads
+  // them; a name with nothing after the colon is not one of them.
+  it("says yes for each of the Claude Code workers' four names, and no for a name that is not one", () => {
+    for (const name of ["claude-code", "claude-code:opus", "claude-code-api", "claude-code-api:claude-sonnet-5-5"]) {
+      expect([name, hasPrice(name)]).toEqual([name, true]);
+      expect(isClaudeCode(name)).toBe(true);
+    }
+    for (const name of ["claude-code:", "claude-code-api:", "claude-codex", "claude-code-apis"]) {
+      expect([name, hasPrice(name)]).toEqual([name, false]);
+      expect(isClaudeCode(name)).toBe(false);
+    }
+  });
+
+  // Release 12c plan, step 23: llamacpp is priced at $0 wherever ollama is, alone (the one name with no colon) or with
+  // a model, so a dollar limit alone is allowed with it; a name that only begins with it is not it.
+  it("says yes for llamacpp alone and llamacpp:<model>, costs each $0, and allows a dollar limit alone with them", () => {
+    const u = usage(1000, 200, 3000, 400);
+    for (const name of ["llamacpp", "llamacpp:qwen3.gguf"]) {
+      expect([name, hasPrice(name), cost(name, u)]).toEqual([name, true, 0]);
+    }
+    expect([hasPrice("llamacppx"), cost("llamacppx", u)]).toEqual([false, null]);
+    const b = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    expect(b.unpriced(["llamacpp", "llamacpp:qwen3.gguf"])).toBeUndefined();
+    expect(b.unpriced(["llamacpp", "openai:gpt-5.5"])).toBe("openai:gpt-5.5");
   });
 
   it("says no for a ChatGPT-plan model, an Anthropic model not in the list, and every other provider's model", () => {

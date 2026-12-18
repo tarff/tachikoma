@@ -4,6 +4,7 @@ import { combine, type Combined } from "../../src/hooks/answer.js";
 import type { Hooks } from "../../src/hooks/hooks.js";
 import type { Effort } from "../../src/providers/anthropic.js";
 import { SHORT_NAMES, specOf, turnModel, type TurnModelInput } from "../../src/skills/models.js";
+import { workerAsModel } from "../../src/workers/claudeText.js";
 import { FakeProvider } from "../helpers.js";
 
 // A skill's `model` and `effort` for the one turn it is typed in (release 10 plan, step 16; Q8, Q9, Q24): the name's
@@ -102,6 +103,17 @@ describe("specOf", () => {
 
   it("reads a full Claude model name as Anthropic's, a dated one included", () => {
     expect(specOf("claude-haiku-4-5-20251001", GPT)).toBe("anthropic:claude-haiku-4-5-20251001");
+  });
+
+  // Release 12c plan, step 2's second review (answers.md item 18): a Claude Code worker's name, one of the four forms,
+  // is kept as it is, so making it gives W114; every other name starting claude- is still Anthropic's.
+  it("reads one of the Claude Code workers' names as it is, and any other claude- name as Anthropic's", () => {
+    for (const name of ["claude-code", "claude-code:opus", "claude-code-api", "claude-code-api:opus"]) {
+      expect(specOf(name, GPT)).toBe(name);
+    }
+    for (const name of ["claude-code:", "claude-code-api:", "claude-codex", "claude-opus-5-5"]) {
+      expect(specOf(name, GPT)).toBe(`anthropic:${name}`);
+    }
   });
 
   it("reads provider:model as it is, a colon inside the model kept", () => {
@@ -340,4 +352,19 @@ describe("turnModel", () => {
     const r = await turnModel(both.i);
     expect([r?.model?.id, r?.notes, both.asked]).toEqual([GPT, [], [QUESTION(GPT)]]);
   });
+
+  // Release 12c plan, step 8 (A15; carried from step 2's review): a Claude Code worker counts as priced, so a skill whose
+  // model is one of the workers' names, under a dollar limit alone, stays on the lead with W114 in the "not set up" line
+  // (cli.tsx's make gives W114 with nothing before the name), not with W25.
+  it("keeps the lead with W114 in the not-set-up line, not W25, for a Claude Code worker's name under a dollar limit alone",
+    async () => {
+      for (const name of ["claude-code", "claude-code:opus", "claude-code-api", "claude-code-api:opus"]) {
+        const budget = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR } });
+        const s = setup({ model: name, answers: [true], budget, fails: { [name]: workerAsModel("", name) } });
+        expect(await turnModel(s.i)).toEqual({
+          notes: [`/deploy stays on the lead: ${name} is not set up (${workerAsModel("", name)}).`],
+        });
+        expect([s.made, s.asked, s.fired]).toEqual([[], [], []]);
+      }
+    });
 });

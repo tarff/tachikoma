@@ -53,6 +53,10 @@ export interface Tool {
   // (release 8c plan, choice 10).
   run(input: unknown, ctx: ToolContext): Promise<string | { text: string; pictures: Picture[] }>;
   parallel?: boolean; // a reply's calls of it start together (delegate); other calls run one after another
+  // Whether a call with this input is a hand-off to Claude Code, which the tool puts to its gate as an action no hook may
+  // approve (release 12c plan, step 11; answers.md, answer 32): only then is a PreToolUse hook's ask on it put as that
+  // action's question in place of the hook's own. No tool says so before step 17.
+  handsOff?: (input: unknown) => boolean;
 }
 
 // A tool whose answer is text alone, as each of Tachikoma's own is.

@@ -17,18 +17,25 @@ import {
   type Provider,
   type Turn,
 } from "../core/types.js";
+import { shownFile } from "../settings.js";
+import type { LocalServers } from "./localServers.js";
+import { noModelName, noServerSetting } from "./localText.js";
 import { Meter } from "./metered.js";
+import { modelEntries, reason } from "./models.js";
 import { fitted, LIMITS } from "./pictures.js";
 import { openaiWindow } from "./windows.js";
 
 // Providers that accept OpenAI's chat-completions format. Base URLs checked 2026-10-22 against each
 // provider's docs: OpenRouter (openrouter.ai/docs), Moonshot/Kimi global platform (platform.kimi.ai),
-// Ollama's OpenAI-compatible endpoint (ollama.com blog).
+// Ollama's OpenAI-compatible endpoint (ollama.com blog). llamacpp has no address of its own: it is always its
+// "llamaServer" setting's, plus /v1 (release 12c plan, step 23), and an ollama setting's address replaces Ollama's
+// (A13).
 export const PRESETS: Record<string, { baseURL?: string; keyEnv?: string }> = {
   openai: { keyEnv: "OPENAI_API_KEY" },
   openrouter: { baseURL: "https://openrouter.ai/api/v1", keyEnv: "OPENROUTER_API_KEY" },
   kimi: { baseURL: "https://api.moonshot.ai/v1", keyEnv: "MOONSHOT_API_KEY" },
   ollama: { baseURL: "http://localhost:11434/v1" }, // local; needs no key
+  llamacpp: {}, // local; needs no key
 };
 
 // Reasoning fields some providers return and need back on later turns: Kimi's `reasoning_content`
@@ -134,34 +141,54 @@ export function fromOpenAI(res: ChatCompletion, kind: string): Turn {
 
 export class OpenAIProvider implements Provider {
   readonly id: string;
+  // Release 12c plan, step 23 (QC answer 2): llamacpp's, and ollama's when its setting is there (A13).
+  readonly ready?: (signal?: AbortSignal) => Promise<void>;
   #client: OpenAI;
   #meter?: Meter;
+  #servers?: LocalServers;
 
   // With a budget (release 12a plan, step 11, as step 10 did for Anthropic), every attempt the SDK makes for complete()
   // goes through the request meter: its client sends through the meter's fetch, with the SDK's own retries as
-  // installed. Without one, nothing is counted.
+  // installed. Without one, nothing is counted. `servers`, the launch's server object (release 12c plan, step 23),
+  // gives llamacpp its address, needed (W119), and ollama its own when its setting is there, each plus /v1; then each
+  // request first gets the server ready. An empty `model` is llamacpp alone, the one name with no colon, its id as
+  // written.
   constructor(
     readonly kind: string,
     readonly model: string,
     budget?: Budget,
+    servers?: LocalServers,
   ) {
     // hasOwn, so inherited names such as "constructor" are not taken for presets.
     const preset = Object.hasOwn(PRESETS, kind) ? PRESETS[kind] : undefined;
     if (!preset) throw new Error(`Unknown OpenAI-format provider "${kind}"`);
-    const apiKey = preset.keyEnv ? process.env[preset.keyEnv] : "ollama"; // the SDK needs some key; Ollama ignores it
+    const local = kind === "llamacpp" || kind === "ollama" ? kind : undefined;
+    const address = local && servers?.address(local);
+    if (local === "llamacpp" && !address) throw new Error(noServerSetting(shownFile()));
+    // The SDK needs some key; Ollama and llama.cpp ignore it.
+    const apiKey = preset.keyEnv ? process.env[preset.keyEnv] : "ollama";
     if (!apiKey) throw new Error(`Set ${preset.keyEnv} to use ${kind}`);
-    if (budget) this.#meter = new Meter(budget, `${kind}:${model}`);
-    this.#client = new OpenAI({ apiKey, baseURL: preset.baseURL, ...(this.#meter ? { fetch: this.#meter.fetch } : {}) });
-    this.id = `${kind}:${model}`;
+    this.id = model ? `${kind}:${model}` : kind;
+    if (budget) this.#meter = new Meter(budget, this.id);
+    const baseURL = address ? `${address}/v1` : preset.baseURL;
+    this.#client = new OpenAI({ apiKey, baseURL, ...(this.#meter ? { fetch: this.#meter.fetch } : {}) });
+    if (local && address) {
+      this.#servers = servers;
+      this.ready = (signal) => servers!.ready(local, signal ?? new AbortController().signal);
+    }
   }
 
   // The request is fitted before the meter's run, as Anthropic's is (release 12a plan, step 10), so only the sending is
-  // inside it.
+  // inside it. A local server is made ready first, unless the session just did for this request (madeReady), and
+  // llamacpp alone's model name read then, before every request (answers.md item 65): neither is a request the budget
+  // counts.
   async complete(req: CompletionRequest): Promise<Turn> {
+    if (!req.madeReady) await this.ready?.(req.signal);
+    const model = this.model || (await this.#served(req.signal));
     const { system, messages, tools } = req;
     const specs: ChatCompletionTool[] = tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.inputSchema } }));
     const body = (prepared: Prepared) => ({
-      model: this.model,
+      model,
       messages: toOpenAI(system, messages, this.kind, prepared),
       ...(specs.length ? { tools: specs } : {}),
     });
@@ -201,9 +228,44 @@ export class OpenAIProvider implements Provider {
 
   // The table is OpenAI's, so it answers only for openai leads at OpenAI's own address. Another address, set by
   // OPENAI_BASE_URL, may serve other models under the same names, as OpenRouter, Kimi and Ollama do. Null shows the tokens
-  // in use.
-  async contextWindow(): Promise<number | null> {
+  // in use. llamacpp's is its server's (release 12c plan, step 23).
+  async contextWindow(signal?: AbortSignal): Promise<number | null> {
+    if (this.kind === "llamacpp") return this.#size(signal ?? new AbortController().signal);
     if (this.kind !== "openai" || !/^https:\/\/api\.openai\.com\/v1\/?$/.test(this.#client.baseURL)) return null;
     return openaiWindow(this.model);
+  }
+
+  // The server's model list, at the client's address, with no key and outside the meter.
+  #listed(signal?: AbortSignal) {
+    return modelEntries(this.#client.baseURL, undefined, signal);
+  }
+
+  // llamacpp alone's model name: the first the server lists (answers.md item 65); with none, the request fails with
+  // why: a list with no model in it says so (answers.md item 66), any other failure in the model list's words, and a
+  // stop as it came.
+  async #served(signal?: AbortSignal): Promise<string> {
+    try {
+      const first = (await this.#listed(signal))[0];
+      if (first) return first.id;
+      throw new Error("the server lists no model");
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      throw new Error(noModelName(reason(err)), { cause: err });
+    }
+  }
+
+  // The listed `meta.n_ctx` of the entry named as the requests are (llamacpp alone: the first), asked only while the
+  // server answers ready, so asking never starts it (step 22's look); unknown otherwise (answers.md item 65).
+  async #size(signal: AbortSignal): Promise<number | null> {
+    if (!(await this.#servers!.look("llamacpp", signal))) return null;
+    try {
+      const entries = await this.#listed(signal);
+      const name = this.model || entries[0]?.id;
+      const n: unknown = (entries.find((m) => m.id === name)?.meta as { n_ctx?: unknown } | undefined)?.n_ctx;
+      return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : null;
+    } catch (err) {
+      if (signal.aborted) throw err;
+      return null;
+    }
   }
 }

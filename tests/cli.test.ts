@@ -38,6 +38,7 @@ import { readyFile } from "../src/memory/install.js";
 import { LESSON_REQUEST } from "../src/memory/lessons.js";
 import { NO_UV } from "../src/memory/memory.js";
 import { memoryPaths, roomName } from "../src/memory/paths.js";
+import { noServerSetting, ready as readyLine, starting, stoppedServer } from "../src/providers/localText.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
 import { NOT_BUILT, NOT_INSTALLED, NOT_RUNNING } from "../src/sandbox/image.js";
 import { inMergeLock } from "../src/sandbox/mergeLock.js";
@@ -47,8 +48,9 @@ import { envPython, type Ready } from "../src/search/install.js";
 import { ENCODER, indexFolder, lockFolder, searchPaths } from "../src/search/paths.js";
 import { SearchProcess } from "../src/search/process.js";
 import { SEARCH_WORDS } from "../src/search/words.js";
+import { shownFile } from "../src/settings.js";
 import { OFFER_REQUEST } from "../src/skills/offer.js";
-import { removeTree, tempDir, USERS } from "./helpers.js";
+import { removeTree, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, USERS } from "./helpers.js";
 import { type FakeOptions, fakeHelper, fakeServer, httpFake, readLog, signInFake } from "./mcp/fake.js";
 
 // The build every start runs (cleanup plan, step 14d): each run of this file builds Tachikoma, once before its first
@@ -188,6 +190,73 @@ describe("tachi", { timeout: 15_000 }, () => {
     expect(tachi("--lead", "ollama:none", "-p", "hi", { TACHI_WORKER: "nope" }).stderr).toMatch(/^--worker: /);
   });
 
+  // Release 12c plan, step 2 (Q5 answer 1): W112 after the --worker line.
+  it("lists --workers in the help after --worker", () => {
+    expect(tachi("--help").stdout).toContain(
+      [
+        "  --worker <spec>   the model subagents run on (or set TACHI_WORKER); the lead's model unless set",
+        "  --workers <list>  Claude Code workers the lead may hand tasks to, comma-separated:",
+        "                    claude-code[:<model>] uses your Claude plan, claude-code-api[:<model>]",
+        "                    your ANTHROPIC_API_KEY (none unless set)",
+        "  --max-tasks",
+      ].join("\n"),
+    );
+  });
+
+  it("takes --workers, and stops on an entry that is not one of the workers (W113)", () => {
+    let r = tachi("--lead", "ollama:none", "--workers", "claude-code,claude-code-api:opus");
+    expect(r.stderr).not.toContain("--workers");
+    expect(r.stderr).toContain("Interactive mode needs a terminal; use -p");
+    r = tachi("--lead", "ollama:none", "--workers", "claude-code,codex", "-p", "hi");
+    expect(r.code).toBe(1);
+    expect(r.stderr).toBe(
+      '--workers: "codex" is not a Claude Code worker; use claude-code, claude-code:<model>, claude-code-api or ' +
+        "claude-code-api:<model>\n",
+    );
+  });
+
+  // Release 12c plan, step 2 (Q5 answer 1): a Claude Code name as the lead, fallback, worker or judge stops the launch
+  // with W114, before a model is made from it; a variable is named by its flag, as a bad one is (above).
+  it("stops the launch with W114 when --lead, --fallback, --worker or --judge names one of the workers", () => {
+    const w114 = (where: string, spec: string) =>
+      `${where}${spec} is a Claude Code worker, which only the lead can hand tasks to; list it in --workers (or ` +
+      '"workers" in settings.json)\n';
+    const cases: [string[], Record<string, string>, string][] = [
+      [["--lead", "claude-code"], {}, w114("--lead ", "claude-code")],
+      [[], { TACHI_LEAD: "claude-code-api" }, w114("--lead ", "claude-code-api")],
+      [["--lead", "ollama:none", "--fallback", "claude-code-api:opus"], {}, w114("--fallback ", "claude-code-api:opus")],
+      [["--lead", "ollama:none", "--worker", "claude-code"], {}, w114("--worker ", "claude-code")],
+      [["--lead", "ollama:none"], { TACHI_WORKER: "claude-code:opus" }, w114("--worker ", "claude-code:opus")],
+      [["--lead", "ollama:none", "--judge", "claude-code"], {}, w114("--judge ", "claude-code")],
+      [["--lead", "ollama:none"], homeWith('{"worker": "claude-code"}'), w114('settings.json: "worker": ', "claude-code")],
+    ];
+    for (const [args, env, said] of cases) {
+      const r = tachi(...args, "-p", "hi", env);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toBe(said);
+    }
+  });
+
+  // Release 12c plan, step 2's second review (answers.md item 17): claude-code: and claude-code-api:, with no model, are
+  // not among the workers (W113 refuses them in --workers), so W114 would send the user in a loop; each place gives the
+  // error it gave before.
+  it("gives a name of the workers with nothing after the colon the error a bad spec gets", () => {
+    const bad = (spec: string) => `Expected <provider>:<model>, e.g. anthropic:claude-opus-5-5 (got "${spec}")\n`;
+    const cases: [string[], Record<string, string>, string][] = [
+      [["--lead", "claude-code:"], {}, bad("claude-code:")],
+      [[], { TACHI_LEAD: "claude-code-api:" }, bad("claude-code-api:")],
+      [["--lead", "ollama:none", "--fallback", "claude-code:"], {}, `--fallback: ${bad("claude-code:")}`],
+      [["--lead", "ollama:none", "--worker", "claude-code-api:"], {}, `--worker: ${bad("claude-code-api:")}`],
+      [["--lead", "ollama:none"], { TACHI_WORKER: "claude-code:" }, `--worker: ${bad("claude-code:")}`],
+      [["--lead", "ollama:none", "--judge", "claude-code-api:"], {}, `--judge: ${bad("claude-code-api:")}`],
+    ];
+    for (const [args, env, said] of cases) {
+      const r = tachi(...args, "-p", "hi", env);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toBe(said);
+    }
+  });
+
   it("takes --max-tasks only as a whole number from 1", () => {
     for (const bad of ["0", "x", "1.5", "1e1", " 8 ", "0x10"]) {
       const r = tachi("--lead", "ollama:none", "--max-tasks", bad, "-p", "hi");
@@ -248,7 +317,13 @@ describe("tachi", { timeout: 15_000 }, () => {
   it("explains tachi sandbox's usage, before any launch check", () => {
     const r = tachi("sandbox", "make");
     expect(r.code).toBe(1);
-    expect(r.stderr.trim()).toBe("Usage: tachi sandbox build");
+    expect(r.stderr.trim()).toBe("Usage: tachi sandbox build [claude-code]");
+  });
+
+  it("lists tachi sandbox's usage in the help, with claude-code", () => {
+    expect(tachi("--help").stdout).toContain(
+      "\n  tachi sandbox build [claude-code]                  build the sandbox's image, or the image Claude Code tasks use in it, after asking\n",
+    );
   });
 
   it("with -p, leaves out instruction files from outside the project and says which, printing nothing about the rest", () => {
@@ -300,6 +375,27 @@ describe("tachi", { timeout: 15_000 }, () => {
     expect(help).toMatch(/^ {2}tachi \[--lead <provider:model>\] -p "<prompt>" +run one prompt, print the answer, exit$/m);
     const file = path.join("~", ".tachikoma", "settings.json"); // this machine's separator
     expect(help).toContain(`\n  Options --lead to --scroll-speed can also be set in ${file}; a flag or variable wins.\n`);
+  });
+
+  // Release 12c plan, step 27: the README's help block is --help's whole text, compared as two
+  // complete texts after the same tidying of both (line endings, spaces at line ends, the last line
+  // break). --help names the settings file with this system's separator (shownFile); the README
+  // keeps its one spelling, put in before comparing.
+  it("prints the help exactly as the README's help block gives it", () => {
+    const readme = readFileSync(path.resolve("README.md"), "utf8");
+    const heading = readme.indexOf("Other commands and options, from `node dist/cli.js --help`:");
+    expect(heading).toBeGreaterThan(-1);
+    const open = readme.indexOf("```", heading);
+    const block = readme.slice(readme.indexOf("\n", open) + 1, readme.indexOf("```", open + 3));
+    const tidy = (text: string) =>
+      text
+        .replace(/\r\n/g, "\n")
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .join("\n")
+        .replace(/\n+$/, "");
+    const help = tachi("--help").stdout.replaceAll(shownFile(), "~/.tachikoma/settings.json");
+    expect(tidy(block)).toBe(tidy(help));
   });
 
   it("lists --scroll-speed in the help, and stops on a bad one, from the option or, in interactive mode, TACHI_SCROLL_SPEED", () => {
@@ -541,13 +637,19 @@ describe("tachi", { timeout: 15_000 }, () => {
       tachi("-p", "hi", homeWith(`{"lead": "${osc}"}`)),
       tachi("--lead", "ollama:none", "-p", "hi", homeWith(`{"fallback": "${osc}"}`)),
       tachi("--lead", "ollama:none", "-p", "", homeWith(`{"${osc}": 1}`)), // a warning, then -p's own problem
-      tachi("--lead", "ollama:none", "-p", "hi", homeWith("\u001b]52;c;ZWNobyBwd25lZA==\u0007")), // not JSON: the parser quotes its first 10 characters
     ];
+    // Not JSON: the line and column only, none of the file's text (release 12c plan, step 20, answers 52 and 53;
+    // this expectation from step 28).
+    const notJson = tachi("--lead", "ollama:none", "-p", "hi", homeWith("\u001b]52;c;ZWNobyBwd25lZA==\u0007"));
     for (const r of runs) {
       expect(r.code).toBe(1);
       expect(r.stderr).toContain("\\u001b]52;c;ZWN");
       expect(r.stderr).not.toMatch(/[\u001b\u0007]/);
     }
+    expect(notJson.code).toBe(1);
+    expect(notJson.stderr).toContain("settings.json is not valid JSON: line 1, column 1");
+    expect(notJson.stderr).not.toContain("ZWN");
+    expect(notJson.stderr).not.toMatch(/[\u001b\u0007]/);
   });
 
   it("warns of an unknown settings entry on stderr, and starts", () => {
@@ -1231,6 +1333,19 @@ process.stdin.resume().on("end", () => {
       expect(r.sent).toEqual([]);
     });
 
+  // Release 12c plan, step 2's second review (answers.md item 18): a skill whose model is one of the workers' names
+  // stays on the lead, W114 with nothing before it the reason in the existing "not set up" line.
+  it("with -p, keeps a typed skill whose model is one of the workers on the lead, W114 the reason", { timeout: 60_000 },
+    async () => {
+      const skills = { alpha: skillText("alpha", "model: claude-code\n", "alpha $ARGUMENTS\n") };
+      const r = await typedRun({ prompt: "/alpha now", skills });
+      expect([r.code, r.stdout, r.sent.length]).toEqual([0, "done\n", 1]);
+      expect(r.stderr.split("\n")).toContain(
+        "note: /alpha stays on the lead: claude-code is not set up (claude-code is a Claude Code worker, which only the " +
+          'lead can hand tasks to; list it in --workers (or "workers" in settings.json)).',
+      );
+    });
+
   // Step 12's review: with -p the skills skipped at load are said on the error output, grey as the launch's other
   // lines, and a skill's lines as notes; here a skill naming another provider's model stays on the lead, with its line.
   it("with -p, says the skills skipped at load and a typed skill's lines on its error output", { timeout: 60_000 },
@@ -1573,6 +1688,32 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
     expect(sent).toHaveLength(1);
     const rows = readFileSync(projectFile("errors", proj, data), "utf8").trim().split("\n");
     expect(rows.map((row) => JSON.parse(row).session)).toEqual(["gone"]);
+  });
+
+  // Release 12c plan, step 2 (answers.md item 14): a saved lead that is a Claude Code name gives way to the launch's lead
+  // as any saved lead that is not set up does, W114 with nothing before it as the reason; the launch goes on.
+  it("falls back to the launch's lead when the saved one is one of the workers, with W114 as the reason", async () => {
+    const { url, sent } = await standIn(400);
+    const { proj, data, dir } = place();
+    write(dir, "cc", [start("cc", "claude-code"), message("user", "first"), message("assistant", "one")]);
+    const r = await tachiLater("-p", "next", "-r", "cc", where(proj, data, url));
+    const w114 =
+      'claude-code is a Claude Code worker, which only the lead can hand tasks to; list it in --workers (or "workers" in ' +
+      "settings.json)";
+    const line = `The session's lead, claude-code, is not set up (${w114}); openai:lead leads instead.`;
+    expect(r.stderr).toBe(`Resumed: first.\n${line}\nprovider: 400 the stand-in refused\n`);
+    expect(sent).toHaveLength(1);
+  });
+
+  // Release 12c plan, step 2's second review (answers.md item 17): with nothing after the colon, the old error.
+  it("falls back to the launch's lead when the saved one is claude-code: with no model, with the old error (workers)", async () => {
+    const { url } = await standIn(400);
+    const { proj, data, dir } = place();
+    write(dir, "cc0", [start("cc0", "claude-code:"), message("user", "first"), message("assistant", "one")]);
+    const r = await tachiLater("-p", "next", "-r", "cc0", where(proj, data, url));
+    const bad = 'Expected <provider>:<model>, e.g. anthropic:claude-opus-5-5 (got "claude-code:")';
+    expect(r.stderr).toBe(`Resumed: first.\nThe session's lead, claude-code:, is not set up (${bad}); openai:lead leads instead.\n` +
+      "provider: 400 the stand-in refused\n");
   });
 
   it("resumes a transcript with a torn last line, whose next lines are read whole afterwards", async () => {
@@ -4036,6 +4177,250 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
   });
 });
 
+// Release 12c plan, step 18: the hand-off to Claude Code through a whole launch. The lead is a stand-in for OpenAI's
+// chat completions served here, which calls delegate with `worker`, then answers, keeping each request, so a case reads
+// the tool result the lead was given in its next request (W101 is there, not in the printed answer, the lead's own
+// reply). In auto mode the judge, openai:judge, is the same stand-in, and approves. `claude` is the stand-in
+// (tests/standin/claude.mjs), given by the stand-in finder on the host, or run by the stand-in Docker's "claude-box"
+// mode for a `docker exec` of `claude` in a box (tests/standin/docker.mjs). Both stand-ins are registered with --import
+// of register.mjs, PATH is an empty folder and the home and data folder are the test's own, so no case can reach a real
+// `claude` or a real Docker. Each start of the stand-in `claude` is a line of its log (TACHI_TEST_STANDIN_CLAUDE_LOG),
+// with its arguments and the names of its variables; each Docker call is a line of the Docker stand-in's
+// (TACHI_TEST_STANDIN_LOG).
+describe("tachi handing a task to Claude Code, with the stand-in claude and Docker", { timeout: 60_000 }, () => {
+  const KEY = "made-up-key-for-the-claude-stand-in"; // FAKE_KEY in tests/standin/claude.mjs
+  const TASK = "Read notes.txt and say what it holds";
+  const AUTH = ["auth", "status", "--json"];
+  // A run's options (src/workers/claudeArgs.ts, runArgs), for its tools and the money cap.
+  const run = (tools: string, cap: string[] = []) => [
+    "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--restricted",
+    "--strict-mcp-config", "--permission-prompts", "none", "--tools", tools, "--allowed-tools", tools, ...cap, "--", TASK,
+  ];
+  // The names the worker never inherits but its key (src/workers/claudeEnv.ts), each given a made-up value at the
+  // launch.
+  const OTHERS = {
+    ANTHROPIC_AUTH_TOKEN: "made-up", CLAUDE_CODE_OAUTH_TOKEN: "made-up", ANTHROPIC_BASE_URL: "http://made-up.invalid",
+    CLAUDE_CODE_USE_BEDROCK: "1", CLAUDE_CODE_USE_VERTEX: "1", CLAUDE_CODE_USE_FOUNDRY: "1",
+  };
+  type Started = { args: string[]; cwd: string; env: string[]; fakeKey: "yes" | "no" };
+  // What Node adds on Windows to any child's environment that lacks them (libuv), from its own: seen 2026-12-18 with a
+  // child given one variable alone. Elsewhere it adds none.
+  const ADDED = ["HOMEDRIVE", "HOMEPATH", "LOGONSERVER", "PATH", "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR"];
+  const own = (s: Started) => s.env.filter((name) => process.platform !== "win32" || !ADDED.includes(name));
+  // The lead's requests are the ones offering delegate; a subagent's would not.
+  const isLead = (s: Sent) => s.model === "lead" && (s.tools ?? []).some((t) => t.function.name === "delegate");
+  type Sent = { model: string; messages: { role: string; content: string | null }[]; tools?: { function: { name: string } }[] };
+
+  // `call`: the delegate call's input, whose worker is the launch's --workers; `flags`: the launch's own besides the
+  // lead's; `env`: its variables besides; `login`: a made-up login file in the test's home.
+  async function handOff(o: { call: Record<string, unknown>; flags: string[]; env?: Record<string, string>; login?: boolean }) {
+    const top = realpathSync.native(tempDir("tachi-cli-claude-"));
+    const proj = path.join(top, "proj");
+    const empty = path.join(top, "empty");
+    mkdirSync(proj);
+    mkdirSync(empty);
+    writeFileSync(path.join(proj, "notes.txt"), "made-up notes\n");
+    const claudeLog = path.join(top, "claude.jsonl");
+    const dockerLog = path.join(top, "docker.jsonl");
+    const sent: Sent[] = [];
+    const server = http.createServer((req, res) => {
+      let asked = "";
+      req.setEncoding("utf8");
+      req.on("data", (d: string) => (asked += d));
+      req.on("end", () => {
+        const body = JSON.parse(asked) as Sent;
+        sent.push(body);
+        const fn = { name: "delegate", arguments: JSON.stringify(o.call) };
+        // The lead's first request calls delegate; the judge approves; anything else (the lead's next, whose tool
+        // result a note of the limits may follow) answers.
+        const message =
+          body.model === "judge" ? { role: "assistant", content: '{"allow": true}' }
+          : isLead(body) && !body.messages.some((m) => m.role === "tool")
+            ? { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: fn }] }
+            : { role: "assistant", content: "done" };
+        const choice = { index: 0, finish_reason: "tool_calls" in message ? "tool_calls" : "stop", message };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        const answer = { id: "r", object: "chat.completion", created: 0, model: body.model, choices: [choice], usage };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const env = {
+      cwd: proj, PATH: empty, Path: empty, TACHI_DATA_DIR: path.join(top, "data"), OPENAI_API_KEY: "x",
+      OPENAI_BASE_URL: url, TACHI_TEST_STANDIN_CLAUDE_LOG: claudeLog, TACHI_TEST_STANDIN_LOG: dockerLog, ...o.env,
+    };
+    // Memory off, as copyRun has it.
+    const flags = ["--lead", "openai:lead", "--no-memory", "--workers", String(o.call.worker), ...o.flags];
+    const { argv, options } = launch([...flags, "-p", "hi", env]);
+    argv.splice(0, 0, "--import", pathToFileURL(path.resolve("tests/standin/register.mjs")).href); // before the program
+    const login = path.join(options.env.HOME, ".claude", ".credentials.json");
+    if (o.login) {
+      mkdirSync(path.dirname(login));
+      writeFileSync(login, '{"made-up": true}\n');
+    }
+    const child = spawn(process.execPath, argv, options);
+    stopAtEnd(child);
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+    child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+    child.stdin.end();
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+    const lines = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").trimEnd().split("\n").map((l) => JSON.parse(l)) : []);
+    const leads = sent.filter(isLead);
+    // The tool result the lead was given, in its request after the call.
+    const result = leads.at(-1)!.messages.findLast((m) => m.role === "tool");
+    const calls: string[][] = lines(dockerLog);
+    // The Docker calls that ran `claude` in a box (argvInGroup, src/sandbox/executor.ts).
+    const inBox = calls.filter((c) => c[0] === "exec" && c[c.indexOf("--") + 1] === "claude");
+    return {
+      code, stdout, stderr, sent, result, proj, login, calls, inBox, dockerLog,
+      started: lines(claudeLog) as Started[], judged: sent.filter((s) => s.model === "judge").length,
+    };
+  }
+
+  const auto = ["--mode", "auto", "--judge", "openai:judge"];
+  const look = { description: "look at the notes", task: TASK };
+  const box = ["--sandbox", "copy", "--mode", "never", "--network", "on"];
+
+  it("(1) with the sandbox off, in auto mode, a reader on the Claude plan signs in and runs once on the host, and the " +
+    "lead's tool result ends with W101a", async () => {
+    const r = await handOff({ call: { ...look, worker: "claude-code" }, flags: auto });
+    expect([r.code, r.stdout, r.judged]).toEqual([0, "done\n", 1]);
+    expect(r.started.map((s) => [s.args, s.cwd])).toEqual([[AUTH, r.proj], [run("Read,Glob,Grep"), r.proj]]);
+    expect(r.calls).toEqual([]);
+    expect(r.result).toMatchObject({ role: "tool" });
+    expect(r.result!.content).toMatch(/^hello\n\[Claude Code · (<1s|\d+s) · on the Claude plan; list price \$0\.00, not a charge\]$/);
+  });
+
+  it("(2) in the copy sandbox, in never mode, a reader on the Claude plan signs in and runs through docker exec with " +
+    "no key, the login file mounted read-only, and no claude outside Docker", async () => {
+    const r = await handOff({
+      call: { ...look, worker: "claude-code" }, flags: box, login: true, env: { TACHI_TEST_STANDIN_DOCKER: "claude-box" },
+    });
+    expect(r.code).toBe(0);
+    expect(r.started.map((s) => s.args)).toEqual([AUTH, run("Read,Glob,Grep")]);
+    // Each start came through a docker exec of `claude` with its arguments, with only the stand-in's own switches.
+    expect(r.inBox.map((c) => c.slice(c.indexOf("--") + 2))).toEqual(r.started.map((s) => s.args));
+    expect(r.started.map((s) => [own(s), s.fakeKey])).toEqual([[["TACHI_TEST_STANDIN_CLAUDE_LOG"], "no"], [["TACHI_TEST_STANDIN_CLAUDE_LOG"], "no"]]);
+    for (const c of r.inBox) {
+      expect(c.slice(0, c.indexOf("bash"))).toEqual(["exec", "-w", "/work", "b0x"]);
+      expect(c.slice(c.indexOf("env") + 1, c.indexOf("--"))).toEqual(["ANTHROPIC_API_KEY", ...Object.keys(OTHERS)].flatMap((name) => ["-u", name]));
+    }
+    const boxRun = r.calls.find((c) => c[0] === "run" && c.includes(`${r.login}:/tmp/.claude/.credentials.json:ro`));
+    expect(boxRun).toBeDefined();
+  });
+
+  it("(3) in the same box, the key form gets the test's key by name alone and none of the other sign-in variables",
+    async () => {
+      const r = await handOff({
+        call: { ...look, worker: "claude-code-api" }, flags: box,
+        env: { TACHI_TEST_STANDIN_DOCKER: "claude-box", TACHI_TEST_STANDIN_CLAUDE: "auth-api-key", ANTHROPIC_API_KEY: KEY, ...OTHERS },
+      });
+      expect(r.code).toBe(0);
+      expect(r.started.map((s) => s.args)).toEqual([AUTH, run("Read,Glob,Grep")]);
+      const names = ["ANTHROPIC_API_KEY", "TACHI_TEST_STANDIN_CLAUDE", "TACHI_TEST_STANDIN_CLAUDE_LOG"];
+      expect(r.started.map((s) => [own(s), s.fakeKey])).toEqual([[names, "yes"], [names, "yes"]]);
+      expect(r.inBox).toHaveLength(2);
+      for (const c of r.inBox) {
+        expect(c.slice(0, c.indexOf("bash"))).toEqual(["exec", "-w", "/work", "-e", "ANTHROPIC_API_KEY", "b0x"]);
+        expect(c.slice(c.indexOf("env") + 1, c.indexOf("--"))).toEqual(Object.keys(OTHERS).flatMap((name) => ["-u", name]));
+      }
+      expect(readFileSync(r.dockerLog, "utf8")).not.toContain(KEY); // never among Docker's arguments
+      expect(r.calls.some((c) => c.some((a) => a.endsWith(":/tmp/.claude/.credentials.json:ro")))).toBe(false);
+    });
+
+  it("(4) with the program not found, W98c is the lead's tool result, marked as an error, and the run ends normally",
+    async () => {
+      const r = await handOff({ call: { ...look, worker: "claude-code" }, flags: auto, env: { TACHI_TEST_STANDIN_CLAUDE_MISSING: "1" } });
+      expect([r.code, r.stdout, r.judged]).toEqual([0, "done\n", 0]);
+      expect(r.result).toMatchObject({ role: "tool", content: "Error: Not handed to Claude Code: the claude program was not found on PATH." });
+      expect(r.started).toEqual([]);
+    });
+
+  it("(5) with -p in ask mode, refuses the hand-off with the existing words and starts nothing", async () => {
+    const r = await handOff({ call: { ...look, worker: "claude-code" }, flags: [] });
+    expect(r.result).toMatchObject({
+      role: "tool", content: "Error: Not allowed in -p mode, where nobody can approve it: hand a task to Claude Code: look at the notes",
+    });
+    expect(r.started).toEqual([]);
+  });
+
+  it("(6) with a wrong sign-in, the not-started line with W99b is the lead's tool result, marked as an error", async () => {
+    const r = await handOff({ call: { ...look, worker: "claude-code" }, flags: auto, env: { TACHI_TEST_STANDIN_CLAUDE: "auth-api-key" } });
+    expect([r.code, r.stdout]).toEqual([0, "done\n"]);
+    expect(r.result).toMatchObject({
+      role: "tool", content: "Error: t1 was not started: Claude Code would sign in with api_key, not the Claude plan.",
+    });
+    expect(r.started.map((s) => s.args)).toEqual([AUTH]);
+  });
+
+  it("(7) the key form with --max-cost and --max-time ends the lead's tool result with W101c, the stand-in's cost",
+    async () => {
+      const r = await handOff({
+        call: { ...look, worker: "claude-code-api" }, flags: [...auto, "--max-cost", "1", "--max-time", "1h"],
+        env: { TACHI_TEST_STANDIN_CLAUDE: "auth-api-key", ANTHROPIC_API_KEY: KEY },
+      });
+      expect([r.code, r.stdout]).toEqual([0, "done\n"]);
+      expect(r.started.map((s) => [s.args, s.fakeKey])).toEqual([[AUTH, "yes"], [run("Read,Glob,Grep", ["--max-budget-usd", "1"]), "yes"]]);
+      expect(r.result!.content).toMatch(/^hello\n\[Claude Code on the API key · (<1s|\d+s) · cost \$0\.00\]$/);
+    });
+
+  // The sign-in check answers as the API key's (TACHI_TEST_STANDIN_CLAUDE_AUTH) and the run exits with no result. The
+  // limit reached refuses the lead's next request, so the lead is sent nothing more; the run ends with the limit's
+  // code.
+  it("(7) the key form with --max-cost and --max-time, the cost lost: the whole sum set aside is counted, the cost " +
+    "limit is reached, and -p's totals hold W108", async () => {
+    const r = await handOff({
+      call: { ...look, worker: "claude-code-api" }, flags: [...auto, "--max-cost", "1", "--max-time", "1h"],
+      env: { TACHI_TEST_STANDIN_CLAUDE_AUTH: "auth-api-key", TACHI_TEST_STANDIN_CLAUDE: "no-result", ANTHROPIC_API_KEY: KEY },
+    });
+    expect(r.started.map((s) => [s.args, s.fakeKey])).toEqual([[AUTH, "yes"], [run("Read,Glob,Grep", ["--max-budget-usd", "1"]), "yes"]]);
+    expect([r.code, r.stdout, r.result]).toEqual([3, "", undefined]);
+    expect(r.stderr).toBe(
+      "The cost limit ran out: $1.00 of $1.00.\nTime: <1m of 1h, 1h left (working time)\nRequests: 2, no limit\n" +
+        "Cost: $1.00 confirmed of $1.00, $0.00 left, and 2 requests whose charge was not reported, with $1.00 counted for " +
+        "t1, whose cost was not reported\n",
+    );
+  });
+
+  // Answers.md, answers 45 and 46: a key task whose run finishes with a cost that cannot be read (the stand-in's
+  // cost-not-number) ends its answer with W101d. The whole sum set aside is counted, which reaches the cost limit, so
+  // the lead is sent no next request; W101d is the tool result the saved session records for the lead.
+  it("(7) the key form with --max-cost and --max-time, a finished run whose cost cannot be read: the lead's tool " +
+    "result, as saved, ends with W101d", async () => {
+    const r = await handOff({
+      call: { ...look, worker: "claude-code-api" }, flags: [...auto, "--max-cost", "1", "--max-time", "1h"],
+      env: { TACHI_TEST_STANDIN_CLAUDE_AUTH: "auth-api-key", TACHI_TEST_STANDIN_CLAUDE: "cost-not-number", ANTHROPIC_API_KEY: KEY },
+    });
+    expect(r.started.map((s) => s.args)).toEqual([AUTH, run("Read,Glob,Grep", ["--max-budget-usd", "1"])]);
+    expect([r.code, r.stdout, r.result, r.sent.filter(isLead).length]).toEqual([3, "", undefined, 1]);
+    expect(r.stderr.trimEnd().split("\n").at(-1)).toBe(
+      "Cost: $1.00 confirmed of $1.00, $0.00 left, and 2 requests whose charge was not reported, with $1.00 counted for " +
+        "t1, whose cost was not reported",
+    );
+    const dir = sessionsDir(r.proj, path.join(path.dirname(r.proj), "data"));
+    const [file, ...more] = readdirSync(dir).filter((n) => n.endsWith(".jsonl"));
+    expect(more).toEqual([]);
+    const read = readTranscript(path.join(dir, file!), sessionPaths(dir, path.basename(file!, ".jsonl")).pictures);
+    if ("problem" in read) throw new Error(read.problem);
+    const results = read.messages.flatMap((m) => m.parts.filter((p) => p.type === "tool_result"));
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ callId: "c1", isError: false });
+    expect((results[0] as { output: string }).output).toMatch(
+      /^hello\n\[Claude Code on the API key · (<1s|\d+s) · cost not reported; the \$1\.00 set aside for it counts as spent\]$/,
+    );
+  });
+});
+
 // Task 21: `tachi review` run as the real command, with no terminal, so the list and what refuses without one; opening and
 // discarding are tested in-process (tests/sandbox/copies.test.ts), and with real Docker (tests/sandbox/copy.test.ts).
 // Nothing here reaches Docker: the list never asks it, and the rest stop before.
@@ -5353,5 +5738,133 @@ describe("tachi's search by meaning", { timeout: 90_000 }, () => {
     writeFileSync(c.sigint, "");
     expect(await r.closed).toBe(128 + constants.signals.SIGINT);
     expect(alive(pid)).toBe(false);
+  });
+});
+
+// Release 12c plan, step 24: a llamacpp lead made with the launch's server object, against step 21's stand-in llama.cpp
+// server (tests/standin/llama.mjs) on 127.0.0.1 at a port free at the time. Every stand-in a case starts, or the launch
+// starts for it, is ended by its process id at the case's end.
+describe("tachi with a llamacpp lead and the stand-in llama.cpp server", { timeout: 60_000 }, () => {
+  const STANDIN = path.resolve("tests/standin/llama.mjs");
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const goneSoon = (ids: number[]) =>
+    vi.waitFor(() => expect(ids.filter(alive)).toEqual([]), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+  // Ends the ids still running at the case's end, read then, and waits until each is gone.
+  const endAtEnd = (ids: () => number[]) =>
+    onTestFinished(async () => {
+      const left = ids().filter(alive);
+      for (const pid of left) process.kill(pid);
+      await goneSoon(left);
+    });
+  async function freePort(): Promise<number> {
+    const server = http.createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise((resolve) => server.close(resolve));
+    return port;
+  }
+  // The stand-in's place: a port free now, its files in a folder of the case's own (the ready file made already), and
+  // the settings naming its address and its start command (on Windows through PowerShell's call operator, as the server
+  // object's tests write it), with the stand-in's switches for the launch to pass on to the command.
+  async function place(mode: string) {
+    const top = tempDir("tachi-cli-llama-");
+    const files = { ready: path.join(top, "ready"), pids: path.join(top, "pids") };
+    writeFileSync(files.ready, "");
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    const program = `"${process.execPath}" "${STANDIN}" ${port}`;
+    const command = process.platform === "win32" ? `& ${program}` : program;
+    const env = {
+      ...homeWith(JSON.stringify({ llamaServer: { address, command } })),
+      TACHI_TEST_STANDIN_LLAMA: mode,
+      TACHI_TEST_STANDIN_LLAMA_READY: files.ready,
+      TACHI_TEST_STANDIN_LLAMA_PIDS: files.pids,
+    };
+    // The process ids of the command's starts, one line a start.
+    const starts = () => (existsSync(files.pids) ? readFileSync(files.pids, "utf8").split("\n").filter(Boolean) : []);
+    const pids = () => starts().flatMap((line) => line.split(" ").map(Number));
+    endAtEnd(pids);
+    return { port, address, env, files, starts, pids };
+  }
+
+  it("starts the llamacpp server for a -p run, says so on stderr, and stops it and its child at the end", async () => {
+    const p = await place("child");
+    const r = await tachiLater("--lead", "llamacpp", "--no-memory", "-p", "hi", p.env);
+    expect(r.stdout).toBe("hello\n");
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain(`note: ${starting("llamacpp", p.address)}\nnote: ${readyLine("llamacpp")}\n`);
+    expect(r.stderr).toContain(`note: ${stoppedServer("llamacpp")}\n`);
+    expect(p.starts()).toHaveLength(1);
+    const ids = p.pids();
+    expect(ids).toHaveLength(2); // the stand-in and its child
+    await goneSoon(ids);
+  });
+
+  it("uses a llamacpp server the case started itself for a -p run, and leaves it running", async () => {
+    const p = await place("");
+    // Only PATH, SystemRoot and PATHEXT of the case's own, with the stand-in's switches (answers.md item 31); no pid
+    // file, so the command's file counts the launch's starts alone.
+    const env = {
+      SystemRoot: process.env.SystemRoot, PATH: path.dirname(process.execPath), PATHEXT: process.env.PATHEXT,
+      TACHI_TEST_STANDIN_LLAMA: "", TACHI_TEST_STANDIN_LLAMA_READY: p.files.ready,
+    };
+    const own = spawn(process.execPath, [STANDIN, String(p.port)], { env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    endAtEnd(() => [own.pid!]);
+    let out = "";
+    own.stdout.setEncoding("utf8").on("data", (d: string) => (out += d));
+    await vi.waitFor(() => expect(out).toContain("made-up: listening on"), { timeout: 15_000 });
+    const r = await tachiLater("--lead", "llamacpp", "--no-memory", "-p", "hi", p.env);
+    expect(r.stdout).toBe("hello\n");
+    expect(r.code).toBe(0);
+    expect(r.stderr).not.toContain(starting("llamacpp", p.address));
+    expect(r.stderr).not.toContain(stoppedServer("llamacpp"));
+    expect(p.starts()).toEqual([]);
+    expect(alive(own.pid!)).toBe(true);
+  });
+
+  // Answers.md item 68: the window's close stops what the launch started, W126 said on stderr once the window has gone.
+  it("starts the llamacpp server for a prompt in the window, and stops it and its child at the window's close", async () => {
+    const p = await place("child");
+    const w = windowLater("--lead", "llamacpp", p.env);
+    await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain("llamacpp"), { timeout: 15_000 });
+    w.write("hi");
+    await sleep(200);
+    w.write("\r");
+    await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain("hello"), { timeout: 30_000 });
+    expect(p.starts()).toHaveLength(1);
+    expect(stripVTControlCharacters(w.stderr())).not.toContain(stoppedServer("llamacpp"));
+    expect(await w.exit()).toBe(0);
+    expect(stripVTControlCharacters(w.stderr())).toContain(`${stoppedServer("llamacpp")}\n`);
+    const ids = p.pids();
+    expect(ids).toHaveLength(2); // the stand-in and its child
+    await goneSoon(ids);
+  });
+
+  it("ends the launch with W119 for --lead llamacpp with no llamaServer setting", () => {
+    const r = tachi("--lead", "llamacpp", "-p", "hi");
+    expect(r.code).toBe(1);
+    expect(r.stderr).toBe(`${noServerSetting(shownFile())}\n`);
+  });
+
+  it("holds W118 in the help: llamacpp in the --lead list, its lines after the chatgpt line", () => {
+    expect(tachi("--help").stdout).toContain(
+      [
+        "  --lead <spec>     anthropic:<model> | chatgpt:<model> | openai:<model> | openrouter:<model>",
+        "                    | kimi:<model> | ollama:<model> | llamacpp[:<model>] (or set TACHI_LEAD)",
+        "                    chatgpt: uses your ChatGPT plan; openai: uses OPENAI_API_KEY",
+        '                    llamacpp uses the llama.cpp server at "llamaServer" in settings.json;',
+        '                    ollama uses the one at "ollamaServer" when settings.json has it. Each',
+        '                    holds an "address" and may hold a "command": Tachikoma starts the server',
+        "                    with it when nothing answers, and stops at the end what it started",
+        "  --mode <mode>",
+      ].join("\n"),
+    );
   });
 });

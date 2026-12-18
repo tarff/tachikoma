@@ -2,8 +2,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LoginStore } from "../../src/auth/store.js";
 import { Budget } from "../../src/core/budget.js";
+import { LocalServers } from "../../src/providers/localServers.js";
+import { noServerSetting } from "../../src/providers/localText.js";
 import { cost } from "../../src/providers/pricing.js";
 import { createProvider, parseLead } from "../../src/providers/registry.js";
+import { shownFile } from "../../src/settings.js";
 import { tempDir } from "../helpers.js";
 
 afterEach(() => {
@@ -17,14 +20,42 @@ describe("parseLead", () => {
     expect(parseLead("ollama:qwen3:8b")).toEqual({ kind: "ollama", model: "qwen3:8b" });
   });
 
-  it.each(["claude", ":model", "openai:"])("rejects %s", (spec) => {
+  it.each(["claude", ":model", "openai:", "llamacpp:"])("rejects %s", (spec) => {
     expect(() => parseLead(spec)).toThrow("Expected <provider>:<model>");
+  });
+
+  // Release 12c plan, step 24: llamacpp alone, the one name with no colon (step 23), is taken wherever a provider:model
+  // is, with no model.
+  it("takes llamacpp alone, with no model", () => {
+    expect(parseLead("llamacpp")).toEqual({ kind: "llamacpp", model: "" });
   });
 });
 
 describe("createProvider", () => {
+  // W128 (release 12c plan, step 23): llamacpp directly after ollama.
   it("names unknown providers and lists the known ones", () => {
-    expect(() => createProvider("acme:x")).toThrow('Unknown provider "acme". Known: anthropic, chatgpt, openai, openrouter, kimi, ollama');
+    expect(() => createProvider("acme:x")).toThrow(new Error('Unknown provider "acme". Known: anthropic, chatgpt, openai, openrouter, kimi, ollama, llamacpp'));
+  });
+
+  // Release 12c plan, step 23: llamacpp, alone or with a model, needs "llamaServer" (W119), here or in the launch's
+  // server object; with it, the provider keeps the name as written. Nothing is asked of any address when it is made.
+  describe("llamacpp", () => {
+    const servers = (llamaServer?: { address: string }) => new LocalServers({ ...(llamaServer && { llamaServer }), grey: () => {}, cwd: tempDir("tachi-reg-") });
+
+    it("refuses llamacpp and llamacpp:<model> with no llamaServer setting (W119)", () => {
+      for (const spec of ["llamacpp", "llamacpp:qwen3.gguf"]) {
+        expect(() => createProvider(spec)).toThrow(new Error(noServerSetting(shownFile())));
+        expect(() => createProvider(spec, { servers: servers() })).toThrow(new Error(noServerSetting(shownFile())));
+      }
+    });
+
+    it("makes llamacpp alone, the one name with no colon, and llamacpp:<model>, each id as written", () => {
+      const s = servers({ address: "http://127.0.0.1:1" });
+      expect(createProvider("llamacpp", { servers: s }).id).toBe("llamacpp");
+      expect(createProvider("llamacpp:qwen3:8b", { servers: s }).id).toBe("llamacpp:qwen3:8b");
+      expect(() => createProvider("llamacpp:", { servers: s })).toThrow("Expected <provider>:<model>");
+      expect(() => createProvider("ollama", { servers: s })).toThrow("Expected <provider>:<model>");
+    });
   });
 
   it("refuses a ChatGPT lead while signed out, naming the command", () => {

@@ -1,8 +1,10 @@
 import { Text } from "ink";
 import { useContext } from "react";
+import { UNITS_PER_DOLLAR } from "../core/budget.js";
 import { visible } from "../core/permissions.js";
 import type { CommandTask, Task, TaskState } from "../core/tasks.js";
 import { WRITER_STATES } from "../core/writerText.js";
+import { rowPlanCost, workerName } from "../workers/claudeText.js";
 import { type McpNames, shownName, target } from "./describe.js";
 import { costText, k } from "./StatusLine.js";
 import { type Role, ThemeContext } from "./theme.js";
@@ -51,12 +53,17 @@ export function taskRows(tasks: Task[], rows: number, now: number, names?: McpNa
 export function taskRow(t: Task, now: number, names?: McpNames, root?: string): TaskRow[] {
   if (t.kind === "command") return commandRow(t, now);
   const head = { ...MARKS[t.state], text: `${t.id} ${visible(t.description.split(/\r?\n/)[0] ?? "")}` };
-  const model = visible(t.model.slice(t.model.indexOf(":") + 1));
+  // A Claude Code task by its W91 name, its model after the first colon (release 12c plan, step 19).
+  const colon = t.model.indexOf(":");
+  const model = visible(t.claude ? workerName(t.claude, colon === -1 ? undefined : t.model.slice(colon + 1)) : t.model.slice(colon + 1));
   if (t.state === "waiting") return [head, { mark: " ", text: `⎿ ${model} · waiting`, color: "muted" }];
   // A writer's state, W76, in the same place, while it does more than run its session (release 12b plan, step 20).
   if (t.state === "running" && t.stage) return [head, { mark: " ", text: `⎿ ${model} · ${WRITER_STATES[t.stage]}`, color: "muted" }];
   const tool = t.state === "running" && t.lastTool ? ` · ${visible([shownName(t.lastTool.name, names), target(t.lastTool.name, t.lastTool.input, root)].filter(Boolean).join(" "))}` : "";
-  return [head, { mark: " ", text: `⎿ ${model} · ${elapsed(Math.max(0, (t.ended ?? now) - t.started))} · ↓ ${k(t.output)} tokens · ${costText(t.model, t.cost, t.costUnknown)}${tool}`, color: "muted" }];
+  // A plan task's cost, W102: `plan` alone until Claude Code reports a figure (answers.md item 47); a key task's as
+  // today.
+  const cost = t.claude !== "plan" ? costText(t.model, t.cost, t.costUnknown) : t.listReported ? rowPlanCost(Math.round(t.cost * UNITS_PER_DOLLAR)) : "plan";
+  return [head, { mark: " ", text: `⎿ ${model} · ${elapsed(Math.max(0, (t.ended ?? now) - t.started))} · ↓ ${k(t.output)} tokens · ${cost}${tool}`, color: "muted" }];
 }
 
 // A command's (background commands plan, choice 18): its number and first line, then `shell`, its exit code once it

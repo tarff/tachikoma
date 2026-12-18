@@ -1,5 +1,5 @@
 import { KEYBINDINGS } from "./core/datadir.js";
-import { errorText } from "./core/types.js";
+import { gotValue, notValidJson } from "./jsonWords.js";
 import { emptyText } from "./settings.js";
 import { Bindings, CONTEXTS, type Context, DEFAULTS, KEY_COMMANDS, keyText, parseKeys, RESERVED, type Stroke, SUPER, tableOf } from "./tui/bindings.js";
 
@@ -80,11 +80,11 @@ export function readKeybindings(text: string): KeysLoaded {
   let data: unknown = {};
   try {
     if (!emptyText(text)) data = JSON.parse(text);
-  } catch (err) {
-    return { problem: `${KEYBINDINGS} is not valid JSON: ${errorText(err)}` };
+  } catch {
+    return { problem: notValidJson(KEYBINDINGS, text) }; // never the parser's words, which quote the file (answer 53)
   }
   if (!isObject(data) || (data.bindings !== undefined && !Array.isArray(data.bindings))) {
-    return { problem: `${KEYBINDINGS} must be one object with a "bindings" list, such as {"bindings": []} (got ${JSON.stringify(data)})` };
+    return { problem: `${KEYBINDINGS} must be one object with a "bindings" list, such as {"bindings": []} (got ${gotValue(data)})` };
   }
   const problems: string[] = [];
   // The file's own entries beside "bindings", which Claude Code's shape allows only $schema and $docs (choice 21).
@@ -110,7 +110,7 @@ export function readKeybindings(text: string): KeysLoaded {
       continue;
     }
     if (!(CONTEXTS as readonly string[]).includes(context)) {
-      problems.push(`${KEYBINDINGS}: ${JSON.stringify(context)} is not a context; its block was left out`);
+      problems.push(`${KEYBINDINGS}: ${gotValue(context)} is not a context; its block was left out`);
       continue;
     }
     const keysOf = bound[context as Context];
@@ -125,12 +125,12 @@ export function readKeybindings(text: string): KeysLoaded {
       if (!Array.isArray(strokes)) problems.push(`${where}: ${strokes.problem}; it was left out`);
       else if (strokes.some(reserved)) problems.push(`${where} is a reserved key; it was left out`);
       else if (action !== null && typeof action !== "string") {
-        problems.push(`${where} must be an action's name in quotes, or null (got ${JSON.stringify(action)}); it was left out`);
+        problems.push(`${where} must be an action's name in quotes, or null (got ${gotValue(action)}); it was left out`);
       } else if (action !== null && CLAUDE_CODE_ACTIONS.has(action)) skip(action);
       else if (action?.startsWith("command:") && !KEY_COMMANDS.includes(action.slice("command:".length))) {
-        problems.push(`${where}: ${JSON.stringify(action)} is not a command a key can run (${KEY_COMMANDS.join(", ")}); it was left out`);
+        problems.push(`${where}: ${gotValue(action)} is not a command a key can run (${KEY_COMMANDS.join(", ")}); it was left out`);
       } else if (action !== null && !action.startsWith("command:") && !ACTIONS.has(action)) {
-        problems.push(`${where}: ${JSON.stringify(action)} is not an action; it was left out`);
+        problems.push(`${where}: ${gotValue(action)} is not an action; it was left out`);
       } else if (keysOf.has(text)) problems.push(`${where} is bound twice in ${context}; the first stays`);
       else {
         keysOf.add(text);

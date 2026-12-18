@@ -24,6 +24,7 @@ import { gitBash } from "./exec/env.js";
 import type { Executor } from "./exec/executor.js";
 import { headCommand } from "./exec/log.js";
 import type { Workspace } from "./exec/workspace.js";
+import { hideLogin } from "./jsonWords.js";
 import type { Answers } from "./mcp/answers.js";
 import { type ServerConfig, variables } from "./mcp/config.js";
 import { answerSetup, HOST_OFF, helperRuns, type McpSandbox, starts } from "./mcp/place.js";
@@ -35,6 +36,7 @@ import { gitFolderOutside, type GitSettings, gitSettings, hasSubmodules, within 
 import { NO_RULES, type UserRules } from "./safety/rules.js";
 import { type Shell, shellOf } from "./safety/split.js";
 import { BoxWorkspace } from "./sandbox/boxWorkspace.js";
+import type { ClaudeBoxInfo } from "./sandbox/claudeBox.js";
 import { docker } from "./sandbox/docker.js";
 import {
   BOX_HOME, boxLimits, boxUser, CHECK_LIMIT_MS, DockerExecutor, dockerRoom, memoryText, NO_DOCKER, type Room,
@@ -46,7 +48,6 @@ import { CASE_REFUSED, ignoresCase, liveMounts, type Mount, sessionSettings } fr
 import type { Site } from "./sandbox/sites.js";
 import { checkSites, holdLine, leftLine, removeSitesNet, startSitesNet } from "./sandbox/sitesNet.js";
 import { MANIFEST, type Manifest, PENDING, removeCopySync, snapshot } from "./sandbox/snapshot.js";
-import type { WriterBoxInfo } from "./sandbox/writerBox.js";
 import type { SandboxLimits, Settings } from "./settings.js";
 import type { Skill } from "./skills/load.js";
 import type { ToolContext } from "./tools/tool.js";
@@ -57,6 +58,7 @@ import { leftOut, notRemoved, removing } from "./tui/reviewWords.js";
 import { SEGMENTS } from "./tui/segments.js";
 import type { Segment } from "./tui/StatusLine.js";
 import { writeBestEffort } from "./tui/terminal.js";
+import { workerList } from "./workers/names.js";
 
 // Headless output reaches the terminal too, so model and provider text gets the scrollback's escaping.
 export const prose = (text: string) => screen({ text }).text;
@@ -108,7 +110,7 @@ export const MAX_TASKS = 8;
 // name, where a value is read but not offered.
 export function oneOf<T extends string>(name: string, value: string | undefined, allowed: readonly T[], shown: readonly T[] = allowed): T | undefined {
   if (value === undefined) return undefined;
-  if (!(allowed as readonly string[]).includes(value)) throw new Error(`${name} must be one of: ${shown.join(", ")} (got "${value}")`);
+  if (!(allowed as readonly string[]).includes(value)) throw new Error(`${name} must be one of: ${shown.join(", ")} (got "${hideLogin(value)}")`);
   return value as T;
 }
 
@@ -125,7 +127,7 @@ export function statusSegments(value: string | string[] | undefined, name = "--s
   if (value === undefined) return SEGMENTS;
   const names = (typeof value === "string" ? value.split(",") : value).map((s) => {
     const segment = s.trim();
-    if (!(SEGMENTS as string[]).includes(segment)) throw new Error(`${name} must be one of: ${SEGMENTS.join(", ")} (got "${segment}")`);
+    if (!(SEGMENTS as string[]).includes(segment)) throw new Error(`${name} must be one of: ${SEGMENTS.join(", ")} (got "${hideLogin(segment)}")`);
     return segment as Segment;
   });
   return [...new Set(names)];
@@ -171,6 +173,7 @@ export interface Flags {
   effort?: string;
   fallback?: string;
   worker?: string;
+  workers?: string; // comma-separated (release 12c plan, step 2)
   "max-tasks"?: string;
   status?: string;
   classic?: boolean;
@@ -206,6 +209,9 @@ export function resolve(flags: Flags, env: NodeJS.ProcessEnv, settings: Settings
     effort: oneOf<Effort>("--effort", flags.effort, EFFORTS) ?? settings.effort,
     fallback: flags.fallback ?? settings.fallback,
     worker: flags.worker ?? (env.TACHI_WORKER || undefined) ?? settings.worker,
+    // Release 12c plan, step 2 (Q5 answer 1): the Claude Code workers from --workers, then the file, then none; there is
+    // no TACHI_WORKERS variable. Kept for the hand-off, which nothing reads yet.
+    workers: flags.workers === undefined ? (settings.workers ?? []) : workerList(flags.workers.split(","), "--workers"),
     sandbox: oneOf<Sandbox>("--sandbox", flags.sandbox, SANDBOXES) ?? settings.sandbox ?? "off",
     network: oneOf<Network>("--network", flags.network, NETWORKS) ?? settings.network ?? "off",
     judge: flags.judge ?? settings.judge, // unset, the lead's model judges (release 7 design, "The modes")
@@ -248,6 +254,7 @@ const GIVERS: [keyof Settings, keyof Flags, string?][] = [
   ["sandbox", "sandbox"],
   ["network", "network"],
   ["judge", "judge"],
+  ["workers", "workers"], // release 12c plan, step 2's review (answers.md item 16)
 ];
 export function givenBy(flags: Flags, env: NodeJS.ProcessEnv): Given {
   const given: Given = {};
@@ -550,7 +557,9 @@ export interface Started {
   copy?: Copied;
   // What a writer's own box needs (release 12b plan, step 26; writerBox.ts): the image, the limits in force, Docker's
   // room, the user, copy mode's git settings, the network kind (the launch's sites network itself) and a test's labels.
-  writer: WriterBoxInfo;
+  // Release 12c plan, step 15: and, for a Claude Code task's box (claudeBox.ts), whether the image is a project's own and
+  // the lead's box's mounts, both as the launch had them.
+  writer: ClaudeBoxInfo;
 }
 
 // Choice 24: the box makes /work a new git repository and commits the snapshot as one commit, by Tachikoma, each git run
@@ -786,6 +795,10 @@ export async function sandboxStart(
       env: sessionSettings({ "safe.directory": BOX_ROOT }),
       network: net ?? (opts.network as "off" | "on"),
       ...(opts.labels ? { labels: opts.labels } : {}),
+      // From the launch's own image tag, which ends in -project for a project's Dockerfile (image.ts, imageFor), so a
+      // Dockerfile added or removed later changes nothing; and the very list the lead's box was started with.
+      project: ready.tag.endsWith("-project"),
+      mounts: ready.mounts,
     },
   };
 }

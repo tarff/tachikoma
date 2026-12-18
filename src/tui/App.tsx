@@ -8,7 +8,7 @@ import type { Bus, ErrorEvent, Events } from "../core/bus.js";
 import { type Ask, type MergeChanges, type Mode, type Owner, type Protection, visible } from "../core/permissions.js";
 import type { Session } from "../core/session.js";
 import type { Stats } from "../core/stats.js";
-import type { Tasks } from "../core/tasks.js";
+import type { SubagentTask, Tasks } from "../core/tasks.js";
 import { errorText, type Message, type Provider } from "../core/types.js";
 import { showsChanges } from "../core/writerText.js";
 import type { Workspace } from "../exec/workspace.js";
@@ -237,6 +237,7 @@ export interface Fns {
   endRun: OutputArea["endRun"]; make: OutputArea["make"]; lookUpWindow: OutputArea["lookUpWindow"];
   submit: QueueArea["submit"]; next: QueueArea["next"]; recordToOpen: QueueArea["recordToOpen"]; leave: QueueArea["leave"];
   perform: QueueArea["perform"]; tasksCommand: QueueArea["tasksCommand"]; recordOf: QueueArea["recordOf"];
+  recordPrinted: QueueArea["recordPrinted"];
   pick: QueueArea["pick"]; closePicker: QueueArea["closePicker"]; stillRunning: QueueArea["stillRunning"];
   startFresh: QueueArea["startFresh"]; resume: QueueArea["resume"];
   pickSession: QueueArea["pickSession"]; closeSessions: QueueArea["closeSessions"]; branch: QueueArea["branch"];
@@ -246,6 +247,7 @@ export interface Fns {
   settle: PictureReadsArea["settle"]; newPicture: PictureReadsArea["newPicture"];
   imagePaste: PictureReadsArea["imagePaste"]; pastePictures: PictureReadsArea["pastePictures"];
   unselect: HandoverArea["unselect"]; openDetail: HandoverArea["openDetail"]; closeDetail: HandoverArea["closeDetail"];
+  refreshDetail: HandoverArea["refreshDetail"];
   printOut: HandoverArea["printOut"]; reader: HandoverArea["reader"]; comeBack: HandoverArea["comeBack"];
   switchScreen: HandoverArea["switchScreen"]; away: HandoverArea["away"]; editorFailed: HandoverArea["editorFailed"];
   externalEditor: HandoverArea["externalEditor"]; openFile: HandoverArea["openFile"];
@@ -276,6 +278,10 @@ export function App(props: AppProps) {
   const ui = useAppState(props);
   const theme = useContext(ThemeContext); // for the status line's rows (statusLines), as it reads the theme itself
   const statusHeld = useRef<number | null>(null); // the width the status line last needed two rows at (statusRows)
+  // The plan's allowance figures each running Claude Code plan task last reported, numbered in the order they came, for
+  // the status line (release 12c plan, step 19): Tasks puts a new object on the task at each report (#step).
+  const reported = useRef(new Map<string, { figures: NonNullable<SubagentTask["allowance"]>; order: number }>());
+  const reports = useRef(0);
   // Every area's functions, made again at each drawing, as App's own were: each reads this drawing's `ui` and calls
   // the others through this drawing's `fns`, so a function keeps the drawing it was made in (state.ts, fullNow).
   const fns = {} as Fns;
@@ -506,13 +512,27 @@ export function App(props: AppProps) {
     // A background subagent's or command's ending is shown when it comes, in the same words (background commands plan,
     // Task 9): a command is `done` (finished) at exit code 0, `failed` at any other end of its own, `stopped` when stopped.
     // Its answer or output is read at once when idle.
+    // Each report numbered as it arrives, as Tasks says on the bus at each (#step); a task no longer running is dropped
+    // (step 19's review, answers.md item 48).
+    const numberReports = () => {
+      const running = new Set<string>();
+      for (const t of ui.tasks.all) {
+        if (t.kind !== "subagent" || t.claude !== "plan" || t.state !== "running") continue;
+        running.add(t.id);
+        if (t.allowance && reported.current.get(t.id)?.figures !== t.allowance)
+          reported.current.set(t.id, { figures: t.allowance, order: ++reports.current });
+      }
+      for (const id of reported.current.keys()) if (!running.has(id)) reported.current.delete(id);
+    };
     const onTasks = () => {
+      numberReports();
       for (const t of ui.tasks.all) {
         if (!t.background || t.state === "running" || t.state === "waiting" || ui.announced.current.has(t.id)) continue;
         ui.announced.current.add(t.id);
         latest.current.endRun();
         sayNotice({ text: `${t.id} ${t.state === "done" ? "finished" : t.state}`, color: "muted" });
       }
+      latest.current.refreshDetail(); // an open view of a running Claude Code task (release 12c plan, step 19)
       ui.rerender((n) => n + 1);
       latest.current.next();
     };
@@ -576,12 +596,19 @@ export function App(props: AppProps) {
     };
     ui.bus.on("offer", onOffer);
     // A limit that stopped or refused work (release 12a plan, step 20): its line (W1 to W4), red, from the controller's
-    // figures. The event names the unknown path "cost" (cli.tsx), so a "cost" whose dollars have not run out is it.
+    // figures. The event names the unknown path "cost" (cli.tsx), so a "cost" whose dollars have not run out is it, or
+    // money set aside for a Claude Code task when that is what blocks (W106; release 12c plan, step 8's review,
+    // answers.md item 28 (d)). The event is sent while the controller still names it. Set aside is told by the figures,
+    // spent plus set aside reaching the limit, all in the controller's units, as its own block is (budget.ts, #blockers),
+    // so an unknown charge named first does not hide it (final review, answers.md item 92 (1)).
     const onLimit = ({ limit }: Events["limit"][0]) => {
       const b = ui.budget;
       if (!b) return;
       const s = b.controller.snapshot();
-      const reason = limit === "cost" && !(s.cost.max !== undefined && s.cost.used >= s.cost.max) ? "unknown" : limit;
+      const notSpent = limit === "cost" && !(s.cost.max !== undefined && s.cost.used >= s.cost.max);
+      const aside = (s.aside ?? []).reduce((n, a) => n + a.units, 0);
+      const asideHit = aside > 0 && s.cost.max !== undefined && s.cost.used + aside >= s.cost.max;
+      const reason = notSpent ? (asideHit ? "aside" : "unknown") : limit;
       latest.current.endRun();
       latest.current.say({ text: limitLine(reason, s, b.controller.counts), color: "error", block: true });
     };
@@ -793,7 +820,7 @@ export function App(props: AppProps) {
   const handlers = {
     say: fns.say, note: fns.note, noteAlone: fns.noteAlone, endRun: fns.endRun, closeDetail: fns.closeDetail, comeBack: fns.comeBack,
     next: fns.next, lookUpWindow: fns.lookUpWindow, onMouse: fns.onMouse, putFold: fns.putFold, onSettings: fns.onSettings,
-    onKeys: fns.onKeys, settle: fns.settle, dropChord: fns.dropChords,
+    onKeys: fns.onKeys, settle: fns.settle, dropChord: fns.dropChords, refreshDetail: fns.refreshDetail,
   };
   const latest = useRef(handlers);
   latest.current = handlers;
@@ -962,6 +989,16 @@ export function App(props: AppProps) {
   );
   const laid = layout(prompt.text, promptWidth(ui.columns));
   const offered = ui.full && ui.picker ? listRows(ui.picker, "") : [];
+  // While a Claude Code task runs, the latest figures any running plan task reported, once it has reported both (W103;
+  // answers.md item 47), as numbered on arrival (onTasks).
+  const claudeTasks = ui.tasks.all.filter((t): t is SubagentTask => t.kind === "subagent" && t.claude !== undefined && t.state === "running");
+  const allowance = claudeTasks
+    .flatMap((t) => {
+      const r = t.claude === "plan" ? reported.current.get(t.id) : undefined;
+      const { fiveHour, sevenDay } = r?.figures ?? {};
+      return r && fiveHour !== undefined && sevenDay !== undefined ? [{ fiveHour, sevenDay, order: r.order }] : [];
+    })
+    .sort((a, b) => b.order - a.order)[0];
   const statusInfo: StatusInfo = {
     lead: ui.session.lead.id,
     context: ui.stats.context,
@@ -976,6 +1013,8 @@ export function App(props: AppProps) {
     branch: ui.branch,
     elapsed: ui.now - ui.started.current,
     running: ui.tasks.running,
+    ...(claudeTasks.length > 0 && { claudeRunning: true }),
+    ...(allowance && { allowance: { fiveHour: allowance.fiveHour, sevenDay: allowance.sevenDay } }),
     ...memoryMarker(ui.memory?.service.state),
     ...indexProgress(ui.searchService?.state),
     ...(ui.budget && { budget: ui.budget.controller.snapshot() }),

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { Budget } from "../../src/core/budget.js";
 import { type Mode, PermissionGate } from "../../src/core/permissions.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
@@ -114,6 +114,11 @@ function shellOf(order: string[]) {
   return { executor, ran };
 }
 
+// The box kit's Claude Code box (release 12c plan, step 16), which no task here asks for.
+const notClaude = async (): Promise<never> => {
+  throw new Error("not used");
+};
+
 const results = (messages: Message[]) => messages.at(-1)!.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []));
 const turns = (...t: Turn[]) => t;
 // Each copy through the stand-in starts a few Node processes, so the wait is longer than vi.waitFor's own second.
@@ -172,7 +177,7 @@ async function world(o: {
     session: () => "s1",
     tools: WRITER_TOOLS,
     instructions: "",
-    box: { lead: box.workspace, shell: "bash", start, fits: o.fits ?? (() => true) },
+    box: { lead: box.workspace, shell: "bash", start, fits: o.fits ?? (() => true), claude: notClaude },
     merge: (copy, answer, writer) => {
       order.push(`merge ${writer.id}`);
       return mergeCopy(copy, answer, writer, { gate, folder: lead, box: box.workspace, data, where: WHERE.copy, filesChanged: () => {}, say: () => {}, backups: { kind: "session", data } });
@@ -798,6 +803,69 @@ describe("startWriterBox", () => {
     const why = `${containerWhy("fatal: made-up failure")}. ${leftLine(["w0x"]).replace(/\.$/, "")}`;
     expect(await startWriterBox(INFO, { work }, "t3", "s1", run)).toEqual({ refused: why, gone: false });
     atExit.boxes.delete("w0x");
+  });
+
+  // Final review fix (answers.md item 92 (2)): a box whose removal Docker refused (an exit code, not a throw) stays in
+  // the exit's removal, so Tachikoma's end tries it again; one removed leaves it.
+  it("keeps a box whose removal Docker refused in the exit's removal, and lets go of one removed", async () => {
+    const work = path.join(tempDir("tachi-writerbox-start-"), "work");
+    let refuse = true;
+    const d = fake((a) => (a[0] === "rm" && refuse ? "Error: made-up refusal" : undefined));
+    onTestFinished(() => void atExit.boxes.delete("w0x"));
+    const got = await startWriterBox(INFO, { work }, "t3", "s1", d.run);
+    if ("refused" in got) throw new Error(got.refused);
+    await got.stop();
+    expect(d.calls).toContainEqual(["rm", "-f", "w0x"]);
+    expect(atExit.boxes.has("w0x")).toBe(true);
+    refuse = false;
+    await got.stop();
+    expect(atExit.boxes.has("w0x")).toBe(false);
+  });
+
+  // Codex review fix (answers.md item 98 (2)): no docker program found at the removal ("missing") is not the box gone,
+  // so it stays for the exit's removal, which runs docker only when it is on PATH then.
+  it("keeps a box in the exit's removal when no docker program was found to remove it", async () => {
+    const work = path.join(tempDir("tachi-writerbox-start-"), "work");
+    const d = fake();
+    const run: DockerRun = async (args, o) => (args[0] === "rm" ? (d.calls.push(args), "missing") : d.run(args, o));
+    onTestFinished(() => void atExit.boxes.delete("w0x"));
+    const got = await startWriterBox(INFO, { work }, "t3", "s1", run);
+    if ("refused" in got) throw new Error(got.refused);
+    await got.stop();
+    expect(d.calls).toContainEqual(["rm", "-f", "w0x"]);
+    expect(atExit.boxes.has("w0x")).toBe(true);
+  });
+
+  // Release 12c plan, step 15: the start's optional settings, which a Claude Code task's box (claudeBox.ts) gives and
+  // today's callers do not: a list of mounts in place of the empty one, and a read-only folder with no repository in it.
+  it("mounts the list it is given, as given, in place of the empty one", async () => {
+    const work = path.join(tempDir("tachi-writerbox-start-"), "work");
+    const login = path.join(tempDir("tachi-writerbox-login-"), ".credentials.json");
+    const d = fake();
+    const got = await startWriterBox(INFO, { work }, "t3", "s1", d.run, {
+      mounts: [{ host: login, box: "/tmp/.claude/.credentials.json", readOnly: true }, { box: "/work/.tachikoma", hidden: true }],
+    });
+    if ("refused" in got) throw new Error(got.refused);
+    const run = d.calls[0]!;
+    expect(run.filter((a, i) => run[i - 1] === "-v")).toEqual([`${work}:/work`, `${login}:/tmp/.claude/.credentials.json:ro`]);
+    expect(run.filter((a, i) => run[i - 1] === "--tmpfs")).toEqual(["/work/.tachikoma"]);
+    expect(d.calls.filter((c) => c[0] === "exec" && c.includes("git"))).toHaveLength(3);
+    await got.stop();
+  });
+
+  it("with the folder read-only, mounts it, every visible place and every hidden one read-only, and makes no repository", async () => {
+    const work = path.join(tempDir("tachi-writerbox-start-"), "work");
+    const d = fake();
+    const got = await startWriterBox(INFO, { work }, "t3", "s1", d.run, {
+      mounts: [{ host: path.join(work, "pinned"), box: "/work/pinned", readOnly: false }, { box: "/work/.tachikoma", hidden: true }],
+      readOnly: true,
+    });
+    if ("refused" in got) throw new Error(got.refused);
+    const run = d.calls[0]!;
+    expect(run.filter((a, i) => run[i - 1] === "-v")).toEqual([`${work}:/work:ro`, `${path.join(work, "pinned")}:/work/pinned:ro`]);
+    expect(run.filter((a, i) => run[i - 1] === "--tmpfs")).toEqual(["/work/.tachikoma:ro"]);
+    expect(d.calls.filter((c) => c[0] === "exec" && c.includes("git"))).toEqual([]);
+    await got.stop();
   });
 
   it("takes a path that leaves /work by its text as outside, for the gate's W64, before the box is asked", async () => {

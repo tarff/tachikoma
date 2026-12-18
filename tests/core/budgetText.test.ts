@@ -412,3 +412,114 @@ describe("budgetText: the model's limits line and pacing hint (W55, W56)", () =>
     );
   });
 });
+
+// Release 12c plan, step 1: the budget's words for money set aside for a Claude Code task (W105 to W111, with W110d by
+// QE's answer 1), approved by the user with the plan on 2026-12-17, compared word for word with the plan. Nothing calls
+// them until step 8.
+describe("budgetText: money set aside for a Claude Code task (W105 to W111)", () => {
+  it("gives the reason (W105) and the line when it refuses a turn (W106)", () => {
+    expect(T.ASIDE_REASON).toBe("the rest of the cost limit is set aside for a Claude Code task");
+    expect(T.asideLine(["t3"], usd(400), usd(600), usd(1000))).toBe(
+      "The rest of the cost limit is set aside for t3 until it ends: $4.00 spent and $6.00 set aside, of $10.00. Stop it with /tasks stop, or raise the limit with /budget, to go on.",
+    );
+    expect(T.asideLine(["t3", "t5"], usd(400), usd(600), usd(1000), true)).toBe(
+      "The rest of the cost limit is set aside for t3, t5 until it ends: $4.00 spent and $6.00 set aside, of $10.00.",
+    );
+  });
+
+  it("gives /budget's and the status line's parts (W107 to W109) and the model's (W111)", () => {
+    expect(T.asideFor(usd(600), ["t3"])).toBe(", $6.00 set aside for t3");
+    expect(T.countedFor(usd(600), ["t3", "t5"])).toBe(", with $6.00 counted for t3, t5, whose cost was not reported");
+    expect(T.asideCostPart(usd(400), usd(600), usd(1000))).toBe("$4.00 + $6.00 set aside of $10.00");
+    expect(T.asideNote(usd(600))).toBe("; $6.00 of what is left is set aside for a Claude Code task");
+  });
+
+  it("gives /budget's refusals (W110)", () => {
+    const shown = "Claude Code on the API key (opus)";
+    expect(T.costNotChanged("t3", shown, usd(600), usd(1000), usd(400), usd(600))).toBe(
+      "The cost limit was not changed: t3 (Claude Code on the API key (opus)) is running with $6.00 set aside, so the limit must be at least $10.00 ($4.00 spent plus $6.00 set aside). Stop it with /tasks stop t3 to go lower.",
+    );
+    expect(T.costCapMissing("t3", shown)).toBe(
+      "The cost limit was not set: t3 (Claude Code on the API key (opus)) was started with no cost cap and is still running. Stop it with /tasks stop t3 first.",
+    );
+    expect(T.timeStays("t3", "Claude Code")).toBe(
+      "The time limit was not removed: t3 (Claude Code) is running, and with another limit set, time is the only limit Tachikoma can enforce on it. Stop it with /tasks stop t3 first.",
+    );
+    expect(T.requestsNeedTime("t3", shown)).toBe(
+      "The request limit was not set: t3 (Claude Code on the API key (opus)) is running with no time limit, and time is the only limit Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks stop t3.",
+    );
+    // W110e (Codex review fix, answers.md item 99).
+    expect(T.costNeedsTime("t3", shown)).toBe(
+      "The cost limit was not set: t3 (Claude Code on the API key (opus)) is running with no time limit, and time is the only limit Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks stop t3.",
+    );
+  });
+});
+
+// Release 12c plan, step 8: the same words in the lines that word a reason or show the cost, from the controller's
+// snapshot: $4 spent of $10 with $6 set aside, the plan's figures (test fixtures, A17).
+describe("budgetText: money set aside, in the lines (W105 to W109, W111)", () => {
+  const W105 = "the rest of the cost limit is set aside for a Claude Code task";
+  const aside = (ids: [string, number][], used = usd(400), max: number | undefined = usd(1000)): BudgetSnapshot => ({
+    ...snap({ cost: [used, max] }),
+    aside: ids.map(([id, units]) => ({ id, units })),
+  });
+
+  it("words the reason (W105) in every frame and its line (W106), in the window and with -p", () => {
+    expect([T.reasonText("aside"), T.notRun("aside"), T.noSubagent("aside"), T.subagentNotStarted("t2", "aside")]).toEqual([
+      W105, `Not run: ${W105}.`, `No subagent was started: ${W105}.`, `t2 was not started: ${W105}.`,
+    ]);
+    expect(T.skipped("lesson", "aside")).toBe(`Skipped the lesson question: ${W105}.`);
+    expect(T.settingsHeld("aside")).toBe(`The change to settings.json was not applied: ${W105}. Save the file again once the limit is raised.`);
+    const s = aside([["t3", usd(200)], ["t5", usd(400)]]);
+    expect(T.limitLine("aside", s, "working")).toBe(
+      "The rest of the cost limit is set aside for t3, t5 until it ends: $4.00 spent and $6.00 set aside, of $10.00. Stop it with /tasks stop, or raise the limit with /budget, to go on.",
+    );
+    expect(T.limitLine("aside", s, "working", true)).toBe(
+      "The rest of the cost limit is set aside for t3, t5 until it ends: $4.00 spent and $6.00 set aside, of $10.00.",
+    );
+  });
+
+  it("adds the set-aside after left (W107) and the sums counted at the end (W108) of /budget's cost line", () => {
+    expect(T.budgetLines(aside([["t3", usd(600)]]), "working")[2]).toBe("Cost: $4.00 confirmed of $10.00, $6.00 left, $6.00 set aside for t3");
+    expect(T.budgetLines({ ...aside([["t3", usd(200)], ["t5", usd(400)]]), unknown: 1 }, "working")[2]).toBe(
+      "Cost: $4.00 confirmed of $10.00, $6.00 left, $6.00 set aside for t3, t5, and 1 request whose charge was not reported",
+    );
+    const counted = { ...snap({ cost: [usd(1000), usd(1000)] }), counted: [{ id: "t3", units: usd(200) }, { id: "t5", units: usd(400) }] };
+    expect(T.budgetLines(counted, "working")[2]).toBe(
+      "Cost: $10.00 confirmed of $10.00, $0.00 left, with $6.00 counted for t3, t5, whose cost was not reported",
+    );
+    expect(T.budgetLines({ ...counted, cost: { used: usd(600), max: undefined }, unknown: 2 }, "working")[2]).toBe(
+      "Cost: $6.00 confirmed, no limit, and 2 requests whose charge was not reported, with $6.00 counted for t3, t5, whose cost was not reported",
+    );
+    expect(T.budgetLines(aside([]), "working")[2]).toBe("Cost: $4.00 confirmed of $10.00, $6.00 left");
+  });
+
+  // Step 8 review (answers.md item 28 (f)): money still held after the dollar limit was removed.
+  it("adds the set-aside after no limit (W107) when there is no dollar limit", () => {
+    expect(T.budgetLines({ ...aside([["t1", usd(600)]]), cost: { used: usd(400), max: undefined } }, "working")[2]).toBe(
+      "Cost: $4.00 confirmed, no limit, $6.00 set aside for t1",
+    );
+  });
+
+  it("writes the status line's cost part with the set-aside (W109)", () => {
+    expect(T.costPart("anthropic:claude-opus-5-5", aside([["t3", usd(600)]]))).toBe("$4.00 + $6.00 set aside of $10.00");
+    expect(T.costPart("anthropic:claude-opus-5-5", aside([]))).toBe("$4.00 of $10.00");
+  });
+
+  it("adds the set-aside to the model's cost part (W111)", () => {
+    expect(T.limitsText(aside([["t3", usd(600)]]), "working")?.split("\n")[0]).toBe(
+      "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: cost $4.00 used of $10.00, $6.00 left; $6.00 of what is left is set aside for a Claude Code task.",
+    );
+    expect(T.limitsText(aside([]), "working")?.split("\n")[0]).toBe(
+      "Tachikoma's note, not the user's words. Limits on this session at this point, shared by all its work: cost $4.00 used of $10.00, $6.00 left.",
+    );
+  });
+
+  it("gives the lines from a real controller's snapshot", () => {
+    const b = new Budget({ limits: { cost: usd(1000), time: HOUR }, now: () => 0, setTimer: () => 0, clearTimer: () => {} });
+    b.settle({ usd: 4 });
+    b.startClaude("t3", "key");
+    expect(T.costPart("anthropic:claude-opus-5-5", b.snapshot())).toBe("$4.00 + $6.00 set aside of $10.00");
+    expect(T.budgetLines(b.snapshot(), "wall")[2]).toBe("Cost: $4.00 confirmed of $10.00, $6.00 left, $6.00 set aside for t3");
+  });
+});

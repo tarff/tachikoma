@@ -1,18 +1,20 @@
 # Tachikoma
 
-> **Work in progress.** Release 12b of 15 is done (subagents that write, the second of release 12's
-> three parts), after 12a (spending limits); the rest is being built.
+> **Work in progress.** Release 12c of 15 is done (Claude Code as a worker and local model servers,
+> the last of release 12's three parts), after 12a (spending limits) and 12b (subagents that write);
+> the rest is being built.
 > Expect missing features and changes that break things, and don't rely on it for real work yet.
 
 **Changed in 12b: a fork skill that leaves out `agent` now writes.** To keep one reading, add
 `agent: Explore` to it.
 
 Tachikoma is a coding-agent harness written from scratch in TypeScript. Any of several model
-providers can lead a session. Later releases add handing work to other models and to the `claude`,
-`codex` and `kimi` command-line tools, long-term memory, search of the codebase by meaning, and
-lessons learned from its own error log.
+providers can lead a session, and the lead can hand work to subagents on other models and to Claude
+Code, the `claude` command-line tool. It has long-term memory, search of the codebase by meaning,
+and lessons learned from its own error log. Kimi Code as a worker is planned for the release after
+12.
 
-This is release 12b of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
+This is release 12c of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
 subagents that read and write, with a to-do list and your instruction files; a full screen with its own
 scrolling and mouse selection; a settings file, keys you can move, and Claude Code's external
 editor, stash, pictures and vim mode; a Docker sandbox, auto mode (a second model judging
@@ -22,18 +24,19 @@ of a session, in Claude Code's format; MCP servers, whose tools the model can us
 Claude Code; long-term memory, with lessons learned from failures; rewinding, going back to an
 earlier prompt with the files put back as they were; skills, instructions for one kind of task
 that you or the model can call up, superpowers' among them; search by meaning, a tool that
-finds a project's files by what they do; and spending limits on a session's time, model requests
-and dollars. After 8c came background commands, shell
+finds a project's files by what they do; spending limits on a session's time, model requests
+and dollars; and the real Claude Code as a worker the lead can hand tasks to, with local llama.cpp
+and Ollama servers that Tachikoma starts when needed. After 8c came background commands, shell
 commands that keep running while the model works, a new look for the screen, and replies drawn as
 markdown. The command is `tachi`.
 So far it has been tested on Windows 11 only; release 14 adds testing on Linux and macOS.
 
 ## What it does
 
-- **Six ways to lead, any of them can take over:** Anthropic, your ChatGPT plan, OpenAI, OpenRouter,
-  Kimi (Moonshot) and a local Ollama. `/lead <provider:model>` switches the lead in the middle of a
-  session, and the conversation carries over. `/model` lists the models of every provider that is
-  set up, to pick one with the arrow keys.
+- **Seven ways to lead, any of them can take over:** Anthropic, your ChatGPT plan, OpenAI,
+  OpenRouter, Kimi (Moonshot), and a local Ollama or llama.cpp server. `/lead <provider:model>`
+  switches the lead in the middle of a session, and the conversation carries over. `/model` lists
+  the models of every provider that is set up, to pick one with the arrow keys.
 - **Sign in with ChatGPT** (release 2): an OpenAI model can lead on your ChatGPT plan instead of an
   API key. See [Using your ChatGPT plan](#using-your-chatgpt-plan).
 - **File and shell tools:** read, write and edit files, and run shell commands (PowerShell on
@@ -107,7 +110,14 @@ So far it has been tested on Windows 11 only; release 14 adds testing on Linux a
   default, and `--max-tasks` how many run at once (8 by default; background commands do not
   count). `/tasks` lists them with the background commands, `/tasks t3` shows one in full and
   `/tasks stop` stops them all. A reading subagent's read outside the project asks first, naming the
-  subagent; a writing one's, and that of a subagent a writer started, is refused.
+  subagent; a writing one's, and that of a subagent a writer started, is refused. With `--workers`,
+  the lead can hand a task to [Claude Code](#claude-code-as-a-worker) in place of a subagent.
+- **Claude Code as a worker** (release 12c): with `--workers`, the lead can also hand a task to the
+  real Claude Code program, on your Claude plan or your Anthropic key, to read the project or to
+  write in its own copy. See [Claude Code as a worker](#claude-code-as-a-worker).
+- **Local model servers** (release 12c): `llamacpp` leads on a llama.cpp server, and Tachikoma
+  starts it, or an Ollama server, from your own command when nothing answers, and stops it at the
+  end. See [Local model servers](#local-model-servers).
 - **A to-do list** the lead keeps above the prompt while any item is unfinished. Ctrl+T hides or
   shows it.
 - **Your instruction files:** each session reads `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` (or
@@ -199,59 +209,91 @@ node dist/cli.js --lead openai:<model>
 node dist/cli.js --lead openrouter:<model>
 node dist/cli.js --lead kimi:<model>
 node dist/cli.js --lead ollama:qwen3:8b
+node dist/cli.js --lead llamacpp
 ```
 
 Other commands and options, from `node dist/cli.js --help`:
 
 ```
-tachi login chatgpt [--new | --account <number>]   sign in to use your ChatGPT plan;
-                    [--keychain]                   --keychain seals the tokens with a key in the keychain
-tachi logout chatgpt                               sign out of ChatGPT
-tachi sandbox build                                build the sandbox's image, after asking
-tachi review [<name> [--discard]]                  list the copies kept for review, open one, or discard one
+tachi: a coding agent for your terminal
 
---lead <spec>     anthropic:<model> | chatgpt:<model> | openai:<model> | openrouter:<model>
-                  | kimi:<model> | ollama:<model> (or set TACHI_LEAD)
-                  chatgpt: uses your ChatGPT plan; openai: uses OPENAI_API_KEY
---mode <mode>     when to ask before acting (default: ask):
-                  ask: before each write and shell command, and before anything outside the project
-                  project: before shell commands and anything outside the project
-                  auto: reads and edits in the project run, the judge model decides the rest,
-                        and dangerous commands ask you
-                  never: never ask; only with --sandbox copy, where you review changes at the end
---sandbox <how>   off | live | copy (default: off): commands run in Docker on this folder or a copy
---network <net>   off | on | sites (default: off): whether commands in the sandbox can reach the internet; sites allows only the settings' "allowedSites"
---judge <spec>    the model that judges in auto mode; the lead's model unless set
---effort <level>  Anthropic models only: low | medium | high | xhigh | max
---fallback <spec> retry a turn the lead refuses on this model, e.g. openai:<model> (off unless set)
---worker <spec>   the model subagents run on (or set TACHI_WORKER); the lead's model unless set
---max-tasks <n>   how many subagents run at once (default: 8)
---status <list>   status line parts, comma-separated:
-                  lead,context,tokens,cost,requests,mode,errors,memory,index,project,time,tasks,tools
---classic         use the terminal's own scrollback, not the full screen (or set TACHI_CLASSIC=1)
---scroll-speed <n>  lines a wheel notch scrolls in full screen, above 0 and up to 20
-                    (default: 3; or set TACHI_SCROLL_SPEED)
---no-memory       run this launch without long-term memory (to keep it off, set "memory": false)
---max-time <time>     stop the work after this long, such as 90s, 30m, 1h or 1h30m (no limit unless set)
---max-requests <n>    stop after this many model requests (no limit unless set)
---max-cost <dollars>  stop once this many US dollars are spent, such as 2 or 0.50 (no limit unless set);
-                      with a model that has no price it needs --max-time or --max-requests too
---time-counts <kind>  working | wall (default: working): whether --max-time counts only the time Tachikoma
-                      is working, or all the time since launch (to keep it, set "timeLimitCounts")
--p, --print <prompt>  run without the interface
---json            with -p, print every event as one JSON line
---raw             with -p, print the answer exactly as written, control codes and all
--c, --continue    reopen the newest session saved in this folder (with -p, the newest -p run)
--r, --resume [<id or name>]  reopen a saved session by its id or name, or pick one from a list
--n, --name <name>  name this session, to reopen it with --resume <name>
---fork-session    with -c or -r, open a copy of the session and leave the saved one as it was
--h, --help        show this help
-Options --lead to --scroll-speed can also be set in ~/.tachikoma/settings.json; a flag or variable wins.
+Usage:
+  tachi [--lead <provider:model>] [options]          interactive session
+  tachi [--lead <provider:model>] -p "<prompt>"      run one prompt, print the answer, exit
+  tachi login chatgpt [--new | --account <number>]   sign in to use your ChatGPT plan;
+                      [--keychain]                   --keychain seals the tokens with a key in the keychain
+  tachi logout chatgpt                               sign out of ChatGPT
+  tachi sandbox build [claude-code]                  build the sandbox's image, or the image Claude Code tasks use in it, after asking
+  tachi review [<name> [--discard]]                  list the copies kept for review, open one, or discard one
+
+Options:
+  --lead <spec>     anthropic:<model> | chatgpt:<model> | openai:<model> | openrouter:<model>
+                    | kimi:<model> | ollama:<model> | llamacpp[:<model>] (or set TACHI_LEAD)
+                    chatgpt: uses your ChatGPT plan; openai: uses OPENAI_API_KEY
+                    llamacpp uses the llama.cpp server at "llamaServer" in settings.json;
+                    ollama uses the one at "ollamaServer" when settings.json has it. Each
+                    holds an "address" and may hold a "command": Tachikoma starts the server
+                    with it when nothing answers, and stops at the end what it started
+  --mode <mode>     when to ask before acting (default: ask):
+                    ask: before each write and shell command, and before anything outside the project
+                    project: before shell commands and anything outside the project
+                    auto: reads and edits in the project run, the judge model decides the rest,
+                          and dangerous commands ask you
+                    never: never ask; only with --sandbox copy, where you review changes at the end
+  --sandbox <how>   off | live | copy (default: off): commands run in Docker on this folder or a copy
+  --network <net>   off | on | sites (default: off): whether commands in the sandbox can reach the internet; sites allows only the settings' "allowedSites"
+  --judge <spec>    the model that judges in auto mode; the lead's model unless set
+  --effort <level>  Anthropic models only: low | medium | high | xhigh | max
+  --fallback <spec> retry a turn the lead refuses on this model, e.g. openai:<model> (off unless set)
+  --worker <spec>   the model subagents run on (or set TACHI_WORKER); the lead's model unless set
+  --workers <list>  Claude Code workers the lead may hand tasks to, comma-separated:
+                    claude-code[:<model>] uses your Claude plan, claude-code-api[:<model>]
+                    your ANTHROPIC_API_KEY (none unless set)
+  --max-tasks <n>   how many subagents run at once (default: 8)
+  --status <list>   status line parts, comma-separated: lead,context,tokens,cost,requests,mode,errors,memory,index,project,time,tasks,tools
+  --classic         use the terminal's own scrollback, not the full screen (or set TACHI_CLASSIC=1)
+  --scroll-speed <n>  lines a wheel notch scrolls in full screen, above 0 and up to 20
+                      (default: 3; or set TACHI_SCROLL_SPEED)
+  --no-memory       run this launch without long-term memory (to keep it off, set "memory": false)
+  --max-time <time>     stop the work after this long, such as 90s, 30m, 1h or 1h30m (no limit unless set)
+  --max-requests <n>    stop after this many model requests (no limit unless set)
+  --max-cost <dollars>  stop once this many US dollars are spent, such as 2 or 0.50 (no limit unless set);
+                        with a model that has no price it needs --max-time or --max-requests too
+  --time-counts <kind>  working | wall (default: working): whether --max-time counts only the time Tachikoma
+                        is working, or all the time since launch (to keep it, set "timeLimitCounts")
+  -p, --print <prompt>  run without the interface
+  --json            with -p, print every event as one JSON line
+  --raw             with -p, print the answer exactly as written, control codes and all
+  -c, --continue    reopen the newest session saved in this folder (with -p, the newest -p run)
+  -r, --resume [<id or name>]  reopen a saved session by its id or name, or pick one from a list
+  -n, --name <name>  name this session, to reopen it with --resume <name>
+  --fork-session    with -c or -r, open a copy of the session and leave the saved one as it was
+  -h, --help        show this help
+  Options --lead to --scroll-speed can also be set in ~/.tachikoma/settings.json; a flag or variable wins.
+
+In a session: /lead <provider:model> switches the lead model, /lead or /model picks from a list,
+/login chatgpt and /logout chatgpt sign in and out, /clear starts a new session in this window,
+/resume switches the window to a saved one, /branch [name] carries on in a copy of this session,
+/rename <name> names it, /export [file] writes the conversation to a file as text, or alone copies
+it, /compact [words] shortens it into a summary now, /autocompact <tokens> shortens it once it
+passes that many tokens (/autocompact off: only when a request would not fit), /rewind goes back
+to an earlier prompt in the conversation, the files or both (Esc Esc does too), /tasks lists
+subagents and background commands (/tasks t1 shows one, /tasks stop stops them), /budget shows
+the limits and what is used (/budget time 45m, /budget requests 100 and /budget cost 3 set one;
+/budget cost off removes it), /hooks lists
+the hooks in force, /mcp lists the MCP servers, /memory shows long-term memory's state
+(/memory setup sets it up), /lesson <text> records a lesson, /errors summarises the error log,
+/index builds or refreshes this project's index for search by meaning and offers to remove the
+indexes of project folders that no longer exist,
+/screen switches between full screen and classic, /settings opens the settings file in your
+editor, /keybindings opens the keys file in your editor, /vim switches vim mode in this
+window, /exit quits.
+Esc or Ctrl-C stops the current turn. When idle, Ctrl-C clears the prompt, and twice on an empty
+prompt quits. Ctrl+T hides or shows the to-do list. Esc and Ctrl+T can be moved in the keys file;
+Ctrl-C and Ctrl-D cannot. ? on an empty prompt lists every key.
 ```
 
-(The block leaves out the help's first line, its "Usage:" and "Options:" headings, its closing
-"In a session:" paragraph, and its indent; on Windows the settings line reads
-`~\.tachikoma\settings.json`.)
+(On Windows the settings line reads `~\.tachikoma\settings.json`.)
 
 In a session, `/lead <provider:model>` switches the lead model, `/lead` or `/model` alone lists the
 models to pick from, `/login chatgpt` and `/logout chatgpt` sign in and out, `/clear`, `/resume`,
@@ -907,6 +949,188 @@ its backup: `A merge of t2's changes into <folder> was cut short and could not b
 put back: <path> (its backup: <backup's path>).` Each file a merge replaces or deletes is copied
 first to the backup paths the message names. To put a file back, copy its backup over it; a file
 the merge added has no backup and can be deleted.
+
+## Claude Code as a worker
+
+The lead can hand a task to the real Claude Code program, `claude`, in place of a subagent, once you
+allow it. Nothing is handed to Claude Code unless you list the workers the lead may use, with
+`--workers` or `"workers"` in the [settings file](#settings):
+
+```bash
+tachi --lead anthropic:claude-opus-5-5 --workers claude-code,claude-code:opus
+```
+
+- **Two forms, each with a model after the colon or Claude Code's own default:** `claude-code` runs
+  on your Claude plan, and `claude-code-api` on your Anthropic key, `ANTHROPIC_API_KEY`, spending
+  from it. Any other entry stops the launch: `--workers: "codex" is not a Claude Code worker; use
+  claude-code, claude-code:<model>, claude-code-api or claude-code-api:<model>`. A worker's name
+  cannot be the lead, `--worker`, `--fallback` or `--judge`, which need a model Tachikoma calls
+  itself: `--lead claude-code is a Claude Code worker, which only the lead can hand tasks to; list
+  it in --workers (or "workers" in settings.json)`.
+- **You allow, the lead picks.** With a list, the lead's `delegate` tool gets a `worker` choice
+  limited to it; without `worker`, the task goes to a subagent, as before. Only the lead can hand a
+  task to Claude Code; a writing subagent's own subagents stay Tachikoma's. The list is read at
+  launch; an edit of `"workers"` while Tachikoma runs says `"workers" changes in settings.json take
+  effect at the next launch`.
+- **Reading or writing:** without `write`, Claude Code only reads the project. With `write: true` it
+  works in its own copy, taken and merged back exactly as a [writing
+  subagent's](#subagents-that-write) is: the same conflict check, one merge at a time, the merge
+  question in `ask`, and in copy mode your review at the end.
+- **Its tools are fixed, and it gets nothing else:** a reader gets Read, Glob and Grep; a writer on
+  your machine also Write and Edit; a writer in the sandbox also Bash. It never gets a shell on your
+  machine, where nothing would keep a command inside its copy. Each run leaves out your own Claude
+  Code settings files (`--restricted`) and every MCP server, and refuses anything that would ask
+  (`--permission-prompts none`). When it starts, Claude Code reports its tools, and Tachikoma stops
+  it at once if they are not exactly the ones given: `Claude Code started with tools it was not
+  given (<names>), so it was stopped`, or `Claude Code started with MCP servers or tools (<names>),
+  so it was stopped`.
+- **Its sign-in is checked before every hand-off,** with `claude auth status`, run where the task
+  will run (in its container, when it has one) with the task's own environment. That environment
+  never holds `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`,
+  `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or
+  `CLAUDE_CODE_USE_FOUNDRY`, any of which would sign Claude Code in some other way without a word;
+  `claude-code-api` then gets your key back as `ANTHROPIC_API_KEY`. `claude-code` needs a Claude
+  plan login and `claude-code-api` the key. Anything else stops the task before it runs, as in `t1
+  was not started: Claude Code is not logged in.` or `t1 was not started: Claude Code would sign in
+  with <what it found>, not the Claude plan.`
+- **Running and stopping:** each task takes a `--max-tasks` place, in the foreground or the
+  background as the lead asks (with `-p`, in the foreground), and shows in the panel and `/tasks` as
+  `Claude Code (haiku)`; `/tasks t1` shows its steps as they come. Esc or Ctrl-C (for a task the
+  turn waits for), `/tasks stop`, the time or the money running out, and the session's end kill its
+  whole process tree, or its container. A stopped writer's copy is kept for `tachi review`, and
+  nothing merges.
+- **What the lead gets back:** Claude Code's final answer, then a line with its name, its time and
+  its cost (below). A failure comes back as an error with Claude Code's own message, as in `Claude
+  Code reported an error: <message>`, and the lead decides what to do.
+
+### Asking
+
+A hand-off counts as a command. In `ask` and `project` you are asked once before it starts, as in
+`Allow hand a task to Claude Code (haiku): read notes.txt? [y/n]`, with a line each for the task,
+the folder (`Folder: your project, read-only`, or `Folder: its own copy of your project`), what it
+may do (`It may: read files; it runs no commands`, `It may: read and write files in its copy; it
+runs no commands`, or in a container `It may: read and write files and run commands in its copy`)
+and where it runs (`Runs: on this computer, outside any sandbox` or `Runs: in a container of its
+own`). In a container, a last line says `In its container it can read your Claude login file,
+.credentials.json.`, or for the key form `Your Anthropic API key goes into its container.` In `auto`
+the judge decides on the same lines. `never` does not ask (it already needs `--sandbox copy`). With
+`-p` in `ask` or `project` nobody can say yes, so the hand-off is refused: `Not allowed in -p mode,
+where nobody can approve it`.
+
+**Hooks cannot approve a hand-off.** Your hooks see the `delegate` call as Claude Code's `Agent`
+tool, with a `worker` field naming the worker ([Tools under Claude Code's
+names](#tools-under-claude-codes-names)), so a hook can tell a hand-off apart. A PreToolUse or
+PermissionRequest hook's "allow" counts for nothing here: the question, the judge and the refusal
+under `-p` still come. Every hook refusal still works. A PreToolUse hook's "ask" puts no question of
+its own: the hand-off's question goes to you in its place, with the hook's reason as its grey note,
+in `auto` too, where you are asked in place of the judge; in `never` and under `-p`, where nobody is
+asked, the hook's refusal is used. A hook's rewrite may change the task's words, but one that
+changes, adds or removes `worker` is refused. No hook runs for what Claude Code does itself.
+
+### What is refused
+
+The lead is told why in one line, and nothing starts: `Not handed to Claude Code (haiku): <reason>.`
+The reasons:
+
+- the worker is not on your list: `claude-code:opus is not on the user's list of workers
+  (claude-code:haiku)`;
+- `the claude program was not found on PATH`, or, for `claude-code-api`, `ANTHROPIC_API_KEY is not
+  set`;
+- a limit is set but no time limit: `a limit is set but no time limit, and time is the only limit
+  Tachikoma can enforce on Claude Code; the user can set one with --max-time or /budget time`;
+- in the sandbox: the network is off, the allowed sites leave out `api.anthropic.com`, the Claude
+  Code image is not built, the Claude login file is missing, or the project builds the sandbox from
+  its own Dockerfile (below);
+- for a task on the key, nothing is left of the dollar limit to give it (below).
+
+The sign-in check comes after these, once the task has its place, so its refusals read `t1 was not
+started: <why>.` (above).
+
+### In the sandbox
+
+With `--sandbox live` or `copy`, every Claude Code task runs in a container of its own, from a
+second image built on top of the sandbox's:
+
+- **The image** holds Claude Code 2.1.345, fixed in this release, its packages checked against their
+  recorded hashes as it is built. It is built only when you ask, with `tachi sandbox build
+  claude-code`: `Claude Code tasks in the sandbox need an image of their own, built here once on top
+  of the sandbox's image. It downloads Claude Code 2.1.345 from npm. Build it now? [y/n]`; once
+  built, the command says `The Claude Code image is up to date (tachikoma-claude-code:<tag>).`
+  Until then a hand-off in the sandbox is refused: `the image its container needs is not built; the
+  user can run tachi sandbox build claude-code`. If you never hand a task to Claude Code in the
+  sandbox, it is never downloaded.
+- **A project's own image is refused.** When the project builds the sandbox from its own
+  `.tachikoma/sandbox.Dockerfile`, a hand-off in the sandbox is refused, and so is the build, since
+  that file would decide what else is in the container your login or key goes into: `this project
+  builds the sandbox from its own .tachikoma/sandbox.Dockerfile, and Claude Code's container is
+  built only on Tachikoma's own sandbox image`.
+- **A reader's container** sees the folder the lead works in, read-only, with the places hidden from
+  the box (such as `.tachikoma`) read-only and empty, and has no command tool. **A writer's
+  container** sees only its own copy, as a writing subagent's does, and can run commands there.
+- **Your login:** for `claude-code`, your Claude login file, `.credentials.json` in your home
+  folder's `.claude`, is mounted read-only; without it, the hand-off is refused: `the Claude login
+  file, .credentials.json, was not found on this computer, so its container cannot be given it`.
+  For `claude-code-api`, your key is passed to that one container's runs by name, never into its
+  stored settings.
+- **The network:** Claude Code must reach Anthropic. With the network off the hand-off is refused,
+  `the sandbox's network is off, and Claude Code must reach Anthropic`; with the allowed sites, the
+  list must hold `api.anthropic.com` (on its usual port, 443): `the sandbox's allowed sites do not
+  include api.anthropic.com, which Claude Code must reach`. Tachikoma never opens the network to
+  make a hand-off work.
+- **A writer's container holds your login file or your key, can run commands, and with the network
+  on could send either out.** The design accepts this, and the question says it before you answer.
+
+### Claude Code and the spending limits
+
+The figures in these lines are made up to show the form.
+
+- **On your plan (`claude-code`),** the cost Claude Code reports is a list price you do not pay, so
+  it is shown and never counted against a dollar limit. The task's row shows `plan`, then `plan ·
+  list $0.42` once Claude Code reports a figure, and the answer's last line reads `[Claude Code
+  (haiku) · 7s · on the Claude plan; list price $0.42, not a charge]`. While it runs and has
+  reported the plan's allowance, the status line's tasks part reads `1 running · plan 5h 12% · 7d
+  3%`.
+- **On your key (`claude-code-api`),** its cost counts. Under a dollar limit it is given all that is
+  left, through Claude Code's own cap, `--max-budget-usd`, and that sum is set aside while it runs:
+  the status line's cost part reads `$0.10 + $0.40 set aside of $0.50`. Meanwhile Tachikoma's own
+  requests and new subagents are refused, with `The rest of the cost limit is set aside for t1
+  until it ends: $0.10 spent and $0.40 set aside, of $0.50. Stop it with /tasks stop, or raise the
+  limit with /budget, to go on.`, though nothing already running is stopped, and tool calls,
+  commands and hooks still start. A second task on the key is refused then: `nothing is left of the
+  cost limit to give it: $0.10 is spent and $0.40 is set aside for t1`. When the task ends, its
+  reported cost is counted and the rest goes back: `[Claude Code on the API key (haiku) · 12s · cost
+  $0.03]`. If its cost never arrives (it was stopped, crashed, or its output was lost), the whole
+  sum set aside counts as spent: `cost not reported; the $0.40 set aside for it counts as spent`.
+  With no dollar limit, nothing caps its money, and a cost that never arrives counts as a charge
+  that was not reported (`cost not reported`).
+- **Any limit needs a time limit,** as time is the only limit Tachikoma can enforce on Claude Code's
+  own work (see [What is refused](#what-is-refused)).
+- **Claude Code's own turns are not model requests of Tachikoma's,** so a request limit does not
+  count them. While a Claude Code task runs, the requests part says so: `12 of 50 requests
+  (Tachikoma's own)`.
+- **`/budget` while a task on the key runs** refuses a change that would break its rules, in red,
+  naming the task; you can stop the task and make the change then:
+  - a dollar limit below what is spent plus every sum set aside: with $4.00 spent and $6.00 set
+    aside, `/budget cost 7` reads `The cost limit was not changed: t1 (Claude Code on the API key
+    (haiku)) is running with $6.00 set aside, so the limit must be at least $10.00 ($4.00 spent plus
+    $6.00 set aside). Stop it with /tasks stop t1 to go lower.`;
+  - a dollar limit added while a task started with no cap runs: `The cost limit was not set: t1
+    (Claude Code on the API key (haiku)) was started with no cost cap and is still running. Stop it
+    with /tasks stop t1 first.`;
+  - removing the time limit while another limit stays: `The time limit was not removed: t1 (Claude
+    Code on the API key (haiku)) is running, and with another limit set, time is the only limit
+    Tachikoma can enforce on it. Stop it with /tasks stop t1 first.` A task on your plan does not
+    block this one;
+  - a request limit added while a task with no time limit runs: `The request limit was not set: t1
+    (Claude Code on the API key (haiku)) is running with no time limit, and time is the only limit
+    Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks
+    stop t1.`;
+  - a dollar limit set again while a task with no time limit runs: `The cost limit was not set: t1
+    (Claude Code on the API key (haiku)) is running with no time limit, and time is the only limit
+    Tachikoma can enforce on it. Set a time limit with /budget time first, or stop it with /tasks
+    stop t1.`
+
+The rarer cases are under [Claude Code workers' limits](#claude-code-workers-limits).
 
 ## Saved sessions
 
@@ -1892,6 +2116,7 @@ Every entry is optional; one left out keeps its default.
 | `effort` | as `--effort` | the model's own | from the next request, the fallback's and the subagents' too |
 | `fallback` | as `--fallback` | off | from the next refusal; a rescue under way finishes on the old one |
 | `worker` | as `--worker` | the lead's model | for subagents started after it; running ones keep theirs |
+| `workers` | the Claude Code workers the lead may hand tasks to, as `--workers`, as a list: `["claude-code", "claude-code:opus"]`; see [Claude Code as a worker](#claude-code-as-a-worker) | none | at the next launch only, with `"workers" changes in settings.json take effect at the next launch` |
 | `maxTasks` | as `--max-tasks`, a number | 8 | for subagents started after it; lowering it stops none |
 | `timeLimitCounts` | `"working"` or `"wall"`: how `--max-time` counts | `working` | at the next launch |
 | `status` | the status line's parts, as `--status`, as a list: `["lead", "context"]` | all of them | at once |
@@ -1909,6 +2134,8 @@ Every entry is optional; one left out keeps its default.
 | `mcpServers` | your MCP servers: see [MCP servers](#mcp-servers) | none | at once, only the servers whose entries changed restarting, with `MCP servers changed: <name> restarted.` |
 | `memory` | long-term memory: `false` turns it off; `{"use": "<full path to mempalace-mcp>"}` uses your own MemPalace: see [Long-term memory](#long-term-memory) | on, with Tachikoma's own palace | at the next launch only, with the same kind of line as `"mode"` (below) |
 | `superpowers` | `false` stops giving the model superpowers' `using-superpowers` skill at session start; the skills stay listed: see [Built-in skills](#built-in-skills) | `true` | at the next launch only, with `"superpowers" changes in settings.json take effect at the next launch` |
+| `llamaServer` | the llama.cpp server `llamacpp` uses: `{"address": "http://127.0.0.1:<port>", "command": "<your llama-server start command>"}`, the command optional; see [Local model servers](#local-model-servers) | none | at the next launch only, with `"llamaServer" changes in settings.json take effect at the next launch` |
+| `ollamaServer` | the Ollama server `ollama:` uses, in the same form, both parts optional | `http://localhost:11434`, never started | at the next launch only, with `"ollamaServer" changes in settings.json take effect at the next launch` |
 
 - **Which wins:** a flag, then its variable where it has one (`TACHI_LEAD`, `TACHI_WORKER`,
   `TACHI_CLASSIC`, `TACHI_SCROLL_SPEED`; an empty one counts as unset), then the file, then the
@@ -1916,7 +2143,11 @@ Every entry is optional; one left out keeps its default.
   file.
 - **Mistakes:** a value its flag would refuse stops Tachikoma at launch, in the flag's words, naming
   the entry: `settings.json: "mode" must be one of: ask, project, auto, never (got "x")`. An entry
-  Tachikoma does not know gets a grey line, and the rest applies.
+  Tachikoma does not know gets a grey line, and the rest applies. A list or an object is named only
+  by its kind, `(got a list)` or `(got an object)`, the user name and password of an address in a
+  value shown are replaced by `…@`, and a mistake inside `"llamaServer"` or `"ollamaServer"` shows
+  no value at all. A file that is not valid JSON is named with the place of the mistake, as in
+  `settings.json is not valid JSON: line 3, column 7`, never with its text.
 - **Nothing is saved to the file.** `/lead`, a `/model` pick, `/screen`, `/vim`, `/autocompact` and
   Shift+Tab change only the window you use them in, since every open window follows the file. To
   make a change last, edit the file.
@@ -2100,7 +2331,7 @@ every line still names the tool as Tachikoma does (`shell`, not `Bash`).
 | `edit_file` | `Edit` | `file_path`, `old_string`, `new_string` | the text the model reads |
 | `find_files` | `Glob` | `pattern` | the text the model reads |
 | `search_files` | `Grep` | `pattern`, `path`, `glob` | the text the model reads |
-| `delegate` | `Agent` | `description`, `prompt`, `run_in_background`, and `subagent_type`, `"Explore"` or, with `write: true`, `"general-purpose"`; a hook that rewrites it sets `write` to match | `{status: "completed", agentId, content: [{type: "text", text}]}`; for one started in the background, the text the model reads |
+| `delegate` | `Agent` | `description`, `prompt`, `run_in_background`, and `subagent_type`, `"Explore"` or, with `write: true`, `"general-purpose"`; a hook that rewrites it sets `write` to match; and `worker` when the call hands the task to [Claude Code](#claude-code-as-a-worker), which a rewrite may not change, add or remove | `{status: "completed", agentId, content: [{type: "text", text}]}`; for one started in the background, the text the model reads |
 | `todo` | `TodoWrite` | `todos: [{content, status}]`, `done` sent as `completed` | the text the model reads |
 | `tool_search` | `ToolSearch` | `query`, `max_results` | the text the model reads |
 | `skill` | `Skill` | `skill`, `args` | the text the model reads |
@@ -3274,15 +3505,15 @@ runs out the work stops: the window stays open, and a `-p` run ends with exit co
   counting tokens are not model requests.
 - **Dollars count only charges that were reported:** the tokens a reply reports, priced from
   Tachikoma's price list (Anthropic's Fable 5.1, Fable 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5), or
-  the cost OpenRouter reports with each reply. Ollama counts as $0, as it runs locally. A ChatGPT
-  plan, OpenAI, Kimi and any Anthropic model not in the list have no price. A request whose charge
-  was not reported is never guessed: one cancelled or cut off part way, a dropped connection, an
-  error from the provider, a fallback attempt Anthropic leaves unpriced, or an OpenRouter reply that
-  carries no cost. In a run whose only limit is dollars, such a request puts the run on hold: what
-  is running finishes, nothing new starts, and the window says `A request's charge was not reported,
-  so the cost limit cannot be counted on alone: $0.42 of $2.00 confirmed, 1 request unknown. Add a
-  time or request limit with /budget to go on.` A run with a time or request limit as well goes on,
-  its dollar figure counting the reported charges only.
+  the cost OpenRouter reports with each reply. Ollama and llama.cpp count as $0, as they run
+  locally. A ChatGPT plan, OpenAI, Kimi and any Anthropic model not in the list have no price. A
+  request whose charge was not reported is never guessed: one cancelled or cut off part way, a
+  dropped connection, an error from the provider, a fallback attempt Anthropic leaves unpriced, or
+  an OpenRouter reply that carries no cost. In a run whose only limit is dollars, such a request
+  puts the run on hold: what is running finishes, nothing new starts, and the window says `A
+  request's charge was not reported, so the cost limit cannot be counted on alone: $0.42 of $2.00
+  confirmed, 1 request unknown. Add a time or request limit with /budget to go on.` A run with a
+  time or request limit as well goes on, its dollar figure counting the reported charges only.
 - **A dollar limit needs every model taking part to have a price:** the lead, `--worker`,
   `--fallback` and `--judge`, and the model of every subagent still running or waiting. If one has
   none, a dollar limit needs a time or request limit as well, or the launch is refused: `--max-cost
@@ -3432,11 +3663,12 @@ subagent still runs in the foreground; after the answer, `-p` waits only for bac
 | OpenAI | `openai:` | `OPENAI_API_KEY` |
 | OpenRouter | `openrouter:` | `OPENROUTER_API_KEY` |
 | Kimi (Moonshot) | `kimi:` | `MOONSHOT_API_KEY` |
-| Ollama | `ollama:` | none; it talks to `http://localhost:11434` |
+| Ollama | `ollama:` | none; it talks to `http://localhost:11434`, or to `"ollamaServer"`'s address |
+| llama.cpp | `llamacpp`, or `llamacpp:` | none; it talks to `"llamaServer"`'s address ([below](#local-model-servers)) |
 
 Costs are shown only for models with a known price. A `+` after the cost means some calls had no
-known price, so the real cost is higher (`$0.00+` when no call had one); Ollama counts as free,
-and a ChatGPT plan shows as "ChatGPT plan".
+known price, so the real cost is higher (`$0.00+` when no call had one); Ollama and llama.cpp count
+as free, and a ChatGPT plan shows as "ChatGPT plan".
 
 For `openai:` leads at OpenAI's own address (no `OPENAI_BASE_URL`, or `https://api.openai.com/v1`),
 the status line shows how much of the context window is left from a table of OpenAI's model pages
@@ -3449,6 +3681,54 @@ that needs one of them does not get it either.
 The Anthropic SDK still adds any headers you set in `ANTHROPIC_CUSTOM_HEADERS`, so do not put an
 `Authorization` header there.
 
+### Local model servers
+
+`llamacpp` leads on a llama.cpp server, and `ollama:` on an Ollama server, both through the same
+OpenAI-format connection. `llamacpp` alone uses the first model the server lists, and
+`llamacpp:<model>` sends that name; the model's window comes from the server's own model list, and
+`/model` lists a running server's models. Each server is set in the [settings file](#settings):
+
+```json
+{
+  "llamaServer": {
+    "address": "http://127.0.0.1:<port>",
+    "command": "<your llama-server start command>"
+  }
+}
+```
+
+- **`llamaServer` is needed for `llamacpp`,** as builds of llama.cpp listen on different ports.
+  Without it: `llamacpp: needs "llamaServer" in ~/.tachikoma/settings.json, such as {"llamaServer":
+  {"address": "http://127.0.0.1:<port>", "command": "<your llama-server start command>"}}`.
+- **`ollamaServer` is optional.** Without it, `ollama:` works as before, at
+  `http://localhost:11434`, and nothing is started. With it, its address (that one, if it gives
+  none) is checked and started as llama.cpp's is.
+- **The address** is the server's own, `http://` or `https://`, with nothing after the port and no
+  user name or password; Tachikoma adds `/v1` itself. The two servers need different addresses.
+- **Starting needs the setting's `"command"`.** When a request finds nothing answering at an address
+  on this PC (`localhost`, `127.0.0.1` or `[::1]`), Tachikoma runs the command unchanged, in the
+  project folder, through the shell your commands run in, and says `Starting the llama.cpp server at
+  http://127.0.0.1:<port>...`. There is no fixed wait: it waits while the program it started runs,
+  "nothing answers yet" and llama.cpp's "Loading model" both counting as still starting, until `The
+  llama.cpp server is ready.` Requests that find the same server down share one start. Esc stops
+  only that request's wait, `Stopped waiting for the llama.cpp server; it is still starting.`, and
+  the server goes on starting. If the command ends first, its last output follows `The llama.cpp
+  server's start command ended before the server was ready (exit code <n>). Its last lines:`.
+  Without a command: `Nothing answers at <address>, and "llamaServer" in ~/.tachikoma/settings.json
+  has no "command" to start a server with. Start it yourself, or add "command".` A server at an
+  address not on this PC is used but never started.
+- **A running server is used, never restarted,** once it answers as the expected server (llama.cpp's
+  replies carry the header `server: llama.cpp`); anything else is refused: `<address> answers, but
+  not as a llama.cpp server, so it is not used. Check "llamaServer" in ~/.tachikoma/settings.json.`
+- **Stopping:** at the session's end, `-p` runs too, Tachikoma stops only a server it started, by
+  its whole process tree: `Stopped the llama.cpp server Tachikoma started.` A server you started is
+  never touched.
+- **Opening the window and `/model` never start a server.** A request starts it first, and then
+  checks the conversation against the model's window.
+
+The rarer cases, and what was not checked on a real server, are under [Local model servers'
+limits](#local-model-servers-limits).
+
 ## Known limits
 
 Each is fixed in a later release, unless it says otherwise.
@@ -3460,7 +3740,8 @@ Each is fixed in a later release, unless it says otherwise.
 - **On a ChatGPT plan, `--effort` does nothing yet.** Whether the plan accepts a reasoning setting is
   still to be measured, and no release is set for it yet.
 - **The context left is shown only for models whose window is known:** Anthropic models,
-  ChatGPT-plan models (from the account's model list, once the first reply arrives), and the OpenAI
+  ChatGPT-plan models (from the account's model list, once the first reply arrives), llama.cpp
+  models (from the server's model list, while it runs), and the OpenAI
   API models in a table as of 2026-10-28 (see [Providers](#providers)). Other models show the
   tokens in use; no release is set for them yet.
 - **If a Tachikoma is killed while changing the login,** a renewal it had already sent can be lost,
@@ -3480,9 +3761,9 @@ Each is fixed in a later release, unless it says otherwise.
   against the window ahead of time only where the window is known (above); an `/autocompact` size
   is checked on any model once it has answered once (on Anthropic, from the first request). A "too
   long" answer is read from Anthropic, OpenRouter and the ChatGPT plan only, and from OpenRouter
-  only in its own words, not in those of the model's provider passed on. From the OpenAI API, Kimi
-  and Ollama it ends the turn with their own error, unless the check ahead shortened first.
-  OpenRouter's window is not known, so a request still too long after shortening ends with
+  only in its own words, not in those of the model's provider passed on. From the OpenAI API, Kimi,
+  Ollama and llama.cpp it ends the turn with their own error, unless the check ahead shortened
+  first. OpenRouter's window is not known, so a request still too long after shortening ends with
   OpenRouter's own error, not the `too long for <model>` line (no release is set).
 - **The file tools check a path, then use it.** Another program that swaps a folder for a link in
   between could redirect a write, and a hard link inside the project to a file outside it looks like
@@ -3840,6 +4121,8 @@ it says so.
 
 - **Docker unreachable reads as no box** (Docker paused, or another `DOCKER_HOST` or Docker context
   in the other terminal), so a running session's copy could be opened or discarded.
+- If Docker fails to answer when `tachi review` first looks for a session's box, the copy is opened
+  as if Docker were not running, even if that box is still running.
 - **A data folder shared across systems** (WSL beside Windows, a home folder on a network) can read
   a running session as gone, as there is no check of which machine a session runs on.
 - **A crashed session's box still running, whose process number another program now has,** refuses
@@ -4695,6 +4978,106 @@ sessions](#saved-sessions)), leaves these open:
   refusals that come before any output, but the reply still reports its tokens, and Tachikoma
   prices them. A dollar limit can then run out sooner than your bill says; it never lets more be
   spent.
+- **Several of Tachikoma's own requests at once can together pass a dollar limit.** Each is checked
+  against what is left as it starts, and its cost is added when its reply arrives, so requests
+  running side by side can each pass the check and together spend past the limit (since 12a,
+  unchanged). Only money set aside for a [Claude Code task on your
+  key](#claude-code-and-the-spending-limits) is taken out of what is left before it starts.
+
+### Claude Code workers' limits
+
+- **Not checked on the real programs.** The real Claude Code ran on this release's build: a reader
+  and a writer on the PC it was built on, one hand-off through the whole program, a reader and a
+  writer in containers in copy mode on its fixed version, and its answers when signed out, at a tiny
+  money cap and with an MCP server. Not run:
+  - `tachi sandbox build claude-code` itself, its question and its up-to-date line: the image was
+    built with the same Docker call the command makes, as the command needs a terminal;
+  - a real model choosing to hand off: the hand-off was run with a scripted lead;
+  - a reader in live link, which is refused on ordinary Windows folders: it waits for a test on
+    Linux, or on a folder that minds letter case;
+  - the hiding of `.tachikoma` in a reader's container as Tachikoma sets it up: the hiding itself
+    was tried only with Docker by hand;
+  - `--network sites`: whether Claude Code gets through the allowed sites' proxy with
+    `api.anthropic.com` allowed;
+  - `claude-code-api` in a container, which would spend on the key: how the key reaches the
+    container was checked only with the tests' stand-in;
+  - a sign-in renewal falling due inside a container.
+- **A Claude Code in a container cannot save a renewed login,** as its login file is mounted
+  read-only. If a task in the sandbox is refused for its sign-in, run `claude` once on your machine,
+  which renews the login there, then hand the task off again.
+- **Claude Code never gets a shell on your machine.** A writer there has Read, Glob, Grep, Write and
+  Edit only; commands need the sandbox.
+- **On your machine, a hand-off is not limited by `--network`.** That flag acts only with the
+  sandbox on, and with the sandbox on Claude Code always runs in a container.
+- **Claude Code's own turns are not counted against a request limit;** only Tachikoma's own requests
+  are.
+- **A project that builds the sandbox from its own `.tachikoma/sandbox.Dockerfile` cannot hand a
+  task to Claude Code in the sandbox,** until Tachikoma supports building the Claude Code image on a
+  project's own image.
+- **A task on your plan in the sandbox needs the login file,** `.credentials.json` in your home
+  folder's `.claude`; where Claude Code keeps its login some other way, the hand-off is refused.
+- **A task on your key can go over its money cap by up to one turn,** as Claude Code checks its cap
+  between turns: in a check, a run on the plan given the same flag, `--max-budget-usd`, with a cap
+  of $0.000000001 still finished its first turn.
+- **The container's Claude Code is version 2.1.345,** fixed in this release, which may differ from
+  the one on your machine.
+- **On Windows only `claude.exe` is found on PATH;** an install that is only a `.cmd` file counts as
+  not found.
+- **A task the system refuses to start,** such as one too long for the system's command line, fails
+  with `Claude Code could not be started (<error>)`; nothing is cut short to fit, and no money is
+  counted for it.
+- **A task whose start shows any MCP server or MCP tool is stopped,** rather than kept from loading
+  it. Claude.ai connectors that come with a login appeared once in 25 runs in the design's checks,
+  and an MCP server that reaches a run anyway adds its tools to the list Claude Code reports.
+- **A task's row shows 0 output tokens** for a run that hit its money cap or failed.
+- **A hand-off under `-p` needs `--mode auto` or `never`:** in `ask` and `project` nobody can say
+  yes, so it is refused, and `never` needs `--sandbox copy`.
+- **Under `-p`, an MCP server that needs sign-in is left out,** with a note saying to sign in from
+  `/mcp` in the window. Sign in once from an ordinary window session; later `-p` runs then use it.
+- **In copy mode, a Claude Code writer's changes merge into the session's copy,** not your folder,
+  as a writing subagent's do; you see them in the review at the end.
+- **A reader's container whose removal Docker cannot confirm** keeps its room counted for the rest
+  of the session, as a writer's does. While it may still be there, `tachi review` and a launch's
+  recovery of a cut-off merge count it as a box over that folder, and wait, as for a box left by a
+  crash.
+- **`--workers ""` is refused,** so one launch cannot switch off a `"workers"` list in the settings
+  file.
+- **In a running Claude Code task's view, the `/` search** can move to an identical line added above
+  its match, and a match in the task's heading, which changes when the task ends, falls back to a
+  nearby match.
+
+### Local model servers' limits
+
+- **The real llama.cpp start has not been checked through Tachikoma.** Its start, wait and stop were
+  tested against a stand-in server. In the one real run, the server stayed at "Loading model" for
+  over 7 minutes, and the run was stopped before any answer. The same command had been ready in
+  about 8 to 20 seconds in the design's checks, started from a script. Tachikoma's start was
+  compared with that script by hand: the script removed the `LLAMA_*` environment variables and
+  Tachikoma does not, and that difference is not ruled out as the cause.
+- **Ollama's start is unchecked on a real install,** as Ollama was not installed on the PC Tachikoma
+  was built on. It follows Ollama's documentation: `Ollama is running` from the server's address
+  means it is ready.
+- **A loading server is waited for with no time limit;** Esc or Ctrl-C ends the wait. Each check of
+  whether it is ready has no time limit of its own either, so a program that takes the connection
+  and never answers holds the wait until then. A later release may add one, from a measured figure.
+- **A start command that starts the server in the background and ends,** such as a launcher script,
+  leaves a server Tachikoma does not stop at the session's end, as the program it started has
+  already ended.
+- **A server you started that stops answering while it loads** ends the request's wait with the
+  usual connection error; nothing is started in its place during that wait. The next request starts
+  the command, if there is one.
+- **llama.cpp's "too long" answer is not recognised,** so a request too long for the server's window
+  ends the turn with the server's own error, and nothing is shortened on its own.
+- **Before a session's first reply, the size check cannot tell whether a request fits.** Tachikoma
+  learns how many tokens the model makes of its text only from a reply, and Tachikoma cannot count
+  them ahead for llama.cpp, so the first request of a new session, and the first after `/resume`,
+  `/clear` or `/branch`, is sent without knowing. If it is too long for the server's window, it ends
+  with the server's own error, and nothing is shortened.
+- **The window shows the context left only while the server runs,** as opening the window never
+  starts it.
+- **A settings mistake's echo hides an address's login only up to a space,** so a password holding
+  a space still shows. It can also hide more than the login: `command:http://bob@host` shows as
+  `…@host`, and a model name with an `@`, such as `ollama:qwen3@latest`, as `…@latest`.
 
 ## What comes next
 
@@ -4739,8 +5122,17 @@ sessions](#saved-sessions)), leaves these open:
       `/budget` (see [Spending limits](#spending-limits)) (done);
     - 12b: subagents that write, each in its own copy of the project merged back, with fork skills
       that write and each worker's own MCP servers (see [Subagents that
-      write](#subagents-that-write)) (this release);
-    - 12c: handing work to the `claude`, `codex` and `kimi` command-line tools.
+      write](#subagents-that-write)) (done);
+    - 12c: Claude Code as a worker, on your Claude plan or your Anthropic key, and local llama.cpp
+      and Ollama servers that Tachikoma starts when needed (see
+      [Claude Code as a worker](#claude-code-as-a-worker) and
+      [Local model servers](#local-model-servers)) (done). Codex as a worker was dropped:
+      Tachikoma already uses your ChatGPT plan itself (`chatgpt:`), and Codex's own sandbox did
+      not hold on Windows without four extra options and could not start inside a box.
+
+    Then a small release after 12: the box merge sending the files' contents in one stream, a note
+    here on which kept copies the lead reads after `/resume` and `/branch`, and Kimi Code as a
+    worker, which needs a paid login to check.
 13. Loops: on a timer, and until a task is done; then workflows, saved routes of steps joined by
     checks.
 14. `tachi setup` and `tachi doctor`, with a first-run import of settings, skills, MCP servers and

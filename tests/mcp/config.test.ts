@@ -97,6 +97,14 @@ describe("readServers", () => {
       [local({ alwaysLoad: "true" }), ': "alwaysLoad" must be true or false, without quotes (got "true"); it was left out'],
       [local({ trusted: true }), ': "trusted" must be "read-only" (got true); it was left out'],
       [local({ trustedTools: "quote_get" }), ': "trustedTools" must be a list of tool names in quotes (got "quote_get"); it was left out'],
+      // An object or a list by its kind only, as it may hold a key (answer 53; a made-up one here).
+      [local({ timeout: { key: "sk-made-up-token-123" } }), `: "timeout" must be ${TIMEOUT} (got an object); it was left out`],
+      [local({ alwaysLoad: ["sk-made-up-token-123"] }), ': "alwaysLoad" must be true or false, without quotes (got a list); it was left out'],
+      [local({ trustedTools: [1, "sk-made-up-token-123"] }), ': "trustedTools" must be a list of tool names in quotes (got a list); it was left out'],
+      [local({ trusted: { key: "sk-made-up-token-123" } }), ': "trusted" must be "read-only" (got an object); it was left out'],
+      // Text with an address's user name and password in it shows them as "…@" (answer 55; made-up ones here).
+      [local({ trusted: "https://bob:made-up-pw@mcp.example.test/x" }), ': "trusted" must be "read-only" (got "https://…@mcp.example.test/x"); it was left out'],
+      [local({ timeout: "http://bob@127.0.0.1:9" }), `: "timeout" must be ${TIMEOUT} (got "http://…@127.0.0.1:9"); it was left out`],
       [remote({ url: 3 }), ': "url" must be text in quotes (got a number); it was left out'],
       [
         remote({ url: "not an address" }),
@@ -505,14 +513,15 @@ describe("readProjectFile", () => {
   });
 
   it("says when .mcp.json cannot be read, and leaves its servers out", async () => {
-    let parser = "";
-    try {
-      JSON.parse("{");
-    } catch (err) {
-      parser = (err as Error).message;
-    }
     const line = (reason: string) => [`.mcp.json could not be read (${reason}); its servers were left out`];
-    expect(readIn(await project("{"))).toEqual({ kept: [], warnings: line(parser) });
+    // Where the parser stopped, never its words, which quote the file (answer 53).
+    expect(readIn(await project("{"))).toEqual({ kept: [], warnings: line("it is not valid JSON: line 1, column 2") });
+    const token = "sk-made-up-token-123";
+    const quoted = readIn(await project(`{"mcpServers": {"s": {"type": "http", "url": "https://x.test",\n  "headers": {"Authorization": 'Bearer ${token}'}}}}`));
+    expect(quoted).toEqual({ kept: [], warnings: line("it is not valid JSON: line 2, column 32") });
+    expect(JSON.stringify(quoted)).not.toContain(token);
+    // No place found: nested past what the scan can follow (answer 54).
+    expect(readIn(await project("[".repeat(1_000_000)))).toEqual({ kept: [], warnings: line("it is not valid JSON") });
     expect(readIn(await project('["sk-live-123"]')).warnings).toEqual(line('it must be one object, such as {"mcpServers": {}} (got a list)'));
     expect(readIn(await project('{"mcpServers": ["sk-live-123"]}')).warnings).toEqual(line('"mcpServers" must be an object of servers (got a list)'));
     expect(readIn(await project('"sk-live-123"')).warnings).toEqual(line('it must be one object, such as {"mcpServers": {}} (got text)'));
@@ -525,7 +534,7 @@ describe("readProjectFile", () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatch(/^\.mcp\.json could not be read \(.*\); its servers were left out$/);
     expect(warnings[0]).not.toMatch(/[\u001b\u0007]/);
-    expect(warnings[0]).toContain("\\u001b");
+    expect(warnings[0]).toBe(".mcp.json could not be read (it is not valid JSON: line 1, column 1); its servers were left out");
   });
 
   it("says when .mcp.json is a folder", async () => {

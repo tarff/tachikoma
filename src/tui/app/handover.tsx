@@ -1,17 +1,23 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { renderToString, Text } from "ink";
+import type { Task } from "../../core/tasks.js";
 import { settingsDir, shownFile } from "../../settings.js";
 import type { Fns } from "../App.js";
-import type { Line } from "../describe.js";
-import { type Detail, opened } from "../DetailView.js";
+import { type Line, screen as escaped } from "../describe.js";
+import { bring, type Detail, opened } from "../DetailView.js";
+import { type Found, find } from "../find.js";
 import { change } from "../editor.js";
 import { editFile, editorCommand, editText, NOT_FOUND } from "../external.js";
 import { readOut } from "../input.js";
 import { type Draft, spansIn } from "../pictures.js";
 import { PASTE_OFF, PASTE_ON } from "../terminal.js";
+import { first } from "../view.js";
 import { ERASE_LINE, FROM, type Printed, WAITING } from "./constants.js";
 import type { UI } from "./state.js";
+
+// Each open view of a running Claude Code task, and that task (refreshDetail).
+const live = new WeakMap<Detail, Task>();
 
 export const handover = (ui: UI, fns: Fns) => {
   // The detail view opens over the conversation, though not over a question, which closes it (bindAsk, App.tsx): what a
@@ -24,12 +30,54 @@ export const handover = (ui: UI, fns: Fns) => {
     ui.lastPress.current = null;
   };
   // `printed`: what `[` prints instead, where it differs (DetailView.tsx, Detail). The width is the view's as last
-  // drawn, for a turn started before a resize.
-  const openDetail = (lines: Line[], printed?: Line[]) => {
+  // drawn, for a turn started before a resize. `task`: the task whose record it is; a running Claude Code task's is
+  // built again as it changes (refreshDetail).
+  const openDetail = (lines: Line[], printed?: Line[], task?: Task) => {
     if (ui.questions.current.length) return fns.say(...lines);
     ui.detail.current = opened(lines, ui.frame.current.columns - 1, printed);
+    if (task?.kind === "subagent" && task.claude && (task.state === "running" || task.state === "waiting"))
+      live.set(ui.detail.current, task);
     fns.unselect();
     ui.rerender((n) => n + 1);
+  };
+  // An open view of a running Claude Code task, when that task changed (release 12c plan, step 19): its record built
+  // again from recordOf and put in the open view in place of the lines it held, the place it was scrolled to kept; once
+  // the task has ended, never again. A view of anything else holds the lines it was opened with.
+  const refreshDetail = () => {
+    const d = ui.detail.current;
+    const task = d && live.get(d);
+    if (!task) return;
+    // The match a search is on, by its line's text, its place in the line and how many such come before it, as the
+    // lines it is on may move (answers.md item 49).
+    const s = d.search;
+    const was = s?.found[s.at];
+    const text = was && d.rows.lines[was.line]!.text;
+    const like = (m: Found) => d.rows.lines[m.line]!.text === text && m.start === was!.start;
+    const nth = was ? s!.found.slice(0, s!.at).filter(like).length : 0;
+    // Whether a match's row is on screen in the view as it stands; for the one it was on, before the rebuild
+    // (answers.md item 50).
+    const height = ui.late.viewHeight;
+    const onScreen = (m: Found) => {
+      const row = d.rows.rowOf({ line: m.line, offset: m.start });
+      const top = first(d.rows, d.view.current, height);
+      return row >= top && row < top + height;
+    };
+    const wasShown = was !== undefined && onScreen(was);
+    d.rows.replace(0, d.rows.lines.length, fns.recordOf(task).map(escaped));
+    d.printed?.replace(0, d.printed.lines.length, fns.recordPrinted(task).map(escaped));
+    // A search kept or being typed goes by the new lines: its matches found again, the one it was on kept where it is
+    // still there, otherwise the nearest place in the new list (step 19's review, answers.md item 48), and brought into
+    // view as n brings one only when the rebuild moved it off screen: a view the user scrolled away from it stays as it
+    // is, and one following the bottom keeps following (items 49, 50 and 51).
+    if (s) {
+      s.found = find(d.rows.lines, s.query);
+      const same = was && s.found.filter(like)[nth];
+      s.at = same ? s.found.indexOf(same) : Math.max(0, Math.min(s.at, s.found.length - 1));
+      // bring leaves the view where it is while the match is on screen; a view following the bottom (at null) is not
+      // moved.
+      if (wasShown && d.view.current.at !== null && s.found.length) bring(d, s.at, d.view.current, height);
+    }
+    if (task.state !== "running" && task.state !== "waiting") live.delete(d);
   };
   const closeDetail = () => {
     if (!ui.detail.current) return;
@@ -292,6 +340,6 @@ export const handover = (ui: UI, fns: Fns) => {
   };
   return {
     unselect, openDetail, closeDetail, printOut, reader, comeBack, switchScreen, away, editorFailed, externalEditor,
-    openFile, editDraft,
+    openFile, editDraft, refreshDetail,
   };
 };

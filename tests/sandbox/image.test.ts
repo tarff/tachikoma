@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlink
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { claudeImageText } from "../../src/sandbox/claudeImage.js";
 import { docker as realDocker, type DockerRun, dockerState } from "../../src/sandbox/docker.js";
 import {
   BUILD_FAILED,
@@ -44,7 +45,7 @@ const shipped = () => Buffer.from(readFileSync(SHIPPED, "utf8").replaceAll("\r\n
 // A stand-in for Docker (choice 69): it records each call and its stdin, and answers by the call's first words. Docker
 // is running, with Linux containers, unless told otherwise; an image is built when it is in `built`; a build gives `lines`, then runs `during`
 // with its context folder, as if Docker were still building, and exits `buildCode`. `version` and `inspect` run during
-// those calls.
+// those calls. An image's architecture is `architecture`, amd64 unless told otherwise, asked with exit `architectureCode`.
 function fakeDocker(
   opts: {
     state?: "missing" | "stopped" | "denied" | "windows";
@@ -54,6 +55,8 @@ function fakeDocker(
     during?: (context: string) => void;
     version?: () => void;
     inspect?: () => void;
+    architecture?: string;
+    architectureCode?: number;
   } = {},
 ) {
   const calls: { args: string[]; input?: string; signal?: AbortSignal; tree?: boolean; context?: string[] }[] = [];
@@ -73,6 +76,9 @@ function fakeDocker(
         return { code: 1, out: "", err: "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock\n" };
       }
       return { code: 0, out: opts.state === "windows" ? "windows\n" : "linux\n", err: "" };
+    }
+    if (args[0] === "image" && args[1] === "inspect" && args[3] === "{{.Architecture}}") {
+      return { code: opts.architectureCode ?? 0, out: `${opts.architecture ?? "amd64"}\n`, err: "" };
     }
     if (args[0] === "image" && args[1] === "inspect") {
       opts.inspect?.();
@@ -134,7 +140,7 @@ describe("imageFor", () => {
   // The one test of real Docker. It builds nothing: it looks for the image Task 1 built, and skips, saying why, when
   // there is no docker program, Docker is not running, or the image is not there.
   // Docker is asked only in the test's body, so a run that leaves the test out never reaches it.
-  const TASK_1 = "tachikoma-sandbox:5879e9863c31";
+  const TASK_1 = "tachikoma-sandbox:c8d8675538f8";
   it("finds the image Task 1 built from the shipped Dockerfile (real Docker)", async (ctx) => {
     const state = await dockerState();
     if (state === "missing") return ctx.skip("no docker program on PATH");
@@ -448,7 +454,7 @@ describe("tachi sandbox build", () => {
     ]);
     expect(docker.calls).toEqual([]);
     expect(await sandboxCommand(["make"], root, { ...t, signal: new AbortController().signal, run: docker.run })).toBe(1);
-    expect(t.printed.at(-1)).toBe("err: Usage: tachi sandbox build");
+    expect(t.printed.at(-1)).toBe("err: Usage: tachi sandbox build [claude-code]");
   });
 
   // Choice 107: the home folder itself is named as such, before the folders it holds; a folder above it names the first
@@ -475,13 +481,114 @@ describe("tachi sandbox build", () => {
     expect(sandboxHeld(root, path.join(top, "home"), path.join(top, "via", "data", "tachikoma"))).toBe("Tachikoma's data folder");
   });
 
-  it("explains its usage for anything but build", async () => {
-    for (const args of [[], ["make"], ["build", "now"]]) {
+  it("explains its usage for anything but build or build claude-code", async () => {
+    for (const args of [[], ["make"], ["build", "now"], ["claude-code"], ["build", "claude-code", "now"]]) {
       const docker = fakeDocker();
       const t = terminal();
       expect(await sandboxCommand(args, project(), { ...t, signal: new AbortController().signal, run: docker.run })).toBe(1);
-      expect(t.printed).toEqual(["err: Usage: tachi sandbox build"]);
+      expect(t.printed).toEqual(["err: Usage: tachi sandbox build [claude-code]"]);
       expect(docker.calls).toEqual([]);
     }
+  });
+});
+
+describe("tachi sandbox build claude-code", () => {
+  const SANDBOX = () => `tachikoma-sandbox:${hex(shipped().toString())}`;
+  const claudeTag = () => `tachikoma-claude-code:${hex(claudeImageText(SANDBOX()).toString())}`;
+  const QUESTION =
+    "Claude Code tasks in the sandbox need an image of their own, built here once on top of the sandbox's image. " +
+    "It downloads Claude Code 2.1.345 from npm. Build it now? [y/n]";
+
+  it("asks its question, and builds the Claude Code image on a yes, from an empty folder with the text on stdin", async () => {
+    const docker = fakeDocker({ built: [SANDBOX()], lines: ["#1 DONE"] });
+    const t = terminal([true]);
+    expect(await sandboxCommand(["build", "claude-code"], project(), { ...t, signal: new AbortController().signal, run: docker.run })).toBe(0);
+    expect(t.asked).toEqual([QUESTION]);
+    expect(docker.builds()).toHaveLength(1);
+    const build = docker.builds()[0]!;
+    expect(build.args.slice(0, 5)).toEqual(["build", "--tag", claudeTag(), "--file", "-"]);
+    expect(build.input).toBe(claudeImageText(SANDBOX()).toString());
+    expect(build.context).toEqual([]);
+    expect(t.printed).toEqual(["out: #1 DONE"]);
+  });
+
+  it("builds nothing after a no", async () => {
+    const docker = fakeDocker({ built: [SANDBOX()] });
+    const t = terminal([false]);
+    expect(await sandboxCommand(["build", "claude-code"], project(), { ...t, signal: new AbortController().signal, run: docker.run })).toBe(0);
+    expect(t.asked).toEqual([QUESTION]);
+    expect(t.printed).toEqual(["out: Not built; Claude Code tasks in the sandbox need it."]);
+    expect(docker.builds()).toEqual([]);
+  });
+
+  it("says the Claude Code image is up to date when it is built", async () => {
+    const t = terminal([true]);
+    const docker = fakeDocker({ built: [SANDBOX(), claudeTag()] });
+    expect(await sandboxCommand(["build", "claude-code"], project(), { ...t, signal: new AbortController().signal, run: docker.run })).toBe(0);
+    expect(t.printed).toEqual([`out: The Claude Code image is up to date (${claudeTag()}).`]);
+    expect(t.asked).toEqual([]);
+    expect(docker.builds()).toEqual([]);
+  });
+
+  it("says the sandbox's own image must be built first", async () => {
+    const docker = fakeDocker();
+    const t = terminal([true]);
+    expect(await sandboxCommand(["build", "claude-code"], project(), { ...t, signal: new AbortController().signal, run: docker.run })).toBe(1);
+    expect(t.printed).toEqual(["err: The sandbox's image is not built. Run tachi sandbox build first."]);
+    expect(t.asked).toEqual([]);
+    expect(docker.builds()).toEqual([]);
+  });
+
+  it("refuses on a computer whose kind has no fixed hash", async () => {
+    const docker = fakeDocker({ built: [SANDBOX()], architecture: "riscv64" });
+    const t = terminal([true]);
+    expect(await sandboxCommand(["build", "claude-code"], project(), { ...t, signal: new AbortController().signal, run: docker.run })).toBe(1);
+    expect(t.printed).toEqual(["err: The Claude Code image cannot be built on this kind of computer (riscv64)."]);
+    expect(t.asked).toEqual([]);
+    expect(docker.builds()).toEqual([]);
+  });
+
+  it("says the image could not be built, and builds nothing, when Docker cannot say or says nothing of the base's architecture", async () => {
+    for (const opts of [{ architectureCode: 1 }, { architecture: "" }]) {
+      const docker = fakeDocker({ built: [SANDBOX()], ...opts });
+      const t = terminal([true]);
+      expect(await sandboxCommand(["build", "claude-code"], project(), { ...t, signal: new AbortController().signal, run: docker.run })).toBe(1);
+      expect(t.printed).toEqual(["err: The image could not be built."]);
+      expect(t.asked).toEqual([]);
+      expect(docker.builds()).toEqual([]);
+    }
+  });
+
+  it("asks on an ARM computer too, as its hash is fixed", async () => {
+    const docker = fakeDocker({ built: [SANDBOX()], architecture: "arm64" });
+    const t = terminal([false]);
+    expect(await sandboxCommand(["build", "claude-code"], project(), { ...t, signal: new AbortController().signal, run: docker.run })).toBe(0);
+    expect(t.asked).toEqual([QUESTION]);
+  });
+
+  it("refuses a project that builds the sandbox from its own Dockerfile, and builds nothing (QB-1)", async () => {
+    const tag = `tachikoma-sandbox:${hex(PROJECT)}-project`;
+    const docker = fakeDocker({ built: [tag] });
+    const t = terminal([true]);
+    expect(await sandboxCommand(["build", "claude-code"], project(PROJECT), { ...t, signal: new AbortController().signal, run: docker.run })).toBe(1);
+    expect(t.printed).toEqual([
+      "err: The Claude Code image is built only on Tachikoma's own sandbox image, and this project builds the sandbox from its own .tachikoma/sandbox.Dockerfile.",
+    ]);
+    expect(t.asked).toEqual([]);
+    expect(docker.builds()).toEqual([]);
+  });
+
+  it("with no terminal to ask in, builds nothing", async () => {
+    const docker = fakeDocker({ built: [SANDBOX()] });
+    const { ask: _, ...t } = terminal();
+    expect(await sandboxCommand(["build", "claude-code"], project(), { ...t, signal: new AbortController().signal, run: docker.run })).toBe(1);
+    expect(t.printed).toEqual([`err: ${NO_TERMINAL}`]);
+    expect(docker.builds()).toEqual([]);
+  });
+
+  it("checks Docker's state first, with build's own lines", async () => {
+    const t = terminal([true]);
+    expect(await sandboxCommand(["build", "claude-code"], project(), { ...t, signal: new AbortController().signal, run: fakeDocker({ state: "stopped" }).run })).toBe(1);
+    expect(t.printed).toEqual([`err: ${BUILD_NOT_RUNNING}`]);
   });
 });

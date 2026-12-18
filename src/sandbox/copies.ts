@@ -248,7 +248,9 @@ export async function boxCheck(manifest: Manifest, run: DockerRun = docker, writ
   const listed = await ids(true);
   if (!listed?.length) return "free";
   await run(["rm", "-f", ...listed]).catch(() => {});
-  return (await ids(true))?.length ? "stuck" : "free";
+  // Docker answered the listings above, so one that fails now cannot say the box is gone (final review, answer 93).
+  const after = await ids(true);
+  return after === undefined || after.length ? "stuck" : "free";
 }
 
 // The half-done apply's report first, then the review, with the protection git's settings name on the host (as leave()

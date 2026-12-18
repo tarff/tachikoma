@@ -65,7 +65,10 @@ export type Line<M = SavedMessage> =
   | { t: "name"; at: string; name: string }
   | { t: "shortened"; at: string; system: string; date?: string; setup?: Setup; message: M }
   | { t: "subagent"; at: string; id: string; description: string; file: string }
-  | { t: "ended"; at: string; state: "failed" | "stopped" | "lost" }
+  | { t: "ended"; at: string; state: "failed" | "stopped" | "lost" | "done" }
+  // A Claude Code task's own file's opening line, with the worker's name as listed; its `ended` line is written for
+  // every ending, `done` included (release 12c plan, step 9).
+  | { t: "worker"; at: string; worker: string }
   // A PreToolUse hook's rewrite of the call `id` of the reply before it, in Tachikoma's fields, written before the call
   // runs (release 8b plan, choice 16).
   | { t: "rewritten"; at: string; id: string; input: unknown }
@@ -779,7 +782,8 @@ function valid(l: unknown): l is Line {
   if (r.t === "name") return strings("name");
   if (r.t === "shortened") return strings("system") && date && setup && isMessage(r.message);
   if (r.t === "subagent") return strings("id", "description", "file");
-  if (r.t === "ended") return r.state === "failed" || r.state === "stopped" || r.state === "lost";
+  if (r.t === "ended") return r.state === "failed" || r.state === "stopped" || r.state === "lost" || r.state === "done";
+  if (r.t === "worker") return strings("worker");
   if (r.t === "rewritten") return strings("id") && typeof r.input === "object" && r.input !== null && !Array.isArray(r.input);
   if (r.t === "loaded") return Array.isArray(r.names) && r.names.every((n) => typeof n === "string");
   if (r.t === "asked") return strings("id");
@@ -909,7 +913,9 @@ function numbered(dir: string, name: RegExp): number[] {
 
 // Whether a subagent's file shows it finished: an `ended` line, as the lead was told it failed, was stopped or was lost
 // (choice 4), or its answer last, a reply with words and no calls, as tasks.ts takes the last reply's text for its
-// answer. A file that is gone or cannot be read shows neither.
+// answer. A file that is gone or cannot be read shows neither. A Claude Code task's file, which says so in its opening
+// line, shows it by its end line alone, as Claude Code's own text between two calls is a reply with words and no calls
+// too (release 12c plan, step 9).
 function finished(file: string): boolean {
   let text: string;
   try {
@@ -919,6 +925,7 @@ function finished(file: string): boolean {
   }
   const lines = parse(text);
   if (lines.some((l) => l?.t === "ended")) return true;
+  if (lines.some((l) => l?.t === "worker")) return false;
   const last = lines.flatMap((l) => (l?.t === "message" || l?.t === "shortened" ? [l.message] : [])).at(-1);
   return last?.role === "assistant" && !last.parts.some((p) => p.type === "tool_call") && last.parts.some((p) => p.type === "text" && p.text.trim() !== "");
 }

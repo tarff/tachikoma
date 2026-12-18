@@ -8,11 +8,13 @@ import { SETTINGS, SETTINGS_DIR, settingsDir } from "./core/datadir.js";
 import { MODES, type Mode, OFFERED } from "./core/permissions.js";
 import { errorText } from "./core/types.js";
 import { type Hook, type HooksConfig, readHooks } from "./hooks/config.js";
+import { gotValue, notValidJson } from "./jsonWords.js";
 import { readServers, type ServerConfig } from "./mcp/config.js";
 import { EFFORTS, type Effort } from "./providers/anthropic.js";
 import { rules, type Site } from "./sandbox/sites.js";
 import { type Kind, KINDS, type UserRules } from "./safety/rules.js";
 import type { Segment } from "./tui/StatusLine.js";
+import { workerList } from "./workers/names.js";
 
 // The names live beside the data folder's, so the file tools can refuse them without loading this module.
 export { SETTINGS, settingsDir };
@@ -84,6 +86,35 @@ export interface Settings {
   // How --max-time counts, working or wall-clock time, kept for every launch; the --time-counts flag wins for one (release
   // 12a plan, step 8; answers.md item 3). Read at the launch only, so a live edit says it waits for the next one.
   timeLimitCounts?: TimeCounts;
+  // The Claude Code workers the lead may hand tasks to, each once, as --workers gives them (release 12c plan, step 2; Q5
+  // answer 1). Read at the launch only, so a live edit says it waits for the next one (W115).
+  workers?: string[];
+  // The local model servers (release 12c plan, step 20; A14): llama.cpp's always has its address, Ollama's may leave it
+  // to Ollama's default. Read at the launch only, so a live edit says it waits for the next one (W115).
+  llamaServer?: LocalServer & { address: string };
+  ollamaServer?: LocalServer;
+}
+
+// A local model server as the user wrote it (release 12c plan, step 20): its address, the server's base with no /v1 and
+// no user name or password, a trailing slash dropped so two spellings of one place compare equal; and the user's own
+// start command, kept exactly as written.
+export interface LocalServer {
+  address?: string;
+  command?: string;
+}
+
+// Ollama's address when its setting gives none: today's, PRESETS.ollama's base (src/providers/openai.ts) without its /v1
+// (A14). Also the server object's (src/providers/localServers.ts).
+export const OLLAMA_ADDRESS = "http://localhost:11434";
+
+// Where a server's address points, so two of them compare by scheme, machine and port (answer 52): localhost, 127.0.0.1
+// and [::1] are one machine, this PC, and no name is looked up; a port left out is the scheme's own, 80 or 443, which URL
+// leaves out too. The address has been checked (serverAddress). The server object starts a server only at these
+// (src/providers/localServers.ts).
+export const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
+function placeOf(address: string): string {
+  const url = URL.parse(address)!;
+  return `${url.protocol}//${LOOPBACK.includes(url.hostname) ? "localhost" : url.hostname}:${url.port}`;
 }
 
 // The box's limits as the user wrote them (release 7 plan, Task 12): memory in Docker's own units, g or m. Each one
@@ -143,7 +174,15 @@ export function readSettings(text: string, env: NodeJS.ProcessEnv = process.env)
         const read = rules.readList(value);
         warnings.push(...read.left);
         settings.allowedSites = read.sites;
+      } else if (name === "workers") {
+        // W116 for a value that is not a list of names, W113 for a name that is not a worker's (release 12c plan, step 2).
+        if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) {
+          throw wrongType(entry, 'a list of worker names, such as ["claude-code", "claude-code:opus"]', value);
+        }
+        settings.workers = workerList(value, entry);
       }
+      else if (name === "llamaServer") settings.llamaServer = localServer(name, entry, value, warnings) as LocalServer & { address: string };
+      else if (name === "ollamaServer") settings.ollamaServer = localServer(name, entry, value, warnings);
       else if (name === "hooks") settings.hooks = readHooks(entry, value, warnings, (hooksLeftOut = []));
       else if (
         name === "disableAllHooks" || name === "fileCheckpointingEnabled" || name === "superpowers" || name === "search"
@@ -153,6 +192,11 @@ export function readSettings(text: string, env: NodeJS.ProcessEnv = process.env)
       } else if (name === "mcpServers") settings.mcpServers = readServers(SETTINGS, value, env, warnings);
       else if (name === "memory") settings.memory = memory(entry, value, warnings);
       else warnings.push(`${entry} is not a setting; it was left out`);
+    }
+    // W116's last line: one address for both servers, Ollama's default where its setting gives none.
+    const { llamaServer: llama, ollamaServer: ollama } = settings;
+    if (llama && ollama && placeOf(llama.address) === placeOf(ollama.address ?? OLLAMA_ADDRESS)) {
+      throw new Error(`${SETTINGS}: "llamaServer" and "ollamaServer" have the same address; each needs its own`);
     }
   } catch (err) {
     return { problem: errorText(err) };
@@ -184,16 +228,17 @@ function entriesOf(text: string): Record<string, unknown> {
   let data: unknown;
   try {
     data = JSON.parse(text);
-  } catch (err) {
-    throw new Error(`${SETTINGS} is not valid JSON: ${errorText(err)}`);
+  } catch {
+    // Never the parser's words, which quote the file, nor the file itself: it may hold a password (answer 52).
+    throw new Error(notValidJson(SETTINGS, text));
   }
   if (typeof data !== "object" || data === null || Array.isArray(data)) {
-    throw new Error(`${SETTINGS} must be one object, such as {"lead": "ollama:qwen3:8b"} (got ${JSON.stringify(data)})`);
+    throw new Error(`${SETTINGS} must be one object, such as {"lead": "ollama:qwen3:8b"}`);
   }
   return data as Record<string, unknown>;
 }
 
-const wrongType = (entry: string, what: string, value: unknown) => new Error(`${entry} must be ${what} (got ${JSON.stringify(value)})`);
+const wrongType = (entry: string, what: string, value: unknown) => new Error(`${entry} must be ${what} (got ${gotValue(value)})`);
 
 function textOf(entry: string, value: unknown): string {
   if (typeof value !== "string") throw wrongType(entry, "text in quotes", value);
@@ -241,11 +286,11 @@ function userRules(entry: string, value: unknown, warnings: string[]): UserRules
       }
       // A command's words have their quotes taken off (split.ts), so a rule holding one could never match.
       const quoted = list.find((v: string) => /["']/.test(v));
-      if (quoted !== undefined) throw new Error(`${part} rules are matched word by word and cannot hold quotes (got ${JSON.stringify(quoted)})`);
+      if (quoted !== undefined) throw new Error(`${part} rules are matched word by word and cannot hold quotes (got ${gotValue(quoted)})`);
       rules.add = [...new Set(list.map((v: string) => v.trim().split(/\s+/).join(" ")))]; // " make  deploy " is "make deploy"
     } else if (name === "off") {
       const bad = Array.isArray(list) ? list.find((v) => !(KINDS as readonly unknown[]).includes(v)) : list;
-      if (bad !== undefined) throw new Error(`${part} must be a list of: ${KINDS.join(", ")} (got ${JSON.stringify(bad)})`);
+      if (bad !== undefined) throw new Error(`${part} must be a list of: ${KINDS.join(", ")} (got ${gotValue(bad)})`);
       rules.off = [...new Set(list as Kind[])];
     } else warnings.push(`${part} is not a setting; it was left out`);
   }
@@ -298,4 +343,38 @@ function memory(entry: string, value: unknown, warnings: string[]): boolean | { 
     throw wrongType(`${entry}: "use"`, "the full path to your mempalace-mcp program", use);
   }
   return { use };
+}
+
+// A local model server (release 12c plan, step 20; A14): an object with an address, needed for llamaServer only, and a
+// start command. Other names in it are left out with a warning, as the file's own are. A mistake inside it is said in
+// W116's form with no value shown (QF answer 1), never through wrongType, as an address may hold a password.
+function localServer(name: "llamaServer" | "ollamaServer", entry: string, value: unknown, warnings: string[]): LocalServer {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${entry} must be an object, such as {"address": "http://127.0.0.1:<port>", "command": "<your start command>"}`);
+  }
+  const server: LocalServer = {};
+  for (const [inner, v] of Object.entries(value)) {
+    const part = `${SETTINGS}: ${JSON.stringify(`${name}.${inner}`)}`;
+    if (inner === "address") server.address = serverAddress(part, v);
+    else if (inner === "command") {
+      if (typeof v !== "string") throw new Error(`${part} must be your start command, as text in quotes`);
+      server.command = v;
+    } else warnings.push(`${part} is not a setting; it was left out`);
+  }
+  if (name === "llamaServer" && server.address === undefined) throw new Error(`${entry} needs an "address"`);
+  return server;
+}
+
+// An http:// or https:// address with no user name or password, kept as written with a trailing slash dropped. It is
+// the server's base, with nothing after the port but that slash (A14): Tachikoma adds /v1 itself (release 12c plan,
+// step 23; answers.md item 65), so a path, a query or a fragment, even an empty one, is refused. So is any "\", which
+// the reader takes for "/" and the drop below keeps (answers.md item 66), and any white space or control character
+// before or after it, which the reader drops and the address kept would hold (Codex review, answers.md item 98 (3)).
+function serverAddress(part: string, value: unknown): string {
+  const url = typeof value === "string" ? URL.parse(value) : null;
+  const based = url?.pathname === "/" && !/[?#\\]|^[\x00-\x20]|[\x00-\x20]$/.test(value as string);
+  if (!url || (url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || !based) {
+    throw new Error(`${part} must be an http:// or https:// address in quotes, with no user name or password, such as "http://127.0.0.1:<port>"`);
+  }
+  return (value as string).replace(/\/$/, "");
 }

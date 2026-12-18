@@ -400,9 +400,16 @@ function shellShown(result: string): string {
 // its server and tool as its row is (release 8c plan, Task 18; choice 68). Its input as name: value lines, none for an
 // empty input, and a shell call's result without its empty sections (Task 12); /export keeps the JSON (callText).
 export function callLines(messages: Message[], names?: McpNames): Line[] {
-  const parts = messages.flatMap((m) => m.parts);
+  return stepLines(messages, names, false);
+}
+
+// A Claude Code task's steps for `/tasks t3` (release 12c plan, step 19): its own text between its calls, as it wrote
+// it, and each call as callLines gives it, in the order they came. `withText` false: the calls alone (callLines).
+export function stepLines(messages: Message[], names?: McpNames, withText = true): Line[] {
+  const parts = messages.flatMap((m) => (m.role === "assistant" ? m.parts : m.parts.filter((p) => p.type === "tool_result")));
   const results = new Map(parts.flatMap((p) => (p.type === "tool_result" ? [[p.callId, p.output] as const] : [])));
-  return parts.flatMap((c) => {
+  return parts.flatMap((c): Line[] => {
+    if (c.type === "text") return withText ? [{ text: c.text }] : [];
     if (c.type !== "tool_call") return [];
     const name = shownName(c.name, names);
     // Every provider gives an object (openai.ts, parseArgs); anything else is its JSON on one line after the name.

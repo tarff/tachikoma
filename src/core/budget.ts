@@ -10,8 +10,10 @@ import type { Usage } from "./types.js";
 export type LimitKind = "time" | "requests" | "cost";
 // How the time limit counts: only while Tachikoma works (the plan's A14), or all the time since the controller was made.
 export type TimeCounts = "working" | "wall";
-// What blocks work: a limit run out, or the unknown path (a charge not reported, in a run whose only limit is dollars).
-export type Reason = LimitKind | "unknown";
+// What blocks work: a limit run out, the unknown path (a charge not reported, in a run whose only limit is dollars), or
+// what is left of the dollar limit set aside for Claude Code tasks on the API key (release 12c plan, step 8), a soft
+// block as the requests' is.
+export type Reason = LimitKind | "unknown" | "aside";
 export type Refused = "request" | "tool" | "subagent" | "command" | "hook";
 
 // The budget's refusal: its own class, so every catch on a path that asks the budget can tell it from other errors
@@ -99,9 +101,40 @@ export interface BudgetSnapshot {
   cost: { used: number; max: number | undefined };
   unknown: number;
   blocked: Reason | undefined;
+  // Release 12c plan, step 8: the sums set aside for running key tasks, by task id; the whole sums counted for key tasks
+  // whose cost was not reported; whether a key task, and one with no cap, is running. The controller always gives them;
+  // a snapshot written by hand may leave them out.
+  aside?: { id: string; units: number }[];
+  counted?: { id: string; units: number }[];
+  keyRunning?: boolean;
+  uncappedRunning?: boolean;
 }
 
+// A Claude Code task (release 12c plan, step 8): its form, on the user's Claude plan or on the API key.
+export type ClaudeForm = "plan" | "key";
+// W98j's figures: what is spent, all that is set aside, and for which tasks, in units.
+export interface KeyShort {
+  spent: number;
+  aside: number;
+  tasks: string[];
+}
+// How a Claude Code task ended: with the cost it reported, never started (so nothing can have been spent), or lost (its
+// cost never came).
+export type ClaudeEnd = { usd: unknown } | "never started" | "lost";
+// A Claude Code task's start: refused for W98e (a limit set and no time limit) or for W98j (nothing left of the dollar
+// limit), or gone ahead, with a key task's money cap (none for a plan task, or with no dollar limit) and the call that
+// ends it, once.
+export type ClaudeStart =
+  | { refused: "time" }
+  | ({ refused: "money" } & KeyShort)
+  | { cap: number | undefined; end: (how: ClaudeEnd) => void };
+// A /budget change that would break a running key task's rules (W110), and the task to name.
+export type KeyBreak =
+  | { rule: "lower"; id: string; aside: number; least: number; spent: number; allAside: number }
+  | { rule: "uncapped" | "costTime" | "time" | "requests"; id: string };
+
 const HARD: readonly Reason[] = ["time", "cost"];
+const sum = (a: { units: number }[]) => a.reduce((n, x) => n + x.units, 0);
 
 export class Budget {
   readonly counts: TimeCounts;
@@ -127,6 +160,9 @@ export class Budget {
   #requests = 0;
   #units = 0;
   #unknown = 0;
+  // Running key tasks, one hold per start (an id may repeat): its id and the sum set aside, none with no cap.
+  #keys = new Set<{ id: string; cap: number | undefined }>();
+  #counted: { id: string; units: number }[] = []; // whole sums counted for key tasks whose cost was not reported
   #stop = new AbortController();
   #stopped = false; // a hard stop has been carried out and is still in force
   #named: Reason | undefined; // the first limit that stopped or refused work, while it still blocks
@@ -215,7 +251,8 @@ export class Budget {
     return this.#stop.signal;
   }
 
-  // Takes one request, or throws the refusal: when the requests are used up, at a hard stop, or on the unknown path.
+  // Takes one request, or throws the refusal: when the requests are used up, at a hard stop, on the unknown path, or
+  // while what is left of the dollar limit is set aside (release 12c plan, step 8).
   takeRequest(o: { optional?: boolean } = {}): void {
     this.#ask("request", o.optional ?? false);
     this.#requests++;
@@ -223,11 +260,82 @@ export class Budget {
   }
 
   // Lets new work start, or throws the refusal: at a hard stop or on the unknown path, and a subagent also when the
-  // requests are used up. Tool calls, commands and hooks still start when only the requests have run out (design,
-  // section 2). An optional ask refuses the same, reporting nothing, as an optional request's does: the hooks' quiet
-  // ask, where the limit's line must not be said (release 12a plan, step 18; answers.md item 39).
+  // requests are used up or money is set aside. Tool calls, commands and hooks still start when only the requests have
+  // run out (design, section 2), or money is set aside (release 12c plan, step 8). An optional ask refuses the same,
+  // reporting nothing, as an optional request's does: the hooks' quiet ask, where the limit's line must not be said
+  // (release 12a plan, step 18; answers.md item 39).
   admit(what: Exclude<Refused, "request">, o: { optional?: boolean } = {}): void {
     this.#ask(what, o.optional ?? false);
+  }
+
+  // A key task's admission, where a subagent's is asked (release 12c plan, step 8, A21): a subagent's rules, except that
+  // money set aside does not refuse it here; its start refuses it then, with W98j.
+  admitKey(): void {
+    this.#ask("subagent", false, true);
+  }
+
+  // The hand-off's look (step 17): W98j's figures when a dollar limit is set and nothing is left of it after spending
+  // and every sum set aside, so a key task would get no money; undefined otherwise. It changes nothing.
+  keyMoney(): KeyShort | undefined {
+    const max = this.#limits.cost;
+    const aside = this.#asides();
+    if (max === undefined || max - this.#units - sum(aside) > 0) return undefined;
+    return { spent: this.#units, aside: sum(aside), tasks: aside.map((a) => a.id) };
+  }
+
+  // A Claude Code task's start, right before its run, with no wait inside: refused for W98e when a limit is set and no
+  // time limit is, either form; then, when a time, request or cost limit has run out, the existing refusal is thrown, as
+  // a key task's admission throws it (the step 8 review, answers.md item 28 (a)); then, a key task under a dollar limit
+  // is given all that is left, set aside, or refused with W98j's figures when nothing is; with no dollar limit it runs
+  // with no cap. From here a key task counts as running for /budget's rules until its end is called. A plan task sets
+  // nothing aside, and its end does nothing. Each start's end lets go only of that start's own hold, though an id
+  // repeats (item 28 (b)).
+  startClaude(id: string, form: ClaudeForm): ClaudeStart {
+    const l = this.#limits;
+    if (l.time === undefined && (l.requests !== undefined || l.cost !== undefined)) return { refused: "time" };
+    this.admitKey();
+    if (form === "plan") return { cap: undefined, end: () => {} };
+    const short = this.keyMoney();
+    if (short) return { refused: "money", ...short };
+    const cap = l.cost === undefined ? undefined : l.cost - this.#units - sum(this.#asides());
+    const hold = { id, cap };
+    this.#keys.add(hold);
+    this.#reported.delete("aside"); // a new set-aside can block anew
+    this.#changed();
+    let open = true;
+    return {
+      cap,
+      end: (how) => {
+        if (!open) return;
+        open = false;
+        this.#endKey(hold, how);
+      },
+    };
+  }
+
+  // Whether a /budget change, `kind` set to `value` (undefined removes it), would break a running key task's rules, and
+  // which task to name (release 12c plan, step 8; the design's section 4; QE's answer 1, answers.md item 8): a dollar
+  // limit below spending plus every sum set aside; a dollar limit while a task with no cap runs; removing the time limit
+  // while another limit stays; a request limit, or a dollar limit (W110e, after the uncapped rule; Codex review,
+  // answers.md item 99), while no time limit is set. A plan task never breaks them.
+  keyTaskBreaks(kind: LimitKind, value: number | undefined): KeyBreak | undefined {
+    const first = [...this.#keys][0]?.id;
+    if (first === undefined) return undefined;
+    const l = this.#limits;
+    if (kind === "cost" && value !== undefined) {
+      const uncapped = [...this.#keys].find((k) => k.cap === undefined);
+      if (uncapped) return { rule: "uncapped", id: uncapped.id };
+      if (l.time === undefined) return { rule: "costTime", id: first };
+      const aside = this.#asides();
+      const least = this.#units + sum(aside);
+      if (aside[0] && value < least) {
+        return { rule: "lower", id: aside[0].id, aside: aside[0].units, least, spent: this.#units, allAside: sum(aside) };
+      }
+    }
+    const other = l.requests !== undefined || l.cost !== undefined;
+    if (kind === "time" && value === undefined && other) return { rule: "time", id: first };
+    if (kind === "requests" && value !== undefined && l.time === undefined) return { rule: "requests", id: first };
+    return undefined;
   }
 
   // Whether a new turn would be refused now, and why; it reports, names and stops nothing.
@@ -257,6 +365,7 @@ export class Budget {
     else this.#limits[kind] = value;
     this.#reported.delete(kind);
     this.#reported.delete("unknown"); // any change can lift or bring back the unknown path
+    this.#reported.delete("aside"); // and the set-aside block (release 12c plan, step 8)
     if (this.#sync().includes(kind)) {
       this.#named ??= kind;
       this.#hit(kind);
@@ -313,6 +422,10 @@ export class Budget {
       cost: { used: this.#units, max: this.#limits.cost },
       unknown: this.#unknown,
       blocked: this.#blocking(b),
+      aside: this.#asides(),
+      counted: [...this.#counted],
+      keyRunning: this.#keys.size > 0,
+      uncappedRunning: [...this.#keys].some((k) => k.cap === undefined),
     };
   }
 
@@ -450,7 +563,34 @@ export class Budget {
     if (this.#out("requests")) b.push("requests");
     const l = this.#limits;
     if (this.#unknown > 0 && l.cost !== undefined && l.time === undefined && l.requests === undefined) b.push("unknown");
+    const aside = sum(this.#asides());
+    if (aside > 0 && l.cost !== undefined && this.#units + aside >= l.cost) b.push("aside");
     return b;
+  }
+
+  // The sums set aside for running key tasks, by id, in the order they started.
+  #asides(): { id: string; units: number }[] {
+    return [...this.#keys].flatMap(({ id, cap }) => (cap === undefined ? [] : [{ id, units: cap }]));
+  }
+
+  // A key task's end (release 12c plan, step 8): a reported cost is counted; never started counts nothing; a lost cost,
+  // or one that is not a finite number of zero or more, counts the whole sum set aside, remembered as not reported, or
+  // with no cap one unknown charge, as settle("unknown") counts it. What is set aside is let go either way.
+  #endKey(hold: { id: string; cap: number | undefined }, how: ClaudeEnd): void {
+    const { id, cap } = hold;
+    this.#keys.delete(hold);
+    const units = typeof how === "object" ? dollarUnits(how.usd) : undefined;
+    if (units !== undefined) this.#units += units;
+    else if (how === "never started") {
+      // nothing can have been spent
+    } else if (cap === undefined) this.#unknown++;
+    else {
+      this.#units += cap;
+      this.#counted.push({ id, units: cap });
+    }
+    this.#reported.delete("aside");
+    this.#sync();
+    this.#changed();
   }
 
   // The reason to give among `b`: the one named while it still blocks, else the first.
@@ -514,10 +654,15 @@ export class Budget {
     this.#changed();
   }
 
-  #ask(what: Refused, optional: boolean): void {
+  // `key`: a key task's admission, which money set aside does not refuse (release 12c plan, step 8). Tool calls, commands
+  // and hooks are refused by neither soft block.
+  #ask(what: Refused, optional: boolean, key = false): void {
     const before = new Set(this.#reported);
     const b = this.#sync(!optional);
-    const applies = what === "tool" || what === "command" || what === "hook" ? b.filter((r) => r !== "requests") : b;
+    const applies =
+      what === "tool" || what === "command" || what === "hook" ? b.filter((r) => r !== "requests" && r !== "aside")
+      : key ? b.filter((r) => r !== "aside")
+      : b;
     const reason = this.#blocking(applies);
     if (reason === undefined) return;
     const refusal = new BudgetRefusal(reason, what, optional);

@@ -41,10 +41,18 @@ export function ratesFor(provider: string, prompt: number): Rates | undefined {
 
 // Whether the dollar limit can count this `provider:model` (release 12a plan, step 4, A1 and A2): a model in either
 // list, any Ollama model ($0, local), and any OpenRouter model, whose replies report their cost (step 11; the checks
-// file, section 3b). A ChatGPT-plan model has none, though cost() gives it 0.
+// file, section 3b). A ChatGPT-plan model has none, though cost() gives it 0. A Claude Code worker counts as priced
+// (release 12c plan, step 8, A15): its four names as src/workers/names.ts reads them, matched here because that module's
+// words lead back to this one through the budget. A llama.cpp model is priced as Ollama's (release 12c plan, step 23).
+const CLAUDE_CODE = /^claude-code(-api)?(:[^]+)?$/;
 export function hasPrice(provider: string): boolean {
-  return provider.startsWith("ollama:") || provider.startsWith("openrouter:") || ratesFor(provider, 0) !== undefined;
+  const listed = ratesFor(provider, 0) !== undefined;
+  return local(provider) || provider.startsWith("openrouter:") || listed || CLAUDE_CODE.test(provider);
 }
+
+// A model run locally, at $0: any Ollama model, and llama.cpp's, alone (the one name with no colon) or named (release
+// 12c plan, step 23).
+const local = (provider: string) => provider.startsWith("ollama:") || provider === "llamacpp" || provider.startsWith("llamacpp:");
 
 // What a request cost in dollars for the status line and the task panel: the cost its reply reported when it has one
 // (OpenRouter's), unknown when that is not a finite figure of zero or more, as the budget counts it (release 12a plan,
@@ -55,7 +63,7 @@ export function charged(u: { provider: string; usage: Usage; priceKnown?: boolea
 }
 
 export function cost(provider: string, u: Usage): number | null {
-  if (provider.startsWith("ollama:")) return 0; // runs locally
+  if (local(provider)) return 0; // runs locally
   if (provider.startsWith("chatgpt:")) return 0; // billed to the ChatGPT plan, not per token
   // A request's prompt is all of its input, cache reads and writes included (the checks file, section 1.3).
   const r = ratesFor(provider, u.input + u.cacheRead + u.cacheWrite);

@@ -736,6 +736,7 @@ describe("DockerExecutor with a stand-in Docker", () => {
 // 8c-2a plan, Task 4, decision 24: what proves that nothing of a box server still runs in the box.
 describe("BoxState.stopped", () => {
   it("is true once DockerExecutor.stop's rm -f exited 0, and false when it exited 1", async () => {
+    onTestFinished(() => void atExit.boxes.delete("b0x")); // a failed removal stays held for the exit's (answer 92 (2))
     const removing = (rm: Answer) =>
       fakeDocker((args) => (args[0] === "run" ? ok("b0x\n") : args[0] === "rm" ? rm : ok("true\n")));
     const removed = await DockerExecutor.start(OPTS, removing(ok()).run);
@@ -758,6 +759,7 @@ describe("BoxState.stopped", () => {
 
   // Release 12b plan, step 17: the stop itself says whether the box is known gone, as BoxState.stopped tells it.
   it("DockerExecutor.stop says the box is gone when its rm -f exited 0, or when it failed and inspect says not running", async () => {
+    onTestFinished(() => void atExit.boxes.delete("b0x")); // a failed removal stays held for the exit's (answer 92 (2))
     const stopping = (rm: Answer, running: string) =>
       fakeDocker((args) => (args[0] === "run" ? ok("b0x\n") : args[0] === "rm" ? rm : args[0] === "inspect" ? ok(running) : ok("oom_kill 0\n")));
     const failed: Answer = { code: 1, out: "", err: "Error: boom\n" };

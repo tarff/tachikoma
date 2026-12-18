@@ -164,12 +164,19 @@ export interface CompletionRequest {
   // An optional request (the lesson question, the skill offer): the budget's refusal of it is not reported as hitting
   // the limit (release 12a plan, step 9; A10).
   optional?: boolean;
+  // The session made the provider's server ready for this request right before its size lookup (Provider.ready), so
+  // the provider does not ask again within it; a server gone since is then found by the next request (Codex review,
+  // answers.md item 95 (1)). Every other caller leaves it out and keeps the provider's own check.
+  madeReady?: boolean;
 }
 
 export interface Provider {
   readonly id: string; // "<provider>:<model>", e.g. "anthropic:claude-opus-5-5"
   complete(req: CompletionRequest): Promise<Turn>;
   contextWindow?(signal?: AbortSignal): Promise<number | null>; // the signal stops the lookup (review fixes plan, fix 5)
+  // Gets a local server ready for a request: started when stopped, refused when it is another (release 12c plan, step
+  // 23, QC answer 2). The session calls it right before a request's size lookup; llamacpp's and a set ollama's only.
+  readonly ready?: (signal?: AbortSignal) => Promise<void>;
   setEffort?(effort: Effort | undefined): void; // Anthropic's only, as --effort is
   readonly effort?: Effort | undefined; // the effort in force, which hooks are sent (release 8b plan, Task 6); Anthropic's only
   // Whether `err`, as complete() threw it, says the request was too long for the model (release 8a plan, choice 20).
