@@ -2,7 +2,7 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LoginStore } from "../../src/auth/store.js";
-import { listModels } from "../../src/providers/models.js";
+import { listModels, serverAddresses } from "../../src/providers/models.js";
 import { tempDir } from "../helpers.js";
 
 // The system keychain is never asked here: keys are kept in this map instead.
@@ -36,6 +36,40 @@ function providers(routes: Record<string, (auth: string | null) => Response | Pr
 function emptyData() {
   vi.stubEnv("TACHI_DATA_DIR", path.join(tempDir("tachi-models-"), "data"));
 }
+
+// Release 12c plan, step 24 (answers.md item 68): the two server settings' addresses as the launch hands them to the
+// window's model list, each only when its setting gives one, as written: listModels adds the /v1 itself.
+describe("serverAddresses", () => {
+  const llama = { address: "http://127.0.0.1:8001", command: "made-up start" };
+  it("gives nothing with neither setting, or an ollamaServer with no address", () => {
+    expect(serverAddresses({})).toEqual({});
+    expect(serverAddresses({ ollamaServer: {} })).toEqual({});
+    expect(serverAddresses({ ollamaServer: { command: "made-up start" } })).toEqual({});
+  });
+
+  it("gives each setting's address under its own key, with one setting or both", () => {
+    expect(serverAddresses({ llamaServer: llama })).toEqual({ llamaServer: "http://127.0.0.1:8001" });
+    expect(serverAddresses({ ollamaServer: { address: "http://127.0.0.1:8002" } })).toEqual({ ollamaServer: "http://127.0.0.1:8002" });
+    expect(serverAddresses({ llamaServer: llama, ollamaServer: { address: "http://127.0.0.1:8002" } })).toEqual({
+      llamaServer: "http://127.0.0.1:8001",
+      ollamaServer: "http://127.0.0.1:8002",
+    });
+  });
+
+  it("leaves the /v1 to the list, which asks each address at /v1/models once", async () => {
+    emptyData();
+    const seen = providers({
+      "http://127.0.0.1:8001/v1/models": () => json({ data: [{ id: "made-up-model.gguf" }] }),
+      "http://127.0.0.1:8002/v1/models": () => json({ data: [{ id: "qwen3:8b" }] }),
+    });
+    const addresses = serverAddresses({ llamaServer: llama, ollamaServer: { address: "http://127.0.0.1:8002" } });
+    expect(await listModels(undefined, {}, () => {}, addresses)).toEqual([
+      { provider: "ollama", models: ["qwen3:8b"] },
+      { provider: "llamacpp", models: ["made-up-model.gguf"] },
+    ]);
+    expect(seen.sort()).toEqual(["http://127.0.0.1:8001/v1/models", "http://127.0.0.1:8002/v1/models"]);
+  });
+});
 
 describe("listModels", () => {
   it("asks only the providers that are set up, and Ollama, which needs no key", async () => {

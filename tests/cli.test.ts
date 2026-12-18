@@ -5802,22 +5802,41 @@ describe("tachi with a llamacpp lead and the stand-in llama.cpp server", { timeo
     expect(alive(own.pid!)).toBe(true);
   });
 
+  // Answers.md item 68: the window's close stops what the launch started, W126 said on stderr once the window has gone.
+  it("starts the llamacpp server for a prompt in the window, and stops it and its child at the window's close", async () => {
+    const p = await place("child");
+    const w = windowLater("--lead", "llamacpp", p.env);
+    await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain("llamacpp"), { timeout: 15_000 });
+    w.write("hi");
+    await sleep(200);
+    w.write("\r");
+    await vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain("hello"), { timeout: 30_000 });
+    expect(p.starts()).toHaveLength(1);
+    expect(stripVTControlCharacters(w.stderr())).not.toContain(stoppedServer("llamacpp"));
+    expect(await w.exit()).toBe(0);
+    expect(stripVTControlCharacters(w.stderr())).toContain(`${stoppedServer("llamacpp")}\n`);
+    const ids = p.pids();
+    expect(ids).toHaveLength(2); // the stand-in and its child
+    await goneSoon(ids);
+  });
+
   it("ends the launch with W119 for --lead llamacpp with no llamaServer setting", () => {
     const r = tachi("--lead", "llamacpp", "-p", "hi");
     expect(r.code).toBe(1);
     expect(r.stderr).toBe(`${noServerSetting(shownFile())}\n`);
   });
 
-  it("holds W118 in the help: llamacpp in the --lead list, with its lines under it", () => {
+  it("holds W118 in the help: llamacpp in the --lead list, its lines after the chatgpt line", () => {
     expect(tachi("--help").stdout).toContain(
       [
         "  --lead <spec>     anthropic:<model> | chatgpt:<model> | openai:<model> | openrouter:<model>",
         "                    | kimi:<model> | ollama:<model> | llamacpp[:<model>] (or set TACHI_LEAD)",
+        "                    chatgpt: uses your ChatGPT plan; openai: uses OPENAI_API_KEY",
         '                    llamacpp uses the llama.cpp server at "llamaServer" in settings.json;',
         '                    ollama uses the one at "ollamaServer" when settings.json has it. Each',
         '                    holds an "address" and may hold a "command": Tachikoma starts the server',
         "                    with it when nothing answers, and stops at the end what it started",
-        "                    chatgpt: uses your ChatGPT plan; openai: uses OPENAI_API_KEY",
+        "  --mode <mode>",
       ].join("\n"),
     );
   });

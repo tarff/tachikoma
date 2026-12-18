@@ -69,7 +69,7 @@ import { readKeybindings } from "../../src/keybindings.js";
 import { History } from "../../src/tui/history.js";
 import { AnthropicProvider } from "../../src/providers/anthropic.js";
 import { LocalServers } from "../../src/providers/localServers.js";
-import { listModels, type ModelGroup } from "../../src/providers/models.js";
+import { listModels, type ModelGroup, serverAddresses } from "../../src/providers/models.js";
 import { OpenAIProvider } from "../../src/providers/openai.js";
 import { createProvider } from "../../src/providers/registry.js";
 import { judgeOf } from "../../src/safety/judge.js";
@@ -22365,7 +22365,8 @@ describe("the window with a llamacpp lead and the stand-in llama.cpp server", ()
   async function picker(address: string): Promise<AppProps["listModels"]> {
     vi.stubEnv("TACHI_DATA_DIR", path.join(tempDir("tachi-app-llama-"), "data"));
     const nothing = `http://127.0.0.1:${await freePort()}`;
-    return (signal, warn) => listModels(signal, {}, warn, { llamaServer: address, ollamaServer: nothing });
+    const addresses = serverAddresses({ llamaServer: { address }, ollamaServer: { address: nothing } });
+    return (signal, warn) => listModels(signal, {}, warn, addresses);
   }
 
   it("opens with a llamacpp lead and a stopped server, starting nothing and showing no context size", async () => {

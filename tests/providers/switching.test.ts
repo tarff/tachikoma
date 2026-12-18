@@ -34,10 +34,13 @@ describe("modelName", () => {
     expect(modelName("ollama:qwen3:8b")).toBe("qwen3:8b");
   });
 
-  // Release 12c plan, step 24: a switch from or to llamacpp alone, which names no model of its own (step 23).
-  it("gives llamacpp alone no name", () => {
-    expect(modelName("llamacpp")).toBe("");
+  // Release 12c plan, step 24: a switch from or to llamacpp alone, which names no model of its own (step 23), names it
+  // as the user wrote it (answers.md item 68).
+  it("names llamacpp alone as written", () => {
+    expect(modelName("llamacpp")).toBe("llamacpp");
     expect(canonicalName("llamacpp")).toBeUndefined();
+    expect(fields({ from: "llamacpp", to: "llamacpp:qwen3.gguf" })).toMatchObject({ from_model: "llamacpp", to_model: "qwen3.gguf" });
+    expect(fields({ from: OPUS, to: "llamacpp" })).toMatchObject({ from_model: "claude-opus-5-5", to_model: "llamacpp" });
   });
 });
 

@@ -92,7 +92,7 @@ import { Memory, type MemoryState, NO_UV } from "./memory/memory.js";
 import { memoryPaths, roomName } from "./memory/paths.js";
 import { Saver } from "./memory/saver.js";
 import { LocalServers } from "./providers/localServers.js";
-import { listModels } from "./providers/models.js";
+import { listModels, serverAddresses } from "./providers/models.js";
 import { createProvider } from "./providers/registry.js";
 import { startClaudeBox } from "./sandbox/claudeBox.js";
 import { boxCheck, dropIfNothing, reviewCommand } from "./sandbox/copies.js";
@@ -159,11 +159,11 @@ after asking
 Options:
   --lead <spec>     anthropic:<model> | chatgpt:<model> | openai:<model> | openrouter:<model>
                     | kimi:<model> | ollama:<model> | llamacpp[:<model>] (or set TACHI_LEAD)
+                    chatgpt: uses your ChatGPT plan; openai: uses OPENAI_API_KEY
                     llamacpp uses the llama.cpp server at "llamaServer" in settings.json;
                     ollama uses the one at "ollamaServer" when settings.json has it. Each
                     holds an "address" and may hold a "command": Tachikoma starts the server
                     with it when nothing answers, and stops at the end what it started
-                    chatgpt: uses your ChatGPT plan; openai: uses OPENAI_API_KEY
   --mode <mode>     when to ask before acting (default: ask):
                     ask: before each write and shell command, and before anything outside the project
                     project: before shell commands and anything outside the project
@@ -1610,11 +1610,7 @@ if (parsed.print !== undefined) {
       makeProvider,
       login: accountCommand,
       // With the two server settings' addresses (release 12c plan, step 24); the list never starts a server.
-      listModels: (signal, warn) =>
-        listModels(signal, process.env, warn, {
-          ...(loaded.settings.llamaServer && { llamaServer: loaded.settings.llamaServer.address }),
-          ...(loaded.settings.ollamaServer?.address !== undefined && { ollamaServer: loaded.settings.ollamaServer.address }),
-        }),
+      listModels: (signal, warn) => listModels(signal, process.env, warn, serverAddresses(loaded.settings)),
       bindAsk: (fn) => {
         ask = fn;
       },
@@ -1718,14 +1714,17 @@ if (parsed.print !== undefined) {
     )
     .then(() => hooks.stopAsync())
     .then(() => servers.stopAll())
-    .then(() => {
-      serverNote = (line) => console.error(gray(line)); // the window has closed
-      localServers.stop();
-    })
     .then(async () => {
       if (!kit) return;
       await tasks.finishing();
       const kept = await endWriters({ data, boxes: sandbox !== "off" }).catch(() => 0);
       if (kept) console.error(keptLine(kept));
+    })
+    // The local model servers last, once the writers have ended (answers.md item 68): the close closes every task first
+    // (queue.ts, closeAll), but a window that ended without its close, its tasks still running, may have a writer on a
+    // llama.cpp worker. W126 goes to stderr, the window having gone.
+    .finally(() => {
+      serverNote = (line) => console.error(gray(line));
+      localServers.stop();
     });
 }
