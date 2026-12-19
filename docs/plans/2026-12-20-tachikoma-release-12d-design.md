@@ -97,19 +97,36 @@ bytes call.
   by name only once the program is known ended (limit L2).
 - **Recovery after a relaunch now knows it too** (option chosen: "Log more, protect them"). Today
   the merge log records only each temporary name, so recovery removes every leftover by name, even
-  a file the box said was someone else's. From this release the merge log also records each file's
-  answer, before the next file's record is sent: made, with the hash written, or "name taken".
-  Recovery then:
+  a file the box said was someone else's. From this release a streamed merge's log also records
+  each file's answer:
+  - **A marker** for the streamed form, written to disk before its first "staged" row. Logs without
+    it (older merges, merges written on the host, the one-file route through a box) keep today's
+    recovery unchanged, so an old log is never half cleaned and then marked undone.
+  - **Each answer row is on disk before the next file is sent:** the answer callback is awaited
+    (today's `known` callback returns nothing and carries no hash, `src/exec/workspace.ts`); live
+    ownership is updated first, then the row is appended and flushed; a failed append or flush stops
+    the stream. A torn last row is dropped, as the log's reader does today.
+  - **The answers:** "made", with the hash written; "name taken"; "made but failed" (the box made
+    the file, then a write, flush or close failed, or the hash written was not the planned one),
+    with the hash written when there is a trustworthy one. Every answer but a plain "made" ends the
+    stream.
+  Recovery reads the answers in the log's forward "staged" order (the order the files are sent in;
+  checked against `swapMany`), decides each name, and only then runs the undo, which walks the
+  files in reverse. Names left by an interrupted undo keep their own clean-up pass. Recovery then:
   - leaves a name logged "name taken";
-  - removes a name logged "made" only while the file there still has the hash written, and leaves
-    it otherwise;
-  - leaves every name after the first one with no answer row, as with one file at a time those were
-    never sent (the files are sent in the order of their "staged" rows, so the log shows which is
-    first);
-  - removes the first name with no answer row by name, as today (limit L2: it may be the file sent
-    with its answer lost, or one whose answer was not logged before the process died).
-  The cost of the added rows is part of the timing run (the merge log is held open since release
-  12b's step 10b; a row per file was measured slow before that, and must not be again).
+  - removes a name logged "made", or "made but failed" with a hash, only while the file there still
+    has that hash (an unreadable file is left, never removed by name instead); a file with the same
+    bytes put there by someone else would be removed too;
+  - removes a name logged "made but failed" with no hash by name (limit L2);
+  - after an answer that ends the stream, leaves every later name alone: they were never sent;
+  - after a plain "made", or when there is no answer at all, removes the next name by name, and
+    leaves every name after it alone (limit L2: it may be the file sent with its answer lost, or a
+    file never sent because the process died between logging one answer and sending the next; the
+    user's choice, "Remove by name", rather than a "sending" row before each file).
+  The answer rows are independent of today's "after" rows, which still alone decide whether a
+  target was moved and needs putting back. The cost of the added rows is part of the timing run
+  (the merge log is held open since release 12b's step 10b; a row per file was measured slow before
+  that, and must not be again).
 - **When the program's end cannot be confirmed:** nothing is removed; the sandbox turns off with
   today's line for a stop that could not reach the box (`src/sandbox/executor.ts`); the merge ends
   "not undone" with today's words; the log keeps every temporary name and answer, and the next
@@ -117,7 +134,8 @@ bytes call.
 - **Known limits carried forward from the faster-merge plan,** stated in the README's merge limits:
   - **L1:** a stop command that ran in the box (`killLine`, `src/sandbox/executor.ts`, which ends
     with `exit 0`) is taken as the writer stopped; nothing checks that it really ended.
-  - **L2:** the one file sent with its answer lost is removed by name.
+  - **L2:** the one file sent with its answer lost is removed by name; after a crash, so is the file
+    after the last logged "made", sent or not, and a "made but failed" file with no hash.
   - **L4:** recovery's "is a box running over this folder" check (`boxOver`) counts some Docker
     failures as no box; older boxes without the folder label are not seen; and recovery takes only
     records whose process has ended, so a second launch while the first still runs does not recover
@@ -161,15 +179,19 @@ line only"):
   request still waits, and goes quiet when the last one stops (Esc or Ctrl-C), without stopping the
   server; a request that joins again later picks up at the next whole minute from the start. The
   wait for a server Tachikoma did not start is shared the same way, by server, so two requests
-  waiting on it give one note; after the first check, a request looks again for a start another
-  request made meanwhile and joins it.
+  waiting on it give one note; its clock ends when the last of them stops, and the next request
+  starts a new one. After the first check, a request looks again for a start another request made
+  meanwhile and joins it. Each request keeps its own stop, and a server Tachikoma did not start is
+  still never replaced.
 - **When it stops:** at once when the server is ready, when the start command ends (before the last
   check and the output wait that follow), when the wrong server answers, when the server goes away,
   when the wait ends in any error, and at the session's end.
 - **The last line:** taken afresh at each note from the output Tachikoma already keeps for W124 (the
-  start command ended): the latest line that is not blank, an unfinished line (progress written
-  with carriage returns, no newline yet) counting, with control characters removed, never cut
-  (option chosen: "Whole, cleaned"). W124 is not changed. "Its last line: ..." is left off when the
+  start command ended): the latest line that is not blank, an unfinished line counting, progress
+  written with carriage returns split at each one, terminal escape sequences and other control
+  characters removed, and not cut further by the note (option chosen: "Whole, cleaned"). What is
+  kept is the last 30,000 characters of the output (`MAX_TOOL_OUTPUT`, `src/exec/tail.ts`), so a
+  longer line shows its kept end. W124 is not changed. "Its last line: ..." is left off when the
   server printed nothing, and on the `#loading` path, where Tachikoma has no output to show.
 - **Ollama** gets the same words with its name. It has no "loading" answer (its port stays closed
   until it is ready), so its note is tested through `#wait` with nothing answering.
@@ -195,8 +217,8 @@ Option chosen: "Yes, run it".
   - the time from the start line to the ready line, recorded, so the README's figure is this
     check's own.
 - **Said to the user when asking:** the test kills any llama program that appears while it runs,
-  one the user starts included, and it has no time limit (the stop line and Ctrl-C end a run that
-  hangs).
+  one the user starts included; it has no time limit (the stop line and Ctrl-C end a run that
+  hangs); and Ctrl-C can cut its own clean-up short, after which llama-server is looked for by hand.
 
 ## 4. README
 
@@ -209,7 +231,8 @@ Wordings approved on 2026-12-20.
   > conversation's; after `/branch`, only the branch's own, none at first, and the original's are
   > readable again once you `/resume` it. `tachi review` lists them all either way.
 
-  This is what the code does today (`leadKept`, `src/core/writer.ts`; the window's switch,
+  The list is read afresh just after the switch, so the README does not promise it the instant the
+  switch happens. This is what the code does today (`leadKept`, `src/core/writer.ts`; the window's switch,
   `src/tui/app/queue.ts`; the launch's list for `-c` and `-r`, `src/cli.tsx`).
 - **"Local model servers' limits":** if the real check passes, the bullet "The real llama.cpp start
   has not been checked through Tachikoma" is replaced by the approved bullet below, with
@@ -246,7 +269,7 @@ plan.
    slow reader, a blocked read and a blocked write, and recovery leaving a "name taken" file, a
    changed "made" file and every never-sent file alone. Recovery's tests tell apart Docker's state
    unknown, Docker missing, Docker stopped, a labelled box running and a writer process still
-   alive. Today's tests that count one raw call per file (`tests/sandbox/merge.test.ts`,
+   alive; and an older log and a host or one-file log keep today's recovery. Today's tests that count one raw call per file (`tests/sandbox/merge.test.ts`,
    `tests/sandbox/boxBytes.test.ts`) are converted, their fault cases and log-order checks kept.
    After the tests pass, each safety check is broken on purpose to show its test catches it.
 3. The real-Docker merge check, with the user's OK first: a file of every byte value and a CRLF
@@ -298,3 +321,27 @@ A read-only Codex review of 068456c5 against the code. Its points, and where eac
 - **The README's "about 8 seconds"** must be the live check's own figure (section 4).
 - **The `/resume` and `/branch` wording:** a branch can gain its own kept copies; the user chose the
   corrected wording (section 4).
+
+## The Codex re-check (2026-12-20)
+
+A read-only, fixes-only Codex re-check of bdcbb368. It found the earlier points handled except:
+
+- **An answer that ends the stream** ("name taken", a failure, a wrong hash) means every later name
+  was never sent; the first rule would have removed the next one: fixed (section 1).
+- **The name after the last answer may never have been sent:** the user chose "Remove by name", as
+  limit L2 (section 1).
+- **Older logs and other write routes** have no answer rows: a marker for the streamed form; the
+  others keep today's recovery (section 1).
+- **The answer row must be awaited and flushed before the next send,** a failed write stopping the
+  stream; a torn row; a file made but failed: section 1.
+- **Recovery must decide each name in forward order before the undo walks back:** section 1.
+- **"Never cut" against the kept 30,000 characters; control and escape characters; carriage-return
+  progress:** section 2.
+- **The clock of a wait for a server Tachikoma did not start** ends with its last request: section 2.
+- **Ctrl-C can cut the live test's clean-up short:** said when asking (section 3).
+- **`/resume` reads the list just after the switch:** the README does not promise it at once
+  (section 4).
+
+It confirmed that the "staged" rows follow the order files are sent in, that the host can compute
+the hash the box gives (both SHA-256 of the raw bytes), and that case-only plans, changed files and
+deletes fit the design.
