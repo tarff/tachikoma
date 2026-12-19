@@ -3,7 +3,9 @@
 Release 12d is the small release after release 12. It holds what was left over from releases 12b and
 12c, plus one new note found while looking into 12c's llama.cpp hang. Release 12c is merged
 (PR #38, 1fda5ce4). Every choice below was the user's, on 2026-12-20, from options offered. The
-design was shown in four sections, each approved.
+design was shown in four sections, each approved, and committed (068456c5). A read-only Codex review
+of that version against the code found the points in "The Codex review"; the user's four choices on
+them are folded in below and listed there.
 
 ## In plain words
 
@@ -13,7 +15,7 @@ design was shown in four sections, each approved.
    longer a silent wait.
 3. **A real check of Tachikoma starting the user's llama.cpp server,** which 12c could not finish.
 4. **README updates:** which kept copies the lead reads after `/resume` and `/branch`, the server
-   bullets, the plan line for Kimi Code, and the new merge times.
+   bullets, the plan line for Kimi Code, and the new merge times and limits.
 
 **Not in this release:** Kimi Code as a worker (option chosen: "Leave Kimi out"; it needs a paid
 login to check), the batched undo, and the merge's finish (130.6 s of the 2,000-file merge).
@@ -43,40 +45,100 @@ PowerShell again. The environment was the one Tachikoma gives commands, unchange
 
 Option chosen: "One stream, as planned". This is step 6 of the faster-merge plan of release 12b
 (`~/.claude/orch/Agent Harness/2026-12-15-release-12b-fast-merge/plan-v8.md`, "Step 6. New files'
-bytes in one stream"), built as designed there, after that plan's three Codex reviews. Steps 4 and
-5 of that plan, which it relies on, are built and merged (release 12b, PR #37). The planner reads
-that step in full; what follows is its outline.
+bytes in one stream"; its known limits L1 to L4 and its ownership table are in the same plan),
+built as designed there, with the changes below. Steps 4 and 5 of that plan, which it relies on,
+are built and merged (release 12b, PR #37). The planner reads that step in full, and checks every
+code reference in it against today's code, as some line numbers have moved.
 
-- **Today:** the batched swap (`swapMany`, `src/sandbox/boxWorkspace.ts`) writes each new file's
-  contents with one raw-byte call into the box: 2,000 calls for 2,000 files, about 0.135 s each
-  (the fast-merge run's step 10d report, section 9.6: 269.4 s over 2,000 calls).
-- **After:** one call streams every new file.
-  - **The wire:** the framed header (each new file's temporary name and bits, by position, and the
-    limit), then binary records: a file's position, pieces each saying its length first and none
-    longer than the limit, an end mark. The limit is the take's own, `takeLimit()`.
-  - **The box's helper** (`src/sandbox/helper.ts`) makes a file only when its record starts, as the
-    raw-byte program does today: new names only, no link followed, the bits asked for plus the
-    owner's read and write. It writes and flushes each file, then answers its identity and the
-    hash of the bytes written, one answer per file as it finishes, so a call cut short still says
-    which files were made. It refuses positions out of order, repeated or missing, a piece over the
-    limit, and bytes after the end, and makes nothing once its input ends.
-  - **The host** reads each source file as a stream, never whole. A written hash that is not the
-    hash the check planned fails the swap there; the final check still re-reads every new file.
-  - **The program ending early:** the host stops sending, closes the source file it has open, and
-    reports the program's own error and exit code.
-- **What the undo knows about each name** comes only from the box's per-file answers: made (with
-  its identity), "name taken", or never begun. A record begun with no answer is "sent, answer
-  lost": removed by name only once the program is known ended. This is today's known limit L2.
+**Today:** the batched swap (`swapMany`, `src/sandbox/boxWorkspace.ts`) writes each new or changed
+file's contents with one raw-byte call into the box: 2,000 calls for 2,000 files, about 0.135 s
+each (the fast-merge run's step 10d report, section 9.6: 269.4 s over 2,000 calls). Case-only
+rename plans keep the one-file route (`src/sandbox/merge.ts`), and a batch of deletes only sends no
+bytes call.
+
+### The stream
+
+- **One call** carries every new or changed file's contents, through the existing send-and-read
+  route (`talkInGroup`, `src/sandbox/executor.ts`, with its kill and wait) and the existing framed
+  loader (`TALK`, `src/sandbox/boxWorkspace.ts`).
+- **The wire:** the framed header (each file's temporary name and bits, by position, and the
+  limit), then binary records: a file's position, pieces each saying its length first and none
+  longer than the limit, an end mark. The limit is the take's own, `takeLimit()`. The helper keeps
+  partial input across chunk boundaries; positions on the wire map back to the merge's own
+  positions as the finish's answers do today, deletes in between included.
+- **One file at a time** (option chosen: "Wait per file"): the host sends a file's record, then
+  waits for the box's answer on it before sending the next. Only one file is ever "sent, answer
+  lost", as today with one call per file, and a wrong hash stops the merge at that file.
+- **The box's helper** (`src/sandbox/helper.ts`) makes a file only when its record starts: new names
+  only (exclusive create), no link followed at the temporary name, the bits asked for plus the
+  owner's read and write. It writes in a loop until every byte is written (a write that makes no
+  progress is a failure), flushes, closes, and answers the file's identity and the hash of the bytes
+  written. Only "name taken" at the exclusive create means "taken". A file made before a write,
+  flush or close failed still answers its identity when it can; one with no identity stays "lost".
+  The handle is closed on every way out, and nothing more is made after a failure or once input
+  ends. It refuses positions out of order, repeated or missing, a piece over the limit, bytes after
+  the end, and a bad limit (the guard in "Words").
+- **The host** reads each source file as a stream, never whole, through a sender that makes the next
+  piece only when there is room for it, so queued data stays bounded; the answer reader is bounded
+  too. The host checks each answer: malformed, repeated, early, missing and trailing answers are
+  refused, and a clean exit alone never counts as every file written. A valid identity is recorded
+  before a hash mismatch fails the swap, so the undo can still use it. The final check still
+  re-reads every new file against the planned hash.
+- **"Sent"** means the host has begun to hand the record's position to the program's input. A
+  source that cannot be opened before that stays "never sent".
+- **The program ending early:** the host stops sending, closes the open source file, and waits for
+  that close before the call returns, without making the call's end wait on a sender that is itself
+  waiting for the program. The error reported keeps the helper's own message and exit code.
+
+### What the undo and recovery know
+
+- **The merge's own undo** (same process) knows each name from the box's answers: made (with its
+  identity), "name taken", or never sent; and the one file that may be "sent, answer lost", removed
+  by name only once the program is known ended (limit L2).
+- **Recovery after a relaunch now knows it too** (option chosen: "Log more, protect them"). Today
+  the merge log records only each temporary name, so recovery removes every leftover by name, even
+  a file the box said was someone else's. From this release the merge log also records each file's
+  answer, before the next file's record is sent: made, with the hash written, or "name taken".
+  Recovery then:
+  - leaves a name logged "name taken";
+  - removes a name logged "made" only while the file there still has the hash written, and leaves
+    it otherwise;
+  - leaves every name after the first one with no answer row, as with one file at a time those were
+    never sent (the files are sent in the order of their "staged" rows, so the log shows which is
+    first);
+  - removes the first name with no answer row by name, as today (limit L2: it may be the file sent
+    with its answer lost, or one whose answer was not logged before the process died).
+  The cost of the added rows is part of the timing run (the merge log is held open since release
+  12b's step 10b; a row per file was measured slow before that, and must not be again).
 - **When the program's end cannot be confirmed:** nothing is removed; the sandbox turns off with
   today's line for a stop that could not reach the box (`src/sandbox/executor.ts`); the merge ends
-  "not undone" with today's words; the log keeps every temporary name, and the next launch's
-  recovery removes them once no box runs over the folder. The take and the one-file route are not
-  changed.
-- **Success measure:** the merge timed again with the fast-merge run's scripts (`merge-time-10d.mjs`,
-  `merge-time-d-10d.mjs`): 2,000 added files, 300 files, and the undo. From the figures above, the
-  2,000-file merge might come down from 485.6 s to roughly 3.5-4 minutes; that is an estimate, and
-  only the measurement counts. If the gain is small, the user is told plainly before the README
-  states any figure.
+  "not undone" with today's words; the log keeps every temporary name and answer, and the next
+  launch's recovery acts on them as above, once no box runs over the folder.
+- **Known limits carried forward from the faster-merge plan,** stated in the README's merge limits:
+  - **L1:** a stop command that ran in the box (`killLine`, `src/sandbox/executor.ts`, which ends
+    with `exit 0`) is taken as the writer stopped; nothing checks that it really ended.
+  - **L2:** the one file sent with its answer lost is removed by name.
+  - **L4:** recovery's "is a box running over this folder" check (`boxOver`) counts some Docker
+    failures as no box; older boxes without the folder label are not seen; and recovery takes only
+    records whose process has ended, so a second launch while the first still runs does not recover
+    it.
+  - No link is followed at the temporary name only: a parent folder replaced by a link between the
+    walk and the open, and a second hard link to a staged file, are not caught. The host's source
+    is opened as today (a source replaced after the check is caught by the hash, but its bytes have
+    already gone into the box).
+- **Writes cannot be stopped part way,** as today (the last stop point is before the merge's write,
+  `src/core/writer.ts`; README merge limits): a blocked source read or a blocked helper holds the
+  merge. Tests cover a blocked read, a blocked write and the session's end; no new stop policy.
+
+### Success measure
+
+The merge timed again with the fast-merge run's scripts (`merge-time-10d.mjs`,
+`merge-time-d-10d.mjs`): 2,000 added files, 300 files, and the undo. The scripts' per-stage timing
+was written for the finish's request-and-answer shape; it is checked against the new sender before
+any stage figure is compared, and the whole merge's elapsed time is the main figure. From the
+figures above, removing all 269.4 s from 485.6 s would leave 216.2 s before the stream's own cost,
+so roughly 3.5-4 minutes; that is an estimate, and only the measurement counts. If the gain is
+small, the user is told plainly before the README states any figure.
 
 ## 2. The "still not ready" note
 
@@ -86,70 +148,107 @@ line only"):
 > The llama.cpp server is still not ready after 60 s. A busy graphics card or a first load from
 > disk can slow it down. Its last line: `<line>`
 
-- **Where:** `src/providers/localServers.ts`, the wait for a start Tachikoma made (`#wait`) and the
-  wait for a server it did not start that answers "loading" (`#loading`); the words in
+- **Where:** `src/providers/localServers.ts`, around the wait for a start Tachikoma made (`#wait`)
+  and the wait for a server it did not start that answers "loading" (`#loading`); the words in
   `src/providers/localText.ts` beside W120 to W126.
-- **When:** first 60 s after that wait began, which is three times the slowest normal start
-  measured (20 s, cold, the 12c design's checks, `checks-a-results.md` line 383). Then once each
-  minute with the time so far: "after 2 min", "after 3 min", and so on. It stops when the server is
-  ready, when its start command ends, when the wait is stopped (Esc or Ctrl-C) and at the session's
-  end.
-- **One note per start,** however many requests share it.
-- **The last line** is the last line of the output Tachikoma already keeps for W124 (the start
-  command ended). "Its last line: ..." is left off when the server printed nothing, and on the
-  `#loading` path, where Tachikoma has no output to show.
-- **Ollama** gets the same words with its name.
-- **Where it shows:** as the other server notes do: grey in the window, on standard error with `-p`.
-- **Tests:** a stand-in server that keeps answering "Loading model", with the 60 s made shorter for
-  the test only.
+- **Its own clock:** the note runs on a timer of its own, by elapsed time, not by counting checks,
+  as one check can wait for good on a server that accepts a connection and never replies. First at
+  60 s after that wait began, which is three times the slowest normal start measured (20 s, cold,
+  the 12c design's checks, `checks-a-results.md` line 383); then once each minute with the time so
+  far, "after 2 min", "after 3 min", and so on, one note per minute with no burst after a late tick.
+  The first check before either wait is not covered.
+- **Who waits:** one note per start, however many requests share it. It shows while at least one
+  request still waits, and goes quiet when the last one stops (Esc or Ctrl-C), without stopping the
+  server; a request that joins again later picks up at the next whole minute from the start. The
+  wait for a server Tachikoma did not start is shared the same way, by server, so two requests
+  waiting on it give one note; after the first check, a request looks again for a start another
+  request made meanwhile and joins it.
+- **When it stops:** at once when the server is ready, when the start command ends (before the last
+  check and the output wait that follow), when the wrong server answers, when the server goes away,
+  when the wait ends in any error, and at the session's end.
+- **The last line:** taken afresh at each note from the output Tachikoma already keeps for W124 (the
+  start command ended): the latest line that is not blank, an unfinished line (progress written
+  with carriage returns, no newline yet) counting, with control characters removed, never cut
+  (option chosen: "Whole, cleaned"). W124 is not changed. "Its last line: ..." is left off when the
+  server printed nothing, and on the `#loading` path, where Tachikoma has no output to show.
+- **Ollama** gets the same words with its name. It has no "loading" answer (its port stays closed
+  until it is ready), so its note is tested through `#wait` with nothing answering.
+- **Where it shows:** as the other server notes do: grey in the window, on standard error with
+  `-p`, and with `-p --json` as a `note` event on standard output, as notes are today.
+- **Tests:** stand-in servers that keep answering "Loading model", that accept and never reply, and
+  that stay closed (Ollama); shared starts with one and with several requests, the last one
+  stopping, one rejoining; the clock made shorter for the tests only.
 
 ## 3. The real llama.cpp check
 
 Option chosen: "Yes, run it".
 
-- `tests/live/llama.live.test.ts` is run once (`TACHI_LIVE_LLAMA=1`): Tachikoma's own code starts the
+- `tests/live/llama.live.test.ts` is run once (`TACHI_LIVE_LLAMA=1`, with
+  `TACHI_LIVE_LLAMA_STOP_GB` and `TACHI_LIVE_LLAMA_SAMPLES_FILE`): Tachikoma's own code starts the
   server from the user's settings, sends one one-line request, stops it, and checks nothing is
   left. The user is asked first, gives the free-RAM stop line (11.6 GB last time), and the
   screensaver is confirmed off.
-- **The test's own pre-check gains one rule:** it refuses to start while a screensaver (`*.scr`) is
-  running, and names it.
+- **The test gains:**
+  - a pre-check that refuses to start while a screensaver (`*.scr`) is running, and names it;
+  - the new note allowed between the start and ready lines (today it expects the exact list of
+    lines, so a start over 60 s would fail it), each one checked;
+  - the time from the start line to the ready line, recorded, so the README's figure is this
+    check's own.
+- **Said to the user when asking:** the test kills any llama program that appears while it runs,
+  one the user starts included, and it has no time limit (the stop line and Ctrl-C end a run that
+  hangs).
 
 ## 4. README
 
 Wordings approved on 2026-12-20.
 
 - **After the sentence saying the lead's file tools may read, never write, a writer's kept versions
-  with the sandbox off** (option chosen: "Full"):
+  with the sandbox off** (option chosen: "Corrected", after the Codex review):
 
   > Those are the kept copies of the conversation open now: after `/resume`, the resumed
-  > conversation's; after `/branch`, none, as a branch starts with none of its own, and the
-  > original's are readable again once you `/resume` it. `tachi review` lists them all either way.
+  > conversation's; after `/branch`, only the branch's own, none at first, and the original's are
+  > readable again once you `/resume` it. `tachi review` lists them all either way.
 
-  This is what the code does today (`leadKept`, `src/core/writer.ts`; the launch's list for `-c` and
-  `-r`, `src/cli.tsx`).
+  This is what the code does today (`leadKept`, `src/core/writer.ts`; the window's switch,
+  `src/tui/app/queue.ts`; the launch's list for `-c` and `-r`, `src/cli.tsx`).
 - **"Local model servers' limits":** if the real check passes, the bullet "The real llama.cpp start
-  has not been checked through Tachikoma" is replaced by:
+  has not been checked through Tachikoma" is replaced by the approved bullet below, with
+  `<measured>` the check's own start-to-ready time:
 
   > **A busy graphics card can hold a start for minutes.** On the PC Tachikoma was built on, a 3D
   > screensaver kept llama-server at "Loading model" for over 7 minutes; with it stopped, the same
-  > start through Tachikoma was ready in about 8 seconds.
+  > start through Tachikoma was ready in about `<measured>` seconds.
 
-  The bullet "A loading server is waited for with no time limit" gains a sentence saying the note
+  If the measured time is far from 8 s, the user is shown the bullet again before it goes in. The
+  bullet "A loading server is waited for with no time limit" gains a sentence saying the note
   appears after 60 s.
 - **"Local model servers":** the waiting paragraph names the new note.
+- **The box merge's limits** (README "Writers' limits", the lines saying contents go in one file per
+  call, and the lines on removal by name): one stream, the limits L1, L2 and L4 as above, and what
+  recovery now leaves alone.
+- **The box merge's times** where the README gives them, from the new measurement.
 - **The plan:** the "small release after 12" line becomes this release (done once merged), and
   Kimi Code as a worker moves to later, once a paid login is there to check it.
-- **The box merge's times** where the README gives them, from the new measurement.
+
+Any README sentence beyond the approved ones above is shown to the user for approval with the
+plan.
 
 ## Order and checks
 
 1. The server note and its tests.
 2. The bytes stream, in the faster-merge plan's order: the box's helper with its own tests, then
-   the host's sender, then the merge using it. The tests are that plan's step 6 list (every byte
-   value, CRLF and LF, a file in several pieces, a source changed after the check, the program
-   ending early, the lost answer pinned as limit L2, a stop that cannot reach the box, the next
-   launch's clean-up). After they pass, each safety check is broken on purpose to show its test
-   catches it.
+   the host's sender, then the merge using it, then the merge log's answer rows and recovery. The
+   tests are that plan's step 6 list (every byte value, CRLF and LF, a file in several pieces, a
+   source changed after the check, the program ending early, the lost answer pinned as limit L2, a
+   stop that cannot reach the box, the next launch's clean-up) plus: a failure after some bytes are
+   written, a partial file replaced before the undo, a name taken by a plain file, a dangling link
+   and a folder, the program exiting while the next record is being made, a large source against a
+   slow reader, a blocked read and a blocked write, and recovery leaving a "name taken" file, a
+   changed "made" file and every never-sent file alone. Recovery's tests tell apart Docker's state
+   unknown, Docker missing, Docker stopped, a labelled box running and a writer process still
+   alive. Today's tests that count one raw call per file (`tests/sandbox/merge.test.ts`,
+   `tests/sandbox/boxBytes.test.ts`) are converted, their fault cases and log-order checks kept.
+   After the tests pass, each safety check is broken on purpose to show its test catches it.
 3. The real-Docker merge check, with the user's OK first: a file of every byte value and a CRLF
    file land byte for byte.
 4. The merge timed again, with the user's OK first. The 2,000-file run took about 10 minutes of the
@@ -168,7 +267,34 @@ Wordings approved on 2026-12-20.
 
 ## Risks
 
-- The bytes stream is the largest new code and touches the undo; the plan's tests come first and
-  each safety check is broken on purpose.
+- The bytes stream is the largest new code and touches the undo and recovery; the tests come first
+  and each safety check is broken on purpose.
+- The merge log's answer rows add a write per file; the timing run shows their cost.
 - The note's 60 s may be too short for a very slow first load from disk; it only informs, it never
   stops the wait.
+
+## The Codex review (2026-12-20)
+
+A read-only Codex review of 068456c5 against the code. Its points, and where each went:
+
+- **Several files in flight at once** would widen limit L2: the user chose one file at a time
+  (section 1, "One file at a time").
+- **Recovery removes every leftover by name,** a "name taken" file included: the user chose to log
+  each answer and protect those files (section 1, "What the undo and recovery know").
+- **L1 and L4 were left out:** carried forward (same section).
+- **"Sent" undefined; partial writes; short writes; closing the source before returning; bounded
+  queues and answers; answer checks; position mapping:** section 1, "The stream".
+- **Wrong file names** (`src/core/merge*.ts`): the merge is `src/sandbox/merge.ts`, `mergeLog.ts`,
+  `mergeLock.ts`; fixed throughout.
+- **No-follow covers the temporary name only; hard links; the host's source:** stated as limits.
+- **Tests counting one raw call per file:** converted, not recounted (Order and checks, item 2).
+- **Timing scripts written for the finish's shape:** checked before stage figures are compared.
+- **Writes cannot be stopped part way:** stated, with tests, no new policy.
+- **The note:** its own clock; shared by every request waiting on a start or on a server Tachikoma
+  did not start; quiet when the last request stops; Ollama tested with its port closed; `-p --json`
+  stated; the last line's rules (user's choice: "Whole, cleaned") (section 2).
+- **The live test** expects an exact list of lines and does not time the start: both changed; its
+  kill of any llama program and its lack of a time limit are told to the user (section 3).
+- **The README's "about 8 seconds"** must be the live check's own figure (section 4).
+- **The `/resume` and `/branch` wording:** a branch can gain its own kept copies; the user chose the
+  corrected wording (section 4).
