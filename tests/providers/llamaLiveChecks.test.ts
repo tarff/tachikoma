@@ -9,6 +9,8 @@ import { ready, starting, stillNotReady, stoppedServer, stoppedWaiting } from ".
 const ADDRESS = "http://127.0.0.1:8080";
 const MINUTE = 60_000;
 const T0 = 1_000_000;
+// When the live test sends its request: before the start line, as Tachikoma's note clock starts before that line.
+const SENT = T0 - 50;
 
 const grey = (line: string, at: number): GreyLine => ({ line, at });
 const start = grey(starting("llamacpp", ADDRESS), T0);
@@ -20,7 +22,7 @@ const stopAt = (at: number) => grey(stoppedServer("llamacpp"), at);
 // fit shows in the difference.
 const fits = (greys: GreyLine[], stopped: boolean) => {
   const came = greys.map((g) => g.line);
-  return JSON.stringify(expectedLines(greys, ADDRESS, stopped)) === JSON.stringify(came);
+  return JSON.stringify(expectedLines(greys, ADDRESS, stopped, SENT)) === JSON.stringify(came);
 };
 
 describe("llamaChecks: the screensaver look", () => {
@@ -84,13 +86,22 @@ describe("llamaChecks: the grey lines", () => {
   });
 
   it("refuses a note that arrived sooner than the minutes it says", () => {
+    // Counted from the request.
     const end = readyAt(T0 + 5 * MINUTE);
-    expect(fits([start, note(1, T0 + MINUTE - 1), end], false)).toBe(false);
-    expect(fits([start, note(1, T0 + MINUTE), note(3, T0 + 3 * MINUTE - 1), end], false)).toBe(false);
-    expect(fits([start, note(2, T0 + MINUTE + 30_000), end], false)).toBe(false);
+    expect(fits([start, note(1, SENT + MINUTE - 1), end], false)).toBe(false);
+    expect(fits([start, note(1, SENT + MINUTE), note(3, SENT + 3 * MINUTE - 1), end], false)).toBe(false);
+    expect(fits([start, note(2, SENT + MINUTE + 30_000), end], false)).toBe(false);
     // At exactly the minutes it says, it fits.
-    expect(fits([start, note(1, T0 + MINUTE), note(3, T0 + 3 * MINUTE), end], false)).toBe(true);
+    expect(fits([start, note(1, SENT + MINUTE), note(3, SENT + 3 * MINUTE), end], false)).toBe(true);
   });
+
+  it(
+    "accepts a note that arrives just under m × 60 s after the start line but at least m × 60 s after the request",
+    () => {
+      const greys = [start, note(1, T0 + MINUTE - 3), note(2, T0 + 2 * MINUTE - 3), readyAt(T0 + 3 * MINUTE)];
+      expect(fits(greys, false)).toBe(true);
+    },
+  );
 
   it("gives the seconds from the start line to the ready line", () => {
     const greys = [start, note(1, T0 + MINUTE), readyAt(T0 + 80_100), stopAt(T0 + 90_000)];

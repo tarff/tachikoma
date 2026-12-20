@@ -42,7 +42,8 @@ import { expectedLines, type GreyLine, screensavers, startToReady } from "./llam
 // the graphics card busy and the server stalled at "Loading model" (the design, "What 12c's hang turned out to be").
 // It allows the "still not ready" note between the start and ready lines, each one checked (llamaChecks.ts):
 // llama.cpp's note for a whole number of minutes, with or without its last line, the minutes rising and free to skip
-// one, each note arriving no sooner than that many minutes after the start line; both endings are kept as before. And
+// one, each note arriving no sooner than that many minutes after the request was sent (Tachikoma's note clock starts
+// just before the start line is said); both endings are kept as before. And
 // it prints the time from the start line to the ready line and adds it to the samples file, so the README's figure is
 // this check's own.
 
@@ -281,6 +282,7 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
     timer = setInterval(() => void sample(), SAMPLE_MS);
 
     const ask: Message[] = [{ role: "user", parts: [{ type: "text", text: "Say hello in one word." }] }];
+    const sent = Date.now(); // before Tachikoma's note clock starts: the notes' minutes count from here
     const reply = await createProvider("llamacpp", { servers })
       .complete({ system: "You are a test assistant.", messages: ask, tools: [], signal: stop.signal })
       .catch((err: unknown) => (err instanceof Error ? err : new Error(String(err))));
@@ -317,11 +319,11 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
     if (started.length) {
       // A command still running at the stop: the server object stopped it, and said so.
       expect(started).toHaveLength(1);
-      expect(lines).toEqual(expectedLines(greys, server.address, true));
+      expect(lines).toEqual(expectedLines(greys, server.address, true, sent));
     } else {
       // A command that started the server and ended, as a launcher does, leaves the server object nothing to stop (the
       // plan's A20): the server was stopped by the test's kill.
-      expect(lines).toEqual(expectedLines(greys, server.address, false));
+      expect(lines).toEqual(expectedLines(greys, server.address, false, sent));
       const stopped = killed.map((p) => `${p.name} (${p.pid})`);
       expect(stopped, "no llama.cpp program was running at the stop for the test to stop").not.toEqual([]);
     }
