@@ -86,6 +86,7 @@ export interface MergeLog {
 
 const windows = process.platform === "win32";
 const NAME = /^merge-(\d+)\.jsonl$/;
+const SHA256 = /^[0-9a-f]{64}$/;
 const logName = (attempt: number) => `merge-${attempt}.jsonl`;
 const NL = "\n".charCodeAt(0);
 
@@ -214,9 +215,10 @@ export async function newestLog(folder: string): Promise<MergeLog | undefined> {
 // A log, read. A torn last line, as a crash leaves it, is ignored: what follows the last line break (a row is whole only
 // with its break, step 11's review), and a last line that is not a row; any other line that is not a row, or a log
 // whose first row does not name its target, is refused. A streamed log is refused with the same words, wherever the row
-// is, its last whole row included, when it is not what its write can leave (release 12d plan, step 9; Q7): the marker
-// once, before any staged row; each name staged once, every name before any answer; then the answers in the staged
-// order, none skipped, none after a taken or failed one. A log with no marker is read as before.
+// is, its last whole row included, when it is not what its write can leave (release 12d plan, step 9; Q7): every file's
+// row, then the marker once, before any staged row; each name staged once, every name before any answer; then the
+// answers in the staged order, none skipped, none after a taken or failed one; a named file's "after" row only after
+// its answer (step 9's review). A log with no marker is read as before.
 export async function readLog(file: string): Promise<MergeLog> {
   const lines = (await readFile(file, "utf8")).split("\n");
   lines.pop();
@@ -242,6 +244,8 @@ export async function readLog(file: string): Promise<MergeLog> {
       continue;
     }
     if (row.row === "file") {
+      // Every file's row comes before the stream's marker (step 9's review, answers.md item 25).
+      if (log.streamed) throw notRow(file);
       const last = log.files.at(-1);
       if (last?.after !== undefined) last.stage = "moved";
       log.files.push({ path: row.path, before: row.before, ...(row.missing === undefined ? {} : { missing: row.missing }), stage: "announced" });
@@ -264,6 +268,8 @@ export async function readLog(file: string): Promise<MergeLog> {
       Object.assign(stepOf(row.path), { answer: row.answer, ...(row.sha256 !== undefined && { sha256: row.sha256 }) });
     } else if (row.row === "after") {
       const step = stepOf(row.path);
+      // A named file of a streamed log is read back only once its answer is logged (answers.md item 25).
+      if (log.streamed && step.staged !== undefined && step.answer === undefined) throw notRow(file);
       // The file whose "after" row came last is the only one an earlier row has not already marked (Codex's review).
       if (waiting !== undefined && waiting !== step) waiting.stage = "moved";
       waiting = step;
@@ -311,8 +317,9 @@ function parse(text: string): Row | undefined {
         return str(r.path) && str(r.staged) ? r : undefined;
       case "answer":
         if (!str(r.path)) return undefined;
-        // A hash with every made answer, with no taken one, and with a failed one only when given.
-        if (r.answer === "made") return str(r.sha256) ? r : undefined;
+        // A hash with every made answer, in the form the box's answer is checked for (boxWorkspace.ts, SHA256); none
+        // with a taken one; with a failed one only when given.
+        if (r.answer === "made") return str(r.sha256) && SHA256.test(r.sha256) ? r : undefined;
         if (r.answer === "taken") return r.sha256 === undefined ? r : undefined;
         return r.answer === "failed" && (r.sha256 === undefined || str(r.sha256)) ? r : undefined;
       case "after":
