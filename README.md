@@ -841,7 +841,9 @@ through four steps, each shown in `/tasks`:
    the copy in Tachikoma's data folder for a merge into a copy. Each step is logged, and a write that
    fails undoes what it began; a file someone changed since is left as it is and named, never
    overwritten. A merge cut off by a crash is undone at the next launch, or by `tachi review`: `A
-   merge of t2's changes into <folder> was cut short and has been undone.`
+   merge of t2's changes into <folder> was cut short and has been undone.` When it cannot be fully
+   undone, it says so and names what is left ([If a merge cannot be
+   undone](#if-a-merge-cannot-be-undone)).
 
 A merge into the folder the lead works in is tracked by [Restore code](#restore-code), as the
 lead's own edits are.
@@ -876,10 +878,11 @@ question is still asked.
 
 ### Kept copies and `tachi review`
 
-A writer's copy is removed once its changes have merged, or when it changed nothing. It is kept when
-they did not merge: a conflict, a stop, a failure, a no, a cancelled merge, or changes that were all
-left out. When a session ends with copies kept, its last lines say so, on standard error with `-p`:
-`Changes of 2 subagents are kept for review; tachi review lists them.`
+A writer's copy is removed once its changes have merged, or when it changed nothing, unless its
+merge log cannot be read ([its limits](#writing-subagents-limits)). It is kept when they did not
+merge: a conflict, a stop, a failure, a no, a cancelled merge, or changes that were all left out.
+When a session ends with copies kept, its last lines say so, on standard error with `-p`: `Changes
+of 2 subagents are kept for review; tachi review lists them.`
 
 `tachi review` lists them beside copy mode's copies, each as `<session>/t2 (<description>)` with the
 folder it applies to now, when it was made and how many changes it holds; a nested writer's copy
@@ -4167,12 +4170,12 @@ it says so.
   15,766 files and 199 MB with `node_modules`, took 1,973 s (about 33 minutes) through the box,
   against 74 s on that machine with no box. Most of it goes to listing each folder on the way to
   every file and reading every file a second time.
-- **A merge into a folder a box runs over is slower than one on your machine.** On the PC Tachikoma
-  was built on, a merge of 300 small files (200 added, 50 changed, 50 deleted) took 17.7 s through
-  the box, against 16.0 s with no box (one run each). A merge adding 2,000 files took 113.2 s
-  through the box. The added and changed files' contents go into the box in one stream, one file at
-  a time, each file's answer waited for before the next is sent. A merge that fails part way is
-  taken back one file at a time: taking back 300 files took 199.4 s on the same PC.
+- **A merge into a folder a box runs over can be a little slower than one on your machine.** On the
+  PC Tachikoma was built on, a merge of 300 small files (200 added, 50 changed, 50 deleted) took
+  17.7 s through the box, against 16.0 s with no box (one run each). A merge adding 2,000 files took
+  113.2 s through the box. The added and changed files' contents go into the box in one stream, one
+  file at a time, each file's answer waited for before the next is sent. A merge that fails part way
+  is taken back one file at a time: taking back 300 files took 199.4 s on the same PC.
 - **A box started by a Tachikoma older than 12b** carries no label naming its folder, so a launch's
   recovery of a cut-off merge, and `tachi review`, cannot see it running over that folder, and go
   ahead as if no box ran there.
