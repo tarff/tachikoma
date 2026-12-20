@@ -117,8 +117,8 @@ against 485.6 s. Both are about a fifth of what they were. The 300-file merge th
 takes 17.7 s, against 91.4 s. The undo of a failed merge still puts files back one at a time, and
 takes about the same time as before: 199.4 s against 203.0 s. Both scripts passed every check,
 the new one-stream check among them. All of these figures come from one run each, on the
-release's image. Some of any difference from last time may be the box's newer Node rather than
-the code (below).
+release's image. Node changed in two places since last time, inside the box and on the host, so
+some of any difference from last time may be Node rather than the code (below).
 
 **Where the figures come from.** Each script's full output was saved to a file in the build run's
 folder, outside the repo, and each figure below names its file and line:
@@ -202,8 +202,9 @@ last time from the 12b checks file):
 - Run C, the same merge into a folder on the host with no box: **16.0 s**, against 30.4 s (`:141`;
   last time `:1948`). Its records took 2.1 s (4.2 s), its write 11.0 s (22.2 s) and after the
   write 2.2 s (3.3 s) (`:129`, `:133`, `:137`; last time `:1947-1948`). The first attempt's run C
-  was not measured (above). Run C uses no box, so the image does not touch it. This run does not
-  show why it took 14.4 s less. Last time it took 9.5 s more than the time before
+  was not measured (above). Run C uses no box, so the image does not touch it, but the host's
+  Node changed (below), and that could account for some or all of its 14.4 s fall. This run does
+  not show why it took 14.4 s less. Last time it took 9.5 s more than the time before
   (`:1958`), also unexplained, so run C's time may vary a lot from run to run.
 - Calls counted over the whole script: 1,418 (`:143`), against 1,916 (last time `:1952`).
 
@@ -213,18 +214,25 @@ last time from the 12b checks file):
   each file's pieces (opening it, reading its bytes, closing it) is now counted as host time (1.1).
   Last time the same work for each file was inside a one-file call and counted as box time. So
   run D's write shows 19.1 s of host time (`step13-run-d-rerun.txt:34`) against 14.4 s, and the
-  window's host time is higher too. That is a change in what is counted, not a slower host. The
-  whole merge and the window are counted the same way both times, and they are the main figures.
+  window's host time is higher too. That is most likely a change in what is counted rather than
+  a slower host, but no measurement here separates the two. The whole merge and the window are
+  counted the same way both times, and they are the main figures.
 - The contents' box time compares one stream with 2,000 (or 250) separate calls. Each of those
   calls started a program in the box. The figures show the two ways' totals and do not say which
   part of the gain comes from which cause.
-- One gap is still counted as box time, as 1.1 says: from the last file's answer to the stream's
-  end. It is inside the stream's 16.7 s (run D) and 2.1 s (run A) of box time. Last time such a
-  gap averaged about 3 ms in the finish. This run does not measure it.
-- The image. Every box started from the release's image `tachikoma-sandbox:c8d8675538f8` (Node
-  24.24.0). Last time's figures were measured on `tachikoma-sandbox:5879e9863c31` (Node 24.22.2).
-  So any difference from last time may be partly the code and partly the box's Node change, and
-  one run of each cannot separate the two. That includes the finish's fall in box time, which the
-  code did not aim at.
+- One gap in the stream is counted as box time, though it is the host's: from the last file's
+  answer to the stream's end, once per merge, as 1.1 says. It is inside the stream's 16.7 s (run
+  D) and 2.1 s (run A) of box time. This run does not measure it. For comparison only, not as a
+  measure of this gap: last time the host's handling of one answer inside the finish, between one
+  file's answer and the next "go", averaged about 3 ms.
+- Node, in two places. Every box started from the release's image
+  `tachikoma-sandbox:c8d8675538f8` (Node 24.24.0). Last time's figures were measured on
+  `tachikoma-sandbox:5879e9863c31` (Node 24.22.2). The host's Node changed too: last time's runs
+  used Node 24.22.1 (`docs/plans/2026-12-11-tachikoma-release-12b-checks.md:409`, `:1788`), and
+  these runs Node 24.24.0 (`step13-run-d-rerun.txt:2`, `step13-run-300-rerun.txt:2`). 1.1 names
+  only the box's change; the host's is added here. So any difference from last time may be partly
+  the code and partly either Node change, and one run of each cannot separate them. That includes
+  the finish's fall in box time, which the code did not aim at, and run C's fall, which the image
+  cannot touch but the host's Node change could.
 - The call totals are lower by design (one stream in place of one call per file). They are
   reported, not checked.
