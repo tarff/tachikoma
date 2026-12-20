@@ -246,7 +246,7 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
   it("a merge's bytes in one stream: a file of every byte value and a CRLF file land byte for byte, with the hashes the box gives", async (ctx) => {
     const { box } = await realBox(ctx, {});
     const root = `/tmp/put-${randomUUID()}`;
-    expect((await box.exec(`mkdir ${root}`, "/")).code).toBe(0);
+    expect((await box.exec(`mkdir ${root} && cd ${root} && printf 'old' > every.bin && printf 'old' > crlf.txt`, "/")).code).toBe(0);
     const counted = counting();
     const ws = new BoxWorkspace(box.id, counted.run, root);
     const copies = copiesIn();
