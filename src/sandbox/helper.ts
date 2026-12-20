@@ -651,10 +651,11 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
   // followed at its name, the bits asked for plus the owner's read and write. Each file is answered on `out`, one JSON
   // line with its position, no longer than `limit` with its newline (an error message too long is cut to fit, as the
   // take's is): made, with its identity and the SHA-256 of the bytes written, only after its "Z", once flushed and
-  // closed; taken, when something was at the name at the create; not made, when the create failed for another reason,
-  // with the error and its code; failed, when a write, flush or close failed once the file was made, with the error and
-  // its code and the file's identity when it can be read. The last three come at once, and after them it makes nothing
-  // more, reads nothing more, and ends. It ends when its input ends between records. A position out of place, a piece
+  // closed; taken, when something was at the name at the create, and not made, when the create failed for another
+  // reason, each with the create's error and its code; failed, when a write, flush or close failed once the file was
+  // made, with the error and its code and the file's identity when it can be read. The last three come at once, and
+  // after them it makes nothing more, reads nothing more, and ends. It ends when its input ends between records.
+  // A position out of place, a piece
   // over the limit, bytes after the last file, a mark it does not know and input that ends inside a record fail the job;
   // a file being written then is answered failed first. The file's handle is closed on every way out.
   const putMany = async (files: { path: string; mode: number }[], limit: unknown): Promise<null> => {
@@ -724,7 +725,7 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
               handle = await fsp.open(at, flags, process.platform === "win32" ? undefined : mode | k.S_IRUSR | k.S_IWUSR);
             } catch (err) {
               const taken = (err as NodeJS.ErrnoException).code === "EEXIST";
-              await answer({ position, kind: taken ? "taken" : "notMade" }, taken ? undefined : err);
+              await answer({ position, kind: taken ? "taken" : "notMade" }, err);
               return null;
             }
             file = { position, handle, hash: crypto.createHash("sha256") };

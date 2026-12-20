@@ -758,13 +758,16 @@ describe("a nested writer's copy held across launches (answer 112, finding 3)", 
 
 // The fast-merge plan, step 5: a merge through a box written batched and cut at the runner, as a crash cuts it: the
 // box stand-in (the host's Node in Docker's place) never answers the call it cuts, so the write never goes on, and
-// nothing of it undoes anything. `at` cuts a call by its job (a helper request's op, "raw" or "finish") and its count;
-// `go` cuts the finish when its "go" for that position arrives, never handing it on; `answer` keeps back the finish's
-// answer for that position, its rename made; `hold` holds that job's program before its `nth` such file call, the call
+// nothing of it undoes anything. `at` cuts a call by its job (a helper request's op, "raw", a framed call's job by its
+// header, "finish" for the finish's) and its count; `record` cuts the bytes call (putMany) when the record for that
+// position arrives, never handing it on; `go` cuts the finish when its "go" for that position arrives, never handing it
+// on; `answer` keeps back the finish's answer for that position, its rename made; `hold` holds that job's program
+// before its `nth` such file call, the call
 // then cut, or, with `killFails`, ended as a client gone with its program still alive, whose kill cannot reach the box.
 // `then` runs at the cut. `reached` settles once the call is cut; `stop` ends every program the stand-in started.
 function cutBox(o: {
   at?: (job: string, n: number) => boolean;
+  record?: number;
   go?: number;
   answer?: number;
   hold?: { job: string; call: "rename" | "mkdir"; nth: number };
@@ -787,7 +790,16 @@ function cutBox(o: {
     if (args[0] !== "exec") return ok();
     if (args[1] !== "-i") return o.killFails ? { code: 1, out: "", err: "Error response from daemon: container box1 is not running\n" } : ok();
     const rest = args.slice(args.indexOf("_") + 1);
-    const job = rest[0] === RAW ? "raw" : rest[0] === TALK ? "finish" : rest[0] === LOADER ? String((JSON.parse(opts.input!.toString("utf8")) as { request: { op: string } }).request.op) : "other";
+    const talk = rest[0] === TALK && opts.feed ? await framed(opts.feed) : undefined;
+    const job = rest[0] === RAW
+      ? "raw"
+      : talk
+        ? talk.op === "finishMany"
+          ? "finish"
+          : talk.op
+        : rest[0] === LOADER
+          ? String((JSON.parse(opts.input!.toString("utf8")) as { request: { op: string } }).request.op)
+          : "other";
     const n = (counts.get(job) ?? 0) + 1;
     counts.set(job, n);
     let cut = false;
@@ -804,9 +816,9 @@ function cutBox(o: {
     const own = new AbortController();
     children.push(own);
     const signal = own.signal;
-    const feed =
+    const goes =
       job === "finish" &&
-      opts.feed &&
+      talk &&
       (async function* (pieces: AsyncIterable<Buffer>) {
         for await (const piece of pieces) {
           if (piece[0] === 0x7b && (JSON.parse(piece.toString("utf8")) as { go: number }).go === o.go) {
@@ -815,7 +827,23 @@ function cutBox(o: {
           }
           yield piece;
         }
-      })(opts.feed);
+      })(talk.feed);
+    // The bytes call's input, cut at the record for position `record`.
+    const records =
+      job === "putMany" &&
+      talk &&
+      (async function* (pieces: AsyncIterable<Buffer>) {
+        let header = true;
+        for await (const piece of pieces) {
+          if (!header && piece.length === 5 && piece[0] === 0x52 && piece.readUInt32BE(1) === o.record) {
+            cutHere();
+            await never();
+          }
+          header = false;
+          yield piece;
+        }
+      })(talk.feed);
+    const feed = goes || records || talk?.feed;
     let lines = "";
     const read =
       job === "finish" &&
@@ -850,6 +878,29 @@ function cutBox(o: {
     return cut ? never() : got;
   };
   return { run, reached, stop: () => children.forEach((c) => c.abort()), letGo: () => writeFileSync(go, "") };
+}
+
+// A framed call's job (TALK), the request's op in its header, which is its first piece, read before the call runs; its
+// pieces then given on as they come, the header first (release 12d plan, step 7: the finish and the bytes call are both
+// framed calls).
+async function framed(feed: AsyncIterable<Buffer>): Promise<{ op: string; feed: AsyncIterable<Buffer> }> {
+  const pieces = feed[Symbol.asyncIterator]();
+  const first = await pieces.next();
+  const header = first.done ? undefined : first.value;
+  const op = header ? String((JSON.parse(header.subarray(4).toString("utf8")) as { request: { op: string } }).request.op) : "";
+  let given = !header;
+  const rest: AsyncIterator<Buffer, undefined> = {
+    next: async () => {
+      if (given) return pieces.next();
+      given = true;
+      return { value: header!, done: false };
+    },
+    return: async () => {
+      await pieces.return?.();
+      return { value: undefined, done: true };
+    },
+  };
+  return { op, feed: { [Symbol.asyncIterator]: () => rest } };
 }
 
 // The check through the plain stand-in, then the write through `box`'s run, cut for good where the stand-in cuts it.
@@ -892,7 +943,7 @@ describe("recovering a merge through a box written batched and cut at the runner
     w.writer("a.txt", "a, changed\n");
     w.writer("z.txt", "z, changed\n");
     const was = state(w.target);
-    await boxCrash(w, cutBox({ at: (job, n) => job === "raw" && n === 2 }));
+    await boxCrash(w, cutBox({ record: 1 }));
     expect([read(w, "a.txt"), read(w, "z.txt"), stagedIn(w.target).length]).toEqual(["a\n", "z\n", 1]);
     expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
     expect([state(w.target), rows(w.log).at(-1)]).toEqual([was, "undone"]);

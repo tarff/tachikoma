@@ -413,6 +413,43 @@ function state(folder: string): Record<string, string> {
   );
 }
 
+// A framed call's request (TALK), read from its header, its first piece, before the call runs; its pieces then given on
+// as they come, the header first, a stop handed straight to the caller's own (release 12d plan, step 7: the finish and
+// the bytes call are both framed calls, told apart by the job in the header).
+async function framed(feed: AsyncIterable<Buffer>): Promise<{ request: Record<string, unknown>; feed: AsyncIterable<Buffer> }> {
+  const pieces = feed[Symbol.asyncIterator]();
+  const first = await pieces.next();
+  const header = first.done ? undefined : first.value;
+  const request = header ? (JSON.parse(header.subarray(4).toString("utf8")) as { request: Record<string, unknown> }).request : {};
+  let given = !header;
+  const rest: AsyncIterator<Buffer, undefined> = {
+    next: async () => {
+      if (given) return pieces.next();
+      given = true;
+      return { value: header!, done: false };
+    },
+    return: async () => {
+      await pieces.return?.();
+      return { value: undefined, done: true };
+    },
+  };
+  return { request, feed: { [Symbol.asyncIterator]: () => rest } };
+}
+// The answer lines of a bytes call, each as `change` gives it, before the caller's reader has them.
+const changing = (read: (piece: Buffer) => Promise<"more" | "stop">, change: (line: string) => string) => {
+  let held = "";
+  return async (piece: Buffer) => {
+    held += piece.toString("utf8");
+    let said: "more" | "stop" = "more";
+    for (let nl = held.indexOf("\n"); nl >= 0; nl = held.indexOf("\n")) {
+      const line = held.slice(0, nl);
+      held = held.slice(nl + 1);
+      if ((await read(Buffer.from(`${change(line)}\n`))) === "stop") said = "stop";
+    }
+    return said;
+  };
+};
+
 // The host's Node in Docker's place, running the box's helper as tests/sandbox/writerCopy.test.ts's stand-in does: in
 // another process, so the spy sees none of its reads, only this process's.
 const boxRun: DockerRun = async (args, o = {}) => {
@@ -1133,18 +1170,22 @@ describe("writing a merge", () => {
   describe.each(["box", "box, one at a time"] as const)("removing a box merge's temporary files, by what is known of each, %s", (via) => {
     const NOT_RUNNING = "Error response from daemon: container box1 is not running";
     // What the stand-in does with a call: "fail", answer an error and never run it; else run it, then `after`, then
-    // change its output with `out`, or lose its answer when `lose` says so.
-    type Meddle = void | "fail" | { after?: () => void; lose?: true; out?: (out: string) => string };
-    // The box stand-in, told each call into the box before it runs: a helper request, or a raw run's arguments.
+    // change its output with `out`, or lose its answer when `lose` says so; `answer` changes each answer line of the
+    // bytes call.
+    type Meddle = void | "fail" | { after?: () => void; lose?: true; out?: (out: string) => string; answer?: (line: string) => string };
+    // The box stand-in, told each call into the box before it runs: a helper request, a raw run's arguments, or the
+    // bytes call's new files' names (`put`; release 12d plan, step 7).
     const meddled =
-      (at: (call: { request?: Record<string, unknown>; raw?: string[] }) => Meddle): DockerRun =>
+      (at: (call: { request?: Record<string, unknown>; raw?: string[]; put?: string[] }) => Meddle): DockerRun =>
       async (args, o = {}) => {
         if (args[0] !== "exec" || args[1] !== "-i") return boxRun(args, o);
         const rest = args.slice(args.indexOf("_") + 1);
-        const call = rest[0] === RAW ? { raw: rest.slice(1) } : rest[0] === LOADER ? { request: (JSON.parse(o.input!.toString("utf8")) as { request: Record<string, unknown> }).request } : {};
+        const talk = rest[0] === TALK && o.feed ? await framed(o.feed) : undefined;
+        const put = talk?.request.op === "putMany" ? (talk.request.files as { path: string }[]).map((f) => f.path) : undefined;
+        const call = rest[0] === RAW ? { raw: rest.slice(1) } : rest[0] === LOADER ? { request: (JSON.parse(o.input!.toString("utf8")) as { request: Record<string, unknown> }).request } : put ? { put } : {};
         const what = at(call);
         if (what === "fail") return { code: 1, out: "", err: NOT_RUNNING };
-        const got = await boxRun(args, o);
+        const got = await boxRun(args, { ...o, ...(talk && { feed: talk.feed }), ...(what?.answer && o.read && { read: changing(o.read, what.answer) }) });
         if (got === "missing") return got;
         what?.after?.();
         if (what?.lose) return { ...got, code: 1, out: "", err: NOT_RUNNING };
@@ -1173,9 +1214,11 @@ describe("writing a merge", () => {
       const w = twoChanged();
       const was = state(w.target);
       let foreign = "";
-      const run = meddled(({ raw }) => {
-        if (raw?.[0] !== "in" || !isZ(raw[1]) || foreign) return;
-        foreign = raw[1]!;
+      // Before z.txt's bytes: its raw run, or the start of the bytes call, before any record.
+      const run = meddled(({ raw, put }) => {
+        const z = raw?.[0] === "in" ? raw[1] : put?.find(isZ);
+        if (!isZ(z) || foreign) return;
+        foreign = z!;
         writeFileSync(foreign, SOMEONE);
       });
       const { got } = await write(w, via, { run });
@@ -1277,10 +1320,16 @@ describe("writing a merge", () => {
       const w = twoChanged();
       let lost = false;
       let failed = false;
-      const run = meddled(({ request, raw }) => {
+      // z.txt's raw run with its answer lost; or, in the bytes call, z.txt's answer garbled, so it is no answer at all.
+      const run = meddled(({ request, raw, put }) => {
         if (raw?.[0] === "in" && isZ(raw[1]) && !lost) {
           lost = true;
           return { lose: true };
+        }
+        const z = put?.findIndex(isZ) ?? -1;
+        if (z >= 0 && !lost) {
+          lost = true;
+          return { answer: (line) => (line.includes(`"position":${z},`) ? "garbled" : line) };
         }
         if (via === "box, one at a time" && request && lost && !failed) {
           failed = true;
@@ -1393,10 +1442,13 @@ const pause = () => new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS)
 type Job = { job: string; request?: Record<string, unknown>; raw?: string[] };
 type Meddle = void | "fail" | { after?: () => void | Promise<void>; lose?: true; out?: (out: string) => string };
 type BoxHooks = {
-  // Told each call into the box before it runs, by its job (a helper request's op, "raw in", "take" or "finish"):
-  // "fail" answers an error and runs nothing; `lose` runs it and loses its answer, after `after`; `after` alone runs
-  // once it has ended; `out` changes a helper job's answer.
+  // Told each call into the box before it runs, by its job (a helper request's op, "raw in", "take", a framed call's
+  // job by its header, "finish" for the finish's): "fail" answers an error and runs nothing; `lose` runs it and loses
+  // its answer, after `after`; `after` alone runs once it has ended; `out` changes a helper job's answer.
   at?: (call: Job) => Meddle | Promise<Meddle>;
+  // Each answer line of the bytes call (putMany) before it is handed on: changed, or kept back (undefined), the call
+  // then ended as a client gone.
+  answer?: (line: string) => string | undefined;
   // Each finish "go" as it reaches the program, and each finish answer before it is handed on, by its position in that
   // finish call (`nth`, from 1).
   go?: (position: number, nth: number) => void;
@@ -1410,7 +1462,7 @@ type BoxHooks = {
   kill?: (nth: number) => "fail" | void | Promise<"fail" | void>;
 };
 // The box stand-in for a batched write, on the host's Node as boxRun: every call into the box noted in `events` by its
-// job, each "go <n>", each kill ("kill", then "killed" or "kill failed") and "held".
+// job, each "go <n>", each bytes call's "record <n>", each kill ("kill", then "killed" or "kill failed") and "held".
 function batchBox(hooks: BoxHooks = {}) {
   const events: string[] = [];
   const children = new Map<string, AbortController>();
@@ -1442,9 +1494,13 @@ function batchBox(hooks: BoxHooks = {}) {
     }
     const at = args.indexOf("_") + 1;
     const rest = args.slice(at);
-    const request = rest[0] === LOADER || rest[0] === TAKE ? (JSON.parse(o.input!.toString("utf8")) as { request: Record<string, unknown> }).request : undefined;
-    const job = rest[0] === RAW ? `raw ${rest[1]}` : rest[0] === TALK ? "finish" : rest[0] === TAKE ? "take" : String(request?.op);
-    events.push(job);
+    // A framed call's place in the events kept from its start, named once its header is read.
+    const slot = rest[0] === TALK && o.feed ? events.push("talk") - 1 : -1;
+    const talk = slot >= 0 ? await framed(o.feed!) : undefined;
+    const request = rest[0] === LOADER || rest[0] === TAKE ? (JSON.parse(o.input!.toString("utf8")) as { request: Record<string, unknown> }).request : talk?.request;
+    const job = rest[0] === RAW ? `raw ${rest[1]}` : talk ? (request!.op === "finishMany" ? "finish" : String(request!.op)) : rest[0] === TAKE ? "take" : String(request?.op);
+    if (slot >= 0) events[slot] = job;
+    else events.push(job);
     const nth = job === "finish" ? ++finishes : 0;
     const what = await hooks.at?.({ job, ...(request && { request }), ...(rest[0] === RAW && { raw: rest.slice(1) }) });
     if (what === "fail") return { code: 1, out: "", err: NOT_RUNNING };
@@ -1461,9 +1517,9 @@ function batchBox(hooks: BoxHooks = {}) {
       cut = true;
       ending(new Error("the client went away"));
     };
-    const feed =
+    const goes =
       job === "finish" &&
-      o.feed &&
+      talk &&
       (async function* (pieces: AsyncIterable<Buffer>) {
         for await (const piece of pieces) {
           if (cut) return;
@@ -1474,9 +1530,39 @@ function batchBox(hooks: BoxHooks = {}) {
           }
           yield piece;
         }
-      })(o.feed);
+      })(talk.feed);
+    // The bytes call's input: each record's start noted as it reaches the program; a stop handed straight on.
+    const records = (from: AsyncIterable<Buffer>): AsyncIterable<Buffer> => {
+      const it = from[Symbol.asyncIterator]();
+      let header = true;
+      const next = async (): Promise<IteratorResult<Buffer, undefined>> => {
+        const n = await it.next();
+        if (n.done || cut) return { value: undefined, done: true };
+        if (!header && n.value.length === 5 && n.value[0] === 0x52) events.push(`record ${n.value.readUInt32BE(1)}`);
+        header = false;
+        return n;
+      };
+      return { [Symbol.asyncIterator]: () => ({ next, return: () => it.return?.() ?? Promise.resolve({ value: undefined, done: true as const }) }) };
+    };
+    const feed = goes || (talk && records(talk.feed));
+    // The bytes call's answers, line by line, handed on, changed or kept back.
+    let said = "";
+    const answers =
+      job === "putMany" &&
+      o.read &&
+      (async (piece: Buffer) => {
+        said += piece.toString("utf8");
+        for (let nl = said.indexOf("\n"); nl >= 0 && !cut; nl = said.indexOf("\n")) {
+          const line = said.slice(0, nl);
+          said = said.slice(nl + 1);
+          const given = hooks.answer ? hooks.answer(line) : line;
+          if (given === undefined) end();
+          else if ((await o.read!(Buffer.from(`${given}\n`))) === "stop") return "stop" as const;
+        }
+        return "more" as const;
+      });
     let lines = "";
-    const read =
+    const finishing =
       job === "finish" &&
       o.read &&
       (async (piece: Buffer) => {
@@ -1494,6 +1580,7 @@ function batchBox(hooks: BoxHooks = {}) {
         }
         return "more" as const;
       });
+    const read = answers || finishing;
     const program = hold ? holding(hold) + rest[0] : rest[0]!;
     const running = launch(process.execPath, ["-e", program, ...rest.slice(1)], { ...o, signal, ...(feed && { feed }), ...(read && { read }) });
     running.catch(() => undefined);
@@ -1511,8 +1598,8 @@ function batchBox(hooks: BoxHooks = {}) {
     if (what?.lose) return { ...got, code: 1, out: "", err: NOT_RUNNING };
     return what?.out ? { ...got, out: what.out(got.out) } : got;
   };
-  // The calls into the box but the bytes, "go" lines, kills and holds.
-  const jobs = () => events.filter((e) => !/^(raw|go|kill|held)/.test(e));
+  // The calls into the box but the raw runs, "go" lines, records, kills and holds.
+  const jobs = () => events.filter((e) => !/^(raw|go|record|kill|held)/.test(e));
   return { run, events, jobs, letGo: () => writeFileSync(go, "") };
 }
 
@@ -1530,7 +1617,7 @@ const tmpIn = (folder: string) => Object.keys(state(folder)).filter((p) => p.end
 const read = (w: CopyWorld, rel: string) => (existsSync(w.at(rel)) ? readFileSync(w.at(rel), "utf8") : undefined);
 
 describe("writing a merge through the box, batched (the fast-merge plan, step 5)", () => {
-  it("makes the same helper calls for a small batch and a larger one, the bytes aside", async () => {
+  it("makes the same calls for a small batch and a larger one, the bytes included", async () => {
     const small = copyWorld({ "a.txt": "a\n", "gone.txt": "bye\n" });
     small.writer("a.txt", "a, changed\n");
     small.writer("new/c.txt", "c\n");
@@ -1543,9 +1630,9 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
     for (const n of ["g1", "g2"]) unlinkSync(path.join(large.work, `${n}.txt`));
     const l = batchBox();
     expect(await (await batched(large, l.run)).writing).toMatchObject({ kind: "done" });
-    expect(s.jobs()).toEqual(["lookMany", "take", "lookMany", "startMany", "checkMany", "finish"]);
+    expect(s.jobs()).toEqual(["lookMany", "take", "lookMany", "startMany", "putMany", "checkMany", "finish"]);
     expect(l.jobs()).toEqual(s.jobs());
-    expect([s.events.filter((e) => e === "raw in").length, l.events.filter((e) => e === "raw in").length]).toEqual([2, 7]);
+    expect([s.events, l.events].map((e) => e.filter((x) => x.startsWith("record")).length)).toEqual([2, 7]);
     expect([read(large, "a.txt"), read(large, "new/g.txt"), read(large, "g2.txt")]).toEqual(["a, changed\n", "g\n", undefined]);
   });
 
@@ -1559,7 +1646,7 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
     const b = batchBox({
       at: ({ job }) => {
         if (job === "startMany") seen.start = logRowsOf(w);
-        if (job === "raw in" && !seen.bytes) seen.bytes = logRowsOf(w);
+        if (job === "putMany") seen.bytes = logRowsOf(w);
       },
       go: (k) => void (seen[`go ${k}`] = logRowsOf(w)),
       answered: (k) => void (seen[`answer ${k}`] = logRowsOf(w)),
@@ -1733,10 +1820,11 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
     w.writer("a.txt", "a, changed\n");
     w.writer("z.txt", "z, changed\n");
     let foreign = "";
-    // a.txt's bytes sent with their answer lost; someone's file at z.txt's name, whose bytes are then never sent.
+    // a.txt's bytes sent with their answer lost, the call ended there; someone's file at z.txt's name, whose bytes are
+    // then never sent.
     const b = batchBox({
       at: ({ job }) => {
-        if (job !== "raw in" || foreign) return;
+        if (job !== "putMany" || foreign) return;
         const staged = readFileSync(path.join(w.folder, "merge-1.jsonl"), "utf8")
           .split("\n")
           .filter(Boolean)
@@ -1744,12 +1832,12 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
           .find((r) => r.row === "staged" && r.path === "z.txt")!.staged!;
         foreign = w.at(staged);
         writeFileSync(foreign, "someone else's\n");
-        return { lose: true };
       },
+      answer: (line) => (line.includes('"position":0,') ? undefined : line),
     });
     const got = await (await batched(w, b.run)).writing;
     expect(got).toMatchObject({ kind: "undone", error: expect.stringContaining(NO_ANSWER), changed: [] });
-    expect(b.events.filter((e) => e === "raw in")).toEqual(["raw in"]);
+    expect(b.events.filter((e) => e.startsWith("record"))).toEqual(["record 0"]);
     expect([readFileSync(foreign, "utf8"), tmpIn(w.target), read(w, "a.txt"), read(w, "z.txt")]).toEqual(["someone else's\n", [path.relative(w.target, foreign)], "a\n", "z\n"]);
     expect(logRowsOf(w).at(-1)).toBe("undone");
   });
@@ -1778,7 +1866,7 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
     const got = await (await batched(w, b.run)).writing;
     expect(got).toMatchObject({ kind: "done" });
     expect(["a.txt", "b.txt", "c.txt"].map((rel) => read(w, rel))).toEqual(["a, changed\n", "b, changed\n", "c, changed\n"]);
-    expect(b.jobs()).toEqual(["lookMany", "take", "startMany", "checkMany", "finish", "look", "finish"]);
+    expect(b.jobs()).toEqual(["lookMany", "take", "startMany", "putMany", "checkMany", "finish", "look", "finish"]);
     const log = await readLog(logOf(got));
     expect([log.ended, log.files.map((f) => f.stage), tmpIn(w.target)]).toEqual(["done", ["moved", "moved", "moved"], []]);
   });
@@ -1935,17 +2023,13 @@ describe("the merge log held open for a batched write (the fast-merge plan, step
   const abc = (w: CopyWorld) => ["a.txt", "b.txt", "c.txt"].map((rel) => read(w, rel));
   // A row written and flushed on handle `n`.
   const row = (r: string, n = 1) => [`write ${n} ${r}`, `flush ${n}`, `flushed ${n}`];
-  // The box's steps that rows come before, put in the trace's timeline: start many, the first bytes call, each go.
+  // The box's steps that rows come before, put in the trace's timeline: start many, the bytes call, each go.
   const marked = (more: BoxHooks = {}): BoxHooks => {
-    let bytes = false;
     return {
       ...more,
       at: (call) => {
         if (call.job === "startMany") trace.state.events.push("box startMany");
-        if (call.job === "raw in" && !bytes) {
-          bytes = true;
-          trace.state.events.push("box raw in");
-        }
+        if (call.job === "putMany") trace.state.events.push("box putMany");
         return more.at?.(call);
       },
       go: (k, nth) => {
@@ -1991,7 +2075,7 @@ describe("the merge log held open for a batched write (the fast-merge plan, step
       marked({
         at: ({ job }) => {
           if (job === "startMany") seen.start = logRowsOf(w);
-          if (job === "raw in" && !seen.bytes) seen.bytes = logRowsOf(w);
+          if (job === "putMany") seen.bytes = logRowsOf(w);
         },
       }),
     );
@@ -2005,7 +2089,7 @@ describe("the merge log held open for a batched write (the fast-merge plan, step
       ...row("staged a.txt"),
       ...row("staged b.txt"),
       ...row("staged c.txt"),
-      "box raw in",
+      "box putMany",
       ...row("after a.txt"),
       "go 0",
       ...row("after b.txt"),
@@ -2026,7 +2110,7 @@ describe("the merge log held open for a batched write (the fast-merge plan, step
 
   for (const [at, step] of [
     ["file b.txt", "box startMany"],
-    ["staged b.txt", "box raw in"],
+    ["staged b.txt", "box putMany"],
     ["after b.txt", "go 1"],
   ] as const) {
     for (const way of ["is written in part and then refused", "has its flush refused"] as const) {

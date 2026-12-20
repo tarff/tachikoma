@@ -646,7 +646,7 @@ describe("the bytes stream's create in the box", () => {
     const missing = path.join(root, "missing.txt");
     const file = path.join(root, "0.tmp");
     nodeFs.symlinkSync(missing, file);
-    expect(await put(root, [{ path: file, mode: 0o644 }])).toEqual([{ position: 0, kind: "taken" }]);
+    expect(await put(root, [{ path: file, mode: 0o644 }])).toEqual([{ position: 0, kind: "taken", error: `EEXIST: file already exists, open '${file}'`, code: "EEXIST" }]);
     expect([existsSync(missing), nodeFs.lstatSync(file).isSymbolicLink()]).toEqual([false, true]);
   });
 });

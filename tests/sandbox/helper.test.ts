@@ -1080,7 +1080,8 @@ describe("the helper's bytes stream job, putMany (release 12d plan, step 5)", ()
     const put = putting(root, ["0.tmp", "1.tmp"]);
     put.send(sized("R", 0));
     await until(() => put.lines.length > 0, "the answer");
-    expect(put.lines).toEqual([{ position: 0, kind: "taken" }]);
+    // The create's own error and code, as not made gives them (release 12d plan, step 7: the user's choice (b)).
+    expect(put.lines).toEqual([{ position: 0, kind: "taken", error: `EEXIST: file already exists, open '${put.at(0)}'`, code: "EEXIST" }]);
     // Ended with its input still open.
     expect(await put.result).toBe("done");
     put.send(Buffer.concat([piece(Buffer.from("mine")), END, record(1, Buffer.from("b"))]));
@@ -1096,7 +1097,7 @@ describe("the helper's bytes stream job, putMany (release 12d plan, step 5)", ()
     put.send(record(0, Buffer.from("mine")));
     put.end();
     expect(await put.result).toBe("done");
-    expect(put.lines).toEqual([{ position: 0, kind: "taken" }]);
+    expect(put.lines).toEqual([{ position: 0, kind: "taken", error: `EEXIST: file already exists, open '${put.at(0)}'`, code: "EEXIST" }]);
     expect([statSync(put.at(0)).isDirectory(), nodeFs.readdirSync(put.at(0))]).toEqual([true, []]);
   });
 
