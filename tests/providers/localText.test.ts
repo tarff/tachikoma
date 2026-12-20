@@ -108,6 +108,11 @@ describe("localText: the note's last line", () => {
     expect(T.lastLine("the real line\n\x1b[2K\x1b[1G\x07\t\n")).toBe("the real line");
   });
 
+  it("the last line: an escape sequence with no end mark is removed to the end of its line", () => {
+    expect(T.lastLine("start\n\x1b]0;my title")).toBe("start");
+    expect(T.lastLine("before the title \x1b]0;my title")).toBe("before the title ");
+  });
+
   it("the last line: a very long line is given whole", () => {
     const long = "llama_model_load: " + "x".repeat(5000) + " end";
     expect(T.lastLine(`earlier\n${long}\n`)).toBe(long);

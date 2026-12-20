@@ -55,8 +55,9 @@ export const stillNotReady = (kind: ServerKind, minutes: number, line?: string) 
 
 // The note's last line from the kept output: split at every line break and carriage return, terminal escape sequences
 // removed, then every other control character (the tab too), and the latest piece not blank after that, an unfinished
-// last line counting. Nothing is cut further. None when no such piece is left.
-const ESCAPES = /\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]/g;
+// last line counting. Nothing is cut further. None when no such piece is left. A title-type sequence with no end
+// mark is removed to the end of its piece.
+const ESCAPES = /\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\|$)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]/g;
 export function lastLine(text: string): string | undefined {
   const pieces = text.split(/[\r\n]/).map((p) => p.replace(ESCAPES, "").replace(/\p{Cc}/gu, ""));
   return pieces.findLast((p) => p.trim() !== "");
