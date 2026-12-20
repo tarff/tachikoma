@@ -1611,10 +1611,11 @@ function batchBox(hooks: BoxHooks = {}) {
 }
 
 // The check through the plain stand-in, then the write through `run`, not awaited: the write's own calls alone reach
-// `run`. Backups beside a session copy, as `write` puts them.
-async function batched(w: CopyWorld, run: DockerRun, step?: MergeStep) {
+// `run`. Backups beside a session copy, as `write` puts them. `meddle`, given the write's workspace before it starts.
+async function batched(w: CopyWorld, run: DockerRun, step?: MergeStep, meddle?: (box: BoxWorkspace) => void) {
   const plan = await checkMerge({ folder: w.folder, manifest: w.manifest }, { box: new BoxWorkspace("box1", boxRun, w.target) }, { env: w.env, protectedOf: () => undefined });
   const box = new BoxWorkspace("box1", run, w.target);
+  meddle?.(box);
   const backups = backupsPlace({ kind: "session", data: w.data }, "s1", "t2");
   const writing = writeMerge({ folder: w.folder, manifest: w.manifest }, { box }, w.target, plan, { backups, ...(step && { step }) });
   return { box, plan, writing };
@@ -2315,9 +2316,19 @@ describe("a merge whose bytes go in one stream (release 12d plan, step 8)", () =
         },
         kill: () => "fail",
       });
-      const { box, writing } = await batched(w, b.run);
+      // Every removal or put-back the merge asks its workspace for, noted as asked, before the workspace's own check
+      // that the box stopped refuses it: so the merge itself is shown asking for none, not only the box receiving none.
+      const asked: string[] = [];
+      const noting = (box: BoxWorkspace) => {
+        for (const name of ["unstage", "unmakeMany", "swapIn"] as const) {
+          const real = box[name].bind(box) as (...a: unknown[]) => Promise<unknown>;
+          Object.assign(box, { [name]: (...a: unknown[]) => (asked.push(name), real(...a)) });
+        }
+      };
+      const { box, writing } = await batched(w, b.run, undefined, noting);
       const got = await writing;
       expect(got).toMatchObject({ kind: "notUndone", undoError: expect.stringContaining("The stop could not reach the box") });
+      expect(asked).toEqual([]);
       expect(b.events.slice(b.events.indexOf("kill failed") + 1)).toEqual([]);
       expect(b.jobs()).not.toContain("unstage");
       const before = b.events.length;
