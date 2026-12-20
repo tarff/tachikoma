@@ -1,13 +1,17 @@
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { createReadStream, existsSync, linkSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, open, readdir, readFile, readlink, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { PassThrough, Writable } from "node:stream";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { LocalWorkspace, type Looked, type Seen, type Skipped } from "../../src/exec/local.js";
 import type { Flight, Known, Made, ManyPoints, Unknown } from "../../src/exec/workspace.js";
-import { BoxWorkspace, LOADER, RAW, TAKE, TakeReader, TALK } from "../../src/sandbox/boxWorkspace.js";
+import { BoxWorkspace, LOADER, type PutAnswer, PutReader, PutSender, type PutSource, RAW, TAKE, TakeReader, TALK } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, HostFileError, launch } from "../../src/sandbox/docker.js";
 import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
+import { helper, type Request } from "../../src/sandbox/helper.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // Release 9 plan, step 10: the three exact-byte jobs through the box's workspace, with the host's Node standing in for
@@ -2428,5 +2432,560 @@ describe("the box's batched swap", () => {
     await rename(at("old/a.txt"), at("sub/a.txt"));
     const got = await box.takeMany([at("sub/a.txt"), at("b.txt")], [path.join(store, "a"), path.join(store, "b")], undefined, expected);
     expect(got).toEqual([{ kind: "skipped" }, { kind: "file", file: idOf(at("b.txt")), sha256: sha("b") }]);
+  });
+});
+
+// Release 12d plan, step 6: the host's two halves of the bytes stream (helper.ts, putMany), each driven alone. The sender
+// is pulled piece by piece, as docker.ts's `feed` route pulls it, from sources the test holds in memory where one must be
+// held part way; the answer reader is fed answer lines and told where a sender is by a stand-in of the test's own. One
+// test runs the sender into the real helper job, its answers back through the reader. A check that something has not
+// happened waits one turn of the event loop (`flush`): with no file or process to wait on, a piece the sender would give,
+// or a stop it would act on, comes within that turn, whatever the machine's speed.
+describe("the bytes stream's sender and answer reader (release 12d plan, step 6)", () => {
+  // The putMany tests' limit (helper.test.ts), as the take's tests use 1,000: a made answer's line is well under it.
+  const LIMIT = 1000;
+  const HEADER = Buffer.from("the framed header");
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const localRequire = createRequire(import.meta.url);
+  const noIgnore = (() => {
+    throw new Error("the bytes stream reads no .gitignore file");
+  }) as Parameters<typeof helper>[1];
+  // Something the test lets go of when it chooses.
+  function gate() {
+    let open!: () => void;
+    const held = new Promise<void>((resolve) => (open = resolve));
+    return { held, open };
+  }
+  // Whether `p` has settled yet.
+  function watch(p: Promise<unknown>) {
+    const state = { settled: false };
+    void p.then(
+      () => (state.settled = true),
+      () => (state.settled = true),
+    );
+    return state;
+  }
+  // Sources held in memory, by name. Each step is written to `log` ("open a", "opened a", "read a", "close a", "closed
+  // a"), and `hold` may make it wait, told the step and how many of that step there have been, this one included. An
+  // open of a name not given fails as a missing file's does.
+  function sources(bodies: Record<string, Buffer>, hold: (step: string, count: number) => Promise<void> | undefined = () => undefined) {
+    const log: string[] = [];
+    const step = async (what: string) => {
+      log.push(what);
+      await hold(what, log.filter((l) => l === what).length);
+    };
+    const open = async (from: string): Promise<PutSource> => {
+      await step(`open ${from}`);
+      const body = bodies[from];
+      if (body === undefined) throw Object.assign(new Error(`ENOENT: no such file or directory, open '${from}'`), { code: "ENOENT" });
+      log.push(`opened ${from}`);
+      return {
+        read: async (buffer, offset, length, position) => {
+          await step(`read ${from}`);
+          const part = body.subarray(position, position + length);
+          part.copy(buffer, offset);
+          return { bytesRead: part.length };
+        },
+        close: async () => {
+          await step(`close ${from}`);
+          log.push(`closed ${from}`);
+        },
+      };
+    };
+    return { open, log };
+  }
+  // A piece as its mark and number: "header", "R0" (a record and its position), "P1000" (a piece and its length), "Z".
+  const shown = (b: Buffer) => (b.equals(HEADER) ? "header" : b[0] === 0x52 ? `R${b.readUInt32BE(1)}` : b[0] === 0x50 ? `P${b.readUInt32BE(1)}` : b.toString("latin1"));
+  // The sender's pieces, pulled one at a time: `take` gives the next one shown, or "done".
+  function pulling(sender: PutSender) {
+    const pieces = sender[Symbol.asyncIterator]();
+    const take = async () => {
+      const n = await pieces.next();
+      return n.done ? "done" : shown(n.value);
+    };
+    return { pieces, take };
+  }
+
+  it("gives the header alone, then each file's record only after the made answer to the one before", async () => {
+    const src = sources({ a: Buffer.from("aa"), b: Buffer.from("b") });
+    const sender = new PutSender(HEADER, ["a", "b"], LIMIT, { open: src.open });
+    const { pieces, take } = pulling(sender);
+    expect((await pieces.next()).value).toEqual(HEADER);
+    expect(src.log).toEqual([]);
+    expect([await take(), await take(), await take()]).toEqual(["R0", "P2", "Z"]);
+    const second = take();
+    const waiting = watch(second);
+    await flush();
+    expect(waiting.settled).toBe(false);
+    expect(src.log.filter((l) => l.startsWith("open "))).toEqual(["open a"]);
+    sender.go();
+    expect(await second).toBe("R1");
+    expect([await take(), await take()]).toEqual(["P1", "Z"]);
+    // The last file's made answer ends the input.
+    const end = take();
+    const ending = watch(end);
+    await flush();
+    expect(ending.settled).toBe(false);
+    sender.go();
+    expect(await end).toBe("done");
+    await sender.closed;
+  });
+
+  it("reads a source in pieces no longer than the limit, a file of several pieces among them, never whole", async () => {
+    const dir = tempDir("tachi-boxbytes-put-");
+    const big = Buffer.from(Array.from({ length: LIMIT * 5 + 7 }, (_, i) => (i * 7) % 256));
+    await writeFile(path.join(dir, "big"), big);
+    // The real file read through a handle of its own, every byte read counted.
+    let read = 0;
+    const counted = async (from: string): Promise<PutSource> => {
+      const handle = await open(from, "r");
+      return {
+        read: async (buffer, offset, length, position) => {
+          const got = await handle.read(buffer, offset, length, position);
+          read += got.bytesRead;
+          return got;
+        },
+        close: () => handle.close(),
+      };
+    };
+    const sender = new PutSender(HEADER, [path.join(dir, "big")], LIMIT, { open: counted });
+    const given: Buffer[] = [];
+    let taken = 0;
+    for (const pieces = sender[Symbol.asyncIterator](); ; ) {
+      const n = await pieces.next();
+      if (n.done) break;
+      if (shown(n.value) === "Z") sender.go();
+      if (n.value[0] !== 0x50) continue;
+      const size = n.value.readUInt32BE(1);
+      expect(n.value.length).toBe(5 + size);
+      given.push(n.value.subarray(5));
+      taken += size;
+      // Never more read than the pieces taken and the one being made.
+      expect(read - taken).toBeLessThanOrEqual(LIMIT);
+    }
+    await sender.closed;
+    expect(given.map((g) => g.length)).toEqual([LIMIT, LIMIT, LIMIT, LIMIT, LIMIT, 7]);
+    expect(Buffer.concat(given)).toEqual(big);
+  });
+
+  it("leaves a file whose source cannot be opened never sent, and ends", async () => {
+    const cases: [string[], string[]][] = [
+      [["missing"], []],
+      [["a", "missing"], ["R0", "P1", "Z"]],
+    ];
+    for (const [names, before] of cases) {
+      const src = sources({ a: Buffer.from("a") });
+      const sent: number[] = [];
+      const sender = new PutSender(HEADER, names, LIMIT, { open: src.open, sent: (k) => sent.push(k) });
+      const { take } = pulling(sender);
+      expect(await take()).toBe("header");
+      const first: string[] = [];
+      for (const _ of before) first.push(await take());
+      expect(first).toEqual(before);
+      if (before.length) sender.go();
+      await expect(take()).rejects.toMatchObject({ code: "ENOENT" });
+      expect(sent).toEqual(before.length ? [0] : []);
+      expect(sender.handed).toBe(before.length ? 1 : 0);
+      expect(await take()).toBe("done");
+      await sender.closed;
+    }
+  });
+
+  it("marks a file sent only when its position is handed on, and it stays sent", async () => {
+    const opening = gate();
+    const src = sources({ a: Buffer.from("a") }, (step) => (step === "open a" ? opening.held : undefined));
+    const told: { position: number; handed: number }[] = [];
+    const sender: PutSender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open, sent: (position) => told.push({ position, handed: sender.handed }) });
+    const { take } = pulling(sender);
+    expect(await take()).toBe("header");
+    const record = take();
+    await flush();
+    expect(src.log).toEqual(["open a"]);
+    expect(told).toEqual([]);
+    opening.open();
+    expect(await record).toBe("R0");
+    // Told once, before its position was handed on.
+    expect(told).toEqual([{ position: 0, handed: 0 }]);
+    expect(sender.handed).toBe(1);
+    expect(await take()).toBe("P1");
+    sender.stop();
+    expect(await take()).toBe("done");
+    await sender.closed;
+    expect(told).toEqual([{ position: 0, handed: 0 }]);
+    expect(sender.handed).toBe(1);
+  });
+
+  it("stopped before a file's position is handed on (its source still opening) leaves it never sent and closes the source", async () => {
+    const opening = gate();
+    const src = sources({ a: Buffer.from("a") }, (step) => (step === "open a" ? opening.held : undefined));
+    const sent: number[] = [];
+    const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open, sent: (k) => sent.push(k) });
+    const { take } = pulling(sender);
+    expect(await take()).toBe("header");
+    const record = take();
+    await flush();
+    sender.stop();
+    expect(await record).toBe("done");
+    const closed = watch(sender.closed);
+    await flush();
+    expect(closed.settled).toBe(false);
+    opening.open();
+    await sender.closed;
+    expect(src.log).toEqual(["open a", "opened a", "close a", "closed a"]);
+    expect(sent).toEqual([]);
+    expect(sender.handed).toBe(0);
+  });
+
+  it("stopped after the position was handed on leaves it sent", async () => {
+    const src = sources({ a: Buffer.from("a") });
+    const sent: number[] = [];
+    const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open, sent: (k) => sent.push(k) });
+    const { take } = pulling(sender);
+    expect([await take(), await take()]).toEqual(["header", "R0"]);
+    sender.stop();
+    expect(await take()).toBe("done");
+    await sender.closed;
+    expect(sent).toEqual([0]);
+    expect(sender.handed).toBe(1);
+    expect(src.log).toEqual(["open a", "opened a", "close a", "closed a"]);
+  });
+
+  it("stopped while waiting for an answer, while a read is blocked, and while an open is pending: each ends at once, and its closed promise holds only after the source is closed", async () => {
+    const two = Buffer.alloc(LIMIT * 2, 0x61);
+    // Waiting for file a's made answer, its source closed before its end mark was given.
+    {
+      const src = sources({ a: Buffer.from("a"), b: Buffer.from("b") });
+      const sender = new PutSender(HEADER, ["a", "b"], LIMIT, { open: src.open });
+      const { take } = pulling(sender);
+      expect([await take(), await take(), await take(), await take()]).toEqual(["header", "R0", "P1", "Z"]);
+      const next = take();
+      const waiting = watch(next);
+      await flush();
+      expect(waiting.settled).toBe(false);
+      sender.stop();
+      await flush();
+      expect(waiting.settled).toBe(true);
+      expect(await next).toBe("done");
+      await sender.closed;
+      expect(src.log).toEqual(["open a", "opened a", "read a", "read a", "close a", "closed a"]);
+    }
+    // A second read that never ends, and a close the test holds.
+    {
+      const closing = gate();
+      const src = sources({ a: two }, (step, count) => (step === "read a" && count === 2 ? new Promise<void>(() => {}) : step === "close a" ? closing.held : undefined));
+      const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open });
+      const { take } = pulling(sender);
+      expect([await take(), await take(), await take()]).toEqual(["header", "R0", `P${LIMIT}`]);
+      const next = take();
+      const waiting = watch(next);
+      await flush();
+      expect(src.log.at(-1)).toBe("read a");
+      expect(waiting.settled).toBe(false);
+      sender.stop();
+      await flush();
+      expect(waiting.settled).toBe(true);
+      expect(await next).toBe("done");
+      const closed = watch(sender.closed);
+      await flush();
+      expect(src.log.at(-1)).toBe("close a");
+      expect(closed.settled).toBe(false);
+      closing.open();
+      await sender.closed;
+      expect(src.log.at(-1)).toBe("closed a");
+    }
+    // An open the test holds, then a close it holds too.
+    {
+      const opening = gate();
+      const closing = gate();
+      const src = sources({ a: two }, (step) => (step === "open a" ? opening.held : step === "close a" ? closing.held : undefined));
+      const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open });
+      const { take } = pulling(sender);
+      expect(await take()).toBe("header");
+      const next = take();
+      const waiting = watch(next);
+      await flush();
+      expect(waiting.settled).toBe(false);
+      sender.stop();
+      await flush();
+      expect(waiting.settled).toBe(true);
+      expect(await next).toBe("done");
+      const closed = watch(sender.closed);
+      opening.open();
+      await flush();
+      expect(src.log).toEqual(["open a", "opened a", "close a"]);
+      expect(closed.settled).toBe(false);
+      closing.open();
+      await sender.closed;
+      expect(src.log.at(-1)).toBe("closed a");
+    }
+  });
+
+  it("a taken answer in the middle of a large file stops the sending there and closes the source", async () => {
+    const big = Buffer.alloc(LIMIT * 10, 0x62);
+    const src = sources({ a: big });
+    const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open });
+    const heard: PutAnswer[] = [];
+    const reader = new PutReader(sender, [sha(big)], LIMIT, (a) => void heard.push(a));
+    const { take } = pulling(sender);
+    expect([await take(), await take(), await take(), await take()]).toEqual(["header", "R0", `P${LIMIT}`, `P${LIMIT}`]);
+    expect(await reader.add(answerLine({ position: 0, kind: "taken" }))).toBe("more");
+    expect(heard).toEqual([{ position: 0, kind: "taken" }]);
+    expect(await take()).toBe("done");
+    await sender.closed;
+    expect(src.log.filter((l) => l === "read a")).toHaveLength(2);
+    expect(src.log.slice(-2)).toEqual(["close a", "closed a"]);
+    expect(reader.found(true)).toEqual({ kind: "ended", answer: { position: 0, kind: "taken" } });
+  });
+
+  it("the helper writes what the sender sends, byte for byte", async () => {
+    // Every byte value, CRLF and LF text, an empty file, and a file of several pieces.
+    const bodies = [
+      Buffer.from(Array.from({ length: 256 }, (_, i) => i)),
+      Buffer.from("one\r\ntwo\nthree\r\n"),
+      Buffer.alloc(0),
+      Buffer.from(Array.from({ length: LIMIT * 2 + 7 }, (_, i) => (i * 13) % 256)),
+    ];
+    const from = tempDir("tachi-boxbytes-put-");
+    const root = tempDir("tachi-boxbytes-put-");
+    const froms = bodies.map((_, k) => path.join(from, `${k}.src`));
+    for (const [k, b] of bodies.entries()) await writeFile(froms[k]!, b);
+    const files = bodies.map((_, k) => ({ path: path.join(root, `${k}.tmp`), mode: 0o644 }));
+    const sent: number[] = [];
+    const sender = new PutSender(HEADER, froms, LIMIT, { sent: (k) => sent.push(k) });
+    const heard: PutAnswer[] = [];
+    const reader = new PutReader(sender, bodies.map((b) => sha(b)), LIMIT, (a) => void heard.push(a));
+    const said: string[] = [];
+    const input = new PassThrough();
+    const out = new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        reader.add(chunk).then((s) => {
+          said.push(s);
+          done();
+        }, done);
+      },
+    });
+    const job = helper({ op: "putMany", root, files, limit: LIMIT } as Request, noIgnore, localRequire, out, input) as Promise<unknown>;
+    // Written as docker.ts's feed writes, each piece once the one before is taken. The header is the framed loader's
+    // (TALK), so the job gets what follows it.
+    const pieces = sender[Symbol.asyncIterator]();
+    expect((await pieces.next()).value).toEqual(HEADER);
+    for (let n = await pieces.next(); !n.done; n = await pieces.next()) if (!input.write(n.value)) await once(input, "drain");
+    input.end();
+    expect(await job).toBeNull();
+    await sender.closed;
+    expect(said.every((s) => s === "more")).toBe(true);
+    expect(sent).toEqual([0, 1, 2, 3]);
+    expect(heard).toEqual(bodies.map((b, k) => ({ position: k, kind: "made", file: idOf(files[k]!.path), sha256: sha(b) })));
+    expect(reader.found(true)).toEqual({ kind: "whole" });
+    for (const [k, b] of bodies.entries()) expect(await readFile(files[k]!.path)).toEqual(b);
+  });
+
+  const answerLine = (a: object) => Buffer.from(`${JSON.stringify(a)}\n`, "utf8");
+  const ID = "2049:131";
+  const PLANNED = [sha("a"), sha("b"), sha("c")];
+  // Where a sender is, for the reader alone: `handed` files' positions handed on and `finished` end marks given, each
+  // `go` and `stop` counted. With `moving`, each go hands on the next file whole, up to the three planned.
+  function placed(handed: number, finished: number, moving = false) {
+    const place = {
+      handed,
+      finished,
+      goes: 0,
+      stops: 0,
+      go() {
+        place.goes++;
+        if (moving && place.handed < PLANNED.length) {
+          place.handed++;
+          place.finished++;
+        }
+      },
+      stop() {
+        place.stops++;
+      },
+    };
+    return place;
+  }
+  function reading(place: ReturnType<typeof placed>) {
+    const heard: PutAnswer[] = [];
+    return { reader: new PutReader(place, PLANNED, LIMIT, (a) => void heard.push(a)), heard };
+  }
+  const made = (position: number) => ({ position, kind: "made", file: ID, sha256: PLANNED[position]! });
+  // The answers that end the stream: taken, not made, and failed with and without the file's identity.
+  const ending = [
+    { position: 0, kind: "taken" },
+    { position: 0, kind: "notMade", error: "EACCES: permission denied, open '/work/a.tmp'", code: "EACCES" },
+    { position: 0, kind: "failed", error: "ENOSPC: no space left on device, write", code: "ENOSPC", file: ID },
+    { position: 0, kind: "failed", error: "EIO: i/o error, write", code: "EIO" },
+  ];
+
+  it("takes a taken, a not-made and a failed answer that come before the file's end mark", async () => {
+    for (const answer of ending.slice(0, 3)) {
+      const place = placed(1, 0);
+      const { reader, heard } = reading(place);
+      expect(await reader.add(answerLine(answer)), answer.kind).toBe("more");
+      expect(heard).toEqual([answer]);
+      expect([place.goes, place.stops]).toEqual([0, 1]);
+      expect(reader.found(true)).toEqual({ kind: "ended", answer });
+    }
+  });
+
+  it("takes a failed answer that carries no identity", async () => {
+    const answer = ending[3]!;
+    for (const finished of [0, 1]) {
+      const place = placed(1, finished);
+      const { reader, heard } = reading(place);
+      expect(await reader.add(answerLine(answer))).toBe("more");
+      expect(heard).toEqual([answer]);
+      expect(heard[0]).not.toHaveProperty("file");
+      expect([place.goes, place.stops]).toEqual([0, 1]);
+      expect(reader.found(true)).toEqual({ kind: "ended", answer });
+    }
+  });
+
+  it("refuses a made answer before the end mark", async () => {
+    const place = placed(1, 0);
+    const { reader, heard } = reading(place);
+    expect(await reader.add(answerLine(made(0)))).toBe("stop");
+    expect(heard).toEqual([]);
+    expect([place.goes, place.stops]).toEqual([0, 0]);
+    expect(reader.found(true)).toEqual({ kind: "lost" });
+    // The same answer once the end mark has been given.
+    const after = placed(1, 1);
+    expect(await reading(after).reader.add(answerLine(made(0)))).toBe("more");
+    expect(after.goes).toBe(1);
+  });
+
+  it("refuses an answer for a file whose position was not yet sent", async () => {
+    const none = reading(placed(0, 0));
+    expect(await none.reader.add(answerLine({ position: 0, kind: "taken" }))).toBe("stop");
+    expect(none.heard).toEqual([]);
+    expect(none.reader.found(true)).toEqual({ kind: "lost" });
+    // File 0 made; file 1 not yet handed on, as the sender has not yet gone on.
+    const one = reading(placed(1, 1));
+    expect(await one.reader.add(answerLine(made(0)))).toBe("more");
+    expect(await one.reader.add(answerLine({ position: 1, kind: "taken" }))).toBe("stop");
+    expect(one.heard).toEqual([made(0)]);
+    expect(one.reader.found(true)).toEqual({ kind: "lost" });
+  });
+
+  it("refuses a malformed answer, a repeated one, one after the last", async () => {
+    const malformed = [
+      "not JSON",
+      "[]",
+      "null",
+      '"made"',
+      JSON.stringify({ position: 0 }),
+      JSON.stringify({ position: 0, kind: "skipped" }),
+      JSON.stringify({ position: "0", kind: "taken" }),
+      JSON.stringify({ ...made(0), file: "not an identity" }),
+      JSON.stringify({ ...made(0), sha256: PLANNED[0]!.toUpperCase() }),
+      JSON.stringify({ position: 0, kind: "made", file: ID }),
+      JSON.stringify({ position: 0, kind: "notMade" }),
+      JSON.stringify({ position: 0, kind: "notMade", error: "EACCES: made up", code: 13 }),
+      JSON.stringify({ position: 0, kind: "failed", error: 5 }),
+      JSON.stringify({ position: 0, kind: "failed", error: "EIO: made up", file: "1-2" }),
+    ];
+    for (const text of malformed) {
+      const place = placed(1, 1);
+      const { reader, heard } = reading(place);
+      expect(await reader.add(Buffer.from(`${text}\n`)), text).toBe("stop");
+      expect(heard, text).toEqual([]);
+      expect([place.goes, place.stops], text).toEqual([0, 0]);
+      expect(reader.found(true), text).toEqual({ kind: "lost" });
+    }
+    // The same made answer twice.
+    const twice = reading(placed(1, 1, true));
+    expect(await twice.reader.add(answerLine(made(0)))).toBe("more");
+    expect(await twice.reader.add(answerLine(made(0)))).toBe("stop");
+    expect(twice.reader.found(true)).toEqual({ kind: "lost" });
+    // One after the last planned file's.
+    const all = reading(placed(1, 1, true));
+    expect(await all.reader.add(Buffer.concat([made(0), made(1), made(2)].map(answerLine)))).toBe("more");
+    expect(await all.reader.add(answerLine({ position: 3, kind: "taken" }))).toBe("stop");
+    expect(all.reader.found(true)).toEqual({ kind: "lost" });
+    // One after an answer that ended the stream, for that file or the next.
+    for (const after of [{ position: 0, kind: "failed", error: "EIO: made up" }, { position: 1, kind: "taken" }]) {
+      const ended = reading(placed(1, 0));
+      expect(await ended.reader.add(answerLine({ position: 0, kind: "taken" }))).toBe("more");
+      expect(await ended.reader.add(answerLine(after))).toBe("stop");
+      expect(ended.heard).toEqual([{ position: 0, kind: "taken" }]);
+      expect(ended.reader.found(true)).toEqual({ kind: "lost" });
+    }
+  });
+
+  it("refuses an unfinished line longer than the limit", async () => {
+    // An answer line, its newline counted, is at most the limit: held without its newline, at most the limit less one.
+    const fits = reading(placed(1, 1));
+    expect(await fits.reader.add(Buffer.alloc(LIMIT / 2, 0x20))).toBe("more");
+    expect(await fits.reader.add(Buffer.alloc(LIMIT / 2 - 1, 0x20))).toBe("more");
+    const over = reading(placed(1, 1));
+    expect(await over.reader.add(Buffer.alloc(LIMIT / 2, 0x20))).toBe("more");
+    expect(await over.reader.add(Buffer.alloc(LIMIT / 2, 0x20))).toBe("stop");
+    expect(over.reader.found(true)).toEqual({ kind: "lost" });
+    // A whole line is held to the same bound: an answer padded past it is refused.
+    const text = JSON.stringify({ position: 0, kind: "taken" });
+    const padded = reading(placed(1, 1));
+    expect(await padded.reader.add(Buffer.from(`${text.padEnd(LIMIT, " ")}\n`))).toBe("stop");
+    expect(padded.heard).toEqual([]);
+    const exact = reading(placed(1, 1));
+    expect(await exact.reader.add(Buffer.from(`${text.padEnd(LIMIT - 1, " ")}\n`))).toBe("more");
+    expect(exact.heard).toEqual([{ position: 0, kind: "taken" }]);
+  });
+
+  it("takes answers cut at any byte", async () => {
+    const answers = [made(0), made(1), { position: 2, kind: "failed", error: "EIO: i/o error, close", code: "EIO", file: ID }];
+    const wire = Buffer.concat(answers.map(answerLine));
+    const cuts = Array.from({ length: wire.length - 1 }, (_, k) => [wire.subarray(0, k + 1), wire.subarray(k + 1)]);
+    cuts.push(Array.from(wire, (b) => Buffer.from([b])));
+    for (const parts of cuts) {
+      const place = placed(1, 1, true);
+      const { reader, heard } = reading(place);
+      const said: string[] = [];
+      for (const p of parts) said.push(await reader.add(p));
+      expect(said.every((s) => s === "more")).toBe(true);
+      expect(heard).toEqual(answers);
+      expect([place.goes, place.stops]).toEqual([2, 1]);
+      expect(reader.found(true)).toEqual({ kind: "ended", answer: answers[2] });
+    }
+  });
+
+  it("every planned file made is whole", async () => {
+    const place = placed(1, 1, true);
+    const { reader } = reading(place);
+    for (const k of [0, 1, 2]) expect(await reader.add(answerLine(made(k)))).toBe("more");
+    expect(place.goes).toBe(3);
+    expect(reader.found(true)).toEqual({ kind: "whole" });
+    // Not while the program has not said it is done.
+    expect(reader.found(false)).toEqual({ kind: "lost" });
+  });
+
+  it("a made answer for the first of three files and then a clean end is not whole", async () => {
+    // The sender waits for that answer before it hands on the second file: one file sent, and it was made.
+    const place = placed(1, 1);
+    const { reader } = reading(place);
+    expect(await reader.add(answerLine(made(0)))).toBe("more");
+    expect(reader.found(true)).toEqual({ kind: "lost" });
+  });
+
+  it("answers ending in taken, not made or failed are a failure at that file, not a lost answer", async () => {
+    for (const end of ending) {
+      const answer = { ...end, position: 1 };
+      const place = placed(1, 1, true);
+      const { reader, heard } = reading(place);
+      expect(await reader.add(Buffer.concat([answerLine(made(0)), answerLine(answer)]))).toBe("more");
+      expect(heard).toEqual([made(0), answer]);
+      expect([place.goes, place.stops]).toEqual([1, 1]);
+      // Also when the program then failed with its own error, as it does after answering failed for garbled input.
+      for (const done of [true, false]) expect(reader.found(done)).toEqual({ kind: "ended", answer });
+    }
+  });
+
+  it("a made answer whose hash is not the planned one ends the stream there and is not whole", async () => {
+    const place = placed(1, 1, true);
+    const { reader, heard } = reading(place);
+    const other = { position: 0, kind: "made", file: ID, sha256: sha("not a") };
+    expect(await reader.add(answerLine(other))).toBe("more");
+    expect(heard).toEqual([other]);
+    expect([place.goes, place.stops]).toEqual([0, 1]);
+    expect(reader.found(true)).toEqual({ kind: "ended", answer: other });
   });
 });

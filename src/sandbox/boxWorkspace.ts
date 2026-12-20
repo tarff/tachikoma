@@ -932,4 +932,252 @@ export class TakeReader {
 // An error footer's form: a message, and a code that is absent or text.
 const failedFooter = (said: Record<string, unknown>) => isText(said.error) && (said.code === undefined || isText(said.code));
 
+// Release 12d plan, step 6: the host's two halves of the bytes stream (helper.ts, putMany). A source the sender reads a
+// file's bytes from: a file handle's read and close, which a test may give in its place.
+export interface PutSource {
+  read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
+  close(): Promise<void>;
+}
+// One answer of putMany's, by the file's position on the wire: made, with its identity and the hash of what was written;
+// taken; not made, with the create's error; failed, with the error, and the identity when the box could read it.
+export type PutAnswer =
+  | { position: number; kind: "made"; file: string; sha256: string }
+  | { position: number; kind: "taken" }
+  | { position: number; kind: "notMade"; error: string; code?: string }
+  | { position: number; kind: "failed"; error: string; code?: string; file?: string };
+// Where the sender is, as the answer reader needs it: how many files' positions it has handed on, and how many end
+// marks; `go`, the made answer to the file being sent, which lets the next one go; `stop`.
+export interface PutPlace {
+  readonly handed: number;
+  readonly finished: number;
+  go(): void;
+  stop(): void;
+}
+
+const STOPPED = Symbol("stopped");
+const NO_MORE = { value: undefined, done: true } as const;
+
+// The call's input, piece by piece, each made only when it is asked for (docker.ts's `feed` asks for the next once the
+// one before is taken), so it never holds more than the piece it is making: the header first, alone; then for each
+// source, by its wire position, the record: "R" and the position, its bytes in pieces of at most `limit`, each "P" and
+// its length first, then "Z", with the take's marks and number form. A source is opened only when its record is due,
+// read in pieces, never whole, and closed before its "Z" is given; one that cannot be opened, or fails a read, ends the
+// input with its error. `sent` is told a file's position just before that position is handed on; from then on that file
+// is sent, whatever happens next. The next file goes only after `go`, the made answer to the one before; after the last,
+// the input ends. `stop` ends it at once, whatever it is waiting for (an answer, a read, an open), as does its
+// iterator's return, which waits for nothing; `closed` holds once it is stopped or ended and the open source, if any, is
+// closed.
+export class PutSender implements AsyncIterable<Buffer>, PutPlace {
+  handed = 0;
+  finished = 0;
+  readonly closed: Promise<void>;
+  #headed = false;
+  #made = 0;
+  #stopped = false;
+  #source: { opened: Promise<PutSource | undefined>; at: number; closing?: Promise<void> } | undefined;
+  #interrupt: (() => void) | undefined;
+  #wake: (() => void) | undefined;
+  #close!: () => void;
+
+  constructor(
+    private readonly header: Buffer,
+    private readonly sources: string[],
+    private readonly limit: number,
+    private readonly opts: { sent?: (position: number) => void; open?: (from: string) => Promise<PutSource> } = {},
+  ) {
+    this.closed = new Promise((resolve) => (this.#close = resolve));
+  }
+
+  go(): void {
+    this.#made++;
+    const wake = this.#wake;
+    this.#wake = undefined;
+    wake?.();
+  }
+
+  stop(): void {
+    if (this.#stopped) return;
+    this.#stopped = true;
+    this.#interrupt?.();
+    void this.#shut().then(this.#close);
+  }
+
+  async next(): Promise<IteratorResult<Buffer, undefined>> {
+    if (this.#stopped) return NO_MORE;
+    let piece: { bytes: Buffer; record?: number; end?: true } | undefined;
+    try {
+      piece = await this.#piece();
+    } catch (err) {
+      this.stop();
+      throw err;
+    }
+    if (piece === undefined || this.#stopped) {
+      this.stop();
+      return NO_MORE;
+    }
+    if (piece.record !== undefined) {
+      this.opts.sent?.(piece.record);
+      this.handed++;
+    }
+    if (piece.end) this.finished++;
+    return { value: piece.bytes, done: false };
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<Buffer, undefined> {
+    return {
+      next: () => this.next(),
+      return: async () => {
+        this.stop();
+        return NO_MORE;
+      },
+    };
+  }
+
+  // The next piece to give, or undefined once there is none: every file sent and answered, or stopped.
+  async #piece(): Promise<{ bytes: Buffer; record?: number; end?: true } | undefined> {
+    if (!this.#headed) {
+      this.#headed = true;
+      return { bytes: this.header };
+    }
+    const source = this.#source;
+    if (source === undefined) {
+      const k = this.handed;
+      while (this.#made < k) if ((await this.#race(new Promise<void>((resolve) => (this.#wake = resolve)))) === STOPPED) return undefined;
+      if (k === this.sources.length) return undefined;
+      const opened = (this.opts.open ?? ((from: string) => open(from, "r")))(this.sources[k]!);
+      this.#source = { opened: opened.catch(() => undefined), at: 0 };
+      if ((await this.#race(opened)) === STOPPED) return undefined;
+      const head = Buffer.alloc(5);
+      head.write("R", 0, "latin1");
+      head.writeUInt32BE(k, 1);
+      return { bytes: head, record: k };
+    }
+    const handle = (await source.opened)!;
+    const piece = Buffer.allocUnsafe(5 + this.limit);
+    const got = await this.#race(handle.read(piece, 5, this.limit, source.at));
+    if (got === STOPPED) return undefined;
+    if (got.bytesRead > 0) {
+      source.at += got.bytesRead;
+      piece.write("P", 0, "latin1");
+      piece.writeUInt32BE(got.bytesRead, 1);
+      return { bytes: piece.subarray(0, 5 + got.bytesRead) };
+    }
+    if ((await this.#race(this.#shut())) === STOPPED) return undefined;
+    this.#source = undefined;
+    return { bytes: Buffer.from("Z", "latin1"), end: true };
+  }
+
+  // `p`, or STOPPED as soon as the sender is stopped, whichever comes first.
+  #race<T>(p: Promise<T>): Promise<T | typeof STOPPED> {
+    return new Promise((resolve, reject) => {
+      if (this.#stopped) return resolve(STOPPED);
+      this.#interrupt = () => resolve(STOPPED);
+      p.then(
+        (value) => {
+          this.#interrupt = undefined;
+          resolve(value);
+        },
+        (err: unknown) => {
+          this.#interrupt = undefined;
+          reject(err);
+        },
+      );
+    });
+  }
+
+  // The open source closed, once, when its open has settled; a source that cannot be closed is let go, as only its
+  // reading counts.
+  #shut(): Promise<void> {
+    const source = this.#source;
+    if (source === undefined) return Promise.resolve();
+    return (source.closing ??= source.opened.then((handle) => handle?.close()).catch(() => undefined));
+  }
+}
+
+// The program's answers, piece by piece as they come (docker.ts's `read`), one JSON line each, a line with its newline
+// no longer than `limit`, so at most one unfinished line, shorter than that, is held. Each answer is checked by where
+// the sender is (`place`): it must be for the file being sent, its position handed on and not yet answered; a made
+// answer only after that file's end mark, its identity and hash of their form; taken, not made and failed (with an
+// identity of its form or none) at any point once its position was handed on, in the middle of its bytes included. An
+// answer that holds is told to `heard`, which is awaited; then a made answer with the file's planned hash lets the
+// sender go on, and any other ends the stream (the sender is stopped). An answer that does not hold, an unfinished line
+// over the bound, and anything after the stream ended, are no answer at all (`add` says "stop"). `found`, once the call
+// is over and told whether the program said it was done: whole only when every planned file has its made answer with
+// its planned hash and the program said done; ended, at the answer that ended the stream; else lost.
+export type PutFound = { kind: "whole" } | { kind: "ended"; answer: PutAnswer } | { kind: "lost" };
+export class PutReader {
+  #held: Buffer = Buffer.alloc(0);
+  #heard: PutAnswer[] = [];
+  #bad = false;
+  #ended = false;
+
+  constructor(
+    private readonly place: PutPlace,
+    private readonly planned: string[],
+    private readonly limit: number,
+    private readonly heard?: (answer: PutAnswer) => void | Promise<void>,
+  ) {}
+
+  async add(piece: Buffer): Promise<"more" | "stop"> {
+    if (this.#bad) return "stop";
+    this.#held = this.#held.length ? Buffer.concat([this.#held, piece]) : piece;
+    for (let nl = this.#held.indexOf(0x0a); nl >= 0; nl = this.#held.indexOf(0x0a)) {
+      const answer = nl < this.limit ? this.#answer(this.#held.subarray(0, nl).toString("utf8")) : undefined;
+      this.#held = this.#held.subarray(nl + 1);
+      if (!answer) {
+        this.#bad = true;
+        return "stop";
+      }
+      this.#heard.push(answer);
+      await this.heard?.(answer);
+      if (answer.kind === "made" && answer.sha256 === this.planned[answer.position]) this.place.go();
+      else {
+        this.#ended = true;
+        this.place.stop();
+      }
+    }
+    if (this.#held.length >= this.limit) {
+      this.#bad = true;
+      return "stop";
+    }
+    return "more";
+  }
+
+  found(done: boolean): PutFound {
+    if (this.#bad || this.#held.length > 0) return { kind: "lost" };
+    if (this.#ended) return { kind: "ended", answer: this.#heard.at(-1)! };
+    return done && this.#heard.length === this.planned.length ? { kind: "whole" } : { kind: "lost" };
+  }
+
+  // One line as an answer, when it holds where the sender is; else undefined.
+  #answer(line: string): PutAnswer | undefined {
+    let a: Record<string, unknown>;
+    try {
+      a = JSON.parse(line);
+    } catch {
+      return undefined;
+    }
+    if (typeof a !== "object" || a === null) return undefined;
+    // The file being sent and not yet answered: after an answer that ended the stream, the sender handed on no other.
+    const position = this.#heard.length;
+    if (a.position !== position || position >= this.place.handed || position >= this.planned.length) return undefined;
+    const code = a.code === undefined || isText(a.code) ? (a.code as string | undefined) : false;
+    switch (a.kind) {
+      case "made":
+        if (this.place.finished <= position || !isText(a.file) || !IDENTITY.test(a.file as string) || !isText(a.sha256) || !SHA256.test(a.sha256 as string)) return undefined;
+        return { position, kind: "made", file: a.file as string, sha256: a.sha256 as string };
+      case "taken":
+        return { position, kind: "taken" };
+      case "notMade":
+        if (!isText(a.error) || code === false) return undefined;
+        return { position, kind: "notMade", error: a.error as string, ...(code !== undefined && { code }) };
+      case "failed":
+        if (!isText(a.error) || code === false || (a.file !== undefined && (!isText(a.file) || !IDENTITY.test(a.file as string)))) return undefined;
+        return { position, kind: "failed", error: a.error as string, ...(code !== undefined && { code }), ...(a.file !== undefined && { file: a.file as string }) };
+      default:
+        return undefined;
+    }
+  }
+}
+
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
