@@ -1218,6 +1218,24 @@ describe("recovering a streamed merge from its logged answers (release 12d plan,
     expect([temps(w), rows(w.log).at(-1)]).toEqual([{}, "undone"]);
   });
 
+  // Answers.md item 28: a file gone between its look and its hash read is as a name already gone: nothing to remove.
+  it("goes on past a file logged made that is gone just before its hash is read, and ends undone", async () => {
+    const w = abc();
+    logged(w, ["a.txt", "b.txt"], [MARK, named("a.txt"), named("b.txt"), answered("a.txt", "made", "a, changed\n"), answered("b.txt", "made", "b, changed\n")]);
+    put(w, "a.txt", "a, changed\n");
+    put(w, "b.txt", "b, changed\n");
+    let gone = false;
+    hooked();
+    spy.state.hook = (call, file) => {
+      if (call !== "createReadStream" || path.resolve(file) !== w.at(temp("a.txt"))) return;
+      spy.state.hook = undefined;
+      unlinkSync(file);
+      gone = true;
+    };
+    expect(await recover(w)).toEqual(undone(w));
+    expect([gone, temps(w), rows(w.log).at(-1)]).toEqual([true, {}, "undone"]);
+  });
+
   it("pins a known limit: a file with the same bytes put there by someone else is removed", async () => {
     const w = abc();
     logged(w, ["a.txt"], [MARK, named("a.txt"), answered("a.txt", "made", "a, changed\n")]);

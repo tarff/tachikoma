@@ -667,6 +667,8 @@ function onHostSide(folder: string, folds: boolean): Sides {
       // so the log is kept for the next launch to try it again, the file named (`unread`; answers.md item 27).
       if (by !== undefined) {
         const sha256 = await hashFile(place.file).catch((err: unknown) => {
+          // Gone since it was looked at: as a name already gone, nothing to remove (answers.md item 28).
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
           throw Object.assign(err as Error, { unread: staged });
         });
         if (sha256 !== by.sha256) return;
