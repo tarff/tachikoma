@@ -1100,8 +1100,9 @@ describe("a writer killed while its batched write holds the merge log open (the 
     expect(entered).toBe(true);
     // On disk: every row up to b.txt's after row, each whole; a.txt moved, b.txt not.
     expect(readFileSync(log, "utf8").endsWith("\n")).toBe(true);
-    const named = ["file", "staged"].flatMap((r) => ["a.txt", "b.txt", "c.txt", "new/d.txt"].map((rel) => `${r} ${rel}`));
-    expect(rows(log)).toEqual(["merge", ...named, "after a.txt", "after b.txt"]);
+    // The stream's marker before the names and each file's answer after them (release 12d plan, step 9).
+    const each = (r: string) => ["a.txt", "b.txt", "c.txt", "new/d.txt"].map((rel) => `${r} ${rel}`);
+    expect(rows(log)).toEqual(["merge", ...each("file"), "stream", ...each("staged"), ...each("answer"), "after a.txt", "after b.txt"]);
     expect([readFileSync(path.join(project, "a.txt"), "utf8"), readFileSync(path.join(project, "b.txt"), "utf8")]).toEqual(["a.txt, changed\n", "b\n"]);
     // A launch's recovery, Docker listing no box: the base tree, file by file, no temporary file and no folder made.
     const none: DockerRun = async (args) => ok(args[0] === "version" ? "linux\n" : "");

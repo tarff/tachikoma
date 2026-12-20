@@ -691,7 +691,8 @@ function inBoxSide(ws: Workspace): Sides {
   // write's order of checks. One look: every file what the check saw, or nothing is written. One take of the backups,
   // each expected by the look's folder and file, and kept only with the look's hash. One look at the folders above the
   // added files whose folder is missing, for each one's row. Every file's row, then the batched swap: every name logged
-  // once start many has answered, each file's "after" logged just before its own "go", what is known of each name kept
+  // once start many has answered, after the stream's marker, each file's answer from the bytes stream logged as it comes
+  // (release 12d plan, step 9), each file's "after" logged just before its own "go", what is known of each name kept
   // for the undo. A file whose finish gave no answer is looked at once its program is known ended: moved, the files
   // after it go on in one more finish call; else the write fails. Every other way it ends fails the write, so the undo,
   // which this leaves the bits, the folder lists and what is known of each name it needs, runs as after the one-file
@@ -760,6 +761,9 @@ function inBoxSide(ws: Workspace): Sides {
               names[i] = s.staged;
               made.set(list[i]!.f.path, s.made);
             }
+            // The stream's marker, before the first name; none for a batch with no name, deletes only (release 12d
+            // plan, step 9).
+            if (started.some((s) => s.staged !== undefined)) await held.add({ row: "stream" });
             for (const [i, s] of started.entries()) {
               if (s.staged === undefined) continue;
               owns.set(relOf(s.staged), { kind: "unsent" });
@@ -767,7 +771,16 @@ function inBoxSide(ws: Workspace): Sides {
               await step("named", list[i]!.f.path);
             }
           },
-          known: (k, what) => void owns.set(relOf(names[k]!), what),
+          // What is known of the name kept first, then the box's answer logged and flushed before the next file is sent
+          // (release 12d plan, step 9): made, with its hash; taken; failed, with the written hash only when it was not
+          // the planned one. Told sent, or not made, logs nothing (Q6).
+          known: async (k, what) => {
+            owns.set(relOf(names[k]!), what);
+            if (what.kind === "lost" && !what.failed) return;
+            const hash = what.kind === "file" && "sha256" in what ? what.sha256 : undefined;
+            const answer = what.kind === "taken" ? "taken" : what.failed ? "failed" : "made";
+            await held.add({ row: "answer", path: list[k]!.f.path, answer, ...(hash !== undefined && { sha256: hash }) });
+          },
           read: async (k, got) => {
             afters[k] = got ? { kind: "file", sha256: got.sha256, exec: (got.mode & 0o100) !== 0 } : NONE;
             await held.add({ row: "after", path: list[k]!.f.path, after: afters[k]! });

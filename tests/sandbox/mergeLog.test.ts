@@ -537,6 +537,156 @@ describe("the log", () => {
   });
 });
 
+// Release 12d plan, step 9: a merge whose bytes go in one stream logs a marker before its first name, then each file's
+// answer from the box in the order the names were staged; a streamed log whose answers do not add up is refused whole,
+// with the reader's own words (Q7), and only a last row that is not a row is dropped as torn.
+describe("a streamed log (release 12d plan, step 9)", () => {
+  const first = { target: "C:/project", backups: "C:/project/.tachikoma/backups/s1/t1/1" };
+  const before: Fingerprint = { kind: "file", sha256: sha("old"), exec: false };
+  const after: Fingerprint = { kind: "file", sha256: sha("new"), exec: true };
+  // A log of these rows after its first row, each on a line of its own, then `tail`.
+  const logOf = async (rows: Record<string, unknown>[], tail = "") => {
+    const file = await startLog(tempDir("tachikoma-mergelog-"), 1, first);
+    appendFileSync(file, rows.map((r) => `${JSON.stringify(r)}\n`).join("") + tail);
+    return file;
+  };
+  const refused = (file: string) => `${file} has a line that is not a merge log row`;
+  const files = (...paths: string[]) => paths.map((p) => ({ row: "file", path: p, before }));
+  const staged = (...paths: string[]) => paths.map((p) => ({ row: "staged", path: p, staged: `${p}.1.tmp` }));
+  const STREAM = { row: "stream" };
+  const made = (p: string) => ({ row: "answer", path: p, answer: "made", sha256: sha(p) });
+  const taken = (p: string) => ({ row: "answer", path: p, answer: "taken" });
+  const failed = (p: string, hash?: string) => ({ row: "answer", path: p, answer: "failed", ...(hash !== undefined && { sha256: hash }) });
+  const answers = async (file: string) => (await readLog(file)).files.map((f) => f.answer);
+
+  it("reads a streamed log: the marker, each file's answer with its hash, and the names in the order of their staged rows", async () => {
+    // Staged c, a, b, where the file rows are a, b, c, d; d is a delete, with no name.
+    const log = await readLog(await logOf([...files("a.txt", "b.txt", "c.txt", "d.txt"), STREAM, ...staged("c.txt", "a.txt", "b.txt"), made("c.txt"), made("a.txt"), failed("b.txt", sha("other"))]));
+    expect(log.streamed).toEqual(["c.txt", "a.txt", "b.txt"]);
+    expect(log.files).toEqual([
+      { path: "a.txt", before, stage: "named", staged: "a.txt.1.tmp", answer: "made", sha256: sha("a.txt") },
+      { path: "b.txt", before, stage: "named", staged: "b.txt.1.tmp", answer: "failed", sha256: sha("other") },
+      { path: "c.txt", before, stage: "named", staged: "c.txt.1.tmp", answer: "made", sha256: sha("c.txt") },
+      { path: "d.txt", before, stage: "announced" },
+    ]);
+    const more = await readLog(await logOf([...files("a.txt", "b.txt"), STREAM, ...staged("a.txt", "b.txt"), made("a.txt"), taken("b.txt")]));
+    expect(more.files.map((f) => [f.answer, f.sha256])).toEqual([["made", sha("a.txt")], ["taken", undefined]]);
+    expect("sha256" in more.files[1]!).toBe(false);
+    const none = await readLog(await logOf([...files("a.txt"), STREAM, ...staged("a.txt"), failed("a.txt")]));
+    expect(none.files).toEqual([{ path: "a.txt", before, stage: "named", staged: "a.txt.1.tmp", answer: "failed" }]);
+    // A marker with no name after it yet: streamed, no names.
+    expect((await readLog(await logOf([...files("a.txt"), STREAM]))).streamed).toEqual([]);
+  });
+
+  it("drops a torn last answer row", async () => {
+    const rows = [...files("a.txt", "b.txt"), STREAM, ...staged("a.txt", "b.txt"), made("a.txt")];
+    const cut = JSON.stringify(made("b.txt")).slice(0, 30);
+    // Cut with no line break, and a last line with its break that is not a row.
+    for (const tail of [cut, `${cut}\n`]) {
+      const log = await readLog(await logOf(rows, tail));
+      expect([log.streamed, log.files.map((f) => f.answer)]).toEqual([["a.txt", "b.txt"], ["made", undefined]]);
+    }
+  });
+
+  it("refuses a malformed answer row with a whole row after it, and drops the same row when it is the last", async () => {
+    const rows = [...files("a.txt"), STREAM, ...staged("a.txt")];
+    const bad = [
+      { row: "answer", path: "a.txt", answer: "maybe" },
+      { row: "answer", answer: "taken" },
+      { row: "answer", path: "a.txt", answer: "made" },
+      { row: "answer", path: "a.txt", answer: "taken", sha256: sha("a") },
+      { row: "answer", path: "a.txt", answer: "failed", sha256: 1 },
+    ];
+    for (const row of bad) {
+      const file = await logOf([...rows, row, { row: "undone" }]);
+      await expect(readLog(file)).rejects.toThrow(refused(file));
+      expect(await answers(await logOf([...rows, row]))).toEqual([undefined]);
+    }
+  });
+
+  it("refuses a marker with the wrong form", async () => {
+    for (const marker of [{ row: "stream", names: [] }, { row: "stream", streamed: true }]) {
+      const file = await logOf([...files("a.txt"), marker, ...staged("a.txt")]);
+      await expect(readLog(file)).rejects.toThrow(refused(file));
+    }
+  });
+
+  it("refuses an answer with no marker", async () => {
+    const file = await logOf([...files("a.txt"), ...staged("a.txt"), made("a.txt")]);
+    await expect(readLog(file)).rejects.toThrow(refused(file));
+  });
+
+  it("refuses a second marker, and a marker after a staged row", async () => {
+    const twice = await logOf([...files("a.txt"), STREAM, STREAM, ...staged("a.txt")]);
+    await expect(readLog(twice)).rejects.toThrow(refused(twice));
+    const late = await logOf([...files("a.txt", "b.txt"), ...staged("a.txt"), STREAM, ...staged("b.txt")]);
+    await expect(readLog(late)).rejects.toThrow(refused(late));
+  });
+
+  it("refuses a name staged twice in a streamed log, and reads one staged twice in a log with no marker as before", async () => {
+    const again = { row: "staged", path: "a.txt", staged: "a.txt.2.tmp" };
+    const file = await logOf([...files("a.txt"), STREAM, ...staged("a.txt"), again]);
+    await expect(readLog(file)).rejects.toThrow(refused(file));
+    const log = await readLog(await logOf([...files("a.txt"), ...staged("a.txt"), again]));
+    expect(log.files).toEqual([{ path: "a.txt", before, stage: "named", staged: "a.txt.2.tmp" }]);
+    expect("streamed" in log).toBe(false);
+  });
+
+  it("refuses a streamed log with a staged row after an answer row, also when that staged row is the log's last whole row", async () => {
+    const rows = [...files("a.txt", "b.txt"), STREAM, ...staged("a.txt"), made("a.txt"), ...staged("b.txt")];
+    for (const tail of [[{ row: "after", path: "a.txt", after }], []]) {
+      const file = await logOf([...rows, ...tail]);
+      await expect(readLog(file)).rejects.toThrow(refused(file));
+    }
+  });
+
+  it("refuses an answer for a file with no name", async () => {
+    // b.txt has its file row and no staged row; z.txt has neither.
+    for (const p of ["b.txt", "z.txt"]) {
+      const file = await logOf([...files("a.txt", "b.txt"), STREAM, ...staged("a.txt"), made("a.txt"), made(p)]);
+      await expect(readLog(file)).rejects.toThrow(refused(file));
+    }
+  });
+
+  it("refuses a second answer for one file", async () => {
+    const file = await logOf([...files("a.txt", "b.txt"), STREAM, ...staged("a.txt", "b.txt"), made("a.txt"), made("a.txt")]);
+    await expect(readLog(file)).rejects.toThrow(refused(file));
+  });
+
+  it("refuses a skipped answer: a, b and c staged, the only answer b's", async () => {
+    const file = await logOf([...files("a.txt", "b.txt", "c.txt"), STREAM, ...staged("a.txt", "b.txt", "c.txt"), made("b.txt")]);
+    await expect(readLog(file)).rejects.toThrow(refused(file));
+  });
+
+  it("refuses answers in reverse order", async () => {
+    const file = await logOf([...files("a.txt", "b.txt", "c.txt"), STREAM, ...staged("a.txt", "b.txt", "c.txt"), made("c.txt"), made("b.txt"), made("a.txt")]);
+    await expect(readLog(file)).rejects.toThrow(refused(file));
+  });
+
+  it("refuses an answer after one that ended the stream", async () => {
+    for (const end of [taken("a.txt"), failed("a.txt"), failed("a.txt", sha("other"))]) {
+      const file = await logOf([...files("a.txt", "b.txt"), STREAM, ...staged("a.txt", "b.txt"), end, made("b.txt")]);
+      await expect(readLog(file)).rejects.toThrow(refused(file));
+    }
+  });
+
+  it("refuses a log whose last row is a whole, well-formed answer for the wrong name, where a torn last row is dropped", async () => {
+    const rows = [...files("a.txt", "b.txt"), STREAM, ...staged("a.txt", "b.txt")];
+    const file = await logOf([...rows, made("b.txt")]);
+    await expect(readLog(file)).rejects.toThrow(refused(file));
+    expect(await answers(await logOf(rows, JSON.stringify(made("b.txt"))))).toEqual([undefined, undefined]);
+  });
+
+  it("a log with no marker reads as before, not streamed", async () => {
+    const log = await readLog(await logOf([...files("a.txt", "b.txt"), ...staged("a.txt", "b.txt"), { row: "after", path: "a.txt", after }]));
+    expect("streamed" in log).toBe(false);
+    expect(log.files).toEqual([
+      { path: "a.txt", before, stage: "staged", staged: "a.txt.1.tmp", after },
+      { path: "b.txt", before, stage: "named", staged: "b.txt.1.tmp" },
+    ]);
+  });
+});
+
 // The fast-merge plan, step 10b: the log held open for a batched write, one open and one close, each row added as addRow
 // adds it, flushed before it is called added.
 describe("the log held open", () => {
