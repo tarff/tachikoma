@@ -698,6 +698,21 @@ describe("a launch's recovery of the writer copies of sessions that have ended (
       expect([await keptIds(w), await heldIds(w)]).toEqual([[], ["t2"]]);
     });
 
+    // Answers.md item 29: a nested copy's keep writes where it applies (parent.json) before its manifest's rename, so a
+    // nested copy with no manifest shows nothing at all is written, not only that nothing is removed.
+    it("a nested copy whose manifest is not there and whose log cannot be read is left exactly as it is: nothing written, nothing removed", async () => {
+      const w = ab();
+      const gone = await gonePid();
+      const t2 = await w.copyOf("t2", gone);
+      const t3 = await w.copyOf("t3", gone, { from: t2.work, parent: "t2" });
+      const log = streamed(w, t3.folder, [made("b.txt")]);
+      unlinkSync(path.join(t3.folder, PENDING));
+      const before = [state(w.project), state(t3.folder)];
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([refused(log)]);
+      expect([state(w.project), state(t3.folder)]).toEqual(before);
+      expect([await keptIds(w), (await heldIds(w)).sort()]).toEqual([[], ["t2", "t3"]]);
+    });
+
     it("a copy holding no changes whose log reads is still removed, and one whose merge was done is still removed", async () => {
       const w = ab();
       const was = state(w.project);

@@ -246,9 +246,11 @@ export const removeWriter = removeCopy;
 // removes the leftover boxes and networks first, writers' among them. Then, under each copy's own lock, its parent's
 // taken first (A24), parents before children: a newest log that is neither done nor undone is recovered (recoverMerge,
 // which holds its target's lock and asks whether a box runs over the target); then its children's copies; then, its log
-// not left for later, a copy still under its holding name is settled (settle). Gives back what to say: W79 (with the files
-// changed since, in the same line), W80, or the reader's own words for a newest log it cannot read. `say` is told W78
-// while another process holds a lock waited for. A copy a step cannot get through is left as it is, for a later launch.
+// not left for later, a copy still under its holding name is settled (settle): one whose newest log cannot be read is
+// kept, never removed, or, with no manifest under its holding name, left as it is (release 12d plan, step 10b). Gives back
+// what to say: W79 (with the files changed since, in the same line), W80, or the reader's own words for a newest log it
+// cannot read. `say` is told W78 while another process holds a lock waited for. A copy a step cannot get through is left
+// as it is, for a later launch.
 export async function recoverWriters(o: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal } = {}): Promise<string[]> {
   const data = o.data ?? dataDir();
   const run = o.run ?? docker;
