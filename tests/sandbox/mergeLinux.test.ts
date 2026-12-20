@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import path from "node:path";
-import { Writable } from "node:stream";
+import { Readable, Writable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { type RestoreHooks, restoreCode } from "../../src/core/restore.js";
@@ -573,5 +573,65 @@ describe("the batched take's open, with no link followed", () => {
     await helper({ op: "takeMany", root, paths: [file], limit: 65536 }, noIgnore, require, out);
     expect(flags).toHaveLength(1);
     expect(Number(flags[0]) & nodeFs.constants.O_NOFOLLOW).toBe(nodeFs.constants.O_NOFOLLOW);
+  });
+});
+
+// Release 12d plan, step 5: the bytes stream's job makes each new file as the raw program does (boxWorkspace.ts, RAW):
+// new names only, no link followed at the name, the bits asked for plus the owner's read and write. The no-follow flag
+// and the bits exist only off Windows. The helper is run by this process, its input one record per file, each "R" and
+// the file's position, one piece "P" with its length first, then "Z".
+describe("the bytes stream's create in the box", () => {
+  const local = createRequire(import.meta.url);
+  const noIgnore = (() => {
+    throw new Error("the bytes stream reads no .gitignore file");
+  }) as Parameters<typeof helper>[1];
+  const sized = (m: string, n: number) => {
+    const b = Buffer.alloc(5);
+    b.write(m, 0, "latin1");
+    b.writeUInt32BE(n, 1);
+    return b;
+  };
+  const record = (at: number, body: string) => Buffer.concat([sized("R", at), sized("P", Buffer.byteLength(body)), Buffer.from(body), Buffer.from("Z")]);
+  const put = (root: string, files: { path: string; mode: number }[], require: NodeJS.Require = local) => {
+    const out = new Writable({
+      write(_chunk, _encoding, done) {
+        done();
+      },
+    });
+    const input = Readable.from([Buffer.concat(files.map((_, k) => record(k, `file ${k}\n`)))]);
+    return helper({ op: "putMany", root, files, limit: 65536 }, noIgnore, require, out, input) as Promise<unknown>;
+  };
+
+  it.skipIf(!linux)(`putMany's create asks for no-follow and new-only ${ONLY}`, async () => {
+    const root = realpathSync.native(tempDir("tachi-merge-linux-put-"));
+    const file = path.join(root, "a.tmp");
+    const flags: unknown[] = [];
+    const promises = {
+      ...nodeFs.promises,
+      open: (at: string, flag: unknown, ...rest: unknown[]) => {
+        if (at === file) flags.push(flag);
+        return (nodeFs.promises.open as (...a: unknown[]) => Promise<unknown>)(at, flag, ...rest);
+      },
+    };
+    const require = Object.assign((id: string) => (id === "node:fs" ? { ...nodeFs, promises } : local(id)), local) as NodeJS.Require;
+    await put(root, [{ path: file, mode: 0o644 }], require);
+    expect(flags).toHaveLength(1);
+    const { O_NOFOLLOW, O_CREAT, O_EXCL } = nodeFs.constants;
+    expect(Number(flags[0]) & (O_NOFOLLOW | O_CREAT | O_EXCL)).toBe(O_NOFOLLOW | O_CREAT | O_EXCL);
+    expect(readFileSync(file, "utf8")).toBe("file 0\n");
+  });
+
+  it.skipIf(!linux)(`gives the bits asked for plus the owner's read and write ${ONLY}`, async () => {
+    const root = realpathSync.native(tempDir("tachi-merge-linux-put-"));
+    const asked = [0o000, 0o751, 0o444];
+    const files = asked.map((mode, k) => ({ path: path.join(root, `${k}.tmp`), mode }));
+    // No umask, so the bits are the ones the create asks for.
+    const was = process.umask(0);
+    try {
+      await put(root, files);
+    } finally {
+      process.umask(was);
+    }
+    expect(files.map((f) => bits(f.path))).toEqual([0o600, 0o751, 0o644]);
   });
 });

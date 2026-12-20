@@ -6,7 +6,7 @@ import { mkdir, readFile, rename, stat, symlink, writeFile } from "node:fs/promi
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { PassThrough, Writable } from "node:stream";
+import { PassThrough, Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished, type TestContext } from "vitest";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
@@ -942,5 +942,400 @@ describe("the helper's batched swap jobs (the fast-merge plan, step 4)", () => {
     expect([existsSync(at("full/f/other.txt"))]).toEqual([true]);
     expect([existsSync(path.join(away, "x")), existsSync(at("via"))]).toEqual([true, true]);
     expect([existsSync(at("deep")), existsSync(at("deep/a"))]).toEqual([true, false]);
+  });
+});
+
+// Release 12d plan, step 5: the bytes stream's job in the box, run by this process itself. Its files come with the
+// request, each a new file's name and bits, by position; its input is one record per file, in order, with the take's
+// marks and number form: "R" and the file's position, each piece "P" and its length first, then "Z". It answers each
+// file on `out`, one JSON line with its position: made, with the file's identity and the hash of the bytes written;
+// taken; not made, with the error; or failed, with the error and the file's identity when it can be read.
+describe("the helper's bytes stream job, putMany (release 12d plan, step 5)", () => {
+  const LIMIT = 1000;
+  const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+  const idOf = (file: string) => {
+    const st = statSync(file, { bigint: true });
+    return `${st.dev}:${st.ino}`;
+  };
+  const sized = (m: string, n: number) => {
+    const b = Buffer.alloc(5);
+    b.write(m, 0, "latin1");
+    b.writeUInt32BE(n, 1);
+    return b;
+  };
+  const piece = (bytes: Buffer) => Buffer.concat([sized("P", bytes.length), bytes]);
+  const END = Buffer.from("Z", "latin1");
+  // A file's whole record, its bytes in pieces no longer than `limit`.
+  const record = (at: number, body: Buffer, limit = LIMIT) => {
+    const parts = [sized("R", at)];
+    for (let o = 0; o < body.length; o += limit) parts.push(piece(body.subarray(o, o + limit)));
+    return Buffer.concat([...parts, END]);
+  };
+  const pause = () => new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+  const until = async (ready: () => boolean, what: string) => {
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (!ready()) {
+      if (Date.now() > limit) throw new Error(`${what} did not happen`);
+      await pause();
+    }
+  };
+  // node:fs whose promise `open` fails at `at` with `fail` when given, else gives `change` the handle it opened there;
+  // `seen.closed` counts that handle's closes that went through.
+  const handles = (at: string, change?: (h: import("node:fs/promises").FileHandle) => void, fail?: Error) => {
+    const seen = { closed: 0 };
+    const real = nodeFs.promises.open as (...a: unknown[]) => Promise<import("node:fs/promises").FileHandle>;
+    const promises = {
+      ...nodeFs.promises,
+      open: async (...args: unknown[]) => {
+        if (String(args[0]) === at && fail) throw fail;
+        const h = await real(...args);
+        if (String(args[0]) !== at) return h;
+        const close = h.close.bind(h);
+        h.close = async () => {
+          await close();
+          seen.closed++;
+        };
+        change?.(h);
+        return h;
+      },
+    };
+    const fs = { ...nodeFs, promises };
+    return { seen, require: Object.assign((id: string) => (id === "node:fs" ? fs : localRequire(id)), localRequire) as NodeJS.Require };
+  };
+  // The job run here on files named `names` in `root`: its answers, line by line, each line's length in bytes with its
+  // newline, and how it ended. `input` is a held stream unless given.
+  const putting = (root: string, names: string[], limit: unknown = LIMIT, require: NodeJS.Require = localRequire, input: NodeJS.ReadableStream = new PassThrough()) => {
+    const files = names.map((n) => ({ path: path.join(root, n), mode: 0o644 }));
+    const lines: Record<string, unknown>[] = [];
+    const sizes: number[] = [];
+    let held = "";
+    const out = new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        held += chunk.toString("utf8");
+        for (let nl = held.indexOf("\n"); nl >= 0; nl = held.indexOf("\n")) {
+          sizes.push(Buffer.byteLength(held.slice(0, nl + 1)));
+          lines.push(JSON.parse(held.slice(0, nl)));
+          held = held.slice(nl + 1);
+        }
+        done();
+      },
+    });
+    let ended = false;
+    const result = (helper({ op: "putMany", root, files, limit } as Request, noIgnore, require, out, input) as Promise<unknown>).then(
+      () => "done",
+      (err: NodeJS.ErrnoException) => ({ error: err.message, ...(err.code ? { code: err.code } : {}) }),
+    );
+    void result.finally(() => (ended = true));
+    const pipe = input as PassThrough;
+    pipe.on("error", () => {});
+    return { at: (k: number) => files[k]!.path, lines, sizes, result, ended: () => ended, send: (b: Buffer) => pipe.write(b), end: () => pipe.end() };
+  };
+  // An empty file, every byte value, CRLF and LF text, and a file in several pieces.
+  const bodies = [
+    Buffer.alloc(0),
+    Buffer.from(Array.from({ length: 256 }, (_, i) => i)),
+    Buffer.from("one\r\ntwo\nthree\r\n"),
+    Buffer.from(Array.from({ length: LIMIT * 2 + 7 }, (_, i) => (i * 7) % 256)),
+  ];
+  const names = bodies.map((_, k) => `${k}.tmp`);
+  const made = (put: { at: (k: number) => string }) => bodies.map((b, k) => ({ position: k, kind: "made", file: idOf(put.at(k)), sha256: sha(b) }));
+  const NOT_A_RECORD = "putMany was sent something that is not a record";
+  const ENDED_INSIDE = "putMany's input ended inside a file's record";
+
+  it("writes the files in order, byte for byte, and answers each one's identity and hash", async () => {
+    const put = putting(tempDir("tachi-helper-put-"), names);
+    put.send(Buffer.concat(bodies.map((b, k) => record(k, b))));
+    put.end();
+    expect(await put.result).toBe("done");
+    expect(put.lines).toEqual(made(put));
+    for (const [k, b] of bodies.entries()) expect(await readFile(put.at(k))).toEqual(b);
+  });
+
+  it("gives the same files however the input is cut, one byte at a time included", async () => {
+    const wire = Buffer.concat(bodies.map((b, k) => record(k, b)));
+    for (const cut of [1, 2, 3, 5, 7, 4096]) {
+      const slices: Buffer[] = [];
+      for (let o = 0; o < wire.length; o += cut) slices.push(wire.subarray(o, o + cut));
+      // Each slice its own chunk.
+      const put = putting(tempDir("tachi-helper-put-"), names, LIMIT, localRequire, Readable.from(slices));
+      expect(await put.result, `cut ${cut}`).toBe("done");
+      expect(put.lines, `cut ${cut}`).toEqual(made(put));
+      for (const [k, b] of bodies.entries()) expect(await readFile(put.at(k)), `cut ${cut}, file ${k}`).toEqual(b);
+    }
+  });
+
+  it("refuses a size limit that is not a whole number above zero", async () => {
+    for (const limit of [0, -1, 1.5, "100", Number.NaN, null]) {
+      const put = putting(tempDir("tachi-helper-put-"), ["0.tmp"], limit);
+      put.send(record(0, Buffer.from("a")));
+      put.end();
+      expect(await put.result, String(limit)).toEqual({ error: "putMany needs a size limit that is a whole number above zero" });
+      expect([put.lines, existsSync(put.at(0))]).toEqual([[], false]);
+    }
+  });
+
+  it("answers name taken as soon as the record starts, before the file's bytes arrive, does not touch the file there, and makes nothing more", async () => {
+    const root = tempDir("tachi-helper-put-");
+    await writeFile(path.join(root, "0.tmp"), "someone else's");
+    const put = putting(root, ["0.tmp", "1.tmp"]);
+    put.send(sized("R", 0));
+    await until(() => put.lines.length > 0, "the answer");
+    expect(put.lines).toEqual([{ position: 0, kind: "taken" }]);
+    // Ended with its input still open.
+    expect(await put.result).toBe("done");
+    put.send(Buffer.concat([piece(Buffer.from("mine")), END, record(1, Buffer.from("b"))]));
+    put.end();
+    await pause();
+    expect([put.lines.length, await readFile(put.at(0), "utf8"), existsSync(put.at(1))]).toEqual([1, "someone else's", false]);
+  });
+
+  it("answers name taken for a folder at the name", async () => {
+    const root = tempDir("tachi-helper-put-");
+    await mkdir(path.join(root, "0.tmp"));
+    const put = putting(root, ["0.tmp"]);
+    put.send(record(0, Buffer.from("mine")));
+    put.end();
+    expect(await put.result).toBe("done");
+    expect(put.lines).toEqual([{ position: 0, kind: "taken" }]);
+    expect([statSync(put.at(0)).isDirectory(), nodeFs.readdirSync(put.at(0))]).toEqual([true, []]);
+  });
+
+  // Windows has no no-follow flag for an open (fs.constants.O_NOFOLLOW is not there): a new-only create there follows a
+  // dangling junction and makes its target (tried on this PC, 2026-12-20). The helper runs in the box, which is Linux.
+  it.skipIf(process.platform === "win32")("does not follow a dangling link at the name", async (ctx) => {
+    const root = tempDir("tachi-helper-put-");
+    const missing = path.join(root, "missing.txt");
+    const made = await symlink(missing, path.join(root, "0.tmp")).then(
+      () => true,
+      (err: NodeJS.ErrnoException) => {
+        if (err.code !== "EPERM" && err.code !== "EACCES") throw err;
+        return false;
+      },
+    );
+    if (!made) ctx.skip("this system cannot make a link here without more rights");
+    const put = putting(root, ["0.tmp"]);
+    put.send(record(0, Buffer.from("mine")));
+    put.end();
+    expect(await put.result).toBe("done");
+    expect(put.lines).toEqual([{ position: 0, kind: "taken" }]);
+    expect([existsSync(missing), nodeFs.lstatSync(put.at(0)).isSymbolicLink()]).toEqual([false, true]);
+  });
+
+  it("answers not made, with the error and its code and no identity, when the create fails for another reason, and makes nothing more", async () => {
+    const root = tempDir("tachi-helper-put-");
+    const denied = errno("EACCES", "EACCES: permission denied, open '0.tmp'");
+    const put = putting(root, ["0.tmp", "1.tmp"], LIMIT, handles(path.join(root, "0.tmp"), undefined, denied).require);
+    put.send(sized("R", 0));
+    await until(() => put.lines.length > 0, "the answer");
+    expect(put.lines).toEqual([{ position: 0, kind: "notMade", error: denied.message, code: "EACCES" }]);
+    expect(await put.result).toBe("done");
+    put.send(Buffer.concat([piece(Buffer.from("mine")), END, record(1, Buffer.from("b"))]));
+    put.end();
+    await pause();
+    expect([put.lines.length, existsSync(put.at(0)), existsSync(put.at(1))]).toEqual([1, false, false]);
+  });
+
+  it("cuts an error message too long for an answer line, so the line fits the limit", async () => {
+    const root = tempDir("tachi-helper-put-");
+    const long = errno("EACCES", `EACCES: permission denied, ${"x".repeat(5000)}`);
+    const put = putting(root, ["0.tmp"], 300, handles(path.join(root, "0.tmp"), undefined, long).require);
+    put.send(record(0, Buffer.from("mine"), 300));
+    put.end();
+    expect(await put.result).toBe("done");
+    expect(put.sizes[0]).toBeLessThanOrEqual(300);
+    const [answer] = put.lines as { kind: string; error: string; code: string }[];
+    expect([answer!.kind, answer!.code]).toEqual(["notMade", "EACCES"]);
+    expect(answer!.error.length).toBeGreaterThan(100);
+    expect(long.message.startsWith(answer!.error)).toBe(true);
+  });
+
+  it("refuses a position out of order, a repeated one and a skipped one", async () => {
+    const three = ["0.tmp", "1.tmp", "2.tmp"];
+    const cases = [
+      { wire: Buffer.concat([record(0, Buffer.from("a")), record(2, Buffer.from("c"))]), error: "position 2, expected 1", made: [0] },
+      { wire: Buffer.concat([record(0, Buffer.from("a")), record(0, Buffer.from("a"))]), error: "position 0, expected 1", made: [0] },
+      { wire: record(1, Buffer.from("b")), error: "position 1, expected 0", made: [] },
+    ];
+    for (const c of cases) {
+      const put = putting(tempDir("tachi-helper-put-"), three);
+      put.send(c.wire);
+      put.end();
+      expect(await put.result).toEqual({ error: `putMany was sent a file out of place: ${c.error}` });
+      expect(put.lines.map((l) => l.position)).toEqual(c.made);
+      expect([0, 1, 2].filter((k) => existsSync(put.at(k)))).toEqual(c.made);
+    }
+  });
+
+  it("refuses a piece longer than the limit before reading it", async () => {
+    const root = tempDir("tachi-helper-put-");
+    const { seen, require } = handles(path.join(root, "0.tmp"));
+    const put = putting(root, ["0.tmp"], 10, require);
+    // Only the piece's mark and length: its bytes are never sent, and the input stays open.
+    put.send(Buffer.concat([sized("R", 0), sized("P", 11)]));
+    await until(put.ended, "the refusal");
+    expect(await put.result).toEqual({ error: "putMany was sent a piece longer than its limit: 11 bytes" });
+    expect([put.lines, await readFile(put.at(0), "utf8"), seen.closed]).toEqual([[], "", 1]);
+  });
+
+  it("refuses bytes after the last file", async () => {
+    const put = putting(tempDir("tachi-helper-put-"), ["0.tmp"]);
+    put.send(Buffer.concat([record(0, Buffer.from("a")), Buffer.from("x")]));
+    put.end();
+    expect(await put.result).toEqual({ error: "putMany was sent bytes after its last file" });
+    expect(put.lines.map((l) => l.kind)).toEqual(["made"]);
+  });
+
+  it("refuses an unknown mark", async () => {
+    // Where a record should start.
+    const between = putting(tempDir("tachi-helper-put-"), ["0.tmp"]);
+    between.send(Buffer.from("X"));
+    between.end();
+    expect(await between.result).toEqual({ error: NOT_A_RECORD });
+    expect([between.lines, existsSync(between.at(0))]).toEqual([[], false]);
+    // Inside a record, where a piece or the end should come, a record's own mark included.
+    for (const mark of ["X", "R"]) {
+      const root = tempDir("tachi-helper-put-");
+      const { seen, require } = handles(path.join(root, "0.tmp"));
+      const inside = putting(root, ["0.tmp", "1.tmp"], LIMIT, require);
+      inside.send(Buffer.concat([sized("R", 0), piece(Buffer.from("a")), mark === "R" ? sized("R", 1) : Buffer.from(mark)]));
+      inside.end();
+      expect(await inside.result, mark).toEqual({ error: NOT_A_RECORD });
+      expect([inside.lines, seen.closed, existsSync(inside.at(1))]).toEqual([[], 1, false]);
+    }
+  });
+
+  // A file of three ten-byte pieces, as much of it sent as `sent` gives, its handle changed by `change`; once it is
+  // answered, the rest of it and the next file are sent, and nothing more may be made or answered.
+  const failing = async (change: (h: import("node:fs/promises").FileHandle) => void, sent: (body: Buffer) => Buffer) => {
+    const root = tempDir("tachi-helper-put-");
+    const body = Buffer.from("0123456789abcdefghijABCDEFGHIJ");
+    const { seen, require } = handles(path.join(root, "0.tmp"), change);
+    const put = putting(root, ["0.tmp", "1.tmp"], LIMIT, require);
+    put.send(sent(body));
+    await until(() => put.lines.length > 0, "the answer");
+    expect(await put.result).toBe("done");
+    // The rest, then the next file: nothing more is made or answered.
+    put.send(Buffer.concat([piece(body.subarray(20)), END, record(1, Buffer.from("b"), 10)]));
+    put.end();
+    await pause();
+    expect([put.lines.length, seen.closed, existsSync(put.at(1))]).toEqual([1, 1, false]);
+    return { put, body };
+  };
+  const firstTwo = (body: Buffer) => Buffer.concat([sized("R", 0), piece(body.subarray(0, 10)), piece(body.subarray(10, 20))]);
+  const whole = (body: Buffer) => record(0, body, 10);
+  // The handle's writes, each given to `nth` with its count, its arguments and the real write; one it gives nothing for
+  // is written as asked.
+  type Write = (...a: unknown[]) => Promise<unknown>;
+  const writes = (h: import("node:fs/promises").FileHandle, nth: (n: number, a: unknown[], real: Write) => Promise<unknown> | undefined) => {
+    const real = h.write.bind(h) as Write;
+    let n = 0;
+    (h as unknown as { write: Write }).write = (...a: unknown[]) => nth(++n, a, real) ?? real(...a);
+  };
+
+  it("answers failed with the file's identity and no hash when a write fails after some bytes, with more of the file still to come, closes the file, and makes nothing more", async () => {
+    const { put, body } = await failing((h) => writes(h, (n) => (n === 2 ? Promise.reject(errno("EIO")) : undefined)), firstTwo);
+    expect(put.lines).toEqual([{ position: 0, kind: "failed", error: "EIO: made up", code: "EIO", file: idOf(put.at(0)) }]);
+    expect(await readFile(put.at(0))).toEqual(body.subarray(0, 10));
+  });
+
+  it("answers failed with the file's identity and no hash when a write makes no progress, closes the file, and makes nothing more", async () => {
+    const { put } = await failing((h) => writes(h, (n, [buffer]) => (n === 2 ? Promise.resolve({ bytesWritten: 0, buffer }) : undefined)), firstTwo);
+    expect(put.lines).toEqual([{ position: 0, kind: "failed", error: "putMany could not write any more of a file", file: idOf(put.at(0)) }]);
+  });
+
+  it("answers failed with the file's identity and no hash when a flush fails, closes the file, and makes nothing more", async () => {
+    const { put, body } = await failing((h) => {
+      h.sync = () => Promise.reject(errno("EIO"));
+    }, whole);
+    expect(put.lines).toEqual([{ position: 0, kind: "failed", error: "EIO: made up", code: "EIO", file: idOf(put.at(0)) }]);
+    expect(await readFile(put.at(0))).toEqual(body);
+  });
+
+  it("answers failed with the file's identity and no hash when a close fails, closes the file, and makes nothing more", async () => {
+    const { put } = await failing((h) => {
+      const close = h.close.bind(h);
+      h.close = async () => {
+        await close();
+        throw errno("EIO");
+      };
+    }, whole);
+    expect(put.lines).toEqual([{ position: 0, kind: "failed", error: "EIO: made up", code: "EIO", file: idOf(put.at(0)) }]);
+  });
+
+  it("answers failed with no identity and no hash when the write fails and the file's identity cannot be read either, closes the file, and makes nothing more", async () => {
+    const { put } = await failing((h) => {
+      writes(h, (n) => (n === 2 ? Promise.reject(errno("EIO")) : undefined));
+      h.stat = (() => Promise.reject(errno("EBADF"))) as typeof h.stat;
+    }, firstTwo);
+    expect(put.lines).toEqual([{ position: 0, kind: "failed", error: "EIO: made up", code: "EIO" }]);
+  });
+
+  it("writes every byte when the system takes a piece in parts", async () => {
+    const root = tempDir("tachi-helper-put-");
+    const body = Buffer.from(Array.from({ length: 50 }, (_, i) => i));
+    // Each write takes at most three bytes.
+    const { require } = handles(path.join(root, "0.tmp"), (h) => writes(h, (_n, [buffer, offset, length, position], real) => real(buffer, offset, Math.min(length as number, 3), position)));
+    const put = putting(root, ["0.tmp"], LIMIT, require);
+    put.send(record(0, body, 20));
+    put.end();
+    expect(await put.result).toBe("done");
+    expect(put.lines).toEqual([{ position: 0, kind: "made", file: idOf(put.at(0)), sha256: sha(body) }]);
+    expect(await readFile(put.at(0))).toEqual(body);
+  });
+
+  it("answers failed for a file whose record the input ends inside, and makes nothing after the input ends", async () => {
+    // Inside its pieces, and inside a piece's bytes.
+    for (const tail of [piece(Buffer.from("abc")), Buffer.concat([sized("P", 5), Buffer.from("ab")])]) {
+      const root = tempDir("tachi-helper-put-");
+      const { seen, require } = handles(path.join(root, "0.tmp"));
+      const put = putting(root, ["0.tmp", "1.tmp"], LIMIT, require);
+      put.send(Buffer.concat([sized("R", 0), tail]));
+      put.end();
+      expect(await put.result).toEqual({ error: ENDED_INSIDE });
+      expect(put.lines).toEqual([{ position: 0, kind: "failed", error: ENDED_INSIDE, file: idOf(put.at(0)) }]);
+      expect([seen.closed, existsSync(put.at(1))]).toEqual([1, false]);
+    }
+    // Inside the next record's mark and position, before its file is made.
+    const put = putting(tempDir("tachi-helper-put-"), ["0.tmp", "1.tmp"]);
+    put.send(Buffer.concat([record(0, Buffer.from("a")), sized("R", 1).subarray(0, 3)]));
+    put.end();
+    expect(await put.result).toEqual({ error: ENDED_INSIDE });
+    expect([put.lines.map((l) => l.kind), existsSync(put.at(1))]).toEqual([["made"], false]);
+  });
+
+  it("answers made only after the file's end mark", async () => {
+    const root = tempDir("tachi-helper-put-");
+    let written = 0;
+    const { require } = handles(path.join(root, "0.tmp"), (h) =>
+      writes(h, (_n, a, real) => real(...a).then((got) => ((written += (got as { bytesWritten: number }).bytesWritten), got))),
+    );
+    const put = putting(root, ["0.tmp"], LIMIT, require);
+    put.send(Buffer.concat([sized("R", 0), piece(Buffer.from("abc"))]));
+    await until(() => written === 3, "the write");
+    await pause();
+    expect(put.lines).toEqual([]);
+    put.send(END);
+    await until(() => put.lines.length > 0, "the answer");
+    expect(put.lines).toEqual([{ position: 0, kind: "made", file: idOf(put.at(0)), sha256: sha("abc") }]);
+    put.end();
+    expect(await put.result).toBe("done");
+  });
+
+  it("makes no file before its own record starts", async () => {
+    const put = putting(tempDir("tachi-helper-put-"), ["0.tmp", "1.tmp"]);
+    put.send(Buffer.concat([sized("R", 0), piece(Buffer.from("abc"))]));
+    await until(() => existsSync(put.at(0)), "the first file");
+    await pause();
+    expect(existsSync(put.at(1))).toBe(false);
+    put.send(END);
+    await until(() => put.lines.length > 0, "the first answer");
+    await pause();
+    expect(existsSync(put.at(1))).toBe(false);
+    put.send(sized("R", 1));
+    await until(() => existsSync(put.at(1)), "the second file");
+    put.send(Buffer.concat([piece(Buffer.from("de")), END]));
+    put.end();
+    expect(await put.result).toBe("done");
+    expect([await readFile(put.at(0), "utf8"), await readFile(put.at(1), "utf8")]).toEqual(["abc", "de"]);
   });
 });
