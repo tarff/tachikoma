@@ -236,3 +236,53 @@ last time from the 12b checks file):
   cannot touch but the host's Node change could.
 - The call totals are lower by design (one stream in place of one call per file). They are
   reported, not checked.
+
+## 2. The real llama.cpp check (step 14)
+
+In plain words: the real llama-server was started once by Tachikoma from the user's own settings,
+answered one short request, was stopped, and nothing was left running. The live test passed. The
+server took **18.9 s** from Tachikoma's start line to its ready line. Free RAM never went lower
+than 17.5 GB, well above the 11.6 GB stop line the user set for this run.
+
+**Where the figures come from.** The test's full output, the state before and after, and the load
+watch's samples were saved to files in the build run's folder, outside the repo:
+`step14-run.txt`, `step14-before.txt`, `step14-after.txt` and the samples file the test wrote.
+Each figure below names its file and line.
+
+**Before the run** (`step14-before.txt`, taken 19 s before the command started):
+
+- No screensaver was running: no program whose name ends `.scr` (`:2`). The user's screensaver
+  is what stalled llama-server in release 12c.
+- No llama.cpp program and no Ollama program was running (`:4`).
+- Free RAM 30 GB of 63.75 GB (`:6`). The graphics card had 2,245 MiB of 12,282 MiB in use and
+  was 9% busy (`:9`).
+- No variable whose name starts with `TACHI_LIVE` was set in the shell that started the run
+  (`:10`). The three variables the test needs were set only inside the one child PowerShell that
+  ran it, and ended with it.
+
+**The run** (`step14-run.txt`): one run, in the foreground, the user's OK for this one run given
+first. It took 42.6 s from start to end (`:1`, `:19`).
+
+- Passed: the test is named as passed (`:11`), and the count is 1 file passed and 1 test passed,
+  none skipped (`:13-14`). The command ended with exit code 0 (`:18`).
+- From the start line to the ready line: 18.9 s (`:9`). The test also wrote this line at the end
+  of the samples file.
+- "Still not ready" notes: none could have come. The test does not print the lines it saw, but it
+  passed, so they matched what it allows, and a note can only come a whole minute or more after
+  the request. The server was ready in under 19 s.
+- Lowest free RAM: 17.5 GB, against the stop line of 11.6 GB (`:7`). The samples file's lowest
+  sample is 18,814,021,632 bytes, the same 17.5 GB, 26.9 s into the run. The graphics card's
+  memory in use peaked at 11,827 MiB of 12,282 MiB (`:7`).
+- The test saw one llama.cpp program while it ran (`:8`), the server it started. Its own last look
+  found nothing left running and nothing answering at the server's address; both are checks the
+  test passed.
+
+**After the run** (`step14-after.txt`, taken 7 s after the command ended):
+
+- No llama.cpp program and no Ollama program was running (`:2`). Nothing was ended by hand.
+- No variable whose name starts with `TACHI_LIVE` was set in the shell that started the run
+  (`:4`).
+- The samples file exists and was made 3.2 s after the command started and last written 0.8 s
+  before it ended (`:5`), so it was written during this run. It holds 20 samples and the
+  start-to-ready line.
+- Free RAM was back to 29.35 GB, and the graphics card had 1,840 MiB in use (`:6`, `:8`).
