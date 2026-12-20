@@ -11,12 +11,14 @@ import { FIGURES } from "../memory/hub.js";
 import { type LocalServer, LOOPBACK, OLLAMA_ADDRESS, shownFile } from "../settings.js";
 import { lines } from "../workers/claudeRun.js";
 import {
+  lastLine,
   nothingAnswers,
   notThatServer,
   ready as readyLine,
   type ServerKind,
   startEnded,
   starting,
+  stillNotReady,
   stoppedServer,
   stoppedWaiting,
 } from "./localText.js";
@@ -80,13 +82,25 @@ const rest = (signal: AbortSignal) =>
     () => false,
   );
 
+// The still-not-ready note's minute: the first note 60 s after the wait began, then one each minute (release 12d
+// design, section 2).
+const NOTE_MINUTE = 60_000;
+
 // One start of a server's command: its program, aborted `ended` once the program has ended, and the outcome the
-// requests that wait for it share.
+// requests that wait for it share. For its still-not-ready note (release 12d plan, step 2): its kept output, when it
+// began, how many requests wait on it, the minutes the last note said, the note's timer while a request waits, and
+// whether the note is over for good.
 interface Start {
   kind: ServerKind;
   child: ChildProcess;
   ended: AbortController;
   outcome: Promise<void>;
+  kept: () => string;
+  begun: number;
+  waiting: number;
+  said: number;
+  timer?: NodeJS.Timeout;
+  over: boolean;
 }
 
 // What the program left behind: its exit code (or signal), its kept output, and whether both its output streams
@@ -100,12 +114,15 @@ interface Left {
 export interface LocalServersOptions {
   llamaServer?: LocalServer & { address: string };
   ollamaServer?: LocalServer;
-  // Says a grey line (W120, W121, W126).
+  // Says a grey line (W120, W121, W126, W127a, W127b).
   grey: (line: string) => void;
   // The workspace folder: a start command runs there, as other commands do (src/exec/local.ts).
   cwd: string;
   // What the environment commands get is made from (commandEnv); Tachikoma's own when left out.
   env?: NodeJS.ProcessEnv;
+  // The length of the note's minute in milliseconds, the design's 60 s when left out: a test hook, not a setting
+  // (release 12d plan, A5); src/cli.tsx never sets it.
+  noteMinute?: number;
 }
 
 export class LocalServers {
@@ -175,6 +192,7 @@ export class LocalServers {
     if (this.#closed.signal.aborted) return;
     this.#closed.abort();
     for (const start of this.#record) {
+      this.#hush(start);
       killTree(start.child);
       this.#o.grey(stoppedServer(start.kind));
     }
@@ -214,13 +232,24 @@ export class LocalServers {
     for (const stream of streams) stream.setEncoding("utf8").on("data", (d: string) => output.write(d));
     const closed = Promise.all(streams.map((stream) => new Promise((resolve) => stream.once("close", resolve))));
     const ended = new AbortController();
-    const start: Start = { kind, child, ended, outcome: Promise.resolve() };
+    const start: Start = {
+      kind,
+      child,
+      ended,
+      outcome: Promise.resolve(),
+      kept,
+      begun: performance.now(),
+      waiting: 0,
+      said: 0,
+      over: false,
+    };
     this.#record.add(start);
     // Its exit code (or signal) once it has ended; a start the system refuses gives its code. Ended at its exit, not
     // once its output closes: a program the command started may hold that open for good (a launcher's server on
     // Windows, seen at this step). From then on its output no longer keeps Tachikoma running.
     const code = new Promise<number | string>((resolve) => {
       const end = (how: number | string) => {
+        this.#hush(start); // before the last check and the output wait
         running.delete(child);
         this.#record.delete(start);
         for (const stream of streams) (stream as Socket).unref();
@@ -231,7 +260,9 @@ export class LocalServers {
       child.on("error", (e: NodeJS.ErrnoException) => child.pid === undefined && end(e.code ?? e.message));
     });
     this.#o.grey(starting(kind, address));
+    // Ready, another server, or any error ends the note too.
     start.outcome = this.#wait(start, address, { code, kept, closed }).finally(() => {
+      this.#hush(start);
       if (this.#starting.get(kind) === start) this.#starting.delete(kind);
     });
     start.outcome.catch(() => {}); // every waiter may have stopped
@@ -271,13 +302,51 @@ export class LocalServers {
     throw new Error(startEnded(kind, await left.code, lines(left.kept())));
   }
 
-  // One request's wait for a shared start: its own stop ends only its own wait, with W125 (A12).
+  // One request's wait for a shared start: its own stop ends only its own wait, with W125 (A12). While it waits it
+  // counts towards the start's note (release 12d plan, step 2): the first to wait sets the note's timer, and the last to
+  // leave, whichever way, clears it; stopping never stops the server.
   #join(start: Start, signal: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
-      const onStop = () => reject(new Error(stoppedWaiting(start.kind)));
-      if (signal.aborted) return onStop();
+      if (signal.aborted) return reject(new Error(stoppedWaiting(start.kind)));
+      if (start.waiting++ === 0 && !start.over) this.#tick(start);
+      let left = false;
+      const leave = () => {
+        if (left) return;
+        left = true;
+        if (--start.waiting === 0) clearTimeout(start.timer);
+      };
+      const onStop = () => {
+        leave();
+        reject(new Error(stoppedWaiting(start.kind)));
+      };
       signal.addEventListener("abort", onStop, { once: true });
-      void start.outcome.then(resolve, reject).finally(() => signal.removeEventListener("abort", onStop));
+      void start.outcome.then(resolve, reject).finally(() => {
+        signal.removeEventListener("abort", onStop);
+        leave();
+      });
     });
+  }
+
+  // Sets the note's timer for the next whole minute from the start's begin time, after the minutes already said. When
+  // it fires it sets the next one first, then says one note for the whole minutes passed by then, the last line taken
+  // afresh from the kept output: a late firing says one note and skips the minutes missed. Never less than the minute
+  // it was set for, as a timer can fire a millisecond early.
+  #tick(start: Start): void {
+    const minute = this.#o.noteMinute ?? NOTE_MINUTE;
+    const next = Math.max(start.said, Math.floor((performance.now() - start.begun) / minute)) + 1;
+    start.timer = setTimeout(
+      () => {
+        start.said = Math.max(next, Math.floor((performance.now() - start.begun) / minute));
+        this.#tick(start);
+        this.#o.grey(stillNotReady(start.kind, start.said, lastLine(start.kept())));
+      },
+      start.begun + next * minute - performance.now(),
+    );
+  }
+
+  // Ends a start's note for good: the server answered, the command ended, the wait failed, or the session ended.
+  #hush(start: Start): void {
+    start.over = true;
+    clearTimeout(start.timer);
   }
 }

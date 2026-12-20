@@ -27,6 +27,8 @@
 //               (tests/mcp/fake.ts, tests/memory/standin.mjs), with no identity: no `server` header, no body
 //   error       answers every path with 500 and its mark (llama.cpp), no body: a status that is neither ready nor
 //               loading (500 from the step 22 review, answers.md item 62)
+//   quiet       prints nothing of its own and opens no port; each whole line the test appends to the say file it says
+//               on ordinary output, once (release 12d plan, step 2: a command that prints nothing until told)
 // Files the test names, by the same name with these endings (none is made here, and no timer runs: only these files and
 // a kill move it on):
 //   _READY  ready once it exists (needed by the plain mode, late-open, child and launcher)
@@ -39,11 +41,12 @@
 //           launcher's child, which has no output (needed by launcher, and kept for its child)
 //   _LOG    each request, once its body is read and before it is answered, appends one JSON line to it: its method,
 //           path and body (the launcher's child keeps it)
-// On ordinary output it says `made-up: started` once its ids are written and its exit file watched, and
-// `made-up: listening on http://127.0.0.1:<port>` once its port is open. An unknown mode, no port, or a needed file
-// not named is the test's mistake: said on error output, exit 2.
+//   _SAY    the lines quiet mode says, appended by the test (needed by quiet)
+// On ordinary output it says `made-up: started` once its ids are written and its exit file watched (not in quiet
+// mode), and `made-up: listening on http://127.0.0.1:<port>` once its port is open. An unknown mode, no port, or a
+// needed file not named is the test's mistake: said on error output, exit 2.
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, watch } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, watch } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
@@ -51,7 +54,7 @@ const kind = path.basename(process.argv[1]) === "ollama.mjs" ? "ollama" : "llama
 const NAME = `TACHI_TEST_STANDIN_${kind.toUpperCase()}`;
 const mode = process.env[NAME] ?? "";
 const named = (ending) => process.env[`${NAME}_${ending}`] || undefined;
-const ENDINGS = ["READY", "OPEN", "EXIT", "PIDS", "OUT", "LOG"];
+const ENDINGS = ["READY", "OPEN", "EXIT", "PIDS", "OUT", "LOG", "SAY"];
 const files = Object.fromEntries(ENDINGS.map((ending) => [ending, named(ending)]));
 const port = process.argv[2] ?? "";
 // The cut for program output (MAX_TOOL_OUTPUT in src/exec/executor.ts); a test checks the flood passes it.
@@ -68,6 +71,7 @@ const NEEDS = {
   redirect: [],
   status: [],
   error: [],
+  quiet: ["SAY"],
 };
 
 const write = (stream, text) => new Promise((resolve) => stream.write(text, resolve));
@@ -88,6 +92,21 @@ function appears(name) {
     };
     look();
   });
+}
+// Says each whole line appended to `name` once, as it appears, told by a watch on its folder, looked at once more after
+// the watch starts; the watch keeps the program running.
+function heed(name) {
+  let done = 0;
+  const look = () => {
+    let lines = [];
+    try {
+      lines = readFileSync(name, "utf8").split("\n").slice(0, -1);
+    } catch {}
+    for (const line of lines.slice(done)) void say(line);
+    done = Math.max(done, lines.length);
+  };
+  watch(path.dirname(name), look);
+  look();
 }
 
 // Part C2's recorded answers, with a made-up model name in place of the model's file path.
@@ -171,6 +190,7 @@ async function main() {
   }
   if (files.PIDS) appendFileSync(files.PIDS, `${ids.join(" ")}\n`);
   if (files.EXIT) void appears(files.EXIT).then(() => process.exit(0));
+  if (mode === "quiet") return heed(files.SAY);
   await say("made-up: started");
   if (mode === "launcher") return;
   if (mode === "late-open") await appears(files.OPEN);

@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 import { afterAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
+import { FIGURES } from "../../src/memory/hub.js";
 import { LocalServers } from "../../src/providers/localServers.js";
 import * as T from "../../src/providers/localText.js";
 import { shownFile } from "../../src/settings.js";
@@ -151,7 +153,15 @@ type Place = Awaited<ReturnType<typeof place>>;
 async function place(k: Kind, mode: string, port?: number) {
   const dir = mkdtempSync(path.join(FILES, "start-"));
   const at = (name: string) => path.join(dir, name);
-  const files = { ready: at("ready"), open: at("open"), exit: at("exit"), pids: at("pids"), out: at("out"), log: at("log") };
+  const files = {
+    ready: at("ready"),
+    open: at("open"),
+    exit: at("exit"),
+    pids: at("pids"),
+    out: at("out"),
+    log: at("log"),
+    say: at("say"),
+  };
   pidFiles.set(files.pids, 0);
   const p = port ?? (await freePort());
   const env: NodeJS.ProcessEnv = {
@@ -165,6 +175,7 @@ async function place(k: Kind, mode: string, port?: number) {
     [`${k.name}_PIDS`]: files.pids,
     [`${k.name}_OUT`]: files.out,
     [`${k.name}_LOG`]: files.log,
+    [`${k.name}_SAY`]: files.say,
   };
   const program = `"${process.execPath}" "${k.file}" ${p}`;
   const command = process.platform === "win32" ? `& ${program}` : program;
@@ -191,18 +202,29 @@ async function own(p: Place) {
 }
 
 // The server object for one kind's setting, with its grey lines kept. At the test's end it is stopped, every program it
-// started has ended (its record is empty), and every stand-in in a pid file is ended.
-function servers(k: Kind, setting?: { address: string; command?: string }, env?: NodeJS.ProcessEnv, cwd = FILES) {
+// started has ended (its record is empty), and every stand-in in a pid file is ended. `minute` shortens the note's
+// minute (release 12d plan, step 2, A5).
+function servers(
+  k: Kind,
+  setting?: { address: string; command?: string },
+  env?: NodeJS.ProcessEnv,
+  cwd = FILES,
+  minute?: number,
+) {
   const lines: string[] = [];
+  // How many programs were on the record as each line was said.
+  const running: number[] = [];
   const waits = new Set<() => void>();
   const s = new LocalServers({
     ...(setting && { [k.entry]: setting }),
     grey: (line) => {
       lines.push(line);
+      running.push(s.started.length);
       for (const look of waits) look();
     },
     env,
     cwd,
+    noteMinute: minute,
   });
   onTestFinished(async () => {
     s.stop();
@@ -216,10 +238,36 @@ function servers(k: Kind, setting?: { address: string; command?: string }, env?:
       waits.add(look);
       look();
     });
-  return { s, lines, said };
+  // Resolves once `test` holds, looked at now and as each line is said, inside the call that says it.
+  const when = (test: () => boolean) =>
+    new Promise<void>((resolve) => {
+      const look = () => test() && (waits.delete(look), resolve());
+      waits.add(look);
+      look();
+    });
+  // The notes said for this kind so far, in order.
+  const notes = () => lines.flatMap((line) => noteOf(k, line) ?? []);
+  return { s, lines, said, running, when, notes };
 }
 // The server object for a place's setting, with its command and its environment.
-const serversAt = (p: Place) => servers(p.k, { address: p.address, command: p.command }, p.env);
+const serversAt = (p: Place, minute?: number) =>
+  servers(p.k, { address: p.address, command: p.command }, p.env, FILES, minute);
+
+// A line as the note for `k` (W127a, W127b): its minutes and its last line, checked against the words themselves; none
+// for any other line.
+interface Note {
+  minutes: number;
+  last?: string;
+}
+const LAST = " Its last line: ";
+function noteOf(k: Kind, line: string): Note | undefined {
+  const time = / is still not ready after (?:60 s|(\d+) min)\./.exec(line);
+  if (!time) return undefined;
+  const minutes = time[1] ? Number(time[1]) : 1;
+  const at = line.indexOf(LAST);
+  const last = at < 0 ? undefined : line.slice(at + LAST.length);
+  return T.stillNotReady(k.kind, minutes, last) === line ? { minutes, last } : undefined;
+}
 
 const live = () => new AbortController().signal;
 const file = shownFile();
@@ -834,6 +882,256 @@ describe("re-check fixes: llama.cpp", () => {
     }, port);
     writeFileSync(hold, "");
     expect(await request).toBe(T.stoppedWaiting(k.kind));
+  });
+});
+
+// Release 12d plan, step 2: the note while a start Tachikoma made is waited for. The note's minute here is
+// RETRY_PAUSE_MS (tests/helpers.ts, 50 ms), shorter than the pause between two checks (FIGURES.startCheck, 100 ms,
+// src/memory/hub.ts), as the gap test needs. Nothing here rests on how fast the PC is: notes are waited for, never
+// timed; the minutes said are checked as rising, and as numbers only where the test holds the clock or counts pauses
+// it can see (the stand-in's logged checks, each one pause after the one before); and "no note" is checked after
+// three minutes by the clock, which a note timer left running would fire within, as Node runs timers in the order
+// they fall due.
+const MINUTE = RETRY_PAUSE_MS;
+const minutesPass = () => pause(3 * MINUTE);
+const minutesOf = (notes: Note[]) => notes.map((n) => n.minutes);
+const expectRising = (minutes: number[]) =>
+  expect(minutes.every((m, i) => i === 0 || m > minutes[i - 1]!), `minutes said: ${minutes.join(", ")}`).toBe(true);
+// The checks the stand-in at `p` has logged; `checked` resolves once there are `n`, told by a watch on its folder.
+const checks = (p: Place) => text(p.files.log).split("\n").length - 1;
+function checked(p: Place, n: number): Promise<void> {
+  return new Promise((resolve) => {
+    const watcher = watch(p.dir, () => look());
+    onTestFinished(() => watcher.close());
+    const look = () => {
+      if (checks(p) < n) return;
+      watcher.close();
+      resolve();
+    };
+    look();
+  });
+}
+
+describe("the still-not-ready note (release 12d plan, step 2)", () => {
+  const k = LLAMA;
+
+  it("says a note each minute while a started llama.cpp keeps answering Loading model, the minutes rising, a note after its line was printed carrying that line", async () => {
+    const p = await place(k, "");
+    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const request = s.ready(k.kind, live());
+    await written(p.files.out, listening(p.port));
+    const from = notes().length;
+    await when(() => notes().slice(from).some((n) => n.last === listening(p.port)));
+    // A check answered "Loading model" (the stand-in logs each before answering), and the notes go on after it.
+    await checked(p, 1);
+    const answered = notes().length;
+    await when(() => notes().length >= answered + 2);
+    writeFileSync(p.files.ready, "");
+    await request;
+    expect(lines[0]).toBe(T.starting(k.kind, p.address));
+    expect(lines.at(-1)).toBe(T.ready(k.kind));
+    expect(lines.slice(1, -1)).toHaveLength(notes().length);
+    expectRising(minutesOf(notes()));
+  });
+
+  it("says the note for a server that takes the connection and never answers", async () => {
+    const p = await place(k, "silent");
+    const { s, when, notes } = serversAt(p, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    await written(p.files.out, `made-up: holding GET ${k.at}`);
+    // Notes go on while that one check is held unanswered: the clock is the note's own. (The quick checks before the
+    // port opened are not counted on.)
+    const held = notes().length;
+    await when(() => notes().length >= held + 3);
+    expect(text(p.files.out).split("made-up: holding").length - 1).toBe(1);
+    expectRising(minutesOf(notes()));
+    writeFileSync(p.files.exit, "");
+    shownLines(await request, k, 0);
+  });
+
+  it("says the note for an Ollama whose port stays closed, with Ollama's name", async () => {
+    const p = await place(OLLAMA, "");
+    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const request = s.ready("ollama", live());
+    await written(p.files.out, STARTED);
+    const from = notes().length;
+    await when(() => notes().slice(from).some((n) => n.last === STARTED));
+    writeFileSync(p.files.ready, "");
+    await request;
+    expect(lines[0]).toBe(T.starting("ollama", p.address));
+    expect(lines.at(-1)).toBe(T.ready("ollama"));
+    expect(lines.slice(1, -1).every((line) => noteOf(OLLAMA, line))).toBe(true);
+    expect(lines.slice(1, -1).length).toBeGreaterThan(0);
+    expectRising(minutesOf(notes()));
+  });
+
+  it("leaves the last line off while the command has printed nothing", async () => {
+    const p = await place(k, "quiet");
+    const { s, when, notes } = serversAt(p, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    await when(() => notes().length >= 3);
+    expect(text(p.files.out)).toBe("");
+    expect(notes().map((n) => n.last)).toEqual([undefined, undefined, undefined]);
+    s.stop();
+    expect(await request).toBe(T.stoppedWaiting(k.kind));
+  });
+
+  it("takes the last line afresh at each note", async () => {
+    const p = await place(k, "quiet");
+    const { s, when, notes } = serversAt(p, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    for (const line of ["made-up: first", "made-up: second"]) {
+      appendFileSync(p.files.say, `${line}\n`);
+      await written(p.files.out, line);
+      const from = notes().length;
+      await when(() => notes().slice(from).some((n) => n.last === line));
+    }
+    // In order: none while nothing was printed, then the first line, then the second, never the first again.
+    const lasts = notes().map((n) => n.last);
+    const changes = lasts.filter((last, i) => i === 0 || last !== lasts[i - 1]);
+    expect(changes.filter((last) => last !== undefined)).toEqual(["made-up: first", "made-up: second"]);
+    expect(changes.indexOf(undefined)).toBeLessThanOrEqual(0);
+    expectRising(minutesOf(notes()));
+    s.stop();
+    expect(await request).toBe(T.stoppedWaiting(k.kind));
+  });
+
+  it("five requests sharing one start get one note per minute, not five", async () => {
+    const p = await place(k, "");
+    const { s, when, notes, said } = serversAt(p, MINUTE);
+    const requests = Array.from({ length: 5 }, () => s.ready(k.kind, live()));
+    await said(T.starting(k.kind, p.address));
+    await when(() => notes().length >= 3);
+    expectRising(minutesOf(notes()));
+    writeFileSync(p.files.ready, "");
+    await Promise.all(requests);
+    expect(p.starts()).toBe(1);
+  });
+
+  it("goes quiet when the last waiting request stops, and the server goes on starting", async () => {
+    const p = await place(k, "");
+    const { s, lines, when, notes, said } = serversAt(p, MINUTE);
+    const callers = [new AbortController(), new AbortController()];
+    const requests = callers.map((c) => failure(s.ready(k.kind, c.signal)));
+    await when(() => notes().length >= 1);
+    callers[0]!.abort();
+    expect(await requests[0]).toBe(T.stoppedWaiting(k.kind));
+    // One request still waits, so the notes go on.
+    const one = notes().length;
+    await when(() => notes().length > one);
+    callers[1]!.abort();
+    expect(await requests[1]).toBe(T.stoppedWaiting(k.kind));
+    const quiet = lines.length;
+    // Four more checks: at least three pauses of FIGURES.startCheck, six of the note's minutes.
+    await checked(p, checks(p) + 4);
+    expect(lines.length).toBe(quiet);
+    writeFileSync(p.files.ready, "");
+    await said(T.ready(k.kind));
+    expect(lines.slice(quiet)).toEqual([T.ready(k.kind)]);
+    expect(p.starts()).toBe(1);
+  });
+
+  it("a request that joins again gets the next note at the next whole minute from the start, with the time from the start", async () => {
+    const p = await place(k, "");
+    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const caller = new AbortController();
+    const first = failure(s.ready(k.kind, caller.signal));
+    await when(() => notes().length >= 2);
+    caller.abort();
+    expect(await first).toBe(T.stoppedWaiting(k.kind));
+    const last = notes().at(-1)!.minutes;
+    const before = notes().length;
+    const quiet = lines.length;
+    // Four more checks: at least three pauses of FIGURES.startCheck after the last note, so at least `last` + 6 minutes
+    // from the start by the time the request joins again.
+    await checked(p, checks(p) + 4);
+    expect(lines.length).toBe(quiet);
+    const again = s.ready(k.kind, live());
+    expect(lines.length).toBe(quiet); // no note at the join itself
+    await when(() => notes().length > before);
+    // One minute's margin below `last` + 6 for timers that fire a millisecond early.
+    expect(notes()[before]!.minutes).toBeGreaterThanOrEqual(last + (3 * FIGURES.startCheck) / MINUTE - 1);
+    expectRising(minutesOf(notes()));
+    writeFileSync(p.files.ready, "");
+    await again;
+  });
+
+  it("a late firing says one note with the minutes passed by then, skipping the ones missed", async () => {
+    const p = await place(k, "");
+    const { s, when, notes } = serversAt(p, MINUTE);
+    const request = s.ready(k.kind, live());
+    // Inside the call that says the first note, this process is held for four minutes (a wait, not work), so the next
+    // firing comes late: by then at least the first note's minutes + 3 have passed.
+    let held = 0;
+    await when(() => {
+      const note = notes()[0];
+      if (!note) return false;
+      held = note.minutes;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 4 * MINUTE);
+      return true;
+    });
+    await when(() => notes().length >= 3);
+    expect(notes()[1]!.minutes).toBeGreaterThanOrEqual(held + 3);
+    expectRising(minutesOf(notes()));
+    writeFileSync(p.files.ready, "");
+    await request;
+  });
+
+  it("says no note after the server is ready", async () => {
+    const p = await place(k, "");
+    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const request = s.ready(k.kind, live());
+    await when(() => notes().length >= 1);
+    writeFileSync(p.files.ready, "");
+    await request;
+    const ready = lines.length;
+    expect(lines.at(-1)).toBe(T.ready(k.kind));
+    await minutesPass();
+    expect(lines.length).toBe(ready);
+  });
+
+  it("says no note between the command's end and W124", async () => {
+    // The gap: the launcher exits while its child holds the output open, so the output wait lasts its whole pause.
+    expect(MINUTE).toBeLessThan(FIGURES.startCheck);
+    const address = `http://127.0.0.1:${await freePort()}`;
+    const p = await place(k, "");
+    const hold = path.join(p.dir, "hold");
+    const command = commandOf(process.execPath, LAUNCHER, p.files.pids, path.join(p.dir, "go"), path.join(p.dir, "result"), hold);
+    const { s, lines, running, when, notes } = servers(k, { address, command }, BASE_ENV, FILES, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    await when(() => notes().length >= 1);
+    writeFileSync(hold, "");
+    expect(shownLines(await request, k, 0).split("\n")).toContain("made-up: launched");
+    // Every note was said while the program was still on the record.
+    const onRecord = lines.flatMap((line, i) => (noteOf(k, line) ? [running[i]] : []));
+    expect(onRecord.length).toBeGreaterThan(0);
+    expect(onRecord.every((n) => n! > 0)).toBe(true);
+  });
+
+  it("says no note after another server answers", async () => {
+    const port = await freePort();
+    const p = await place(k, "quiet", port);
+    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    await when(() => notes().length >= 1);
+    await inProcess((_, res) => void res.writeHead(404).end(), port);
+    expect(await request).toBe(T.notThatServer(k.kind, p.address, file));
+    const refused = lines.length;
+    await minutesPass();
+    expect(lines.length).toBe(refused);
+  });
+
+  it("says no note after the session's end", async () => {
+    const p = await place(k, "");
+    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    await when(() => notes().length >= 1);
+    s.stop();
+    const stopped = lines.length;
+    expect(lines.at(-1)).toBe(T.stoppedServer(k.kind));
+    expect(await request).toBe(T.stoppedWaiting(k.kind));
+    await minutesPass();
+    expect(lines.length).toBe(stopped);
   });
 });
 
