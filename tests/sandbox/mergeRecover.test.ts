@@ -1195,7 +1195,8 @@ describe("recovering a streamed merge from its logged answers (release 12d plan,
     expect(temps(w)).toEqual({ [temp("a.txt")]: "someone's a\n" });
   });
 
-  it("leaves a file logged made that cannot be read", async () => {
+  // Answers.md item 27: the undo stops there, not undone, its log kept for the next launch, which tries the file again.
+  it("leaves a file logged made that cannot be read, ending not undone with the log kept and the file named; the next launch, the file readable, removes it", async () => {
     const w = abc();
     logged(w, ["a.txt", "b.txt"], [MARK, named("a.txt"), named("b.txt"), answered("a.txt", "made", "a, changed\n"), answered("b.txt", "made", "b, changed\n")]);
     put(w, "a.txt", "a, changed\n");
@@ -1207,9 +1208,14 @@ describe("recovering a streamed merge from its logged answers (release 12d plan,
       refused++;
       throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES" });
     };
-    expect(await recover(w)).toEqual(undone(w));
+    // b.txt's turn comes first in the walk back: its file removed by its hash; a.txt's never written, so not named.
+    expect(await recover(w)).toEqual({ kind: "notUndone", target: w.target, error: expect.stringContaining("EACCES"), changed: [], notPut: [{ path: temp("a.txt"), unread: true }] });
     expect(refused).toBeGreaterThan(0);
     expect(temps(w)).toEqual({ [temp("a.txt")]: "a, changed\n" });
+    expect([(await readLog(w.log)).ended, rows(w.log).at(-1)]).toEqual([undefined, "undo a.txt"]);
+    spy.state.hook = undefined;
+    expect(await recover(w)).toEqual(undone(w));
+    expect([temps(w), rows(w.log).at(-1)]).toEqual([{}, "undone"]);
   });
 
   it("pins a known limit: a file with the same bytes put there by someone else is removed", async () => {
@@ -1456,6 +1462,24 @@ describe("recovering a streamed merge from its logged answers (release 12d plan,
       expect(await recoverWriters({ data: w.data, run })).toEqual([mergeUndone("t2", w.project)]);
       expect([state(w.project), rows(log).at(-1)]).toEqual([acted, "undone"]);
     }
+  });
+
+  // Answers.md item 27: c.txt's turn comes first in the walk back (someone's file, left), then b.txt's, whose file cannot
+  // be read: the walk stops there, a.txt still moved; W80 names b.txt's temporary file and a.txt with its backup.
+  it("a launch says W80, naming a made file it cannot read, keeps the log, and the next launch, the file readable, acts on the answers and ends undone", async () => {
+    const { w, log, acted } = await unconfirmed(await gonePid());
+    const { files, backups } = await readLog(log);
+    const b = files[1]!.staged!;
+    hooked();
+    spy.state.hook = (call, file) => {
+      if (call === "createReadStream" && path.resolve(file) === path.join(w.project, b)) throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES" });
+    };
+    const W80 = mergeNotUndone("t2", w.project, [{ path: b, unread: true }, { path: "a.txt", backup: path.join(backups, "a.txt") }]);
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([W80]);
+    expect([readFileSync(w.at("a.txt"), "utf8"), existsSync(path.join(w.project, b)), (await readLog(log)).ended]).toEqual(["a, changed\n", true, undefined]);
+    spy.state.hook = undefined;
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeUndone("t2", w.project)]);
+    expect([state(w.project), rows(log).at(-1)]).toEqual([acted, "undone"]);
   });
 
   it("a launch does not recover a streamed log whose writer's process is still alive", async () => {

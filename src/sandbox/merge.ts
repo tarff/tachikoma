@@ -354,7 +354,7 @@ export type Written =
   | { kind: "refused"; why: string }
   | { kind: "done"; log: string; backups: string }
   | { kind: "undone"; log: string; backups: string; error: string; changed: string[] }
-  | { kind: "notUndone"; log: string; backups: string; error: string; undoError: string; changed: string[]; notPut: { path: string; backup?: string }[] };
+  | { kind: "notUndone"; log: string; backups: string; error: string; undoError: string; changed: string[]; notPut: { path: string; backup?: string; unread?: true }[] };
 
 // A test's hook, given each file's step (step 12's, StagedStep) and its path.
 type MergeStep = (at: StagedStep, rel: string) => void | Promise<void>;
@@ -527,8 +527,10 @@ async function undo(sides: Sides, log: string, backups: string, error: string, p
         }
       }
     } catch (err) {
-      // This file, and those still to undo that may have been written.
-      const notPut = files.slice(i).filter((g) => g === f || g.after !== undefined);
+      // This file, and those still to undo that may have been written; for a staged file whose contents could not be
+      // read (drop), that file in its place, as this one was never written (answers.md item 27).
+      const unread = (err as { unread?: string }).unread;
+      const notPut = files.slice(i).filter((g) => (g === f ? unread === undefined : g.after !== undefined));
       return {
         kind: "notUndone",
         log,
@@ -536,7 +538,10 @@ async function undo(sides: Sides, log: string, backups: string, error: string, p
         error,
         undoError: errorText(err),
         changed,
-        notPut: notPut.map((g) => ({ path: g.path, ...(backupOf(g) !== undefined && { backup: backupOf(g) }) })),
+        notPut: [
+          ...(unread === undefined ? [] : [{ path: unread, unread: true as const }]),
+          ...notPut.map((g) => ({ path: g.path, ...(backupOf(g) !== undefined && { backup: backupOf(g) }) })),
+        ],
       };
     }
   }
@@ -562,7 +567,7 @@ export type Recovered =
   | { kind: "done"; target: string }
   | { kind: "later"; target: string }
   | { kind: "undone"; target: string; changed: string[] }
-  | { kind: "notUndone"; target: string; error: string; changed: string[]; notPut: { path: string; backup?: string }[] };
+  | { kind: "notUndone"; target: string; error: string; changed: string[]; notPut: { path: string; backup?: string; unread?: true }[] };
 
 // Release 12b plan, step 17 (design, section 2, "After a crash"): recovery of the newest log of the writer's folder
 // `folder`, as a later launch or `tachi review` runs it, with the writer's own lock held by the caller. A log that ended
@@ -657,9 +662,15 @@ function onHostSide(folder: string, folds: boolean): Sides {
       const place = await placeOf(root, staged, false, folds);
       if ("why" in place || !place.file) return;
       if (!(await lstat(place.file).catch(() => undefined))?.isFile()) return;
-      // Its hash read at its own turn, just before the removal; a file that cannot be read is left. A file put at the
-      // name between the read and the removal would still be removed (release 12d plan, step 10).
-      if (by !== undefined && (await hashFile(place.file).catch(() => undefined)) !== by.sha256) return;
+      // Its hash read at its own turn, just before the removal. A file put at the name between the read and the removal
+      // would still be removed (release 12d plan, step 10). A file that cannot be read is left, and the undo fails on it,
+      // so the log is kept for the next launch to try it again, the file named (`unread`; answers.md item 27).
+      if (by !== undefined) {
+        const sha256 = await hashFile(place.file).catch((err: unknown) => {
+          throw Object.assign(err as Error, { unread: staged });
+        });
+        if (sha256 !== by.sha256) return;
+      }
       await unlink(place.file);
     },
     unmake: async (files) => {
