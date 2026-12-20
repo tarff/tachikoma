@@ -212,14 +212,16 @@ function servers(
   minute?: number,
 ) {
   const lines: string[] = [];
-  // How many programs were on the record as each line was said.
+  // How many programs were on the record as each line was said, and when it was said (performance.now()).
   const running: number[] = [];
+  const times: number[] = [];
   const waits = new Set<() => void>();
   const s = new LocalServers({
     ...(setting && { [k.entry]: setting }),
     grey: (line) => {
       lines.push(line);
       running.push(s.started.length);
+      times.push(performance.now());
       for (const look of waits) look();
     },
     env,
@@ -247,7 +249,7 @@ function servers(
     });
   // The notes said for this kind so far, in order.
   const notes = () => lines.flatMap((line) => noteOf(k, line) ?? []);
-  return { s, lines, said, running, when, notes };
+  return { s, lines, said, running, times, when, notes };
 }
 // The server object for a place's setting, with its command and its environment.
 const serversAt = (p: Place, minute?: number) =>
@@ -1033,7 +1035,7 @@ describe("the still-not-ready note (release 12d plan, step 2)", () => {
 
   it("a request that joins again gets the next note at the next whole minute from the start, with the time from the start", async () => {
     const p = await place(k, "");
-    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const { s, lines, times, when, notes } = serversAt(p, MINUTE);
     const caller = new AbortController();
     const first = failure(s.ready(k.kind, caller.signal));
     await when(() => notes().length >= 2);
@@ -1046,9 +1048,25 @@ describe("the still-not-ready note (release 12d plan, step 2)", () => {
     // from the start by the time the request joins again.
     await checked(p, checks(p) + 4);
     expect(lines.length).toBe(quiet);
+    // The join is made in the middle of a minute counted from the start's begin time, which is when W120 was said (the
+    // begin time is set in the same synchronous step). This process is held there by a wait (not work), again if it
+    // woke too far from the middle. The note must then come at the next whole minute from the begin time, about half a
+    // minute after the join, not one minute after the join. A timer of the test's own, set halfway between those two
+    // moments, tells which came: Node runs timers in the order they fall due, however slow the PC is.
+    const begun = times[lines.indexOf(T.starting(k.kind, p.address))]!;
+    const phase = () => ((performance.now() - begun) % MINUTE) / MINUTE;
+    do {
+      let middle = begun + (Math.floor((performance.now() - begun) / MINUTE) + 0.5) * MINUTE;
+      if (middle < performance.now()) middle += MINUTE;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, middle - performance.now());
+    } while (Math.abs(phase() - 0.5) > 0.15);
+    const join = performance.now();
+    const minute = Math.floor((join - begun) / MINUTE) + 1; // the next whole minute from the start
     const again = s.ready(k.kind, live());
+    const halfway = pause((begun + minute * MINUTE + join + MINUTE) / 2 - performance.now()).then(() => notes().length);
     expect(lines.length).toBe(quiet); // no note at the join itself
-    await when(() => notes().length > before);
+    expect(await halfway).toBeGreaterThan(before);
+    expect(notes()[before]!.minutes).toBeGreaterThanOrEqual(minute);
     // One minute's margin below `last` + 6 for timers that fire a millisecond early.
     expect(notes()[before]!.minutes).toBeGreaterThanOrEqual(last + (3 * FIGURES.startCheck) / MINUTE - 1);
     expectRising(minutesOf(notes()));
