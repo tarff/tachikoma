@@ -1153,6 +1153,133 @@ describe("the still-not-ready note (release 12d plan, step 2)", () => {
   });
 });
 
+// Release 12d plan, step 3: the note while a server Tachikoma did not start is loading, and the second look. llama.cpp
+// only: the loading answer is llama.cpp's (answers.md item 60). The server here is one in the test's own process, so
+// the test decides each check's answer; the minute and the "no note" checks are step 2's.
+describe("the note on a loading server Tachikoma did not start (release 12d plan, step 3)", () => {
+  const k = LLAMA;
+
+  it("two requests waiting on a loading server Tachikoma did not start get one note per minute, without a last line", async () => {
+    let ready = false;
+    const server = await inProcess((_, res) => (ready ? answerReady(k, res) : answerLoading(res)));
+    const { s, lines, when, notes } = servers(k, { address: server.address }, undefined, FILES, MINUTE);
+    const requests = [s.ready(k.kind, live()), s.ready(k.kind, live())];
+    await server.asked(2);
+    // One clock says rising minutes; a clock for each request would say each minute twice.
+    await when(() => notes().length >= 3);
+    ready = true;
+    await Promise.all(requests);
+    expectRising(minutesOf(notes()));
+    expect(notes().every((n) => n.last === undefined)).toBe(true);
+    expect(lines.every((line) => noteOf(k, line) || line === T.ready(k.kind))).toBe(true);
+  });
+
+  it("the note ends when the last of them stops, and a later request starts a new clock", async () => {
+    const server = await inProcess((_, res) => answerLoading(res));
+    const { s, lines, times, when, notes } = servers(k, { address: server.address }, undefined, FILES, MINUTE);
+    const callers = [new AbortController(), new AbortController()];
+    const requests = callers.map((c) => failure(s.ready(k.kind, c.signal)));
+    await server.asked(2);
+    // At least four minutes from the clock's begin time once a note says 4 (a timer fires at most about a millisecond
+    // early, and the minutes said are never fewer than the minute it was set for).
+    await when(() => notes().some((n) => n.minutes >= 4));
+    callers[0]!.abort();
+    expect(await requests[0]).toBe(T.stoppedWaiting(k.kind));
+    // One request still waits, so the notes go on.
+    const one = notes().length;
+    await when(() => notes().length > one);
+    callers[1]!.abort();
+    expect(await requests[1]).toBe(T.stoppedWaiting(k.kind));
+    const quiet = lines.length;
+    await minutesPass();
+    expect(lines.length).toBe(quiet);
+    // A later request: its clock begins once its first check is back, after `join`, so its first note can say no more
+    // than the whole minutes from `join` to when it is said, which is 60 s unless its timer fired late. The clock from
+    // before would say at least 7 more: 4 said and 3 of quiet before `join`.
+    const caller = new AbortController();
+    const before = notes().length;
+    const join = performance.now();
+    const later = failure(s.ready(k.kind, caller.signal));
+    await when(() => notes().length > before);
+    const at = lines.findIndex((line, i) => i >= quiet && noteOf(k, line));
+    expect(noteOf(k, lines[at]!)!.minutes).toBeLessThanOrEqual(Math.max(1, Math.floor((times[at]! - join) / MINUTE)));
+    caller.abort();
+    expect(await later).toBe(T.stoppedWaiting(k.kind));
+  });
+
+  it("says no note after that server is ready, and none after it goes away", async () => {
+    // Two requests wait. Once the test turns the server, the first check to come is answered (ready, or its connection
+    // dropped: gone) and every later one is held, so the other request still waits while the test listens for notes.
+    for (const turn of ["ready", "gone"] as const) {
+      let turned = false;
+      let answered = false;
+      let hold!: (answer: () => void) => void;
+      const held = new Promise<() => void>((resolve) => (hold = resolve));
+      const server = await inProcess((req, res) => {
+        if (!turned) return answerLoading(res);
+        const answer = () => (turn === "ready" ? answerReady(k, res) : drop(req));
+        if (answered) return hold(answer);
+        answered = true;
+        answer();
+      });
+      const { s, lines, when, notes } = servers(k, { address: server.address }, undefined, FILES, MINUTE);
+      const requests = [s.ready(k.kind, live()), s.ready(k.kind, live())];
+      await server.asked(2);
+      await when(() => notes().length >= 1);
+      turned = true;
+      // The request that saw it goes on (with W121 when ready, no line when gone); the other still waits.
+      await Promise.race(requests);
+      const after = lines.length;
+      await minutesPass();
+      expect(lines.length, turn).toBe(after);
+      (await held)();
+      await Promise.all(requests);
+      if (turn === "ready") expect(lines[after - 1]).toBe(T.ready(k.kind));
+      expect(lines.slice(after).every((line) => !noteOf(k, line)), turn).toBe(true);
+    }
+  });
+
+  it("a request whose first check comes back after another request began a start joins that start", async () => {
+    // The later request's first check is held by a server of the test's own on the start's port; that server then stops
+    // listening, so the next request's first check finds nothing there and starts the command (quiet: it prints nothing
+    // and opens no port). Only then is the held check answered "loading".
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    let held!: http.ServerResponse;
+    let came!: () => void;
+    const arrived = new Promise<void>((resolve) => (came = resolve));
+    const hold = http.createServer((_, res) => {
+      held = res;
+      came();
+    });
+    await new Promise<void>((resolve) => hold.listen(port, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      hold.closeAllConnections();
+      return new Promise<void>((resolve) => hold.close(() => resolve()));
+    });
+    const p = await place(k, "quiet", port);
+    const { s, said, when, notes } = servers(k, { address, command: p.command }, p.env, FILES, MINUTE);
+    const late = failure(s.ready(k.kind, live()));
+    await arrived;
+    hold.close();
+    const first = failure(s.ready(k.kind, live()));
+    await said(T.starting(k.kind, address));
+    // The held check's connection closes here only after the request has read the answer and acted on it.
+    const read = new Promise((resolve) => held.socket!.once("close", resolve));
+    answerLoading(held);
+    await read;
+    const from = notes().length;
+    await when(() => notes().length >= from + 3);
+    writeFileSync(p.files.exit, "");
+    // Both end with the start's W124: the later request waits on that start, not on a wait of its own.
+    const ended = T.startEnded(k.kind, 0, []);
+    expect(await first).toBe(ended);
+    expect(await late).toBe(ended);
+    expect(p.starts()).toBe(1);
+    expectRising(minutesOf(notes()));
+  });
+});
+
 // The clean-up itself (answers.md item 73): an id left recorded may since belong to another program, which is never
 // ended.
 describe("the clean-up", () => {
