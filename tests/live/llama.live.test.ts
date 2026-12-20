@@ -9,10 +9,10 @@ import { describe, expect, it, onTestFinished } from "vitest";
 import type { Message } from "../../src/core/types.js";
 import { commandEnv, system32 } from "../../src/exec/env.js";
 import { LocalServers } from "../../src/providers/localServers.js";
-import { ready, starting, stoppedServer } from "../../src/providers/localText.js";
 import { createProvider } from "../../src/providers/registry.js";
 import { loadSettings } from "../../src/settings.js";
 import { tempDir, texts } from "../helpers.js";
+import { expectedLines, type GreyLine, screensavers, startToReady } from "./llamaChecks.js";
 
 // Release 12c plan, step 25: the real llama-server, started by Tachikoma from the user's own "llamaServer" command in
 // their settings file: one start, one one-line request, one stop, and nothing left running. It runs only with
@@ -37,6 +37,14 @@ import { tempDir, texts } from "../helpers.js";
 // user then looks for llama-server by hand. The last look for what is left kills and fails, never waits for good. No
 // time limit (Q10, answers.md item 70), as the real-Docker and real-MemPalace groups have none: the user's Ctrl-C and
 // the stop line end a run that hangs.
+// Release 12d plan, step 4, adds three things (the release 12d design, section 3). The test refuses to start while a
+// screensaver (a program whose name ends ".scr", any letter case) runs, and names it: the user's 3D screensaver kept
+// the graphics card busy and the server stalled at "Loading model" (the design, "What 12c's hang turned out to be").
+// It allows the "still not ready" note between the start and ready lines, each one checked (llamaChecks.ts):
+// llama.cpp's note for a whole number of minutes, with or without its last line, the minutes rising and free to skip
+// one, each note arriving no sooner than that many minutes after the start line; both endings are kept as before. And
+// it prints the time from the start line to the ready line and adds it to the samples file, so the README's figure is
+// this check's own.
 
 const RUN = process.env.TACHI_LIVE_LLAMA === "1";
 
@@ -211,7 +219,13 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
     if ("problem" in loaded) throw new Error(loaded.problem);
     const server = loaded.settings.llamaServer;
     if (!server?.command) throw new Error('The settings file has no "llamaServer" with a "command" to start it with');
-    const found = heavy(await processes());
+    const running = await processes();
+    const savers = screensavers(running);
+    if (savers.length) {
+      const named = savers.map((p) => `${p.name} (${p.pid})`).join(", ");
+      throw new Error(`A screensaver is running, so nothing was started: ${named}`);
+    }
+    const found = heavy(running);
     if (found.length) {
       const named = found.map((p) => `${p.name} (${p.pid})`).join(", ");
       throw new Error(`Other heavy work is running, so nothing was started: ${named}`);
@@ -224,9 +238,10 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
     // A new file only: never one the test did not make.
     const out = openSync(file, "wx");
     let closed = false;
-    const lines: string[] = [];
+    const greys: GreyLine[] = [];
     const cwd = tempDir("tachi-live-llama-");
-    const servers = new LocalServers({ llamaServer: server, grey: (line) => lines.push(line), cwd });
+    const grey = (line: string) => greys.push({ line, at: Date.now() });
+    const servers = new LocalServers({ llamaServer: server, grey, cwd });
     const watch = processWatch(servers);
     let timer: NodeJS.Timeout | undefined;
     onTestFinished(async () => {
@@ -282,6 +297,12 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
     const gpu = `highest GPU memory used ${peak ?? "unread"} MiB`;
     console.log(`Samples in ${file}. Lowest free RAM ${(lowest / GB).toFixed(1)} GB (stop line ${stopGb} GB); ${gpu}.`);
     console.log(`llama.cpp programs seen: ${[...watch.seen].join(", ") || "none"}.`);
+    const seconds = startToReady(greys, server.address);
+    if (seconds !== undefined) {
+      const took = `From the start line to the ready line: ${seconds.toFixed(1)} s.`;
+      console.log(took);
+      if (!closed) writeSync(out, `${took}\n`);
+    }
 
     if (low !== undefined) {
       const was = (low / GB).toFixed(1);
@@ -291,15 +312,16 @@ describe.runIf(RUN)("the real llama-server from the user's own command", { timeo
     expect(named, "still running after the stop, so killed now").toBe("");
     expect(still, `something still answers at ${server.address} after the stop`).toBe(false);
     if (reply instanceof Error) throw reply;
-    const answered = [starting("llamacpp", server.address), ready("llamacpp")];
+    // The start line, any "still not ready" notes, the ready line, then each ending as before (llamaChecks.ts).
+    const lines = greys.map((g) => g.line);
     if (started.length) {
       // A command still running at the stop: the server object stopped it, and said so.
       expect(started).toHaveLength(1);
-      expect(lines).toEqual([...answered, stoppedServer("llamacpp")]);
+      expect(lines).toEqual(expectedLines(greys, server.address, true));
     } else {
       // A command that started the server and ended, as a launcher does, leaves the server object nothing to stop (the
       // plan's A20): the server was stopped by the test's kill.
-      expect(lines).toEqual(answered);
+      expect(lines).toEqual(expectedLines(greys, server.address, false));
       const stopped = killed.map((p) => `${p.name} (${p.pid})`);
       expect(stopped, "no llama.cpp program was running at the stop for the test to stop").not.toEqual([]);
     }
