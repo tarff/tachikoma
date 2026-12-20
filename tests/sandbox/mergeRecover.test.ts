@@ -15,7 +15,7 @@ import { backupsPlace, checkMerge, recoverMerge, writeMerge } from "../../src/sa
 import { addRow, type LogRecord, readLog } from "../../src/sandbox/mergeLog.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { ignoresCase } from "../../src/sandbox/mounts.js";
-import type { Manifest } from "../../src/sandbox/snapshot.js";
+import { type Manifest, PENDING } from "../../src/sandbox/snapshot.js";
 import { heldCopies, keptCopies, recoverWriters, writerCopy } from "../../src/sandbox/writerCopy.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
@@ -602,6 +602,133 @@ describe("a launch's recovery of the writer copies of sessions that have ended (
     const calls: string[][] = [];
     expect(await recoverWriters({ data: w.data, run: async (args) => (calls.push(args), ok()) })).toEqual([]);
     expect(calls).toEqual([]);
+  });
+
+  // Release 12d plan, step 10b (answers.md items 6-8; Q9, A12, A13): a copy whose newest merge log cannot be read is
+  // never removed: it is kept, listed for tachi review, whatever it holds, and its log is tried again at every launch.
+  describe("a merge log that cannot be read keeps its copy (release 12d plan, step 10b)", () => {
+    const AB = ["a.txt", "b.txt"];
+    const temp = (rel: string) => `${rel}.1.00000000.tmp`;
+    const made = (rel: string) => ({ row: "answer", path: rel, answer: "made", sha256: sha(`${rel}, changed\n`) });
+    // A streamed log in `folder` of a merge into the project's a.txt and b.txt, each staged, its temporary file put
+    // there, then `answers`. Gives the log's path.
+    const streamed = (w: WritersWorld, folder: string, answers: object[]) => {
+      const log = path.join(folder, "merge-1.jsonl");
+      const all = [
+        { row: "merge", target: w.project, backups: path.join(w.data, "backups") },
+        ...AB.map((rel) => ({ row: "file", path: rel, before: { kind: "file", sha256: sha(readFileSync(w.at(rel), "utf8")) } })),
+        { row: "stream" },
+        ...AB.map((rel) => ({ row: "staged", path: rel, staged: temp(rel) })),
+        ...answers,
+      ];
+      writeFileSync(log, all.map((r) => `${JSON.stringify(r)}\n`).join(""));
+      for (const rel of AB) writeFileSync(w.at(temp(rel)), `${rel}, changed\n`);
+      return log;
+    };
+    // The reader's own words for a log it refuses.
+    const refused = (log: string) => `${log} has a line that is not a merge log row`;
+    const ab = () => writersWorld({ "a.txt": "a\n", "b.txt": "b\n" });
+
+    it("a launch that refuses a streamed log whose answers do not add up keeps the copy though it holds no changes: the reader's words are said, " +
+      "the copy and its log are still there, the copy is among the kept copies tachi review lists, and every temporary file in the merge's folder is untouched", async () => {
+      const w = ab();
+      const t2 = await w.copyOf("t2", await gonePid());
+      const log = streamed(w, t2.folder, [made("b.txt")]); // a's answer skipped
+      const before = [state(w.project), readFileSync(log, "utf8")];
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([refused(log)]);
+      expect([state(w.project), readFileSync(log, "utf8")]).toEqual(before);
+      expect(stagedIn(w.project).length).toBe(2);
+      expect([await keptIds(w), await heldIds(w)]).toEqual([["t2"], []]);
+    });
+
+    it("the next launch says the same words again and still removes nothing", async () => {
+      const w = ab();
+      const t2 = await w.copyOf("t2", await gonePid());
+      const log = streamed(w, t2.folder, [made("b.txt")]);
+      const before = [state(w.project), readFileSync(log, "utf8")];
+      for (let i = 0; i < 2; i++) {
+        expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([refused(log)]);
+        expect([state(w.project), readFileSync(log, "utf8"), await keptIds(w), await heldIds(w)]).toEqual([...before, ["t2"], []]);
+      }
+    });
+
+    it("the same for a damaged older log with no marker", async () => {
+      const w = ab();
+      const t2 = await w.copyOf("t2", await gonePid());
+      const log = path.join(t2.folder, "merge-1.jsonl");
+      writeFileSync(log, `${JSON.stringify({ row: "merge", target: w.project, backups: path.join(w.data, "backups") })}\nnot a row\n{"row":"done"}\n`);
+      writeFileSync(w.at(temp("a.txt")), "a.txt, changed\n");
+      const before = [state(w.project), readFileSync(log, "utf8")];
+      for (let i = 0; i < 2; i++) {
+        expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([refused(log)]);
+        expect([state(w.project), readFileSync(log, "utf8"), await keptIds(w), await heldIds(w)]).toEqual([...before, ["t2"], []]);
+      }
+    });
+
+    it("the same for a copy with no changes and a child copy still waiting: the parent is kept, and the child is settled as before", async () => {
+      const w = ab();
+      const gone = await gonePid();
+      const t2 = await w.copyOf("t2", gone);
+      const t3 = await w.copyOf("t3", gone, { from: t2.work, parent: "t2" });
+      t3.change("new.txt", "new\n");
+      const log = streamed(w, t2.folder, [made("b.txt")]);
+      const child = `label=tachikoma.folder=${path.basename(mergeLockFile(t3.work, w.data), ".lock")}`;
+      const docker =
+        (listed: boolean): DockerRun =>
+        async (args) => {
+          if (args[0] === "version") return ok("linux\n");
+          return ok(listed && args.includes(child) ? "b0x\n" : "");
+        };
+      expect(await recoverWriters({ data: w.data, run: docker(true) })).toEqual([refused(log)]);
+      expect([await keptIds(w), await heldIds(w)]).toEqual([["t2"], ["t3"]]);
+      expect(await recoverWriters({ data: w.data, run: docker(false) })).toEqual([refused(log)]);
+      const kept = (await keptCopies("s1", w.data)).map((k) => [k.record.id, k.parent]).sort();
+      expect(kept).toEqual([["t2", undefined], ["t3", { copy: t2.folder, to: w.project }]]);
+      expect(await heldIds(w)).toEqual([]);
+    });
+
+    it("a copy whose manifest is not there and whose log cannot be read is left as it is, not removed", async () => {
+      const w = ab();
+      const t2 = await w.copyOf("t2", await gonePid());
+      const log = streamed(w, t2.folder, [made("b.txt")]);
+      unlinkSync(path.join(t2.folder, PENDING));
+      const before = [state(w.project), state(t2.folder)];
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([refused(log)]);
+      expect([state(w.project), state(t2.folder)]).toEqual(before);
+      expect([await keptIds(w), await heldIds(w)]).toEqual([[], ["t2"]]);
+    });
+
+    it("a copy holding no changes whose log reads is still removed, and one whose merge was done is still removed", async () => {
+      const w = ab();
+      const was = state(w.project);
+      const t2 = await w.copyOf("t2", await gonePid());
+      streamed(w, t2.folder, AB.map(made)); // answers that add up: both files removed by their hashes
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeUndone("t2", w.project)]);
+      expect([state(w.project), existsSync(t2.folder), await keptIds(w), await heldIds(w)]).toEqual([was, false, [], []]);
+      const v = ab();
+      const t3 = await v.copyOf("t3", await gonePid());
+      t3.change("a.txt", "a, changed\n");
+      await mergeInto(v, t3, "t3");
+      expect(await recoverWriters({ data: v.data, run: NO_DOCKER })).toEqual([]);
+      expect([existsSync(t3.folder), await keptIds(v), await heldIds(v)]).toEqual([false, [], []]);
+    });
+
+    it("while a box runs over the copy, a copy with an unreadable log is left under its holding name, as before", async () => {
+      const w = ab();
+      const t2 = await w.copyOf("t2", await gonePid());
+      const log = streamed(w, t2.folder, [made("b.txt")]);
+      const label = `label=tachikoma.folder=${path.basename(mergeLockFile(t2.work, w.data), ".lock")}`;
+      const docker =
+        (listed: boolean): DockerRun =>
+        async (args) => {
+          if (args[0] === "version") return ok("linux\n");
+          return ok(listed && args.includes(label) ? "b0x\n" : "");
+        };
+      expect(await recoverWriters({ data: w.data, run: docker(true) })).toEqual([refused(log)]);
+      expect([await keptIds(w), await heldIds(w)]).toEqual([[], ["t2"]]);
+      expect(await recoverWriters({ data: w.data, run: docker(false) })).toEqual([refused(log)]);
+      expect([await keptIds(w), await heldIds(w)]).toEqual([["t2"], []]);
+    });
   });
 });
 

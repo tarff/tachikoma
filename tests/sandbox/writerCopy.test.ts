@@ -912,4 +912,15 @@ describe("endWriters (a session's end)", () => {
     expect(await endWriters({ data: w.data, boxes: true, run: docker("gone") })).toBe(1);
     expect(await ids(w)).toEqual({ kept: ["t2"], held: [] });
   });
+
+  // Release 12d plan, step 10b (answers.md item 7, Q9): a copy whose newest merge log cannot be read is kept at the
+  // session's end as at a launch, whatever it holds; a done row inside the damaged log does not count.
+  it("at the session's end, a copy with no changes whose newest log cannot be read is kept and counted as kept", async () => {
+    const w = world({ "a.txt": "a\n" });
+    const t2 = await copyOf(w, "t2");
+    const log = path.join(t2.folder, "merge-1.jsonl");
+    writeFileSync(log, "not a row\n{\"row\":\"done\"}\n");
+    expect(await endWriters({ data: w.data, boxes: false, run: async () => "missing" })).toBe(1);
+    expect([await ids(w), existsSync(log)]).toEqual([{ kept: ["t2"], held: [] }, true]);
+  });
 });
