@@ -1067,10 +1067,14 @@ export class PutSender implements AsyncIterable<Buffer>, PutPlace {
     return { bytes: Buffer.from("Z", "latin1"), end: true };
   }
 
-  // `p`, or STOPPED as soon as the sender is stopped, whichever comes first.
+  // `p`, or STOPPED as soon as the sender is stopped, whichever comes first. A `p` that fails after the stop is let go,
+  // never left with no handler (step 6's review: a read begun just after a stop).
   #race<T>(p: Promise<T>): Promise<T | typeof STOPPED> {
     return new Promise((resolve, reject) => {
-      if (this.#stopped) return resolve(STOPPED);
+      if (this.#stopped) {
+        p.catch(() => undefined);
+        return resolve(STOPPED);
+      }
       this.#interrupt = () => resolve(STOPPED);
       p.then(
         (value) => {

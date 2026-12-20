@@ -2720,6 +2720,29 @@ describe("the bytes stream's sender and answer reader (release 12d plan, step 6)
     }
   });
 
+  // Step 6's review: a stop that lands after a piece was asked for but before its read starts (the sender resuming from
+  // its source's open) still has the read's failure handled, not left to crash the process.
+  it("a stop just before a read starts, the read then failing, leaves no unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const listen = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", listen);
+    onTestFinished(() => void process.off("unhandledRejection", listen));
+    const fault = Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+    const src = sources({ a: Buffer.from("a") }, (step) => (step === "read a" ? Promise.reject(fault) : undefined));
+    const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open });
+    const { take } = pulling(sender);
+    expect([await take(), await take()]).toEqual(["header", "R0"]);
+    // Asked for the next piece: the sender waits on its source's open, already done, so the stop comes before the read.
+    const next = take();
+    sender.stop();
+    expect(await next).toBe("done");
+    await sender.closed;
+    await flush();
+    await flush();
+    expect(src.log).toContain("read a");
+    expect(unhandled).toEqual([]);
+  });
+
   it("a taken answer in the middle of a large file stops the sending there and closes the source", async () => {
     const big = Buffer.alloc(LIMIT * 10, 0x62);
     const src = sources({ a: big });
