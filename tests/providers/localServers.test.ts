@@ -1193,16 +1193,22 @@ describe("the note on a loading server Tachikoma did not start (release 12d plan
     const quiet = lines.length;
     await minutesPass();
     expect(lines.length).toBe(quiet);
-    // A later request: its clock begins once its first check is back, after `join`, so its first note can say no more
-    // than the whole minutes from `join` to when it is said, which is 60 s unless its timer fired late. The clock from
-    // before would say at least 7 more: 4 said and 3 of quiet before `join`.
+    // A later request, told apart from the old clock by the old clock's begin time, not by how long anything took. The
+    // old clock's last note, saying `m` at `t`, puts that begin time at or before `t` less `m` minutes, plus a
+    // millisecond for a timer that fires early (`oldBegun`). Kept, the old clock would make the later request's first
+    // note say at least the minutes from `oldBegun` to when it is said (`fromOld`), less 2 for rounding. A new clock
+    // begins after `join`, which is at least `m` (5 or more here) + 3 minutes of quiet after `oldBegun`, so its note
+    // says at most `fromOld` less 7, or 60 s; `fromOld` is at least 7, so either is at most `fromOld` less 4.
+    const last = lines.findLastIndex((line, i) => i < quiet && noteOf(k, line));
+    const oldBegun = times[last]! - noteOf(k, lines[last]!)!.minutes * MINUTE + 1;
     const caller = new AbortController();
     const before = notes().length;
-    const join = performance.now();
     const later = failure(s.ready(k.kind, caller.signal));
     await when(() => notes().length > before);
     const at = lines.findIndex((line, i) => i >= quiet && noteOf(k, line));
-    expect(noteOf(k, lines[at]!)!.minutes).toBeLessThanOrEqual(Math.max(1, Math.floor((times[at]! - join) / MINUTE)));
+    const fromOld = (times[at]! - oldBegun) / MINUTE;
+    const minutes = noteOf(k, lines[at]!)!.minutes;
+    expect(minutes, `minutes from the old begin time: ${fromOld}`).toBeLessThanOrEqual(fromOld - 4);
     caller.abort();
     expect(await later).toBe(T.stoppedWaiting(k.kind));
   });
@@ -1277,6 +1283,52 @@ describe("the note on a loading server Tachikoma did not start (release 12d plan
     expect(await late).toBe(ended);
     expect(p.starts()).toBe(1);
     expectRising(minutesOf(notes()));
+  });
+
+  it("a request whose first check saw ready goes on at once, though a start made meanwhile still waits", async () => {
+    // As above, but the held check is answered ready, and the start (quiet) never ends: a request that waited on that
+    // start would never go on, and the test would fail by its time limit, however fast the PC is.
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    let held!: http.ServerResponse;
+    let came!: () => void;
+    const arrived = new Promise<void>((resolve) => (came = resolve));
+    const hold = http.createServer((_, res) => {
+      held = res;
+      came();
+    });
+    await new Promise<void>((resolve) => hold.listen(port, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      hold.closeAllConnections();
+      return new Promise<void>((resolve) => hold.close(() => resolve()));
+    });
+    const p = await place(k, "quiet", port);
+    const { s, lines, said } = servers(k, { address, command: p.command }, p.env);
+    const late = s.ready(k.kind, live());
+    await arrived;
+    hold.close();
+    const first = failure(s.ready(k.kind, live()));
+    await said(T.starting(k.kind, address));
+    answerReady(k, held);
+    await late;
+    // It went on with no line of its own, as before step 3; the start still waits.
+    expect(lines).toEqual([T.starting(k.kind, address)]);
+    expect(s.started).toHaveLength(1);
+    s.stop();
+    expect(await first).toBe(T.stoppedWaiting(k.kind));
+  });
+
+  it("says no note after the session's end", async () => {
+    const server = await inProcess((_, res) => answerLoading(res));
+    const { s, lines, when, notes } = servers(k, { address: server.address }, undefined, FILES, MINUTE);
+    const requests = [failure(s.ready(k.kind, live())), failure(s.ready(k.kind, live()))];
+    await server.asked(2);
+    await when(() => notes().length >= 1);
+    s.stop();
+    const stopped = lines.length;
+    for (const request of requests) expect(await request).toBe(T.stoppedWaiting(k.kind));
+    await minutesPass();
+    expect(lines.length).toBe(stopped);
   });
 });
 

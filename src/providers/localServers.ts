@@ -185,11 +185,12 @@ export class LocalServers {
     const until = AbortSignal.any([signal, this.#closed.signal]);
     const seen = await ask(kind, address, until);
     if (seen === "stopped") return until.throwIfAborted();
-    // A start another request made while this check was out is joined, not waited for alone (release 12d plan, step 3).
-    const meanwhile = this.#starting.get(kind);
-    if (meanwhile) return this.#join(meanwhile, signal);
     if (seen === "ready" || seen === "lost") return;
     if (seen === "other") throw new Error(notThatServer(kind, address, shownFile()));
+    // Nothing there or loading: a start another request made while this check was out is joined, not waited for alone
+    // (release 12d plan, step 3).
+    const meanwhile = this.#starting.get(kind);
+    if (meanwhile) return this.#join(meanwhile, signal);
     if (seen === "loading") return this.#loading(kind, address, signal);
     if (!LOOPBACK.includes(new URL(address).hostname)) return;
     // An empty command is no command (answers.md item 62).
