@@ -655,9 +655,9 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
   // reason, each with the create's error and its code; failed, when a write, flush or close failed once the file was
   // made, with the error and its code and the file's identity when it can be read. The last three come at once, and
   // after them it makes nothing more, reads nothing more, and ends. It ends when its input ends between records.
-  // A position out of place, a piece
-  // over the limit, bytes after the last file, a mark it does not know and input that ends inside a record fail the job;
-  // a file being written then is answered failed first. The file's handle is closed on every way out.
+  // A position out of place, a piece over the limit, bytes after the last file, a mark it does not know and input that
+  // ends inside a record fail the job; a file being written then is answered failed first. The file's handle is closed
+  // on every way out.
   const putMany = async (files: { path: string; mode: number }[], limit: unknown): Promise<null> => {
     if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) throw new Error("putMany needs a size limit that is a whole number above zero");
     const answer = (value: { position: number; kind: string; file?: string; sha256?: string }, err?: unknown) => {
