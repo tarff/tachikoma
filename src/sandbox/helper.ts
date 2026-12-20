@@ -656,7 +656,7 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
   // its code and the file's identity when it can be read. The last three come at once, and after them it makes nothing
   // more, reads nothing more, and ends. It ends when its input ends between records. A position out of place, a piece
   // over the limit, bytes after the last file, a mark it does not know and input that ends inside a record fail the job;
-  // the file being written when the input ends is answered failed first. The file's handle is closed on every way out.
+  // a file being written then is answered failed first. The file's handle is closed on every way out.
   const putMany = async (files: { path: string; mode: number }[], limit: unknown): Promise<null> => {
     if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) throw new Error("putMany needs a size limit that is a whole number above zero");
     const answer = (value: { position: number; kind: string; file?: string; sha256?: string }, err?: unknown) => {
@@ -683,6 +683,12 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       await shut(f).catch(() => undefined);
       file = undefined;
       await answer({ position: f.position, kind: "failed", ...(at === undefined ? {} : { file: at }) }, err);
+    };
+    // Garbled input inside a file's record: the file answered failed first, then the error the job is refused with.
+    const refused = async (f: Open, message: string) => {
+      const err = new Error(message);
+      await failed(f, err);
+      return err;
     };
     // A file's "Z": flushed, its identity read, closed, then answered made; else failed. Whether the stream goes on.
     const ended = async (f: Open): Promise<boolean> => {
@@ -727,10 +733,10 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
             if (!(await ended(file))) return null;
             next++;
           } else {
-            if (held[0] !== P) throw new Error("putMany was sent something that is not a record");
+            if (held[0] !== P) throw await refused(file, "putMany was sent something that is not a record");
             if (held.length < 5) break;
             const size = held.readUInt32BE(1);
-            if (size > limit) throw new Error(`putMany was sent a piece longer than its limit: ${size} bytes`);
+            if (size > limit) throw await refused(file, `putMany was sent a piece longer than its limit: ${size} bytes`);
             if (held.length < 5 + size) break;
             const piece = held.subarray(5, 5 + size);
             held = held.subarray(5 + size);

@@ -592,14 +592,18 @@ describe("the bytes stream's create in the box", () => {
     return b;
   };
   const record = (at: number, body: string) => Buffer.concat([sized("R", at), sized("P", Buffer.byteLength(body)), Buffer.from(body), Buffer.from("Z")]);
-  const put = (root: string, files: { path: string; mode: number }[], require: NodeJS.Require = local) => {
+  // The job's answers, one per line.
+  const put = async (root: string, files: { path: string; mode: number }[], require: NodeJS.Require = local) => {
+    let text = "";
     const out = new Writable({
-      write(_chunk, _encoding, done) {
+      write(chunk: Buffer, _encoding, done) {
+        text += chunk.toString("utf8");
         done();
       },
     });
     const input = Readable.from([Buffer.concat(files.map((_, k) => record(k, `file ${k}\n`)))]);
-    return helper({ op: "putMany", root, files, limit: 65536 }, noIgnore, require, out, input) as Promise<unknown>;
+    await helper({ op: "putMany", root, files, limit: 65536 }, noIgnore, require, out, input);
+    return text.split("\n").filter(Boolean).map((line) => JSON.parse(line) as unknown);
   };
 
   it.skipIf(!linux)(`putMany's create asks for no-follow and new-only ${ONLY}`, async () => {
@@ -633,5 +637,16 @@ describe("the bytes stream's create in the box", () => {
       process.umask(was);
     }
     expect(files.map((f) => bits(f.path))).toEqual([0o600, 0o751, 0o644]);
+  });
+
+  // Off Linux this does not hold: Windows has no no-follow flag for an open, and a new-only create there follows a
+  // dangling junction and makes its target (tried on the PC Tachikoma was built on, 2026-12-20).
+  it.skipIf(!linux)(`does not follow a dangling link at the name ${ONLY}`, async () => {
+    const root = realpathSync.native(tempDir("tachi-merge-linux-put-"));
+    const missing = path.join(root, "missing.txt");
+    const file = path.join(root, "0.tmp");
+    nodeFs.symlinkSync(missing, file);
+    expect(await put(root, [{ path: file, mode: 0o644 }])).toEqual([{ position: 0, kind: "taken" }]);
+    expect([existsSync(missing), nodeFs.lstatSync(file).isSymbolicLink()]).toEqual([false, true]);
   });
 });

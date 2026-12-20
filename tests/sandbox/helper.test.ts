@@ -1100,27 +1100,6 @@ describe("the helper's bytes stream job, putMany (release 12d plan, step 5)", ()
     expect([statSync(put.at(0)).isDirectory(), nodeFs.readdirSync(put.at(0))]).toEqual([true, []]);
   });
 
-  // Windows has no no-follow flag for an open (fs.constants.O_NOFOLLOW is not there): a new-only create there follows a
-  // dangling junction and makes its target (tried on this PC, 2026-12-20). The helper runs in the box, which is Linux.
-  it.skipIf(process.platform === "win32")("does not follow a dangling link at the name", async (ctx) => {
-    const root = tempDir("tachi-helper-put-");
-    const missing = path.join(root, "missing.txt");
-    const made = await symlink(missing, path.join(root, "0.tmp")).then(
-      () => true,
-      (err: NodeJS.ErrnoException) => {
-        if (err.code !== "EPERM" && err.code !== "EACCES") throw err;
-        return false;
-      },
-    );
-    if (!made) ctx.skip("this system cannot make a link here without more rights");
-    const put = putting(root, ["0.tmp"]);
-    put.send(record(0, Buffer.from("mine")));
-    put.end();
-    expect(await put.result).toBe("done");
-    expect(put.lines).toEqual([{ position: 0, kind: "taken" }]);
-    expect([existsSync(missing), nodeFs.lstatSync(put.at(0)).isSymbolicLink()]).toEqual([false, true]);
-  });
-
   it("answers not made, with the error and its code and no identity, when the create fails for another reason, and makes nothing more", async () => {
     const root = tempDir("tachi-helper-put-");
     const denied = errno("EACCES", "EACCES: permission denied, open '0.tmp'");
@@ -1149,6 +1128,20 @@ describe("the helper's bytes stream job, putMany (release 12d plan, step 5)", ()
     expect(long.message.startsWith(answer!.error)).toBe(true);
   });
 
+  it("cuts an error message of multibyte characters so the whole answer line, newline included, is at most the limit in bytes", async () => {
+    const root = tempDir("tachi-helper-put-");
+    // Three bytes each in UTF-8.
+    const long = errno("EACCES", `EACCES: ${"\u20ac".repeat(5000)}`);
+    const put = putting(root, ["0.tmp"], 300, handles(path.join(root, "0.tmp"), undefined, long).require);
+    put.send(record(0, Buffer.from("mine"), 300));
+    put.end();
+    expect(await put.result).toBe("done");
+    expect(put.sizes[0]).toBeLessThanOrEqual(300);
+    const [answer] = put.lines as { kind: string; error: string; code: string }[];
+    expect([answer!.kind, answer!.code]).toEqual(["notMade", "EACCES"]);
+    expect(long.message.startsWith(answer!.error)).toBe(true);
+  });
+
   it("refuses a position out of order, a repeated one and a skipped one", async () => {
     const three = ["0.tmp", "1.tmp", "2.tmp"];
     const cases = [
@@ -1174,7 +1167,7 @@ describe("the helper's bytes stream job, putMany (release 12d plan, step 5)", ()
     put.send(Buffer.concat([sized("R", 0), sized("P", 11)]));
     await until(put.ended, "the refusal");
     expect(await put.result).toEqual({ error: "putMany was sent a piece longer than its limit: 11 bytes" });
-    expect([put.lines, await readFile(put.at(0), "utf8"), seen.closed]).toEqual([[], "", 1]);
+    expect([await readFile(put.at(0), "utf8"), seen.closed]).toEqual(["", 1]);
   });
 
   it("refuses bytes after the last file", async () => {
@@ -1200,8 +1193,33 @@ describe("the helper's bytes stream job, putMany (release 12d plan, step 5)", ()
       inside.send(Buffer.concat([sized("R", 0), piece(Buffer.from("a")), mark === "R" ? sized("R", 1) : Buffer.from(mark)]));
       inside.end();
       expect(await inside.result, mark).toEqual({ error: NOT_A_RECORD });
-      expect([inside.lines, seen.closed, existsSync(inside.at(1))]).toEqual([[], 1, false]);
+      expect([seen.closed, existsSync(inside.at(1))]).toEqual([1, false]);
     }
+  });
+
+  // Garbled input inside a file's record: the file answered failed, with its identity when it can be read and none
+  // when it cannot, and closed, before the job is refused, as for input that ends inside a record.
+  const garbled = async (tail: Buffer, error: string) => {
+    for (const readable of [true, false]) {
+      const root = tempDir("tachi-helper-put-");
+      const { seen, require } = handles(path.join(root, "0.tmp"), (h) => {
+        if (!readable) h.stat = (() => Promise.reject(errno("EBADF"))) as typeof h.stat;
+      });
+      const put = putting(root, ["0.tmp", "1.tmp"], LIMIT, require);
+      put.send(Buffer.concat([sized("R", 0), piece(Buffer.from("abc")), tail]));
+      await until(put.ended, "the refusal");
+      expect(await put.result).toEqual({ error });
+      expect(put.lines).toEqual([{ position: 0, kind: "failed", error, ...(readable ? { file: idOf(put.at(0)) } : {}) }]);
+      expect([seen.closed, existsSync(put.at(1))]).toEqual([1, false]);
+    }
+  };
+
+  it("answers failed with the identity before refusing a piece over the limit inside a file", async () => {
+    await garbled(sized("P", LIMIT + 1), `putMany was sent a piece longer than its limit: ${LIMIT + 1} bytes`);
+  });
+
+  it("answers failed with the identity before refusing an unknown mark inside a file", async () => {
+    for (const tail of [Buffer.from("X"), sized("R", 1)]) await garbled(tail, NOT_A_RECORD);
   });
 
   // A file of three ten-byte pieces, as much of it sent as `sent` gives, its handle changed by `change`; once it is
