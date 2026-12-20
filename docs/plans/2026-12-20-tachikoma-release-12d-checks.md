@@ -56,8 +56,9 @@ image); the clocks (the stages, run D's window, host time inside a call held ope
 call); run B's planned failure (at "read" of the last planned file, in the finish) and its check
 before the throw; every earlier result check. One run each.
 
-**What changed in the copies, and why.** Each copy differs from its script in the same four
-ways, and only these:
+**What changed in the copies, and why.** Each copy differs from its script in these four ways,
+and only these; the third also rewords the two log lines that say what host time inside a call
+held open is, so that what they print matches the new counting:
 
 - The image, as above: the release's image in place of the older one.
 - The name of the new call. The counting names a call held open by its first piece. The new
@@ -70,7 +71,10 @@ ways, and only these:
   (the one to the file before). The host's time making the other two (reading the file's bytes,
   closing it) would have been counted as box time. The copies now count it as host time: inside
   the stream only, a piece made with no answer waited for is host time from the moment it is asked
-  for to the moment it leaves. The finish is counted exactly as before.
+  for to the moment it leaves. The finish is counted exactly as before. One gap is still counted
+  as box time: from the last file's answer to the stream's end, as no piece leaves after it. It is
+  the host's handling of one answer, once per merge; last time such a gap averaged about 3 ms in
+  the finish (`docs/plans/2026-12-11-tachikoma-release-12b-checks.md:1842`, `:1894`).
 - A new pass check. A script passing does not by itself show the stream ran, so each copy now
   fails unless each merge written through the box made exactly one `putMany` call and no
   one-file bytes call (`raw in`) in its write: run D, and run A and run B of the 300-file script.
@@ -97,8 +101,9 @@ at the line given:
 The whole-merge times are the main figures. Stage figures are compared only where the copies
 count them the same way as last time: the window, the finish, the undo and run C are counted as
 before. The contents' box time is compared with the host time inside the stream taken out, as
-above; last time each of the 2,000 calls' whole time was box time, including the start of a
-program in the box for each file, which the stream removes.
+above (all but the one gap after the last answer); last time each of the 2,000 calls' whole time
+was box time, including the start of a program in the box for each file, which the stream
+removes.
 
 **Passed when:** both scripts end with `ALL CHECKS IN THE SCRIPT PASSED` and exit code 0, the new
 check's line among them for each merge through the box; no container with the test label is left;
