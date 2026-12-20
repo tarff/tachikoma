@@ -242,8 +242,9 @@ last time from the 12b checks file):
 In plain words: the real llama-server was started once by Tachikoma from the user's own settings,
 answered one short request, was stopped, and nothing was left running. The live test passed. The
 server took **18.9 s** from Tachikoma's start line to its ready line. Free RAM was looked at about
-every 2 s, 20 times in all. The lowest of those readings was 17.5 GB, well above the 11.6 GB stop
-line the user set for this run. Between two readings it could have dipped lower unseen.
+every 2 s (`tests/live/llama.live.test.ts:53`, `SAMPLE_MS = 2_000`), 20 times in all. The lowest
+of those readings was 17.5 GB, well above the 11.6 GB stop line the user set for this run. Between
+two readings it could have dipped lower unseen.
 
 **Where the figures come from.** The test's full output, the state before and after, and the load
 watch's samples were saved to files in the build run's folder, outside the repo:
