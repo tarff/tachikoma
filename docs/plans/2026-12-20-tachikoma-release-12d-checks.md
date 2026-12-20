@@ -241,8 +241,9 @@ last time from the 12b checks file):
 
 In plain words: the real llama-server was started once by Tachikoma from the user's own settings,
 answered one short request, was stopped, and nothing was left running. The live test passed. The
-server took **18.9 s** from Tachikoma's start line to its ready line. Free RAM never went lower
-than 17.5 GB, well above the 11.6 GB stop line the user set for this run.
+server took **18.9 s** from Tachikoma's start line to its ready line. Free RAM was looked at about
+every 2 s, 20 times in all. The lowest of those readings was 17.5 GB, well above the 11.6 GB stop
+line the user set for this run. Between two readings it could have dipped lower unseen.
 
 **Where the figures come from.** The test's full output, the state before and after, and the load
 watch's samples were saved to files in the build run's folder, outside the repo:
@@ -270,12 +271,15 @@ first. It took 42.6 s from start to end (`:1`, `:19`).
 - "Still not ready" notes: none could have come. The test does not print the lines it saw, but it
   passed, so they matched what it allows, and a note can only come a whole minute or more after
   the request. The server was ready in under 19 s.
-- Lowest free RAM: 17.5 GB, against the stop line of 11.6 GB (`:7`). The samples file's lowest
-  sample is 18,814,021,632 bytes, the same 17.5 GB, 26.9 s into the run. The graphics card's
-  memory in use peaked at 11,827 MiB of 12,282 MiB (`:7`).
-- The test saw one llama.cpp program while it ran (`:8`), the server it started. Its own last look
-  found nothing left running and nothing answering at the server's address; both are checks the
-  test passed.
+- Lowest free RAM: of the 20 samples, taken about every 2 s, the lowest was 17.5 GB, against the
+  stop line of 11.6 GB (`:7`). That sample is 18,814,021,632 bytes, 26.9 s into the run, in the
+  samples file. A dip between two samples could have been lower and would not show. The graphics
+  card's memory in use was highest in the same samples at 11,827 MiB of 12,282 MiB (`:7`), with
+  the same limit.
+- The test saw one llama.cpp program while it ran (`:8`). The output gives only its process
+  number, which the test picked out by the `llama-` start of its name. That it was the server this
+  test started is likely but not shown. Its own last look found nothing left running and nothing
+  answering at the server's address; both are checks the test passed.
 
 **After the run** (`step14-after.txt`, taken 7 s after the command ended):
 
