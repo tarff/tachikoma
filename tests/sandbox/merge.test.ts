@@ -1620,6 +1620,15 @@ async function batched(w: CopyWorld, run: DockerRun, step?: MergeStep, meddle?: 
   const writing = writeMerge({ folder: w.folder, manifest: w.manifest }, { box }, w.target, plan, { backups, ...(step && { step }) });
   return { box, plan, writing };
 }
+// A `meddle` for batched(): every removal or put-back the merge asks its workspace for, noted in `asked` as asked, before
+// the workspace's own check that the box stopped refuses it, so a test shows the merge itself asking for none, not only
+// the box receiving none (release 12d plan, step 8's review).
+const noting = (asked: string[]) => (box: BoxWorkspace) => {
+  for (const name of ["unstage", "unmakeMany", "swapIn"] as const) {
+    const real = box[name].bind(box) as (...a: unknown[]) => Promise<unknown>;
+    Object.assign(box, { [name]: (...a: unknown[]) => (asked.push(name), real(...a)) });
+  }
+};
 const logRowsOf = (w: CopyWorld) => rows(path.join(w.folder, "merge-1.jsonl"));
 const tmpIn = (folder: string) => Object.keys(state(folder)).filter((p) => p.endsWith(".tmp"));
 const read = (w: CopyWorld, rel: string) => (existsSync(w.at(rel)) ? readFileSync(w.at(rel), "utf8") : undefined);
@@ -1917,8 +1926,10 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
       const w = copyWorld({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" });
       for (const n of ["a", "b", "c"]) w.writer(`${n}.txt`, `${n}, changed\n`);
       const b = batchBox({ hold: { job: "finish", call: "rename", nth: 2 }, kill: () => "fail" });
-      const got = await (await batched(w, b.run)).writing;
+      const asked: string[] = [];
+      const got = await (await batched(w, b.run, undefined, noting(asked))).writing;
       expect(got).toMatchObject({ kind: "notUndone", undoError: expect.stringContaining("The stop could not reach the box") });
+      expect(asked).toEqual([]);
       expect(b.events.slice(b.events.indexOf("kill failed") + 1)).toEqual([]);
       const log = await readLog(path.join(w.folder, "merge-1.jsonl"));
       expect([log.ended, log.files.map((f) => f.staged !== undefined)]).toEqual([undefined, [true, true, true]]);
@@ -2316,16 +2327,8 @@ describe("a merge whose bytes go in one stream (release 12d plan, step 8)", () =
         },
         kill: () => "fail",
       });
-      // Every removal or put-back the merge asks its workspace for, noted as asked, before the workspace's own check
-      // that the box stopped refuses it: so the merge itself is shown asking for none, not only the box receiving none.
       const asked: string[] = [];
-      const noting = (box: BoxWorkspace) => {
-        for (const name of ["unstage", "unmakeMany", "swapIn"] as const) {
-          const real = box[name].bind(box) as (...a: unknown[]) => Promise<unknown>;
-          Object.assign(box, { [name]: (...a: unknown[]) => (asked.push(name), real(...a)) });
-        }
-      };
-      const { box, writing } = await batched(w, b.run, undefined, noting);
+      const { box, writing } = await batched(w, b.run, undefined, noting(asked));
       const got = await writing;
       expect(got).toMatchObject({ kind: "notUndone", undoError: expect.stringContaining("The stop could not reach the box") });
       expect(asked).toEqual([]);
