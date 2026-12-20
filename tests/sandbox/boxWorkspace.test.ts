@@ -639,7 +639,7 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
       const backups = { root: tempDir("tachi-boxws-data-"), rel: "copies/s1/backups/t2" };
       await crashAfterMove(writeMerge({ folder: writer, manifest }, { box: ws }, folder, plan, { backups, step: (at, rel) => (at === "moved" && rel === name ? cut() : undefined) }), path.join(writer, "merge-1.jsonl"));
       const log = await readLog(path.join(writer, "merge-1.jsonl"));
-      expect(log.files).toEqual([{ path: name, before: expected, stage: "staged", staged: expect.any(String), after: { kind: "file", sha256, exec: true } }]);
+      expect(log.files).toEqual([{ path: name, before: expected, stage: "staged", staged: expect.any(String), answer: "made", sha256, after: { kind: "file", sha256, exec: true } }]);
       expect((Number.parseInt(await modeOf(name), 8) & 0o100) !== 0).toBe(true);
       expect(await ws.readText(`${folder}/${name}`)).toBe("echo hi\n");
     }
