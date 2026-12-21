@@ -700,6 +700,20 @@ describe("a streamed log (release 12d plan, step 9)", () => {
     expect(log.files.map((f) => [f.path, f.stage, f.answer])).toEqual([["d.txt", "moved", undefined], ["a.txt", "staged", "made"]]);
   });
 
+  // Codex review P2 (answers.md item 50): a taken or failed answer ends the stream before the finish, so the write logs
+  // no after row once one is logged: not the file's own, nor a made file's, nor a delete's.
+  it("refuses an after row once an answer ended the stream, also when it is the log's last whole row", async () => {
+    for (const end of [taken("b.txt"), failed("b.txt"), failed("b.txt", sha("other"))]) {
+      for (const p of ["b.txt", "a.txt", "d.txt"]) {
+        const rows = [...files("d.txt", "a.txt", "b.txt"), STREAM, ...staged("a.txt", "b.txt"), made("a.txt"), end, { row: "after", path: p, after }];
+        for (const tail of [[{ row: "undone" }], []]) {
+          const file = await logOf([...rows, ...tail]);
+          await expect(readLog(file)).rejects.toThrow(refused(file));
+        }
+      }
+    }
+  });
+
   it("refuses a made answer whose hash is not a real hash with a whole row after it, and drops the same row when it is the last; a failed answer's hash is still read", async () => {
     const rows = [...files("a.txt"), STREAM, ...staged("a.txt")];
     for (const hash of ["abc", sha("a.txt").toUpperCase(), sha("a.txt").slice(1), `${sha("a.txt")}0`, ""]) {

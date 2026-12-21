@@ -218,7 +218,8 @@ export async function newestLog(folder: string): Promise<MergeLog | undefined> {
 // is, its last whole row included, when it is not what its write can leave (release 12d plan, step 9; Q7): every file's
 // row, then the marker once, before any staged row; each name staged once, every name before any answer; then the
 // answers in the staged order, none skipped, none after a taken or failed one; a named file's "after" row only after
-// its answer (step 9's review). A log with no marker is read as before.
+// its made answer (step 9's review), and no "after" row after a taken or failed one (Codex review P2). A log with no
+// marker is read as before.
 export async function readLog(file: string): Promise<MergeLog> {
   const lines = (await readFile(file, "utf8")).split("\n");
   lines.pop();
@@ -268,8 +269,9 @@ export async function readLog(file: string): Promise<MergeLog> {
       Object.assign(stepOf(row.path), { answer: row.answer, ...(row.sha256 !== undefined && { sha256: row.sha256 }) });
     } else if (row.row === "after") {
       const step = stepOf(row.path);
-      // A named file of a streamed log is read back only once its answer is logged (answers.md item 25).
-      if (log.streamed && step.staged !== undefined && step.answer === undefined) throw notRow(file);
+      // A named file of a streamed log is read back only once its answer is logged (answers.md item 25), and made; no
+      // file is read back once an answer ended the stream (Codex review P2, answers.md item 50).
+      if (log.streamed && (stopped || (step.staged !== undefined && step.answer !== "made"))) throw notRow(file);
       // The file whose "after" row came last is the only one an earlier row has not already marked (Codex's review).
       if (waiting !== undefined && waiting !== step) waiting.stage = "moved";
       waiting = step;
