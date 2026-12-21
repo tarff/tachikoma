@@ -1245,6 +1245,56 @@ describe("the note on a loading server Tachikoma did not start (release 12d plan
     }
   });
 
+  // Second Codex pass (answers.md item 54): a request's own first check ends the note as a waiting request's check does,
+  // and the waiting request still keeps its own check.
+  const finds = { ready: "that server ready", gone: "that server gone", other: "another server there", nothing: "nothing there" };
+  for (const turn of ["ready", "gone", "other", "nothing"] as const) {
+    it(`says no note after a new request's first check finds ${finds[turn]}, while a request's check on that server is held`, async () => {
+      // Loading until the test holds the next check, the waiting request's; then the new request's first check turned.
+      let phase: "loading" | "hold" | "turn" = "loading";
+      let held!: http.ServerResponse;
+      let came!: () => void;
+      const arrived = new Promise<void>((resolve) => (came = resolve));
+      const server = http.createServer((req, res) => {
+        if (phase === "loading") return answerLoading(res);
+        if (phase === "hold") {
+          phase = "turn";
+          held = res;
+          return came();
+        }
+        if (turn === "ready") return answerReady(k, res);
+        if (turn === "gone") return drop(req);
+        res.writeHead(404).end();
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      onTestFinished(() => {
+        server.closeAllConnections();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      });
+      const address = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+      const { s, lines, when, notes } = servers(k, { address }, undefined, FILES, MINUTE);
+      const waiting = s.ready(k.kind, live());
+      waiting.catch(() => {}); // stopped at the test's end when an expectation below fails
+      await when(() => notes().length >= 1);
+      phase = "hold";
+      await arrived;
+      if (turn === "nothing") server.close(); // new connections refused; the held one stays open
+      const got = await s.ready(k.kind, live()).then(
+        () => "went on",
+        (err: Error) => err.message,
+      );
+      const expected = { ready: "went on", gone: "went on", other: T.notThatServer(k.kind, address, file), nothing: T.nothingAnswers(k.kind, address, file) };
+      expect(got, turn).toBe(expected[turn]);
+      const after = lines.length;
+      await minutesPass();
+      expect(lines.length, turn).toBe(after);
+      // The waiting request's own check goes on: answered ready, it says W121 and goes on.
+      answerReady(k, held);
+      await waiting;
+      expect(lines.slice(after), turn).toEqual([T.ready(k.kind)]);
+    });
+  }
+
   it("a request whose first check comes back after another request began a start joins that start", async () => {
     // The later request's first check is held by a server of the test's own on the start's port; that server then stops
     // listening, so the next request's first check finds nothing there and starts the command (quiet: it prints nothing
