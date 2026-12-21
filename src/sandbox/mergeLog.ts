@@ -217,9 +217,9 @@ export async function newestLog(folder: string): Promise<MergeLog | undefined> {
 // whose first row does not name its target, is refused. A streamed log is refused with the same words, wherever the row
 // is, its last whole row included, when it is not what its write can leave (release 12d plan, step 9; Q7): every file's
 // row, then the marker once, before any staged row; each name staged once, every name before any answer; then the
-// answers in the staged order, none skipped, none after a taken or failed one; a named file's "after" row only after
-// its made answer (step 9's review), and no "after" row after a taken or failed one (Codex review P2). A log with no
-// marker is read as before.
+// answers in the staged order, none skipped, none after a taken or failed one; an "after" row, a delete's included,
+// only once every staged name has its made answer (step 9's review; Codex reviews, answers.md items 50 and 54). A log
+// with no marker is read as before.
 export async function readLog(file: string): Promise<MergeLog> {
   const lines = (await readFile(file, "utf8")).split("\n");
   lines.pop();
@@ -269,9 +269,9 @@ export async function readLog(file: string): Promise<MergeLog> {
       Object.assign(stepOf(row.path), { answer: row.answer, ...(row.sha256 !== undefined && { sha256: row.sha256 }) });
     } else if (row.row === "after") {
       const step = stepOf(row.path);
-      // A named file of a streamed log is read back only once its answer is logged (answers.md item 25), and made; no
-      // file is read back once an answer ended the stream (Codex review P2, answers.md item 50).
-      if (log.streamed && (stopped || (step.staged !== undefined && step.answer !== "made"))) throw notRow(file);
+      // No file of a streamed log, a delete's included, is read back before every staged name has its answer, each one
+      // made: the finish begins only then (answers.md items 25, 50 and 54).
+      if (log.streamed && (stopped || answered < log.streamed.length)) throw notRow(file);
       // The file whose "after" row came last is the only one an earlier row has not already marked (Codex's review).
       if (waiting !== undefined && waiting !== step) waiting.stage = "moved";
       waiting = step;

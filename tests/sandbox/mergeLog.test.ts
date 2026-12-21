@@ -714,6 +714,20 @@ describe("a streamed log (release 12d plan, step 9)", () => {
     }
   });
 
+  // Second Codex pass (answers.md item 54): the finish begins only once every staged name has its made answer, so the
+  // write logs no after row before the last answer: not a made file's, nor a delete's.
+  it("refuses an after row while a staged name has no answer yet, also when it is the log's last whole row, and reads after rows once every answer is in", async () => {
+    const head = [...files("d.txt", "a.txt", "b.txt"), STREAM, ...staged("a.txt", "b.txt"), made("a.txt")];
+    for (const p of ["a.txt", "d.txt"]) {
+      for (const tail of [[made("b.txt")], []]) {
+        const file = await logOf([...head, { row: "after", path: p, after }, ...tail]);
+        await expect(readLog(file)).rejects.toThrow(refused(file));
+      }
+    }
+    const log = await readLog(await logOf([...head, made("b.txt"), { row: "after", path: "d.txt", after: { kind: "none" } }, { row: "after", path: "a.txt", after }, { row: "after", path: "b.txt", after }]));
+    expect(log.files.map((f) => [f.path, f.stage, f.answer])).toEqual([["d.txt", "moved", undefined], ["a.txt", "moved", "made"], ["b.txt", "staged", "made"]]);
+  });
+
   it("refuses a made answer whose hash is not a real hash with a whole row after it, and drops the same row when it is the last; a failed answer's hash is still read", async () => {
     const rows = [...files("a.txt"), STREAM, ...staged("a.txt")];
     for (const hash of ["abc", sha("a.txt").toUpperCase(), sha("a.txt").slice(1), `${sha("a.txt")}0`, ""]) {
