@@ -10,7 +10,8 @@ Every choice below was the user's, on 2026-12-22, from options offered; "option 
 design was shown in six sections, each approved. Points settled only while writing this file are listed
 in "Settled in the writing", for the user to check. An outside review, pasted by the user, found six
 points, and a second one, of the version with those settled, three more. A Codex review of 4681b84d found
-eleven. Each was checked against the code and holds. "Settled from the reviews" lists them.
+eleven, and its re-check of the fixes five more. Each was checked against the code and holds. "Settled
+from the reviews" lists them.
 
 ## The choices
 
@@ -177,8 +178,14 @@ It covers any loop that did not finish, and `resume` can raise its limits (`tach
 - **An until-done loop** is finished only when its check passed. Cut off, stuck, stopped with Ctrl-C, out
   of any limit, rounds included, or ended by a failed request, it can be carried on.
 - **A timer loop** is finished when its rounds were used up, or another limit ran out between rounds,
-  even if a round failed along the way. Cut off, stopped with Ctrl-C, ended by a limit in the middle of a
-  round, or ended by a round that sent no request, it can be carried on.
+  even if a round failed along the way. Any other ending can be carried on.
+
+**Which rounds count as used:** one that came to its own end. For an until-done loop that is a round whose
+check ran; for a timer loop, one that answered, failed in a request or was stuck. A round cut short, by a
+crash, Ctrl-C or a limit, or, in an until-done loop, by a failed request, is not used, nor is one that
+sent no request. It runs again under the same number on resuming, without raising `--max-rounds`; the
+requests, dollars and time it spent still count. So a timer loop cut short in its last round is not
+finished. How each round ended is saved in the loop's record, so a resume after a crash decides the same.
 
 A finished loop's record is removed. As a loop runs, its prompt, options, round number and amounts used
 are saved in Tachikoma's data folder ("What is saved, and when"). On resuming:
@@ -195,9 +202,10 @@ are saved in Tachikoma's data folder ("What is saved, and when"). On resuming:
 
 **What does not come back:** programs installed in the container outside the project folder. In copy mode,
 nor do edits made to the real project since the copy was taken, and review handles a clash as it does
-now. An until-done loop whose copy was discarded, or applied even in part, cannot be resumed, and a line
-says so: review lists a file only until it is applied, so later edits to it would never be shown. A
-partly applied copy stays for `tachi review`, as today.
+now. An until-done loop whose copy was discarded, or that a review ever began to apply, even one file and
+even if it was cut off before finishing, cannot be resumed, and a line says so: review no longer lists a
+file it takes as applied, so later edits to it might never be shown. Such a copy stays for `tachi review`,
+as today.
 
 With `live` or `off` nothing was copied: edits made to the project meanwhile, by the user or anything
 else, are there when the loop goes on, and the model is told that files may have changed since.
@@ -233,25 +241,36 @@ the loop stops, saying why, and spends nothing more.
   `--max-requests` as well.
 - **A timer round's totals** are added to the loop's by one row holding the round's id and its totals. A
   round whose id is already there is never added again, and its own record is removed only after that
-  row is written. So a crash between the two neither loses a round nor counts it twice. A round holds a
-  lock of the same kind on its own record, which is read only once that is let go, so a resume waits for
-  a round still stopping after its loop's process died.
-- **Time** is saved with each row. After a crash, time since the last one is not counted; a time limit can
-  run over by that much, once for each crash.
+  row is written. So a crash between the two neither loses a round nor counts it twice.
+- **A round's own lock,** of the kind below, is held by its process on the round's record from before any
+  work until its end. Having taken it, the round looks at its record, and exits at once, spending
+  nothing, if the record is gone or marked closed, or its loop's process is dead. Whoever adds a round's
+  totals takes that lock first, waiting for a round still stopping, then marks the record closed, adds
+  the totals and removes it. So a round that starts late, after its loop's process died, can never spend
+  what nobody will count.
+- **Time** is saved with each row, before and after each check, and at every ending the loop makes itself,
+  Ctrl-C and limits included, so only a crash loses any: time since the last row is then not counted, and
+  a time limit can run over by that much, once for each crash. A timer loop's real clock time is kept by
+  the loop's own process alone. The rounds' own time is added only with `--time-counts working`.
 
 **One process for each loop.** A running loop holds a lock on its record from start to end. A second
 `tachi loop resume` is refused, with a line naming the process that has it.
 - **The lock** is the kind memory and search use (`src/memory/oslock.ts`), which the system itself lets go
   when its holder dies. Session and copy locks are files holding a process number: two processes can, in
   a narrow moment, both take over one a crash left, so they are not relied on here.
-- **Everything that touches a loop's copy or conversation takes the loop's lock first,** and never waits
-  for it: `tachi review <name>`, `tachi -r` and the clean-up of old sessions, as well as resuming. While
-  the loop runs, the first two are refused, with a line, and the clean-up skips it.
+- **Everything that touches an until-done loop's copy or conversation takes the loop's lock first,** and
+  never waits for it: `tachi review <name>`, `tachi -r` and the clean-up of old sessions, as well as
+  resuming. While the loop runs, the first two are refused, with a line, and the clean-up skips it.
 - **The list `tachi review` prints** shows a running loop's copy as in use without asking Docker about it.
   Otherwise it holds the loop's lock while it reads the copy's list of files again and counts the
   changes. Today's listing goes by what it read earlier, and could remove the container of a loop resumed
   meanwhile.
-- **The order** is the loop's lock, then the session's, the copy's and the folder's merge lock, as today.
+- **A timer round's conversation and copy are its own,** those of an ordinary `-p` run, and are guarded as
+  any such run's are today. The round never takes the loop's lock, which its loop's process holds. No
+  round's copy is ever resumed, so the list's trouble above cannot arise for it.
+- **The order** is the loop's lock, or in a timer round its own, then the session's, the copy's and the
+  folder's merge lock, as today. The loop's process takes a round's lock while it holds the loop's; a
+  round never does the reverse.
 
 ## 5. The memory tidy-up
 
@@ -370,7 +389,11 @@ line with this file.
   start fails, its copy compared before and after; an old conversation with a newer loop record; a resume
   after a partial apply; two processes racing for a dead loop's lock; `tachi review`'s list during a
   resume; and a merge record that cannot be settled, kept through several reviews.
-- A loop resumed while the last round of its dead process is still stopping.
+- A loop resumed while the last round of its dead process is still stopping, and while one it had just
+  started has not yet taken its lock.
+- The re-check's other cases: Ctrl-C in a long check and in a timer's wait, the time used compared after
+  resuming; a review cut off with a file begun and not applied, then a resume; and a loop of one round
+  whose round is cut short by each cause.
 - The loop's process killed while a round runs, and a timer round that fails before any request.
 - A throwaway palace for the tidy-up. No test touches the user's own memories.
 - A checklist for the user to try by hand.
@@ -434,6 +457,16 @@ The Codex review:
     of copies no longer acts on what it read earlier (section 4).
 19. **A merge record that cannot be settled is kept** until the user drops it (section 5).
 20. **Which loops count as finished** is set out for each kind (section 4).
+
+Codex's re-check of points 10 to 20:
+
+21. **A timer round holds its own lock, never the loop's,** and its conversation and copy are guarded as
+    any `-p` run's are (section 4).
+22. **A round that starts after its loop's process died spends nothing** (section 4).
+23. **Time is saved at every ending the loop makes itself,** not only with a request (section 4).
+24. **A copy a review ever began to apply cannot be resumed,** in place of one partly applied (section 4).
+25. **A round cut short is not used up,** so a loop cut short in its last round can be carried on
+    (section 4).
 
 ## Not in 13a
 
