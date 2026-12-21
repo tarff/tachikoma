@@ -185,10 +185,11 @@ export class LocalServers {
     const until = AbortSignal.any([signal, this.#closed.signal]);
     const seen = await ask(kind, address, until);
     if (seen === "stopped") return until.throwIfAborted();
-    // Ready, another server or the server gone ends a note on a loading server, as a waiting request's check does; the
-    // requests still waiting keep their own checks (second Codex pass, answers.md item 54).
+    // Ready ends a note on a loading server, as a waiting request's check does; the requests still waiting keep their
+    // own checks. Another server, or the server gone, is left to those checks, as it may answer loading again (second
+    // Codex pass, answers.md items 54 and 55).
     const note = this.#loadingNotes.get(kind);
-    if (note && seen !== "loading") this.#endNote(kind, note);
+    if (note && seen === "ready") this.#endNote(kind, note);
     if (seen === "ready" || seen === "lost") return;
     if (seen === "other") throw new Error(notThatServer(kind, address, shownFile()));
     // Nothing there or loading: a start another request made while this check was out is joined, not waited for alone
@@ -218,8 +219,8 @@ export class LocalServers {
   // said once it is ready; if it stops answering, the wait ends and nothing is started in its place (A22). Each request
   // keeps its own checks and its own stop; the note is shared by kind (release 12d plan, step 3): its clock begins when
   // the first waiting request enters, has no last line, and ends and is forgotten when the last request leaves or any
-  // of them, or a new request's first check (ready), sees ready, another server or the server gone, so the next request
-  // starts a new clock.
+  // of them sees ready, another server or the server gone, or a new request's first check (ready) sees ready, so the
+  // next request starts a new clock.
   async #loading(kind: ServerKind, address: string, signal: AbortSignal): Promise<void> {
     const until = AbortSignal.any([signal, this.#closed.signal]);
     let note = this.#loadingNotes.get(kind);
