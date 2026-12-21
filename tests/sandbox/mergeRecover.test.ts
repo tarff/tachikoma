@@ -1677,6 +1677,26 @@ describe("recovering a streamed merge from its logged answers (release 12d plan,
     });
   }
 
+  // Answers.md item 51: so does any undo that fails, here on a missing backup, its log left for the next launch.
+  for (const how of ["no changes", "no manifest"] as const) {
+    it(`a launch that says W80 for a backup it cannot find keeps the copy and its log for the next launch (${how})`, async () => {
+      const w = writersWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+      const t2 = await w.copyOf("t2", await gonePid());
+      t2.change("a.txt", "a, changed\n");
+      t2.change("z.txt", "z, changed\n");
+      await mergeInto(w, t2, "t2", { rel: "z.txt", at: "moved" });
+      if (how === "no changes") for (const n of ["a", "z"]) t2.change(`${n}.txt`, `${n}\n`);
+      else unlinkSync(path.join(t2.folder, PENDING));
+      const backup = path.join(w.data, "copies", "s1", "backups", "t2", "1", "a.txt");
+      unlinkSync(backup);
+      const log = path.join(t2.folder, "merge-1.jsonl");
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeNotUndone("t2", w.project, [{ path: "a.txt", backup }])]);
+      expect([existsSync(t2.folder), existsSync(log)]).toEqual([true, true]);
+      expect((await readLog(log)).ended).toBe(undefined);
+      expect(await keptIds(w)).toEqual(how === "no changes" ? ["t2"] : []);
+    });
+  }
+
   it("a launch does not recover a streamed log whose writer's process is still alive", async () => {
     const { w, log } = await unconfirmed(process.ppid); // a process that is running, not this one
     const before = [state(w.project), readFileSync(log, "utf8")];

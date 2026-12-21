@@ -267,9 +267,9 @@ export async function recoverWriters(o: { data?: string; run?: DockerRun; say?: 
     else if (got.kind === "unread") said.push(got.error);
     // Just undone, or undone earlier by a launch that died before taking the records back (answer 112).
     if (got.kind === "undone" || got.kind === "none") await takeBackRecords(c.folder);
-    // A made file the undo could not read keeps the copy as an unreadable log does: its log is for the next launch (Codex
-    // review P1, answers.md item 50).
-    const unread = got.kind === "unread" || (got.kind === "notUndone" && got.notPut.some((p) => p.unread));
+    // An undo that failed keeps the copy as an unreadable log does: its log is for the next launch (Codex review P1,
+    // answers.md items 50 and 51).
+    const unread = got.kind === "unread" || got.kind === "notUndone";
     return got.kind === "later" ? undefined : { done: got.kind === "done", unread };
   };
   await inTrees(dead, recover, (c, got) => settle(c.folder, c.record.id, { ...lock, ...got, run, boxes: true }));
