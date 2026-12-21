@@ -5099,8 +5099,8 @@ sessions](#saved-sessions)), leaves these open:
 ### Local model servers' limits
 
 - **A busy graphics card can hold a start for minutes.** On the PC Tachikoma was built on, a 3D
-  screensaver kept llama-server at "Loading model" for over 7 minutes; with it stopped, the same
-  start through Tachikoma was ready in about 19 seconds.
+  screensaver kept llama-server at "Loading model" for over 7 minutes; with it stopped, a start
+  through Tachikoma was ready in about 19 seconds.
 - **Ollama's start is unchecked on a real install,** as Ollama was not installed on the PC Tachikoma
   was built on. It follows Ollama's documentation: `Ollama is running` from the server's address
   means it is ready.
