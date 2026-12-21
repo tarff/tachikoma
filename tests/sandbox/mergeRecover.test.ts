@@ -1652,6 +1652,31 @@ describe("recovering a streamed merge from its logged answers (release 12d plan,
     expect([state(w.project), rows(log).at(-1)]).toEqual([acted, "undone"]);
   });
 
+  // Codex review P1 (answers.md item 50): the copy is kept as one whose log cannot be read is (release 12d plan, step
+  // 10b), never removed with its log and backups, even when its work/ holds no changes or its manifest is not there.
+  for (const how of ["no changes", "no manifest"] as const) {
+    it(`a launch that says W80 for a made file it cannot read keeps the copy, its log and backups, for the next launch (${how})`, async () => {
+      const { w, log, acted } = await unconfirmed(await gonePid());
+      const folder = path.dirname(log);
+      if (how === "no changes") for (const n of ["a", "b", "c"]) writeFileSync(path.join(folder, "work", `${n}.txt`), `${n}\n`);
+      else unlinkSync(path.join(folder, PENDING));
+      const { files, backups } = await readLog(log);
+      const b = files[1]!.staged!;
+      hooked();
+      spy.state.hook = (call, file) => {
+        if (call === "createReadStream" && path.resolve(file) === path.join(w.project, b)) throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES" });
+      };
+      const W80 = mergeNotUndone("t2", w.project, [{ path: b, unread: true }, { path: "a.txt", backup: path.join(backups, "a.txt") }]);
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([W80]);
+      expect([existsSync(folder), existsSync(log), existsSync(path.join(backups, "a.txt"))]).toEqual([true, true, true]);
+      expect((await readLog(log)).ended).toBe(undefined);
+      expect(await keptIds(w)).toEqual(how === "no changes" ? ["t2"] : []);
+      spy.state.hook = undefined;
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeUndone("t2", w.project)]);
+      expect(state(w.project)).toEqual(acted);
+    });
+  }
+
   it("a launch does not recover a streamed log whose writer's process is still alive", async () => {
     const { w, log } = await unconfirmed(process.ppid); // a process that is running, not this one
     const before = [state(w.project), readFileSync(log, "utf8")];
