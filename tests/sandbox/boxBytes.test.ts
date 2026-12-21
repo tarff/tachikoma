@@ -2787,6 +2787,8 @@ describe("the box's batched swap", () => {
     }
   });
 
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of its usual 9.4 s on CI's Windows machine (PR #39's second
+  // CI run, 16,154 ms, over that run's median slowdown of 1.72 times against release 12c's green run).
   it("holds while the box does not read and while a source read is blocked, sending nothing more, and goes on when released", async () => {
     const flag = path.join(tempDir("tachi-boxbytes-read-"), "read");
     // Far more than a pipe holds: 64 of this Node's read pieces.
@@ -2810,7 +2812,7 @@ describe("the box's batched swap", () => {
     expect(await swapping).toEqual({ kind: "done" });
     expect(await readFile(r.at("a.txt"))).toEqual(big);
     expect(await r.now().then((t) => t.slice(1))).toEqual(["new b.txt", "new c.txt"]);
-  });
+  }, 32_000);
 
   it("the box gone under a blocked stream gives the sandbox-off words", async () => {
     const flag = path.join(tempDir("tachi-boxbytes-never-"), "never");
