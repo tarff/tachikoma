@@ -1409,6 +1409,8 @@ describe("the batched take's stream reader (release 12b plan, step 25b)", () => 
   const body = "x".repeat(LIMIT + 3); // two pieces
   const whole = Buffer.concat([fileRecord(0, ""), skipRecord(1), fileRecord(2, body), END]);
 
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of its usual 5,056 ms on CI's Windows machine (release
+  // 12c's green main CI run).
   it("gives the same files however the stream is cut, one byte at a time included", async () => {
     const want = { kind: "whole", taken: [{ kind: "file", file: "1:1", sha256: sha("") }, { kind: "skipped" }, { kind: "file", file: "1:3", sha256: sha(body) }] };
     const cuts = Array.from({ length: whole.length - 1 }, (_, k) => [whole.subarray(0, k + 1), whole.subarray(k + 1)]);
@@ -1419,7 +1421,7 @@ describe("the batched take's stream reader (release 12b plan, step 25b)", () => 
       expect(got.left).toEqual(["f0", "f2"]);
       expect([await readFile(got.to[0]!, "utf8"), await readFile(got.to[2]!, "utf8")]).toEqual(["", body]);
     }
-  });
+  }, 18_000);
 
   const broken: [string, Buffer[]][] = [
     ["one whole record left out though the end marker is there", [fileRecord(0, "a"), fileRecord(2, "c"), END]],

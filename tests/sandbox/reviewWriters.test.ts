@@ -458,6 +458,8 @@ describe("discarding a parent whose kept child's merge was cut short", () => {
 });
 
 describe("the locks an open and a discard take (A24)", () => {
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of its usual 7,204 ms on CI's Windows machine (release
+  // 12c's green main CI run).
   it("asks for the session's copy's, the parent's, the copy's own, then its kept children's by id, and the target's merge lock last", async () => {
     const w = world();
     const cm = await sessionCopy(w);
@@ -475,7 +477,7 @@ describe("the locks an open and a discard take (A24)", () => {
     locks.asked.length = 0;
     expect(await reviewCommand(["s1/t1"], io(w, { answers: [false] }).io)).toBe(0);
     expect(locks.asked).toEqual([lock(cm.folder), lock(t1.folder), lock(t4.folder), lock(t10.folder)]);
-  });
+  }, 25_000);
 });
 
 describe("the busy check before opening", () => {
