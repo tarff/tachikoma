@@ -1420,6 +1420,53 @@ describe("the note on a loading server Tachikoma did not start (release 12d plan
     expectRising(minutesOf(notes()));
   });
 
+  // PR #39 review, P3 (answers.md item 67): a request waiting on a loading server Tachikoma did not start moves onto the
+  // note of a start another request makes once that server is gone, so one clock says the note, not two.
+  it("a request waiting on a loading server Tachikoma did not start moves onto the note of a start made after that server went away: one note per minute, until W121", async () => {
+    // A server of the test's own answers loading until a note is said; then the waiting request's next check is held
+    // and that server stops listening, so a new request's first check finds nothing there and starts the command (the
+    // stand-in, loading until its ready file). Once the stand-in listens on the same port, the held check is answered
+    // loading.
+    let hold = false;
+    let held!: http.ServerResponse;
+    let came!: () => void;
+    const arrived = new Promise<void>((resolve) => (came = resolve));
+    const server = http.createServer((_, res) => {
+      if (!hold) return answerLoading(res);
+      held = res;
+      came();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const p = await place(k, "", (server.address() as net.AddressInfo).port);
+    const { s, lines, said, when } = serversAt(p, MINUTE);
+    const waiting = s.ready(k.kind, live());
+    waiting.catch(() => {}); // stopped at the test's end when an expectation below fails
+    await when(() => lines.some((line) => noteOf(k, line)));
+    hold = true;
+    await arrived;
+    server.close();
+    const first = s.ready(k.kind, live());
+    first.catch(() => {});
+    await said(T.starting(k.kind, p.address));
+    const from = lines.indexOf(T.starting(k.kind, p.address)) + 1;
+    const since = () => lines.slice(from).flatMap((line) => noteOf(k, line) ?? []);
+    await written(p.files.out, listening(p.port));
+    answerLoading(held);
+    await when(() => since().length >= 3);
+    writeFileSync(p.files.ready, "");
+    await Promise.all([waiting, first]);
+    // One clock from the start on: two would say the minutes out of order, and each request's check would say W121.
+    expectRising(minutesOf(since()));
+    expect(lines.slice(from).filter((line) => !noteOf(k, line))).toEqual([T.ready(k.kind)]);
+    const after = lines.length;
+    await minutesPass();
+    expect(lines.length).toBe(after);
+  });
+
   it("a request whose first check saw ready goes on at once, though a start made meanwhile still waits", async () => {
     // As above, but the held check is answered ready, and the start (quiet) never ends: a request that waited on that
     // start would never go on, and the test would fail by its time limit, however fast the PC is.

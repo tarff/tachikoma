@@ -220,7 +220,8 @@ export class LocalServers {
   // keeps its own checks and its own stop; the note is shared by kind (release 12d plan, step 3): its clock begins when
   // the first waiting request enters, has no last line, and ends and is forgotten when the last request leaves or any
   // of them sees ready, another server or the server gone, or a new request's first check (ready) sees ready, so the
-  // next request starts a new clock.
+  // next request starts a new clock. A start another request makes ends it too, and each waiting request joins that
+  // start at its next check.
   async #loading(kind: ServerKind, address: string, signal: AbortSignal): Promise<void> {
     const until = AbortSignal.any([signal, this.#closed.signal]);
     let note = this.#joinNote(kind);
@@ -230,6 +231,9 @@ export class LocalServers {
         const seen = (await rest(until)) ? await ask(kind, address, until) : "stopped";
         stopped = seen === "stopped";
         if (seen === "stopped") throw new Error(stoppedWaiting(kind));
+        // A start another request made once that server was gone takes the wait over, with its note (PR #39 review, P3).
+        const meanwhile = this.#starting.get(kind);
+        if (meanwhile) return this.#join(meanwhile, signal);
         if (seen === "other") throw new Error(notThatServer(kind, address, shownFile()));
         if (seen === "ready") return this.#o.grey(readyLine(kind));
         if (seen !== "loading") return;
@@ -311,6 +315,10 @@ export class LocalServers {
       child.on("exit", (exit, sig) => end(exit ?? sig ?? ""));
       child.on("error", (e: NodeJS.ErrnoException) => child.pid === undefined && end(e.code ?? e.message));
     });
+    // A note on a loading server Tachikoma did not start ends here: its waiting requests move onto this start's note at
+    // their next check (PR #39 review, P3).
+    const note = this.#loadingNotes.get(kind);
+    if (note) this.#endNote(kind, note);
     this.#o.grey(starting(kind, address));
     // Ready, another server, or any error ends the note too.
     start.outcome = this.#wait(start, address, { code, kept, closed }).finally(() => {
