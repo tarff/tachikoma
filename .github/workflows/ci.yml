@@ -16,8 +16,11 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    # The suite takes about 6 minutes on the user's PC; this stops a hung run well short of GitHub's 6-hour default.
-    timeout-minutes: 30
+    # Stops a hung run well short of GitHub's 6-hour default. Without the writer files (now in test-writers below), this
+    # job took 17.7 to 21.1 minutes in release 12d's five runs (each run's job time less its writer step). GitHub's
+    # machines alone can make a run 1.71 times as long: the same 12c code took 14.0 minutes (run 50273092575) and
+    # 24.0 minutes (run 50282629997, attempt 2). 17.7 x 1.71 = 30.3, so 35.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -66,26 +69,46 @@ jobs:
       - run: npm run build
       # external.test.ts is left out, as on the user's PC. TACHI_TEST_SEARCH_PYTHON (set above) runs the tests that need
       # search's real Python; TACHI_TEST_SEARCH_REQUIRED makes them fail, not skip, if it names no Python. Release 12b's
-      # four writer test files are left out here too and run in the next step, and app.test.tsx and cli.test.ts run in
-      # the test-big job below (each --exclude adds to the config's).
+      # four writer test files are left out here too and run in the test-writers job below, and app.test.tsx and
+      # cli.test.ts run in the test-big job below (each --exclude adds to the config's).
       - run: node node_modules/vitest/vitest.mjs run --exclude tests/tui/external.test.ts --exclude tests/core/writers.test.ts --exclude tests/sandbox/mergeRecover.test.ts --exclude tests/sandbox/writerBox.test.ts --exclude tests/sandbox/writerCopy.test.ts --exclude tests/tui/app.test.tsx --exclude tests/cli.test.ts
         env:
           TACHI_TEST_SEARCH_REQUIRED: "1"
-      # Release 12b's writer test files, one file at a time (answers.md, answer 125): in the full parallel run on the
-      # user's PC 32 of their tests failed on waits that ran out, and each file passed alone. Their limits are not
-      # changed; any new one is to be sized from this step's CI log. It runs and reports even when the step above fails,
-      # but not in a run that was cancelled.
-      - if: ${{ !cancelled() }}
-        run: node node_modules/vitest/vitest.mjs run --no-file-parallelism tests/core/writers.test.ts tests/sandbox/mergeRecover.test.ts tests/sandbox/writerBox.test.ts tests/sandbox/writerCopy.test.ts
-        env:
-          TACHI_TEST_SEARCH_REQUIRED: "1"
+
+  # Release 12b's writer test files, on a machine of their own: as the test job's last step they took 8.2 to 9.0 minutes
+  # of its 25.9 to 29.9 in release 12d's five runs, and run 50725487722's 29.9 came within a minute of that job's
+  # limit. They need neither search's Python nor the type check nor the build.
+  test-writers:
+    runs-on: windows-latest
+    # The writer step took 8.2 to 9.0 minutes in release 12d's runs, and the set-up before it under a minute: about 10
+    # minutes, times the 1.71 the test job's limit allows for = 17, well within 30.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24" # the major version the tests pass on locally
+      - uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        with:
+          mode: firewall-free
+      # As in the test job: sfw runs as a copy named sfw.exe.
+      - run: |
+          $sfw = (Get-Command sfw).Path
+          Copy-Item $sfw "$sfw.exe"
+          & "$sfw.exe" npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path node_modules\typescript)) { throw "sfw npm ci installed nothing" }
+      # One file at a time (answers.md, answer 125): in the full parallel run on the user's PC 32 of their tests failed
+      # on waits that ran out, and each file passed alone. Any new limit is to be sized from this step's CI log.
+      - run: node node_modules/vitest/vitest.mjs run --no-file-parallelism tests/core/writers.test.ts tests/sandbox/mergeRecover.test.ts tests/sandbox/writerBox.test.ts tests/sandbox/writerCopy.test.ts
 
   # The two largest test files, on a machine of their own (run 49657152686: app.test.tsx 1,198 s and cli.test.ts 999 s
-  # of the job above's 1,576 s test step, which then hit the job's limit). The set-up steps are the job above's, but
+  # of the test job's 1,576 s test step, which then hit the job's limit). The set-up steps are the test job's, but
   # for the checks these two files do not use; cli.test.ts needs search's real Python.
   test-big:
     runs-on: windows-latest
-    # The same limit as the job above.
+    # 15.1 to 17.7 minutes in release 12d's runs and 14.4 at the fastest (run 50273092575); 14.4 x 1.71 (see the test
+    # job's limit) = 24.6, within 30.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
