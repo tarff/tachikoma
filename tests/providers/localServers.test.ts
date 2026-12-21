@@ -1344,6 +1344,42 @@ describe("the note on a loading server Tachikoma did not start (release 12d plan
     });
   }
 
+  // Answers.md item 57: the note a new request's ready ended comes back, one shared note, when the requests still
+  // waiting find the server loading again.
+  it("brings the note back, one note per minute, when the waiting requests find the server loading again after a new request's first check found it ready, until W121", async () => {
+    // Loading; then the two waiting requests' checks held and the next check, the new request's first, answered ready;
+    // then loading again, the held checks among them; then ready.
+    let phase: "loading" | "hold" | "ready" = "loading";
+    const held: http.ServerResponse[] = [];
+    const server = await inProcess((_, res) => {
+      if (phase === "hold" && held.length < 2) return void held.push(res);
+      if (phase === "loading") return answerLoading(res);
+      answerReady(k, res);
+    });
+    const { s, lines, when, notes } = servers(k, { address: server.address }, undefined, FILES, MINUTE);
+    const waiting = [s.ready(k.kind, live()), s.ready(k.kind, live())];
+    for (const request of waiting) request.catch(() => {}); // stopped at the test's end when an expectation below fails
+    await when(() => notes().length >= 1);
+    phase = "hold";
+    await vi.waitFor(() => expect(held).toHaveLength(2), RETRY);
+    await s.ready(k.kind, live());
+    const from = notes().length;
+    await minutesPass();
+    expect(notes().length).toBe(from); // ended by the new request's ready
+    phase = "loading";
+    for (const res of held) answerLoading(res);
+    await minutesPass();
+    expect(notes().length).toBeGreaterThan(from);
+    // One clock for both: two would say each minute twice.
+    expectRising(minutesOf(notes().slice(from)));
+    phase = "ready";
+    await Promise.all(waiting);
+    expect(lines.at(-1)).toBe(T.ready(k.kind));
+    const after = lines.length;
+    await minutesPass();
+    expect(lines.length).toBe(after);
+  });
+
   it("a request whose first check comes back after another request began a start joins that start", async () => {
     // The later request's first check is held by a server of the test's own on the start's port; that server then stops
     // listening, so the next request's first check finds nothing there and starts the command (quiet: it prints nothing

@@ -223,12 +223,7 @@ export class LocalServers {
   // next request starts a new clock.
   async #loading(kind: ServerKind, address: string, signal: AbortSignal): Promise<void> {
     const until = AbortSignal.any([signal, this.#closed.signal]);
-    let note = this.#loadingNotes.get(kind);
-    if (!note) {
-      note = { kind, begun: performance.now(), waiting: 0, said: 0, over: false };
-      this.#loadingNotes.set(kind, note);
-    }
-    if (note.waiting++ === 0) this.#tick(note);
+    let note = this.#joinNote(kind);
     let stopped = false;
     try {
       for (;;) {
@@ -238,10 +233,28 @@ export class LocalServers {
         if (seen === "other") throw new Error(notThatServer(kind, address, shownFile()));
         if (seen === "ready") return this.#o.grey(readyLine(kind));
         if (seen !== "loading") return;
+        // Loading again after its note was ended (a new request's first check saw ready): the note is joined, or begun,
+        // again, as on entering (answers.md item 57).
+        if (note.over) {
+          note.waiting--;
+          note = this.#joinNote(kind);
+        }
       }
     } finally {
       if (--note.waiting === 0 || !stopped) this.#endNote(kind, note);
     }
+  }
+
+  // A waiting request's note on a loading server: the kind's note, or a new clock when there is none, its timer started
+  // by its first waiting request.
+  #joinNote(kind: ServerKind): Clock {
+    let note = this.#loadingNotes.get(kind);
+    if (!note) {
+      note = { kind, begun: performance.now(), waiting: 0, said: 0, over: false };
+      this.#loadingNotes.set(kind, note);
+    }
+    if (note.waiting++ === 0) this.#tick(note);
+    return note;
   }
 
   // Ends a note on a loading server for good and forgets it, so the next request starts a new clock.
