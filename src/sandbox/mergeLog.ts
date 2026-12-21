@@ -218,8 +218,9 @@ export async function newestLog(folder: string): Promise<MergeLog | undefined> {
 // is, its last whole row included, when it is not what its write can leave (release 12d plan, step 9; Q7): every file's
 // row, then the marker once, before any staged row; each name staged once, every name before any answer; then the
 // answers in the staged order, none skipped, none after a taken or failed one; an "after" row, a delete's included,
-// only once every staged name has its made answer (step 9's review; Codex reviews, answers.md items 50 and 54). A log
-// with no marker is read as before.
+// only once every staged name has its made answer (step 9's review; Codex reviews, answers.md items 50 and 54); the done
+// row only once every file has its after row too (PR #39 review, answers.md item 66). A log with no marker is read as
+// before.
 export async function readLog(file: string): Promise<MergeLog> {
   const lines = (await readFile(file, "utf8")).split("\n");
   lines.pop();
@@ -280,6 +281,9 @@ export async function readLog(file: string): Promise<MergeLog> {
     else if (row.row === "undo") log.undo.push(row.staged === undefined ? { path: row.path } : { path: row.path, staged: row.staged });
     else if (row.row === "left") (log.left ??= []).push(row.path);
     else if (row.row === "done" || row.row === "undone") {
+      // A streamed log's done row comes only once every staged name has its made answer and every file, a delete's
+      // included, its after row: the done row follows the finish, which reads every file back (PR #39 review, P1).
+      if (row.row === "done" && log.streamed && (stopped || answered < log.streamed.length || log.files.some((f) => f.after === undefined))) throw notRow(file);
       const last = log.files.at(-1);
       if (row.row === "done" && last) last.stage = "moved";
       log.ended = row.row;

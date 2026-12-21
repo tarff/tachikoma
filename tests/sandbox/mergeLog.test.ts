@@ -728,6 +728,48 @@ describe("a streamed log (release 12d plan, step 9)", () => {
     expect(log.files.map((f) => [f.path, f.stage, f.answer])).toEqual([["d.txt", "moved", undefined], ["a.txt", "moved", "made"], ["b.txt", "staged", "made"]]);
   });
 
+  // PR #39 review P1 (answers.md item 66): the done row is written only once the finish has read every file back, so
+  // only once every staged name has its made answer and every file, a delete's included, its after row.
+  it("refuses a done row before every staged name has its made answer and every file its after row", async () => {
+    const head = [...files("d.txt", "a.txt", "b.txt"), STREAM, ...staged("a.txt", "b.txt"), made("a.txt")];
+    const D = { row: "after", path: "d.txt", after: { kind: "none" } };
+    const A = { row: "after", path: "a.txt", after };
+    const B = { row: "after", path: "b.txt", after };
+    const cases = [
+      // b.txt's answer taken, failed, failed with a hash, or not there.
+      [...head, taken("b.txt")],
+      [...head, failed("b.txt")],
+      [...head, failed("b.txt", sha("other"))],
+      head,
+      // Every answer made, one file's after row not there: b.txt's, a.txt's, the delete's, or every one.
+      [...head, made("b.txt"), D, A],
+      [...head, made("b.txt"), D, B],
+      [...head, made("b.txt"), A, B],
+      [...head, made("b.txt")],
+    ];
+    for (const rows of cases) {
+      const file = await logOf([...rows, { row: "done" }]);
+      await expect(readLog(file)).rejects.toThrow(refused(file));
+    }
+  });
+
+  it("reads a streamed log as done once every answer is made and every after row is in, and one that ended undone or has no marker as before", async () => {
+    const head = [...files("d.txt", "a.txt", "b.txt"), STREAM, ...staged("a.txt", "b.txt"), made("a.txt")];
+    const whole = await readLog(await logOf([...head, made("b.txt"), { row: "after", path: "d.txt", after: { kind: "none" } }, { row: "after", path: "a.txt", after }, { row: "after", path: "b.txt", after }, { row: "done" }]));
+    expect(whole.ended).toBe("done");
+    expect(whole.files.map((f) => [f.path, f.stage, f.answer])).toEqual([["d.txt", "moved", undefined], ["a.txt", "moved", "made"], ["b.txt", "moved", "made"]]);
+    // An undo after a taken answer, or after no answer, ends undone as before.
+    for (const tail of [[taken("b.txt")], []]) {
+      const undone = await readLog(await logOf([...head, ...tail, { row: "undo", path: "a.txt" }, { row: "undone" }]));
+      expect(undone.ended).toBe("undone");
+    }
+    // A log with no marker: a done row with a file not read back reads as before.
+    const old = await readLog(await logOf([...files("a.txt"), ...staged("a.txt"), { row: "after", path: "a.txt", after }, ...files("b.txt"), { row: "done" }]));
+    expect("streamed" in old).toBe(false);
+    expect(old.ended).toBe("done");
+    expect(old.files.map((f) => [f.path, f.stage])).toEqual([["a.txt", "moved"], ["b.txt", "moved"]]);
+  });
+
   it("refuses a made answer whose hash is not a real hash with a whole row after it, and drops the same row when it is the last; a failed answer's hash is still read", async () => {
     const rows = [...files("a.txt"), STREAM, ...staged("a.txt")];
     for (const hash of ["abc", sha("a.txt").toUpperCase(), sha("a.txt").slice(1), `${sha("a.txt")}0`, ""]) {
