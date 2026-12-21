@@ -294,6 +294,19 @@ describe("writerText: what the user reads in the window and with -p (W73, W74, W
     );
   });
 
+  // Release 12d build (answers.md item 27): a streamed merge's temporary file whose contents the undo could not read is
+  // left, and named in the same list by its own name, with its own words.
+  it("names in W80 a temporary file of the merge whose contents could not be read, which the undo left", () => {
+    expect(
+      T.mergeNotUndone("t2", "/home/me/project", [
+        { path: "src/b.ts.1.0a1b2c3d.tmp", unread: true },
+        { path: "src/a.ts", backup: "/home/me/project/.tachikoma/backups/s1/t2/1/src/a.ts" },
+      ]),
+    ).toBe(
+      'A merge of t2\'s changes into /home/me/project was cut short and could not be fully undone. Not put back: src/b.ts.1.0a1b2c3d.tmp (a temporary file of the merge whose contents could not be read; the undo left it); src/a.ts (its backup: /home/me/project/.tachikoma/backups/s1/t2/1/src/a.ts). The README\'s "If a merge cannot be undone" says how to put them back by hand.',
+    );
+  });
+
   it("says kept copies at the session's end, singular and plural (W88)", () => {
     expect(T.keptCopies(1)).toBe("Changes of 1 subagent are kept for review; tachi review lists them.");
     expect(T.keptCopies(3)).toBe("Changes of 3 subagents are kept for review; tachi review lists them.");
@@ -362,7 +375,7 @@ describe("writerText: no raw escape character", () => {
       T.conflictOff("t2", [{ path: "a" }], "/w", "/c", false),
       T.conflictOn("t2", [{ path: "a" }], [{ path: "a", markers: "<<<<<<< x\n>>>>>>> y" }]),
       T.nothingMerged("t2", T.NOT_MERGED.stopped, true),
-      T.mergeNotUndone("t2", "/f", [{ path: "a", backup: "/b" }, { path: "c" }]),
+      T.mergeNotUndone("t2", "/f", [{ path: "a", backup: "/b" }, { path: "c" }, { path: "d.tmp", unread: true }]),
       ...Object.values(T.WRITER_STATES),
       ...Object.values(T.LEFT_OUT),
       ...Object.values(T.NOT_MERGED),

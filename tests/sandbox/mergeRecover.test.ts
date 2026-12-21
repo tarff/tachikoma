@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -15,7 +15,7 @@ import { backupsPlace, checkMerge, recoverMerge, writeMerge } from "../../src/sa
 import { addRow, type LogRecord, readLog } from "../../src/sandbox/mergeLog.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { ignoresCase } from "../../src/sandbox/mounts.js";
-import type { Manifest } from "../../src/sandbox/snapshot.js";
+import { type Manifest, PENDING } from "../../src/sandbox/snapshot.js";
 import { heldCopies, keptCopies, recoverWriters, writerCopy } from "../../src/sandbox/writerCopy.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
@@ -25,21 +25,29 @@ import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 // tests/sandbox/boxWorkspace.test.ts.
 
 // Every path this process hands node:fs while `spy.state.on`, in order, for the test that the host reads nothing in the
-// folder before Docker is asked (as tests/sandbox/merge.test.ts watches its check). Each call is the real one.
+// folder before Docker is asked (as tests/sandbox/merge.test.ts watches its check). Each call is the real one. `hook`, a
+// test's own (release 12d plan, step 10), is given each path with the call's name before the call, and may throw in its
+// place.
 const spy = vi.hoisted(() => {
-  const state = { on: false, paths: [] as string[], kept: undefined as { file: unknown; h: { fd: number; close(): Promise<void> } }[] | undefined };
-  const wrap = (fn: (...a: unknown[]) => unknown) => {
+  const state = {
+    on: false,
+    paths: [] as string[],
+    kept: undefined as { file: unknown; h: { fd: number; close(): Promise<void> } }[] | undefined,
+    hook: undefined as ((call: string, file: string) => void) | undefined,
+  };
+  const wrap = (fn: (...a: unknown[]) => unknown, call: string) => {
     const watched = function (this: unknown, ...args: unknown[]) {
       if (state.on) for (const a of args.slice(0, 2)) if (typeof a === "string") state.paths.push(a);
+      if (state.hook) for (const a of args.slice(0, 2)) if (typeof a === "string") state.hook(call, a);
       return fn.apply(this, args);
     };
     // Its own functions too, realpathSync.native among them.
-    for (const [name, own] of Object.entries(fn)) (watched as unknown as Record<string, unknown>)[name] = typeof own === "function" ? wrap(own as (...a: unknown[]) => unknown) : own;
+    for (const [name, own] of Object.entries(fn)) (watched as unknown as Record<string, unknown>)[name] = typeof own === "function" ? wrap(own as (...a: unknown[]) => unknown, name) : own;
     return watched;
   };
   const watch = (mod: Record<string, unknown>) => {
     const out: Record<string, unknown> = { ...mod };
-    for (const [name, fn] of Object.entries(mod)) if (typeof fn === "function" && /^[a-z]/.test(name)) out[name] = wrap(fn as (...a: unknown[]) => unknown);
+    for (const [name, fn] of Object.entries(mod)) if (typeof fn === "function" && /^[a-z]/.test(name)) out[name] = wrap(fn as (...a: unknown[]) => unknown, name);
     return out;
   };
   // The fast-merge plan, step 10b: each handle node:fs/promises opens while `state.kept` is a list, with its path, so a
@@ -392,11 +400,21 @@ describe("recovering a writer's merge cut short (release 12b plan, step 17)", ()
 
 // Release 12b plan, step 31 (choice 10): what a launch does, before its sandbox is set up, with the writer copies of
 // sessions that have ended. Each copy is made by writerCopy in a data folder of the test's own, as a writer's is, its
-// record then given the process id of a process that ran and is gone, as a crash leaves it.
+// record then given the process id of a process that ran and is gone, as a crash leaves it. Gone as the launch asks it
+// (alive, executor.ts, asked the same way by this file's alive below): in release 12d's full run (plan step 16) a
+// closed child's id was still alive to that question, so the id is given only once alive says no, asked every
+// RETRY_PAUSE_MS for up to RETRY_LIMIT_MS (tests/helpers.ts).
 const gonePid = () =>
   new Promise<number>((resolve) => {
     const child = spawn(process.execPath, ["-e", ""]);
     child.on("close", () => resolve(child.pid!));
+  }).then(async (pid) => {
+    const limit = Date.now() + RETRY_LIMIT_MS;
+    while (alive(pid)) {
+      if (Date.now() > limit) throw new Error(`process ${pid} has closed but is still alive to alive() after ${RETRY_LIMIT_MS} ms`);
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+    }
+    return pid;
   });
 // This process space's label, as the sweep reads it (executor.ts).
 const HOST = [os.hostname(), process.platform, ...(process.platform === "linux" ? [readlinkSync("/proc/self/ns/pid")] : [])].join("/");
@@ -595,6 +613,148 @@ describe("a launch's recovery of the writer copies of sessions that have ended (
     expect(await recoverWriters({ data: w.data, run: async (args) => (calls.push(args), ok()) })).toEqual([]);
     expect(calls).toEqual([]);
   });
+
+  // Release 12d plan, step 10b (answers.md items 6-8; Q9, A12, A13): a copy whose newest merge log cannot be read is
+  // never removed: it is kept, listed for tachi review, whatever it holds, and its log is tried again at every launch.
+  describe("a merge log that cannot be read keeps its copy (release 12d plan, step 10b)", () => {
+    const AB = ["a.txt", "b.txt"];
+    const temp = (rel: string) => `${rel}.1.00000000.tmp`;
+    const made = (rel: string) => ({ row: "answer", path: rel, answer: "made", sha256: sha(`${rel}, changed\n`) });
+    // A streamed log in `folder` of a merge into the project's a.txt and b.txt, each staged, its temporary file put
+    // there, then `answers`. Gives the log's path.
+    const streamed = (w: WritersWorld, folder: string, answers: object[]) => {
+      const log = path.join(folder, "merge-1.jsonl");
+      const all = [
+        { row: "merge", target: w.project, backups: path.join(w.data, "backups") },
+        ...AB.map((rel) => ({ row: "file", path: rel, before: { kind: "file", sha256: sha(readFileSync(w.at(rel), "utf8")) } })),
+        { row: "stream" },
+        ...AB.map((rel) => ({ row: "staged", path: rel, staged: temp(rel) })),
+        ...answers,
+      ];
+      writeFileSync(log, all.map((r) => `${JSON.stringify(r)}\n`).join(""));
+      for (const rel of AB) writeFileSync(w.at(temp(rel)), `${rel}, changed\n`);
+      return log;
+    };
+    // The reader's own words for a log it refuses.
+    const refused = (log: string) => `${log} has a line that is not a merge log row`;
+    const ab = () => writersWorld({ "a.txt": "a\n", "b.txt": "b\n" });
+
+    it("a launch that refuses a streamed log whose answers do not add up keeps the copy though it holds no changes: the reader's words are said, " +
+      "the copy and its log are still there, the copy is among the kept copies tachi review lists, and every temporary file in the merge's folder is untouched", async () => {
+      const w = ab();
+      const t2 = await w.copyOf("t2", await gonePid());
+      const log = streamed(w, t2.folder, [made("b.txt")]); // a's answer skipped
+      const before = [state(w.project), readFileSync(log, "utf8")];
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([refused(log)]);
+      expect([state(w.project), readFileSync(log, "utf8")]).toEqual(before);
+      expect(stagedIn(w.project).length).toBe(2);
+      expect([await keptIds(w), await heldIds(w)]).toEqual([["t2"], []]);
+    });
+
+    it("the next launch says the same words again and still removes nothing", async () => {
+      const w = ab();
+      const t2 = await w.copyOf("t2", await gonePid());
+      const log = streamed(w, t2.folder, [made("b.txt")]);
+      const before = [state(w.project), readFileSync(log, "utf8")];
+      for (let i = 0; i < 2; i++) {
+        expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([refused(log)]);
+        expect([state(w.project), readFileSync(log, "utf8"), await keptIds(w), await heldIds(w)]).toEqual([...before, ["t2"], []]);
+      }
+    });
+
+    it("the same for a damaged older log with no marker", async () => {
+      const w = ab();
+      const t2 = await w.copyOf("t2", await gonePid());
+      const log = path.join(t2.folder, "merge-1.jsonl");
+      writeFileSync(log, `${JSON.stringify({ row: "merge", target: w.project, backups: path.join(w.data, "backups") })}\nnot a row\n{"row":"done"}\n`);
+      writeFileSync(w.at(temp("a.txt")), "a.txt, changed\n");
+      const before = [state(w.project), readFileSync(log, "utf8")];
+      for (let i = 0; i < 2; i++) {
+        expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([refused(log)]);
+        expect([state(w.project), readFileSync(log, "utf8"), await keptIds(w), await heldIds(w)]).toEqual([...before, ["t2"], []]);
+      }
+    });
+
+    it("the same for a copy with no changes and a child copy still waiting: the parent is kept, and the child is settled as before", async () => {
+      const w = ab();
+      const gone = await gonePid();
+      const t2 = await w.copyOf("t2", gone);
+      const t3 = await w.copyOf("t3", gone, { from: t2.work, parent: "t2" });
+      t3.change("new.txt", "new\n");
+      const log = streamed(w, t2.folder, [made("b.txt")]);
+      const child = `label=tachikoma.folder=${path.basename(mergeLockFile(t3.work, w.data), ".lock")}`;
+      const docker =
+        (listed: boolean): DockerRun =>
+        async (args) => {
+          if (args[0] === "version") return ok("linux\n");
+          return ok(listed && args.includes(child) ? "b0x\n" : "");
+        };
+      expect(await recoverWriters({ data: w.data, run: docker(true) })).toEqual([refused(log)]);
+      expect([await keptIds(w), await heldIds(w)]).toEqual([["t2"], ["t3"]]);
+      expect(await recoverWriters({ data: w.data, run: docker(false) })).toEqual([refused(log)]);
+      const kept = (await keptCopies("s1", w.data)).map((k) => [k.record.id, k.parent]).sort();
+      expect(kept).toEqual([["t2", undefined], ["t3", { copy: t2.folder, to: w.project }]]);
+      expect(await heldIds(w)).toEqual([]);
+    });
+
+    it("a copy whose manifest is not there and whose log cannot be read is left as it is, not removed", async () => {
+      const w = ab();
+      const t2 = await w.copyOf("t2", await gonePid());
+      const log = streamed(w, t2.folder, [made("b.txt")]);
+      unlinkSync(path.join(t2.folder, PENDING));
+      const before = [state(w.project), state(t2.folder)];
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([refused(log)]);
+      expect([state(w.project), state(t2.folder)]).toEqual(before);
+      expect([await keptIds(w), await heldIds(w)]).toEqual([[], ["t2"]]);
+    });
+
+    // Answers.md item 29: a nested copy's keep writes where it applies (parent.json) before its manifest's rename, so a
+    // nested copy with no manifest shows nothing at all is written, not only that nothing is removed.
+    it("a nested copy whose manifest is not there and whose log cannot be read is left exactly as it is: nothing written, nothing removed", async () => {
+      const w = ab();
+      const gone = await gonePid();
+      const t2 = await w.copyOf("t2", gone);
+      const t3 = await w.copyOf("t3", gone, { from: t2.work, parent: "t2" });
+      const log = streamed(w, t3.folder, [made("b.txt")]);
+      unlinkSync(path.join(t3.folder, PENDING));
+      const before = [state(w.project), state(t3.folder)];
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([refused(log)]);
+      expect([state(w.project), state(t3.folder)]).toEqual(before);
+      expect([await keptIds(w), (await heldIds(w)).sort()]).toEqual([[], ["t2", "t3"]]);
+    });
+
+    it("a copy holding no changes whose log reads is still removed, and one whose merge was done is still removed", async () => {
+      const w = ab();
+      const was = state(w.project);
+      const t2 = await w.copyOf("t2", await gonePid());
+      streamed(w, t2.folder, AB.map(made)); // answers that add up: both files removed by their hashes
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeUndone("t2", w.project)]);
+      expect([state(w.project), existsSync(t2.folder), await keptIds(w), await heldIds(w)]).toEqual([was, false, [], []]);
+      const v = ab();
+      const t3 = await v.copyOf("t3", await gonePid());
+      t3.change("a.txt", "a, changed\n");
+      await mergeInto(v, t3, "t3");
+      expect(await recoverWriters({ data: v.data, run: NO_DOCKER })).toEqual([]);
+      expect([existsSync(t3.folder), await keptIds(v), await heldIds(v)]).toEqual([false, [], []]);
+    });
+
+    it("while a box runs over the copy, a copy with an unreadable log is left under its holding name, as before", async () => {
+      const w = ab();
+      const t2 = await w.copyOf("t2", await gonePid());
+      const log = streamed(w, t2.folder, [made("b.txt")]);
+      const label = `label=tachikoma.folder=${path.basename(mergeLockFile(t2.work, w.data), ".lock")}`;
+      const docker =
+        (listed: boolean): DockerRun =>
+        async (args) => {
+          if (args[0] === "version") return ok("linux\n");
+          return ok(listed && args.includes(label) ? "b0x\n" : "");
+        };
+      expect(await recoverWriters({ data: w.data, run: docker(true) })).toEqual([refused(log)]);
+      expect([await keptIds(w), await heldIds(w)]).toEqual([[], ["t2"]]);
+      expect(await recoverWriters({ data: w.data, run: docker(false) })).toEqual([refused(log)]);
+      expect([await keptIds(w), await heldIds(w)]).toEqual([["t2"], []]);
+    });
+  });
 });
 
 // Release 12b plan, step 31 (answers 110 and 111): a merge's files are recorded for Restore code, each announced before
@@ -758,13 +918,16 @@ describe("a nested writer's copy held across launches (answer 112, finding 3)", 
 
 // The fast-merge plan, step 5: a merge through a box written batched and cut at the runner, as a crash cuts it: the
 // box stand-in (the host's Node in Docker's place) never answers the call it cuts, so the write never goes on, and
-// nothing of it undoes anything. `at` cuts a call by its job (a helper request's op, "raw" or "finish") and its count;
-// `go` cuts the finish when its "go" for that position arrives, never handing it on; `answer` keeps back the finish's
-// answer for that position, its rename made; `hold` holds that job's program before its `nth` such file call, the call
+// nothing of it undoes anything. `at` cuts a call by its job (a helper request's op, "raw", a framed call's job by its
+// header, "finish" for the finish's) and its count; `record` cuts the bytes call (putMany) when the record for that
+// position arrives, never handing it on; `go` cuts the finish when its "go" for that position arrives, never handing it
+// on; `answer` keeps back the finish's answer for that position, its rename made; `hold` holds that job's program
+// before its `nth` such file call, the call
 // then cut, or, with `killFails`, ended as a client gone with its program still alive, whose kill cannot reach the box.
 // `then` runs at the cut. `reached` settles once the call is cut; `stop` ends every program the stand-in started.
 function cutBox(o: {
   at?: (job: string, n: number) => boolean;
+  record?: number;
   go?: number;
   answer?: number;
   hold?: { job: string; call: "rename" | "mkdir"; nth: number };
@@ -787,7 +950,16 @@ function cutBox(o: {
     if (args[0] !== "exec") return ok();
     if (args[1] !== "-i") return o.killFails ? { code: 1, out: "", err: "Error response from daemon: container box1 is not running\n" } : ok();
     const rest = args.slice(args.indexOf("_") + 1);
-    const job = rest[0] === RAW ? "raw" : rest[0] === TALK ? "finish" : rest[0] === LOADER ? String((JSON.parse(opts.input!.toString("utf8")) as { request: { op: string } }).request.op) : "other";
+    const talk = rest[0] === TALK && opts.feed ? await framed(opts.feed) : undefined;
+    const job = rest[0] === RAW
+      ? "raw"
+      : talk
+        ? talk.op === "finishMany"
+          ? "finish"
+          : talk.op
+        : rest[0] === LOADER
+          ? String((JSON.parse(opts.input!.toString("utf8")) as { request: { op: string } }).request.op)
+          : "other";
     const n = (counts.get(job) ?? 0) + 1;
     counts.set(job, n);
     let cut = false;
@@ -804,9 +976,9 @@ function cutBox(o: {
     const own = new AbortController();
     children.push(own);
     const signal = own.signal;
-    const feed =
+    const goes =
       job === "finish" &&
-      opts.feed &&
+      talk &&
       (async function* (pieces: AsyncIterable<Buffer>) {
         for await (const piece of pieces) {
           if (piece[0] === 0x7b && (JSON.parse(piece.toString("utf8")) as { go: number }).go === o.go) {
@@ -815,7 +987,23 @@ function cutBox(o: {
           }
           yield piece;
         }
-      })(opts.feed);
+      })(talk.feed);
+    // The bytes call's input, cut at the record for position `record`.
+    const records =
+      job === "putMany" &&
+      talk &&
+      (async function* (pieces: AsyncIterable<Buffer>) {
+        let header = true;
+        for await (const piece of pieces) {
+          if (!header && piece.length === 5 && piece[0] === 0x52 && piece.readUInt32BE(1) === o.record) {
+            cutHere();
+            await never();
+          }
+          header = false;
+          yield piece;
+        }
+      })(talk.feed);
+    const feed = goes || records || talk?.feed;
     let lines = "";
     const read =
       job === "finish" &&
@@ -850,6 +1038,29 @@ function cutBox(o: {
     return cut ? never() : got;
   };
   return { run, reached, stop: () => children.forEach((c) => c.abort()), letGo: () => writeFileSync(go, "") };
+}
+
+// A framed call's job (TALK), the request's op in its header, which is its first piece, read before the call runs; its
+// pieces then given on as they come, the header first (release 12d plan, step 7: the finish and the bytes call are both
+// framed calls).
+async function framed(feed: AsyncIterable<Buffer>): Promise<{ op: string; feed: AsyncIterable<Buffer> }> {
+  const pieces = feed[Symbol.asyncIterator]();
+  const first = await pieces.next();
+  const header = first.done ? undefined : first.value;
+  const op = header ? String((JSON.parse(header.subarray(4).toString("utf8")) as { request: { op: string } }).request.op) : "";
+  let given = !header;
+  const rest: AsyncIterator<Buffer, undefined> = {
+    next: async () => {
+      if (given) return pieces.next();
+      given = true;
+      return { value: header!, done: false };
+    },
+    return: async () => {
+      await pieces.return?.();
+      return { value: undefined, done: true };
+    },
+  };
+  return { op, feed: { [Symbol.asyncIterator]: () => rest } };
 }
 
 // The check through the plain stand-in, then the write through `box`'s run, cut for good where the stand-in cuts it.
@@ -892,7 +1103,7 @@ describe("recovering a merge through a box written batched and cut at the runner
     w.writer("a.txt", "a, changed\n");
     w.writer("z.txt", "z, changed\n");
     const was = state(w.target);
-    await boxCrash(w, cutBox({ at: (job, n) => job === "raw" && n === 2 }));
+    await boxCrash(w, cutBox({ record: 1 }));
     expect([read(w, "a.txt"), read(w, "z.txt"), stagedIn(w.target).length]).toEqual(["a\n", "z\n", 1]);
     expect(await recover(w)).toEqual({ kind: "undone", target: w.target, changed: [] });
     expect([state(w.target), rows(w.log).at(-1)]).toEqual([was, "undone"]);
@@ -1049,8 +1260,9 @@ describe("a writer killed while its batched write holds the merge log open (the 
     expect(entered).toBe(true);
     // On disk: every row up to b.txt's after row, each whole; a.txt moved, b.txt not.
     expect(readFileSync(log, "utf8").endsWith("\n")).toBe(true);
-    const named = ["file", "staged"].flatMap((r) => ["a.txt", "b.txt", "c.txt", "new/d.txt"].map((rel) => `${r} ${rel}`));
-    expect(rows(log)).toEqual(["merge", ...named, "after a.txt", "after b.txt"]);
+    // The stream's marker before the names and each file's answer after them (release 12d plan, step 9).
+    const each = (r: string) => ["a.txt", "b.txt", "c.txt", "new/d.txt"].map((rel) => `${r} ${rel}`);
+    expect(rows(log)).toEqual(["merge", ...each("file"), "stream", ...each("staged"), ...each("answer"), "after a.txt", "after b.txt"]);
     expect([readFileSync(path.join(project, "a.txt"), "utf8"), readFileSync(path.join(project, "b.txt"), "utf8")]).toEqual(["a.txt, changed\n", "b\n"]);
     // A launch's recovery, Docker listing no box: the base tree, file by file, no temporary file and no folder made.
     const none: DockerRun = async (args) => ok(args[0] === "version" ? "linux\n" : "");
@@ -1065,5 +1277,430 @@ describe("a writer killed while its batched write holds the merge log open (the 
     const abouts = list.filter((r) => r.t === "about").map((r) => r.id);
     expect(abouts.length).toBe(4);
     expect(abouts.map((id) => list.filter((r) => r.t !== "about" && r.id === id).map((r) => r.t))).toEqual(abouts.map(() => ["never"]));
+  });
+});
+
+// Release 12d plan, step 10: recovery of a merge whose bytes went in one stream, deciding each logged temporary name by
+// its file's logged answer, in the order the names were staged. Most logs here are written by hand as such a write
+// leaves them when cut (the rows step 9's reader takes; each temporary file put there by the test, or not), so each
+// answer can be chosen; the rest are left by a write through the box stand-in, cut.
+describe("recovering a streamed merge from its logged answers (release 12d plan, step 10)", () => {
+  const temp = (rel: string) => `${rel}.1.00000000.tmp`;
+  const MARK = { row: "stream" };
+  const named = (rel: string) => ({ row: "staged", path: rel, staged: temp(rel) });
+  const answered = (rel: string, answer: "made" | "taken" | "failed", text?: string) => ({ row: "answer", path: rel, answer, ...(text !== undefined && { sha256: sha(text) }) });
+  // The log: its first row, a row for each of `files` as the target holds it, then `after`; `torn`, a last row cut
+  // before its line break, as a crash leaves it.
+  const logged = (w: CopyWorld, files: string[], after: object[], torn?: object) => {
+    const head = [
+      { row: "merge", target: w.target, backups: path.join(w.data, "backups") },
+      ...files.map((rel) => ({ row: "file", path: rel, before: { kind: "file", sha256: sha(readFileSync(w.at(rel), "utf8")) } })),
+    ];
+    writeFileSync(w.log, [...head, ...after].map((r) => `${JSON.stringify(r)}\n`).join("") + (torn ? JSON.stringify(torn).slice(0, -2) : ""));
+  };
+  // A file put at `rel`'s temporary name.
+  const put = (w: CopyWorld, rel: string, text: string) => writeFileSync(w.at(temp(rel)), text);
+  // Every temporary file left in the target, with its text.
+  const temps = (w: CopyWorld) => Object.fromEntries(stagedIn(w.target).sort().map((name) => [name, readFileSync(path.join(w.target, name), "utf8")]));
+  const undone = (w: CopyWorld) => ({ kind: "undone", target: w.target, changed: [] });
+  const ABC = ["a.txt", "b.txt", "c.txt"];
+  // A world whose target holds a.txt, b.txt and c.txt, unchanged so far, as a streamed write leaves them before any move.
+  const abc = () => copyWorld({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" });
+  const hooked = () => onTestFinished(() => void (spy.state.hook = undefined));
+
+  it("leaves a file at a name logged taken, and every name after it", async () => {
+    const w = abc();
+    logged(w, ABC, [MARK, ...ABC.map(named), answered("a.txt", "made", "a, changed\n"), answered("b.txt", "taken")]);
+    put(w, "a.txt", "a, changed\n");
+    put(w, "b.txt", "someone's b\n");
+    put(w, "c.txt", "someone's c\n");
+    expect(await recover(w)).toEqual(undone(w));
+    expect(temps(w)).toEqual({ [temp("b.txt")]: "someone's b\n", [temp("c.txt")]: "someone's c\n" });
+    expect(rows(w.log).at(-1)).toBe("undone");
+  });
+
+  it("removes a file logged made while it still has that hash, and leaves one changed since", async () => {
+    const w = abc();
+    logged(w, ["a.txt", "b.txt"], [MARK, named("a.txt"), named("b.txt"), answered("a.txt", "made", "a, changed\n"), answered("b.txt", "made", "b, changed\n")]);
+    put(w, "a.txt", "a, changed\n");
+    put(w, "b.txt", "someone's b\n");
+    expect(await recover(w)).toEqual(undone(w));
+    expect(temps(w)).toEqual({ [temp("b.txt")]: "someone's b\n" });
+  });
+
+  // The undo walks the files back, b.txt's turn before a.txt's: a.txt's file is changed as b.txt's turn begins.
+  it("reads the hash at the removal, not ahead: a file changed after recovery began and before its turn is left", async () => {
+    const w = abc();
+    logged(w, ["a.txt", "b.txt"], [MARK, named("a.txt"), named("b.txt"), answered("a.txt", "made", "a, changed\n"), answered("b.txt", "made", "b, changed\n")]);
+    put(w, "a.txt", "a, changed\n");
+    put(w, "b.txt", "b, changed\n");
+    let changed = false;
+    hooked();
+    spy.state.hook = (_call, file) => {
+      if (path.resolve(file) !== w.at("b.txt")) return;
+      spy.state.hook = undefined;
+      put(w, "a.txt", "someone's a\n");
+      changed = true;
+    };
+    expect(await recover(w)).toEqual(undone(w));
+    expect(changed).toBe(true);
+    expect(temps(w)).toEqual({ [temp("a.txt")]: "someone's a\n" });
+  });
+
+  // Answers.md item 27: the undo stops there, not undone, its log kept for the next launch, which tries the file again.
+  it("leaves a file logged made that cannot be read, ending not undone with the log kept and the file named; the next launch, the file readable, removes it", async () => {
+    const w = abc();
+    logged(w, ["a.txt", "b.txt"], [MARK, named("a.txt"), named("b.txt"), answered("a.txt", "made", "a, changed\n"), answered("b.txt", "made", "b, changed\n")]);
+    put(w, "a.txt", "a, changed\n");
+    put(w, "b.txt", "b, changed\n");
+    let refused = 0;
+    hooked();
+    spy.state.hook = (call, file) => {
+      if (call !== "createReadStream" || path.resolve(file) !== w.at(temp("a.txt"))) return;
+      refused++;
+      throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES" });
+    };
+    // b.txt's turn comes first in the walk back: its file removed by its hash; a.txt's never written, so not named.
+    expect(await recover(w)).toEqual({ kind: "notUndone", target: w.target, error: expect.stringContaining("EACCES"), changed: [], notPut: [{ path: temp("a.txt"), unread: true }] });
+    expect(refused).toBeGreaterThan(0);
+    expect(temps(w)).toEqual({ [temp("a.txt")]: "a, changed\n" });
+    expect([(await readLog(w.log)).ended, rows(w.log).at(-1)]).toEqual([undefined, "undo a.txt"]);
+    spy.state.hook = undefined;
+    expect(await recover(w)).toEqual(undone(w));
+    expect([temps(w), rows(w.log).at(-1)]).toEqual([{}, "undone"]);
+  });
+
+  // Answers.md item 28: a file gone between its look and its hash read is as a name already gone: nothing to remove.
+  it("goes on past a file logged made that is gone just before its hash is read, and ends undone", async () => {
+    const w = abc();
+    logged(w, ["a.txt", "b.txt"], [MARK, named("a.txt"), named("b.txt"), answered("a.txt", "made", "a, changed\n"), answered("b.txt", "made", "b, changed\n")]);
+    put(w, "a.txt", "a, changed\n");
+    put(w, "b.txt", "b, changed\n");
+    let gone = false;
+    hooked();
+    spy.state.hook = (call, file) => {
+      if (call !== "createReadStream" || path.resolve(file) !== w.at(temp("a.txt"))) return;
+      spy.state.hook = undefined;
+      unlinkSync(file);
+      gone = true;
+    };
+    expect(await recover(w)).toEqual(undone(w));
+    expect([gone, temps(w), rows(w.log).at(-1)]).toEqual([true, {}, "undone"]);
+  });
+
+  it("pins a known limit: a file with the same bytes put there by someone else is removed", async () => {
+    const w = abc();
+    logged(w, ["a.txt"], [MARK, named("a.txt"), answered("a.txt", "made", "a, changed\n")]);
+    put(w, "a.txt", "a, changed\n");
+    expect(await recover(w)).toEqual(undone(w));
+    expect(temps(w)).toEqual({});
+  });
+
+  it("pins known limit L2: the name after the last made is removed by name, sent or not, and every name after it is left", async () => {
+    const w = abc();
+    logged(w, ABC, [MARK, ...ABC.map(named), answered("a.txt", "made", "a, changed\n")]);
+    put(w, "a.txt", "a, changed\n");
+    put(w, "b.txt", "someone's b\n");
+    put(w, "c.txt", "someone's c\n");
+    expect(await recover(w)).toEqual(undone(w));
+    expect(temps(w)).toEqual({ [temp("c.txt")]: "someone's c\n" });
+  });
+
+  it("with no answer at all, removes the first name by name and leaves the rest", async () => {
+    const w = abc();
+    logged(w, ABC, [MARK, ...ABC.map(named)]);
+    for (const rel of ABC) put(w, rel, `someone's ${rel}\n`);
+    expect(await recover(w)).toEqual(undone(w));
+    expect(temps(w)).toEqual({ [temp("b.txt")]: "someone's b.txt\n", [temp("c.txt")]: "someone's c.txt\n" });
+  });
+
+  it("after a failed answer with a hash, checks that hash and leaves every later name", async () => {
+    for (const [there, gone] of [
+      ["b, wrong\n", true],
+      ["someone's b\n", false],
+    ] as const) {
+      const w = abc();
+      logged(w, ABC, [MARK, ...ABC.map(named), answered("a.txt", "made", "a, changed\n"), answered("b.txt", "failed", "b, wrong\n")]);
+      put(w, "a.txt", "a, changed\n");
+      put(w, "b.txt", there);
+      put(w, "c.txt", "someone's c\n");
+      expect(await recover(w)).toEqual(undone(w));
+      expect(temps(w)).toEqual({ ...(!gone && { [temp("b.txt")]: there }), [temp("c.txt")]: "someone's c\n" });
+    }
+  });
+
+  it("after a failed answer with no hash, removes it by name (L2) and leaves every later name, files someone put there included", async () => {
+    const w = abc();
+    logged(w, ABC, [MARK, ...ABC.map(named), answered("a.txt", "made", "a, changed\n"), answered("b.txt", "failed")]);
+    put(w, "a.txt", "a, changed\n");
+    put(w, "b.txt", "someone's b\n");
+    put(w, "c.txt", "someone's c\n");
+    expect(await recover(w)).toEqual(undone(w));
+    expect(temps(w)).toEqual({ [temp("c.txt")]: "someone's c\n" });
+  });
+
+  it("decides by the order of the staged rows though the undo walks back, in a log whose file rows are in another order", async () => {
+    const w = abc();
+    logged(w, ABC, [MARK, named("c.txt"), named("a.txt"), named("b.txt"), answered("c.txt", "made", "c, changed\n"), answered("a.txt", "taken")]);
+    put(w, "c.txt", "c, changed\n");
+    put(w, "a.txt", "someone's a\n");
+    put(w, "b.txt", "someone's b\n");
+    expect(await recover(w)).toEqual(undone(w));
+    expect(temps(w)).toEqual({ [temp("a.txt")]: "someone's a\n", [temp("b.txt")]: "someone's b\n" });
+  });
+
+  it("a name from an interrupted undo's own row is still removed by name", async () => {
+    const w = abc();
+    const undoing = "a.txt.1.11111111.tmp";
+    logged(w, ["a.txt", "b.txt"], [
+      MARK,
+      named("a.txt"),
+      named("b.txt"),
+      answered("a.txt", "made", "a, changed\n"),
+      answered("b.txt", "taken"),
+      { row: "undo", path: "a.txt" },
+      { row: "undo", path: "a.txt", staged: undoing },
+    ]);
+    put(w, "a.txt", "a, changed\n");
+    put(w, "b.txt", "someone's b\n");
+    writeFileSync(w.at(undoing), "a\n");
+    expect(await recover(w)).toEqual(undone(w));
+    expect(temps(w)).toEqual({ [temp("b.txt")]: "someone's b\n" });
+  });
+
+  // Logs with no marker: every logged name removed by name, as before release 12d.
+  it("a log with no marker, an older batched one with many names, is cleared by name as before and ends undone", async () => {
+    const w = abc();
+    for (const n of ["a", "b", "c"]) w.writer(`${n}.txt`, `${n}, changed\n`);
+    const was = state(w.target);
+    await boxCrash(w, cutBox({ record: 1 }));
+    // As a batched write logged it before release 12d: no marker and no answer.
+    const older = readFileSync(w.log, "utf8").split("\n").filter((line) => !/^\{"row":"(stream|answer)"/.test(line));
+    writeFileSync(w.log, older.join("\n"));
+    expect(rows(w.log)).toEqual(["merge", ...ABC.map((rel) => `file ${rel}`), ...ABC.map((rel) => `staged ${rel}`)]);
+    const names = (await readLog(w.log)).files.map((f) => f.staged!);
+    expect(stagedIn(w.target)).toEqual([names[0]]);
+    for (const name of names.slice(1)) writeFileSync(path.join(w.target, name), "someone's\n");
+    expect(await recover(w)).toEqual(undone(w));
+    expect([state(w.target), rows(w.log).at(-1)]).toEqual([was, "undone"]);
+  });
+
+  // The check through the plain stand-in, then the write through the box stand-in, cut for good at `rel`'s `at` as crash
+  // cuts a write on the host (the step hook holds it), the box then gone; `one`: its batched jobs hidden, as a box with
+  // none has them.
+  async function boxCut(w: CopyWorld, rel: string, at: StagedStep, one = false): Promise<void> {
+    const plan = await checkMerge(w.copy, { box: new BoxWorkspace("box1", cutBox({}).run, w.target) }, { protectedOf: () => undefined });
+    const box = cutBox({});
+    const ws = new BoxWorkspace("box1", box.run, w.target);
+    if (one) Object.assign(ws, { swapMany: undefined, unmakeMany: undefined });
+    let reach!: () => void;
+    const reached = new Promise<void>((resolve) => (reach = resolve));
+    const step = (s: StagedStep, p: string) => {
+      if (s !== at || p !== rel) return;
+      reach();
+      return new Promise<void>(() => {});
+    };
+    const backups = backupsPlace({ kind: "session", data: w.data }, "s1", "t2");
+    const ended = writeMerge(w.copy, { box: ws }, w.target, plan, { backups, step }).then((got) => {
+      throw new Error(`the merge ended before ${rel}'s ${at}: ${JSON.stringify(got)}`);
+    });
+    await Promise.race([reached, ended]);
+    box.stop();
+  }
+
+  for (const [what, cut] of [
+    ["a host merge's log", (w: CopyWorld) => crash(w, "z.txt", "read")],
+    ["a case-only rename's log through a box", (w: CopyWorld) => boxCut(w, "z.txt", "read")],
+    ["the log of a box without the batched jobs", (w: CopyWorld) => boxCut(w, "z.txt", "read", true)],
+  ] as const) {
+    it(`${what}, with no marker, is cleared by name as before and ends undone`, async (t) => {
+      const w = copyWorld({ "Readme.md": "hello\n", "a.txt": "a\n", "z.txt": "z\n" });
+      if (what.includes("case-only")) {
+        if (!w.copy.manifest.ignoresCase) t.skip("this test's folder does not ignore letter case");
+        renameSync(path.join(w.work, "Readme.md"), path.join(w.work, "README.md"));
+      }
+      w.writer("a.txt", "a, changed\n");
+      w.writer("z.txt", "z, changed\n");
+      const was = state(w.target);
+      await cut(w);
+      const log = await readLog(w.log);
+      expect([log.streamed, rows(w.log).filter((r) => r === "stream" || r.startsWith("answer"))]).toEqual([undefined, []]);
+      // Two names or more, the last one's file there, not yet moved.
+      const names = log.files.flatMap((f) => (f.staged === undefined ? [] : [f.staged]));
+      expect(names.length).toBeGreaterThan(1);
+      expect(stagedIn(w.target)).toEqual([names.at(-1)]);
+      expect(await recover(w)).toEqual(undone(w));
+      expect([state(w.target), rows(w.log).at(-1)]).toEqual([was, "undone"]);
+    });
+  }
+
+  it("the log of a batched merge of one changed file is recovered by its answer", async () => {
+    const w = copyWorld({ "a.txt": "a\n" });
+    w.writer("a.txt", "a, changed\n");
+    await boxCrash(w, cutBox({ go: 0 }));
+    expect(rows(w.log)).toEqual(["merge", "file a.txt", "stream", "staged a.txt", "answer a.txt", "after a.txt"]);
+    // Its file, made, then replaced by someone's before the launch: not the bytes its answer names.
+    const name = (await readLog(w.log)).files[0]!.staged!;
+    writeFileSync(path.join(w.target, name), "someone's\n");
+    expect(await recover(w)).toEqual(undone(w));
+    expect(temps(w)).toEqual({ [name]: "someone's\n" });
+    expect(readFileSync(w.at("a.txt"), "utf8")).toBe("a\n");
+    expect(rows(w.log).at(-1)).toBe("undone");
+  });
+
+  it("a torn last answer row is read as no answer for that file", async () => {
+    const w = abc();
+    logged(w, ABC, [MARK, ...ABC.map(named), answered("a.txt", "made", "a, changed\n")], answered("b.txt", "made", "b, changed\n"));
+    expect((await readLog(w.log)).files.map((f) => f.answer)).toEqual(["made", undefined, undefined]);
+    put(w, "a.txt", "a, changed\n");
+    put(w, "b.txt", "b, part\n");
+    put(w, "c.txt", "someone's c\n");
+    expect(await recover(w)).toEqual(undone(w));
+    expect(temps(w)).toEqual({ [temp("c.txt")]: "someone's c\n" });
+  });
+
+  // Q7: refused whole by the reader (step 9), with its own words, wherever the bad row is.
+  for (const [what, after] of [
+    ["a skipped answer", [MARK, ...ABC.map(named), answered("b.txt", "made", "b, changed\n")]],
+    ["reversed answers", [MARK, ...ABC.map(named), answered("b.txt", "made", "b, changed\n"), answered("a.txt", "made", "a, changed\n")]],
+    ["a name staged twice", [MARK, named("a.txt"), named("a.txt"), named("b.txt"), named("c.txt")]],
+    ["a marker after a staged row", [named("a.txt"), MARK, named("b.txt"), named("c.txt")]],
+    ["a staged row after an answer row", [MARK, named("a.txt"), named("b.txt"), answered("a.txt", "made", "a, changed\n"), named("c.txt")]],
+    ["a last answer that is whole and well-formed but for the wrong name", [MARK, ...ABC.map(named), answered("a.txt", "made", "a, changed\n"), answered("c.txt", "made", "c, changed\n")]],
+  ] as const) {
+    it(`a log whose answers do not add up is not acted on: recovery says the reader's words and removes nothing in the folder, and the log is left as it was (${what})`, async () => {
+      const w = abc();
+      logged(w, ABC, [...after]);
+      for (const rel of ABC) put(w, rel, `${rel.slice(0, 1)}, changed\n`);
+      const before = [state(w.target), readFileSync(w.log, "utf8")];
+      expect(await recover(w)).toEqual({ kind: "unread", error: `${w.log} has a line that is not a merge log row` });
+      expect([state(w.target), readFileSync(w.log, "utf8")]).toEqual(before);
+      expect(stagedIn(w.target).length).toBe(3);
+    });
+  }
+
+  // A launch's recovery of a streamed log left by an unconfirmed stop: the finish held before b.txt's rename, its client
+  // gone and its kill unable to reach the box, so the sandbox is off and the merge ends not undone; then the box gone.
+  // a.txt moved, b.txt's and c.txt's files made and at their names; c.txt's then replaced by someone's.
+  async function unconfirmed(pid: number) {
+    const w = writersWorld({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" });
+    const was = state(w.project);
+    const t2 = await w.copyOf("t2", pid);
+    for (const n of ["a", "b", "c"]) t2.change(`${n}.txt`, `${n}, changed\n`);
+    const plan = await checkMerge(t2, { box: new BoxWorkspace("box1", cutBox({}).run, w.project) }, { protectedOf: () => undefined });
+    const box = cutBox({ hold: { job: "finish", call: "rename", nth: 2 }, killFails: true });
+    const backups = backupsPlace({ kind: "session", data: w.data }, "s1", "t2");
+    const got = await writeMerge(t2, { box: new BoxWorkspace("box1", box.run, w.project) }, w.project, plan, { backups });
+    expect(got).toMatchObject({ kind: "notUndone", undoError: expect.stringContaining("The stop could not reach the box") });
+    box.stop();
+    const log = path.join(t2.folder, "merge-1.jsonl");
+    const each = (r: string) => ["a.txt", "b.txt", "c.txt"].map((rel) => `${r} ${rel}`);
+    expect(rows(log)).toEqual(["merge", ...each("file"), "stream", ...each("staged"), ...each("answer"), "after a.txt", "after b.txt"]);
+    const [, b, c] = (await readLog(log)).files.map((f) => f.staged!);
+    writeFileSync(path.join(w.project, c!), "someone's\n");
+    expect(readFileSync(w.at("a.txt"), "utf8")).toBe("a, changed\n");
+    expect(stagedIn(w.project).sort()).toEqual([b, c].sort());
+    // Once acted on: a.txt put back, b.txt's file removed by its hash, someone's file at c.txt's name left.
+    const acted = { ...was, [c!]: sha("someone's\n") };
+    return { w, log, acted };
+  }
+
+  it("a launch leaves a streamed log untouched, saying nothing, while Docker's state is unknown and while a labelled box runs over the folder; once no box is listed, the answers are acted on and the log ends undone", async () => {
+    const { w, log, acted } = await unconfirmed(await gonePid());
+    const cut = state(w.project);
+    const logged = readFileSync(log, "utf8");
+    const label = `label=tachikoma.folder=${path.basename(mergeLockFile(w.project, w.data), ".lock")}`;
+    const docker =
+      (over: "running" | "fails" | "gone"): DockerRun =>
+      async (args) => {
+        if (args[0] === "version") return ok("linux\n");
+        if (args.includes(label)) return over === "fails" ? { code: 1, out: "", err: "Error response from daemon: boom\n" } : ok(over === "running" ? "b0x\n" : "");
+        return ok();
+      };
+    for (const over of ["fails", "running"] as const) {
+      expect(await recoverWriters({ data: w.data, run: docker(over) })).toEqual([]);
+      expect([state(w.project), readFileSync(log, "utf8")]).toEqual([cut, logged]);
+    }
+    expect(await recoverWriters({ data: w.data, run: docker("gone") })).toEqual([mergeUndone("t2", w.project)]);
+    expect([state(w.project), rows(log).at(-1)]).toEqual([acted, "undone"]);
+  });
+
+  it("pins known limit L4: with Docker missing, and with Docker stopped, a launch's recovery goes ahead on the answers", async () => {
+    const stopped: DockerRun = async () => ({ code: 1, out: "", err: "Cannot connect to the Docker daemon. Is the docker daemon running?\n" });
+    for (const run of [NO_DOCKER, stopped]) {
+      const { w, log, acted } = await unconfirmed(await gonePid());
+      expect(await recoverWriters({ data: w.data, run })).toEqual([mergeUndone("t2", w.project)]);
+      expect([state(w.project), rows(log).at(-1)]).toEqual([acted, "undone"]);
+    }
+  });
+
+  // Answers.md item 27: c.txt's turn comes first in the walk back (someone's file, left), then b.txt's, whose file cannot
+  // be read: the walk stops there, a.txt still moved; W80 names b.txt's temporary file and a.txt with its backup.
+  it("a launch says W80, naming a made file it cannot read, keeps the log, and the next launch, the file readable, acts on the answers and ends undone", async () => {
+    const { w, log, acted } = await unconfirmed(await gonePid());
+    const { files, backups } = await readLog(log);
+    const b = files[1]!.staged!;
+    hooked();
+    spy.state.hook = (call, file) => {
+      if (call === "createReadStream" && path.resolve(file) === path.join(w.project, b)) throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES" });
+    };
+    const W80 = mergeNotUndone("t2", w.project, [{ path: b, unread: true }, { path: "a.txt", backup: path.join(backups, "a.txt") }]);
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([W80]);
+    expect([readFileSync(w.at("a.txt"), "utf8"), existsSync(path.join(w.project, b)), (await readLog(log)).ended]).toEqual(["a, changed\n", true, undefined]);
+    spy.state.hook = undefined;
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeUndone("t2", w.project)]);
+    expect([state(w.project), rows(log).at(-1)]).toEqual([acted, "undone"]);
+  });
+
+  // Codex review P1 (answers.md item 50): the copy is kept as one whose log cannot be read is (release 12d plan, step
+  // 10b), never removed with its log and backups, even when its work/ holds no changes or its manifest is not there.
+  for (const how of ["no changes", "no manifest"] as const) {
+    it(`a launch that says W80 for a made file it cannot read keeps the copy, its log and backups, for the next launch (${how})`, async () => {
+      const { w, log, acted } = await unconfirmed(await gonePid());
+      const folder = path.dirname(log);
+      if (how === "no changes") for (const n of ["a", "b", "c"]) writeFileSync(path.join(folder, "work", `${n}.txt`), `${n}\n`);
+      else unlinkSync(path.join(folder, PENDING));
+      const { files, backups } = await readLog(log);
+      const b = files[1]!.staged!;
+      hooked();
+      spy.state.hook = (call, file) => {
+        if (call === "createReadStream" && path.resolve(file) === path.join(w.project, b)) throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES" });
+      };
+      const W80 = mergeNotUndone("t2", w.project, [{ path: b, unread: true }, { path: "a.txt", backup: path.join(backups, "a.txt") }]);
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([W80]);
+      expect([existsSync(folder), existsSync(log), existsSync(path.join(backups, "a.txt"))]).toEqual([true, true, true]);
+      expect((await readLog(log)).ended).toBe(undefined);
+      expect(await keptIds(w)).toEqual(how === "no changes" ? ["t2"] : []);
+      spy.state.hook = undefined;
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeUndone("t2", w.project)]);
+      expect(state(w.project)).toEqual(acted);
+    });
+  }
+
+  // Answers.md item 51: so does any undo that fails, here on a missing backup, its log left for the next launch.
+  for (const how of ["no changes", "no manifest"] as const) {
+    it(`a launch that says W80 for a backup it cannot find keeps the copy and its log for the next launch (${how})`, async () => {
+      const w = writersWorld({ "a.txt": "a\n", "z.txt": "z\n" });
+      const t2 = await w.copyOf("t2", await gonePid());
+      t2.change("a.txt", "a, changed\n");
+      t2.change("z.txt", "z, changed\n");
+      await mergeInto(w, t2, "t2", { rel: "z.txt", at: "moved" });
+      if (how === "no changes") for (const n of ["a", "z"]) t2.change(`${n}.txt`, `${n}\n`);
+      else unlinkSync(path.join(t2.folder, PENDING));
+      const backup = path.join(w.data, "copies", "s1", "backups", "t2", "1", "a.txt");
+      unlinkSync(backup);
+      const log = path.join(t2.folder, "merge-1.jsonl");
+      expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([mergeNotUndone("t2", w.project, [{ path: "a.txt", backup }])]);
+      expect([existsSync(t2.folder), existsSync(log)]).toEqual([true, true]);
+      expect((await readLog(log)).ended).toBe(undefined);
+      expect(await keptIds(w)).toEqual(how === "no changes" ? ["t2"] : []);
+    });
+  }
+
+  it("a launch does not recover a streamed log whose writer's process is still alive", async () => {
+    const { w, log } = await unconfirmed(process.ppid); // a process that is running, not this one
+    const before = [state(w.project), readFileSync(log, "utf8")];
+    expect(await recoverWriters({ data: w.data, run: NO_DOCKER })).toEqual([]);
+    expect([state(w.project), readFileSync(log, "utf8")]).toEqual(before);
   });
 });

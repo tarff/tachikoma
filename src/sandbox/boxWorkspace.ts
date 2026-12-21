@@ -9,9 +9,9 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { MAX_TOOL_OUTPUT } from "../exec/executor.js";
 import type { Looked, Seen, Skipped } from "../exec/local.js";
-import type { Flight, Known, Left, LookFailed, Made, ManyFile, ManyOutcome, ManyPoints, Match, Staged, Taken, TreeEntry, Unknown, Workspace } from "../exec/workspace.js";
+import type { Flight, Known, Left, LookFailed, Made, ManyFile, ManyKnown, ManyOutcome, ManyPoints, Match, Staged, Taken, TreeEntry, Unknown, Workspace } from "../exec/workspace.js";
 import { BINARY_TEST_BYTES, LINE_CUT } from "../tools/search.js";
-import { docker, type DockerRun } from "./docker.js";
+import { docker, type DockerRun, HostFileError } from "./docker.js";
 import { BoxState, inGroup, NO_DOCKER, rawInGroup, talkInGroup } from "./executor.js";
 import { helper, type Opened, type Read, type Request, type Started } from "./helper.js";
 
@@ -318,20 +318,22 @@ export class BoxWorkspace implements Workspace {
   }
 
   // The fast-merge plan, step 4: a list through the swap, swapIn's steps for every file at once. One call starts every
-  // file (helper.ts, startMany), the caller then given every new file's name and the folders made (`named`); each new
-  // file's bytes go in by its own raw run, the caller told what is known of it as that changes (`known`); one call
-  // checks every new file, each against the hash the caller planned for it, never the hash of what arrived; then the
-  // finish, one call held open (TALK): per file, the caller is given its fingerprint (`read`), then that file's "go" is
-  // sent and its answer waited for, then the caller is told it moved (`moved`). A batch with no bytes sends no raw run
-  // and no check. Every reply is checked whole before any of it is used; one that is not is no answer at all. Each of
-  // these calls ends with its program's own exit after its whole answer, or has its kill sent and waited for
+  // file (helper.ts, startMany), the caller then given every new file's name and the folders made (`named`); every new
+  // file's bytes go in by one call held open (TALK; release 12d plan, step 7: helper.ts, putMany, PutSender and
+  // PutReader), the caller told what is known of each as that changes (`known`): sent, as its record starts, then the
+  // box's answer, each awaited before the next file's record is sent; one call checks every new file, each against the
+  // hash the caller planned for it, never the hash of what arrived; then the finish, one call held open (TALK): per
+  // file, the caller is given its fingerprint (`read`), then that file's "go" is sent and its answer waited for, then
+  // the caller is told it moved (`moved`). A batch with no bytes sends no bytes call and no check. Every reply is
+  // checked whole before any of it is used; one that is not is no answer at all. Each of these calls ends with its
+  // program's own exit after its whole answer, or has its kill sent and waited for
   // (talkInGroup): a kill that could not reach the box turns the sandbox off, and that is thrown; "start lost" and "not
   // known" are given only once the kill ran, "not known" only when the caller's `unknown` does not say that file moved
   // (if it does, one more finish call writes the files after it; the fast-merge plan, answer 18). A point that fails
   // ends the open call so, then its failure is thrown. The method removes nothing itself: the helper's own functions
   // try to remove the one file they refuse, and the start that stops its own folders, as the one-file ones do; every
   // other new file and folder is left, with what is known of it, to the caller.
-  async swapMany(files: ManyFile[], points: ManyPoints): Promise<ManyOutcome> {
+  async swapMany(files: ManyFile[], points: ManyPoints, opts: { open?: (from: string) => Promise<PutSource> } = {}): Promise<ManyOutcome> {
     if (this.state.broken) throw new Unreached(this.state.broken.message);
     if (files.length === 0) return { kind: "done" };
     const sent = (f: ManyFile) => f.bytes && { mode: f.bytes.mode, ...(f.bytes.exec !== undefined && { exec: f.bytes.exec }) };
@@ -344,25 +346,8 @@ export class BoxWorkspace implements Workspace {
     const stopped = stoppedAt(starts.at(-1)!);
     if (stopped) return stopped;
     const wrote = new Map<number, string>();
-    for (const [k, f] of files.entries()) {
-      const { staged, mode } = started[k]!;
-      if (!f.bytes || staged === undefined) continue;
-      points.known?.(k, { kind: "lost" });
-      let got: { answer: RawAnswer };
-      try {
-        got = await this.#raw(["in", staged, String(mode)], { from: f.bytes.from });
-      } catch (err) {
-        // A box that stopped turns the sandbox off, thrown as by every call; else the bytes' answer was lost.
-        if (this.state.broken) throw err;
-        return { kind: "failed", position: k, error: err instanceof Error ? err.message : String(err) };
-      }
-      if ("error" in got.answer) {
-        if (got.answer.code === "EEXIST") points.known?.(k, { kind: "taken" });
-        return { kind: "failed", position: k, error: got.answer.error };
-      }
-      points.known?.(k, { kind: "file", file: got.answer.file });
-      wrote.set(k, got.answer.file);
-    }
+    const put = await this.#putMany(files, started, wrote, points, opts.open);
+    if (put) return put;
     const reads = new Map<number, Read>();
     const checked = [...wrote.keys()];
     if (checked.length) {
@@ -385,6 +370,92 @@ export class BoxWorkspace implements Workspace {
       if (out) return out;
     }
     return this.#finish(files, started, reads, points);
+  }
+
+  // The bytes call (swapMany; release 12d plan, step 7): every new file with bytes, by its position on the wire, in one
+  // call, each file's new file noted in `wrote` once the box has made it with the planned hash. Undefined once every
+  // file is made and the program said done; else the outcome. Each file is told sent as its record starts, then its
+  // answer: made, with its identity and hash (failed when the hash is not the planned one); taken; failed, by its
+  // identity when the box gave one, else still sent; a "not made" tells nothing more. A point that fails ends the call,
+  // its program ended first, and is thrown. An answer other than a made one with the planned hash ends the call: a hash
+  // not the planned one is today's skip at that file, the others its failure with the box's own error. A source that
+  // fails is the failure of the file it was for, with the system's error, once the program's kill ran; any other end
+  // is the no-answer words at the file not yet answered, the program's message and exit code both kept (`#lost`). The
+  // sender is stopped and its source closed before this returns, however the call ended.
+  async #putMany(files: ManyFile[], started: Started[], wrote: Map<number, string>, points: ManyPoints, open?: (from: string) => Promise<PutSource>): Promise<ManyOutcome | undefined> {
+    const { state } = this;
+    const positions = [...files.keys()].filter((k) => files[k]!.bytes && started[k]!.staged !== undefined);
+    if (positions.length === 0) return undefined;
+    const before = state.oomKills;
+    const limit = takeLimit();
+    const planned = positions.map((k) => files[k]!.bytes!.sha256);
+    const wire = positions.map((k) => ({ path: started[k]!.staged!, mode: started[k]!.mode }));
+    const body = Buffer.from(JSON.stringify({ code: (code ??= helperCode()), request: { op: "putMany", files: wire, limit, root: this.root } }), "utf8");
+    const size = Buffer.alloc(4);
+    size.writeUInt32BE(body.length);
+    const stop = new AbortController();
+    let failure: { error: unknown } | undefined;
+    // The caller's point, awaited; one that fails ends the call, and nothing more is told.
+    const tell = async (k: number, what: ManyKnown) => {
+      if (failure) return;
+      try {
+        await points.known?.(k, what);
+      } catch (error) {
+        failure ??= { error };
+        stop.abort();
+        sender.stop();
+      }
+    };
+    let telling = Promise.resolve();
+    let made = 0;
+    const sender = new PutSender(
+      Buffer.concat([size, body]),
+      positions.map((k) => files[k]!.bytes!.from),
+      limit,
+      { sent: (w) => void (telling = tell(positions[w]!, { kind: "lost" })), ...(open && { open }) },
+    );
+    const reader = new PutReader(sender, planned, limit, async (answer) => {
+      await telling;
+      const k = positions[answer.position]!;
+      if (answer.kind === "made") {
+        if (answer.sha256 !== planned[answer.position]) return tell(k, { kind: "file", file: answer.file, sha256: answer.sha256, failed: true });
+        made++;
+        wrote.set(k, answer.file);
+        return tell(k, { kind: "file", file: answer.file, sha256: answer.sha256 });
+      }
+      if (answer.kind === "taken") return tell(k, { kind: "taken" });
+      if (answer.kind === "failed") return tell(k, answer.file === undefined ? { kind: "lost", failed: true } : { kind: "file", file: answer.file, failed: true });
+    });
+    // An answer that is no answer ends the call by its kill: docker.ts's own stop for it gives words never shown.
+    const read = async (piece: Buffer) => {
+      if ((await reader.add(piece)) === "stop") {
+        stop.abort();
+        sender.stop();
+      }
+      return "more" as const;
+    };
+    const done = (ran: { code: number; err: string }) => "done" in (takeAnswer(ran) ?? {});
+    let got: Awaited<ReturnType<typeof talkInGroup>>;
+    try {
+      got = await talkInGroup(this.run, this.id, TALK, [], { feed: sender, read, stop: stop.signal, whole: (ran) => reader.found(done(ran)).kind === "whole" });
+    } finally {
+      sender.stop();
+      await sender.closed;
+    }
+    await telling;
+    if ("unreached" in got) throw state.fail(got.unreached);
+    if (failure) throw failure.error;
+    if (!("ended" in got)) return undefined;
+    const found = reader.found(got.got !== undefined && done(got.got));
+    if (found.kind === "ended") {
+      const { answer } = found;
+      const k = positions[answer.position]!;
+      if (answer.kind === "made") return { kind: "skipped", position: k, why: "staged" };
+      return { kind: "failed", position: k, error: answer.error };
+    }
+    const position = made < positions.length ? { position: positions[made]! } : {};
+    if (got.error instanceof HostFileError) return { kind: "failed", ...position, error: got.error.error.message };
+    return { kind: "failed", ...position, error: await this.#lost(got, before, true) };
   }
 
   // The finish's conversation (swapMany). A file's answer must be for the file last sent its "go"; one out of place, or
@@ -504,10 +575,15 @@ export class BoxWorkspace implements Workspace {
   }
 
   // The words for a batched call that gave no whole answer, its program known ended: #noAnswer's, from its exit code and
-  // error output, or from the run's own error when it gave none.
-  async #lost(got: { code: number; out: string; err: string } | { ended: true; got?: { code: number; err: string }; error?: Error }, before: number | null | undefined): Promise<string> {
+  // error output, or from the run's own error when it gave none. `kept`, for the bytes call (release 12d plan, step 7):
+  // a program that gave a result keeps its exit code with its own message or other error output.
+  async #lost(
+    got: { code: number; out: string; err: string } | { ended: true; got?: { code: number; err: string }; error?: Error },
+    before: number | null | undefined,
+    kept = false,
+  ): Promise<string> {
     const ran = "code" in got ? got : (got.got ?? { code: 1, err: got.error?.message ?? "" });
-    return this.#noAnswer(ran, before).then(
+    return this.#noAnswer(ran, before, kept && ("code" in got || got.got !== undefined)).then(
       () => "",
       (err: Error) => {
         if (this.state.broken) throw err;
@@ -565,13 +641,20 @@ export class BoxWorkspace implements Workspace {
   }
 
   // A call into the box that gave no answer asks first whether the box still runs (choice 106): while it does, only this
-  // call fails, naming the memory limit when the box's memory-kill count rose since `before`.
-  async #noAnswer(got: { code: number; err: string }, before: number | null | undefined): Promise<never> {
+  // call fails, naming the memory limit when the box's memory-kill count rose since `before`. `kept` (#lost): its own
+  // error answer is its message and exit code (P8), other error output today's words with the exit code (P9).
+  async #noAnswer(got: { code: number; err: string }, before: number | null | undefined, kept = false): Promise<never> {
     const { state } = this;
     const gone = await state.gone();
     if (gone === NO_DOCKER) throw state.fail(NO_DOCKER);
     if (gone !== undefined) throw state.fail(got.err.trim() || gone);
-    const words = (await state.outOfMemory(before, got.code)) ? `it used more than ${state.memoryLine()}` : got.err.trim() || `exit code ${got.code}`;
+    const memory = await state.outOfMemory(before, got.code);
+    if (kept && !memory && got.err.trim()) {
+      const answer = takeAnswer(got);
+      if (answer && "error" in answer) throw new Error(`${answer.error} (exit code ${got.code})`);
+      throw new Error(`The file tool stopped in the box before it answered: ${got.err.trim()} (exit code ${got.code}).`);
+    }
+    const words = memory ? `it used more than ${state.memoryLine()}` : got.err.trim() || `exit code ${got.code}`;
     throw new Error(`The file tool stopped in the box before it answered: ${words}${words.endsWith(".") ? "" : "."}`);
   }
 }
@@ -931,5 +1014,256 @@ export class TakeReader {
 
 // An error footer's form: a message, and a code that is absent or text.
 const failedFooter = (said: Record<string, unknown>) => isText(said.error) && (said.code === undefined || isText(said.code));
+
+// Release 12d plan, step 6: the host's two halves of the bytes stream (helper.ts, putMany). A source the sender reads a
+// file's bytes from: a file handle's read and close, which a test may give in its place.
+export interface PutSource {
+  read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
+  close(): Promise<void>;
+}
+// One answer of putMany's, by the file's position on the wire: made, with its identity and the hash of what was written;
+// taken and not made, each with the create's error; failed, with the error, and the identity when the box could read it.
+export type PutAnswer =
+  | { position: number; kind: "made"; file: string; sha256: string }
+  | { position: number; kind: "taken"; error: string; code?: string }
+  | { position: number; kind: "notMade"; error: string; code?: string }
+  | { position: number; kind: "failed"; error: string; code?: string; file?: string };
+// Where the sender is, as the answer reader needs it: how many files' positions it has handed on, and how many end
+// marks; `go`, the made answer to the file being sent, which lets the next one go; `stop`.
+export interface PutPlace {
+  readonly handed: number;
+  readonly finished: number;
+  go(): void;
+  stop(): void;
+}
+
+const STOPPED = Symbol("stopped");
+const NO_MORE = { value: undefined, done: true } as const;
+
+// The call's input, piece by piece, each made only when it is asked for (docker.ts's `feed` asks for the next once the
+// one before is taken), so it never holds more than the piece it is making: the header first, alone; then for each
+// source, by its wire position, the record: "R" and the position, its bytes in pieces of at most `limit`, each "P" and
+// its length first, then "Z", with the take's marks and number form. A source is opened only when its record is due,
+// read in pieces, never whole, and closed before its "Z" is given; one that cannot be opened, or fails a read, ends the
+// input with its error. `sent` is told a file's position just before that position is handed on; from then on that file
+// is sent, whatever happens next. The next file goes only after `go`, the made answer to the one before; after the last,
+// the input ends. `stop` ends it at once, whatever it is waiting for (an answer, a read, an open), as does its
+// iterator's return, which waits for nothing; `closed` holds once it is stopped or ended and the open source, if any, is
+// closed.
+export class PutSender implements AsyncIterable<Buffer>, PutPlace {
+  handed = 0;
+  finished = 0;
+  readonly closed: Promise<void>;
+  #headed = false;
+  #made = 0;
+  #stopped = false;
+  #source: { opened: Promise<PutSource | undefined>; at: number; closing?: Promise<void> } | undefined;
+  #interrupt: (() => void) | undefined;
+  #wake: (() => void) | undefined;
+  #close!: () => void;
+
+  constructor(
+    private readonly header: Buffer,
+    private readonly sources: string[],
+    private readonly limit: number,
+    private readonly opts: { sent?: (position: number) => void; open?: (from: string) => Promise<PutSource> } = {},
+  ) {
+    this.closed = new Promise((resolve) => (this.#close = resolve));
+  }
+
+  go(): void {
+    this.#made++;
+    const wake = this.#wake;
+    this.#wake = undefined;
+    wake?.();
+  }
+
+  stop(): void {
+    if (this.#stopped) return;
+    this.#stopped = true;
+    this.#interrupt?.();
+    void this.#shut().then(this.#close);
+  }
+
+  async next(): Promise<IteratorResult<Buffer, undefined>> {
+    if (this.#stopped) return NO_MORE;
+    let piece: { bytes: Buffer; record?: number; end?: true } | undefined;
+    try {
+      piece = await this.#piece();
+    } catch (err) {
+      this.stop();
+      throw err;
+    }
+    if (piece === undefined || this.#stopped) {
+      this.stop();
+      return NO_MORE;
+    }
+    if (piece.record !== undefined) {
+      this.opts.sent?.(piece.record);
+      this.handed++;
+    }
+    if (piece.end) this.finished++;
+    return { value: piece.bytes, done: false };
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<Buffer, undefined> {
+    return {
+      next: () => this.next(),
+      return: async () => {
+        this.stop();
+        return NO_MORE;
+      },
+    };
+  }
+
+  // The next piece to give, or undefined once there is none: every file sent and answered, or stopped.
+  async #piece(): Promise<{ bytes: Buffer; record?: number; end?: true } | undefined> {
+    if (!this.#headed) {
+      this.#headed = true;
+      return { bytes: this.header };
+    }
+    const source = this.#source;
+    if (source === undefined) {
+      const k = this.handed;
+      while (this.#made < k) if ((await this.#race(new Promise<void>((resolve) => (this.#wake = resolve)))) === STOPPED) return undefined;
+      if (k === this.sources.length) return undefined;
+      const opened = (this.opts.open ?? ((from: string) => open(from, "r")))(this.sources[k]!);
+      this.#source = { opened: opened.catch(() => undefined), at: 0 };
+      if ((await this.#race(opened)) === STOPPED) return undefined;
+      const head = Buffer.alloc(5);
+      head.write("R", 0, "latin1");
+      head.writeUInt32BE(k, 1);
+      return { bytes: head, record: k };
+    }
+    const handle = (await source.opened)!;
+    const piece = Buffer.allocUnsafe(5 + this.limit);
+    const got = await this.#race(handle.read(piece, 5, this.limit, source.at));
+    if (got === STOPPED) return undefined;
+    if (got.bytesRead > 0) {
+      source.at += got.bytesRead;
+      piece.write("P", 0, "latin1");
+      piece.writeUInt32BE(got.bytesRead, 1);
+      return { bytes: piece.subarray(0, 5 + got.bytesRead) };
+    }
+    if ((await this.#race(this.#shut())) === STOPPED) return undefined;
+    this.#source = undefined;
+    return { bytes: Buffer.from("Z", "latin1"), end: true };
+  }
+
+  // `p`, or STOPPED as soon as the sender is stopped, whichever comes first. A `p` that fails after the stop is let go,
+  // never left with no handler (step 6's review: a read begun just after a stop).
+  #race<T>(p: Promise<T>): Promise<T | typeof STOPPED> {
+    return new Promise((resolve, reject) => {
+      if (this.#stopped) {
+        p.catch(() => undefined);
+        return resolve(STOPPED);
+      }
+      this.#interrupt = () => resolve(STOPPED);
+      p.then(
+        (value) => {
+          this.#interrupt = undefined;
+          resolve(value);
+        },
+        (err: unknown) => {
+          this.#interrupt = undefined;
+          reject(err);
+        },
+      );
+    });
+  }
+
+  // The open source closed, once, when its open has settled; a source that cannot be closed is let go, as only its
+  // reading counts.
+  #shut(): Promise<void> {
+    const source = this.#source;
+    if (source === undefined) return Promise.resolve();
+    return (source.closing ??= source.opened.then((handle) => handle?.close()).catch(() => undefined));
+  }
+}
+
+// The program's answers, piece by piece as they come (docker.ts's `read`), one JSON line each, a line with its newline
+// no longer than `limit`, so at most one unfinished line, shorter than that, is held. Each answer is checked by where
+// the sender is (`place`): it must be for the file being sent, its position handed on and not yet answered; a made
+// answer only after that file's end mark, its identity and hash of their form; taken, not made and failed (with an
+// identity of its form or none) at any point once its position was handed on, in the middle of its bytes included. An
+// answer that holds is told to `heard`, which is awaited; then a made answer with the file's planned hash lets the
+// sender go on, and any other ends the stream (the sender is stopped). An answer that does not hold, an unfinished line
+// over the bound, and anything after the stream ended, are no answer at all (`add` says "stop"). `found`, once the call
+// is over and told whether the program said it was done: whole only when every planned file has its made answer with
+// its planned hash and the program said done; ended, at the answer that ended the stream; else lost.
+export type PutFound = { kind: "whole" } | { kind: "ended"; answer: PutAnswer } | { kind: "lost" };
+export class PutReader {
+  #held: Buffer = Buffer.alloc(0);
+  #heard: PutAnswer[] = [];
+  #bad = false;
+  #ended = false;
+
+  constructor(
+    private readonly place: PutPlace,
+    private readonly planned: string[],
+    private readonly limit: number,
+    private readonly heard?: (answer: PutAnswer) => void | Promise<void>,
+  ) {}
+
+  async add(piece: Buffer): Promise<"more" | "stop"> {
+    if (this.#bad) return "stop";
+    this.#held = this.#held.length ? Buffer.concat([this.#held, piece]) : piece;
+    for (let nl = this.#held.indexOf(0x0a); nl >= 0; nl = this.#held.indexOf(0x0a)) {
+      const answer = nl < this.limit ? this.#answer(this.#held.subarray(0, nl).toString("utf8")) : undefined;
+      this.#held = this.#held.subarray(nl + 1);
+      if (!answer) {
+        this.#bad = true;
+        return "stop";
+      }
+      this.#heard.push(answer);
+      await this.heard?.(answer);
+      if (answer.kind === "made" && answer.sha256 === this.planned[answer.position]) this.place.go();
+      else {
+        this.#ended = true;
+        this.place.stop();
+      }
+    }
+    if (this.#held.length >= this.limit) {
+      this.#bad = true;
+      return "stop";
+    }
+    return "more";
+  }
+
+  found(done: boolean): PutFound {
+    if (this.#bad || this.#held.length > 0) return { kind: "lost" };
+    if (this.#ended) return { kind: "ended", answer: this.#heard.at(-1)! };
+    return done && this.#heard.length === this.planned.length ? { kind: "whole" } : { kind: "lost" };
+  }
+
+  // One line as an answer, when it holds where the sender is; else undefined.
+  #answer(line: string): PutAnswer | undefined {
+    let a: Record<string, unknown>;
+    try {
+      a = JSON.parse(line);
+    } catch {
+      return undefined;
+    }
+    if (typeof a !== "object" || a === null) return undefined;
+    // The file being sent and not yet answered: after an answer that ended the stream, the sender handed on no other.
+    const position = this.#heard.length;
+    if (a.position !== position || position >= this.place.handed || position >= this.planned.length) return undefined;
+    const code = a.code === undefined || isText(a.code) ? (a.code as string | undefined) : false;
+    switch (a.kind) {
+      case "made":
+        if (this.place.finished <= position || !isText(a.file) || !IDENTITY.test(a.file as string) || !isText(a.sha256) || !SHA256.test(a.sha256 as string)) return undefined;
+        return { position, kind: "made", file: a.file as string, sha256: a.sha256 as string };
+      case "taken":
+      case "notMade":
+        if (!isText(a.error) || code === false) return undefined;
+        return { position, kind: a.kind as "taken" | "notMade", error: a.error as string, ...(code !== undefined && { code }) };
+      case "failed":
+        if (!isText(a.error) || code === false || (a.file !== undefined && (!isText(a.file) || !IDENTITY.test(a.file as string)))) return undefined;
+        return { position, kind: "failed", error: a.error as string, ...(code !== undefined && { code }), ...(a.file !== undefined && { file: a.file as string }) };
+      default:
+        return undefined;
+    }
+  }
+}
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { LEFT_OUT } from "../../src/core/writerText.js";
@@ -42,7 +42,8 @@ const spy = vi.hoisted(() => {
 // whole file; each write is named by the row it carries. `writes` makes the calls that write one row, in turn, take part
 // of what they are given or be refused; `sync` refuses, once, the flush that follows a row's write; `close` refuses one
 // handle's close, which still closes it, and `closing` is told each close before it is made; `slow` holds each flush that
-// long before it is made, so a step sent before the flush finished would be seen. Every other call is the real one.
+// long before it is made, so a step sent before the flush finished would be seen; `hold` holds the flush that follows
+// that row's write, noted "held", until its promise settles (release 12d plan, step 9). Every other call is the real one.
 const trace = vi.hoisted(() => {
   type Way = "part" | "refuse" | "whole";
   const state = {
@@ -53,6 +54,7 @@ const trace = vi.hoisted(() => {
     close: undefined as number | undefined,
     closing: undefined as ((n: number) => void) | undefined,
     slow: 0,
+    hold: undefined as { row: string; until: Promise<void> } | undefined,
   };
   let opens = 0;
   const refused = () => Object.assign(new Error("the disk refused it"), { code: "EIO" });
@@ -85,6 +87,10 @@ const trace = vi.hoisted(() => {
           throw refused();
         }
         if (state.slow) await new Promise((resolve) => setTimeout(resolve, state.slow));
+        if (state.hold && last === state.hold.row) {
+          state.events.push(`held ${n}`);
+          await state.hold.until;
+        }
         await call("sync");
         state.events.push(`flushed ${n}`);
       },
@@ -121,7 +127,7 @@ const trace = vi.hoisted(() => {
   // A test's own watch, from nothing.
   const watch = (file: string) => {
     opens = 0;
-    return Object.assign(state, { file, events: [], writes: {}, sync: undefined, close: undefined, closing: undefined, slow: 0 });
+    return Object.assign(state, { file, events: [], writes: {}, sync: undefined, close: undefined, closing: undefined, slow: 0, hold: undefined });
   };
   return { state, wrap, watch };
 });
@@ -412,6 +418,43 @@ function state(folder: string): Record<string, string> {
     }),
   );
 }
+
+// A framed call's request (TALK), read from its header, its first piece, before the call runs; its pieces then given on
+// as they come, the header first, a stop handed straight to the caller's own (release 12d plan, step 7: the finish and
+// the bytes call are both framed calls, told apart by the job in the header).
+async function framed(feed: AsyncIterable<Buffer>): Promise<{ request: Record<string, unknown>; feed: AsyncIterable<Buffer> }> {
+  const pieces = feed[Symbol.asyncIterator]();
+  const first = await pieces.next();
+  const header = first.done ? undefined : first.value;
+  const request = header ? (JSON.parse(header.subarray(4).toString("utf8")) as { request: Record<string, unknown> }).request : {};
+  let given = !header;
+  const rest: AsyncIterator<Buffer, undefined> = {
+    next: async () => {
+      if (given) return pieces.next();
+      given = true;
+      return { value: header!, done: false };
+    },
+    return: async () => {
+      await pieces.return?.();
+      return { value: undefined, done: true };
+    },
+  };
+  return { request, feed: { [Symbol.asyncIterator]: () => rest } };
+}
+// The answer lines of a bytes call, each as `change` gives it, before the caller's reader has them.
+const changing = (read: (piece: Buffer) => Promise<"more" | "stop">, change: (line: string) => string) => {
+  let held = "";
+  return async (piece: Buffer) => {
+    held += piece.toString("utf8");
+    let said: "more" | "stop" = "more";
+    for (let nl = held.indexOf("\n"); nl >= 0; nl = held.indexOf("\n")) {
+      const line = held.slice(0, nl);
+      held = held.slice(nl + 1);
+      if ((await read(Buffer.from(`${change(line)}\n`))) === "stop") said = "stop";
+    }
+    return said;
+  };
+};
 
 // The host's Node in Docker's place, running the box's helper as tests/sandbox/writerCopy.test.ts's stand-in does: in
 // another process, so the spy sees none of its reads, only this process's.
@@ -892,10 +935,11 @@ describe.each(["host", "box", "box, one at a time"] as const)("writing a merge t
     unlinkSync(path.join(w.work, "gone.txt"));
     const { got } = await write(w, via);
     expect(got).toMatchObject({ kind: "done" });
-    // The fast-merge plan, step 5: a batched write logs every file's row, then every name, then each "after" in turn.
+    // The fast-merge plan, step 5: a batched write logs every file's row, then every name, then each "after" in turn;
+    // release 12d plan, step 9: the stream's marker before the names, each answer after them.
     expect(rows(logOf(got))).toEqual(
       via === "box"
-        ? ["merge", "file gone.txt", "file a.txt", "file new/c.txt", "staged a.txt", "staged new/c.txt", "after gone.txt", "after a.txt", "after new/c.txt", "done"]
+        ? ["merge", "file gone.txt", "file a.txt", "file new/c.txt", "stream", "staged a.txt", "staged new/c.txt", "answer a.txt", "answer new/c.txt", "after gone.txt", "after a.txt", "after new/c.txt", "done"]
         : ["merge", "file gone.txt", "after gone.txt", "file a.txt", "staged a.txt", "after a.txt", "file new/c.txt", "staged new/c.txt", "after new/c.txt", "done"],
     );
     expect([readFileSync(w.at("a.txt"), "utf8"), readFileSync(w.at("new/c.txt"), "utf8"), existsSync(w.at("gone.txt"))]).toEqual(["a, changed\n", "c\n", false]);
@@ -1133,18 +1177,22 @@ describe("writing a merge", () => {
   describe.each(["box", "box, one at a time"] as const)("removing a box merge's temporary files, by what is known of each, %s", (via) => {
     const NOT_RUNNING = "Error response from daemon: container box1 is not running";
     // What the stand-in does with a call: "fail", answer an error and never run it; else run it, then `after`, then
-    // change its output with `out`, or lose its answer when `lose` says so.
-    type Meddle = void | "fail" | { after?: () => void; lose?: true; out?: (out: string) => string };
-    // The box stand-in, told each call into the box before it runs: a helper request, or a raw run's arguments.
+    // change its output with `out`, or lose its answer when `lose` says so; `answer` changes each answer line of the
+    // bytes call.
+    type Meddle = void | "fail" | { after?: () => void; lose?: true; out?: (out: string) => string; answer?: (line: string) => string };
+    // The box stand-in, told each call into the box before it runs: a helper request, a raw run's arguments, or the
+    // bytes call's new files' names (`put`; release 12d plan, step 7).
     const meddled =
-      (at: (call: { request?: Record<string, unknown>; raw?: string[] }) => Meddle): DockerRun =>
+      (at: (call: { request?: Record<string, unknown>; raw?: string[]; put?: string[] }) => Meddle): DockerRun =>
       async (args, o = {}) => {
         if (args[0] !== "exec" || args[1] !== "-i") return boxRun(args, o);
         const rest = args.slice(args.indexOf("_") + 1);
-        const call = rest[0] === RAW ? { raw: rest.slice(1) } : rest[0] === LOADER ? { request: (JSON.parse(o.input!.toString("utf8")) as { request: Record<string, unknown> }).request } : {};
+        const talk = rest[0] === TALK && o.feed ? await framed(o.feed) : undefined;
+        const put = talk?.request.op === "putMany" ? (talk.request.files as { path: string }[]).map((f) => f.path) : undefined;
+        const call = rest[0] === RAW ? { raw: rest.slice(1) } : rest[0] === LOADER ? { request: (JSON.parse(o.input!.toString("utf8")) as { request: Record<string, unknown> }).request } : put ? { put } : {};
         const what = at(call);
         if (what === "fail") return { code: 1, out: "", err: NOT_RUNNING };
-        const got = await boxRun(args, o);
+        const got = await boxRun(args, { ...o, ...(talk && { feed: talk.feed }), ...(what?.answer && o.read && { read: changing(o.read, what.answer) }) });
         if (got === "missing") return got;
         what?.after?.();
         if (what?.lose) return { ...got, code: 1, out: "", err: NOT_RUNNING };
@@ -1173,9 +1221,11 @@ describe("writing a merge", () => {
       const w = twoChanged();
       const was = state(w.target);
       let foreign = "";
-      const run = meddled(({ raw }) => {
-        if (raw?.[0] !== "in" || !isZ(raw[1]) || foreign) return;
-        foreign = raw[1]!;
+      // Before z.txt's bytes: its raw run, or the start of the bytes call, before any record.
+      const run = meddled(({ raw, put }) => {
+        const z = raw?.[0] === "in" ? raw[1] : put?.find(isZ);
+        if (!isZ(z) || foreign) return;
+        foreign = z!;
         writeFileSync(foreign, SOMEONE);
       });
       const { got } = await write(w, via, { run });
@@ -1277,10 +1327,16 @@ describe("writing a merge", () => {
       const w = twoChanged();
       let lost = false;
       let failed = false;
-      const run = meddled(({ request, raw }) => {
+      // z.txt's raw run with its answer lost; or, in the bytes call, z.txt's answer garbled, so it is no answer at all.
+      const run = meddled(({ request, raw, put }) => {
         if (raw?.[0] === "in" && isZ(raw[1]) && !lost) {
           lost = true;
           return { lose: true };
+        }
+        const z = put?.findIndex(isZ) ?? -1;
+        if (z >= 0 && !lost) {
+          lost = true;
+          return { answer: (line) => (line.includes(`"position":${z},`) ? "garbled" : line) };
         }
         if (via === "box, one at a time" && request && lost && !failed) {
           failed = true;
@@ -1393,10 +1449,13 @@ const pause = () => new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS)
 type Job = { job: string; request?: Record<string, unknown>; raw?: string[] };
 type Meddle = void | "fail" | { after?: () => void | Promise<void>; lose?: true; out?: (out: string) => string };
 type BoxHooks = {
-  // Told each call into the box before it runs, by its job (a helper request's op, "raw in", "take" or "finish"):
-  // "fail" answers an error and runs nothing; `lose` runs it and loses its answer, after `after`; `after` alone runs
-  // once it has ended; `out` changes a helper job's answer.
+  // Told each call into the box before it runs, by its job (a helper request's op, "raw in", "take", a framed call's
+  // job by its header, "finish" for the finish's): "fail" answers an error and runs nothing; `lose` runs it and loses
+  // its answer, after `after`; `after` alone runs once it has ended; `out` changes a helper job's answer.
   at?: (call: Job) => Meddle | Promise<Meddle>;
+  // Each answer line of the bytes call (putMany) before it is handed on: changed, or kept back (undefined), the call
+  // then ended as a client gone.
+  answer?: (line: string) => string | undefined;
   // Each finish "go" as it reaches the program, and each finish answer before it is handed on, by its position in that
   // finish call (`nth`, from 1).
   go?: (position: number, nth: number) => void;
@@ -1408,9 +1467,13 @@ type BoxHooks = {
   hold?: { job: string; call: "rename" | "mkdir" | "rmdir"; nth: number };
   // Told each kill, from 1: "fail" as an unreachable box's; a promise is waited for first.
   kill?: (nth: number) => "fail" | void | Promise<"fail" | void>;
+  // Code put before a job's program, by its job (release 12d plan, step 8: a fault in the box's bytes job).
+  program?: (job: string) => string | undefined;
+  // Told each bytes call's record as its start reaches the program, by its position on the wire.
+  record?: (n: number) => void;
 };
 // The box stand-in for a batched write, on the host's Node as boxRun: every call into the box noted in `events` by its
-// job, each "go <n>", each kill ("kill", then "killed" or "kill failed") and "held".
+// job, each "go <n>", each bytes call's "record <n>", each kill ("kill", then "killed" or "kill failed") and "held".
 function batchBox(hooks: BoxHooks = {}) {
   const events: string[] = [];
   const children = new Map<string, AbortController>();
@@ -1442,9 +1505,13 @@ function batchBox(hooks: BoxHooks = {}) {
     }
     const at = args.indexOf("_") + 1;
     const rest = args.slice(at);
-    const request = rest[0] === LOADER || rest[0] === TAKE ? (JSON.parse(o.input!.toString("utf8")) as { request: Record<string, unknown> }).request : undefined;
-    const job = rest[0] === RAW ? `raw ${rest[1]}` : rest[0] === TALK ? "finish" : rest[0] === TAKE ? "take" : String(request?.op);
-    events.push(job);
+    // A framed call's place in the events kept from its start, named once its header is read.
+    const slot = rest[0] === TALK && o.feed ? events.push("talk") - 1 : -1;
+    const talk = slot >= 0 ? await framed(o.feed!) : undefined;
+    const request = rest[0] === LOADER || rest[0] === TAKE ? (JSON.parse(o.input!.toString("utf8")) as { request: Record<string, unknown> }).request : talk?.request;
+    const job = rest[0] === RAW ? `raw ${rest[1]}` : talk ? (request!.op === "finishMany" ? "finish" : String(request!.op)) : rest[0] === TAKE ? "take" : String(request?.op);
+    if (slot >= 0) events[slot] = job;
+    else events.push(job);
     const nth = job === "finish" ? ++finishes : 0;
     const what = await hooks.at?.({ job, ...(request && { request }), ...(rest[0] === RAW && { raw: rest.slice(1) }) });
     if (what === "fail") return { code: 1, out: "", err: NOT_RUNNING };
@@ -1461,9 +1528,9 @@ function batchBox(hooks: BoxHooks = {}) {
       cut = true;
       ending(new Error("the client went away"));
     };
-    const feed =
+    const goes =
       job === "finish" &&
-      o.feed &&
+      talk &&
       (async function* (pieces: AsyncIterable<Buffer>) {
         for await (const piece of pieces) {
           if (cut) return;
@@ -1474,9 +1541,42 @@ function batchBox(hooks: BoxHooks = {}) {
           }
           yield piece;
         }
-      })(o.feed);
+      })(talk.feed);
+    // The bytes call's input: each record's start noted as it reaches the program; a stop handed straight on.
+    const records = (from: AsyncIterable<Buffer>): AsyncIterable<Buffer> => {
+      const it = from[Symbol.asyncIterator]();
+      let header = true;
+      const next = async (): Promise<IteratorResult<Buffer, undefined>> => {
+        const n = await it.next();
+        if (n.done || cut) return { value: undefined, done: true };
+        if (!header && n.value.length === 5 && n.value[0] === 0x52) {
+          events.push(`record ${n.value.readUInt32BE(1)}`);
+          hooks.record?.(n.value.readUInt32BE(1));
+        }
+        header = false;
+        return n;
+      };
+      return { [Symbol.asyncIterator]: () => ({ next, return: () => it.return?.() ?? Promise.resolve({ value: undefined, done: true as const }) }) };
+    };
+    const feed = goes || (talk && records(talk.feed));
+    // The bytes call's answers, line by line, handed on, changed or kept back.
+    let said = "";
+    const answers =
+      job === "putMany" &&
+      o.read &&
+      (async (piece: Buffer) => {
+        said += piece.toString("utf8");
+        for (let nl = said.indexOf("\n"); nl >= 0 && !cut; nl = said.indexOf("\n")) {
+          const line = said.slice(0, nl);
+          said = said.slice(nl + 1);
+          const given = hooks.answer ? hooks.answer(line) : line;
+          if (given === undefined) end();
+          else if ((await o.read!(Buffer.from(`${given}\n`))) === "stop") return "stop" as const;
+        }
+        return "more" as const;
+      });
     let lines = "";
-    const read =
+    const finishing =
       job === "finish" &&
       o.read &&
       (async (piece: Buffer) => {
@@ -1494,7 +1594,8 @@ function batchBox(hooks: BoxHooks = {}) {
         }
         return "more" as const;
       });
-    const program = hold ? holding(hold) + rest[0] : rest[0]!;
+    const read = answers || finishing;
+    const program = (hold ? holding(hold) : "") + (hooks.program?.(job) ?? "") + rest[0]!;
     const running = launch(process.execPath, ["-e", program, ...rest.slice(1)], { ...o, signal, ...(feed && { feed }), ...(read && { read }) });
     running.catch(() => undefined);
     if (hold) {
@@ -1511,26 +1612,36 @@ function batchBox(hooks: BoxHooks = {}) {
     if (what?.lose) return { ...got, code: 1, out: "", err: NOT_RUNNING };
     return what?.out ? { ...got, out: what.out(got.out) } : got;
   };
-  // The calls into the box but the bytes, "go" lines, kills and holds.
-  const jobs = () => events.filter((e) => !/^(raw|go|kill|held)/.test(e));
+  // The calls into the box but the raw runs, "go" lines, records, kills and holds.
+  const jobs = () => events.filter((e) => !/^(raw|go|record|kill|held)/.test(e));
   return { run, events, jobs, letGo: () => writeFileSync(go, "") };
 }
 
 // The check through the plain stand-in, then the write through `run`, not awaited: the write's own calls alone reach
-// `run`. Backups beside a session copy, as `write` puts them.
-async function batched(w: CopyWorld, run: DockerRun, step?: MergeStep) {
+// `run`. Backups beside a session copy, as `write` puts them. `meddle`, given the write's workspace before it starts.
+async function batched(w: CopyWorld, run: DockerRun, step?: MergeStep, meddle?: (box: BoxWorkspace) => void) {
   const plan = await checkMerge({ folder: w.folder, manifest: w.manifest }, { box: new BoxWorkspace("box1", boxRun, w.target) }, { env: w.env, protectedOf: () => undefined });
   const box = new BoxWorkspace("box1", run, w.target);
+  meddle?.(box);
   const backups = backupsPlace({ kind: "session", data: w.data }, "s1", "t2");
   const writing = writeMerge({ folder: w.folder, manifest: w.manifest }, { box }, w.target, plan, { backups, ...(step && { step }) });
   return { box, plan, writing };
 }
+// A `meddle` for batched(): every removal or put-back the merge asks its workspace for, noted in `asked` as asked, before
+// the workspace's own check that the box stopped refuses it, so a test shows the merge itself asking for none, not only
+// the box receiving none (release 12d plan, step 8's review).
+const noting = (asked: string[]) => (box: BoxWorkspace) => {
+  for (const name of ["unstage", "unmakeMany", "swapIn"] as const) {
+    const real = box[name].bind(box) as (...a: unknown[]) => Promise<unknown>;
+    Object.assign(box, { [name]: (...a: unknown[]) => (asked.push(name), real(...a)) });
+  }
+};
 const logRowsOf = (w: CopyWorld) => rows(path.join(w.folder, "merge-1.jsonl"));
 const tmpIn = (folder: string) => Object.keys(state(folder)).filter((p) => p.endsWith(".tmp"));
 const read = (w: CopyWorld, rel: string) => (existsSync(w.at(rel)) ? readFileSync(w.at(rel), "utf8") : undefined);
 
 describe("writing a merge through the box, batched (the fast-merge plan, step 5)", () => {
-  it("makes the same helper calls for a small batch and a larger one, the bytes aside", async () => {
+  it("makes the same calls for a small batch and a larger one, the bytes included", async () => {
     const small = copyWorld({ "a.txt": "a\n", "gone.txt": "bye\n" });
     small.writer("a.txt", "a, changed\n");
     small.writer("new/c.txt", "c\n");
@@ -1543,9 +1654,9 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
     for (const n of ["g1", "g2"]) unlinkSync(path.join(large.work, `${n}.txt`));
     const l = batchBox();
     expect(await (await batched(large, l.run)).writing).toMatchObject({ kind: "done" });
-    expect(s.jobs()).toEqual(["lookMany", "take", "lookMany", "startMany", "checkMany", "finish"]);
+    expect(s.jobs()).toEqual(["lookMany", "take", "lookMany", "startMany", "putMany", "checkMany", "finish"]);
     expect(l.jobs()).toEqual(s.jobs());
-    expect([s.events.filter((e) => e === "raw in").length, l.events.filter((e) => e === "raw in").length]).toEqual([2, 7]);
+    expect([s.events, l.events].map((e) => e.filter((x) => x.startsWith("record")).length)).toEqual([2, 7]);
     expect([read(large, "a.txt"), read(large, "new/g.txt"), read(large, "g2.txt")]).toEqual(["a, changed\n", "g\n", undefined]);
   });
 
@@ -1559,17 +1670,19 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
     const b = batchBox({
       at: ({ job }) => {
         if (job === "startMany") seen.start = logRowsOf(w);
-        if (job === "raw in" && !seen.bytes) seen.bytes = logRowsOf(w);
+        if (job === "putMany") seen.bytes = logRowsOf(w);
       },
       go: (k) => void (seen[`go ${k}`] = logRowsOf(w)),
       answered: (k) => void (seen[`answer ${k}`] = logRowsOf(w)),
     });
     expect(await (await batched(w, b.run)).writing).toMatchObject({ kind: "done" });
     const firsts = ["merge", "file gone.txt", "file a.txt", "file new/c.txt"];
-    const names = [...firsts, "staged a.txt", "staged new/c.txt"];
+    // Release 12d plan, step 9: the stream's marker before the names, and each file's answer before any after row.
+    const names = [...firsts, "stream", "staged a.txt", "staged new/c.txt"];
+    const answered = [...names, "answer a.txt", "answer new/c.txt"];
     expect([seen.start, seen.bytes]).toEqual([firsts, names]);
     for (const [k, rel] of order.entries()) {
-      expect(seen[`go ${k}`]).toEqual([...names, ...order.slice(0, k + 1).map((r) => `after ${r}`)]);
+      expect(seen[`go ${k}`]).toEqual([...answered, ...order.slice(0, k + 1).map((r) => `after ${r}`)]);
       expect(seen[`answer ${k}`]).not.toContain("done");
     }
     expect(seen["go 2"]!.at(-1)).toBe("after new/c.txt");
@@ -1733,10 +1846,11 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
     w.writer("a.txt", "a, changed\n");
     w.writer("z.txt", "z, changed\n");
     let foreign = "";
-    // a.txt's bytes sent with their answer lost; someone's file at z.txt's name, whose bytes are then never sent.
+    // a.txt's bytes sent with their answer lost, the call ended there; someone's file at z.txt's name, whose bytes are
+    // then never sent.
     const b = batchBox({
       at: ({ job }) => {
-        if (job !== "raw in" || foreign) return;
+        if (job !== "putMany" || foreign) return;
         const staged = readFileSync(path.join(w.folder, "merge-1.jsonl"), "utf8")
           .split("\n")
           .filter(Boolean)
@@ -1744,12 +1858,12 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
           .find((r) => r.row === "staged" && r.path === "z.txt")!.staged!;
         foreign = w.at(staged);
         writeFileSync(foreign, "someone else's\n");
-        return { lose: true };
       },
+      answer: (line) => (line.includes('"position":0,') ? undefined : line),
     });
     const got = await (await batched(w, b.run)).writing;
     expect(got).toMatchObject({ kind: "undone", error: expect.stringContaining(NO_ANSWER), changed: [] });
-    expect(b.events.filter((e) => e === "raw in")).toEqual(["raw in"]);
+    expect(b.events.filter((e) => e.startsWith("record"))).toEqual(["record 0"]);
     expect([readFileSync(foreign, "utf8"), tmpIn(w.target), read(w, "a.txt"), read(w, "z.txt")]).toEqual(["someone else's\n", [path.relative(w.target, foreign)], "a\n", "z\n"]);
     expect(logRowsOf(w).at(-1)).toBe("undone");
   });
@@ -1778,7 +1892,7 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
     const got = await (await batched(w, b.run)).writing;
     expect(got).toMatchObject({ kind: "done" });
     expect(["a.txt", "b.txt", "c.txt"].map((rel) => read(w, rel))).toEqual(["a, changed\n", "b, changed\n", "c, changed\n"]);
-    expect(b.jobs()).toEqual(["lookMany", "take", "startMany", "checkMany", "finish", "look", "finish"]);
+    expect(b.jobs()).toEqual(["lookMany", "take", "startMany", "putMany", "checkMany", "finish", "look", "finish"]);
     const log = await readLog(logOf(got));
     expect([log.ended, log.files.map((f) => f.stage), tmpIn(w.target)]).toEqual(["done", ["moved", "moved", "moved"], []]);
   });
@@ -1821,11 +1935,15 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
       const w = copyWorld({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" });
       for (const n of ["a", "b", "c"]) w.writer(`${n}.txt`, `${n}, changed\n`);
       const b = batchBox({ hold: { job: "finish", call: "rename", nth: 2 }, kill: () => "fail" });
-      const got = await (await batched(w, b.run)).writing;
+      const asked: string[] = [];
+      const got = await (await batched(w, b.run, undefined, noting(asked))).writing;
       expect(got).toMatchObject({ kind: "notUndone", undoError: expect.stringContaining("The stop could not reach the box") });
+      expect(asked).toEqual([]);
       expect(b.events.slice(b.events.indexOf("kill failed") + 1)).toEqual([]);
       const log = await readLog(path.join(w.folder, "merge-1.jsonl"));
       expect([log.ended, log.files.map((f) => f.staged !== undefined)]).toEqual([undefined, [true, true, true]]);
+      // Release 12d plan, step 9: and every answer the box gave.
+      expect(log.files.map((f) => f.answer)).toEqual(["made", "made", "made"]);
     });
   });
 
@@ -1921,6 +2039,520 @@ describe("writing a merge through the box, batched (the fast-merge plan, step 5)
   });
 });
 
+// Release 12d plan, step 8: a batched merge's bytes go into the box in one stream (BoxWorkspace.swapMany's bytes call),
+// and the merge's own undo removes each temporary name by what the stream's answers made known of it (the plan's shared
+// table): a file the box made, or made and then failed on, giving its identity, only while it is that very file; a name
+// found taken, and one never sent, never; the one name sent with no usable answer (its answer lost, not made, or failed
+// with no identity) by its name, once the program is known ended (known limit L2); and nothing at all once the stop could
+// not reach the box.
+
+// Node's own size for a file read stream's pieces, as the host reads it for the stream's limit (boxWorkspace.ts,
+// takeLimit), so a file of several of them goes in several pieces.
+const ownSize = (() => {
+  const probe = createReadStream(import.meta.filename);
+  const n = probe.readableHighWaterMark;
+  probe.destroy();
+  return n;
+})();
+const IDENTITY = /^\d+:\d+$/;
+
+describe("a merge whose bytes go in one stream (release 12d plan, step 8)", () => {
+  const SOMEONE = "someone else's\n";
+  // A large file: 64 of this Node's read pieces, as tests/sandbox/boxBytes.test.ts's, so much of it is still to send when
+  // the box answers early.
+  const big = (byte: number) => Buffer.alloc(ownSize * 64, byte);
+  // A file's temporary name, as its staged row in the log has it, under the target.
+  const stagedOf = (w: CopyWorld, rel: string) => {
+    const row = readFileSync(path.join(w.folder, "merge-1.jsonl"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { row: string; path?: string; staged?: string })
+      .find((r) => r.row === "staged" && r.path === rel);
+    return w.at(row!.staged!);
+  };
+  // A bytes call's answer line for the file at wire position `k`.
+  const isFor = (line: string, k: number) => line.startsWith(`{"position":${k},`);
+  // Code put before the box's bytes job: the create of the file whose name holds `match` fails for another reason than
+  // a name taken, or its second write fails, the identity then readable or not (as tests/sandbox/boxBytes.test.ts's).
+  const fault = (match: string, how: "create" | "write" | "write, no identity") =>
+    `{const p=require("node:fs").promises,real=p.open,m=${JSON.stringify(match)},no=(m,code)=>Object.assign(new Error(m),{code});p.open=async(...a)=>{` +
+    `if(!String(a[0]).includes(m))return real.apply(p,a);` +
+    (how === "create"
+      ? `throw no("EACCES: permission denied, open '"+a[0]+"'","EACCES")}}`
+      : `const h=await real.apply(p,a),w=h.write.bind(h);let n=0;h.write=async(...b)=>{if(++n>1)throw no("ENOSPC: no space left on device, write","ENOSPC");return w(...b)};` +
+        (how === "write, no identity" ? `h.stat=async()=>{throw no("EIO: i/o error, fstat","EIO")};` : "") +
+        "return h}}");
+  const forPut = (code: string) => (job: string) => (job === "putMany" ? code : undefined);
+  // The undo's removal of `rel`'s temporary name, told before it runs.
+  const removing = (w: CopyWorld, rel: string, job: string, request?: Record<string, unknown>) => job === "unstage" && request?.staged === stagedOf(w, rel);
+  // `rel`'s source in the writer's copy made a folder: it opens for reading, and its first read fails (as
+  // tests/sandbox/boxBytes.test.ts's source failing part way).
+  const folderFor = (w: CopyWorld, rel: string) => {
+    unlinkSync(path.join(w.work, ...rel.split("/")));
+    mkdirSync(path.join(w.work, ...rel.split("/")));
+  };
+  const records = (events: string[]) => events.filter((e) => e.startsWith("record"));
+  const changed = (tree: Record<string, string>) => {
+    const w = copyWorld(tree);
+    for (const rel of Object.keys(tree)) w.writer(rel, `${rel}, changed\n`);
+    return w;
+  };
+
+  it("a host source failing mid-batch: after the undo the files made so far are gone and files someone put at later, never-sent names are still there", async () => {
+    const w = changed({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n", "d.txt": "d\n" });
+    const was = own(w.target);
+    const later: string[] = [];
+    let made = "";
+    const b = batchBox({
+      at: ({ job }) => {
+        if (job !== "putMany") return;
+        for (const rel of ["c.txt", "d.txt"]) later.push(stagedOf(w, rel));
+        for (const f of later) writeFileSync(f, SOMEONE);
+      },
+      // a.txt made by the box; b.txt's source fails once its turn comes, its record begun.
+      answer: (line) => {
+        if (isFor(line, 0)) {
+          made = stagedOf(w, "a.txt");
+          folderFor(w, "b.txt");
+        }
+        return line;
+      },
+    });
+    const got = await (await batched(w, b.run)).writing;
+    expect(got).toMatchObject({ kind: "undone", error: "EISDIR: illegal operation on a directory, read", changed: [] });
+    expect(records(b.events)).toEqual(["record 0", "record 1"]);
+    expect(b.events).toContain("killed");
+    expect([made !== "", existsSync(made)]).toEqual([true, false]);
+    expect(later.map((f) => readFileSync(f, "utf8"))).toEqual([SOMEONE, SOMEONE]);
+    expect(tmpIn(w.target).sort()).toEqual(later.map((f) => path.relative(w.target, f)).sort());
+    expect(Object.fromEntries(Object.entries(own(w.target)).filter(([p]) => !p.endsWith(".tmp")))).toEqual(was);
+    expect(logRowsOf(w).at(-1)).toBe("undone");
+  });
+
+  it("a failure after some bytes were written: the part-written file is removed by the undo while it is that very file", async () => {
+    const w = changed({ "a.txt": "a\n", "m.txt": "m\n", "z.txt": "z\n" });
+    w.writer("m.txt", big(0x6d));
+    const was = state(w.target);
+    let seen: { size: number; file: unknown } | undefined;
+    const b = batchBox({
+      program: forPut(fault("m.txt.tachikoma-restore", "write")),
+      at: ({ job, request }) => {
+        if (!removing(w, "m.txt", job, request)) return;
+        seen = { size: statSync(request!.staged as string).size, file: request!.file };
+      },
+    });
+    const got = await (await batched(w, b.run)).writing;
+    expect(got).toMatchObject({ kind: "undone", error: "ENOSPC: no space left on device, write", changed: [] });
+    expect(records(b.events)).toEqual(["record 0", "record 1"]);
+    // Part of its bytes written, then named for its removal by the identity the box gave.
+    expect(seen!.size).toBeGreaterThan(0);
+    expect(seen!.size).toBeLessThan(ownSize * 64);
+    expect(seen!.file).toMatch(IDENTITY);
+    expect([tmpIn(w.target), state(w.target), logRowsOf(w).at(-1)]).toEqual([[], was, "undone"]);
+  });
+
+  it("a part-written file replaced by another before the undo is left", async () => {
+    const w = changed({ "a.txt": "a\n", "m.txt": "m\n", "z.txt": "z\n" });
+    w.writer("m.txt", big(0x6d));
+    const held = path.join(w.dir, "second-name");
+    let foreign = "";
+    const b = batchBox({
+      program: forPut(fault("m.txt.tachikoma-restore", "write")),
+      at: ({ job, request }) => {
+        if (!removing(w, "m.txt", job, request) || foreign) return;
+        foreign = request!.staged as string;
+        // A second name outside the target keeps the box's own file, and so its number, in use: Linux gives a file made
+        // at a name just emptied the removed file's number back (CI run 49657152686, as the tests above).
+        linkSync(foreign, held);
+        unlinkSync(foreign);
+        writeFileSync(foreign, SOMEONE);
+      },
+    });
+    const got = await (await batched(w, b.run)).writing;
+    expect(got).toMatchObject({ kind: "undone", error: "ENOSPC: no space left on device, write", changed: [] });
+    expect([foreign !== "", readFileSync(foreign, "utf8"), tmpIn(w.target)]).toEqual([true, SOMEONE, [path.relative(w.target, foreign)]]);
+    expect(["a.txt", "m.txt", "z.txt"].map((rel) => read(w, rel))).toEqual(["a\n", "m\n", "z\n"]);
+    expect(logRowsOf(w).at(-1)).toBe("undone");
+  });
+
+  for (const kind of ["a plain file", "a dangling link", "a folder"] as const) {
+    const link = kind === "a dangling link";
+    it(`a name taken by ${kind}: left as it was, the merge undone${link ? " (skipped where links cannot be made)" : ""}`, async (t) => {
+      const w = changed({ "a.txt": "a\n", "z.txt": "z\n" });
+      if (link) {
+        // The box's helper runs on this system in the stand-in, and a create here has no no-follow on Windows (release 12d
+        // build, step 5: it followed a dangling junction); the box itself is Linux, where this runs.
+        if (windows) t.skip("the stand-in's create follows a dangling link on Windows; the box is Linux");
+        try {
+          symlinkSync(path.join(w.dir, "nowhere"), path.join(w.dir, "probe"));
+        } catch (err) {
+          t.skip(`this system cannot make a link: ${(err as Error).message}`);
+        }
+      }
+      const was = state(w.target);
+      let taken = "";
+      const b = batchBox({
+        at: ({ job }) => {
+          if (job !== "putMany" || taken) return;
+          taken = stagedOf(w, "z.txt");
+          if (kind === "a plain file") writeFileSync(taken, SOMEONE);
+          else if (kind === "a folder") mkdirSync(taken);
+          else symlinkSync(path.join(w.dir, "nowhere"), taken);
+        },
+      });
+      const got = await (await batched(w, b.run)).writing;
+      expect(got).toMatchObject({ kind: "undone", error: expect.stringContaining("EEXIST"), changed: [] });
+      expect(records(b.events)).toEqual(["record 0", "record 1"]);
+      const st = lstatSync(taken);
+      if (kind === "a plain file") expect([st.isFile(), readFileSync(taken, "utf8")]).toEqual([true, SOMEONE]);
+      else if (kind === "a folder") expect([st.isDirectory(), readdirSync(taken)]).toEqual([true, []]);
+      else expect([st.isSymbolicLink(), existsSync(path.join(w.dir, "nowhere"))]).toEqual([true, false]);
+      const rel = path.relative(w.target, taken);
+      expect(Object.fromEntries(Object.entries(state(w.target)).filter(([p]) => p !== rel))).toEqual(was);
+      expect(logRowsOf(w).at(-1)).toBe("undone");
+    });
+  }
+
+  it("a name the box refused at once while a large file was being sent is left as it was", async () => {
+    const w = changed({ "a.txt": "a\n", "z.txt": "z\n" });
+    w.writer("z.txt", big(0x7a));
+    const was = state(w.target);
+    let taken = "";
+    const b = batchBox({
+      at: ({ job }) => {
+        if (job !== "putMany" || taken) return;
+        taken = stagedOf(w, "z.txt");
+        writeFileSync(taken, SOMEONE);
+      },
+    });
+    const got = await (await batched(w, b.run)).writing;
+    expect(got).toMatchObject({ kind: "undone", error: `EEXIST: file already exists, open '${taken}'`, changed: [] });
+    expect(records(b.events)).toEqual(["record 0", "record 1"]);
+    expect([readFileSync(taken, "utf8"), tmpIn(w.target)]).toEqual([SOMEONE, [path.relative(w.target, taken)]]);
+    const rel = path.relative(w.target, taken);
+    expect(Object.fromEntries(Object.entries(state(w.target)).filter(([p]) => p !== rel))).toEqual(was);
+    expect(logRowsOf(w).at(-1)).toBe("undone");
+  });
+
+  it("a wrong hash stops the merge at that file; its file is removed by identity; nothing was moved", async () => {
+    const w = changed({ "a.txt": "a\n", "z.txt": "z\n" });
+    const was = state(w.target);
+    let named: unknown;
+    const b = batchBox({
+      at: ({ job, request }) => {
+        // z.txt's source changed after the check, so the box writes other bytes than the planned ones.
+        if (job === "putMany") writeFileSync(path.join(w.work, "z.txt"), "z, changed again\n");
+        if (removing(w, "z.txt", job, request)) named = request!.file;
+      },
+    });
+    const got = await (await batched(w, b.run)).writing;
+    expect(got).toMatchObject({ kind: "undone", error: "the box's swap skipped it (staged)", changed: [] });
+    expect(named).toMatch(IDENTITY);
+    expect(b.jobs().filter((j) => j === "checkMany" || j === "finish")).toEqual([]);
+    expect(b.events.filter((e) => e.startsWith("go"))).toEqual([]);
+    expect([tmpIn(w.target), state(w.target), logRowsOf(w).at(-1)]).toEqual([[], was, "undone"]);
+  });
+
+  it("pins known limit L2: a file someone put at the name whose answer was lost is removed by name by the undo", async () => {
+    const w = changed({ "a.txt": "a\n", "z.txt": "z\n" });
+    let foreign = "";
+    let named: unknown = "unset";
+    const b = batchBox({
+      // z.txt's answer kept back, the call then ended as a client gone; its program killed.
+      answer: (line) => (isFor(line, 1) ? undefined : line),
+      at: ({ job, request }) => {
+        if (!removing(w, "z.txt", job, request) || foreign) return;
+        foreign = request!.staged as string;
+        named = request!.file;
+        if (existsSync(foreign)) unlinkSync(foreign);
+        writeFileSync(foreign, SOMEONE);
+      },
+    });
+    const got = await (await batched(w, b.run)).writing;
+    expect(got).toMatchObject({ kind: "undone", error: expect.stringContaining(NO_ANSWER), changed: [] });
+    expect(b.events.indexOf("killed")).toBeLessThan(b.events.indexOf("unstage"));
+    expect([foreign !== "", named, existsSync(foreign), tmpIn(w.target)]).toEqual([true, undefined, false, []]);
+    expect(logRowsOf(w).at(-1)).toBe("undone");
+  });
+
+  it("pins known limit L2: the same for a name the box could not make a file at for another reason", async () => {
+    const w = changed({ "a.txt": "a\n", "z.txt": "z\n" });
+    let foreign = "";
+    let named: unknown = "unset";
+    const b = batchBox({
+      program: forPut(fault("z.txt.tachikoma-restore", "create")),
+      at: ({ job, request }) => {
+        if (!removing(w, "z.txt", job, request) || foreign) return;
+        foreign = request!.staged as string;
+        named = request!.file;
+        writeFileSync(foreign, SOMEONE);
+      },
+    });
+    const got = await (await batched(w, b.run)).writing;
+    expect(got).toMatchObject({ kind: "undone", changed: [] });
+    expect((got as { error: string }).error).toBe(`EACCES: permission denied, open '${foreign}'`);
+    expect(b.events.indexOf("killed")).toBeLessThan(b.events.indexOf("unstage"));
+    expect([foreign !== "", named, existsSync(foreign), tmpIn(w.target)]).toEqual([true, undefined, false, []]);
+    expect(logRowsOf(w).at(-1)).toBe("undone");
+  });
+
+  it("pins known limit L2: the same for a file the box made and then failed on without giving its identity, and files someone put at the later names are still there", async () => {
+    const w = changed({ "a.txt": "a\n", "m.txt": "m\n", "x.txt": "x\n", "z.txt": "z\n" });
+    w.writer("m.txt", big(0x6d));
+    const later: string[] = [];
+    let foreign = "";
+    let named: unknown = "unset";
+    const b = batchBox({
+      program: forPut(fault("m.txt.tachikoma-restore", "write, no identity")),
+      at: ({ job, request }) => {
+        if (job === "putMany") {
+          for (const rel of ["x.txt", "z.txt"]) later.push(stagedOf(w, rel));
+          for (const f of later) writeFileSync(f, SOMEONE);
+        }
+        if (!removing(w, "m.txt", job, request) || foreign) return;
+        foreign = request!.staged as string;
+        named = request!.file;
+        unlinkSync(foreign);
+        writeFileSync(foreign, SOMEONE);
+      },
+    });
+    const got = await (await batched(w, b.run)).writing;
+    expect(got).toMatchObject({ kind: "undone", error: "ENOSPC: no space left on device, write", changed: [] });
+    expect(records(b.events)).toEqual(["record 0", "record 1"]);
+    expect([foreign !== "", named, existsSync(foreign)]).toEqual([true, undefined, false]);
+    expect(later.map((f) => readFileSync(f, "utf8"))).toEqual([SOMEONE, SOMEONE]);
+    expect(tmpIn(w.target).sort()).toEqual(later.map((f) => path.relative(w.target, f)).sort());
+    expect(logRowsOf(w).at(-1)).toBe("undone");
+  });
+
+  for (const how of ["a host source failure", "a broken stream"] as const) {
+    it(`a stop that cannot reach the box, after ${how}: no removal is sent, the workspace says the box stopped, the merge ends not undone, and the log holds every temporary name and no undone row`, async () => {
+      const w = changed({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" });
+      const b = batchBox({
+        // After a.txt's answer: b.txt's source fails once its turn comes, or the answer is kept back, the call ended.
+        answer: (line) => {
+          if (!isFor(line, 0)) return line;
+          if (how === "a broken stream") return undefined;
+          folderFor(w, "b.txt");
+          return line;
+        },
+        kill: () => "fail",
+      });
+      const asked: string[] = [];
+      const { box, writing } = await batched(w, b.run, undefined, noting(asked));
+      const got = await writing;
+      expect(got).toMatchObject({ kind: "notUndone", undoError: expect.stringContaining("The stop could not reach the box") });
+      expect(asked).toEqual([]);
+      expect(b.events.slice(b.events.indexOf("kill failed") + 1)).toEqual([]);
+      expect(b.jobs()).not.toContain("unstage");
+      const before = b.events.length;
+      await expect(box.look(w.at("a.txt"))).rejects.toThrow("The stop could not reach the box");
+      expect(b.events.length).toBe(before);
+      const log = await readLog(path.join(w.folder, "merge-1.jsonl"));
+      expect([log.ended, log.files.map((f) => f.staged !== undefined)]).toEqual([undefined, [true, true, true]]);
+      expect(logRowsOf(w).filter((r) => r === "undone" || r.startsWith("undo"))).toEqual([]);
+      // Release 12d plan, step 9: and every answer the box gave: a.txt's, unless it was kept back.
+      expect(log.files.map((f) => f.answer)).toEqual([how === "a broken stream" ? undefined : "made", undefined, undefined]);
+    });
+  }
+
+  it("the log's order holds: every file's row, then every name, then, per file, its after row before its own go", async () => {
+    const w = copyWorld({ "a.txt": "a\n", "gone.txt": "bye\n" });
+    w.writer("a.txt", "a, changed\n");
+    w.writer("new/c.txt", "c\n");
+    unlinkSync(path.join(w.work, "gone.txt"));
+    const seen: Record<string, string[]> = {};
+    const order = ["gone.txt", "a.txt", "new/c.txt"];
+    const b = batchBox({
+      record: (n) => void (seen[`record ${n}`] = logRowsOf(w)),
+      go: (k) => void (seen[`go ${k}`] = logRowsOf(w)),
+    });
+    expect(await (await batched(w, b.run)).writing).toMatchObject({ kind: "done" });
+    const names = ["merge", "file gone.txt", "file a.txt", "file new/c.txt", "stream", "staged a.txt", "staged new/c.txt"];
+    // Both files with bytes in the one bytes call, each record sent once every name is logged and before any after row,
+    // and the second once the first's answer is logged (release 12d plan, step 9).
+    expect(b.jobs().filter((j) => j === "putMany")).toEqual(["putMany"]);
+    expect([seen["record 0"], seen["record 1"]]).toEqual([names, [...names, "answer a.txt"]]);
+    for (const [k, rel] of order.entries()) {
+      expect(seen[`go ${k}`]).toEqual([...names, "answer a.txt", "answer new/c.txt", ...order.slice(0, k + 1).map((r) => `after ${r}`)]);
+      expect(seen[`go ${k}`]!.at(-1)).toBe(`after ${rel}`);
+    }
+    expect(logRowsOf(w).at(-1)).toBe("done");
+  });
+
+  // Release 12d plan, step 9: the log of a merge whose bytes go in one stream: the stream's marker, flushed before the
+  // first name; each file's answer from the box, kept for the undo first, then written and flushed before the next file's
+  // record is sent; none for a name the box could not make (Q6). The log's handles are watched by `trace` (above).
+  describe("its log: the stream's marker and each answer (release 12d plan, step 9)", () => {
+    const row = (r: string, n = 1) => [`write ${n} ${r}`, `flush ${n}`, `flushed ${n}`];
+    const watched = (w: CopyWorld) => {
+      trace.watch(path.join(w.folder, "merge-1.jsonl"));
+      return w;
+    };
+    // A merge's answer rows, as written, without their kind.
+    const answersOf = (w: CopyWorld) =>
+      readFileSync(path.join(w.folder, "merge-1.jsonl"), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { row: string; path: string; answer: string; sha256?: string })
+        .filter((r) => r.row === "answer")
+        .map(({ row: _row, ...rest }) => rest);
+    const abc = () => watched(changed({ "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" }));
+
+    it("the marker is flushed before the first name is written", async () => {
+      const w = watched(changed({ "a.txt": "a\n", "b.txt": "b\n" }));
+      expect(await (await batched(w, batchBox().run)).writing).toMatchObject({ kind: "done" });
+      const at = trace.state.events.indexOf("write 1 stream");
+      expect(trace.state.events.slice(at - 3, at + 4)).toEqual([...row("file b.txt"), ...row("stream"), "write 1 staged a.txt"]);
+    });
+
+    it("each answer is written and flushed before the next file's position is sent: with an answer's flush held open, nothing more is sent", async () => {
+      const w = abc();
+      let release!: () => void;
+      trace.state.hold = { row: "answer a.txt", until: new Promise<void>((resolve) => (release = resolve)) };
+      const b = batchBox();
+      const { writing } = await batched(w, b.run);
+      try {
+        await until(() => trace.state.events.includes("held 1"), "the answer's flush");
+        await pause();
+        expect([records(b.events), trace.state.events.at(-1)]).toEqual([["record 0"], "held 1"]);
+      } finally {
+        release();
+      }
+      expect(await writing).toMatchObject({ kind: "done" });
+      expect(records(b.events)).toEqual(["record 0", "record 1", "record 2"]);
+      const at = trace.state.events.indexOf("held 1");
+      expect(trace.state.events.slice(at - 2, at + 2)).toEqual(["write 1 answer a.txt", "flush 1", "held 1", "flushed 1"]);
+    });
+
+    for (const at of ["answer b.txt", "answer c.txt"] as const) {
+      for (const way of ["an answer row written only in part", "an answer row whose flush fails"] as const) {
+        it(`${way} stops the stream, at ${at === "answer c.txt" ? "the last file's" : "a file's"} answer: no later file is sent and the merge is undone`, async () => {
+          const w = abc();
+          const was = state(w.target);
+          if (way === "an answer row whose flush fails") trace.state.sync = at;
+          else trace.state.writes[at] = ["part", "refuse"];
+          const b = batchBox();
+          const got = await (await batched(w, b.run)).writing;
+          expect(got).toMatchObject({ kind: "undone", error: "the disk refused it", changed: [] });
+          expect(records(b.events)).toEqual(at === "answer b.txt" ? ["record 0", "record 1"] : ["record 0", "record 1", "record 2"]);
+          expect(b.jobs().filter((j) => j === "checkMany" || j === "finish")).toEqual([]);
+          expect([state(w.target), logRowsOf(w).at(-1)]).toEqual([was, "undone"]);
+        });
+      }
+    }
+
+    it("ownership is kept before the row is written: with the answer's row failing and the staged file replaced by another before the undo, the replacement is left", async () => {
+      const w = abc();
+      trace.state.writes["answer b.txt"] = ["refuse"];
+      const held = path.join(w.dir, "second-name");
+      let foreign = "";
+      const b = batchBox({
+        at: ({ job, request }) => {
+          if (!removing(w, "b.txt", job, request) || foreign) return;
+          foreign = request!.staged as string;
+          // A second name keeps the box's file, and so its number, in use (as "a part-written file replaced by another
+          // before the undo is left" above).
+          linkSync(foreign, held);
+          unlinkSync(foreign);
+          writeFileSync(foreign, SOMEONE);
+        },
+      });
+      const got = await (await batched(w, b.run)).writing;
+      expect(got).toMatchObject({ kind: "undone", error: "the disk refused it", changed: [] });
+      expect([foreign !== "", readFileSync(foreign, "utf8"), tmpIn(w.target)]).toEqual([true, SOMEONE, [path.relative(w.target, foreign)]]);
+      expect(logRowsOf(w).at(-1)).toBe("undone");
+    });
+
+    it("logs made with its hash, taken, failed with the written hash for a wrong hash, failed with no hash for a write failure with an identity, failed with no hash for a write failure with no identity (the name still held as sent), and no row for a file the box could not make", async () => {
+      const made = (rel: string) => ({ path: rel, answer: "made", sha256: sha(`${rel}, changed\n`) });
+      const az = () => changed({ "a.txt": "a\n", "z.txt": "z\n" });
+      const clean = az();
+      expect(await (await batched(clean, batchBox().run)).writing).toMatchObject({ kind: "done" });
+      expect(answersOf(clean)).toEqual([made("a.txt"), made("z.txt")]);
+      // Taken: someone's file at z.txt's name.
+      const taken = az();
+      const t = batchBox({ at: ({ job }) => void (job === "putMany" && writeFileSync(stagedOf(taken, "z.txt"), SOMEONE)) });
+      expect(await (await batched(taken, t.run)).writing).toMatchObject({ kind: "undone", error: expect.stringContaining("EEXIST") });
+      expect(answersOf(taken)).toEqual([made("a.txt"), { path: "z.txt", answer: "taken" }]);
+      // A wrong hash: z.txt's source changed after the check.
+      const wrong = az();
+      const h = batchBox({ at: ({ job }) => void (job === "putMany" && writeFileSync(path.join(wrong.work, "z.txt"), "z, changed again\n")) });
+      expect(await (await batched(wrong, h.run)).writing).toMatchObject({ kind: "undone", error: "the box's swap skipped it (staged)" });
+      expect(answersOf(wrong)).toEqual([made("a.txt"), { path: "z.txt", answer: "failed", sha256: sha("z, changed again\n") }]);
+      // A write failing after some bytes, the identity readable or not.
+      for (const how of ["write", "write, no identity"] as const) {
+        const w = changed({ "a.txt": "a\n", "m.txt": "m\n", "z.txt": "z\n" });
+        w.writer("m.txt", big(0x6d));
+        let named: unknown = "unset";
+        const f = batchBox({ program: forPut(fault("m.txt.tachikoma-restore", how)), at: ({ job, request }) => void (removing(w, "m.txt", job, request) && (named = request!.file)) });
+        expect(await (await batched(w, f.run)).writing).toMatchObject({ kind: "undone", error: "ENOSPC: no space left on device, write" });
+        expect(answersOf(w)).toEqual([made("a.txt"), { path: "m.txt", answer: "failed" }]);
+        // Removed by the identity the box gave; with none, by its name, the name still held as sent.
+        if (how === "write") expect(named).toMatch(IDENTITY);
+        else expect(named).toBeUndefined();
+      }
+      // Not made: z.txt's create failing for another reason than a name taken.
+      const notMade = az();
+      const n = batchBox({ program: forPut(fault("z.txt.tachikoma-restore", "create")) });
+      expect(await (await batched(notMade, n.run)).writing).toMatchObject({ kind: "undone", error: expect.stringContaining("EACCES") });
+      expect(answersOf(notMade)).toEqual([made("a.txt")]);
+    });
+
+    it("a merge of one changed file through a box goes the batched way: its log has the marker and one answer", async () => {
+      const w = changed({ "a.txt": "a\n" });
+      const b = batchBox();
+      expect(await (await batched(w, b.run)).writing).toMatchObject({ kind: "done" });
+      expect(b.jobs()).toContain("putMany");
+      expect(logRowsOf(w)).toEqual(["merge", "file a.txt", "stream", "staged a.txt", "answer a.txt", "after a.txt", "done"]);
+    });
+
+    const unstreamed: [string, (t: TestContext) => Promise<{ log: string; jobs?: string[] }>][] = [
+      [
+        "a batch of deletes",
+        async () => {
+          const w = copyWorld({ "d1.txt": "1\n", "d2.txt": "2\n" });
+          for (const n of ["d1", "d2"]) unlinkSync(path.join(w.work, `${n}.txt`));
+          const b = batchBox();
+          expect(await (await batched(w, b.run)).writing).toMatchObject({ kind: "done" });
+          return { log: path.join(w.folder, "merge-1.jsonl"), jobs: b.jobs() };
+        },
+      ],
+      [
+        "a case-only rename through a box",
+        async (t) => {
+          const w = copyWorld({ "Readme.md": "hello\n" });
+          if (!w.manifest.ignoresCase) t.skip("this test's folder does not ignore letter case");
+          renameSync(path.join(w.work, "Readme.md"), path.join(w.work, "README.md"));
+          const { got } = await write(w, "box");
+          expect(got).toMatchObject({ kind: "done" });
+          return { log: logOf(got) };
+        },
+      ],
+      ...(["box, one at a time", "host"] as const).map((via): (typeof unstreamed)[number] => [
+        via === "host" ? "a write on the host" : "a box without the batched jobs",
+        async () => {
+          const w = copyWorld({ "a.txt": "a\n" });
+          w.writer("a.txt", "a, changed\n");
+          w.writer("new/c.txt", "c\n");
+          const { got } = await write(w, via);
+          expect(got).toMatchObject({ kind: "done" });
+          return { log: logOf(got) };
+        },
+      ]),
+    ];
+    for (const [name, how] of unstreamed) {
+      it(`${name} logs no marker and no answer`, async (t) => {
+        const { log, jobs } = await how(t);
+        // The batch of deletes went the batched way, with no bytes call.
+        if (jobs) expect([jobs.includes("startMany"), jobs.includes("putMany")]).toEqual([true, false]);
+        expect(rows(log).filter((r) => r === "stream" || r.startsWith("answer"))).toEqual([]);
+        expect(rows(log).at(-1)).toBe("done");
+      });
+    }
+  });
+});
+
 // The fast-merge plan, step 10b: a batched write holds its log open, one open and one close, every row still flushed
 // before its step; the "done" row, the undo and everything after the write use addRow, one open and close a row. The
 // log's handles are watched by `trace` (above); handle 1 is the batched write's, as startLog writes its first row under
@@ -1935,17 +2567,13 @@ describe("the merge log held open for a batched write (the fast-merge plan, step
   const abc = (w: CopyWorld) => ["a.txt", "b.txt", "c.txt"].map((rel) => read(w, rel));
   // A row written and flushed on handle `n`.
   const row = (r: string, n = 1) => [`write ${n} ${r}`, `flush ${n}`, `flushed ${n}`];
-  // The box's steps that rows come before, put in the trace's timeline: start many, the first bytes call, each go.
+  // The box's steps that rows come before, put in the trace's timeline: start many, the bytes call, each go.
   const marked = (more: BoxHooks = {}): BoxHooks => {
-    let bytes = false;
     return {
       ...more,
       at: (call) => {
         if (call.job === "startMany") trace.state.events.push("box startMany");
-        if (call.job === "raw in" && !bytes) {
-          bytes = true;
-          trace.state.events.push("box raw in");
-        }
+        if (call.job === "putMany") trace.state.events.push("box putMany");
         return more.at?.(call);
       },
       go: (k, nth) => {
@@ -1991,7 +2619,7 @@ describe("the merge log held open for a batched write (the fast-merge plan, step
       marked({
         at: ({ job }) => {
           if (job === "startMany") seen.start = logRowsOf(w);
-          if (job === "raw in" && !seen.bytes) seen.bytes = logRowsOf(w);
+          if (job === "putMany") seen.bytes = logRowsOf(w);
         },
       }),
     );
@@ -2002,10 +2630,14 @@ describe("the merge log held open for a batched write (the fast-merge plan, step
       ...row("file b.txt"),
       ...row("file c.txt"),
       "box startMany",
+      ...row("stream"),
       ...row("staged a.txt"),
       ...row("staged b.txt"),
       ...row("staged c.txt"),
-      "box raw in",
+      "box putMany",
+      ...row("answer a.txt"),
+      ...row("answer b.txt"),
+      ...row("answer c.txt"),
       ...row("after a.txt"),
       "go 0",
       ...row("after b.txt"),
@@ -2021,12 +2653,12 @@ describe("the merge log held open for a batched write (the fast-merge plan, step
     ]);
     // Read by the test's own handle while the write held the log.
     const firsts = ["merge", "file a.txt", "file b.txt", "file c.txt"];
-    expect([seen.start, seen.bytes]).toEqual([firsts, [...firsts, "staged a.txt", "staged b.txt", "staged c.txt"]]);
+    expect([seen.start, seen.bytes]).toEqual([firsts, [...firsts, "stream", "staged a.txt", "staged b.txt", "staged c.txt"]]);
   });
 
   for (const [at, step] of [
     ["file b.txt", "box startMany"],
-    ["staged b.txt", "box raw in"],
+    ["staged b.txt", "box putMany"],
     ["after b.txt", "go 1"],
   ] as const) {
     for (const way of ["is written in part and then refused", "has its flush refused"] as const) {
@@ -2090,7 +2722,10 @@ describe("the merge log held open for a batched write (the fast-merge plan, step
       else {
         // The sandbox off: the undo's first box call is never sent; the log keeps every row written, and no last row.
         expect(b.events.slice(b.events.indexOf("kill failed") + 1)).toEqual([]);
-        expect([log.ended, logRowsOf(w)]).toEqual([undefined, ["merge", "file a.txt", "file b.txt", "file c.txt", "staged a.txt", "staged b.txt", "staged c.txt", "after a.txt", "after b.txt"]]);
+        expect([log.ended, logRowsOf(w)]).toEqual([
+          undefined,
+          ["merge", "file a.txt", "file b.txt", "file c.txt", "stream", "staged a.txt", "staged b.txt", "staged c.txt", "answer a.txt", "answer b.txt", "answer c.txt", "after a.txt", "after b.txt"],
+        ]);
       }
     });
   }
@@ -2138,7 +2773,7 @@ describe("the merge log held open for a batched write (the fast-merge plan, step
       .filter(Boolean)
       .map((l) => JSON.parse(l) as { row: string; path?: string })
       .map((r) => (r.path === undefined ? r.row : `${r.row} ${r.path}`));
-    expect(named).toEqual(["merge", "file a.txt", "file b.txt", "file c.txt", "staged a.txt", "staged b.txt", "staged c.txt", "after a.txt", "after b.txt"]);
+    expect(named).toEqual(["merge", "file a.txt", "file b.txt", "file c.txt", "stream", "staged a.txt", "staged b.txt", "staged c.txt", "answer a.txt", "answer b.txt", "answer c.txt", "after a.txt", "after b.txt"]);
   });
 
   it("never holds the log open for the host's or the box's one-at-a-time writes: one row a handle", async () => {

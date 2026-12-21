@@ -15,7 +15,8 @@
 // or undone. A file's "after" row is written only once the file before it was moved into place, so a later file's
 // "after" row, or the done row, says the files before it with their own "after" row were moved; a file written one at a
 // time logs its next file's row after that move too, so that row says the same of a file with its "after" row. A batched
-// write (the fast-merge plan, step 5) logs every file's row, then every staged name, then each "after" in turn.
+// write (the fast-merge plan, step 5) logs every file's row, then every staged name, then each "after" in turn; with its
+// bytes in one stream (release 12d plan, step 9), the stream's marker before the first name and each answer after them.
 import { type FileHandle, lstat, open, readdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import type { Recorded } from "../core/checkpoints.js";
@@ -32,11 +33,16 @@ export type LogRecord = { path: string; record: Recorded };
 // One row of a log. `missing`: the topmost folder above the file that did not exist when its row was written, from the
 // target, as the path is. `staged` (an undo row's): the file the undo stages to put a file back, named before it is made.
 // `left`: a file the undo leaves alone, changed by someone since; `taken`, after the undone row: the first row's records
-// taken back, so no later launch takes them back again (release 12b plan, step 31; answer 112).
+// taken back, so no later launch takes them back again (release 12b plan, step 31; answer 112). `stream`: a batched
+// write whose bytes go in one stream, written once before its first staged row (release 12d plan, step 9); `answer`: the
+// box's answer for one file's name, in the order the names were staged: made, with the hash of the bytes written; taken;
+// failed, with the written hash only when it was not the planned one. A name the box could not make logs none.
 export type Row =
   | { row: "merge"; target: string; backups: string; records?: LogRecord[] }
   | { row: "file"; path: string; before: Fingerprint; missing?: string }
+  | { row: "stream" }
   | { row: "staged"; path: string; staged: string }
+  | { row: "answer"; path: string; answer: "made" | "taken" | "failed"; sha256?: string }
   | { row: "after"; path: string; after: Fingerprint }
   | { row: "undo"; path: string; staged?: string }
   | { row: "left"; path: string }
@@ -46,6 +52,7 @@ export type Row =
 
 // One file of a log, in the order begun: announced (its row only), named (its staged file named), staged (its "after"
 // read back), moved (a later row says so: a later file's row or "after" row, once this file has its own "after" row).
+// `answer` and `sha256`: the box's logged answer for its name and the hash it carries, only when so.
 export interface FileStep {
   path: string;
   before: Fingerprint;
@@ -53,17 +60,22 @@ export interface FileStep {
   stage: "announced" | "named" | "staged" | "moved";
   staged?: string;
   after?: Fingerprint;
+  answer?: "made" | "taken" | "failed";
+  sha256?: string;
 }
 
 // What a log says: the target and backups' place from its first row (never from the manifest), each file's stage, the
 // folders the attempt may have made (each file's `missing`), the undo steps so far, and how it ended, if it did. `left`:
-// the files the undo left alone; `taken`: the records were taken back after it ended (answer 112); each only when so.
+// the files the undo left alone; `taken`: the records were taken back after it ended (answer 112); `streamed`: a log
+// with the stream's marker, the paths of its files in the order their staged rows were written, which is the order the
+// names were sent in (the files' list keeps the order of their own rows); each only when so.
 export interface MergeLog {
   file: string;
   attempt: number;
   target: string;
   backups: string;
   records?: LogRecord[];
+  streamed?: string[];
   files: FileStep[];
   made: string[];
   undo: { path: string; staged?: string }[];
@@ -74,6 +86,7 @@ export interface MergeLog {
 
 const windows = process.platform === "win32";
 const NAME = /^merge-(\d+)\.jsonl$/;
+const SHA256 = /^[0-9a-f]{64}$/;
 const logName = (attempt: number) => `merge-${attempt}.jsonl`;
 const NL = "\n".charCodeAt(0);
 
@@ -201,13 +214,19 @@ export async function newestLog(folder: string): Promise<MergeLog | undefined> {
 
 // A log, read. A torn last line, as a crash leaves it, is ignored: what follows the last line break (a row is whole only
 // with its break, step 11's review), and a last line that is not a row; any other line that is not a row, or a log
-// whose first row does not name its target, is refused.
+// whose first row does not name its target, is refused. A streamed log is refused with the same words, wherever the row
+// is, its last whole row included, when it is not what its write can leave (release 12d plan, step 9; Q7): every file's
+// row, then the marker once, before any staged row; each name staged once, every name before any answer; then the
+// answers in the staged order, none skipped, none after a taken or failed one; an "after" row, a delete's included,
+// only once every staged name has its made answer (step 9's review; Codex reviews, answers.md items 50 and 54); the done
+// row only once every file has its after row too (PR #39 review, answers.md item 66). A log with no marker is read as
+// before.
 export async function readLog(file: string): Promise<MergeLog> {
   const lines = (await readFile(file, "utf8")).split("\n");
   lines.pop();
   const rows = lines.map(parse);
   if (rows.at(-1) === undefined) rows.pop();
-  if (rows.includes(undefined)) throw new Error(`${file} has a line that is not a merge log row`);
+  if (rows.includes(undefined)) throw notRow(file);
   const [head, ...rest] = rows as Row[];
   if (head?.row !== "merge") throw noFirstRow(file);
   const log: MergeLog = { file, attempt: Number(NAME.exec(path.basename(file))?.[1]), target: head.target, backups: head.backups, ...(head.records && { records: head.records }), files: [], made: [], undo: [] };
@@ -217,19 +236,43 @@ export async function readLog(file: string): Promise<MergeLog> {
     return step;
   };
   let waiting: FileStep | undefined;
+  // A streamed log's: whether a staged row was read, the answers read so far, and whether one ended the stream.
+  let named = false;
+  let answered = 0;
+  let stopped = false;
   for (const row of rest) {
     if (log.ended) {
       if (row.row === "taken") log.taken = true;
       continue;
     }
     if (row.row === "file") {
+      // Every file's row comes before the stream's marker (step 9's review, answers.md item 25).
+      if (log.streamed) throw notRow(file);
       const last = log.files.at(-1);
       if (last?.after !== undefined) last.stage = "moved";
       log.files.push({ path: row.path, before: row.before, ...(row.missing === undefined ? {} : { missing: row.missing }), stage: "announced" });
       if (row.missing !== undefined && !log.made.includes(row.missing)) log.made.push(row.missing);
-    } else if (row.row === "staged") Object.assign(stepOf(row.path), { stage: "named", staged: row.staged });
-    else if (row.row === "after") {
+    } else if (row.row === "stream") {
+      if (log.streamed || named) throw notRow(file);
+      log.streamed = [];
+    } else if (row.row === "staged") {
+      if (log.streamed) {
+        if (answered > 0 || log.streamed.includes(row.path)) throw notRow(file);
+        log.streamed.push(row.path);
+      }
+      named = true;
+      Object.assign(stepOf(row.path), { stage: "named", staged: row.staged });
+    } else if (row.row === "answer") {
+      // Only for the next staged name that has no answer yet.
+      if (!log.streamed || stopped || log.streamed[answered] !== row.path) throw notRow(file);
+      answered++;
+      stopped = row.answer !== "made";
+      Object.assign(stepOf(row.path), { answer: row.answer, ...(row.sha256 !== undefined && { sha256: row.sha256 }) });
+    } else if (row.row === "after") {
       const step = stepOf(row.path);
+      // No file of a streamed log, a delete's included, is read back before every staged name has its answer, each one
+      // made: the finish begins only then (answers.md items 25, 50 and 54).
+      if (log.streamed && (stopped || answered < log.streamed.length)) throw notRow(file);
       // The file whose "after" row came last is the only one an earlier row has not already marked (Codex's review).
       if (waiting !== undefined && waiting !== step) waiting.stage = "moved";
       waiting = step;
@@ -238,6 +281,9 @@ export async function readLog(file: string): Promise<MergeLog> {
     else if (row.row === "undo") log.undo.push(row.staged === undefined ? { path: row.path } : { path: row.path, staged: row.staged });
     else if (row.row === "left") (log.left ??= []).push(row.path);
     else if (row.row === "done" || row.row === "undone") {
+      // A streamed log's done row comes only once every staged name has its made answer and every file, a delete's
+      // included, its after row: the done row follows the finish, which reads every file back (PR #39 review, P1).
+      if (row.row === "done" && log.streamed && (stopped || answered < log.streamed.length || log.files.some((f) => f.after === undefined))) throw notRow(file);
       const last = log.files.at(-1);
       if (row.row === "done" && last) last.stage = "moved";
       log.ended = row.row;
@@ -248,6 +294,7 @@ export async function readLog(file: string): Promise<MergeLog> {
 
 const line = (row: Row) => `${JSON.stringify(row)}\n`;
 const noFirstRow = (file: string) => new Error(`${file} has no first row naming the folder it writes into`);
+const notRow = (file: string) => new Error(`${file} has a line that is not a merge log row`);
 
 // The numbers of the logs in a writer's folder; none when the folder is not there.
 async function attempts(folder: string): Promise<number[]> {
@@ -270,8 +317,17 @@ function parse(text: string): Row | undefined {
         return str(r.target) && str(r.backups) && (r.records === undefined || (Array.isArray(r.records) && r.records.every(recordOf))) ? r : undefined;
       case "file":
         return str(r.path) && print(r.before) && (r.missing === undefined || str(r.missing)) ? r : undefined;
+      case "stream":
+        return Object.keys(r).length === 1 ? r : undefined;
       case "staged":
         return str(r.path) && str(r.staged) ? r : undefined;
+      case "answer":
+        if (!str(r.path)) return undefined;
+        // A hash with every made answer, in the form the box's answer is checked for (boxWorkspace.ts, SHA256); none
+        // with a taken one; with a failed one only when given.
+        if (r.answer === "made") return str(r.sha256) && SHA256.test(r.sha256) ? r : undefined;
+        if (r.answer === "taken") return r.sha256 === undefined ? r : undefined;
+        return r.answer === "failed" && (r.sha256 === undefined || str(r.sha256)) ? r : undefined;
       case "after":
         return str(r.path) && print(r.after) ? r : undefined;
       case "undo":

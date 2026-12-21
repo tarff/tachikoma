@@ -9,6 +9,7 @@ import { restoreCode } from "../../src/core/restore.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
 import { outsideCopy } from "../../src/core/writerText.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
+import type { ManyKnown } from "../../src/exec/workspace.js";
 import { pathsFor } from "../../src/hooks/tools.js";
 import type { StagedStep } from "../../src/sandbox/apply.js";
 import { BoxWorkspace, LOADER, TAKE, TALK } from "../../src/sandbox/boxWorkspace.js";
@@ -239,6 +240,30 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     expect(taken.map((t) => (t.kind === "file" ? t.sha256 : t.kind))).toEqual(inBox);
     expect(await readFile(to[0]!)).toEqual(every);
     expect(await readFile(to[1]!, "utf8")).toBe(crlf);
+  });
+
+  // Release 12d plan, step 7: a batched swap's bytes in one call held open (putMany), through a real box.
+  it("a merge's bytes in one stream: a file of every byte value and a CRLF file land byte for byte, with the hashes the box gives", async (ctx) => {
+    const { box } = await realBox(ctx, {});
+    const root = `/tmp/put-${randomUUID()}`;
+    expect((await box.exec(`mkdir ${root} && cd ${root} && printf 'old' > every.bin && printf 'old' > crlf.txt`, "/")).code).toBe(0);
+    const counted = counting();
+    const ws = new BoxWorkspace(box.id, counted.run, root);
+    const copies = copiesIn();
+    const every = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    const crlf = "one\r\ntwo\r\n\r\nend";
+    const files = [];
+    for (const [name, body] of [["every.bin", every], ["crlf.txt", crlf]] as const) {
+      files.push({ abs: `${root}/${name}`, bytes: await copies.copy(body, 0o644), expect: await expectOf(ws, `${root}/${name}`) });
+    }
+    const told = new Map<number, ManyKnown[]>();
+    expect(await ws.swapMany(files, { known: (k, what) => void told.set(k, [...(told.get(k) ?? []), what]) })).toEqual({ kind: "done" });
+    expect(counted.batched()).toEqual({ startMany: 1, putMany: 1, checkMany: 1, finish: 1 });
+    const sums = await box.exec(`sha256sum ${root}/every.bin ${root}/crlf.txt`, "/");
+    expect(sums.code).toBe(0);
+    const inBox = sums.stdout.trim().split("\n").map((line) => line.split(/\s+/)[0]);
+    expect(inBox).toEqual([every, crlf].map((b) => createHash("sha256").update(b).digest("hex")));
+    expect([0, 1].map((k) => told.get(k)!.at(-1))).toEqual(inBox.map((sha256) => ({ kind: "file", file: expect.stringMatching(/^\d+:\d+$/), sha256 })));
   });
 
   // The take's own program, by the process number its own group file holds: the file's existing pattern for "a helper
@@ -515,8 +540,8 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     unlinkSync(path.join(first.work, "gone.txt"));
     counted.jobs.length = 0;
     expect(await merger.merge(first, backupsPlace({ kind: "session", data: merger.data }, "s1", "t2"))).toMatchObject({ kind: "done" });
-    // The fast-merge plan, step 5: the write went the batched way.
-    expect(counted.batched()).toEqual({ startMany: 1, checkMany: 1, finish: 1 });
+    // The fast-merge plan, step 5: the write went the batched way, its bytes in one call (release 12d plan, step 7).
+    expect(counted.batched()).toEqual({ startMany: 1, putMany: 1, checkMany: 1, finish: 1 });
     expect([await ws.readText("/work/a.txt"), await ws.readText("/work/new/c.txt"), (await ws.look("/work/gone.txt")).kind]).toEqual(["a, changed\n", "c\n", "absent"]);
     // The added file has the writer's copy's own bits, as this machine reads them, with no executable bit (answers.md,
     // answer 32); /work holds the bits on this PC (the step 13 tests above).
@@ -553,7 +578,7 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
     const copy = await merger.copy("t2");
     writeFileSync(path.join(copy.work, "a.txt"), "a, changed\n");
     expect(await merger.merge(copy, backupsPlace({ kind: "project", project: folder }, "s1", "t2"))).toMatchObject({ kind: "done" });
-    expect(counted.batched()).toEqual({ startMany: 1, checkMany: 1, finish: 1 });
+    expect(counted.batched()).toEqual({ startMany: 1, putMany: 1, checkMany: 1, finish: 1 });
     const backup = path.join(folder, ".tachikoma", "backups", "s1", "t2", "1", "a.txt");
     expect(readFileSync(backup, "utf8")).toBe("a\n");
     const sh = (command: string) => box.exec(command, "/work");
@@ -614,7 +639,7 @@ describe("BoxWorkspace in real Docker", { timeout: 0 }, () => {
       const backups = { root: tempDir("tachi-boxws-data-"), rel: "copies/s1/backups/t2" };
       await crashAfterMove(writeMerge({ folder: writer, manifest }, { box: ws }, folder, plan, { backups, step: (at, rel) => (at === "moved" && rel === name ? cut() : undefined) }), path.join(writer, "merge-1.jsonl"));
       const log = await readLog(path.join(writer, "merge-1.jsonl"));
-      expect(log.files).toEqual([{ path: name, before: expected, stage: "staged", staged: expect.any(String), after: { kind: "file", sha256, exec: true } }]);
+      expect(log.files).toEqual([{ path: name, before: expected, stage: "staged", staged: expect.any(String), answer: "made", sha256, after: { kind: "file", sha256, exec: true } }]);
       expect((Number.parseInt(await modeOf(name), 8) & 0o100) !== 0).toBe(true);
       expect(await ws.readText(`${folder}/${name}`)).toBe("echo hi\n");
     }
@@ -708,19 +733,39 @@ async function bitOnBothSides(box: DockerExecutor, folder: string): Promise<bool
 }
 
 // The fast-merge plan, step 5: docker, each helper job and the finish noted by name, so a test shows a merge went the
-// batched way: how many start many, check many and finish calls it made.
+// batched way: how many start many, bytes (release 12d plan, step 7), check many and finish calls it made. A framed
+// call (TALK) is named by the job in its header, its first piece, read before the call runs and then given on first.
 function counting() {
   const jobs: string[] = [];
-  const run: DockerRun = (args, o) => {
+  const run: DockerRun = async (args, o = {}) => {
     if (args[0] === "exec" && args[1] === "-i") {
       const program = args[args.indexOf("_") + 1];
-      if (program === TALK) jobs.push("finish");
-      else if (program === LOADER && o?.input) jobs.push((JSON.parse(o.input.toString("utf8")) as { request: { op: string } }).request.op);
+      if (program === TALK && o.feed) {
+        const pieces = o.feed[Symbol.asyncIterator]();
+        const first = await pieces.next();
+        const header = first.done ? undefined : first.value;
+        const op = header ? (JSON.parse(header.subarray(4).toString("utf8")) as { request: { op: string } }).request.op : "";
+        jobs.push(op === "finishMany" ? "finish" : op);
+        let given = !header;
+        const rest: AsyncIterator<Buffer, undefined> = {
+          next: async () => {
+            if (given) return pieces.next();
+            given = true;
+            return { value: header!, done: false };
+          },
+          return: async () => {
+            await pieces.return?.();
+            return { value: undefined, done: true };
+          },
+        };
+        return docker(args, { ...o, feed: { [Symbol.asyncIterator]: () => rest } });
+      }
+      if (program === LOADER && o.input) jobs.push((JSON.parse(o.input.toString("utf8")) as { request: { op: string } }).request.op);
     }
     return docker(args, o);
   };
   const count = (job: string) => jobs.filter((j) => j === job).length;
-  return { run, jobs, batched: () => ({ startMany: count("startMany"), checkMany: count("checkMany"), finish: count("finish") }) };
+  return { run, jobs, batched: () => ({ startMany: count("startMany"), putMany: count("putMany"), checkMany: count("checkMany"), finish: count("finish") }) };
 }
 
 // Release 12b plan, step 16: writers' copies of the folder a real box runs over, taken through it into a data folder of
@@ -763,7 +808,7 @@ function copiesIn() {
   const store = tempDir("tachi-boxws-store-");
   let n = 0;
   return {
-    copy: async (text: string, mode: number) => {
+    copy: async (text: string | Buffer, mode: number) => {
       const from = path.join(store, `copy-${++n}`);
       await writeFile(from, text);
       return { from, sha256: createHash("sha256").update(text).digest("hex"), mode };

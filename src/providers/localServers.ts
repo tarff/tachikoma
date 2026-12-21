@@ -11,12 +11,14 @@ import { FIGURES } from "../memory/hub.js";
 import { type LocalServer, LOOPBACK, OLLAMA_ADDRESS, shownFile } from "../settings.js";
 import { lines } from "../workers/claudeRun.js";
 import {
+  lastLine,
   nothingAnswers,
   notThatServer,
   ready as readyLine,
   type ServerKind,
   startEnded,
   starting,
+  stillNotReady,
   stoppedServer,
   stoppedWaiting,
 } from "./localText.js";
@@ -80,13 +82,30 @@ const rest = (signal: AbortSignal) =>
     () => false,
   );
 
-// One start of a server's command: its program, aborted `ended` once the program has ended, and the outcome the
-// requests that wait for it share.
-interface Start {
+// The still-not-ready note's minute: the first note 60 s after the wait began, then one each minute (release 12d
+// design, section 2).
+const NOTE_MINUTE = 60_000;
+
+// A still-not-ready note's clock (release 12d plan, steps 2 and 3): when its wait began, how many requests wait, the
+// minutes the last note said, the note's timer while a request waits, whether the note is over for good, and the kept
+// output its last line comes from, when Tachikoma has one.
+interface Clock {
   kind: ServerKind;
+  begun: number;
+  waiting: number;
+  said: number;
+  timer?: NodeJS.Timeout;
+  over: boolean;
+  kept?: () => string;
+}
+
+// One start of a server's command: its program, aborted `ended` once the program has ended, and the outcome the
+// requests that wait for it share; its note's clock, with its kept output.
+interface Start extends Clock {
   child: ChildProcess;
   ended: AbortController;
   outcome: Promise<void>;
+  kept: () => string;
 }
 
 // What the program left behind: its exit code (or signal), its kept output, and whether both its output streams
@@ -100,12 +119,15 @@ interface Left {
 export interface LocalServersOptions {
   llamaServer?: LocalServer & { address: string };
   ollamaServer?: LocalServer;
-  // Says a grey line (W120, W121, W126).
+  // Says a grey line (W120, W121, W126, W127a, W127b).
   grey: (line: string) => void;
   // The workspace folder: a start command runs there, as other commands do (src/exec/local.ts).
   cwd: string;
   // What the environment commands get is made from (commandEnv); Tachikoma's own when left out.
   env?: NodeJS.ProcessEnv;
+  // The length of the note's minute in milliseconds, the design's 60 s when left out: a test hook, not a setting
+  // (release 12d plan, A5); src/cli.tsx never sets it.
+  noteMinute?: number;
 }
 
 export class LocalServers {
@@ -114,6 +136,9 @@ export class LocalServers {
   readonly #record = new Set<Start>();
   // Each kind's start that its requests share until it is ready, refused or ended.
   readonly #starting = new Map<ServerKind, Start>();
+  // Each kind's note on a loading server Tachikoma did not start, shared by the requests waiting on it (release 12d
+  // plan, step 3) until it ends.
+  readonly #loadingNotes = new Map<ServerKind, Clock>();
   // Fired at the session's end.
   readonly #closed = new AbortController();
 
@@ -160,8 +185,17 @@ export class LocalServers {
     const until = AbortSignal.any([signal, this.#closed.signal]);
     const seen = await ask(kind, address, until);
     if (seen === "stopped") return until.throwIfAborted();
+    // Ready ends a note on a loading server, as a waiting request's check does; the requests still waiting keep their
+    // own checks. Another server, or the server gone, is left to those checks, as it may answer loading again (second
+    // Codex pass, answers.md items 54 and 55).
+    const note = this.#loadingNotes.get(kind);
+    if (note && seen === "ready") this.#endNote(kind, note);
     if (seen === "ready" || seen === "lost") return;
     if (seen === "other") throw new Error(notThatServer(kind, address, shownFile()));
+    // Nothing there or loading: a start another request made while this check was out is joined, not waited for alone
+    // (release 12d plan, step 3).
+    const meanwhile = this.#starting.get(kind);
+    if (meanwhile) return this.#join(meanwhile, signal);
     if (seen === "loading") return this.#loading(kind, address, signal);
     if (!LOOPBACK.includes(new URL(address).hostname)) return;
     // An empty command is no command (answers.md item 62).
@@ -175,22 +209,64 @@ export class LocalServers {
     if (this.#closed.signal.aborted) return;
     this.#closed.abort();
     for (const start of this.#record) {
+      this.#hush(start);
       killTree(start.child);
       this.#o.grey(stoppedServer(start.kind));
     }
   }
 
   // A server Tachikoma did not start that answers "loading" is waited for, checking again after each pause, and W121
-  // said once it is ready; if it stops answering, the wait ends and nothing is started in its place (A22).
+  // said once it is ready; if it stops answering, the wait ends and nothing is started in its place (A22). Each request
+  // keeps its own checks and its own stop; the note is shared by kind (release 12d plan, step 3): its clock begins when
+  // the first waiting request enters, has no last line, and ends and is forgotten when the last request leaves or any
+  // of them sees ready, another server or the server gone, or a new request's first check (ready) sees ready, so the
+  // next request starts a new clock. A start another request makes ends it too, and each waiting request joins that
+  // start at its next check.
   async #loading(kind: ServerKind, address: string, signal: AbortSignal): Promise<void> {
     const until = AbortSignal.any([signal, this.#closed.signal]);
-    for (;;) {
-      const seen = (await rest(until)) ? await ask(kind, address, until) : "stopped";
-      if (seen === "stopped") throw new Error(stoppedWaiting(kind));
-      if (seen === "other") throw new Error(notThatServer(kind, address, shownFile()));
-      if (seen === "ready") return this.#o.grey(readyLine(kind));
-      if (seen !== "loading") return;
+    let note = this.#joinNote(kind);
+    let stopped = false;
+    try {
+      for (;;) {
+        const seen = (await rest(until)) ? await ask(kind, address, until) : "stopped";
+        stopped = seen === "stopped";
+        if (seen === "stopped") throw new Error(stoppedWaiting(kind));
+        if (seen === "other") throw new Error(notThatServer(kind, address, shownFile()));
+        if (seen === "lost") return;
+        // A start another request made once that server was gone takes the wait over, with its note (PR #39 review,
+        // P3), after the same checks as a new request's first check (answers.md item 68).
+        const meanwhile = this.#starting.get(kind);
+        if (meanwhile) return this.#join(meanwhile, signal);
+        if (seen === "ready") return this.#o.grey(readyLine(kind));
+        if (seen !== "loading") return;
+        // Loading again after its note was ended (a new request's first check saw ready): the note is joined, or begun,
+        // again, as on entering (answers.md item 57).
+        if (note.over) {
+          note.waiting--;
+          note = this.#joinNote(kind);
+        }
+      }
+    } finally {
+      if (--note.waiting === 0 || !stopped) this.#endNote(kind, note);
     }
+  }
+
+  // A waiting request's note on a loading server: the kind's note, or a new clock when there is none, its timer started
+  // by its first waiting request.
+  #joinNote(kind: ServerKind): Clock {
+    let note = this.#loadingNotes.get(kind);
+    if (!note) {
+      note = { kind, begun: performance.now(), waiting: 0, said: 0, over: false };
+      this.#loadingNotes.set(kind, note);
+    }
+    if (note.waiting++ === 0) this.#tick(note);
+    return note;
+  }
+
+  // Ends a note on a loading server for good and forgets it, so the next request starts a new clock.
+  #endNote(kind: ServerKind, note: Clock): void {
+    this.#hush(note);
+    if (this.#loadingNotes.get(kind) === note) this.#loadingNotes.delete(kind);
   }
 
   // Starts the command, unchanged, in the workspace folder, through the shell commands run in, with the environment
@@ -214,13 +290,24 @@ export class LocalServers {
     for (const stream of streams) stream.setEncoding("utf8").on("data", (d: string) => output.write(d));
     const closed = Promise.all(streams.map((stream) => new Promise((resolve) => stream.once("close", resolve))));
     const ended = new AbortController();
-    const start: Start = { kind, child, ended, outcome: Promise.resolve() };
+    const start: Start = {
+      kind,
+      child,
+      ended,
+      outcome: Promise.resolve(),
+      kept,
+      begun: performance.now(),
+      waiting: 0,
+      said: 0,
+      over: false,
+    };
     this.#record.add(start);
     // Its exit code (or signal) once it has ended; a start the system refuses gives its code. Ended at its exit, not
     // once its output closes: a program the command started may hold that open for good (a launcher's server on
     // Windows, seen at this step). From then on its output no longer keeps Tachikoma running.
     const code = new Promise<number | string>((resolve) => {
       const end = (how: number | string) => {
+        this.#hush(start); // before the last check and the output wait
         running.delete(child);
         this.#record.delete(start);
         for (const stream of streams) (stream as Socket).unref();
@@ -230,8 +317,14 @@ export class LocalServers {
       child.on("exit", (exit, sig) => end(exit ?? sig ?? ""));
       child.on("error", (e: NodeJS.ErrnoException) => child.pid === undefined && end(e.code ?? e.message));
     });
+    // A note on a loading server Tachikoma did not start ends here: its waiting requests move onto this start's note at
+    // their next check (PR #39 review, P3).
+    const note = this.#loadingNotes.get(kind);
+    if (note) this.#endNote(kind, note);
     this.#o.grey(starting(kind, address));
+    // Ready, another server, or any error ends the note too.
     start.outcome = this.#wait(start, address, { code, kept, closed }).finally(() => {
+      this.#hush(start);
       if (this.#starting.get(kind) === start) this.#starting.delete(kind);
     });
     start.outcome.catch(() => {}); // every waiter may have stopped
@@ -271,13 +364,52 @@ export class LocalServers {
     throw new Error(startEnded(kind, await left.code, lines(left.kept())));
   }
 
-  // One request's wait for a shared start: its own stop ends only its own wait, with W125 (A12).
+  // One request's wait for a shared start: its own stop ends only its own wait, with W125 (A12). While it waits it
+  // counts towards the start's note (release 12d plan, step 2): the first to wait sets the note's timer, and the last to
+  // leave, whichever way, clears it; stopping never stops the server.
   #join(start: Start, signal: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
-      const onStop = () => reject(new Error(stoppedWaiting(start.kind)));
-      if (signal.aborted) return onStop();
+      if (signal.aborted) return reject(new Error(stoppedWaiting(start.kind)));
+      if (start.waiting++ === 0 && !start.over) this.#tick(start);
+      let left = false;
+      const leave = () => {
+        if (left) return;
+        left = true;
+        if (--start.waiting === 0) clearTimeout(start.timer);
+      };
+      const onStop = () => {
+        leave();
+        reject(new Error(stoppedWaiting(start.kind)));
+      };
       signal.addEventListener("abort", onStop, { once: true });
-      void start.outcome.then(resolve, reject).finally(() => signal.removeEventListener("abort", onStop));
+      void start.outcome.then(resolve, reject).finally(() => {
+        signal.removeEventListener("abort", onStop);
+        leave();
+      });
     });
+  }
+
+  // Sets the note's timer for the next whole minute from the clock's begin time, after the minutes already said. When
+  // it fires it sets the next one first, then says one note for the whole minutes passed by then, the last line taken
+  // afresh from the kept output when there is one: a late firing says one note and skips the minutes missed. Never less
+  // than the minute it was set for, as a timer can fire a millisecond early.
+  #tick(clock: Clock): void {
+    const minute = this.#o.noteMinute ?? NOTE_MINUTE;
+    const next = Math.max(clock.said, Math.floor((performance.now() - clock.begun) / minute)) + 1;
+    clock.timer = setTimeout(
+      () => {
+        clock.said = Math.max(next, Math.floor((performance.now() - clock.begun) / minute));
+        this.#tick(clock);
+        this.#o.grey(stillNotReady(clock.kind, clock.said, clock.kept && lastLine(clock.kept())));
+      },
+      clock.begun + next * minute - performance.now(),
+    );
+  }
+
+  // Ends a note for good: the server answered, the command ended, the wait failed, the last request left a server
+  // Tachikoma did not start, or the session ended.
+  #hush(clock: Clock): void {
+    clock.over = true;
+    clearTimeout(clock.timer);
   }
 }

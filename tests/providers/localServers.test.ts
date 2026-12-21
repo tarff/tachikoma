@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 import { afterAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
+import { FIGURES } from "../../src/memory/hub.js";
 import { LocalServers } from "../../src/providers/localServers.js";
 import * as T from "../../src/providers/localText.js";
 import { shownFile } from "../../src/settings.js";
@@ -151,7 +153,15 @@ type Place = Awaited<ReturnType<typeof place>>;
 async function place(k: Kind, mode: string, port?: number) {
   const dir = mkdtempSync(path.join(FILES, "start-"));
   const at = (name: string) => path.join(dir, name);
-  const files = { ready: at("ready"), open: at("open"), exit: at("exit"), pids: at("pids"), out: at("out"), log: at("log") };
+  const files = {
+    ready: at("ready"),
+    open: at("open"),
+    exit: at("exit"),
+    pids: at("pids"),
+    out: at("out"),
+    log: at("log"),
+    say: at("say"),
+  };
   pidFiles.set(files.pids, 0);
   const p = port ?? (await freePort());
   const env: NodeJS.ProcessEnv = {
@@ -165,6 +175,7 @@ async function place(k: Kind, mode: string, port?: number) {
     [`${k.name}_PIDS`]: files.pids,
     [`${k.name}_OUT`]: files.out,
     [`${k.name}_LOG`]: files.log,
+    [`${k.name}_SAY`]: files.say,
   };
   const program = `"${process.execPath}" "${k.file}" ${p}`;
   const command = process.platform === "win32" ? `& ${program}` : program;
@@ -191,18 +202,31 @@ async function own(p: Place) {
 }
 
 // The server object for one kind's setting, with its grey lines kept. At the test's end it is stopped, every program it
-// started has ended (its record is empty), and every stand-in in a pid file is ended.
-function servers(k: Kind, setting?: { address: string; command?: string }, env?: NodeJS.ProcessEnv, cwd = FILES) {
+// started has ended (its record is empty), and every stand-in in a pid file is ended. `minute` shortens the note's
+// minute (release 12d plan, step 2, A5).
+function servers(
+  k: Kind,
+  setting?: { address: string; command?: string },
+  env?: NodeJS.ProcessEnv,
+  cwd = FILES,
+  minute?: number,
+) {
   const lines: string[] = [];
+  // How many programs were on the record as each line was said, and when it was said (performance.now()).
+  const running: number[] = [];
+  const times: number[] = [];
   const waits = new Set<() => void>();
   const s = new LocalServers({
     ...(setting && { [k.entry]: setting }),
     grey: (line) => {
       lines.push(line);
+      running.push(s.started.length);
+      times.push(performance.now());
       for (const look of waits) look();
     },
     env,
     cwd,
+    noteMinute: minute,
   });
   onTestFinished(async () => {
     s.stop();
@@ -216,10 +240,36 @@ function servers(k: Kind, setting?: { address: string; command?: string }, env?:
       waits.add(look);
       look();
     });
-  return { s, lines, said };
+  // Resolves once `test` holds, looked at now and as each line is said, inside the call that says it.
+  const when = (test: () => boolean) =>
+    new Promise<void>((resolve) => {
+      const look = () => test() && (waits.delete(look), resolve());
+      waits.add(look);
+      look();
+    });
+  // The notes said for this kind so far, in order.
+  const notes = () => lines.flatMap((line) => noteOf(k, line) ?? []);
+  return { s, lines, said, running, times, when, notes };
 }
 // The server object for a place's setting, with its command and its environment.
-const serversAt = (p: Place) => servers(p.k, { address: p.address, command: p.command }, p.env);
+const serversAt = (p: Place, minute?: number) =>
+  servers(p.k, { address: p.address, command: p.command }, p.env, FILES, minute);
+
+// A line as the note for `k` (W127a, W127b): its minutes and its last line, checked against the words themselves; none
+// for any other line.
+interface Note {
+  minutes: number;
+  last?: string;
+}
+const LAST = " Its last line: ";
+function noteOf(k: Kind, line: string): Note | undefined {
+  const time = / is still not ready after (?:60 s|(\d+) min)\./.exec(line);
+  if (!time) return undefined;
+  const minutes = time[1] ? Number(time[1]) : 1;
+  const at = line.indexOf(LAST);
+  const last = at < 0 ? undefined : line.slice(at + LAST.length);
+  return T.stillNotReady(k.kind, minutes, last) === line ? { minutes, last } : undefined;
+}
 
 const live = () => new AbortController().signal;
 const file = shownFile();
@@ -834,6 +884,693 @@ describe("re-check fixes: llama.cpp", () => {
     }, port);
     writeFileSync(hold, "");
     expect(await request).toBe(T.stoppedWaiting(k.kind));
+  });
+});
+
+// Release 12d plan, step 2: the note while a start Tachikoma made is waited for. The note's minute here is
+// RETRY_PAUSE_MS (tests/helpers.ts, 50 ms), shorter than the pause between two checks (FIGURES.startCheck, 100 ms,
+// src/memory/hub.ts), as the gap test needs. Nothing here rests on how fast the PC is: notes are waited for, never
+// timed; the minutes said are checked as rising, and as numbers only where the test holds the clock or counts pauses
+// it can see (the stand-in's logged checks, each one pause after the one before); and "no note" is checked after
+// three minutes by the clock, which a note timer left running would fire within, as Node runs timers in the order
+// they fall due.
+const MINUTE = RETRY_PAUSE_MS;
+const minutesPass = () => pause(3 * MINUTE);
+const minutesOf = (notes: Note[]) => notes.map((n) => n.minutes);
+const expectRising = (minutes: number[]) =>
+  expect(minutes.every((m, i) => i === 0 || m > minutes[i - 1]!), `minutes said: ${minutes.join(", ")}`).toBe(true);
+// The checks the stand-in at `p` has logged; `checked` resolves once there are `n`, told by a watch on its folder.
+const checks = (p: Place) => text(p.files.log).split("\n").length - 1;
+function checked(p: Place, n: number): Promise<void> {
+  return new Promise((resolve) => {
+    const watcher = watch(p.dir, () => look());
+    onTestFinished(() => watcher.close());
+    const look = () => {
+      if (checks(p) < n) return;
+      watcher.close();
+      resolve();
+    };
+    look();
+  });
+}
+
+describe("the still-not-ready note (release 12d plan, step 2)", () => {
+  const k = LLAMA;
+
+  it("says a note each minute while a started llama.cpp keeps answering Loading model, the minutes rising, a note after its line was printed carrying that line", async () => {
+    const p = await place(k, "");
+    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const request = s.ready(k.kind, live());
+    await written(p.files.out, listening(p.port));
+    const from = notes().length;
+    await when(() => notes().slice(from).some((n) => n.last === listening(p.port)));
+    // A check answered "Loading model" (the stand-in logs each before answering), and the notes go on after it.
+    await checked(p, 1);
+    const answered = notes().length;
+    await when(() => notes().length >= answered + 2);
+    writeFileSync(p.files.ready, "");
+    await request;
+    expect(lines[0]).toBe(T.starting(k.kind, p.address));
+    expect(lines.at(-1)).toBe(T.ready(k.kind));
+    expect(lines.slice(1, -1)).toHaveLength(notes().length);
+    expectRising(minutesOf(notes()));
+  });
+
+  it("says the note for a server that takes the connection and never answers", async () => {
+    const p = await place(k, "silent");
+    const { s, when, notes } = serversAt(p, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    await written(p.files.out, `made-up: holding GET ${k.at}`);
+    // Notes go on while that one check is held unanswered: the clock is the note's own. (The quick checks before the
+    // port opened are not counted on.)
+    const held = notes().length;
+    await when(() => notes().length >= held + 3);
+    expect(text(p.files.out).split("made-up: holding").length - 1).toBe(1);
+    expectRising(minutesOf(notes()));
+    writeFileSync(p.files.exit, "");
+    shownLines(await request, k, 0);
+  });
+
+  it("says the note for an Ollama whose port stays closed, with Ollama's name", async () => {
+    const p = await place(OLLAMA, "");
+    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const request = s.ready("ollama", live());
+    await written(p.files.out, STARTED);
+    const from = notes().length;
+    await when(() => notes().slice(from).some((n) => n.last === STARTED));
+    writeFileSync(p.files.ready, "");
+    await request;
+    expect(lines[0]).toBe(T.starting("ollama", p.address));
+    expect(lines.at(-1)).toBe(T.ready("ollama"));
+    expect(lines.slice(1, -1).every((line) => noteOf(OLLAMA, line))).toBe(true);
+    expect(lines.slice(1, -1).length).toBeGreaterThan(0);
+    expectRising(minutesOf(notes()));
+  });
+
+  it("leaves the last line off while the command has printed nothing", async () => {
+    const p = await place(k, "quiet");
+    const { s, when, notes } = serversAt(p, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    await when(() => notes().length >= 3);
+    expect(text(p.files.out)).toBe("");
+    expect(notes().map((n) => n.last)).toEqual([undefined, undefined, undefined]);
+    s.stop();
+    expect(await request).toBe(T.stoppedWaiting(k.kind));
+  });
+
+  it("takes the last line afresh at each note", async () => {
+    const p = await place(k, "quiet");
+    const { s, when, notes } = serversAt(p, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    for (const line of ["made-up: first", "made-up: second"]) {
+      appendFileSync(p.files.say, `${line}\n`);
+      await written(p.files.out, line);
+      const from = notes().length;
+      await when(() => notes().slice(from).some((n) => n.last === line));
+    }
+    // In order: none while nothing was printed, then the first line, then the second, never the first again.
+    const lasts = notes().map((n) => n.last);
+    const changes = lasts.filter((last, i) => i === 0 || last !== lasts[i - 1]);
+    expect(changes.filter((last) => last !== undefined)).toEqual(["made-up: first", "made-up: second"]);
+    expect(changes.indexOf(undefined)).toBeLessThanOrEqual(0);
+    expectRising(minutesOf(notes()));
+    s.stop();
+    expect(await request).toBe(T.stoppedWaiting(k.kind));
+  });
+
+  it("five requests sharing one start get one note per minute, not five", async () => {
+    const p = await place(k, "");
+    const { s, when, notes, said } = serversAt(p, MINUTE);
+    const requests = Array.from({ length: 5 }, () => s.ready(k.kind, live()));
+    await said(T.starting(k.kind, p.address));
+    await when(() => notes().length >= 3);
+    expectRising(minutesOf(notes()));
+    writeFileSync(p.files.ready, "");
+    await Promise.all(requests);
+    expect(p.starts()).toBe(1);
+  });
+
+  it("goes quiet when the last waiting request stops, and the server goes on starting", async () => {
+    const p = await place(k, "");
+    const { s, lines, when, notes, said } = serversAt(p, MINUTE);
+    const callers = [new AbortController(), new AbortController()];
+    const requests = callers.map((c) => failure(s.ready(k.kind, c.signal)));
+    await when(() => notes().length >= 1);
+    callers[0]!.abort();
+    expect(await requests[0]).toBe(T.stoppedWaiting(k.kind));
+    // One request still waits, so the notes go on.
+    const one = notes().length;
+    await when(() => notes().length > one);
+    callers[1]!.abort();
+    expect(await requests[1]).toBe(T.stoppedWaiting(k.kind));
+    const quiet = lines.length;
+    // Four more checks: at least three pauses of FIGURES.startCheck, six of the note's minutes.
+    await checked(p, checks(p) + 4);
+    expect(lines.length).toBe(quiet);
+    writeFileSync(p.files.ready, "");
+    await said(T.ready(k.kind));
+    expect(lines.slice(quiet)).toEqual([T.ready(k.kind)]);
+    expect(p.starts()).toBe(1);
+  });
+
+  it("a request that joins again gets the next note at the next whole minute from the start, with the time from the start", async () => {
+    const p = await place(k, "");
+    const { s, lines, times, when, notes } = serversAt(p, MINUTE);
+    const caller = new AbortController();
+    const first = failure(s.ready(k.kind, caller.signal));
+    await when(() => notes().length >= 2);
+    caller.abort();
+    expect(await first).toBe(T.stoppedWaiting(k.kind));
+    const last = notes().at(-1)!.minutes;
+    const before = notes().length;
+    const quiet = lines.length;
+    // Four more checks: at least three pauses of FIGURES.startCheck after the last note, so at least `last` + 6 minutes
+    // from the start by the time the request joins again.
+    await checked(p, checks(p) + 4);
+    expect(lines.length).toBe(quiet);
+    // The join is made in the middle of a minute counted from the start's begin time, which is when W120 was said (the
+    // begin time is set in the same synchronous step). This process is held there by a wait (not work), again if it
+    // woke too far from the middle. The note must then come at the next whole minute from the begin time, about half a
+    // minute after the join, not one minute after the join. A timer of the test's own, set halfway between those two
+    // moments, tells which came: Node runs timers in the order they fall due, however slow the PC is.
+    const begun = times[lines.indexOf(T.starting(k.kind, p.address))]!;
+    const phase = () => ((performance.now() - begun) % MINUTE) / MINUTE;
+    do {
+      let middle = begun + (Math.floor((performance.now() - begun) / MINUTE) + 0.5) * MINUTE;
+      if (middle < performance.now()) middle += MINUTE;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, middle - performance.now());
+    } while (Math.abs(phase() - 0.5) > 0.15);
+    const join = performance.now();
+    const minute = Math.floor((join - begun) / MINUTE) + 1; // the next whole minute from the start
+    const again = s.ready(k.kind, live());
+    const halfway = pause((begun + minute * MINUTE + join + MINUTE) / 2 - performance.now()).then(() => notes().length);
+    expect(lines.length).toBe(quiet); // no note at the join itself
+    expect(await halfway).toBeGreaterThan(before);
+    expect(notes()[before]!.minutes).toBeGreaterThanOrEqual(minute);
+    // One minute's margin below `last` + 6 for timers that fire a millisecond early.
+    expect(notes()[before]!.minutes).toBeGreaterThanOrEqual(last + (3 * FIGURES.startCheck) / MINUTE - 1);
+    expectRising(minutesOf(notes()));
+    writeFileSync(p.files.ready, "");
+    await again;
+  });
+
+  it("a late firing says one note with the minutes passed by then, skipping the ones missed", async () => {
+    const p = await place(k, "");
+    const { s, when, notes } = serversAt(p, MINUTE);
+    const request = s.ready(k.kind, live());
+    // Inside the call that says the first note, this process is held for four minutes (a wait, not work), so the next
+    // firing comes late: by then at least the first note's minutes + 3 have passed.
+    let held = 0;
+    await when(() => {
+      const note = notes()[0];
+      if (!note) return false;
+      held = note.minutes;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 4 * MINUTE);
+      return true;
+    });
+    await when(() => notes().length >= 3);
+    expect(notes()[1]!.minutes).toBeGreaterThanOrEqual(held + 3);
+    expectRising(minutesOf(notes()));
+    writeFileSync(p.files.ready, "");
+    await request;
+  });
+
+  it("says no note after the server is ready", async () => {
+    const p = await place(k, "");
+    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const request = s.ready(k.kind, live());
+    await when(() => notes().length >= 1);
+    writeFileSync(p.files.ready, "");
+    await request;
+    const ready = lines.length;
+    expect(lines.at(-1)).toBe(T.ready(k.kind));
+    await minutesPass();
+    expect(lines.length).toBe(ready);
+  });
+
+  it("says no note between the command's end and W124", async () => {
+    // The gap: the launcher exits while its child holds the output open, so the output wait lasts its whole pause.
+    expect(MINUTE).toBeLessThan(FIGURES.startCheck);
+    const address = `http://127.0.0.1:${await freePort()}`;
+    const p = await place(k, "");
+    const hold = path.join(p.dir, "hold");
+    const command = commandOf(process.execPath, LAUNCHER, p.files.pids, path.join(p.dir, "go"), path.join(p.dir, "result"), hold);
+    const { s, lines, running, when, notes } = servers(k, { address, command }, BASE_ENV, FILES, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    await when(() => notes().length >= 1);
+    writeFileSync(hold, "");
+    expect(shownLines(await request, k, 0).split("\n")).toContain("made-up: launched");
+    // Every note was said while the program was still on the record.
+    const onRecord = lines.flatMap((line, i) => (noteOf(k, line) ? [running[i]] : []));
+    expect(onRecord.length).toBeGreaterThan(0);
+    expect(onRecord.every((n) => n! > 0)).toBe(true);
+  });
+
+  it("says no note after another server answers", async () => {
+    const port = await freePort();
+    const p = await place(k, "quiet", port);
+    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    await when(() => notes().length >= 1);
+    await inProcess((_, res) => void res.writeHead(404).end(), port);
+    expect(await request).toBe(T.notThatServer(k.kind, p.address, file));
+    const refused = lines.length;
+    await minutesPass();
+    expect(lines.length).toBe(refused);
+  });
+
+  it("says no note after the session's end", async () => {
+    const p = await place(k, "");
+    const { s, lines, when, notes } = serversAt(p, MINUTE);
+    const request = failure(s.ready(k.kind, live()));
+    await when(() => notes().length >= 1);
+    s.stop();
+    const stopped = lines.length;
+    expect(lines.at(-1)).toBe(T.stoppedServer(k.kind));
+    expect(await request).toBe(T.stoppedWaiting(k.kind));
+    await minutesPass();
+    expect(lines.length).toBe(stopped);
+  });
+});
+
+// Release 12d plan, step 3: the note while a server Tachikoma did not start is loading, and the second look. llama.cpp
+// only: the loading answer is llama.cpp's (answers.md item 60). The server here is one in the test's own process, so
+// the test decides each check's answer; the minute and the "no note" checks are step 2's.
+describe("the note on a loading server Tachikoma did not start (release 12d plan, step 3)", () => {
+  const k = LLAMA;
+
+  it("two requests waiting on a loading server Tachikoma did not start get one note per minute, without a last line", async () => {
+    let ready = false;
+    const server = await inProcess((_, res) => (ready ? answerReady(k, res) : answerLoading(res)));
+    const { s, lines, when, notes } = servers(k, { address: server.address }, undefined, FILES, MINUTE);
+    const requests = [s.ready(k.kind, live()), s.ready(k.kind, live())];
+    await server.asked(2);
+    // One clock says rising minutes; a clock for each request would say each minute twice.
+    await when(() => notes().length >= 3);
+    ready = true;
+    await Promise.all(requests);
+    expectRising(minutesOf(notes()));
+    expect(notes().every((n) => n.last === undefined)).toBe(true);
+    expect(lines.every((line) => noteOf(k, line) || line === T.ready(k.kind))).toBe(true);
+  });
+
+  it("the note ends when the last of them stops, and a later request starts a new clock", async () => {
+    const server = await inProcess((_, res) => answerLoading(res));
+    const { s, lines, times, when, notes } = servers(k, { address: server.address }, undefined, FILES, MINUTE);
+    const callers = [new AbortController(), new AbortController()];
+    const requests = callers.map((c) => failure(s.ready(k.kind, c.signal)));
+    await server.asked(2);
+    // At least four minutes from the clock's begin time once a note says 4 (a timer fires at most about a millisecond
+    // early, and the minutes said are never fewer than the minute it was set for).
+    await when(() => notes().some((n) => n.minutes >= 4));
+    callers[0]!.abort();
+    expect(await requests[0]).toBe(T.stoppedWaiting(k.kind));
+    // One request still waits, so the notes go on.
+    const one = notes().length;
+    await when(() => notes().length > one);
+    callers[1]!.abort();
+    expect(await requests[1]).toBe(T.stoppedWaiting(k.kind));
+    const quiet = lines.length;
+    await minutesPass();
+    expect(lines.length).toBe(quiet);
+    // A later request, told apart from the old clock by the old clock's begin time, not by how long anything took. The
+    // old clock's last note, saying `m` at `t`, puts that begin time at or before `t` less `m` minutes, plus a
+    // millisecond for a timer that fires early (`oldBegun`). Kept, the old clock would make the later request's first
+    // note say at least the minutes from `oldBegun` to when it is said (`fromOld`), less 2 for rounding. A new clock
+    // begins after `join`, which is at least `m` (5 or more here) + 3 minutes of quiet after `oldBegun`, so its note
+    // says at most `fromOld` less 7, or 60 s; `fromOld` is at least 7, so either is at most `fromOld` less 4.
+    const last = lines.findLastIndex((line, i) => i < quiet && noteOf(k, line));
+    const oldBegun = times[last]! - noteOf(k, lines[last]!)!.minutes * MINUTE + 1;
+    const caller = new AbortController();
+    const before = notes().length;
+    const later = failure(s.ready(k.kind, caller.signal));
+    await when(() => notes().length > before);
+    const at = lines.findIndex((line, i) => i >= quiet && noteOf(k, line));
+    const fromOld = (times[at]! - oldBegun) / MINUTE;
+    const minutes = noteOf(k, lines[at]!)!.minutes;
+    expect(minutes, `minutes from the old begin time: ${fromOld}`).toBeLessThanOrEqual(fromOld - 4);
+    caller.abort();
+    expect(await later).toBe(T.stoppedWaiting(k.kind));
+  });
+
+  it("says no note after that server is ready, and none after it goes away", async () => {
+    // Two requests wait. Once the test turns the server, the first check to come is answered (ready, or its connection
+    // dropped: gone) and every later one is held, so the other request still waits while the test listens for notes.
+    for (const turn of ["ready", "gone"] as const) {
+      let turned = false;
+      let answered = false;
+      let hold!: (answer: () => void) => void;
+      const held = new Promise<() => void>((resolve) => (hold = resolve));
+      const server = await inProcess((req, res) => {
+        if (!turned) return answerLoading(res);
+        const answer = () => (turn === "ready" ? answerReady(k, res) : drop(req));
+        if (answered) return hold(answer);
+        answered = true;
+        answer();
+      });
+      const { s, lines, when, notes } = servers(k, { address: server.address }, undefined, FILES, MINUTE);
+      const requests = [s.ready(k.kind, live()), s.ready(k.kind, live())];
+      await server.asked(2);
+      await when(() => notes().length >= 1);
+      turned = true;
+      // The request that saw it goes on (with W121 when ready, no line when gone); the other still waits.
+      await Promise.race(requests);
+      const after = lines.length;
+      await minutesPass();
+      expect(lines.length, turn).toBe(after);
+      (await held)();
+      await Promise.all(requests);
+      if (turn === "ready") expect(lines[after - 1]).toBe(T.ready(k.kind));
+      expect(lines.slice(after).every((line) => !noteOf(k, line)), turn).toBe(true);
+    }
+  });
+
+  // Second Codex pass (answers.md items 54 and 55): a new request's first check that finds the server ready ends the note,
+  // as a waiting request's check does; one that finds it gone, another server or nothing there leaves the note to the
+  // waiting requests' own checks, as the server may answer loading again. The waiting request keeps its own check.
+  const finds = { ready: "that server ready", gone: "that server gone", other: "another server there", nothing: "nothing there" };
+  type Turn = keyof typeof finds;
+  // A server of the test's own answering loading while a request waits on it, until the test holds the next check (the
+  // waiting request's); then each check as `turn` says, or as the phase the test sets. With nothing there, it is closed
+  // once that check is held (new connections refused, the held one open); `reopen` listens again on its port. Then the
+  // new request's first check, its outcome checked.
+  async function heldCheck(turn: Turn) {
+    let phase: "loading" | "hold" | "turn" | "ready" = "loading";
+    let held!: http.ServerResponse;
+    let came!: () => void;
+    const arrived = new Promise<void>((resolve) => (came = resolve));
+    const answer = (req: http.IncomingMessage, res: http.ServerResponse) => {
+      if (phase === "loading") return answerLoading(res);
+      if (phase === "hold") {
+        phase = "turn";
+        held = res;
+        return came();
+      }
+      if (phase === "ready" || turn === "ready") return answerReady(k, res);
+      if (turn === "gone") return drop(req);
+      res.writeHead(404).end();
+    };
+    const listen = async (port = 0) => {
+      const server = http.createServer(answer);
+      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+      onTestFinished(() => {
+        server.closeAllConnections();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      });
+      return server;
+    };
+    const server = await listen();
+    const port = (server.address() as net.AddressInfo).port;
+    const address = `http://127.0.0.1:${port}`;
+    const { s, lines, when, notes } = servers(k, { address }, undefined, FILES, MINUTE);
+    const waiting = s.ready(k.kind, live());
+    waiting.catch(() => {}); // stopped at the test's end when an expectation below fails
+    await when(() => notes().length >= 1);
+    phase = "hold";
+    await arrived;
+    if (turn === "nothing") server.close();
+    const got = await s.ready(k.kind, live()).then(
+      () => "went on",
+      (err: Error) => err.message,
+    );
+    const expected = { ready: "went on", gone: "went on", other: T.notThatServer(k.kind, address, file), nothing: T.nothingAnswers(k.kind, address, file) };
+    expect(got, turn).toBe(expected[turn]);
+    return { address, lines, notes, waiting, held: () => held, set: (p: typeof phase) => (phase = p), reopen: () => listen(port) };
+  }
+
+  it(`says no note after a new request's first check finds ${finds.ready}, while a request's check on that server is held`, async () => {
+    const w = await heldCheck("ready");
+    const after = w.lines.length;
+    await minutesPass();
+    expect(w.lines.length).toBe(after);
+    // The waiting request's own check goes on: answered ready, it says W121 and goes on.
+    answerReady(k, w.held());
+    await w.waiting;
+    expect(w.lines.slice(after)).toEqual([T.ready(k.kind)]);
+  });
+
+  for (const turn of ["gone", "other", "nothing"] as const) {
+    it(`keeps the note after a new request's first check finds ${finds[turn]}, and ends it at the waiting request's own check finding the same`, async () => {
+      const w = await heldCheck(turn);
+      const from = w.notes().length;
+      await minutesPass();
+      expect(w.notes().length, turn).toBeGreaterThan(from);
+      // The held check finds the same: its connection dropped, a 404, or loading and then nothing there at the next.
+      if (turn === "gone") w.held().socket!.destroy();
+      else if (turn === "other") w.held().writeHead(404).end();
+      else answerLoading(w.held());
+      const ended = await w.waiting.then(
+        () => "went on",
+        (err: Error) => err.message,
+      );
+      expect(ended, turn).toBe(turn === "other" ? T.notThatServer(k.kind, w.address, file) : "went on");
+      const after = w.lines.length;
+      await minutesPass();
+      expect(w.lines.length, turn).toBe(after);
+    });
+
+    it(`keeps the note after a new request's first check finds ${finds[turn]}, while the server goes back to loading, until W121`, async () => {
+      const w = await heldCheck(turn);
+      if (turn === "nothing") await w.reopen();
+      w.set("loading");
+      answerLoading(w.held());
+      const from = w.notes().length;
+      await minutesPass();
+      expect(w.notes().length, turn).toBeGreaterThan(from);
+      w.set("ready");
+      await w.waiting;
+      expect(w.lines.at(-1), turn).toBe(T.ready(k.kind));
+      expectRising(minutesOf(w.notes()));
+    });
+  }
+
+  // Answers.md item 57: the note a new request's ready ended comes back, one shared note, when the requests still
+  // waiting find the server loading again.
+  it("brings the note back, one note per minute, when the waiting requests find the server loading again after a new request's first check found it ready, until W121", async () => {
+    // Loading; then the two waiting requests' checks held and the next check, the new request's first, answered ready;
+    // then loading again, the held checks among them; then ready.
+    let phase: "loading" | "hold" | "ready" = "loading";
+    const held: http.ServerResponse[] = [];
+    const server = await inProcess((_, res) => {
+      if (phase === "hold" && held.length < 2) return void held.push(res);
+      if (phase === "loading") return answerLoading(res);
+      answerReady(k, res);
+    });
+    const { s, lines, when, notes } = servers(k, { address: server.address }, undefined, FILES, MINUTE);
+    const waiting = [s.ready(k.kind, live()), s.ready(k.kind, live())];
+    for (const request of waiting) request.catch(() => {}); // stopped at the test's end when an expectation below fails
+    await when(() => notes().length >= 1);
+    phase = "hold";
+    await vi.waitFor(() => expect(held).toHaveLength(2), RETRY);
+    await s.ready(k.kind, live());
+    const from = notes().length;
+    await minutesPass();
+    expect(notes().length).toBe(from); // ended by the new request's ready
+    phase = "loading";
+    for (const res of held) answerLoading(res);
+    await minutesPass();
+    expect(notes().length).toBeGreaterThan(from);
+    // One clock for both: two would say each minute twice.
+    expectRising(minutesOf(notes().slice(from)));
+    phase = "ready";
+    await Promise.all(waiting);
+    expect(lines.at(-1)).toBe(T.ready(k.kind));
+    const after = lines.length;
+    await minutesPass();
+    expect(lines.length).toBe(after);
+  });
+
+  it("a request whose first check comes back after another request began a start joins that start", async () => {
+    // The later request's first check is held by a server of the test's own on the start's port; that server then stops
+    // listening, so the next request's first check finds nothing there and starts the command (quiet: it prints nothing
+    // and opens no port). Only then is the held check answered "loading".
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    let held!: http.ServerResponse;
+    let came!: () => void;
+    const arrived = new Promise<void>((resolve) => (came = resolve));
+    const hold = http.createServer((_, res) => {
+      held = res;
+      came();
+    });
+    await new Promise<void>((resolve) => hold.listen(port, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      hold.closeAllConnections();
+      return new Promise<void>((resolve) => hold.close(() => resolve()));
+    });
+    const p = await place(k, "quiet", port);
+    const { s, said, when, notes } = servers(k, { address, command: p.command }, p.env, FILES, MINUTE);
+    const late = failure(s.ready(k.kind, live()));
+    await arrived;
+    hold.close();
+    const first = failure(s.ready(k.kind, live()));
+    await said(T.starting(k.kind, address));
+    // The held check's connection closes here only after the request has read the answer and acted on it.
+    const read = new Promise((resolve) => held.socket!.once("close", resolve));
+    answerLoading(held);
+    await read;
+    const from = notes().length;
+    await when(() => notes().length >= from + 3);
+    writeFileSync(p.files.exit, "");
+    // Both end with the start's W124: the later request waits on that start, not on a wait of its own.
+    const ended = T.startEnded(k.kind, 0, []);
+    expect(await first).toBe(ended);
+    expect(await late).toBe(ended);
+    expect(p.starts()).toBe(1);
+    expectRising(minutesOf(notes()));
+  });
+
+  // PR #39 review, P3 (answers.md item 67): a request waiting on a loading server Tachikoma did not start moves onto
+  // the note of a start another request makes once that server is gone, so one clock says the note, not two.
+  it("a request waiting on a loading server Tachikoma did not start moves onto the note of a start made after that " +
+    "server went away: one note per minute, until W121", async () => {
+    // A server of the test's own answers loading until a note is said; then the waiting request's next check is held
+    // and that server stops listening, so a new request's first check finds nothing there and starts the command (the
+    // stand-in, loading until its ready file). Once the stand-in listens on the same port, the held check is answered
+    // loading.
+    let hold = false;
+    let held!: http.ServerResponse;
+    let came!: () => void;
+    const arrived = new Promise<void>((resolve) => (came = resolve));
+    const server = http.createServer((_, res) => {
+      if (!hold) return answerLoading(res);
+      held = res;
+      came();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const p = await place(k, "", (server.address() as net.AddressInfo).port);
+    const { s, lines, said, when } = serversAt(p, MINUTE);
+    const waiting = s.ready(k.kind, live());
+    waiting.catch(() => {}); // stopped at the test's end when an expectation below fails
+    await when(() => lines.some((line) => noteOf(k, line)));
+    hold = true;
+    await arrived;
+    server.close();
+    const first = s.ready(k.kind, live());
+    first.catch(() => {});
+    await said(T.starting(k.kind, p.address));
+    const from = lines.indexOf(T.starting(k.kind, p.address)) + 1;
+    const since = () => lines.slice(from).flatMap((line) => noteOf(k, line) ?? []);
+    await written(p.files.out, listening(p.port));
+    answerLoading(held);
+    await when(() => since().length >= 3);
+    writeFileSync(p.files.ready, "");
+    await Promise.all([waiting, first]);
+    // One clock from the start on: two would say the minutes out of order, and each request's check would say W121.
+    expectRising(minutesOf(since()));
+    expect(lines.slice(from).filter((line) => !noteOf(k, line))).toEqual([T.ready(k.kind)]);
+    const after = lines.length;
+    await minutesPass();
+    expect(lines.length).toBe(after);
+  });
+
+  // Answers.md item 68: a waiting request's check that comes back while a start is under way is taken as a new
+  // request's first check takes it: another server is refused and a connection that ends with no answer goes on, before
+  // a start is joined. A server of the test's own answers the waiting request's first check loading and holds its next;
+  // then it stops listening, so a new request's first check finds nothing there and starts the command (quiet: it
+  // prints nothing and opens no port).
+  async function heldWhileStarting() {
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    let checks = 0;
+    let held!: http.ServerResponse;
+    let came!: () => void;
+    const arrived = new Promise<void>((resolve) => (came = resolve));
+    const hold = http.createServer((_, res) => {
+      if (++checks === 1) return answerLoading(res);
+      held = res;
+      came();
+    });
+    await new Promise<void>((resolve) => hold.listen(port, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      hold.closeAllConnections();
+      return new Promise<void>((resolve) => hold.close(() => resolve()));
+    });
+    const p = await place(k, "quiet", port);
+    const { s, lines, said } = servers(k, { address, command: p.command }, p.env);
+    const waiting = s.ready(k.kind, live());
+    waiting.catch(() => {}); // stopped at the test's end when an expectation below fails
+    await arrived;
+    hold.close();
+    const first = failure(s.ready(k.kind, live()));
+    await said(T.starting(k.kind, address));
+    return { s, lines, address, p, waiting, first, held: () => held };
+  }
+
+  it("a waiting request whose check finds another server while a start is under way gives W122, as a new request " +
+    "does", async () => {
+    const w = await heldWhileStarting();
+    // The held check's connection closes here only after the request has read the answer and acted on it; only then
+    // does the start end, so a request that joined it would get its W124.
+    const read = new Promise((resolve) => w.held().socket!.once("close", resolve));
+    w.held().writeHead(404).end();
+    await read;
+    writeFileSync(w.p.files.exit, "");
+    expect(await failure(w.waiting)).toBe(T.notThatServer(k.kind, w.address, file));
+    expect(await w.first).toBe(T.startEnded(k.kind, 0, []));
+  });
+
+  it("a waiting request whose check's connection ends with no answer while a start is under way goes on, as a new " +
+    "request does", async () => {
+    // The start (quiet) never ends: a request that joined it would never go on, and the test would fail by its time
+    // limit, however fast the PC is.
+    const w = await heldWhileStarting();
+    w.held().socket!.destroy();
+    await w.waiting;
+    expect(w.lines).toEqual([T.starting(k.kind, w.address)]);
+    expect(w.s.started).toHaveLength(1);
+    w.s.stop();
+    expect(await w.first).toBe(T.stoppedWaiting(k.kind));
+  });
+
+  it("a request whose first check saw ready goes on at once, though a start made meanwhile still waits", async () => {
+    // As above, but the held check is answered ready, and the start (quiet) never ends: a request that waited on that
+    // start would never go on, and the test would fail by its time limit, however fast the PC is.
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    let held!: http.ServerResponse;
+    let came!: () => void;
+    const arrived = new Promise<void>((resolve) => (came = resolve));
+    const hold = http.createServer((_, res) => {
+      held = res;
+      came();
+    });
+    await new Promise<void>((resolve) => hold.listen(port, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      hold.closeAllConnections();
+      return new Promise<void>((resolve) => hold.close(() => resolve()));
+    });
+    const p = await place(k, "quiet", port);
+    const { s, lines, said } = servers(k, { address, command: p.command }, p.env);
+    const late = s.ready(k.kind, live());
+    await arrived;
+    hold.close();
+    const first = failure(s.ready(k.kind, live()));
+    await said(T.starting(k.kind, address));
+    answerReady(k, held);
+    await late;
+    // It went on with no line of its own, as before step 3; the start still waits.
+    expect(lines).toEqual([T.starting(k.kind, address)]);
+    expect(s.started).toHaveLength(1);
+    s.stop();
+    expect(await first).toBe(T.stoppedWaiting(k.kind));
+  });
+
+  it("says no note after the session's end", async () => {
+    const server = await inProcess((_, res) => answerLoading(res));
+    const { s, lines, when, notes } = servers(k, { address: server.address }, undefined, FILES, MINUTE);
+    const requests = [failure(s.ready(k.kind, live())), failure(s.ready(k.kind, live()))];
+    await server.asked(2);
+    await when(() => notes().length >= 1);
+    s.stop();
+    const stopped = lines.length;
+    for (const request of requests) expect(await request).toBe(T.stoppedWaiting(k.kind));
+    await minutesPass();
+    expect(lines.length).toBe(stopped);
   });
 });
 

@@ -246,9 +246,12 @@ export const removeWriter = removeCopy;
 // removes the leftover boxes and networks first, writers' among them. Then, under each copy's own lock, its parent's
 // taken first (A24), parents before children: a newest log that is neither done nor undone is recovered (recoverMerge,
 // which holds its target's lock and asks whether a box runs over the target); then its children's copies; then, its log
-// not left for later, a copy still under its holding name is settled (settle). Gives back what to say: W79 (with the files
-// changed since, in the same line), W80, or the reader's own words for a newest log it cannot read. `say` is told W78
-// while another process holds a lock waited for. A copy a step cannot get through is left as it is, for a later launch.
+// not left for later, a copy still under its holding name is settled (settle): one whose newest log cannot be read, or
+// whose undo failed (its log left for the next launch; answers.md items 50 and 51), is kept, never removed, or, with no
+// manifest under its holding name, left as it is (release 12d plan, step 10b). Gives back
+// what to say: W79 (with the files changed since, in the same line), W80, or the reader's own words for a newest log it
+// cannot read. `say` is told W78 while another process holds a lock waited for. A copy a step cannot get through is left
+// as it is, for a later launch.
 export async function recoverWriters(o: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal } = {}): Promise<string[]> {
   const data = o.data ?? dataDir();
   const run = o.run ?? docker;
@@ -265,29 +268,35 @@ export async function recoverWriters(o: { data?: string; run?: DockerRun; say?: 
     else if (got.kind === "unread") said.push(got.error);
     // Just undone, or undone earlier by a launch that died before taking the records back (answer 112).
     if (got.kind === "undone" || got.kind === "none") await takeBackRecords(c.folder);
-    return got.kind === "later" ? undefined : { done: got.kind === "done" };
+    // An undo that failed keeps the copy as an unreadable log does: its log is for the next launch (Codex review P1,
+    // answers.md items 50 and 51).
+    const unread = got.kind === "unread" || got.kind === "notUndone";
+    return got.kind === "later" ? undefined : { done: got.kind === "done", unread };
   };
-  await inTrees(dead, recover, (c, done) => settle(c.folder, c.record.id, { ...lock, done, run, boxes: true }));
+  await inTrees(dead, recover, (c, got) => settle(c.folder, c.record.id, { ...lock, ...got, run, boxes: true }));
   return said;
 }
 
 // Release 12b plan, step 31: at a session's end, once every writer this process started has ended (Tasks, finishing), its
 // copies still under their holding name (a keep or removal that failed, a box not confirmed gone) are settled as a launch
-// settles an ended session's (settle), each newest log telling whether its merge was done. `boxes`: the sandbox is on, so
-// each copy's work/ may be read only once Docker says no box runs over it; with it off there never was one. Gives back how
-// many of this process's copies are kept, for W88. Another process's copies are left, for a later launch.
+// settles an ended session's (settle), each newest log telling whether its merge was done, or that it cannot be read
+// (release 12d plan, step 10b). `boxes`: the sandbox is on, so each copy's work/ may be read only once Docker says no box
+// runs over it; with it off there never was one. Gives back how many of this process's copies are kept, for W88. Another
+// process's copies are left, for a later launch.
 export async function endWriters(o: { data?: string; run?: DockerRun; boxes: boolean }): Promise<number> {
   const data = o.data ?? dataDir();
   const run = o.run ?? docker;
   const mine = (await everyCopy(data)).filter((c) => c.record.pid === process.pid);
-  const done = async (c: Recorded) => ({ done: (await newestLog(c.folder).catch(() => undefined))?.ended === "done" });
-  await inTrees(mine, done, (c, merged) => settle(c.folder, c.record.id, { data, run, boxes: o.boxes, done: merged }));
+  const done = (c: Recorded) => newestLog(c.folder).then((log) => ({ done: log?.ended === "done" }), () => ({ done: false, unread: true }));
+  await inTrees(mine, done, (c, got) => settle(c.folder, c.record.id, { data, run, boxes: o.boxes, ...got }));
   let kept = 0;
   for (const c of mine) if (await there(path.join(c.folder, MANIFEST))) kept++;
   return kept;
 }
 
 type Recorded = { folder: string; record: WriterRecord };
+// What settle is told of a copy's newest log: its merge was done, or the log cannot be read (release 12d plan, step 10b).
+type Merged = { done: boolean; unread?: boolean };
 
 // The records for Restore code of a merge undone (answers 110 to 112), as its log's first row names them, each taken back
 // (a never row) unless the undo left its file alone (its "left" rows), as the live undo takes them back (writer.ts,
@@ -306,13 +315,13 @@ export async function takeBackRecords(folder: string): Promise<void> {
 }
 
 // Each copy's tree in turn: `first` under the copy's own lock, its parent's taken first (A24), then its children's trees,
-// brothers and sisters by their ids, then, unless `first` gave back nothing, `then` under the same locks. So a child's
-// copy is settled before its parent's, whose record is still there as the child is kept (keep). A step that fails leaves
-// the copy as it is. A copy whose parent is not among `copies` is a tree's top.
+// brothers and sisters by their ids, then, unless `first` gave back nothing, `then` under the same locks, given what
+// `first` gave back. So a child's copy is settled before its parent's, whose record is still there as the child is kept
+// (keep). A step that fails leaves the copy as it is. A copy whose parent is not among `copies` is a tree's top.
 async function inTrees(
   copies: Recorded[],
-  first: (c: Recorded) => Promise<{ done: boolean } | undefined>,
-  then: (c: Recorded, done: boolean) => Promise<void>,
+  first: (c: Recorded) => Promise<Merged | undefined>,
+  then: (c: Recorded, got: Merged) => Promise<void>,
 ): Promise<void> {
   const byId = (a: Recorded, b: Recorded) => a.record.id.localeCompare(b.record.id, undefined, { numeric: true });
   const session = (c: Recorded) => path.dirname(c.folder);
@@ -324,7 +333,7 @@ async function inTrees(
     };
     const got = await locked(() => first(c)).catch(() => undefined);
     for (const child of copies.filter((k) => k !== c && parentOf(k) === c).sort(byId)) await tree(child, c.folder);
-    if (got) await locked(() => then(c, got.done)).catch(() => {});
+    if (got) await locked(() => then(c, got)).catch(() => {});
   };
   const tops = copies.filter((c) => c.record.parent === undefined || parentOf(c) === undefined);
   for (const c of tops.sort((a, b) => session(a).localeCompare(session(b)) || byId(a, b))) await tree(c);
@@ -338,11 +347,14 @@ async function inTrees(
 // removed) holds nothing a writer did, and is removed; one whose manifest cannot be read is kept, as a copy whose changes
 // cannot be read is (writer.ts). One already kept, or gone, is left. A keep or removal that fails leaves it held. One to
 // be removed is left held while a copy of a writer it started (`id`, its own) is still held, as that child's keep reads
-// its record (keep, parent.json); the launch after the child is settled removes it (answer 112, finding 3).
+// its record (keep, parent.json); the launch after the child is settled removes it (answer 112, finding 3). One whose
+// newest merge log cannot be read (`unread`) is never removed, whatever it holds and whether or not a child's copy is
+// held: it is kept, or, its manifest not there under its holding name, left as it is, its log with it (release 12d plan,
+// step 10b; Q9, A12).
 async function settle(
   folder: string,
   id: string,
-  o: { done: boolean; boxes: boolean; run: DockerRun; data: string; say?: (line: string) => void; signal?: AbortSignal },
+  o: { done: boolean; unread?: boolean; boxes: boolean; run: DockerRun; data: string; say?: (line: string) => void; signal?: AbortSignal },
 ): Promise<void> {
   if (!(await there(folder)) || (await there(path.join(folder, MANIFEST)))) return;
   const work = path.join(folder, "work");
@@ -351,6 +363,10 @@ async function settle(
     work,
     async () => {
       if (o.boxes && (await boxOver(work, o.run)) !== "none") return;
+      if (o.unread) {
+        if (await there(path.join(folder, PENDING))) await keep(folder);
+        return;
+      }
       const manifest = o.done
         ? null
         : await readJson<Manifest>(path.join(folder, PENDING)).catch((err: NodeJS.ErrnoException) => (err.code === "ENOENT" ? null : undefined));

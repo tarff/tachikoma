@@ -354,7 +354,7 @@ export type Written =
   | { kind: "refused"; why: string }
   | { kind: "done"; log: string; backups: string }
   | { kind: "undone"; log: string; backups: string; error: string; changed: string[] }
-  | { kind: "notUndone"; log: string; backups: string; error: string; undoError: string; changed: string[]; notPut: { path: string; backup?: string }[] };
+  | { kind: "notUndone"; log: string; backups: string; error: string; undoError: string; changed: string[]; notPut: { path: string; backup?: string; unread?: true }[] };
 
 // A test's hook, given each file's step (step 12's, StagedStep) and its path.
 type MergeStep = (at: StagedStep, rel: string) => void | Promise<void>;
@@ -434,15 +434,37 @@ export async function writeMerge(
 // when it has one (a file the check saw there), its rows logged; `now`: what the target holds at a path, read as the
 // writers read it, a second name not counted; `undo`: a path given back a backup's bytes with its executable bit, or
 // removed (none), only while it still holds `was`, its undo rows logged first; `drop`: a staged file named by a row and
-// never moved in, removed; `unmake`: the folders the attempt made, each removed only while empty. `writeAll`, a box's
-// alone with the batched jobs (the fast-merge plan, step 5): every file of a plan at once, each with its backup.
+// never moved in, removed, or as `by` says when given (Drop); `unmake`: the folders the attempt made, each removed only
+// while empty. `writeAll`, a box's alone with the batched jobs (the fast-merge plan, step 5): every file of a plan at
+// once, each with its backup.
 interface Sides {
   write(log: string, f: Planned, backup: string | undefined, step: MergeStep): Promise<void>;
   writeAll?(log: string, files: { f: Planned; backup?: string }[], step: MergeStep): Promise<void>;
   now(rel: string): Promise<Fingerprint>;
   undo(log: string, rel: string, was: Fingerprint, from?: { file: string; sha256: string; exec: boolean }): Promise<void>;
-  drop(staged: string): Promise<void>;
+  drop(staged: string, by?: Drop): Promise<void>;
   unmake(files: FileStep[]): Promise<void>;
+}
+
+// What a streamed log's answers say of a staged name (release 12d plan, step 10): "left", never touched; a hash, removed
+// only while the plain file there has it. A name with none is removed by its name, as every name of a log with no marker.
+type Drop = "left" | { sha256: string };
+
+// Each staged name of a streamed log, by its file's path, decided in the order the names were staged (`streamed`; the
+// undo walks the files back): a made file by its hash, and on; a taken name left, a failed one by its hash when its
+// answer has one, else by its name, and the first name with no answer by its name; every name after these three left,
+// as never sent. Step 9's reader has refused a log whose answers are not an unbroken run from the first name. None for a
+// log with no marker.
+function dropsOf(log: MergeLog): Map<string, Drop | undefined> {
+  const drops = new Map<string, Drop | undefined>();
+  let ended = false;
+  for (const rel of log.streamed ?? []) {
+    const f = log.files.find((g) => g.path === rel)!;
+    if (ended || f.answer === "taken") drops.set(rel, "left");
+    else drops.set(rel, f.sha256 === undefined ? undefined : { sha256: f.sha256 });
+    ended ||= f.answer !== "made";
+  }
+  return drops;
 }
 
 // Undoing (design, section 2, "Undoing"): the steps begun, from the log, in reverse order, each file judged by what the
@@ -456,15 +478,18 @@ interface Sides {
 // made a link since is never read; that refusal fails the undo, naming the file and its backup (step 16's review).
 // Release 12b plan, step 17: an undo a crash cut short is finished the same way, the files staged by its own rows and
 // never moved in removed first; and a staged file a row names and never moved in is removed whatever the target now
-// holds, as a file changed since was not that staged file.
+// holds, as a file changed since was not that staged file. Release 12d plan, step 10: in a streamed log, as its answers
+// say (dropsOf), decided before the walk back; a name of the undo's own rows is still removed by its name.
 async function undo(sides: Sides, log: string, backups: string, error: string, place: { root: string; rel: string; folds: boolean }): Promise<Extract<Written, { kind: "undone" | "notUndone" }>> {
   const changed: string[] = [];
   let files: FileStep[] = [];
   let begun: string[] = [];
+  let drops = new Map<string, Drop | undefined>();
   try {
     const read = await readLog(log);
     files = [...read.files].reverse();
     begun = read.undo.flatMap((u) => (u.staged === undefined ? [] : [u.staged]));
+    drops = dropsOf(read);
   } catch (err) {
     return { kind: "notUndone", log, backups, error, undoError: errorText(err), changed, notPut: [] };
   }
@@ -492,7 +517,7 @@ async function undo(sides: Sides, log: string, backups: string, error: string, p
       } else {
         if (f.staged !== undefined) {
           await addRow(log, { row: "undo", path: f.path });
-          await sides.drop(f.staged);
+          await sides.drop(f.staged, drops.get(f.path));
         }
         // Logged, so a launch that finishes taking back the merge's records after its undone row knows the files whose
         // records stay (release 12b plan, step 31; answer 112).
@@ -502,8 +527,10 @@ async function undo(sides: Sides, log: string, backups: string, error: string, p
         }
       }
     } catch (err) {
-      // This file, and those still to undo that may have been written.
-      const notPut = files.slice(i).filter((g) => g === f || g.after !== undefined);
+      // This file, and those still to undo that may have been written; for a staged file whose contents could not be
+      // read (drop), that file in its place, as this one was never written (answers.md item 27).
+      const unread = (err as { unread?: string }).unread;
+      const notPut = files.slice(i).filter((g) => (g === f ? unread === undefined : g.after !== undefined));
       return {
         kind: "notUndone",
         log,
@@ -511,7 +538,10 @@ async function undo(sides: Sides, log: string, backups: string, error: string, p
         error,
         undoError: errorText(err),
         changed,
-        notPut: notPut.map((g) => ({ path: g.path, ...(backupOf(g) !== undefined && { backup: backupOf(g) }) })),
+        notPut: [
+          ...(unread === undefined ? [] : [{ path: unread, unread: true as const }]),
+          ...notPut.map((g) => ({ path: g.path, ...(backupOf(g) !== undefined && { backup: backupOf(g) }) })),
+        ],
       };
     }
   }
@@ -537,7 +567,7 @@ export type Recovered =
   | { kind: "done"; target: string }
   | { kind: "later"; target: string }
   | { kind: "undone"; target: string; changed: string[] }
-  | { kind: "notUndone"; target: string; error: string; changed: string[]; notPut: { path: string; backup?: string }[] };
+  | { kind: "notUndone"; target: string; error: string; changed: string[]; notPut: { path: string; backup?: string; unread?: true }[] };
 
 // Release 12b plan, step 17 (design, section 2, "After a crash"): recovery of the newest log of the writer's folder
 // `folder`, as a later launch or `tachi review` runs it, with the writer's own lock held by the caller. A log that ended
@@ -546,7 +576,8 @@ export type Recovered =
 // that folder, Docker is asked whether a box runs over it (boxOver; `run`); the log is left for later if one does or it
 // cannot be told. Then the steps begun are undone as a failed write's are (undo), on the host, in the folder and from the
 // backups the first row names, never the manifest's: each file judged by what the folder holds now, not by its stage; a
-// staged file a row names and never moved in removed; the folders the attempt may have made (each file's row names the
+// staged file a row names and never moved in removed, in a streamed log as its answers say (release 12d plan, step 10);
+// the folders the attempt may have made (each file's row names the
 // topmost one missing, as a box's swap's own list lived only in the process that crashed) removed while empty; an undo
 // already begun finished. A deleted file a box's merge put back is given what the host's write gives a file it makes
 // (stagedWrite), as the bits the box's look saw lived only in that process too. Each backup is found from the root of
@@ -625,11 +656,24 @@ function onHostSide(folder: string, folds: boolean): Sides {
       });
       fail(got);
     },
-    drop: async (staged) => {
+    drop: async (staged, by) => {
+      if (by === "left") return;
       // Found as any path is, so no link on the way is followed; only a plain file is removed.
       const place = await placeOf(root, staged, false, folds);
       if ("why" in place || !place.file) return;
-      if ((await lstat(place.file).catch(() => undefined))?.isFile()) await unlink(place.file);
+      if (!(await lstat(place.file).catch(() => undefined))?.isFile()) return;
+      // Its hash read at its own turn, just before the removal. A file put at the name between the read and the removal
+      // would still be removed (release 12d plan, step 10). A file that cannot be read is left, and the undo fails on it,
+      // so the log is kept for the next launch to try it again, the file named (`unread`; answers.md item 27).
+      if (by !== undefined) {
+        const sha256 = await hashFile(place.file).catch((err: unknown) => {
+          // Gone since it was looked at: as a name already gone, nothing to remove (answers.md item 28).
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+          throw Object.assign(err as Error, { unread: staged });
+        });
+        if (sha256 !== by.sha256) return;
+      }
+      await unlink(place.file);
     },
     unmake: async (files) => {
       for (const f of files) {
@@ -691,7 +735,8 @@ function inBoxSide(ws: Workspace): Sides {
   // write's order of checks. One look: every file what the check saw, or nothing is written. One take of the backups,
   // each expected by the look's folder and file, and kept only with the look's hash. One look at the folders above the
   // added files whose folder is missing, for each one's row. Every file's row, then the batched swap: every name logged
-  // once start many has answered, each file's "after" logged just before its own "go", what is known of each name kept
+  // once start many has answered, after the stream's marker, each file's answer from the bytes stream logged as it comes
+  // (release 12d plan, step 9), each file's "after" logged just before its own "go", what is known of each name kept
   // for the undo. A file whose finish gave no answer is looked at once its program is known ended: moved, the files
   // after it go on in one more finish call; else the write fails. Every other way it ends fails the write, so the undo,
   // which this leaves the bits, the folder lists and what is known of each name it needs, runs as after the one-file
@@ -760,6 +805,9 @@ function inBoxSide(ws: Workspace): Sides {
               names[i] = s.staged;
               made.set(list[i]!.f.path, s.made);
             }
+            // The stream's marker, before the first name; none for a batch with no name, deletes only (release 12d
+            // plan, step 9).
+            if (started.some((s) => s.staged !== undefined)) await held.add({ row: "stream" });
             for (const [i, s] of started.entries()) {
               if (s.staged === undefined) continue;
               owns.set(relOf(s.staged), { kind: "unsent" });
@@ -767,7 +815,16 @@ function inBoxSide(ws: Workspace): Sides {
               await step("named", list[i]!.f.path);
             }
           },
-          known: (k, what) => void owns.set(relOf(names[k]!), what),
+          // What is known of the name kept first, then the box's answer logged and flushed before the next file is sent
+          // (release 12d plan, step 9): made, with its hash; taken; failed, with the written hash only when it was not
+          // the planned one. Told sent, or not made, logs nothing (Q6).
+          known: async (k, what) => {
+            owns.set(relOf(names[k]!), what);
+            if (what.kind === "lost" && !what.failed) return;
+            const hash = what.kind === "file" && "sha256" in what ? what.sha256 : undefined;
+            const answer = what.kind === "taken" ? "taken" : what.failed ? "failed" : "made";
+            await held.add({ row: "answer", path: list[k]!.f.path, answer, ...(hash !== undefined && { sha256: hash }) });
+          },
           read: async (k, got) => {
             afters[k] = got ? { kind: "file", sha256: got.sha256, exec: (got.mode & 0o100) !== 0 } : NONE;
             await held.add({ row: "after", path: list[k]!.f.path, after: afters[k]! });

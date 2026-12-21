@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, watch, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -351,6 +351,25 @@ describe.each([LLAMA, OLLAMA])("both stand-ins' modes: $kind", (k) => {
     await says(s, `made-up: holding GET ${r.at}`);
     await endAll();
     await expect(pending).rejects.toThrow();
+  });
+
+  it("quiet: opens no port and prints nothing until a line is appended to its say file, then says that line", async () => {
+    const dir = startDir();
+    const say = path.join(dir, "say");
+    const s = await start(k, "quiet", { dir, env: { [`${k.name}_SAY`]: say } });
+    // Its id is written just before it starts watching the say file.
+    await written(s.pids, `${s.child.pid}`);
+    await refused(s.port, r.at);
+    appendFileSync(say, "made-up: first\n");
+    await says(s, "made-up: first");
+    appendFileSync(say, "made-up: second\n");
+    await says(s, "made-up: second");
+    // Its ordinary output is in order, so nothing came before the first line, and each line came once.
+    expect(s.out()).toBe("made-up: first\nmade-up: second\n");
+    expect(text(s.files.out)).toBe("made-up: first\nmade-up: second\n");
+    expect(s.err()).toBe("");
+    await refused(s.port, r.at);
+    await endAll();
   });
 
   it("redirect: answers every path with a redirect", async () => {

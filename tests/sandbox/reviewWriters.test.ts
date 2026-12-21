@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -6,6 +7,7 @@ import { projectFile } from "../../src/core/datadir.js";
 import {
   discardNested,
   mergedInto,
+  mergeNotUndone,
   mergeUndone,
   mergeUnderWay,
   NOTHING_DISCARDED,
@@ -40,6 +42,20 @@ vi.mock("../../src/auth/lock.js", async (original) => {
     withLock: (file: string, ...rest: Parameters<typeof real.withLock> extends [string, ...infer R] ? R : never) => {
       locks.asked.push(file);
       return real.withLock(file, ...rest);
+    },
+  };
+});
+
+// Release 12d build (answers.md item 27): a file whose contents a test says cannot be read (`unreadable`), its hash read
+// failing as a refused read does; every other hash read is the real one.
+const hashes = vi.hoisted(() => ({ unreadable: undefined as string | undefined }));
+vi.mock("../../src/sandbox/snapshot.js", async (original) => {
+  const real = await original<typeof import("../../src/sandbox/snapshot.js")>();
+  return {
+    ...real,
+    hashFile: async (file: string) => {
+      if (file === hashes.unreadable) throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES" });
+      return real.hashFile(file);
     },
   };
 });
@@ -442,6 +458,8 @@ describe("discarding a parent whose kept child's merge was cut short", () => {
 });
 
 describe("the locks an open and a discard take (A24)", () => {
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of its usual 7,204 ms on CI's Windows machine (release
+  // 12c's green main CI run).
   it("asks for the session's copy's, the parent's, the copy's own, then its kept children's by id, and the target's merge lock last", async () => {
     const w = world();
     const cm = await sessionCopy(w);
@@ -459,7 +477,7 @@ describe("the locks an open and a discard take (A24)", () => {
     locks.asked.length = 0;
     expect(await reviewCommand(["s1/t1"], io(w, { answers: [false] }).io)).toBe(0);
     expect(locks.asked).toEqual([lock(cm.folder), lock(t1.folder), lock(t4.folder), lock(t10.folder)]);
-  });
+  }, 25_000);
 });
 
 describe("the busy check before opening", () => {
@@ -687,5 +705,37 @@ describe("a merge of the copy that a crash cut short", () => {
     expect(r.out.at(-1)).toBe(DISCARDED);
     expect(read(w.at("a.txt"))).toBe("made-up a\n");
     expect(existsSync(t2.folder)).toBe(false);
+  });
+});
+
+// Release 12d build (answers.md item 27): a streamed merge of the copy cut short, its log written by hand as its write
+// leaves it (release 12d plan, step 9's rows): a.txt's file made at its temporary name, whose contents the undo cannot
+// read at first.
+describe("a streamed merge of the copy cut short, its made file unreadable", () => {
+  it("says W80 naming the temporary file and opens nothing; once the file can be read, the next open undoes the merge, saying W79", async () => {
+    const w = world();
+    const t2 = await writer(w, w.root, "t2", { change: { "a.txt": "t2's a\n" } });
+    const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+    const temp = "a.txt.1.00000000.tmp";
+    const rows = [
+      { row: "merge", target: w.root, backups: path.join(w.data, "backups") },
+      { row: "file", path: "a.txt", before: { kind: "file", sha256: sha("made-up a\n") } },
+      { row: "stream" },
+      { row: "staged", path: "a.txt", staged: temp },
+      { row: "answer", path: "a.txt", answer: "made", sha256: sha("t2's a\n") },
+    ];
+    writeFileSync(path.join(t2.folder, "merge-1.jsonl"), rows.map((r) => `${JSON.stringify(r)}\n`).join(""));
+    writeFileSync(w.at(temp), "t2's a\n");
+    onTestFinished(() => void (hashes.unreadable = undefined));
+    hashes.unreadable = w.at(temp);
+    const r = io(w, { answers: [false] });
+    expect(await reviewCommand(["s1/t2"], r.io)).toBe(1);
+    expect(r.err).toEqual([mergeNotUndone("t2", w.root, [{ path: temp, unread: true }]), KEPT("s1/t2")]);
+    expect([r.opened, existsSync(w.at(temp)), read(w.at("a.txt"))]).toEqual([[], true, "made-up a\n"]);
+    hashes.unreadable = undefined;
+    const again = io(w, { answers: [false] });
+    expect(await reviewCommand(["s1/t2"], again.io)).toBe(0);
+    expect(again.out[0]).toBe(mergeUndone("t2", w.root));
+    expect([again.opened.length, existsSync(w.at(temp)), read(w.at("a.txt"))]).toEqual([1, false, "made-up a\n"]);
   });
 });

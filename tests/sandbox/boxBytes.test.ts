@@ -1,13 +1,17 @@
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { createReadStream, existsSync, linkSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, open, readdir, readFile, readlink, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { PassThrough, Writable } from "node:stream";
 import { describe, expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { LocalWorkspace, type Looked, type Seen, type Skipped } from "../../src/exec/local.js";
-import type { Flight, Known, Made, ManyPoints, Unknown } from "../../src/exec/workspace.js";
-import { BoxWorkspace, LOADER, RAW, TAKE, TakeReader, TALK } from "../../src/sandbox/boxWorkspace.js";
+import type { Flight, Made, ManyKnown, ManyPoints, Unknown } from "../../src/exec/workspace.js";
+import { BoxWorkspace, LOADER, type PutAnswer, PutReader, PutSender, type PutSource, RAW, TAKE, TakeReader, TALK } from "../../src/sandbox/boxWorkspace.js";
 import { type DockerRun, HostFileError, launch } from "../../src/sandbox/docker.js";
 import { BoxState, DockerExecutor } from "../../src/sandbox/executor.js";
+import { helper, type Request } from "../../src/sandbox/helper.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // Release 9 plan, step 10: the three exact-byte jobs through the box's workspace, with the host's Node standing in for
@@ -1405,6 +1409,8 @@ describe("the batched take's stream reader (release 12b plan, step 25b)", () => 
   const body = "x".repeat(LIMIT + 3); // two pieces
   const whole = Buffer.concat([fileRecord(0, ""), skipRecord(1), fileRecord(2, body), END]);
 
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of its usual 5,056 ms on CI's Windows machine (release
+  // 12c's green main CI run).
   it("gives the same files however the stream is cut, one byte at a time included", async () => {
     const want = { kind: "whole", taken: [{ kind: "file", file: "1:1", sha256: sha("") }, { kind: "skipped" }, { kind: "file", file: "1:3", sha256: sha(body) }] };
     const cuts = Array.from({ length: whole.length - 1 }, (_, k) => [whole.subarray(0, k + 1), whole.subarray(k + 1)]);
@@ -1415,7 +1421,7 @@ describe("the batched take's stream reader (release 12b plan, step 25b)", () => 
       expect(got.left).toEqual(["f0", "f2"]);
       expect([await readFile(got.to[0]!, "utf8"), await readFile(got.to[2]!, "utf8")]).toEqual(["", body]);
     }
-  });
+  }, 18_000);
 
   const broken: [string, Buffer[]][] = [
     ["one whole record left out though the end marker is there", [fileRecord(0, "a"), fileRecord(2, "c"), END]],
@@ -1767,15 +1773,17 @@ describe("the box's batched take and look (release 12b plan, step 25b)", () => {
   });
 });
 
-// The fast-merge plan, step 4: the box's batched swap, one call for every file's start, the bytes one raw run per file,
-// one call for every file's check, and one finish, a conversation in one call, the caller's "go" sent for each file once
-// the caller has had its fingerprint. Through the host's Node, as above, with a kill that ends the call's own program;
+// The fast-merge plan, step 4: the box's batched swap, one call for every file's start, one call for every file's check,
+// and one finish, a conversation in one call, the caller's "go" sent for each file once the caller has had its
+// fingerprint; since release 12d (plan, step 7) the bytes in one call too, a stream, each file's record sent once the
+// box has answered the one before. Through the host's Node, as above, with a kill that ends the call's own program;
 // `boxed`'s hooks hold a job's program, cut its run, lose an answer, or change one.
 describe("the box's batched swap", () => {
   type Before = void | { lose?: true; after?: () => Promise<void> };
   type Hooks = {
-    // Told each call into the box before it runs, by its job (a helper request's op, "raw in", or "finish"): `lose`
-    // runs it and loses its answer, after running `after`; `after` alone runs once it has ended.
+    // Told each call into the box before it runs, by its job (a helper request's op, "raw in", a framed call's job by
+    // its header, "finish" for the finish's): `lose` runs it and loses its answer, after running `after`; `after` alone
+    // runs once it has ended.
     before?: (job: string, args: string[]) => Before | Promise<Before>;
     // That job's program held before its `nth` such file call until the test's "go" file is there; the runner ends the
     // call once it is held, as a client gone with its program still alive.
@@ -1790,7 +1798,36 @@ describe("the box's batched swap", () => {
     killFails?: true;
     // The box's own state, as `docker inspect` gives it: not running once this says so.
     running?: () => boolean;
+    // The bytes call (putMany): `record`, told each file's position as its record starts on its way in, before the
+    // program gets it, and given `say`, which hands the host a line as if from the program; `answer`, each answer line
+    // from the program before the host gets it, changed (more lines may follow it), or kept back (undefined), the call
+    // then ended as a client gone.
+    put?: { record?: (position: number, say: (line: string) => Promise<unknown>) => void | Promise<void>; answer?: (line: string) => string | undefined };
+    // Code run in a job's program before the program's own.
+    program?: (job: string) => string | undefined;
   };
+  // A framed call's job (TALK), the request's op in its header, which is its first piece, read before the call runs;
+  // its pieces then given on as they come, the header first, a stop handed straight to the caller's own (release 12d
+  // plan, step 7: the finish and the bytes call are both framed calls).
+  async function talking(feed: AsyncIterable<Buffer>): Promise<{ op: string; feed: AsyncIterable<Buffer> }> {
+    const pieces = feed[Symbol.asyncIterator]();
+    const first = await pieces.next();
+    const header = first.done ? undefined : first.value;
+    const op = header ? String((JSON.parse(header.subarray(4).toString("utf8")) as { request: { op: string } }).request.op) : "";
+    let given = !header;
+    const rest: AsyncIterator<Buffer, undefined> = {
+      next: async () => {
+        if (given) return pieces.next();
+        given = true;
+        return { value: header!, done: false };
+      },
+      return: async () => {
+        await pieces.return?.();
+        return { value: undefined, done: true };
+      },
+    };
+    return { op, feed: { [Symbol.asyncIterator]: () => rest } };
+  }
   function boxed(hooks: Hooks = {}) {
     const inner = standIn();
     const events: string[] = [];
@@ -1800,6 +1837,11 @@ describe("the box's batched swap", () => {
     const go = path.join(flags, "go");
     let releaseKill!: () => void;
     const killGate = new Promise<void>((resolve) => (releaseKill = resolve));
+    // The P pieces of each bytes call's records, by position.
+    const pieces = new Map<number, number>();
+    // Once the box is gone (`vanish`): it is said not to run, every program it started is ended, a call so ended answers
+    // as Docker does for a box that is gone, and a kill cannot reach it.
+    let gone = false;
     // A held program the test did not end is ended with it, never let go.
     onTestFinished(() => {
       for (const c of children.values()) c.abort();
@@ -1808,12 +1850,12 @@ describe("the box's batched swap", () => {
       `{const f=require("node:fs"),p=f.promises,real=p.${h.call};let n=0;p.${h.call}=async(...a)=>{if(++n===${h.nth}){f.writeFileSync(${JSON.stringify(held)},"");` +
       `while(!f.existsSync(${JSON.stringify(go)}))await new Promise((r)=>setTimeout(r,${RETRY_PAUSE_MS}))}return real.apply(p,a)}}`;
     const run: DockerRun = async (args, o = {}) => {
-      if (args.includes("{{.State.Running}}") && hooks.running?.() === false) return { code: 0, out: "false\n", err: "" };
+      if (args.includes("{{.State.Running}}") && (gone || hooks.running?.() === false)) return { code: 0, out: "false\n", err: "" };
       if (args[0] !== "exec") return inner.run(args, o);
       if (args[1] !== "-i") {
         events.push("kill");
         if (hooks.killHeld) await killGate;
-        if (hooks.killFails) {
+        if (hooks.killFails || gone) {
           events.push("kill failed");
           return { code: 1, out: "", err: `${NOT_RUNNING}\n` };
         }
@@ -1824,9 +1866,20 @@ describe("the box's batched swap", () => {
       }
       const at = args.indexOf("_") + 1;
       const rest = args.slice(at);
-      const job =
-        rest[0] === RAW ? `raw ${rest[1]}` : rest[0] === TALK ? "finish" : rest[0] === LOADER ? (JSON.parse(o.input!.toString("utf8")) as { request: { op: string } }).request.op : "other";
-      events.push(job);
+      // A framed call's place in the events kept from its start, named once its header is read.
+      const slot = rest[0] === TALK && o.feed ? events.push("talk") - 1 : -1;
+      const talk = rest[0] === TALK && o.feed ? await talking(o.feed) : undefined;
+      const job = rest[0] === RAW
+        ? `raw ${rest[1]}`
+        : talk
+          ? talk.op === "finishMany"
+            ? "finish"
+            : talk.op
+          : rest[0] === LOADER
+            ? (JSON.parse(o.input!.toString("utf8")) as { request: { op: string } }).request.op
+            : "other";
+      if (slot >= 0) events[slot] = job;
+      else events.push(job);
       const what = await hooks.before?.(job, rest.slice(1));
       const group = /> (\/tmp\/tachikoma-[0-9a-f-]+);/.exec(args[5] ?? "")?.[1];
       const own = new AbortController();
@@ -1842,19 +1895,70 @@ describe("the box's batched swap", () => {
         ending(new Error("the client went away"));
       };
       // The finish's input: each "go" noted as it reaches the program; nothing more once the run is cut.
-      const feed =
-        o.feed &&
+      const goes =
+        talk &&
+        job === "finish" &&
         (async function* (pieces: AsyncIterable<Buffer>) {
           for await (const piece of pieces) {
             if (cut) return;
             if (piece[0] === 0x7b) events.push(`go ${(JSON.parse(piece.toString("utf8")) as { go: number }).go}`);
             yield piece;
           }
-        })(o.feed);
+        })(talk.feed);
+      // The bytes call's input: each record's start noted, and told to `put.record`, as it reaches the program, and its
+      // pieces counted; nothing more once the run is cut. A stop before the input's end is noted ("fed stopped"), and
+      // handed straight on.
+      const say = (line: string) => o.read!(Buffer.from(`${line}\n`));
+      const records = (from: AsyncIterable<Buffer>): AsyncIterable<Buffer> => {
+        const it = from[Symbol.asyncIterator]();
+        let header = true;
+        let record = -1;
+        let over = false;
+        const next = async (): Promise<IteratorResult<Buffer, undefined>> => {
+          const n = await it.next();
+          over ||= !!n.done;
+          if (n.done || cut) return { value: undefined, done: true };
+          if (!header && n.value.length === 5 && n.value[0] === 0x52) {
+            record = n.value.readUInt32BE(1);
+            events.push(`record ${record}`);
+            await hooks.put?.record?.(record, say);
+          } else if (!header && n.value[0] === 0x50) pieces.set(record, (pieces.get(record) ?? 0) + 1);
+          header = false;
+          return n;
+        };
+        return {
+          [Symbol.asyncIterator]: () => ({
+            next,
+            return: async () => {
+              if (!over) events.push("fed stopped");
+              await it.return?.();
+              return { value: undefined, done: true };
+            },
+          }),
+        };
+      };
+      const feed = goes || (talk && records(talk.feed));
+      // The bytes call's answers, line by line, handed on, changed or kept back.
+      let said = "";
+      const answers =
+        o.read &&
+        job === "putMany" &&
+        (async (piece: Buffer) => {
+          said += piece.toString("utf8");
+          for (let nl = said.indexOf("\n"); nl >= 0 && !cut; nl = said.indexOf("\n")) {
+            const line = said.slice(0, nl);
+            said = said.slice(nl + 1);
+            const given = hooks.put?.answer ? hooks.put.answer(line) : line;
+            if (given === undefined) end();
+            else if ((await o.read!(Buffer.from(`${given}\n`))) === "stop") return "stop" as const;
+          }
+          return "more" as const;
+        });
       // The finish's answers, line by line, handed on, changed or kept back.
       let lines = "";
-      const read =
+      const finishing =
         o.read &&
+        job === "finish" &&
         (async (piece: Buffer) => {
           lines += piece.toString("utf8");
           for (let nl = lines.indexOf("\n"); nl >= 0 && !cut; nl = lines.indexOf("\n")) {
@@ -1866,7 +1970,8 @@ describe("the box's batched swap", () => {
           }
           return "more" as const;
         });
-      const program = hold ? holding(hold) + rest[0] : rest[0]!;
+      const read = answers || finishing;
+      const program = (hold ? holding(hold) : "") + (hooks.program?.(job) ?? "") + rest[0]!;
       const running = inner.run([...args.slice(0, at), program, ...rest.slice(1)], { ...o, signal, ...(feed && { feed }), ...(read && { read }) });
       running.catch(() => undefined);
       if (hold) {
@@ -1878,13 +1983,29 @@ describe("the box's batched swap", () => {
           () => undefined,
         );
       }
-      const got = await Promise.race([running, ended]);
+      const got = await Promise.race([running, ended]).catch((err: unknown) => {
+        if (gone) return "gone" as const;
+        throw err;
+      });
+      if (got === "gone") return { code: 1, out: "", err: NOT_RUNNING };
       if (got === "missing") return got;
       await what?.after?.();
       if (what?.lose) return { ...got, code: 1, out: "", err: NOT_RUNNING };
       return hooks.answer && rest[0] === LOADER ? { ...got, out: hooks.answer(job, got.out) } : got;
     };
-    return { run, events, releaseKill, letGo: () => writeFile(go, ""), jobs: () => events.filter((e) => !/^(raw|go|kill|held|named|known|read|moved|unknown)/.test(e)) };
+    const vanish = () => {
+      gone = true;
+      for (const c of children.values()) c.abort();
+    };
+    return {
+      run,
+      events,
+      pieces,
+      vanish,
+      releaseKill,
+      letGo: () => writeFile(go, ""),
+      jobs: () => events.filter((e) => !/^(raw|go|kill|held|named|known|read|moved|unknown|record|fed)/.test(e)),
+    };
   }
   // What a merge's look gives a swap to expect, as merge.ts's expectOf (the bit aside).
   const expectOf = async (box: BoxWorkspace, abs: string) => {
@@ -1893,17 +2014,17 @@ describe("the box's batched swap", () => {
   };
   // The caller's points, each noted in `events`, what each told kept; `also` runs after the note.
   function points(events: string[], also: Partial<ManyPoints> = {}) {
-    const said = { started: undefined as { staged?: string; made: Made[] }[] | undefined, known: new Map<number, Known[]>(), read: new Map<number, unknown>() };
+    const said = { started: undefined as { staged?: string; made: Made[] }[] | undefined, known: new Map<number, ManyKnown[]>(), read: new Map<number, unknown>() };
     const p: ManyPoints = {
       named: async (started) => {
         events.push("named");
         said.started = started;
         await also.named?.(started);
       },
-      known: (k, what) => {
+      known: async (k, what) => {
         events.push(`known ${k} ${what.kind}`);
         said.known.set(k, [...(said.known.get(k) ?? []), what]);
-        also.known?.(k, what);
+        await also.known?.(k, what);
       },
       read: async (k, staged) => {
         events.push(`read ${k}`);
@@ -1923,13 +2044,13 @@ describe("the box's batched swap", () => {
     };
     return { p, said };
   }
-  // Files already there, each to be replaced by new bytes.
-  async function replacing(hooks: Hooks = {}, names = ["a.txt", "b.txt", "c.txt"]) {
+  // Files already there, each to be replaced by new bytes (`body`).
+  async function replacing(hooks: Hooks = {}, names = ["a.txt", "b.txt", "c.txt"], body: (name: string) => string | Buffer = (n) => `new ${n}`) {
     const proj = await project(Object.fromEntries(names.map((n) => [n, `old ${n}`])));
     const b = boxed(hooks);
     const box = new BoxWorkspace("box1", b.run, proj.root);
     const files = [];
-    for (const n of names) files.push({ abs: proj.at(n), bytes: await copyOf(proj.store, n.replaceAll("/", "-"), `new ${n}`), expect: await expectOf(box, proj.at(n)) });
+    for (const n of names) files.push({ abs: proj.at(n), bytes: await copyOf(proj.store, n.replaceAll("/", "-"), body(n)), expect: await expectOf(box, proj.at(n)) });
     b.events.length = 0;
     const now = async () => Promise.all(names.map((n) => readFile(proj.at(n), "utf8")));
     return { ...proj, b, box, files, now };
@@ -1945,8 +2066,77 @@ describe("the box's batched swap", () => {
   const NO_ANSWER = "The file tool stopped in the box before it answered";
   const offWords = stopped(`The stop could not reach the box (${NOT_RUNNING})`);
   const pause = () => new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+  // Release 12d plan, step 7: the bytes call's sources opened for real, each through a handle of its own, by its name in
+  // the store; each step noted in `log` ("open b.txt", "opened b.txt", "read b.txt", "close b.txt", "closed b.txt") and
+  // the bytes read counted; `shut`, whether every source opened is closed. `hold` may make a step wait, told the step
+  // and how many of that step there have been, this one included. Given to the swap as its test hook in place of opening
+  // each source file.
+  function sourcesOf(hold: (step: string, count: number) => Promise<void> | undefined = () => undefined) {
+    const log: string[] = [];
+    const bytes = new Map<string, number>();
+    const step = async (what: string) => {
+      log.push(what);
+      await hold(what, log.filter((l) => l === what).length);
+    };
+    const opener = async (from: string): Promise<PutSource> => {
+      const name = path.basename(from);
+      await step(`open ${name}`);
+      const handle = await open(from, "r");
+      log.push(`opened ${name}`);
+      return {
+        read: async (buffer, offset, length, position) => {
+          await step(`read ${name}`);
+          const got = await handle.read(buffer, offset, length, position);
+          bytes.set(name, (bytes.get(name) ?? 0) + got.bytesRead);
+          return got;
+        },
+        close: async () => {
+          await step(`close ${name}`);
+          await handle.close();
+          log.push(`closed ${name}`);
+        },
+      };
+    };
+    const count = (what: string) => log.filter((l) => l === what).length;
+    // Whether every source opened has been closed.
+    const shut = () => log.every((l) => !l.startsWith("opened ") || count(`closed ${l.slice(7)}`) === count(l));
+    return { open: opener, log, read: (name: string) => bytes.get(name) ?? 0, count, shut };
+  }
+  // Something the test lets go of when it chooses.
+  function gate() {
+    let open!: () => void;
+    const held = new Promise<void>((resolve) => (open = resolve));
+    return { held, open };
+  }
+  // Code put before the bytes call's program (`program`, for the job "putMany"). `exitAt`: it ends with `code`, writing
+  // nothing, once `flag` is there, looked for every RETRY_PAUSE_MS, never keeping the program alive itself. `afterMade`:
+  // once its first made answer is written (or, with `drop`, in its place), `err` on its error output, then its end with
+  // `code`. `heldAt`: it reads
+  // nothing until `flag` is there, sleeping RETRY_PAUSE_MS between looks. `fault`: node:fs's promise open patched for
+  // the new file whose name holds `match`: "create" fails its create (EACCES), "write" its second write (ENOSPC), and
+  // "write, no identity" that write and its stat too (EIO).
+  const exitAt = (flag: string, code = 1) =>
+    `{const f=require("node:fs");setInterval(()=>{if(f.existsSync(${JSON.stringify(flag)}))process.exit(${code})},${RETRY_PAUSE_MS}).unref()}`;
+  const afterMade = (code: number, err = "", drop = false) => {
+    const then = err ? `process.stderr.write(${JSON.stringify(err)},end)` : "end()";
+    return (
+      `{const w=process.stdout.write.bind(process.stdout),end=()=>process.exit(${code});process.stdout.write=(d,...r)=>String(d).includes('"kind":"made"')?` +
+      `${drop ? then : `w(d,()=>${then})`}:w(d,...r)}`
+    );
+  };
+  const heldAt = (flag: string) =>
+    `{const f=require("node:fs"),s=new Int32Array(new SharedArrayBuffer(4));while(!f.existsSync(${JSON.stringify(flag)}))Atomics.wait(s,0,0,${RETRY_PAUSE_MS})}`;
+  const fault = (match: string, how: "create" | "write" | "write, no identity") =>
+    `{const p=require("node:fs").promises,real=p.open,m=${JSON.stringify(match)},no=(m,code)=>Object.assign(new Error(m),{code});p.open=async(...a)=>{` +
+    `if(!String(a[0]).includes(m))return real.apply(p,a);` +
+    (how === "create"
+      ? `throw no("EACCES: permission denied, open '"+a[0]+"'","EACCES")}}`
+      : `const h=await real.apply(p,a),w=h.write.bind(h);let n=0;h.write=async(...b)=>{if(++n>1)throw no("ENOSPC: no space left on device, write","ENOSPC");return w(...b)};` +
+        (how === "write, no identity" ? `h.stat=async()=>{throw no("EIO: i/o error, fstat","EIO")};` : "") +
+        "return h}}");
+  const forPut = (code: string) => (job: string) => (job === "putMany" ? code : undefined);
 
-  it("sends start many, the bytes, check many and the finish in order: every name back before any byte, each fingerprint before its own go", async () => {
+  it("sends start many, one bytes call, check many and the finish in order, every name back before any byte", async () => {
     const { root, store, at } = await project({ "keep.txt": "old", "gone.txt": "bye" });
     const b = boxed();
     const box = new BoxWorkspace("box1", b.run, root);
@@ -1959,10 +2149,16 @@ describe("the box's batched swap", () => {
     b.events.length = 0;
     const { p, said } = points(b.events);
     expect(await box.swapMany(files, p)).toEqual({ kind: "done" });
+    // The bytes call's records by their own positions, the files with bytes alone: 0, 1 and 2 for files 0, 1 and 3.
     expect(b.events).toEqual([
       "startMany",
       "named",
-      ...[0, 1, 3].flatMap((k) => [`known ${k} lost`, "raw in", `known ${k} file`]),
+      "putMany",
+      ...[
+        [0, 0],
+        [1, 1],
+        [3, 2],
+      ].flatMap(([k, w]) => [`known ${k} lost`, `record ${w}`, `known ${k} file`]),
       "checkMany",
       "finish",
       ...[0, 1, 2, 3].flatMap((k) => [`read ${k}`, `go ${k}`, `moved ${k}`]),
@@ -1997,14 +2193,65 @@ describe("the box's batched swap", () => {
     expect([existsSync(at("a.txt")), existsSync(at("b.txt"))]).toEqual([false, false]);
   });
 
-  it("makes the same helper calls for a short list and a longer one, the bytes aside", async () => {
+  it("makes the same calls for a short list and a longer one, the bytes included", async () => {
     const short = await replacing({}, ["a.txt", "b.txt"]);
     expect(await short.box.swapMany(short.files, {})).toEqual({ kind: "done" });
     const long = await replacing({}, ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"]);
     expect(await long.box.swapMany(long.files, {})).toEqual({ kind: "done" });
     expect(long.b.jobs()).toEqual(short.b.jobs());
-    expect(short.b.jobs()).toEqual(["startMany", "checkMany", "finish"]);
-    expect([short.b.events.filter((e) => e === "raw in").length, long.b.events.filter((e) => e === "raw in").length]).toEqual([2, 6]);
+    expect(short.b.jobs()).toEqual(["startMany", "putMany", "checkMany", "finish"]);
+    // No raw run at all; each file one record in the one bytes call.
+    expect([short.b.events, long.b.events].map((e) => e.filter((x) => x.startsWith("raw")).length)).toEqual([0, 0]);
+    expect([short.b.events, long.b.events].map((e) => e.filter((x) => x.startsWith("record")).length)).toEqual([2, 6]);
+  });
+
+  it("lands an empty file, CRLF and LF text, every byte value, a file in more than one piece and a file whose pieces start with the byte {, byte for byte, deletes in between", async () => {
+    const { root, store, at } = await project({ "gone1.txt": "bye", "gone2.txt": "bye too" });
+    const b = boxed();
+    const box = new BoxWorkspace("box1", b.run, root);
+    // More than one piece each: the pieces are at most the take's size (boxWorkspace.ts, takeLimit), Node's own.
+    const bodies: [string, Buffer | undefined][] = [
+      ["empty.txt", Buffer.alloc(0)],
+      ["gone1.txt", undefined],
+      ["endings.txt", Buffer.from("one\r\ntwo\nthree\r\n")],
+      ["every.bin", Buffer.from(Array.from({ length: 256 }, (_, i) => i))],
+      ["gone2.txt", undefined],
+      ["big.bin", Buffer.from(Array.from({ length: ownSize * 2 + 7 }, (_, i) => (i * 7) % 256))],
+      ["brace.bin", Buffer.alloc(ownSize * 2 + 3, 0x7b)],
+    ];
+    const files = [];
+    for (const [n, body] of bodies) files.push({ abs: at(n), ...(body && { bytes: await copyOf(store, n, body) }), expect: await expectOf(box, at(n)) });
+    b.events.length = 0;
+    const { p, said } = points(b.events);
+    expect(await box.swapMany(files, p)).toEqual({ kind: "done" });
+    for (const [n, body] of bodies) expect(body ? await readFile(at(n)) : existsSync(at(n)), n).toEqual(body ?? false);
+    // Each file with bytes told by its own position, its wire position counting only those.
+    const withBytes = [0, 2, 3, 5, 6];
+    expect([...said.known.keys()]).toEqual(withBytes);
+    for (const k of withBytes) expect(said.known.get(k)!.at(-1), String(k)).toEqual({ kind: "file", file: expect.any(String), sha256: sha(bodies[k]![1]!) });
+    expect(b.events.filter((e) => e.startsWith("record"))).toEqual([0, 1, 2, 3, 4].map((w) => `record ${w}`));
+    expect([b.pieces.get(3)! > 1, b.pieces.get(4)! > 1]).toEqual([true, true]);
+    expect(await leftovers(root)).toEqual([]);
+  });
+
+  it("awaits the caller's point for each answer before the next file's record is sent", async () => {
+    const r = await replacing();
+    const held = gate();
+    const { p } = points(r.b.events, {
+      known: async (k, what) => {
+        if (k !== 0 || what.kind !== "file") return;
+        await held.held;
+        r.b.events.push("known 0 returned");
+      },
+    });
+    const swapping = r.box.swapMany(r.files, p);
+    await until(() => r.b.events.includes("known 0 file"), "file 0's answer");
+    await pause();
+    expect(r.b.events.some((e) => e === "record 1" || e === "known 1 lost")).toBe(false);
+    held.open();
+    expect(await swapping).toEqual({ kind: "done" });
+    expect(r.b.events.indexOf("known 0 returned")).toBeLessThan(r.b.events.indexOf("known 1 lost"));
+    expect(r.b.events.indexOf("known 1 lost")).toBeLessThan(r.b.events.indexOf("record 1"));
   });
 
   it("skips at its position a target replaced before start many, moving nothing, the caller told every name", async () => {
@@ -2026,7 +2273,7 @@ describe("the box's batched swap", () => {
       },
     });
     expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "skipped", position: 1, why: "staged" });
-    expect(r.b.jobs()).toEqual(["startMany", "checkMany"]);
+    expect(r.b.jobs()).toEqual(["startMany", "putMany", "checkMany"]);
     expect(await r.now()).toEqual(["old a.txt", "old b.txt", "old c.txt"]);
     expect([0, 1, 2].map((k) => said.known.get(k)!.map((w) => w.kind))).toEqual([
       ["lost", "file"],
@@ -2035,12 +2282,14 @@ describe("the box's batched swap", () => {
     ]);
   });
 
-  it("skips at its position a file whose bytes sent are not the planned ones, the writer's source changed after the check", async () => {
+  it("a source changed after the check ends the swap at that file with today's skip, its identity told first, nothing moved, no later file sent", async () => {
     const r = await replacing();
     await writeFile(r.files[1]!.bytes.from, "the writer changed it");
-    const { p } = points(r.b.events);
+    const { p, said } = points(r.b.events);
     expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "skipped", position: 1, why: "staged" });
-    expect(r.b.jobs()).toEqual(["startMany", "checkMany"]);
+    expect(r.b.jobs()).toEqual(["startMany", "putMany"]);
+    expect(said.known.get(1)).toEqual([{ kind: "lost" }, { kind: "file", file: idOf(said.started![1]!.staged!), sha256: sha("the writer changed it"), failed: true }]);
+    expect([said.known.get(2), r.b.events.includes("record 2")]).toEqual([undefined, false]);
     expect(await r.now()).toEqual(["old a.txt", "old b.txt", "old c.txt"]);
   });
 
@@ -2118,8 +2367,8 @@ describe("the box's batched swap", () => {
       expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "done" });
       expect(asked).toEqual([[1, expect.stringContaining(NO_ANSWER)]]);
       expect(finishOn(r.b.events)).toEqual(["finish", "read 0", "go 0", "moved 0", "read 1", "go 1", "killed", "unknown 1", "moved 1", "finish", "read 2", "go 0", "moved 2"]);
-      expect(r.b.jobs()).toEqual(["startMany", "checkMany", "finish", "finish"]);
-      expect(r.b.events.filter((e) => e === "raw in").length).toBe(3);
+      expect(r.b.jobs()).toEqual(["startMany", "putMany", "checkMany", "finish", "finish"]);
+      expect(r.b.events.filter((e) => e.startsWith("record")).length).toBe(3);
       expect((said.read.get(2) as { sha256: string }).sha256).toBe(sha("new c.txt"));
       // What is known of each name is what the bytes told, nothing more after the first finish.
       expect([0, 1, 2].map((k) => said.known.get(k)!.map((w) => w.kind))).toEqual([
@@ -2136,7 +2385,7 @@ describe("the box's batched swap", () => {
       const { p } = points(r.b.events, { unknown: async () => false });
       expect(await r.box.swapMany(r.files, p)).toMatchObject({ kind: "unknown", position: 1, error: expect.stringContaining(NO_ANSWER) });
       expect(r.b.events.filter((e) => /^(moved|unknown)/.test(e))).toEqual(["moved 0", "unknown 1"]);
-      expect(r.b.jobs()).toEqual(["startMany", "checkMany", "finish"]);
+      expect(r.b.jobs()).toEqual(["startMany", "putMany", "checkMany", "finish"]);
       expect(await r.now()).toEqual(["new a.txt", "old b.txt", "old c.txt"]);
     });
 
@@ -2153,7 +2402,7 @@ describe("the box's batched swap", () => {
       expect(await r.box.swapMany(r.files, p)).toMatchObject({ kind: "unknown", position: 3, error: expect.stringContaining(NO_ANSWER) });
       expect(asked).toEqual([1, 3]);
       expect(r.b.events.filter((e) => e.startsWith("moved"))).toEqual(["moved 0", "moved 1", "moved 2"]);
-      expect(r.b.jobs()).toEqual(["startMany", "checkMany", "finish", "finish"]);
+      expect(r.b.jobs()).toEqual(["startMany", "putMany", "checkMany", "finish", "finish"]);
       expect(r.b.events.slice(-2)).toEqual(["killed", "unknown 3"]);
     });
 
@@ -2280,62 +2529,303 @@ describe("the box's batched swap", () => {
     expect([existsSync(at("made")), existsSync(at("full/f/other.txt"))]).toEqual([false, true]);
   });
 
-  it("tells the caller what is known of each name, a name taken, an identity given and names never sent, and removes none", async () => {
+  it("a name the box refuses at once, with a large file still to send: told sent and then taken, taken the last state told, the swap failing with the box's answer and not the no-answer words, the file there untouched, later names never sent, the source closed", async () => {
+    // Large enough that the host has much of it left once the box stops reading: 64 of this Node's read pieces.
+    const big = Buffer.alloc(ownSize * 64, 0x61);
+    const r = await replacing({}, undefined, (n) => (n === "b.txt" ? big : `new ${n}`));
+    const src = sourcesOf();
     let names: { staged?: string }[] = [];
-    let raws = 0;
-    const r = await replacing({
-      before: async (job) => {
-        if (job !== "raw in" || ++raws !== 2) return;
-        // The first file's new file replaced by someone else's once written; someone else's file at the second's name
-        // before its bytes come.
-        await writeFile(r.at("other.tmp"), "someone's 0");
-        await rename(r.at("other.tmp"), names[0]!.staged!);
-        await writeFile(names[1]!.staged!, "someone's 1");
-      },
-    });
     const { p, said } = points(r.b.events, {
       named: async (started) => {
         names = started;
+        await writeFile(started[1]!.staged!, "someone's 1");
         await writeFile(started[2]!.staged!, "someone's 2");
       },
     });
-    expect(await r.box.swapMany(r.files, p)).toMatchObject({ kind: "failed", position: 1 });
-    expect([0, 1, 2].map((k) => said.known.get(k)?.map((w) => w.kind))).toEqual([["lost", "file"], ["lost", "taken"], undefined]);
-    expect(await Promise.all(names.map((n) => readFile(n.staged!, "utf8")))).toEqual(["someone's 0", "someone's 1", "someone's 2"]);
+    expect(await r.box.swapMany(r.files, p, { open: src.open })).toEqual({ kind: "failed", position: 1, error: `EEXIST: file already exists, open '${names[1]!.staged}'` });
+    expect([0, 1, 2].map((k) => said.known.get(k))).toEqual([
+      [{ kind: "lost" }, { kind: "file", file: idOf(names[0]!.staged!), sha256: sha("new a.txt") }],
+      [{ kind: "lost" }, { kind: "taken" }],
+      undefined,
+    ]);
+    expect(await Promise.all([1, 2].map((k) => readFile(names[k]!.staged!, "utf8")))).toEqual(["someone's 1", "someone's 2"]);
+    expect([src.count("closed b.txt"), src.read("b.txt") < big.length, src.count("open c.txt"), r.b.events.includes("record 2")]).toEqual([1, true, 0, false]);
+    expect(r.b.jobs()).toEqual(["startMany", "putMany"]);
     expect(await r.now()).toEqual(["old a.txt", "old b.txt", "old c.txt"]);
   });
 
-  it("tells the caller a name whose bytes' answer was lost, and leaves what is at it", async () => {
-    let names: { staged?: string }[] = [];
-    const r = await replacing({
-      before: (job) => (job === "raw in" ? { lose: true, after: () => writeFile(names[0]!.staged!, "someone's") } : undefined),
-    });
-    const { p, said } = points(r.b.events, { named: async (started) => void (names = started) });
-    expect(await r.box.swapMany(r.files, p)).toMatchObject({ kind: "failed", position: 0, error: expect.stringContaining(NOT_RUNNING) });
-    expect([0, 1, 2].map((k) => said.known.get(k)?.map((w) => w.kind))).toEqual([["lost"], undefined, undefined]);
-    expect(await readFile(names[0]!.staged!, "utf8")).toBe("someone's");
+  it("a write failing in the box with much of the file still to send: told as failed with its identity, the swap failed there, the source closed", async () => {
+    const big = Buffer.alloc(ownSize * 64, 0x62);
+    const r = await replacing({ program: forPut(fault("b.txt.tachikoma-restore", "write")) }, undefined, (n) => (n === "b.txt" ? big : `new ${n}`));
+    const src = sourcesOf();
+    const { p, said } = points(r.b.events);
+    expect(await r.box.swapMany(r.files, p, { open: src.open })).toEqual({ kind: "failed", position: 1, error: "ENOSPC: no space left on device, write" });
+    expect(said.known.get(1)).toEqual([{ kind: "lost" }, { kind: "file", file: idOf(said.started![1]!.staged!), failed: true }]);
+    expect([said.known.get(2), src.count("closed b.txt"), src.read("b.txt") < big.length]).toEqual([undefined, 1, true]);
+    expect(await r.now()).toEqual(["old a.txt", "old b.txt", "old c.txt"]);
   });
 
-  it("throws the sandbox-off error when a file's bytes run finds the box gone, every name told as known so far, nothing sent after it", async () => {
-    let raws = 0;
+  it("a write failing in the box that gives no identity: told sent, then failed with no identity; no file is named by identity; the swap failed there; later names never sent", async () => {
+    const big = Buffer.alloc(ownSize * 64, 0x63);
+    const r = await replacing({ program: forPut(fault("b.txt.tachikoma-restore", "write, no identity")) }, undefined, (n) => (n === "b.txt" ? big : `new ${n}`));
+    const { p, said } = points(r.b.events);
+    expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "failed", position: 1, error: "ENOSPC: no space left on device, write" });
+    expect(said.known.get(1)).toEqual([{ kind: "lost" }, { kind: "lost", failed: true }]);
+    expect([said.known.get(2), r.b.events.includes("record 2")]).toEqual([undefined, false]);
+    expect(await r.now()).toEqual(["old a.txt", "old b.txt", "old c.txt"]);
+  });
+
+  it("a create failing for another reason: the name stays sent, the swap fails with the box's error, later names never sent", async () => {
+    const r = await replacing({ program: forPut(fault("b.txt.tachikoma-restore", "create")) });
+    const { p, said } = points(r.b.events);
+    const out = await r.box.swapMany(r.files, p);
+    expect(out).toEqual({ kind: "failed", position: 1, error: `EACCES: permission denied, open '${said.started![1]!.staged}'` });
+    expect([said.known.get(1), said.known.get(2), existsSync(said.started![1]!.staged!)]).toEqual([[{ kind: "lost" }], undefined, false]);
+    expect(await r.now()).toEqual(["old a.txt", "old b.txt", "old c.txt"]);
+  });
+
+  it("a call that ends cleanly after the first of several files, the program saying done, is not done: the swap fails, the later names never sent", async () => {
+    const r = await replacing({ program: forPut(afterMade(0, '{"done":true}\n')) });
+    const { p, said } = points(r.b.events);
+    expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "failed", position: 1, error: `${NO_ANSWER}: {"done":true} (exit code 0).` });
+    // The second file's record may or may not have gone before the program's end was seen; never its answer.
+    expect([undefined, [{ kind: "lost" }]]).toContainEqual(said.known.get(1));
+    expect([said.known.get(2), r.b.jobs()]).toEqual([undefined, ["startMany", "putMany"]]);
+    expect(await r.now()).toEqual(["old a.txt", "old b.txt", "old c.txt"]);
+    // Nor is every file sent every file written: one file sent whole, its answer never given, the program saying done.
+    const one = await replacing({ program: forPut(afterMade(0, '{"done":true}\n', true)) }, ["a.txt"]);
+    const told = points(one.b.events);
+    expect(await one.box.swapMany(one.files, told.p)).toEqual({ kind: "failed", position: 0, error: `${NO_ANSWER}: {"done":true} (exit code 0).` });
+    expect([told.said.known.get(0), await one.now()]).toEqual([[{ kind: "lost" }], ["old a.txt"]]);
+  });
+
+  it("a source that fails part way: the call returns only once the kill is answered, the files made so far told by identity, later names never sent", async () => {
+    const r = await replacing({ killHeld: true });
+    // A folder opens for reading here, and its read fails (tried on the PC Tachikoma was built on, 2026-12-20).
+    const folder = path.join(r.store, "a-folder");
+    await mkdir(folder);
+    r.files[1] = { ...r.files[1]!, bytes: { ...r.files[1]!.bytes, from: folder } };
+    const { p, said } = points(r.b.events);
+    const swapping = r.box.swapMany(r.files, p);
+    const s = settledFlag(swapping);
+    await until(() => r.b.events.includes("kill"), "the kill");
+    await pause();
+    expect(s.done).toBe(false);
+    r.b.releaseKill();
+    expect(await swapping).toEqual({ kind: "failed", position: 1, error: "EISDIR: illegal operation on a directory, read" });
+    expect([0, 1, 2].map((k) => said.known.get(k))).toEqual([[{ kind: "lost" }, { kind: "file", file: idOf(said.started![0]!.staged!), sha256: sha("new a.txt") }], [{ kind: "lost" }], undefined]);
+    expect(r.b.events.includes("record 2")).toBe(false);
+  });
+
+  it("the program ending early with its own error and a nonzero exit gives both the message and the exit code", async () => {
+    const r = await replacing({ program: forPut(afterMade(3, '{"error":"made up","code":"EIO"}\n')) });
+    const src = sourcesOf();
+    const { p } = points(r.b.events);
+    expect(await r.box.swapMany(r.files, p, { open: src.open })).toEqual({ kind: "failed", position: 1, error: "made up (exit code 3)" });
+    expect(src.shut()).toBe(true);
+  });
+
+  it("the program ending with other error output and a nonzero exit gives both", async () => {
+    const r = await replacing({ program: forPut(afterMade(2, "something else\n")) });
+    const src = sourcesOf();
+    const { p } = points(r.b.events);
+    expect(await r.box.swapMany(r.files, p, { open: src.open })).toEqual({ kind: "failed", position: 1, error: `${NO_ANSWER}: something else (exit code 2).` });
+    expect(src.shut()).toBe(true);
+  });
+
+  describe("stops the bytes call and closes its source", () => {
+    // The program's end, from the test: once `flag` is there (exitAt).
+    const ending = async () => {
+      const flag = path.join(tempDir("tachi-boxbytes-exit-"), "exit");
+      const r = await replacing({ program: forPut(exitAt(flag)) });
+      return { r, exit: () => writeFile(flag, "") };
+    };
+
+    it("the program exits while a source open is pending", async () => {
+      const { r, exit } = await ending();
+      const g = gate();
+      const src = sourcesOf((step) => (step === "open a.txt" ? g.held : undefined));
+      const { p, said } = points(r.b.events);
+      const swapping = r.box.swapMany(r.files, p, { open: src.open });
+      const s = settledFlag(swapping);
+      await until(() => src.log.includes("open a.txt"), "the first open");
+      await exit();
+      await until(() => r.b.events.includes("killed"), "the kill");
+      await pause();
+      expect(s.done).toBe(false);
+      g.open();
+      expect(await swapping).toEqual({ kind: "failed", position: 0, error: `${NO_ANSWER}: exit code 1.` });
+      expect([src.log, said.known.size]).toEqual([["open a.txt", "opened a.txt", "close a.txt", "closed a.txt"], 0]);
+    });
+
+    it("the program exits while a source read is blocked", async () => {
+      const { r, exit } = await ending();
+      const g = gate();
+      onTestFinished(() => g.open());
+      const src = sourcesOf((step) => (step === "read b.txt" ? g.held : undefined));
+      const { p, said } = points(r.b.events);
+      const swapping = r.box.swapMany(r.files, p, { open: src.open });
+      await until(() => src.log.includes("read b.txt"), "the blocked read");
+      await exit();
+      // The read is never let go: the stop does not wait for it.
+      expect(await swapping).toEqual({ kind: "failed", position: 1, error: `${NO_ANSWER}: exit code 1.` });
+      expect(src.log.slice(src.log.indexOf("read b.txt"))).toEqual(["read b.txt", "close b.txt", "closed b.txt"]);
+      expect([said.known.get(1), said.known.get(2)]).toEqual([[{ kind: "lost" }], undefined]);
+    });
+
+    it("the program exits between files, while the next source is being made ready", async () => {
+      const { r, exit } = await ending();
+      const held = gate();
+      const src = sourcesOf();
+      const { p, said } = points(r.b.events, {
+        known: async (k, what) => {
+          if (k === 0 && what.kind === "file") await held.held;
+        },
+      });
+      const swapping = r.box.swapMany(r.files, p, { open: src.open });
+      await until(() => r.b.events.includes("known 0 file"), "the first file's answer");
+      await exit();
+      // The host has seen the program's end: its input is no longer asked for.
+      await until(() => r.b.events.includes("fed stopped"), "the input's stop");
+      held.open();
+      expect(await swapping).toEqual({ kind: "failed", position: 1, error: `${NO_ANSWER}: exit code 1.` });
+      expect([src.count("open b.txt"), said.known.get(1), src.shut()]).toEqual([0, undefined, true]);
+    });
+
+    it("a source whose close is delayed: the swap does not return before it has closed", async () => {
+      const { r, exit } = await ending();
+      const g = gate();
+      const src = sourcesOf((step) => (step === "close b.txt" ? g.held : undefined));
+      const { p } = points(r.b.events);
+      const swapping = r.box.swapMany(r.files, p, { open: src.open });
+      const s = settledFlag(swapping);
+      await until(() => src.log.includes("close b.txt"), "the delayed close");
+      await exit();
+      await until(() => r.b.events.includes("killed"), "the kill");
+      await pause();
+      expect([s.done, src.count("closed b.txt")]).toEqual([false, 0]);
+      g.open();
+      expect(await swapping).toEqual({ kind: "failed", position: 1, error: `${NO_ANSWER}: exit code 1.` });
+      expect(src.count("closed b.txt")).toBe(1);
+    });
+  });
+
+  it("a program that stops part way gives today's words; the sandbox-off words when the box is gone; the memory limit when the memory-kill count rose", async () => {
+    const today = await replacing({ program: forPut(afterMade(1)) });
+    expect(await today.box.swapMany(today.files, points(today.b.events).p)).toEqual({ kind: "failed", position: 1, error: `${NO_ANSWER}: exit code 1.` });
+    expect(today.box.stopped).toBe(false);
+
     let down = false;
-    const r = await replacing({
+    const gone = await replacing({
       before: (job) => {
-        if (job !== "raw in" || ++raws !== 2) return;
-        // The second file's bytes run ends with no answer, the box no longer running.
+        if (job !== "putMany") return;
         down = true;
         return { lose: true };
       },
       running: () => !down,
     });
+    await expect(gone.box.swapMany(gone.files, points(gone.b.events).p)).rejects.toThrow(stopped(NOT_RUNNING));
+    const before = gone.b.events.length;
+    await expect(gone.box.look(gone.at("a.txt"))).rejects.toThrow(stopped(NOT_RUNNING));
+    expect([gone.b.events.length, gone.box.stopped, await gone.now()]).toEqual([before, true, ["old a.txt", "old b.txt", "old c.txt"]]);
+
+    // The box's memory-kill count read as 1 after 0 before (as the take's test does).
+    const { root, store, at } = await project({ "a.txt": "old a.txt", "b.txt": "old b.txt" });
+    const b = boxed({ program: forPut(afterMade(137)) });
+    const run: DockerRun = async (args, o) => (args.includes("/sys/fs/cgroup/memory.events") ? { code: 0, out: "oom_kill 1\n", err: "" } : b.run(args, o));
+    const state = new BoxState("box1", run, { memory: 512 * 2 ** 20, cpus: 1, pids: 64 });
+    state.oomKills = 0;
+    const box = new BoxWorkspace("box1", run, root, state);
+    const files = [];
+    for (const n of ["a.txt", "b.txt"]) files.push({ abs: at(n), bytes: await copyOf(store, n, `new ${n}`), expect: await expectOf(box, at(n)) });
+    expect(await box.swapMany(files, points(b.events).p)).toEqual({
+      kind: "failed",
+      position: 1,
+      error: 'The file tool stopped in the box before it answered: it used more than the box\'s memory limit of 512m. "sandboxLimits" in settings.json changes it.',
+    });
+    expect(state.broken).toBeUndefined();
+  });
+
+  it("a file whose answer was lost is told sent, and what is at its name is left by the swap", async () => {
+    let names: { staged?: string }[] = [];
+    const r = await replacing({
+      put: {
+        answer: (line) => {
+          if (!line.includes('"position":0')) return line;
+          writeFileSync(names[0]!.staged!, "someone's");
+          return undefined;
+        },
+      },
+    });
+    const { p, said } = points(r.b.events, { named: async (started) => void (names = started) });
+    expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "failed", position: 0, error: `${NO_ANSWER}: the client went away.` });
+    expect([0, 1, 2].map((k) => said.known.get(k))).toEqual([[{ kind: "lost" }], undefined, undefined]);
+    expect(await readFile(names[0]!.staged!, "utf8")).toBe("someone's");
+  });
+
+  it("turns the sandbox off when the bytes call's kill fails, sending nothing after it", async () => {
+    const r = await replacing({ killFails: true, put: { answer: (line) => (line.includes('"position":0') ? '{"position":0,"kind":"made"}' : line) } });
     const { p, said } = points(r.b.events);
-    await expect(r.box.swapMany(r.files, p)).rejects.toThrow(stopped(NOT_RUNNING));
-    expect([0, 1, 2].map((k) => said.known.get(k)?.map((w) => w.kind))).toEqual([["lost", "file"], ["lost"], undefined]);
-    expect(r.b.events.slice(r.b.events.lastIndexOf("raw in") + 1)).toEqual([]);
-    expect(r.b.jobs()).toEqual(["startMany"]);
+    await expect(r.box.swapMany(r.files, p)).rejects.toThrow(offWords);
+    expect([said.known.get(0), said.known.get(1), r.b.events.includes("record 1"), r.b.jobs()]).toEqual([[{ kind: "lost" }], undefined, false, ["startMany", "putMany"]]);
     const before = r.b.events.length;
-    await expect(r.box.look(r.at("a.txt"))).rejects.toThrow(stopped(NOT_RUNNING));
+    await expect(r.box.look(r.at("a.txt"))).rejects.toThrow(offWords);
     expect([r.b.events.length, r.box.stopped, await r.now()]).toEqual([before, true, ["old a.txt", "old b.txt", "old c.txt"]]);
+  });
+
+  it("a malformed or repeated answer, a made answer before the end mark, and an answer after the last are no answer", async () => {
+    const at = (position: number) => (line: string) => line.includes(`"position":${position}`);
+    const cases: [string, Hooks["put"], number | undefined][] = [
+      ["malformed", { answer: (line) => (at(0)(line) ? line.replace(/"sha256":"[0-9a-f]+"/, '"sha256":"not a hash"') : line) }, 0],
+      ["repeated", { answer: (line) => (at(0)(line) ? `${line}\n${line}` : line) }, 1],
+      ["before the end mark", { record: async (k, say) => void (k === 0 && (await say(JSON.stringify({ position: 0, kind: "made", file: "1:2", sha256: sha("new a.txt") })))) }, 0],
+      ["after the last", { answer: (line) => (at(2)(line) ? `${line}\n${line.replace('"position":2', '"position":3')}` : line) }, undefined],
+    ];
+    for (const [name, put, position] of cases) {
+      const r = await replacing({ put });
+      const out = await r.box.swapMany(r.files, points(r.b.events).p);
+      expect(out, name).toEqual({ kind: "failed", ...(position !== undefined && { position }), error: expect.stringMatching(new RegExp(`^${NO_ANSWER}: `)) });
+      expect([r.b.jobs(), await r.now()], name).toEqual([["startMany", "putMany"], ["old a.txt", "old b.txt", "old c.txt"]]);
+    }
+  });
+
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of its usual 9.4 s on CI's Windows machine (PR #39's second
+  // CI run, 16,154 ms, over that run's median slowdown of 1.72 times against release 12c's green run).
+  it("holds while the box does not read and while a source read is blocked, sending nothing more, and goes on when released", async () => {
+    const flag = path.join(tempDir("tachi-boxbytes-read-"), "read");
+    // Far more than a pipe holds: 64 of this Node's read pieces.
+    const big = Buffer.alloc(ownSize * 64, 0x64);
+    const r = await replacing({ program: forPut(heldAt(flag)) }, undefined, (n) => (n === "a.txt" ? big : `new ${n}`));
+    const g = gate();
+    const src = sourcesOf((step) => (step === "read b.txt" ? g.held : undefined));
+    const { p, said } = points(r.b.events);
+    const swapping = r.box.swapMany(r.files, p, { open: src.open });
+    const s = settledFlag(swapping);
+    // The header alone may fill the pipe (it holds the helper's code), so the first record may not have gone yet.
+    await until(() => r.b.events.includes("putMany"), "the bytes call");
+    await pause();
+    expect([src.read("a.txt") < big.length, r.b.events.includes("record 1"), s.done]).toEqual([true, false, false]);
+    expect([undefined, [{ kind: "lost" }]]).toContainEqual(said.known.get(0));
+    await writeFile(flag, "");
+    await until(() => src.log.includes("read b.txt"), "the blocked read");
+    await pause();
+    expect([said.known.get(1), r.b.events.includes("record 2"), s.done]).toEqual([[{ kind: "lost" }], false, false]);
+    g.open();
+    expect(await swapping).toEqual({ kind: "done" });
+    expect(await readFile(r.at("a.txt"))).toEqual(big);
+    expect(await r.now().then((t) => t.slice(1))).toEqual(["new b.txt", "new c.txt"]);
+  }, 32_000);
+
+  it("the box gone under a blocked stream gives the sandbox-off words", async () => {
+    const flag = path.join(tempDir("tachi-boxbytes-never-"), "never");
+    const r = await replacing({ program: forPut(heldAt(flag)) });
+    const { p } = points(r.b.events);
+    const swapping = r.box.swapMany(r.files, p);
+    await until(() => r.b.events.includes("putMany"), "the bytes call");
+    await pause();
+    r.b.vanish();
+    await expect(swapping).rejects.toThrow(offWords);
+    expect([r.box.stopped, r.b.events.includes("record 1")]).toEqual([true, false]);
   });
 
   it("tells the caller a file skipped in check many whose own removal did not work still has its identity known", async () => {
@@ -2354,7 +2844,7 @@ describe("the box's batched swap", () => {
     });
     const { p, said } = points(r.b.events, { named: async (started) => void (names = started) });
     expect(await r.box.swapMany(r.files, p)).toEqual({ kind: "skipped", position: 0, why: "staged" });
-    expect(said.known.get(0)!.at(-1)).toEqual({ kind: "file", file: idOf(names[0]!.staged!) });
+    expect(said.known.get(0)!.at(-1)).toEqual({ kind: "file", file: idOf(names[0]!.staged!), sha256: sha("new a.txt") });
   });
 
   it("puts each folder the starts made in exactly one file's list, none that was there before, and no lists when start many's answer is lost", async () => {
@@ -2428,5 +2918,588 @@ describe("the box's batched swap", () => {
     await rename(at("old/a.txt"), at("sub/a.txt"));
     const got = await box.takeMany([at("sub/a.txt"), at("b.txt")], [path.join(store, "a"), path.join(store, "b")], undefined, expected);
     expect(got).toEqual([{ kind: "skipped" }, { kind: "file", file: idOf(at("b.txt")), sha256: sha("b") }]);
+  });
+});
+
+// Release 12d plan, step 6: the host's two halves of the bytes stream (helper.ts, putMany), each driven alone. The sender
+// is pulled piece by piece, as docker.ts's `feed` route pulls it, from sources the test holds in memory where one must be
+// held part way; the answer reader is fed answer lines and told where a sender is by a stand-in of the test's own. One
+// test runs the sender into the real helper job, its answers back through the reader. A check that something has not
+// happened waits one turn of the event loop (`flush`): with no file or process to wait on, a piece the sender would give,
+// or a stop it would act on, comes within that turn, whatever the machine's speed.
+describe("the bytes stream's sender and answer reader (release 12d plan, step 6)", () => {
+  // The putMany tests' limit (helper.test.ts), as the take's tests use 1,000: a made answer's line is well under it.
+  const LIMIT = 1000;
+  const HEADER = Buffer.from("the framed header");
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const localRequire = createRequire(import.meta.url);
+  const noIgnore = (() => {
+    throw new Error("the bytes stream reads no .gitignore file");
+  }) as Parameters<typeof helper>[1];
+  // Something the test lets go of when it chooses.
+  function gate() {
+    let open!: () => void;
+    const held = new Promise<void>((resolve) => (open = resolve));
+    return { held, open };
+  }
+  // Whether `p` has settled yet.
+  function watch(p: Promise<unknown>) {
+    const state = { settled: false };
+    void p.then(
+      () => (state.settled = true),
+      () => (state.settled = true),
+    );
+    return state;
+  }
+  // Sources held in memory, by name. Each step is written to `log` ("open a", "opened a", "read a", "close a", "closed
+  // a"), and `hold` may make it wait, told the step and how many of that step there have been, this one included. An
+  // open of a name not given fails as a missing file's does.
+  function sources(bodies: Record<string, Buffer>, hold: (step: string, count: number) => Promise<void> | undefined = () => undefined) {
+    const log: string[] = [];
+    const step = async (what: string) => {
+      log.push(what);
+      await hold(what, log.filter((l) => l === what).length);
+    };
+    const open = async (from: string): Promise<PutSource> => {
+      await step(`open ${from}`);
+      const body = bodies[from];
+      if (body === undefined) throw Object.assign(new Error(`ENOENT: no such file or directory, open '${from}'`), { code: "ENOENT" });
+      log.push(`opened ${from}`);
+      return {
+        read: async (buffer, offset, length, position) => {
+          await step(`read ${from}`);
+          const part = body.subarray(position, position + length);
+          part.copy(buffer, offset);
+          return { bytesRead: part.length };
+        },
+        close: async () => {
+          await step(`close ${from}`);
+          log.push(`closed ${from}`);
+        },
+      };
+    };
+    return { open, log };
+  }
+  // A piece as its mark and number: "header", "R0" (a record and its position), "P1000" (a piece and its length), "Z".
+  const shown = (b: Buffer) => (b.equals(HEADER) ? "header" : b[0] === 0x52 ? `R${b.readUInt32BE(1)}` : b[0] === 0x50 ? `P${b.readUInt32BE(1)}` : b.toString("latin1"));
+  // The sender's pieces, pulled one at a time: `take` gives the next one shown, or "done".
+  function pulling(sender: PutSender) {
+    const pieces = sender[Symbol.asyncIterator]();
+    const take = async () => {
+      const n = await pieces.next();
+      return n.done ? "done" : shown(n.value);
+    };
+    return { pieces, take };
+  }
+
+  it("gives the header alone, then each file's record only after the made answer to the one before", async () => {
+    const src = sources({ a: Buffer.from("aa"), b: Buffer.from("b") });
+    const sender = new PutSender(HEADER, ["a", "b"], LIMIT, { open: src.open });
+    const { pieces, take } = pulling(sender);
+    expect((await pieces.next()).value).toEqual(HEADER);
+    expect(src.log).toEqual([]);
+    expect([await take(), await take(), await take()]).toEqual(["R0", "P2", "Z"]);
+    const second = take();
+    const waiting = watch(second);
+    await flush();
+    expect(waiting.settled).toBe(false);
+    expect(src.log.filter((l) => l.startsWith("open "))).toEqual(["open a"]);
+    sender.go();
+    expect(await second).toBe("R1");
+    expect([await take(), await take()]).toEqual(["P1", "Z"]);
+    // The last file's made answer ends the input.
+    const end = take();
+    const ending = watch(end);
+    await flush();
+    expect(ending.settled).toBe(false);
+    sender.go();
+    expect(await end).toBe("done");
+    await sender.closed;
+  });
+
+  it("reads a source in pieces no longer than the limit, a file of several pieces among them, never whole", async () => {
+    const dir = tempDir("tachi-boxbytes-put-");
+    const big = Buffer.from(Array.from({ length: LIMIT * 5 + 7 }, (_, i) => (i * 7) % 256));
+    await writeFile(path.join(dir, "big"), big);
+    // The real file read through a handle of its own, every byte read counted.
+    let read = 0;
+    const counted = async (from: string): Promise<PutSource> => {
+      const handle = await open(from, "r");
+      return {
+        read: async (buffer, offset, length, position) => {
+          const got = await handle.read(buffer, offset, length, position);
+          read += got.bytesRead;
+          return got;
+        },
+        close: () => handle.close(),
+      };
+    };
+    const sender = new PutSender(HEADER, [path.join(dir, "big")], LIMIT, { open: counted });
+    const given: Buffer[] = [];
+    let taken = 0;
+    for (const pieces = sender[Symbol.asyncIterator](); ; ) {
+      const n = await pieces.next();
+      if (n.done) break;
+      if (shown(n.value) === "Z") sender.go();
+      if (n.value[0] !== 0x50) continue;
+      const size = n.value.readUInt32BE(1);
+      expect(n.value.length).toBe(5 + size);
+      given.push(n.value.subarray(5));
+      taken += size;
+      // Never more read than the pieces taken and the one being made.
+      expect(read - taken).toBeLessThanOrEqual(LIMIT);
+    }
+    await sender.closed;
+    expect(given.map((g) => g.length)).toEqual([LIMIT, LIMIT, LIMIT, LIMIT, LIMIT, 7]);
+    expect(Buffer.concat(given)).toEqual(big);
+  });
+
+  it("leaves a file whose source cannot be opened never sent, and ends", async () => {
+    const cases: [string[], string[]][] = [
+      [["missing"], []],
+      [["a", "missing"], ["R0", "P1", "Z"]],
+    ];
+    for (const [names, before] of cases) {
+      const src = sources({ a: Buffer.from("a") });
+      const sent: number[] = [];
+      const sender = new PutSender(HEADER, names, LIMIT, { open: src.open, sent: (k) => sent.push(k) });
+      const { take } = pulling(sender);
+      expect(await take()).toBe("header");
+      const first: string[] = [];
+      for (const _ of before) first.push(await take());
+      expect(first).toEqual(before);
+      if (before.length) sender.go();
+      await expect(take()).rejects.toMatchObject({ code: "ENOENT" });
+      expect(sent).toEqual(before.length ? [0] : []);
+      expect(sender.handed).toBe(before.length ? 1 : 0);
+      expect(await take()).toBe("done");
+      await sender.closed;
+    }
+  });
+
+  it("marks a file sent only when its position is handed on, and it stays sent", async () => {
+    const opening = gate();
+    const src = sources({ a: Buffer.from("a") }, (step) => (step === "open a" ? opening.held : undefined));
+    const told: { position: number; handed: number }[] = [];
+    const sender: PutSender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open, sent: (position) => told.push({ position, handed: sender.handed }) });
+    const { take } = pulling(sender);
+    expect(await take()).toBe("header");
+    const record = take();
+    await flush();
+    expect(src.log).toEqual(["open a"]);
+    expect(told).toEqual([]);
+    opening.open();
+    expect(await record).toBe("R0");
+    // Told once, before its position was handed on.
+    expect(told).toEqual([{ position: 0, handed: 0 }]);
+    expect(sender.handed).toBe(1);
+    expect(await take()).toBe("P1");
+    sender.stop();
+    expect(await take()).toBe("done");
+    await sender.closed;
+    expect(told).toEqual([{ position: 0, handed: 0 }]);
+    expect(sender.handed).toBe(1);
+  });
+
+  it("stopped before a file's position is handed on (its source still opening) leaves it never sent and closes the source", async () => {
+    const opening = gate();
+    const src = sources({ a: Buffer.from("a") }, (step) => (step === "open a" ? opening.held : undefined));
+    const sent: number[] = [];
+    const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open, sent: (k) => sent.push(k) });
+    const { take } = pulling(sender);
+    expect(await take()).toBe("header");
+    const record = take();
+    await flush();
+    sender.stop();
+    expect(await record).toBe("done");
+    const closed = watch(sender.closed);
+    await flush();
+    expect(closed.settled).toBe(false);
+    opening.open();
+    await sender.closed;
+    expect(src.log).toEqual(["open a", "opened a", "close a", "closed a"]);
+    expect(sent).toEqual([]);
+    expect(sender.handed).toBe(0);
+  });
+
+  it("stopped after the position was handed on leaves it sent", async () => {
+    const src = sources({ a: Buffer.from("a") });
+    const sent: number[] = [];
+    const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open, sent: (k) => sent.push(k) });
+    const { take } = pulling(sender);
+    expect([await take(), await take()]).toEqual(["header", "R0"]);
+    sender.stop();
+    expect(await take()).toBe("done");
+    await sender.closed;
+    expect(sent).toEqual([0]);
+    expect(sender.handed).toBe(1);
+    expect(src.log).toEqual(["open a", "opened a", "close a", "closed a"]);
+  });
+
+  it("stopped while waiting for an answer, while a read is blocked, and while an open is pending: each ends at once, and its closed promise holds only after the source is closed", async () => {
+    const two = Buffer.alloc(LIMIT * 2, 0x61);
+    // Waiting for file a's made answer, its source closed before its end mark was given.
+    {
+      const src = sources({ a: Buffer.from("a"), b: Buffer.from("b") });
+      const sender = new PutSender(HEADER, ["a", "b"], LIMIT, { open: src.open });
+      const { take } = pulling(sender);
+      expect([await take(), await take(), await take(), await take()]).toEqual(["header", "R0", "P1", "Z"]);
+      const next = take();
+      const waiting = watch(next);
+      await flush();
+      expect(waiting.settled).toBe(false);
+      sender.stop();
+      await flush();
+      expect(waiting.settled).toBe(true);
+      expect(await next).toBe("done");
+      await sender.closed;
+      expect(src.log).toEqual(["open a", "opened a", "read a", "read a", "close a", "closed a"]);
+    }
+    // A second read that never ends, and a close the test holds.
+    {
+      const closing = gate();
+      const src = sources({ a: two }, (step, count) => (step === "read a" && count === 2 ? new Promise<void>(() => {}) : step === "close a" ? closing.held : undefined));
+      const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open });
+      const { take } = pulling(sender);
+      expect([await take(), await take(), await take()]).toEqual(["header", "R0", `P${LIMIT}`]);
+      const next = take();
+      const waiting = watch(next);
+      await flush();
+      expect(src.log.at(-1)).toBe("read a");
+      expect(waiting.settled).toBe(false);
+      sender.stop();
+      await flush();
+      expect(waiting.settled).toBe(true);
+      expect(await next).toBe("done");
+      const closed = watch(sender.closed);
+      await flush();
+      expect(src.log.at(-1)).toBe("close a");
+      expect(closed.settled).toBe(false);
+      closing.open();
+      await sender.closed;
+      expect(src.log.at(-1)).toBe("closed a");
+    }
+    // An open the test holds, then a close it holds too.
+    {
+      const opening = gate();
+      const closing = gate();
+      const src = sources({ a: two }, (step) => (step === "open a" ? opening.held : step === "close a" ? closing.held : undefined));
+      const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open });
+      const { take } = pulling(sender);
+      expect(await take()).toBe("header");
+      const next = take();
+      const waiting = watch(next);
+      await flush();
+      expect(waiting.settled).toBe(false);
+      sender.stop();
+      await flush();
+      expect(waiting.settled).toBe(true);
+      expect(await next).toBe("done");
+      const closed = watch(sender.closed);
+      opening.open();
+      await flush();
+      expect(src.log).toEqual(["open a", "opened a", "close a"]);
+      expect(closed.settled).toBe(false);
+      closing.open();
+      await sender.closed;
+      expect(src.log.at(-1)).toBe("closed a");
+    }
+  });
+
+  // Step 6's review: a stop that lands after a piece was asked for but before its read starts (the sender resuming from
+  // its source's open) still has the read's failure handled, not left to crash the process.
+  it("a stop just before a read starts, the read then failing, leaves no unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const listen = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", listen);
+    onTestFinished(() => void process.off("unhandledRejection", listen));
+    const fault = Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+    const src = sources({ a: Buffer.from("a") }, (step) => (step === "read a" ? Promise.reject(fault) : undefined));
+    const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open });
+    const { take } = pulling(sender);
+    expect([await take(), await take()]).toEqual(["header", "R0"]);
+    // Asked for the next piece: the sender waits on its source's open, already done, so the stop comes before the read.
+    const next = take();
+    sender.stop();
+    expect(await next).toBe("done");
+    await sender.closed;
+    await flush();
+    await flush();
+    expect(src.log).toContain("read a");
+    expect(unhandled).toEqual([]);
+  });
+
+  it("a taken answer in the middle of a large file stops the sending there and closes the source", async () => {
+    const big = Buffer.alloc(LIMIT * 10, 0x62);
+    const src = sources({ a: big });
+    const sender = new PutSender(HEADER, ["a"], LIMIT, { open: src.open });
+    const heard: PutAnswer[] = [];
+    const reader = new PutReader(sender, [sha(big)], LIMIT, (a) => void heard.push(a));
+    const { take } = pulling(sender);
+    expect([await take(), await take(), await take(), await take()]).toEqual(["header", "R0", `P${LIMIT}`, `P${LIMIT}`]);
+    expect(await reader.add(answerLine(TAKEN))).toBe("more");
+    expect(heard).toEqual([TAKEN]);
+    expect(await take()).toBe("done");
+    await sender.closed;
+    expect(src.log.filter((l) => l === "read a")).toHaveLength(2);
+    expect(src.log.slice(-2)).toEqual(["close a", "closed a"]);
+    expect(reader.found(true)).toEqual({ kind: "ended", answer: TAKEN });
+  });
+
+  it("the helper writes what the sender sends, byte for byte", async () => {
+    // Every byte value, CRLF and LF text, an empty file, and a file of several pieces.
+    const bodies = [
+      Buffer.from(Array.from({ length: 256 }, (_, i) => i)),
+      Buffer.from("one\r\ntwo\nthree\r\n"),
+      Buffer.alloc(0),
+      Buffer.from(Array.from({ length: LIMIT * 2 + 7 }, (_, i) => (i * 13) % 256)),
+    ];
+    const from = tempDir("tachi-boxbytes-put-");
+    const root = tempDir("tachi-boxbytes-put-");
+    const froms = bodies.map((_, k) => path.join(from, `${k}.src`));
+    for (const [k, b] of bodies.entries()) await writeFile(froms[k]!, b);
+    const files = bodies.map((_, k) => ({ path: path.join(root, `${k}.tmp`), mode: 0o644 }));
+    const sent: number[] = [];
+    const sender = new PutSender(HEADER, froms, LIMIT, { sent: (k) => sent.push(k) });
+    const heard: PutAnswer[] = [];
+    const reader = new PutReader(sender, bodies.map((b) => sha(b)), LIMIT, (a) => void heard.push(a));
+    const said: string[] = [];
+    const input = new PassThrough();
+    const out = new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        reader.add(chunk).then((s) => {
+          said.push(s);
+          done();
+        }, done);
+      },
+    });
+    const job = helper({ op: "putMany", root, files, limit: LIMIT } as Request, noIgnore, localRequire, out, input) as Promise<unknown>;
+    // Written as docker.ts's feed writes, each piece once the one before is taken. The header is the framed loader's
+    // (TALK), so the job gets what follows it.
+    const pieces = sender[Symbol.asyncIterator]();
+    expect((await pieces.next()).value).toEqual(HEADER);
+    for (let n = await pieces.next(); !n.done; n = await pieces.next()) if (!input.write(n.value)) await once(input, "drain");
+    input.end();
+    expect(await job).toBeNull();
+    await sender.closed;
+    expect(said.every((s) => s === "more")).toBe(true);
+    expect(sent).toEqual([0, 1, 2, 3]);
+    expect(heard).toEqual(bodies.map((b, k) => ({ position: k, kind: "made", file: idOf(files[k]!.path), sha256: sha(b) })));
+    expect(reader.found(true)).toEqual({ kind: "whole" });
+    for (const [k, b] of bodies.entries()) expect(await readFile(files[k]!.path)).toEqual(b);
+  });
+
+  const answerLine = (a: object) => Buffer.from(`${JSON.stringify(a)}\n`, "utf8");
+  const ID = "2049:131";
+  const PLANNED = [sha("a"), sha("b"), sha("c")];
+  // Where a sender is, for the reader alone: `handed` files' positions handed on and `finished` end marks given, each
+  // `go` and `stop` counted. With `moving`, each go hands on the next file whole, up to the three planned.
+  function placed(handed: number, finished: number, moving = false) {
+    const place = {
+      handed,
+      finished,
+      goes: 0,
+      stops: 0,
+      go() {
+        place.goes++;
+        if (moving && place.handed < PLANNED.length) {
+          place.handed++;
+          place.finished++;
+        }
+      },
+      stop() {
+        place.stops++;
+      },
+    };
+    return place;
+  }
+  function reading(place: ReturnType<typeof placed>) {
+    const heard: PutAnswer[] = [];
+    return { reader: new PutReader(place, PLANNED, LIMIT, (a) => void heard.push(a)), heard };
+  }
+  const made = (position: number) => ({ position, kind: "made", file: ID, sha256: PLANNED[position]! });
+  // A taken answer, with the create's own error and code, as not made gives them (release 12d plan, step 7: the user's
+  // choice (b)).
+  const TAKEN = { position: 0, kind: "taken", error: "EEXIST: file already exists, open '/work/a.tmp'", code: "EEXIST" };
+  // The answers that end the stream: taken, not made, and failed with and without the file's identity.
+  const ending = [
+    TAKEN,
+    { position: 0, kind: "notMade", error: "EACCES: permission denied, open '/work/a.tmp'", code: "EACCES" },
+    { position: 0, kind: "failed", error: "ENOSPC: no space left on device, write", code: "ENOSPC", file: ID },
+    { position: 0, kind: "failed", error: "EIO: i/o error, write", code: "EIO" },
+  ];
+
+  it("takes a taken, a not-made and a failed answer that come before the file's end mark", async () => {
+    for (const answer of ending.slice(0, 3)) {
+      const place = placed(1, 0);
+      const { reader, heard } = reading(place);
+      expect(await reader.add(answerLine(answer)), answer.kind).toBe("more");
+      expect(heard).toEqual([answer]);
+      expect([place.goes, place.stops]).toEqual([0, 1]);
+      expect(reader.found(true)).toEqual({ kind: "ended", answer });
+    }
+  });
+
+  it("takes a failed answer that carries no identity", async () => {
+    const answer = ending[3]!;
+    for (const finished of [0, 1]) {
+      const place = placed(1, finished);
+      const { reader, heard } = reading(place);
+      expect(await reader.add(answerLine(answer))).toBe("more");
+      expect(heard).toEqual([answer]);
+      expect(heard[0]).not.toHaveProperty("file");
+      expect([place.goes, place.stops]).toEqual([0, 1]);
+      expect(reader.found(true)).toEqual({ kind: "ended", answer });
+    }
+  });
+
+  it("refuses a made answer before the end mark", async () => {
+    const place = placed(1, 0);
+    const { reader, heard } = reading(place);
+    expect(await reader.add(answerLine(made(0)))).toBe("stop");
+    expect(heard).toEqual([]);
+    expect([place.goes, place.stops]).toEqual([0, 0]);
+    expect(reader.found(true)).toEqual({ kind: "lost" });
+    // The same answer once the end mark has been given.
+    const after = placed(1, 1);
+    expect(await reading(after).reader.add(answerLine(made(0)))).toBe("more");
+    expect(after.goes).toBe(1);
+  });
+
+  it("refuses an answer for a file whose position was not yet sent", async () => {
+    const none = reading(placed(0, 0));
+    expect(await none.reader.add(answerLine(TAKEN))).toBe("stop");
+    expect(none.heard).toEqual([]);
+    expect(none.reader.found(true)).toEqual({ kind: "lost" });
+    // File 0 made; file 1 not yet handed on, as the sender has not yet gone on.
+    const one = reading(placed(1, 1));
+    expect(await one.reader.add(answerLine(made(0)))).toBe("more");
+    expect(await one.reader.add(answerLine({ ...TAKEN, position: 1 }))).toBe("stop");
+    expect(one.heard).toEqual([made(0)]);
+    expect(one.reader.found(true)).toEqual({ kind: "lost" });
+  });
+
+  it("refuses a malformed answer, a repeated one, one after the last", async () => {
+    const malformed = [
+      "not JSON",
+      "[]",
+      "null",
+      '"made"',
+      JSON.stringify({ position: 0 }),
+      JSON.stringify({ position: 0, kind: "skipped" }),
+      JSON.stringify({ ...TAKEN, position: "0" }),
+      JSON.stringify({ position: 0, kind: "taken" }),
+      JSON.stringify({ ...TAKEN, code: 17 }),
+      JSON.stringify({ ...made(0), file: "not an identity" }),
+      JSON.stringify({ ...made(0), sha256: PLANNED[0]!.toUpperCase() }),
+      JSON.stringify({ position: 0, kind: "made", file: ID }),
+      JSON.stringify({ position: 0, kind: "notMade" }),
+      JSON.stringify({ position: 0, kind: "notMade", error: "EACCES: made up", code: 13 }),
+      JSON.stringify({ position: 0, kind: "failed", error: 5 }),
+      JSON.stringify({ position: 0, kind: "failed", error: "EIO: made up", file: "1-2" }),
+    ];
+    for (const text of malformed) {
+      const place = placed(1, 1);
+      const { reader, heard } = reading(place);
+      expect(await reader.add(Buffer.from(`${text}\n`)), text).toBe("stop");
+      expect(heard, text).toEqual([]);
+      expect([place.goes, place.stops], text).toEqual([0, 0]);
+      expect(reader.found(true), text).toEqual({ kind: "lost" });
+    }
+    // The same made answer twice.
+    const twice = reading(placed(1, 1, true));
+    expect(await twice.reader.add(answerLine(made(0)))).toBe("more");
+    expect(await twice.reader.add(answerLine(made(0)))).toBe("stop");
+    expect(twice.reader.found(true)).toEqual({ kind: "lost" });
+    // One after the last planned file's.
+    const all = reading(placed(1, 1, true));
+    expect(await all.reader.add(Buffer.concat([made(0), made(1), made(2)].map(answerLine)))).toBe("more");
+    expect(await all.reader.add(answerLine({ ...TAKEN, position: 3 }))).toBe("stop");
+    expect(all.reader.found(true)).toEqual({ kind: "lost" });
+    // One after an answer that ended the stream, for that file or the next.
+    for (const after of [{ position: 0, kind: "failed", error: "EIO: made up" }, { ...TAKEN, position: 1 }]) {
+      const ended = reading(placed(1, 0));
+      expect(await ended.reader.add(answerLine(TAKEN))).toBe("more");
+      expect(await ended.reader.add(answerLine(after))).toBe("stop");
+      expect(ended.heard).toEqual([TAKEN]);
+      expect(ended.reader.found(true)).toEqual({ kind: "lost" });
+    }
+  });
+
+  it("refuses an unfinished line longer than the limit", async () => {
+    // An answer line, its newline counted, is at most the limit: held without its newline, at most the limit less one.
+    const fits = reading(placed(1, 1));
+    expect(await fits.reader.add(Buffer.alloc(LIMIT / 2, 0x20))).toBe("more");
+    expect(await fits.reader.add(Buffer.alloc(LIMIT / 2 - 1, 0x20))).toBe("more");
+    const over = reading(placed(1, 1));
+    expect(await over.reader.add(Buffer.alloc(LIMIT / 2, 0x20))).toBe("more");
+    expect(await over.reader.add(Buffer.alloc(LIMIT / 2, 0x20))).toBe("stop");
+    expect(over.reader.found(true)).toEqual({ kind: "lost" });
+    // A whole line is held to the same bound: an answer padded past it is refused.
+    const text = JSON.stringify(TAKEN);
+    const padded = reading(placed(1, 1));
+    expect(await padded.reader.add(Buffer.from(`${text.padEnd(LIMIT, " ")}\n`))).toBe("stop");
+    expect(padded.heard).toEqual([]);
+    const exact = reading(placed(1, 1));
+    expect(await exact.reader.add(Buffer.from(`${text.padEnd(LIMIT - 1, " ")}\n`))).toBe("more");
+    expect(exact.heard).toEqual([TAKEN]);
+  });
+
+  it("takes answers cut at any byte", async () => {
+    const answers = [made(0), made(1), { position: 2, kind: "failed", error: "EIO: i/o error, close", code: "EIO", file: ID }];
+    const wire = Buffer.concat(answers.map(answerLine));
+    const cuts = Array.from({ length: wire.length - 1 }, (_, k) => [wire.subarray(0, k + 1), wire.subarray(k + 1)]);
+    cuts.push(Array.from(wire, (b) => Buffer.from([b])));
+    for (const parts of cuts) {
+      const place = placed(1, 1, true);
+      const { reader, heard } = reading(place);
+      const said: string[] = [];
+      for (const p of parts) said.push(await reader.add(p));
+      expect(said.every((s) => s === "more")).toBe(true);
+      expect(heard).toEqual(answers);
+      expect([place.goes, place.stops]).toEqual([2, 1]);
+      expect(reader.found(true)).toEqual({ kind: "ended", answer: answers[2] });
+    }
+  });
+
+  it("every planned file made is whole", async () => {
+    const place = placed(1, 1, true);
+    const { reader } = reading(place);
+    for (const k of [0, 1, 2]) expect(await reader.add(answerLine(made(k)))).toBe("more");
+    expect(place.goes).toBe(3);
+    expect(reader.found(true)).toEqual({ kind: "whole" });
+    // Not while the program has not said it is done.
+    expect(reader.found(false)).toEqual({ kind: "lost" });
+  });
+
+  it("a made answer for the first of three files and then a clean end is not whole", async () => {
+    // The sender waits for that answer before it hands on the second file: one file sent, and it was made.
+    const place = placed(1, 1);
+    const { reader } = reading(place);
+    expect(await reader.add(answerLine(made(0)))).toBe("more");
+    expect(reader.found(true)).toEqual({ kind: "lost" });
+  });
+
+  it("answers ending in taken, not made or failed are a failure at that file, not a lost answer", async () => {
+    for (const end of ending) {
+      const answer = { ...end, position: 1 };
+      const place = placed(1, 1, true);
+      const { reader, heard } = reading(place);
+      expect(await reader.add(Buffer.concat([answerLine(made(0)), answerLine(answer)]))).toBe("more");
+      expect(heard).toEqual([made(0), answer]);
+      expect([place.goes, place.stops]).toEqual([1, 1]);
+      // Also when the program then failed with its own error, as it does after answering failed for garbled input.
+      for (const done of [true, false]) expect(reader.found(done)).toEqual({ kind: "ended", answer });
+    }
+  });
+
+  it("a made answer whose hash is not the planned one ends the stream there and is not whole", async () => {
+    const place = placed(1, 1, true);
+    const { reader, heard } = reading(place);
+    const other = { position: 0, kind: "made", file: ID, sha256: sha("not a") };
+    expect(await reader.add(answerLine(other))).toBe("more");
+    expect(heard).toEqual([other]);
+    expect([place.goes, place.stops]).toEqual([0, 1]);
+    expect(reader.found(true)).toEqual({ kind: "ended", answer: other });
   });
 });

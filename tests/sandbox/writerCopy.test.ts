@@ -732,6 +732,8 @@ describe("writerCopy through a running box", () => {
     expect(existsSync(w.writer("t3"))).toBe(false);
   });
 
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of its usual 9,841 ms on CI's Windows machine (release
+  // 12c's green main CI run).
   it("copies file by file, as before, from a workspace without the batched take, without the batched look, or without both", async () => {
     const w = world(TREE);
     symlinkSync(w.at("src"), w.at("joined"), "junction");
@@ -745,7 +747,7 @@ describe("writerCopy through a running box", () => {
       expect(fake.calls("copyOut")).toBe(files);
       expect(fake.calls("takeMany") + fake.calls("lookMany")).toBe(0);
     }
-  });
+  }, 34_000);
 
   it("removes the copy whole and throws the stop when stopped while folders are made, during the take, during the batched look, while files are settled, or during a retake's look", async () => {
     for (const where of ["folders", "take", "look", "settle", "retake"] as const) {
@@ -911,5 +913,16 @@ describe("endWriters (a session's end)", () => {
     }
     expect(await endWriters({ data: w.data, boxes: true, run: docker("gone") })).toBe(1);
     expect(await ids(w)).toEqual({ kept: ["t2"], held: [] });
+  });
+
+  // Release 12d plan, step 10b (answers.md item 7, Q9): a copy whose newest merge log cannot be read is kept at the
+  // session's end as at a launch, whatever it holds; a done row inside the damaged log does not count.
+  it("at the session's end, a copy with no changes whose newest log cannot be read is kept and counted as kept", async () => {
+    const w = world({ "a.txt": "a\n" });
+    const t2 = await copyOf(w, "t2");
+    const log = path.join(t2.folder, "merge-1.jsonl");
+    writeFileSync(log, "not a row\n{\"row\":\"done\"}\n");
+    expect(await endWriters({ data: w.data, boxes: false, run: async () => "missing" })).toBe(1);
+    expect([await ids(w), existsSync(log)]).toEqual([{ kept: ["t2"], held: [] }, true]);
   });
 });

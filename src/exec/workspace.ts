@@ -81,7 +81,8 @@ export type ManyFile = {
 };
 // The caller's points in a batched swap, by each file's position in the list: `named`, once, with every started file's
 // new file (none for a delete) and the folders its start made, before any byte is sent, also when the start stopped at
-// a later file; `known`, each change in what is known of a file's new file (Known; nothing told is "unsent"); `read`,
+// a later file; `known`, each change in what is known of a file's new file (ManyKnown; nothing told is "unsent"), each
+// box's answer from the bytes stream awaited before the next file's bytes are sent (release 12d plan, step 7); `read`,
 // immediately before that file's "go", its new file's fingerprint as read back (none for a delete); `moved`, once the
 // box has answered that file done. A point that fails ends the batch, its program ended first, with that failure.
 // `unknown` (the fast-merge plan, answer 18), only once the finish's program is known ended with a file's answer lost:
@@ -89,7 +90,7 @@ export type ManyFile = {
 // files after it, else the batch ends with that file not known.
 export interface ManyPoints {
   named?: (started: { staged?: string; made: Made[] }[]) => void | Promise<void>;
-  known?: (position: number, what: Known) => void;
+  known?: (position: number, what: ManyKnown) => void | Promise<void>;
   read?: (position: number, staged: Staged | undefined) => void | Promise<void>;
   moved?: (position: number) => void | Promise<void>;
   unknown?: (position: number, error: string) => Promise<boolean>;
@@ -134,6 +135,15 @@ export type Staged = { file: string; sha256: string; mode: number };
 // identity its answer gave, still that after a skip, as a skip's removal is not proof the file is gone; or sent with no
 // usable answer, so a plain file at the name may be the swap's.
 export type Known = { kind: "unsent" } | { kind: "taken" } | { kind: "file"; file: string } | { kind: "lost" };
+// What a batched swap tells of a file's new file (release 12d plan, step 7): Known, with the box's answer from the bytes
+// stream. Sent, its answer not yet come ("lost"); taken; made, by its identity, with the hash of the bytes written, and
+// `failed` when that hash is not the planned one; failed after it was made (a write, flush or close), by its identity
+// when the box gave one, else still "lost", as nothing tells which file is there. Each is a Known as it stands.
+export type ManyKnown =
+  | { kind: "lost"; failed?: true }
+  | { kind: "taken" }
+  | { kind: "file"; file: string; sha256: string; failed?: true }
+  | { kind: "file"; file: string; failed: true };
 // A swap in flight, told what it may leave if it is cut off before its own clean-up runs (Docker stopping, or the
 // process killed): `started` once it is about to leave something, the new file it names (none for a delete) and the
 // folders it made; `wrote` once the new file is written, with its identity; `ended` once nothing it made is left but

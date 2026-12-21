@@ -1,8 +1,9 @@
 # Tachikoma
 
-> **Work in progress.** Release 12c of 15 is done (Claude Code as a worker and local model servers,
-> the last of release 12's three parts), after 12a (spending limits) and 12b (subagents that write);
-> the rest is being built.
+> **Work in progress.** Release 12d of 15 is done (the box merge's contents in one stream and a note
+> while a local model server is slow to start, the last of release 12's four parts), after 12a
+> (spending limits), 12b (subagents that write) and 12c (Claude Code as a worker and local model
+> servers); the rest is being built.
 > Expect missing features and changes that break things, and don't rely on it for real work yet.
 
 **Changed in 12b: a fork skill that leaves out `agent` now writes.** To keep one reading, add
@@ -11,10 +12,9 @@
 Tachikoma is a coding-agent harness written from scratch in TypeScript. Any of several model
 providers can lead a session, and the lead can hand work to subagents on other models and to Claude
 Code, the `claude` command-line tool. It has long-term memory, search of the codebase by meaning,
-and lessons learned from its own error log. Kimi Code as a worker is planned for the release after
-12.
+and lessons learned from its own error log. Kimi Code as a worker is planned for a later release.
 
-This is release 12c of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
+This is release 12d of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
 subagents that read and write, with a to-do list and your instruction files; a full screen with its own
 scrolling and mouse selection; a settings file, keys you can move, and Claude Code's external
 editor, stash, pictures and vim mode; a Docker sandbox, auto mode (a second model judging
@@ -841,7 +841,9 @@ through four steps, each shown in `/tasks`:
    the copy in Tachikoma's data folder for a merge into a copy. Each step is logged, and a write that
    fails undoes what it began; a file someone changed since is left as it is and named, never
    overwritten. A merge cut off by a crash is undone at the next launch, or by `tachi review`: `A
-   merge of t2's changes into <folder> was cut short and has been undone.`
+   merge of t2's changes into <folder> was cut short and has been undone.` When it cannot be fully
+   undone, it says so and names what is left ([If a merge cannot be
+   undone](#if-a-merge-cannot-be-undone)).
 
 A merge into the folder the lead works in is tracked by [Restore code](#restore-code), as the
 lead's own edits are.
@@ -854,10 +856,12 @@ PATH; a path that is no longer an ordinary file in the folder, marked `(not an o
 there)`; and a file that has another name there, a hard link, marked `(has another name there)`, as
 replacing it would leave its other name holding the old contents. The copy is kept for `tachi
 review` (below). With the sandbox off, the lead is told where the writer's versions and each text
-conflict's markers are kept, which its file tools may read but never write. With the sandbox on its
-file tools reach only its own box, so the result holds each text conflict's markers instead, as
-`read_file` would show them. The markers' parts are labelled `your folder`, `the snapshot` and `the
-writer's copy`.
+conflict's markers are kept, which its file tools may read but never write. Those are the kept
+copies of the conversation open now: after `/resume`, the resumed conversation's; after `/branch`,
+only the branch's own, none at first, and the original's are readable again once you `/resume` it.
+`tachi review` lists them all either way. With the sandbox on its file tools reach only its own box,
+so the result holds each text conflict's markers instead, as `read_file` would show them. The
+markers' parts are labelled `your folder`, `the snapshot` and `the writer's copy`.
 
 **What never merges:** files git ignores, so packages a writer installed never overwrite yours;
 links; a file changed to another kind, such as a file that became a folder; anything under `.git` or
@@ -874,10 +878,11 @@ question is still asked.
 
 ### Kept copies and `tachi review`
 
-A writer's copy is removed once its changes have merged, or when it changed nothing. It is kept when
-they did not merge: a conflict, a stop, a failure, a no, a cancelled merge, or changes that were all
-left out. When a session ends with copies kept, its last lines say so, on standard error with `-p`:
-`Changes of 2 subagents are kept for review; tachi review lists them.`
+A writer's copy is removed once its changes have merged, or when it changed nothing, unless its
+merge log cannot be read ([its limits](#writing-subagents-limits)). It is kept when they did not
+merge: a conflict, a stop, a failure, a no, a cancelled merge, or changes that were all left out.
+When a session ends with copies kept, its last lines say so, on standard error with `-p`: `Changes
+of 2 subagents are kept for review; tachi review lists them.`
 
 `tachi review` lists them beside copy mode's copies, each as `<session>/t2 (<description>)` with the
 folder it applies to now, when it was made and how many changes it holds; a nested writer's copy
@@ -948,7 +953,11 @@ When a merge cut short cannot be fully undone, Tachikoma tries nothing more and 
 its backup: `A merge of t2's changes into <folder> was cut short and could not be fully undone. Not
 put back: <path> (its backup: <backup's path>).` Each file a merge replaces or deletes is copied
 first to the backup paths the message names. To put a file back, copy its backup over it; a file
-the merge added has no backup and can be deleted.
+the merge added has no backup and can be deleted. A temporary file of the merge that could not be
+read is named the same way: `<temporary name> (a temporary file of the merge whose contents could
+not be read; the undo left it)`. The real file at that path was not touched. Each launch tries
+again, and removes the temporary file once it can be read and still holds the merge's own contents;
+you can also delete it yourself.
 
 ## Claude Code as a worker
 
@@ -3710,9 +3719,12 @@ OpenAI-format connection. `llamacpp` alone uses the first model the server lists
   project folder, through the shell your commands run in, and says `Starting the llama.cpp server at
   http://127.0.0.1:<port>...`. There is no fixed wait: it waits while the program it started runs,
   "nothing answers yet" and llama.cpp's "Loading model" both counting as still starting, until `The
-  llama.cpp server is ready.` Requests that find the same server down share one start. Esc stops
-  only that request's wait, `Stopped waiting for the llama.cpp server; it is still starting.`, and
-  the server goes on starting. If the command ends first, its last output follows `The llama.cpp
+  llama.cpp server is ready.` If that takes more than 60 s it says so, and again each minute: `The
+  llama.cpp server is still not ready after 60 s. A busy graphics card or a first load from disk can
+  slow it down. Its last line: <line>`, with the latest line the start command printed. The note
+  only tells you; the wait goes on. Requests that find the same server down share one start. Esc
+  stops only that request's wait, `Stopped waiting for the llama.cpp server; it is still starting.`,
+  and the server goes on starting. If the command ends first, its last output follows `The llama.cpp
   server's start command ended before the server was ready (exit code <n>). Its last lines:`.
   Without a command: `Nothing answers at <address>, and "llamaServer" in ~/.tachikoma/settings.json
   has no "command" to start a server with. Start it yourself, or add "command".` A server at an
@@ -4158,13 +4170,12 @@ it says so.
   15,766 files and 199 MB with `node_modules`, took 1,973 s (about 33 minutes) through the box,
   against 74 s on that machine with no box. Most of it goes to listing each folder on the way to
   every file and reading every file a second time.
-- **A merge into a folder a box runs over is slower than one on your machine.** On the PC Tachikoma
-  was built on, a merge of 300 small files (200 added, 50 changed, 50 deleted) took 91.4 s through
-  the box, against 30.4 s with no box (one run each; the no-box merge took between 20.9 and 30.4 s
-  in two runs). Most of that time, 83.7 s, went to the merge's calls into the box, and the largest
-  part of those, 38.3 s, to the added and changed files' contents. Those contents still go into the
-  box one file per call, 0.153 s a file. A merge that fails part way is taken back one file at a
-  time: taking back 300 files took 203.0 s on the same PC.
+- **A merge into a folder a box runs over can be a little slower than one on your machine.** On the
+  PC Tachikoma was built on, a merge of 300 small files (200 added, 50 changed, 50 deleted) took
+  17.7 s through the box, against 16.0 s with no box (one run each). A merge adding 2,000 files took
+  113.2 s through the box. The added and changed files' contents go into the box in one stream, one
+  file at a time, each file's answer waited for before the next is sent. A merge that fails part way
+  is taken back one file at a time: taking back 300 files took 199.4 s on the same PC.
 - **A box started by a Tachikoma older than 12b** carries no label naming its folder, so a launch's
   recovery of a cut-off merge, and `tachi review`, cannot see it running over that folder, and go
   ahead as if no box ran there.
@@ -4187,6 +4198,45 @@ it says so.
   file is removed too: Linux can give a new file the number a removed file had, so the two look like
   the same file. Windows never does this. A merge on your machine, with no box, clears its temporary
   names by name alone, on every system.
+- **A merge through a box can remove a file someone else put at one of its temporary names, on any
+  system, in these cases.** While the merge runs, one file is removed by name: the one whose
+  contents were being sent when the box's answer was lost, or that the box could not make for a
+  reason other than its name being taken, or that the box made and then failed on without being able
+  to say which file it had made. After a crash, the next launch removes by name the first temporary
+  name the merge's log holds no answer for, whether or not that file was sent, but only when no
+  earlier answer in the log had already stopped the merge; and a file the log says was made and then
+  failed with no hash recorded.
+- **After a crash, the next launch leaves alone** a temporary name the box said was already taken, a
+  file there whose contents are no longer the ones the merge's log recorded, and every name after
+  the one the merge stopped at. A file it cannot read is left too, but then the merge counts as not
+  undone: the launch names that file and each later launch tries it again. A file with the same
+  contents as the merge's own, put at that name by someone else, is removed, and so is a file put
+  there in the instant between that check and the removal. A merge cut off by an older Tachikoma, a
+  merge on your machine and a merge holding a case-only rename are cleared by name, as before.
+- **A stop sent into the box is taken as the merge's program stopped.** Nothing checks that the
+  program really ended before the merge is taken back.
+- **A launch's recovery of a cut-off merge takes it that no box runs over the folder when Docker is
+  not installed or not running at that moment.** It also recovers only a Tachikoma that has ended: a
+  second launch while the first still runs does not recover the first's merge.
+- **Only the temporary name itself is checked for a link.** A parent folder replaced by a link
+  between the merge's look and its write, and a second hard link made to a temporary file, are not
+  caught. A writer's file replaced after the check is caught by its hash, but its contents have then
+  already gone into the box.
+- **A Tachikoma older than 12d usually cannot undo a merge through a box that 12d or later was cut
+  off in,** when that merge was sending files' contents: its log then holds rows the older version
+  does not know. If the merge was cut off before any file's temporary name was logged, the older
+  version still undoes it, as before. Otherwise it says the log `has a line that is not a merge log
+  row` and leaves the folder as the cut-off merge left it. A merge of deletes only, a merge holding
+  a case-only rename and a merge on your machine are not affected. The older version still settles
+  the writer's copy: a copy that holds changes is kept for `tachi review`, with its log, and 12d or
+  later undoes the merge at its next launch; a copy that holds no changes may be removed, its log
+  with it (it is left while a copy of a writer it started is still waiting), and the merge can then
+  no longer be undone from the log. The older `tachi review` will not open such a copy, and
+  discarding it there removes the log too. 12d and later keep such a copy themselves (below).
+- **A writing subagent's copy whose merge log cannot be read is kept.** The launch says what is
+  wrong with the log, undoes nothing and removes nothing, and the copy stays, with its log, even
+  when it holds no changes. `tachi review` lists it and will not open it; discarding it there
+  removes the log too. Until then each launch says the log's line again.
 - **Closing the window while a merge is checked** waits for the one copy or `git merge-file` run
   under way, which cannot be cut short. A merge whose write hangs while the window closes keeps the
   terminal busy until Ctrl-C.
@@ -5048,18 +5098,17 @@ sessions](#saved-sessions)), leaves these open:
 
 ### Local model servers' limits
 
-- **The real llama.cpp start has not been checked through Tachikoma.** Its start, wait and stop were
-  tested against a stand-in server. In the one real run, the server stayed at "Loading model" for
-  over 7 minutes, and the run was stopped before any answer. The same command had been ready in
-  about 8 to 20 seconds in the design's checks, started from a script. Tachikoma's start was
-  compared with that script by hand: the script removed the `LLAMA_*` environment variables and
-  Tachikoma does not, and that difference is not ruled out as the cause.
+- **A busy graphics card can hold a start for minutes.** On the PC Tachikoma was built on, a 3D
+  screensaver kept llama-server at "Loading model" for over 7 minutes; with it stopped, a start
+  through Tachikoma was ready in about 19 seconds.
 - **Ollama's start is unchecked on a real install,** as Ollama was not installed on the PC Tachikoma
   was built on. It follows Ollama's documentation: `Ollama is running` from the server's address
   means it is ready.
 - **A loading server is waited for with no time limit;** Esc or Ctrl-C ends the wait. Each check of
   whether it is ready has no time limit of its own either, so a program that takes the connection
   and never answers holds the wait until then. A later release may add one, from a measured figure.
+  After 60 s, and then each minute, a grey note says the server is still not ready; it never ends
+  the wait.
 - **A start command that starts the server in the background and ends,** such as a launcher script,
   leaves a server Tachikoma does not stop at the session's end, as the program it started has
   already ended.
@@ -5117,7 +5166,7 @@ sessions](#saved-sessions)), leaves these open:
     (done).
 11. Search of the codebase by meaning, with EmbeddingGemma 2 (see
     [Search by meaning](#search-by-meaning)) (done).
-12. In three parts:
+12. In four parts:
     - 12a: spending limits on a session's time, model requests and dollars, set by flags or
       `/budget` (see [Spending limits](#spending-limits)) (done);
     - 12b: subagents that write, each in its own copy of the project merged back, with fork skills
@@ -5129,10 +5178,11 @@ sessions](#saved-sessions)), leaves these open:
       [Local model servers](#local-model-servers)) (done). Codex as a worker was dropped:
       Tachikoma already uses your ChatGPT plan itself (`chatgpt:`), and Codex's own sandbox did
       not hold on Windows without four extra options and could not start inside a box.
+    - 12d: the box merge sending the files' contents in one stream, a grey note while a local model
+      server is slow to start, and a note here on which kept copies the lead reads after `/resume`
+      and `/branch` (done).
 
-    Then a small release after 12: the box merge sending the files' contents in one stream, a note
-    here on which kept copies the lead reads after `/resume` and `/branch`, and Kimi Code as a
-    worker, which needs a paid login to check.
+    Kimi Code as a worker comes later, once a paid login is there to check it.
 13. Loops: on a timer, and until a task is done; then workflows, saved routes of steps joined by
     checks.
 14. `tachi setup` and `tachi doctor`, with a first-run import of settings, skills, MCP servers and

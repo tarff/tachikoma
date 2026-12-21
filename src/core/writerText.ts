@@ -201,10 +201,11 @@ export const mergeUnderWay = (folder: string) => `A merge into ${folder} is unde
 export const mergeUndone = (id: string, folder: string) => `A merge of ${id}'s changes into ${folder} was cut short and has been undone.`;
 export const changedSince = (list: string[]) => `Changed since it began, so left as they are: ${paths(list)}.`;
 // A file the merge added has no backup: one the undo could not remove is named in the same list with its own words
-// (step 20; answers.md, answer 52).
-export const mergeNotUndone = (id: string, folder: string, left: { path: string; backup?: string }[]) =>
+// (step 20; answers.md, answer 52). A streamed merge's temporary file whose contents the undo could not read is left, and
+// named by its own name with its own words, its file never written (`unread`; release 12d build, answers.md item 27).
+export const mergeNotUndone = (id: string, folder: string, left: { path: string; backup?: string; unread?: true }[]) =>
   `A merge of ${id}'s changes into ${folder} was cut short and could not be fully undone. Not put back: ` +
-  `${left.map((l) => `${l.path} (${l.backup === undefined ? "added by the merge; the undo could not remove it" : `its backup: ${l.backup}`})`).join("; ")}. The README's "If a merge cannot be undone" says ` +
+  `${left.map((l) => `${l.path} (${l.unread ? "a temporary file of the merge whose contents could not be read; the undo left it" : l.backup === undefined ? "added by the merge; the undo could not remove it" : `its backup: ${l.backup}`})`).join("; ")}. The README's "If a merge cannot be undone" says ` +
   "how to put them back by hand.";
 
 // W88: in the window's last lines, and on stderr with -p.

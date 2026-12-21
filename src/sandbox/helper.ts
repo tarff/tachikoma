@@ -51,6 +51,7 @@ export type Request = { root: string } & (
   | { op: "checkMany"; files: Omit<Check, "made">[] }
   | { op: "finishMany"; files: Omit<End, "made">[] }
   | { op: "unmakeMany"; files: { path: string; missing: string }[] }
+  | { op: "putMany"; files: { path: string; mode: number }[]; limit: number }
 );
 // The one-file finish's two requests, as the batched jobs give them (the fast-merge plan, step 4).
 type Check = { path: string; expect: Expect; folder?: string; staged: { path: string; file: string; sha256: string }; mode?: number; made: Made[] };
@@ -643,6 +644,128 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
     }
     return null;
   };
+  // Release 12d plan, step 5: the bytes stream, a merge's new files' bytes in one call. Its files come with the request,
+  // each a new file's name and bits, by position; its input is one record per file, in order, with the take's marks and
+  // number form: "R" and the file's position, each piece "P" and its length first, then "Z". A file is made only when
+  // its record starts, as the raw program makes it (boxWorkspace.ts, RAW): never over a name already there, no link
+  // followed at its name, the bits asked for plus the owner's read and write. Each file is answered on `out`, one JSON
+  // line with its position, no longer than `limit` with its newline (an error message too long is cut to fit, as the
+  // take's is): made, with its identity and the SHA-256 of the bytes written, only after its "Z", once flushed and
+  // closed; taken, when something was at the name at the create, and not made, when the create failed for another
+  // reason, each with the create's error and its code; failed, when a write, flush or close failed once the file was
+  // made, with the error and its code and the file's identity when it can be read. The last three come at once, and
+  // after them it makes nothing more, reads nothing more, and ends. It ends when its input ends between records.
+  // A position out of place, a piece over the limit, bytes after the last file, a mark it does not know and input that
+  // ends inside a record fail the job; a file being written then is answered failed first. The file's handle is closed
+  // on every way out.
+  const putMany = async (files: { path: string; mode: number }[], limit: unknown): Promise<null> => {
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) throw new Error("putMany needs a size limit that is a whole number above zero");
+    const answer = (value: { position: number; kind: string; file?: string; sha256?: string }, err?: unknown) => {
+      const { message, code } = (err ?? {}) as NodeJS.ErrnoException;
+      let error = err === undefined ? undefined : String(message ?? err);
+      const line = () => Buffer.from(`${JSON.stringify(error === undefined ? value : { ...value, error, ...(typeof code === "string" ? { code } : {}) })}\n`, "utf8");
+      let text = line();
+      while (text.length > limit && error) {
+        error = error.slice(0, Math.max(0, error.length - Math.max(1, text.length - limit)));
+        text = line();
+      }
+      return new Promise<void>((done, fail) => out.write(text, (e) => (e ? fail(e) : done())));
+    };
+    const k = fs.constants;
+    const flags = k.O_WRONLY | k.O_CREAT | k.O_EXCL | (k.O_NOFOLLOW ?? 0);
+    const [R, P, Z] = [0x52, 0x50, 0x5a]; // "R", "P" and "Z"
+    type Open = { position: number; handle: import("node:fs/promises").FileHandle; hash: import("node:crypto").Hash; closing?: Promise<void> };
+    let file: Open | undefined;
+    const shut = (f: Open) => (f.closing ??= f.handle.close());
+    // A file made, then failed: its identity read when it can be (`known`, read before a close that failed), the file
+    // closed, then answered.
+    const failed = async (f: Open, err: unknown, known?: string) => {
+      const at = known ?? (await f.handle.stat({ bigint: true }).then(id, () => undefined));
+      await shut(f).catch(() => undefined);
+      file = undefined;
+      await answer({ position: f.position, kind: "failed", ...(at === undefined ? {} : { file: at }) }, err);
+    };
+    // Garbled input inside a file's record: the file answered failed first, then the error the job is refused with.
+    const refused = async (f: Open, message: string) => {
+      const err = new Error(message);
+      await failed(f, err);
+      return err;
+    };
+    // A file's "Z": flushed, its identity read, closed, then answered made; else failed. Whether the stream goes on.
+    const ended = async (f: Open): Promise<boolean> => {
+      let at: string | undefined;
+      try {
+        await f.handle.sync();
+        at = id(await f.handle.stat({ bigint: true }));
+        await shut(f);
+      } catch (err) {
+        await failed(f, err, at);
+        return false;
+      }
+      file = undefined;
+      await answer({ position: f.position, kind: "made", file: at, sha256: f.hash.digest("hex") });
+      return true;
+    };
+    let next = 0;
+    let held: Buffer = Buffer.alloc(0);
+    try {
+      for await (const chunk of input as AsyncIterable<Buffer>) {
+        held = held.length > 0 ? Buffer.concat([held, chunk]) : chunk;
+        while (held.length > 0) {
+          if (!file) {
+            if (next >= files.length) throw new Error("putMany was sent bytes after its last file");
+            if (held[0] !== R) throw new Error("putMany was sent something that is not a record");
+            if (held.length < 5) break;
+            const position = held.readUInt32BE(1);
+            if (position !== next) throw new Error(`putMany was sent a file out of place: position ${position}, expected ${next}`);
+            held = held.subarray(5);
+            const { path: at, mode } = files[position]!;
+            let handle: import("node:fs/promises").FileHandle;
+            try {
+              handle = await fsp.open(at, flags, process.platform === "win32" ? undefined : mode | k.S_IRUSR | k.S_IWUSR);
+            } catch (err) {
+              const taken = (err as NodeJS.ErrnoException).code === "EEXIST";
+              await answer({ position, kind: taken ? "taken" : "notMade" }, err);
+              return null;
+            }
+            file = { position, handle, hash: crypto.createHash("sha256") };
+          } else if (held[0] === Z) {
+            held = held.subarray(1);
+            if (!(await ended(file))) return null;
+            next++;
+          } else {
+            if (held[0] !== P) throw await refused(file, "putMany was sent something that is not a record");
+            if (held.length < 5) break;
+            const size = held.readUInt32BE(1);
+            if (size > limit) throw await refused(file, `putMany was sent a piece longer than its limit: ${size} bytes`);
+            if (held.length < 5 + size) break;
+            const piece = held.subarray(5, 5 + size);
+            held = held.subarray(5 + size);
+            try {
+              // Every byte, however few a write takes; a write that takes none fails the file.
+              for (let o = 0; o < piece.length; ) {
+                const { bytesWritten } = await file.handle.write(piece, o, piece.length - o);
+                if (!(bytesWritten > 0)) throw new Error("putMany could not write any more of a file");
+                o += bytesWritten;
+              }
+            } catch (err) {
+              await failed(file, err);
+              return null;
+            }
+            file.hash.update(piece);
+          }
+        }
+      }
+      if (file || held.length > 0) {
+        const err = new Error("putMany's input ended inside a file's record");
+        if (file) await failed(file, err);
+        throw err;
+      }
+      return null;
+    } finally {
+      if (file) await shut(file).catch(() => undefined);
+    }
+  };
 
   switch (request.op) {
     case "resolve": {
@@ -774,5 +897,7 @@ export function helper(request: Request, ignore: Ignore, require: NodeJS.Require
       return finishMany(request.files);
     case "unmakeMany":
       return unmakeMany(request.files);
+    case "putMany":
+      return putMany(request.files, request.limit);
   }
 }
