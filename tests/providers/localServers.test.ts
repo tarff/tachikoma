@@ -1420,9 +1420,10 @@ describe("the note on a loading server Tachikoma did not start (release 12d plan
     expectRising(minutesOf(notes()));
   });
 
-  // PR #39 review, P3 (answers.md item 67): a request waiting on a loading server Tachikoma did not start moves onto the
-  // note of a start another request makes once that server is gone, so one clock says the note, not two.
-  it("a request waiting on a loading server Tachikoma did not start moves onto the note of a start made after that server went away: one note per minute, until W121", async () => {
+  // PR #39 review, P3 (answers.md item 67): a request waiting on a loading server Tachikoma did not start moves onto
+  // the note of a start another request makes once that server is gone, so one clock says the note, not two.
+  it("a request waiting on a loading server Tachikoma did not start moves onto the note of a start made after that " +
+    "server went away: one note per minute, until W121", async () => {
     // A server of the test's own answers loading until a note is said; then the waiting request's next check is held
     // and that server stops listening, so a new request's first check finds nothing there and starts the command (the
     // stand-in, loading until its ready file). Once the stand-in listens on the same port, the held check is answered
@@ -1465,6 +1466,65 @@ describe("the note on a loading server Tachikoma did not start (release 12d plan
     const after = lines.length;
     await minutesPass();
     expect(lines.length).toBe(after);
+  });
+
+  // Answers.md item 68: a waiting request's check that comes back while a start is under way is taken as a new
+  // request's first check takes it: another server is refused and a connection that ends with no answer goes on, before
+  // a start is joined. A server of the test's own answers the waiting request's first check loading and holds its next;
+  // then it stops listening, so a new request's first check finds nothing there and starts the command (quiet: it
+  // prints nothing and opens no port).
+  async function heldWhileStarting() {
+    const port = await freePort();
+    const address = `http://127.0.0.1:${port}`;
+    let checks = 0;
+    let held!: http.ServerResponse;
+    let came!: () => void;
+    const arrived = new Promise<void>((resolve) => (came = resolve));
+    const hold = http.createServer((_, res) => {
+      if (++checks === 1) return answerLoading(res);
+      held = res;
+      came();
+    });
+    await new Promise<void>((resolve) => hold.listen(port, "127.0.0.1", resolve));
+    onTestFinished(() => {
+      hold.closeAllConnections();
+      return new Promise<void>((resolve) => hold.close(() => resolve()));
+    });
+    const p = await place(k, "quiet", port);
+    const { s, lines, said } = servers(k, { address, command: p.command }, p.env);
+    const waiting = s.ready(k.kind, live());
+    waiting.catch(() => {}); // stopped at the test's end when an expectation below fails
+    await arrived;
+    hold.close();
+    const first = failure(s.ready(k.kind, live()));
+    await said(T.starting(k.kind, address));
+    return { s, lines, address, p, waiting, first, held: () => held };
+  }
+
+  it("a waiting request whose check finds another server while a start is under way gives W122, as a new request " +
+    "does", async () => {
+    const w = await heldWhileStarting();
+    // The held check's connection closes here only after the request has read the answer and acted on it; only then
+    // does the start end, so a request that joined it would get its W124.
+    const read = new Promise((resolve) => w.held().socket!.once("close", resolve));
+    w.held().writeHead(404).end();
+    await read;
+    writeFileSync(w.p.files.exit, "");
+    expect(await failure(w.waiting)).toBe(T.notThatServer(k.kind, w.address, file));
+    expect(await w.first).toBe(T.startEnded(k.kind, 0, []));
+  });
+
+  it("a waiting request whose check's connection ends with no answer while a start is under way goes on, as a new " +
+    "request does", async () => {
+    // The start (quiet) never ends: a request that joined it would never go on, and the test would fail by its time
+    // limit, however fast the PC is.
+    const w = await heldWhileStarting();
+    w.held().socket!.destroy();
+    await w.waiting;
+    expect(w.lines).toEqual([T.starting(k.kind, w.address)]);
+    expect(w.s.started).toHaveLength(1);
+    w.s.stop();
+    expect(await w.first).toBe(T.stoppedWaiting(k.kind));
   });
 
   it("a request whose first check saw ready goes on at once, though a start made meanwhile still waits", async () => {

@@ -231,10 +231,12 @@ export class LocalServers {
         const seen = (await rest(until)) ? await ask(kind, address, until) : "stopped";
         stopped = seen === "stopped";
         if (seen === "stopped") throw new Error(stoppedWaiting(kind));
-        // A start another request made once that server was gone takes the wait over, with its note (PR #39 review, P3).
+        if (seen === "other") throw new Error(notThatServer(kind, address, shownFile()));
+        if (seen === "lost") return;
+        // A start another request made once that server was gone takes the wait over, with its note (PR #39 review,
+        // P3), after the same checks as a new request's first check (answers.md item 68).
         const meanwhile = this.#starting.get(kind);
         if (meanwhile) return this.#join(meanwhile, signal);
-        if (seen === "other") throw new Error(notThatServer(kind, address, shownFile()));
         if (seen === "ready") return this.#o.grey(readyLine(kind));
         if (seen !== "loading") return;
         // Loading again after its note was ended (a new request's first check saw ready): the note is joined, or begun,
