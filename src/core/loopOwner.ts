@@ -1,11 +1,12 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
 import { constants } from "node:os";
+import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
 import { type BlockedFor, Ledger } from "./loopLedger.js";
 import { lockFolder, makeAndTake, readHolder, recordFolder, roundFolder, roundLockFolder, take, writeHolder } from "./loopLock.js";
 import {
-  addRow, createRecord, type HandedRow, type LoopHow, type LoopLimits, type LoopState, readLoop, readRound, type RecordHooks,
-  removeRecord, type RoundHow, type StartRow,
+  addRow, createRecord, foldersIn, type HandedRow, type LoopHow, type LoopLimits, type LoopState, readLoop, readRound, recordFile,
+  type RecordHooks, removeRecord, type RoundHow, type StartRow,
 } from "./loopRecord.js";
 import type { LimitsSet } from "./loopRules.js";
 import { inUse, recordNotWritten } from "./loopText.js";
@@ -128,16 +129,29 @@ export function tellLoop(error: string): Promise<void> {
 }
 
 // A loop found on disk, its lock held by the caller, which gives it to say so: one that never ran, or that is finished,
-// has its record removed; any other is given back as it reads, untouched. A folder with no record in it is removed too: a
-// launch killed while making its record leaves one, which can hold the prompt, as does a removal cut short. "missing"
-// when there is no such folder; a link in its place is none, and is left. Throws when it cannot be read, or not removed.
-export function tidyLoop(folder: string, held: OsLock): LoopState | "removed" | "missing" {
+// has its record removed; any other is given back as it reads, untouched. "missing" when there is no such record. The id is
+// compared with the folders' names, as findRecord does, so none can lead to `locks`, to the folder of loops itself or
+// through a link. Throws when a record cannot be read, or not removed.
+export function tidyLoop(loops: string, id: string, held: OsLock): LoopState | "removed" | "missing" {
+  if (id === "locks" || !foldersIn(loops).includes(id)) return "missing";
+  const folder = recordFolder(loops, id);
   const state = readLoop(folder);
-  if (state === "missing") {
-    if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return state;
-  } else if (state.state !== "starting" && state.state !== "finished") return state;
+  if (state === "missing") return removeLeftover(folder) ? "removed" : state;
+  if (state.state !== "starting" && state.state !== "finished") return state;
   removeRecord(folder, held);
   return "removed";
+}
+
+// Removes a folder a launch killed while making its record left, holding only the first row under its temporary name,
+// prompt and all, or one a removal cut short left empty. Any other is left alone, giving false. Each thing is removed by
+// its own name, never with what is in it, so anything unexpected makes this throw.
+function removeLeftover(folder: string): boolean {
+  const temp = `${recordFile(folder)}.tmp`; // createRecord's
+  const inside = readdirSync(folder, { withFileTypes: true });
+  if (inside.some((e) => e.name !== path.basename(temp) || !e.isFile())) return false;
+  if (inside.length > 0) unlinkSync(temp);
+  rmdirSync(folder);
+  return true;
 }
 
 // What a first launch's owner and a resume's share. `neverRan`: what the finalizer does when `run` was never reached.

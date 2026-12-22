@@ -596,7 +596,8 @@ export function findRecord(id: string, data = dataDir()): string | undefined {
     .find((loops) => foldersIn(loops).includes(id) && statSync(recordFile(path.join(loops, id)), { throwIfNoEntry: false }));
 }
 
-function foldersIn(dir: string): string[] {
+// The names of the folders in this one, links left out.
+export function foldersIn(dir: string): string[] {
   let entries: Dirent[];
   try {
     entries = readdirSync(dir, { withFileTypes: true });

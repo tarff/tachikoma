@@ -147,7 +147,7 @@ describe("a first launch's owner", () => {
     owner.child.kill("SIGKILL");
     await owner.ended;
     expect(rows(folder)).toEqual([given]);
-    expect(tidyLoop(folder, held(lockFolder(LOOPS, given.id)))).toBe("removed");
+    expect(tidyLoop(LOOPS, given.id, held(lockFolder(LOOPS, given.id)))).toBe("removed");
     expect(existsSync(folder)).toBe(false);
   });
 
@@ -235,6 +235,14 @@ describe("how a loop's owner ends", () => {
     const { code, lines } = await owner.ended;
     expect([code, lines]).toEqual([0, ["wrote start", "made", "wrote running", "waiting", "finished", "waiting"]]);
     expect(readdirSync(locked)).toContain("use.lock");
+  });
+
+  it("removes a finished loop's record when no result was given either, with no row more", async () => {
+    const given = start(newId());
+    const passed = [{ row: "round", n: 1, id: null, time: 0 }, { row: "check begun", time: 0 }, { row: "check ended", result: { code: 0 }, time: 1 }] as const;
+    const owner = await first(given, "make", "running", ...passed.map(row), "exit=0").ended;
+    expect([owner.code, owner.lines]).toEqual([0, ["wrote start", "made", "wrote running"]]);
+    expect(existsSync(recordFolder(LOOPS, given.id))).toBe(false);
   });
 
   // R2: a limit used up after a round that ended by itself finishes a timer loop. The clock can pass it after the last row.
@@ -435,7 +443,7 @@ describe("tidying a loop found", () => {
     writeFileSync(path.join(outside, "kept"), "");
     symlinkSync(outside, path.join(folder, "rounds"), "junction");
     const other = left(start(newId()));
-    expect(tidyLoop(folder, held(lockFolder(LOOPS, id)))).toBe("removed");
+    expect(tidyLoop(LOOPS, id, held(lockFolder(LOOPS, id)))).toBe("removed");
     expect(existsSync(folder)).toBe(false);
     expect(existsSync(lockFolder(LOOPS, id))).toBe(true);
     expect([existsSync(other), readdirSync(outside)]).toEqual([true, ["kept"]]);
@@ -448,7 +456,7 @@ describe("tidying a loop found", () => {
       const folder = recordFolder(LOOPS, id);
       mkdirSync(folder, { recursive: true });
       for (const file of files) writeFileSync(path.join(folder, file), "the prompt");
-      expect(tidyLoop(folder, held(lockFolder(LOOPS, id)))).toBe("removed");
+      expect(tidyLoop(LOOPS, id, held(lockFolder(LOOPS, id)))).toBe("removed");
       expect(existsSync(folder)).toBe(false);
       expect(existsSync(lockFolder(LOOPS, id))).toBe(true);
     },
@@ -459,8 +467,43 @@ describe("tidying a loop found", () => {
     const outside = tempDir("tachi-loopowner-out-");
     mkdirSync(path.join(outside, "rounds"));
     symlinkSync(outside, recordFolder(LOOPS, id), "junction");
-    expect(tidyLoop(recordFolder(LOOPS, id), held(lockFolder(LOOPS, id)))).toBe("missing");
+    expect(tidyLoop(LOOPS, id, held(lockFolder(LOOPS, id)))).toBe("missing");
     expect([existsSync(recordFolder(LOOPS, id)), readdirSync(outside)]).toEqual([true, ["rounds"]]);
+  });
+
+  // Every path that leads to no loop, and every folder with no record that holds more than a launch killed while making
+  // its record leaves. A name ending in / is a folder.
+  const FIRST = `${JSON.stringify(start("l1"))}\n`; // a record that never ran, which tidying removes
+  it.each<[string, string, Record<string, string>]>([
+    ["the locks' folder", "locks", { "locks/l1/use.lock": "", "l1/record.jsonl": FIRST }],
+    ["the locks' folder, empty", "locks", { "locks/": "" }],
+    ["the locks' folder with a record in it", "locks", { "locks/record.jsonl": FIRST, "locks/l1/use.lock": "" }],
+    ["the locks' folder by another spelling", "LOCKS", { "locks/": "" }],
+    ["the locks' folder by a longer way", "l1/../locks", { "locks/": "", "l1/record.jsonl": FIRST }],
+    ["one loop's lock's folder", "locks/l1", { "locks/l1/": "" }],
+    ["an empty name, with loops there", "", { "l1/record.jsonl": FIRST, "locks/l1/use.lock": "" }],
+    ["an empty name, with no loops there", "", {}],
+    ["an empty name, with a record in the loops' folder", "", { "record.jsonl": FIRST, "locks/l1/use.lock": "" }],
+    ["the loops' folder itself", ".", { "record.jsonl": FIRST }],
+    ["the folder above", "..", { "l1/record.jsonl": FIRST }],
+    ["a folder with only a round's record", "l1", { "l1/rounds/r1/record.jsonl": "spent" }],
+    ["a folder with something beside the unfinished record", "l1", { "l1/record.jsonl.tmp": "the prompt", "l1/other": "kept" }],
+    ["a folder with a folder in the unfinished record's place", "l1", { "l1/record.jsonl.tmp/": "" }],
+  ])("removes nothing for %s", (_, name, files) => {
+    const top = tempDir("tachi-loopowner-tidy-");
+    const loops = path.join(top, "loops", "project");
+    mkdirSync(loops, { recursive: true });
+    for (const [file, value] of Object.entries(files)) {
+      mkdirSync(path.join(loops, file.endsWith("/") ? file : path.dirname(file)), { recursive: true });
+      if (!file.endsWith("/")) writeFileSync(path.join(loops, file), value);
+    }
+    const all = () =>
+      readdirSync(top, { recursive: true, withFileTypes: true })
+        .map((e) => [path.join(e.parentPath, e.name), e.isFile() && readFileSync(path.join(e.parentPath, e.name), "utf8")])
+        .sort();
+    const before = all();
+    expect(tidyLoop(loops, name, held(lockFolder(LOOPS, newId())))).toBe("missing");
+    expect(all()).toEqual(before);
   });
 
   it("gives back what any other record says, unchanged, and missing where there is none", () => {
@@ -468,10 +511,10 @@ describe("tidying a loop found", () => {
     const folder = left(start(id), { row: "running", time: 3 });
     const before = text(folder);
     const lock = held(lockFolder(LOOPS, id));
-    expect(tidyLoop(folder, lock)).toEqual(readLoop(folder));
+    expect(tidyLoop(LOOPS, id, lock)).toEqual(readLoop(folder));
     expect(text(folder)).toBe(before);
     addRow(folder, { row: "expiring" });
-    expect(tidyLoop(folder, lock)).toMatchObject({ state: "expiring" });
-    expect(tidyLoop(recordFolder(LOOPS, newId()), lock)).toBe("missing");
+    expect(tidyLoop(LOOPS, id, lock)).toMatchObject({ state: "expiring" });
+    expect(tidyLoop(LOOPS, newId(), lock)).toBe("missing");
   });
 });
