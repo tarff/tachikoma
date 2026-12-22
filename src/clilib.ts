@@ -1433,14 +1433,24 @@ export class WindowSessions {
   resume(id: string, lead: (saved: string) => string): Opened | { problem: string } {
     const s = openSaved(this.dir, id, { fork: false });
     if ("problem" in s) return s;
-    return resumed(s, { tools: this.start.tools(), lead: lead(s.read.lead), prompt: this.prompt, interactive: true });
+    try {
+      return resumed(s, { tools: this.start.tools(), lead: lead(s.read.lead), prompt: this.prompt, interactive: true });
+    } catch (err) {
+      s.release(); // the window lives on, so nothing it just opened may stay held (release 13a plan, step 14's review)
+      throw err;
+    }
   }
 
   // /branch's copy of the session open now, named, its lock taken before it is written, as --fork-session's is.
   branch(id: string, lead: string, name: string): Opened | { problem: string } {
     const s = openSaved(this.dir, id, { fork: true });
     if ("problem" in s) return s;
-    return resumed(s, { tools: this.start.tools(), lead, name, prompt: this.prompt, interactive: true });
+    try {
+      return resumed(s, { tools: this.start.tools(), lead, name, prompt: this.prompt, interactive: true });
+    } catch (err) {
+      s.release(); // as /resume's
+      throw err;
+    }
   }
 
   // A rewind's two reads of the session's file, `t` the session's own transcript (release 9 plan, step 5), writing

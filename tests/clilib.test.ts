@@ -10,7 +10,7 @@ import { Bus } from "../src/core/bus.js";
 import { Checkpoints } from "../src/core/checkpoints.js";
 import { projectFile } from "../src/core/datadir.js";
 import { readInstructions } from "../src/core/instructions.js";
-import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder, writeHolder } from "../src/core/loopLock.js";
+import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder, take, writeHolder } from "../src/core/loopLock.js";
 import { recordFile } from "../src/core/loopRecord.js";
 import type { Holder } from "../src/core/loopText.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
@@ -97,6 +97,22 @@ import { NOT_HANDED } from "../src/workers/claudeText.js";
 import { SEGMENTS } from "../src/tui/segments.js";
 import { callTool, FakeProvider, fakeWorkspace, fileTempDir, reply, standInRun, tempContext, tempDir, usage } from "./helpers.js";
 import { standinBox } from "./mcp/fake.js";
+
+// Told of each path statSync is asked about and each renameSync puts in place, before the real call; the tests of a
+// loop's session use them. A throw comes out as the call's own.
+const calls = vi.hoisted(() => ({ stat: (_: string) => {}, rename: (_: string) => {} }));
+vi.mock("node:fs", async (original) => {
+  const real = await original<typeof import("node:fs")>();
+  const statSync = (...args: Parameters<typeof real.statSync>) => {
+    calls.stat(String(args[0]));
+    return real.statSync(...args);
+  };
+  const renameSync = (...args: Parameters<typeof real.renameSync>) => {
+    calls.rename(String(args[1]));
+    return real.renameSync(...args);
+  };
+  return { ...real, statSync, renameSync };
+});
 
 describe("the instruction files on screen", () => {
   const home = path.resolve("/home/me");
@@ -3479,6 +3495,52 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect(await tried(id)).toBe("took");
     });
 
+    // The next process to take the loop then finds the session free, and has its own note left alone.
+    it("lets its own lock go first, then empties the loop's note, then lets the loop go", () => {
+      looped("lp-letgo");
+      const s = must(openSaved(dir, "lp-letgo", { fork: false }));
+      onTestFinished(s.release);
+      const seen: unknown[] = [];
+      calls.rename = (to) => {
+        if (to !== path.join(lockFolder(loops, "lp-letgo"), "holder.json")) return;
+        const loop = take(lockFolder(loops, "lp-letgo"));
+        seen.push([existsSync(path.join(dir, "lp-letgo.lock")), typeof loop === "string" ? loop : "free"]);
+        if (typeof loop !== "string") loop.release();
+      };
+      onTestFinished(() => void (calls.rename = () => {}));
+      s.release();
+      expect(seen).toEqual([[false, "busy"]]); // the note emptied once, the session free by then and the loop still held
+      expect(note("lp-letgo")).toBe("{}");
+    });
+
+    it("is let go with its loop when /resume throws after opening it, so a second try in the window opens it", async () => {
+      looped("lp-lead");
+      const w = window();
+      expect(() =>
+        w.resume("lp-lead", () => {
+          throw new Error("no lead");
+        }),
+      ).toThrow("no lead");
+      expect(readdirSync(dir)).not.toContain("lp-lead.lock");
+      expect(note("lp-lead")).toBe("{}");
+      expect(await tried("lp-lead")).toBe("took");
+      const next = must(w.resume("lp-lead", (lead) => lead));
+      onTestFinished(next.release);
+      expect(next.conversation.id).toBe("lp-lead");
+    });
+
+    it("leaves no copy's lock held when /branch throws after making the copy", () => {
+      saved(dir, "lp-branchthrows", talk("lp-branchthrows", "one"));
+      const locks = () => readdirSync(dir).filter((name) => name.endsWith(".lock"));
+      const before = locks();
+      const tools = () => {
+        throw new Error("no tools");
+      };
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED);
+      expect(() => w.branch("lp-branchthrows", "fake:a", "side")).toThrow("no tools");
+      expect(locks()).toEqual(before);
+    });
+
     // The copy is a session of its own, which belongs to no loop.
     it("is opened as a copy when only its own lock is held, the loop's let go", async () => {
       looped("lp-copy");
@@ -3618,6 +3680,49 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       await tidyOpened(fork, { ...o, lock: true })!.ended;
       expect(existsSync(staged)).toBe(true);
       expect(await tried("lp-tidyheld")).toBe("took"); // its lock's file is there: the loop's was tried first
+    });
+
+    // Then it may be a loop's, so it is not taken for one that is not.
+    describe("when the system will not say whether a loop's record is there", () => {
+      const why = "EPERM: operation not permitted, stat";
+      const unsaid = (id: string) => {
+        calls.stat = (file) => {
+          if (file.endsWith(path.join(id, "record.jsonl"))) throw new Error(why);
+        };
+        onTestFinished(() => void (calls.stat = () => {}));
+      };
+
+      it("is not opened, saying why, with nothing locked or copied", () => {
+        const file = looped("lp-unsaid");
+        const before = readdirSync(dir).sort();
+        unsaid("lp-unsaid");
+        expect(openSaved(dir, "lp-unsaid", { fork: false })).toEqual({ problem: `${file} could not be read as a session (${why}).` });
+        expect(readdirSync(dir).sort()).toEqual(before);
+        expect(existsSync(lockFolder(loops, "lp-unsaid"))).toBe(false);
+      });
+
+      it("is kept by the sweep, which says so", () => {
+        const data = folder();
+        const own = path.join(data, "sessions", "project");
+        mkdirSync(own, { recursive: true });
+        const file = saved(own, "lp-unswept", talk("lp-unswept", "one"), 31);
+        unsaid("lp-unswept");
+        expect(sweep(data, 30, new Date())).toEqual([`An old session could not be deleted: ${file} (${why}).`]);
+        expect(readdirSync(own)).toEqual(["lp-unswept.jsonl"]);
+      });
+
+      it.each([
+        ["--fork-session", { lock: true }],
+        ["/branch", {}],
+      ])("keeps its leftovers from the clean-up of a copy %s made", async (_, more) => {
+        const id = "lock" in more ? "lp-unsaidfork" : "lp-unsaidbranch";
+        const { staged, o } = await restoring(id);
+        const fork = resumed(must(openSaved(dir, id, { fork: true })), { tools, lead: "fake:a", prompt: SAVED, interactive: true });
+        onTestFinished(fork.release);
+        unsaid(id);
+        await tidyOpened(fork, { ...o, ...more })!.ended;
+        expect(existsSync(staged)).toBe(true);
+      });
     });
 
     it("leaves a session with no loop as it was: nothing of a loop's is made by opening, copying, forking, tidying or sweeping it", async () => {

@@ -357,6 +357,18 @@ describe("sessions", { timeout: 15_000 }, () => {
       expect(existsSync(path.join(data, "loops", "locks"))).toBe(false);
     });
 
+    // Its loop's resume may want the session's lock at that moment.
+    it("never touches the lock of an old session that has a loop record", () => {
+      const { data, dir } = place();
+      age(session(dir, "looped", { prompt: "hi" }), old);
+      const record = recordFile(recordFolder(path.join(data, "loops", path.basename(dir)), "looped"));
+      mkdirSync(path.dirname(record), { recursive: true });
+      writeFileSync(record, "");
+      mkdirSync(path.join(dir, `looped.lock.${process.pid}`)); // trying the lock would fail, and be said
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect(existsSync(path.join(dir, "looped.jsonl"))).toBe(true);
+    });
+
     it("removes a link in a session's folder without following it", () => {
       const { data, dir } = place();
       age(session(dir, "old", { prompt: "hi" }), old);
