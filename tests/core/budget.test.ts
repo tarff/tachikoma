@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { Budget, BudgetRefusal, rateUnits, UNITS_PER_DOLLAR, usageUnits, type Reason } from "../../src/core/budget.js";
+import {
+  Budget, BudgetRefusal, chargeUnits, keyEndUnits, rateUnits, UNITS_PER_DOLLAR, usageUnits,
+  type BudgetUsed, type Reason,
+} from "../../src/core/budget.js";
 import { PRICES, PRICES_BY_PROMPT, type Rates } from "../../src/providers/pricing.js";
 
 // Release 12a plan, step 5: the controller's requests, dollars, unknown path, changes and hard stop; step 6: time,
@@ -1279,5 +1282,149 @@ describe("Budget: Claude Code tasks", () => {
     expect(started(b, "t1", "key").cap).toBe(10 * USD);
     first.end({ usd: 0 });
     expect(b.snapshot()).toMatchObject({ aside: [{ id: "t1", units: 10 * USD }], keyRunning: true });
+  });
+});
+
+// Release 13a plan, step 2: a loop's record holds what the budget counted, so the conversions are shared, and a loop
+// carried on starts from what its record holds. The amounts are test fixtures (the plan's A17).
+describe("Budget: the shared conversions", () => {
+  it("gives a charge's units, or unknown, as settle then counts it", () => {
+    for (const [charge, want] of [
+      [{ usd: 2 }, 2 * D],
+      [{ usd: 1.5e-9 }, 2], // finer than the unit, rounded up
+      [{ usd: 0 }, 0],
+      [{ usd: -1 }, "unknown"],
+      [{ usd: "1" }, "unknown"],
+      [{ usd: Number.NaN }, "unknown"],
+      [{ units: 7 }, 7],
+      [{ units: 0.5 }, "unknown"],
+      ["unknown", "unknown"],
+    ] as const) {
+      expect([charge, chargeUnits(charge)]).toEqual([charge, want]);
+      const b = new Budget();
+      b.settle(charge);
+      const { cost, unknown } = b.snapshot();
+      expect([charge, cost.used, unknown]).toEqual([charge, want === "unknown" ? 0 : want, want === "unknown" ? 1 : 0]);
+    }
+  });
+
+  it("gives what a key task's end counts, with and without a cap, as the end then counts it", () => {
+    const CAP = 6 * D;
+    const lost = { units: CAP, counted: true };
+    for (const [how, capped, uncapped] of [
+      [{ usd: 2 }, { units: 2 * D, counted: false }, { units: 2 * D, counted: false }],
+      [{ usd: 1.5e-9 }, { units: 2, counted: false }, { units: 2, counted: false }],
+      [{ usd: -1 }, lost, "unknown"],
+      [{ usd: "1" }, lost, "unknown"],
+      ["lost", lost, "unknown"],
+      ["never started", undefined, undefined],
+    ] as const) {
+      for (const [cap, want] of [[CAP, capped], [undefined, uncapped]] as const) {
+        expect([how, cap, keyEndUnits(how, cap)]).toEqual([how, cap, want]);
+        const b = new Budget({ limits: { time: 1000, ...(cap !== undefined && { cost: cap }) }, now: () => 0, ...NO_TIMER });
+        const s = b.startClaude("t1", "key");
+        if ("refused" in s) throw new Error(`refused: ${s.refused}`);
+        expect(s.cap).toBe(cap);
+        s.end(how);
+        const units = typeof want === "object" ? want.units : 0;
+        expect([how, cap, b.snapshot()]).toMatchObject([how, cap, {
+          cost: { used: units },
+          unknown: want === "unknown" ? 1 : 0,
+          counted: want === lost ? [{ id: "t1", units }] : [],
+        }]);
+      }
+    }
+  });
+});
+
+describe("Budget: starting from amounts already used", () => {
+  const used = (u: Partial<BudgetUsed>): BudgetUsed => ({ requests: 0, units: 0, unknown: 0, time: 0, counted: [], ...u });
+
+  it("starts every count at zero when none are given", () => {
+    const t = fakeTime();
+    for (const counts of ["working", "wall"] as const) {
+      expect(new Budget({ counts, ...clock(t) }).snapshot()).toMatchObject({
+        time: { used: 0 }, requests: { used: 0 }, cost: { used: 0 }, unknown: 0, counted: [], blocked: undefined,
+      });
+    }
+  });
+
+  it("shows the amounts given, and adds to them", () => {
+    const counted = [{ id: "t1", units: 3 * D }];
+    const b = new Budget({ used: used({ requests: 2, units: 4 * D, unknown: 1, counted }), now: () => 0, ...NO_TIMER });
+    expect(b.snapshot()).toMatchObject({ requests: { used: 2 }, cost: { used: 4 * D }, unknown: 1, counted });
+    b.takeRequest();
+    b.settle({ usd: 1 });
+    b.settle("unknown");
+    expect(b.snapshot()).toMatchObject({ requests: { used: 3 }, cost: { used: 5 * D }, unknown: 2, counted });
+  });
+
+  it("refuses the third further request when started at 3 of 5", () => {
+    const b = new Budget({ limits: { requests: 5 }, used: used({ requests: 3 }) });
+    expect(refusal(() => b.takeRequest())).toBeUndefined();
+    expect(refusal(() => b.takeRequest())).toBeUndefined();
+    expect(refusal(() => b.takeRequest())).toMatchObject({ reason: "requests" });
+  });
+
+  it("blocks at once when started at or above a dollar or time limit", () => {
+    for (const over of [0, 1]) {
+      for (const [reason, o] of [
+        ["cost", { limits: { cost: D }, used: used({ units: D + over }) }],
+        ["time", { limits: { time: 1000 }, used: used({ time: 1000 + over }) }],
+        ["time", { counts: "wall", limits: { time: 1000 }, used: used({ time: 1000 + over }) }],
+      ] as const) {
+        const b = new Budget({ ...o, ...clock(fakeTime()) });
+        expect([b.snapshot().blocked, b.turnRefusal()]).toEqual([reason, reason]);
+        expect(refusal(() => b.takeRequest())).toMatchObject({ reason });
+        expect(b.signal.aborted).toBe(true);
+      }
+    }
+  });
+
+  it("is on the unknown path when started with one unknown charge and a dollar limit alone", () => {
+    const b = new Budget({ limits: { cost: D }, used: used({ unknown: 1 }) });
+    expect(b.snapshot().blocked).toBe("unknown");
+    expect(refusal(() => b.takeRequest())).toMatchObject({ reason: "unknown" });
+  });
+
+  it("goes on counting working time from the time given, its timer firing at the limit less it", () => {
+    const t = fakeTime();
+    const b = new Budget({ limits: { time: 5000 }, used: used({ time: 3000 }), ...clock(t) });
+    t.advance(1000); // nothing works
+    expect(b.snapshot().time.used).toBe(3000);
+    b.turn();
+    expect(t.delays).toEqual([2000]);
+    t.advance(1999);
+    expect([b.snapshot().time.used, b.signal.aborted]).toEqual([4999, false]);
+    t.advance(1);
+    expect([b.snapshot().time.used, b.signal.aborted, b.snapshot().blocked]).toEqual([5000, true, "time"]);
+  });
+
+  it("goes on counting wall-clock time from the time given, its timer firing at the limit less it", () => {
+    const t = fakeTime();
+    t.advance(1500);
+    const b = new Budget({ counts: "wall", start: 1000, limits: { time: 5000 }, used: used({ time: 3000 }), ...clock(t) });
+    expect(b.snapshot().time.used).toBe(3500);
+    expect(t.delays).toEqual([1500]);
+    t.advance(1499);
+    expect([b.snapshot().time.used, b.signal.aborted]).toEqual([4999, false]);
+    t.advance(1);
+    expect([b.snapshot().time.used, b.signal.aborted, b.snapshot().blocked]).toEqual([5000, true, "time"]);
+  });
+
+  it("shows the time given while the clock has never been read", () => {
+    const now = () => {
+      throw new Error("clock broke");
+    };
+    const b = new Budget({ counts: "wall", start: 0, now, used: used({ time: 3000 }), ...NO_TIMER });
+    expect(b.snapshot().time.used).toBe(3000);
+  });
+
+  it("refuses an amount that is not a safe whole number of zero or more", () => {
+    for (const n of [-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+      for (const u of [{ requests: n }, { units: n }, { unknown: n }, { time: n }, { counted: [{ id: "t1", units: n }] }]) {
+        expect(() => new Budget({ used: used(u) }), JSON.stringify([u, n])).toThrow(RangeError);
+      }
+    }
   });
 });

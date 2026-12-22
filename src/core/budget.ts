@@ -70,15 +70,53 @@ function dollarUnits(usd: unknown): number | undefined {
   return whole <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(whole) : undefined;
 }
 
+// One charge: dollars a reply reported, units priced from the list, or "unknown".
+export type Charge = { usd: unknown } | { units: number } | "unknown";
+
+// What the budget counts for a charge, in units: "unknown" for one that is not a finite number of zero or more. Shared
+// with a loop's record, so the record holds exactly what the budget counted (release 13a plan, step 2).
+export function chargeUnits(charge: Charge): number | "unknown" {
+  const units =
+    charge === "unknown" ? undefined
+    : "units" in charge ? (Number.isSafeInteger(charge.units) && charge.units >= 0 ? charge.units : undefined)
+    : dollarUnits(charge.usd);
+  return units ?? "unknown";
+}
+
+// What the budget counts for a key task's end, shared as chargeUnits is: a reported cost's units; nothing (undefined)
+// when it never started; for a lost cost, or one that is not a finite number of zero or more, the whole sum set aside
+// (`cap`), `counted` saying it is remembered as not reported, or "unknown" with no cap.
+export function keyEndUnits(how: ClaudeEnd, cap: number | undefined): { units: number; counted: boolean } | "unknown" | undefined {
+  const units = typeof how === "object" ? dollarUnits(how.usd) : undefined;
+  if (units !== undefined) return { units, counted: false };
+  if (how === "never started") return undefined; // nothing can have been spent
+  return cap === undefined ? "unknown" : { units: cap, counted: true };
+}
+
 // A limit must be a safe whole number of its unit above 0 (the plan's A12, as step 7's parsers require); anything else
 // would lift a block or never run out (step 5 review, finding 2).
 function checkLimit(kind: string, value: number): void {
   if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`budget: the ${kind} limit must be a whole number above 0 (got ${value})`);
 }
 
+// An amount already used must be a safe whole number of its unit, zero or more.
+function checkUsed(kind: string, value: number): void {
+  if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`budget: the ${kind} already used must be a whole number of 0 or more (got ${value})`);
+}
+
 // Node's longest timer: a delay above 2,147,483,647 ms is not honoured (Node's timers documentation), so a deadline
 // further off is reached by re-arming (the plan's step 6).
-const LONGEST_TIMER = 2_147_483_647;
+export const LONGEST_TIMER = 2_147_483_647;
+
+// Amounts already used when a controller is made, for a loop carried on (release 13a plan, step 2), as a snapshot gives
+// them: `units` has the sums in `counted` in it already.
+export interface BudgetUsed {
+  requests: number;
+  units: number;
+  unknown: number; // charges not reported
+  time: number; // milliseconds
+  counted: { id: string; units: number }[]; // whole sums counted for key tasks whose cost was not reported
+}
 
 export interface BudgetOptions {
   // Each limit unset unless given: time in milliseconds, requests as a count, cost in units (UNITS_PER_DOLLAR a dollar).
@@ -88,6 +126,7 @@ export interface BudgetOptions {
   // When the launch started, on `now`'s clock: wall-clock time runs from it (the design: "Wall-clock time runs from
   // launch"; step 13's review, answers.md item 32). When the controller is made unless given.
   start?: number;
+  used?: BudgetUsed; // every count starts at zero unless given
   // For tests; by default Node's own, the timer unref'd so it never keeps a finished `-p` run alive.
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
@@ -175,12 +214,20 @@ export class Budget {
 
   constructor(o: BudgetOptions = {}) {
     for (const [kind, value] of Object.entries(o.limits ?? {})) if (value !== undefined) checkLimit(kind, value);
+    const used = o.used ?? { requests: 0, units: 0, unknown: 0, time: 0, counted: [] };
+    for (const kind of ["requests", "units", "unknown", "time"] as const) checkUsed(kind, used[kind]);
+    for (const c of used.counted) checkUsed("counted units", c.units);
     this.#limits = { ...o.limits };
+    this.#requests = used.requests;
+    this.#units = used.units;
+    this.#unknown = used.unknown;
+    this.#counted = [...used.counted];
+    this.#worked = this.#lastTime = used.time;
     this.counts = o.counts ?? "working";
     this.#now = o.now ?? (() => Date.now());
     this.#setTimer = o.setTimer ?? ((fn, ms) => setTimeout(fn, ms).unref());
     this.#clearTimer = o.clearTimer ?? ((t) => clearTimeout(t as ReturnType<typeof setTimeout>));
-    this.#start = o.start ?? this.#now();
+    this.#start = (o.start ?? this.#now()) - used.time; // wall-clock time then has the time already used in it
     this.#arm();
   }
 
@@ -345,12 +392,9 @@ export class Budget {
 
   // Settles one charge: dollars a reply reported, units priced from the list, or "unknown". A charge that is not a
   // finite number of zero or more counts as one unknown charge and adds no dollars.
-  settle(charge: { usd: unknown } | { units: number } | "unknown"): void {
-    const units =
-      charge === "unknown" ? undefined
-      : "units" in charge ? (Number.isSafeInteger(charge.units) && charge.units >= 0 ? charge.units : undefined)
-      : dollarUnits(charge.usd);
-    if (units === undefined) this.#unknown++;
+  settle(charge: Charge): void {
+    const units = chargeUnits(charge);
+    if (units === "unknown") this.#unknown++;
     else this.#units += units;
     this.#sync();
     this.#changed();
@@ -579,14 +623,11 @@ export class Budget {
   #endKey(hold: { id: string; cap: number | undefined }, how: ClaudeEnd): void {
     const { id, cap } = hold;
     this.#keys.delete(hold);
-    const units = typeof how === "object" ? dollarUnits(how.usd) : undefined;
-    if (units !== undefined) this.#units += units;
-    else if (how === "never started") {
-      // nothing can have been spent
-    } else if (cap === undefined) this.#unknown++;
-    else {
-      this.#units += cap;
-      this.#counted.push({ id, units: cap });
+    const end = keyEndUnits(how, cap);
+    if (end === "unknown") this.#unknown++;
+    else if (end !== undefined) {
+      this.#units += end.units;
+      if (end.counted) this.#counted.push({ id, units: end.units });
     }
     this.#reported.delete("aside");
     this.#sync();
