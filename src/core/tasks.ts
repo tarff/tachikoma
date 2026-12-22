@@ -45,6 +45,8 @@ export interface Result {
   // A Claude Code task's that was not started, its text the "was not started" frame, or the loop's ledger's reason
   // (release 13a plan, step 6), so the hand-off can tell it from a failure (release 12c plan, step 9).
   notStarted?: true;
+  // The reason a subagent's model gave when it reported it was stuck, which ended it as failed (release 13a plan, step 9).
+  stuck?: string;
 }
 
 // One subagent, as the panel and /tasks show it.
@@ -1144,6 +1146,8 @@ export class Tasks {
       if (seen) seen.limited = true; // a writer's W71 says it was stopped (#writer; step 21's review)
       return { state: "failed", text: subagentStopped(t.id, ended.limit) };
     }
+    // Its model reported it was stuck: never done, so a writer's edits are not merged (release 13a plan, step 9).
+    if (ended && "stuck" in ended) return { state: "failed", text: ended.stuck, stuck: ended.stuck };
     const last = session.messages.at(-1);
     const text = last?.role === "assistant" ? last.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n") : "";
     // A hook's continue: false in its session, at any of its events, ends it as stopped, never the lead's turn (release 8b

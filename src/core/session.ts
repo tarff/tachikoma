@@ -199,7 +199,10 @@ export type Ended =
   // A request of the turn's the budget refused: the lead's, the --fallback retry, the retry without pictures or a
   // shortening's summary. The turn ends with no provider error, no StopFailure and no pictures question (release 12a
   // plan, step 14).
-  | { limit: Reason; unsent?: true };
+  | { limit: Reason; unsent?: true }
+  // A tool's call that ends the turn (tools/tool.ts, endsTurn): the model's reason for reporting it was stuck, every call's
+  // result saved (release 13a plan, step 9). A stop, the user's or a hook's, that came before the turn ended wins.
+  | { stuck: string };
 
 // UserPromptExpansion's fields for a typed command that becomes a prompt, but `prompt`, which the session gives as the
 // line typed (release 10 plan, step 15; A2 and the checks' answer 3).
@@ -1975,10 +1978,14 @@ export class Session {
       // A batch that ends the turn leaves what waits for the lead waiting, so a background answer that came meanwhile
       // still starts a turn of its own (Codex review 5 of 8e, point 1).
       const ends = batch !== undefined && (batch.stop ?? batch.block) !== undefined;
+      // The reason of the first call that ends the turn (endsTurn); what waits stays waiting then too (release 13a plan,
+      // step 9). A stop returns below before it.
+      const stuck = calls
+        .flatMap((c, i) => (called[i]!.outcome === "ok" ? (this.#tool(c.name)?.endsTurn?.(entries[i]!.input) ?? []) : []))[0];
       // The model's limits last, only when the turn goes on to a request: not after a round the user or a hook stopped,
       // nor a batch that ends the turn (release 12a plan, step 25; A19).
-      const goesOn = !round.stopped && !signal?.aborted && !ends;
-      const rest = [...this.#hookParts(), ...this.#switchParts(), ...(ends ? [] : this.#waiting()), ...this.#notes(), ...(goesOn ? this.#limits("results") : [])];
+      const goesOn = !round.stopped && !signal?.aborted && !ends && stuck === undefined;
+      const rest = [...this.#hookParts(), ...this.#switchParts(), ...(ends || stuck !== undefined ? [] : this.#waiting()), ...this.#notes(), ...(goesOn ? this.#limits("results") : [])];
       if (!hooked) {
         this.#push({ ...message, parts: [...message.parts, ...rest] });
         grown();
@@ -2004,6 +2011,7 @@ export class Session {
         if (!this.opts.subagent) this.#nextText.push({ event: "PostToolBatch", text: ended || line });
         return { stopped: ended };
       }
+      if (stuck !== undefined) return { stuck };
       when = "during";
       shortened = false;
     }

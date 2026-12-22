@@ -56,6 +56,7 @@ import { DEFAULT_TIMEOUT, shellTools } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool, readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS } from "../../src/tools/index.js";
+import { reportStuckTool } from "../../src/tools/loop.js";
 import { matchText } from "../../src/tools/memory.js";
 import { shellText } from "../../src/tools/shell.js";
 import { skillTool } from "../../src/tools/skill.js";
@@ -6291,6 +6292,42 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
 
   // Release 12a plan, step 25 (A19, "Which messages get it"): the model's limits after a hooked batch's text and the
   // rest the message takes, saved in its joined line; none on a message after which the turn ends.
+  // Release 13a plan, step 9: a hook's stop wins over a report_stuck of the same reply, and with none the turn ends as stuck
+  // with no hook's line.
+  describe("a report_stuck beside hooks", () => {
+    const stuck = (reason = "no way on") => callTool("c1", "report_stuck", { reason });
+
+    it("ends the turn as stuck after the reply's PostToolUse and PostToolBatch hooks, saying nothing and firing no Stop", async () => {
+      const says: Says[] = [{ event: "PostToolUse", stdout: "" }, batchSays(after("PostToolBatch", { additionalContext: "batch checked" })), { event: "Stop", stdout: "" }];
+      const s = await setup({ mode: "never", says, turns: [stuck(), reply("never")], tools: [reportStuckTool] });
+      expect(await s.session.send("go")).toEqual({ stuck: "no way on" });
+      expect(s.inputs().map((i) => i.hook_event_name)).toEqual(["PostToolUse", "PostToolBatch"]);
+      expect([s.lead.seen.length, s.notes, s.errors]).toEqual([1, [], []]);
+      expect(s.session.messages.at(-1)!.parts).toEqual([
+        { type: "tool_result", callId: "c1", output: "Reported.", isError: false },
+        hookText("PostToolBatch", "batch checked"),
+      ]);
+    });
+
+    it.each<[string, Says[], string]>([
+      ["PreToolUse hook on a later call", [{ stdout: stops("Enough"), names: ["Bash"] }], "PreToolUse"],
+      ["PostToolUse hook", [{ event: "PostToolUse", stdout: stops("Enough") }], "PostToolUse"],
+      ["PostToolBatch hook", [batchSays(stops("Enough"))], "PostToolBatch"],
+    ])("ends the turn as stopped at a %s's continue: false", async (_name, says, event) => {
+      const turns = [many(["c1", "report_stuck", { reason: "no way on" }], ["c2", "shell", { command: "echo hi" }]), reply("never")];
+      const s = await setup({ mode: "never", says, turns, tools: [reportStuckTool] });
+      expect(await s.session.send("go")).toEqual({ stopped: "Enough" });
+      expect([s.lead.seen.length, s.notes]).toEqual([1, [`A ${event} hook stopped the turn: Enough`]]);
+      expect(s.results()).toHaveLength(2);
+    });
+
+    it("goes on when a PreToolUse hook refuses the call", async () => {
+      const refused = await setup({ mode: "never", says: [{ stdout: decide("deny", "try again") }], turns: [stuck(), reply("ok")], tools: [reportStuckTool] });
+      expect(await refused.session.send("go")).toBeUndefined();
+      expect([refused.lead.seen.length, refused.results()]).toEqual([2, [{ output: "try again", isError: true }]]);
+    });
+  });
+
   describe("the model told its limits (release 12a plan, step 25)", () => {
     // The stand-in lead counts no requests, so the part says none used.
     const told: Part = {
@@ -11730,5 +11767,88 @@ describe("Session, the model told its limits (release 12a plan, step 25)", { tim
     expect(sent.map((m) => marked(m))).toEqual([[told(0)], [], [told(1)], [], []]);
     expect(sent.at(-1)).toEqual({ role: "user", parts: [{ type: "text", text: "make a skill" }] });
     expect(session.messages).toEqual(before);
+  });
+});
+
+describe("Session, a tool that ends the turn (release 13a plan, step 9)", { timeout: 15_000 }, () => {
+  const calls = (...c: [string, string, unknown][]) => ({ parts: c.map(([id, name, input]) => ({ type: "tool_call" as const, id, name, input })), usage });
+  const report = (id: string, reason: string): [string, string, unknown] => [id, "report_stuck", { reason }];
+  const ok = (callId: string, output: string) => ({ type: "tool_result", callId, output, isError: false });
+  async function stuckSetup(turns: Turn[], more: Partial<ConstructorParameters<typeof Session>[0]> = {}) {
+    const bus = new Bus();
+    const lead = new FakeProvider("a", turns);
+    const session: Session = new Session({ lead, tools: [echo, boom, reportStuckTool], system: "test", ctx: await tempContext(), bus, ...more });
+    return { lead, session, errors: collectErrors(bus) };
+  }
+
+  it("ends the turn as stuck with the reason, sending nothing more, the saved conversation holding the call's result", async () => {
+    const p = pathsOf(path.join(tempDir("tachi-stuck-"), "s1.jsonl"));
+    const transcript = new Transcript(p.file, p.pictures);
+    transcript.write({ t: "start", v: 1, id: "s1", project: "p", lead: "fake:a", version: "0.8.0", print: false, system: "test", tools: [] });
+    const { session, lead, errors } = await stuckSetup([calls(report("c1", "the tests need a database")), reply("on again")], { transcript });
+    expect(await session.send("go")).toEqual({ stuck: "the tests need a database" });
+    expect([lead.seen.length, errors]).toEqual([1, []]);
+    const saved = readTranscript(p.file, p.pictures);
+    if ("problem" in saved) throw new Error(saved.problem);
+    expect(saved.messages).toEqual(session.messages);
+    expect(saved.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(saved.messages[2]!.parts).toEqual([ok("c1", "Reported.")]);
+    // The next prompt carries the conversation on.
+    expect(await session.send("try this")).toBeUndefined();
+    expect(lead.seen[1]!.at(-1)!.parts).toEqual([ok("c1", "Reported."), { type: "text", text: "try this" }]);
+  });
+
+  it("runs the reply's other calls, before and after it, and saves every result; the first of two reports gives the reason", async () => {
+    const { session, lead } = await stuckSetup([
+      calls(["c1", "echo", { text: "one" }], report("c2", "first"), ["c3", "boom", {}], report("c4", "second"), ["c5", "echo", { text: "two" }]),
+    ]);
+    expect(await session.send("go")).toEqual({ stuck: "first" });
+    expect(session.messages[2]!.parts).toEqual([
+      ok("c1", "one"), ok("c2", "Reported."), { type: "tool_result", callId: "c3", output: "it broke", isError: true }, ok("c4", "Reported."), ok("c5", "two"),
+    ]);
+    expect(lead.seen).toHaveLength(1);
+  });
+
+  it.each([{}, { reason: "" }])("goes on after a report with no reason, %j, an ordinary tool error", async (input) => {
+    const { session, lead, errors } = await stuckSetup([calls(["c1", "report_stuck", input]), reply("carrying on")]);
+    expect(await session.send("go")).toBeUndefined();
+    expect(lead.seen).toHaveLength(2);
+    const result = lead.seen[1]!.at(-1)!.parts[0]!;
+    expect(result).toMatchObject({ callId: "c1", isError: true, output: expect.stringContaining("Invalid input for report_stuck: ") });
+    expect(errors.map((e) => e.kind)).toEqual(["tool"]);
+  });
+
+  it("ends as a stop when the user stops the turn while the reply's calls run, every result saved", async () => {
+    const stop = new AbortController();
+    const stopping = defineTool("stopping", "Stops the turn while it runs", z.object({}), async () => (stop.abort(), "ran"));
+    const { session, lead } = await stuckSetup([calls(report("c1", "no way on"), ["c2", "stopping", {}], ["c3", "echo", { text: "x" }])], { tools: [echo, stopping, reportStuckTool] });
+    expect(await session.send("go", stop.signal)).toBeUndefined();
+    expect(session.messages[2]!.parts).toEqual([
+      ok("c1", "Reported."), ok("c2", "ran"), { type: "tool_result", callId: "c3", output: "Cancelled by the user.", isError: true },
+    ]);
+    expect(lead.seen).toHaveLength(1);
+  });
+
+  it("ends with the limit when the time ran out while the reply's calls ran", async () => {
+    let now = 0;
+    let due = () => {};
+    const budget = new Budget({ limits: { time: 1000 }, now: () => now, setTimer: (fn: () => void) => ((due = fn), 1), clearTimer: () => {} });
+    const slow = defineTool("slow", "Runs until the time is out", z.object({}), async () => ((now = 1000), due(), "ran"));
+    const { session } = await stuckSetup([calls(report("c1", "no way on"), ["c2", "slow", {}])], { tools: [slow, reportStuckTool], budget });
+    expect(await session.send("go")).toEqual({ limit: "time" });
+    expect(session.messages[2]!.parts).toHaveLength(2);
+  });
+
+  // As after a batch a hook ended (Codex review 5 of 8e, point 1).
+  it("leaves a background answer waiting for a turn of its own, and tells the model no limits, as no request follows", async () => {
+    const box: string[] = [];
+    const late = defineTool("late", "A background answer comes while it runs", z.object({}), async () => (box.push("t1 finished: x"), "ran"));
+    const { session, lead } = await stuckSetup([calls(["c1", "late", {}], report("c2", "no way on")), reply("noted")], {
+      tools: [late, reportStuckTool], inbox: () => box.splice(0), budget: new Budget({ limits: { requests: 9 } }),
+    });
+    expect(await session.send("go")).toEqual({ stuck: "no way on" });
+    expect([session.messages[2]!.parts, box]).toEqual([[ok("c1", "ran"), ok("c2", "Reported.")], ["t1 finished: x"]]);
+    await session.send("");
+    expect(lead.seen[1]!.at(-1)!.parts).toContainEqual({ type: "text", text: "t1 finished: x", from: "tasks" });
   });
 });

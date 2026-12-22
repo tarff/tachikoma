@@ -393,7 +393,7 @@ export const queue = (ui: UI, fns: Fns) => {
           // (step 15's review, the user's choices).
           else if (ended && "cancelled" in ended) fns.giveBack(read.draft, before, false);
           // A prompt a UserPromptSubmit hook blocked or stopped was not sent (approved by the user, 2026-11-09).
-          else if (ended && ("blocked" in ended || ended.unsent)) fns.giveBack(read.draft, before);
+          else if (ended && ("blocked" in ended || "unsent" in ended)) fns.giveBack(read.draft, before);
         }
       } finally {
         fns.endRun(); // the turn's end, Esc's among them, says the open run of quiet calls (release 8c plan, choice 65)

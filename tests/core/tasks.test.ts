@@ -26,6 +26,8 @@ import { BoxState } from "../../src/sandbox/executor.js";
 import { firstLine } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { readFileTool } from "../../src/tools/files.js";
+import { reportStuckTool } from "../../src/tools/loop.js";
+import type { Tool } from "../../src/tools/tool.js";
 import type { Program } from "../../src/workers/claudeProgram.js";
 import { Bus, FakeProvider, Held, callTool, collectErrors, fileTempDir, reply, tempContext, tempDir, texts, usage } from "../helpers.js";
 import { fakeServer, readLog } from "../mcp/fake.js";
@@ -37,7 +39,7 @@ async function setup(
     limits?: { started: number; moved: number; most: number };
     commandEnded?: () => void;
     budget?: Budget; fallback?: Provider; interactive?: boolean; kit?: Kit;
-    claudeProgram?: () => Program; env?: NodeJS.ProcessEnv;
+    claudeProgram?: () => Program; env?: NodeJS.ProcessEnv; tools?: Tool[];
   } = {},
 ) {
   const bus = new Bus();
@@ -48,7 +50,7 @@ async function setup(
     max: opts.max ?? 8,
     worker: typeof worker === "function" ? worker : () => worker,
     system: "sub",
-    tools: [readFileTool],
+    tools: opts.tools ?? [readFileTool],
     ctx: { ...ctx, gate },
     ...(opts.transcript ? { transcript: opts.transcript } : {}),
     ...(opts.limits ? { limits: opts.limits } : {}),
@@ -172,6 +174,16 @@ describe("Tasks", () => {
     expect(tasks.wakes()).toBe(true);
     expect(tasks.take()).toEqual(["Background task t1 (find x) failed: rate limited"]);
     expect(errors.map((e) => [e.kind, e.attempted, e.message])).toEqual([["provider", "t1: request to fake:w", "rate limited"]]);
+  });
+
+  // Release 13a plan, step 9: not done, so a writer's edits are never merged (writers.test.ts); its words come in step 30.
+  it("ends a subagent that reports it is stuck as failed, never done, its result carrying the reason", async () => {
+    const worker = new FakeProvider("w", [callTool("c1", "report_stuck", { reason: "no such file" }), reply("never")]);
+    const { tasks, errors } = await setup(worker, { tools: [reportStuckTool] });
+    const t = tasks.start("find x", { background: true });
+    expect(await t.done).toEqual({ state: "failed", text: "no such file", stuck: "no such file" });
+    expect([t.state, worker.seen.length, errors]).toEqual(["failed", 1, []]);
+    expect(tasks.take()).toEqual(["Background task t1 (find x) failed: no such file"]);
   });
 
   it("does not wake the lead for a subagent the user stopped, but tells it with the next message", async () => {

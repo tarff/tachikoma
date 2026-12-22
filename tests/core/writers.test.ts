@@ -26,6 +26,7 @@ import { heldCopies, keep, keptCopies, recoverWriters, writerCopy } from "../../
 import { editFileTool, type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { delegateTool } from "../../src/tools/delegate.js";
+import { reportStuckTool } from "../../src/tools/loop.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
 import { Bus, callTool, FakeProvider, fileTempDir, Held, removeTree, reply, tempDir } from "../helpers.js";
 
@@ -489,6 +490,16 @@ describe("a writer runs in its copy", () => {
     expect(await unchanged.write().done).toEqual({ state: "failed", text: `rate limited\n\n${nothingMerged("t1", NOT_MERGED.failed, false)}` });
     expect(unchanged.merges).toEqual([]);
     expect(existsSync(unchanged.copyOf())).toBe(false);
+  });
+
+  // Release 13a plan, step 9; its own words come in step 30.
+  it("never merges a writer that reports it is stuck, keeping its changed copy, its result carrying the reason", async () => {
+    const worker = new FakeProvider("w", [callTool("c1", "write_file", { path: "a.txt", content: "half done" }), callTool("c2", "report_stuck", { reason: "no way on" })]);
+    const w = await world({ worker, tools: [...WRITER_TOOLS, reportStuckTool] });
+    expect(await w.write().done).toEqual({ state: "failed", text: `no way on\n\n${nothingMerged("t1", NOT_MERGED.failed, true)}`, stuck: "no way on" });
+    expect([w.merges, readFileSync(path.join(w.project, "a.txt"), "utf8")]).toEqual([[], "old\n"]);
+    expect(readFileSync(path.join(w.work(), "a.txt"), "utf8")).toBe("half done");
+    expect((await keptCopies("s1", w.data)).map((k) => k.folder)).toEqual([w.copyOf()]);
   });
 
   it("fails with W72 when its copy cannot be made, leaving nothing behind and sending nothing", async () => {

@@ -57,6 +57,9 @@ export interface Tool {
   // approve (release 12c plan, step 11; answers.md, answer 32): only then is a PreToolUse hook's ask on it put as that
   // action's question in place of the hook's own. No tool says so before step 17.
   handsOff?: (input: unknown) => boolean;
+  // Set on a tool whose call ends the turn as stuck once it has run without error (release 13a plan, step 9): the reason,
+  // from the input that ran. The reply's other calls run too, and every result is saved, before the turn ends.
+  endsTurn?: (input: unknown) => string;
 }
 
 // A tool whose answer is text alone, as each of Tachikoma's own is.
