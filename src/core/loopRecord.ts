@@ -13,6 +13,7 @@ import type { SandboxLimits } from "../settings.js";
 import { type BudgetUsed, keyEndUnits, type LimitKind, type TimeCounts } from "./budget.js";
 import { dataDir } from "./datadir.js";
 import { recordFolder, roundFolder } from "./loopLock.js";
+import { chargeUncounted } from "./loopRules.js";
 import { HOW, type LoopLimit } from "./loopText.js";
 import type { Mode } from "./permissions.js";
 
@@ -542,7 +543,7 @@ export function readLoop(folder: string): LoopState | "missing" {
     uncounted,
     totals,
     ended,
-    onHold: used.unknown > 0 && limits.cost !== null && limits.time === null && limits.requests === null,
+    onHold: chargeUncounted(limits, used.unknown),
   };
 }
 

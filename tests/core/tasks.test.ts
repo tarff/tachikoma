@@ -1365,7 +1365,7 @@ describe("Tasks and a loop's ledger (release 13a plan, step 6)", () => {
     const lead = new Transcript(path.join(dir, file), path.join(dir, "pictures"), { inherits: true });
     const budget = new Budget();
     const rows: string[] = [];
-    const ledger = new Ledger({ add: (row) => rows.push(row.row), time: () => 0, stop: () => {} });
+    const ledger = new Ledger({ add: (row) => rows.push(row.row), time: () => 0, stop: () => {}, limits: () => ({}) });
     ledger.saveFailed = () => lead.failed;
     ledger.ready();
     budget.ledger = ledger;

@@ -818,6 +818,7 @@ describe("a Claude Code task in a loop", () => {
       },
       time: () => budget.snapshot().time.used,
       stop: (reason) => stops.push(reason),
+      limits: () => ({}),
     });
     ledger.ready();
     budget.ledger = ledger;

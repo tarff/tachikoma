@@ -458,6 +458,7 @@ describe("Meter: a loop's ledger", () => {
       add: (row) => log.push(row.row === "settled" ? `settled ${JSON.stringify(row.charges)}` : row.row),
       time: () => 0,
       stop: () => {},
+      limits: () => ({}),
     });
     ledger.ready();
     m.ledger = ledger;

@@ -37,9 +37,8 @@ export interface LedgerOptions {
   time: () => number; // the time used so far, in milliseconds
   // Stops the loop; called once, as the ledger is blocked, and it must not throw.
   stop: (reason: BlockedFor) => void;
-  // The loop's limits in force now, asked as each request settles, so a changed one is seen; it must not throw. Without
-  // it, a request that cost nothing never ends the loop.
-  limits?: () => LimitsSet;
+  // The loop's limits in force now, asked as each request settles, so a changed one is seen; it must not throw.
+  limits: () => LimitsSet;
 }
 
 export class Ledger {
@@ -101,8 +100,7 @@ export class Ledger {
   settled(id: string, charges: Charge[]): void {
     const units = charges.map(chargeUnits);
     this.#add({ row: "settled", id, charges: units, time: this.time() });
-    const limits = this.#o.limits?.();
-    if (limits && onlyCost(limits) && units.length > 0 && units.every((u) => u === 0)) this.block("free");
+    if (onlyCost(this.#o.limits()) && units.length > 0 && units.every((u) => u === 0)) this.block("free");
   }
 
   // A key task is about to start with this sum set aside, none with no cap: the row is written, under an id of this start's
