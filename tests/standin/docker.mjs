@@ -20,8 +20,21 @@
 // program's own environment, as Docker takes it) and the stand-in's own switches (TACHI_TEST_STANDIN_CLAUDE...),
 // without the names the call removes (`env -u NAME`), so the stand-in's log shows the environment the program in the
 // box would get. Every other call is answered as with no mode given.
+// Driven by files (release 13a plan, step 16, R8): TACHI_TEST_STANDIN_BOX names a folder, whose files a test
+// (tests/loopHarness.ts) makes at any moment of the run, for every process of it. They go with any mode, and with each
+// other. While a file of these names is there:
+// - hold-start: a box's start logs ["start begun"] and waits for the file "start". Holding "fail", that one gives
+//   Docker's failure, as "start-fails" does; anything else, and the box starts.
+// - hold-stop: a removal (rm -f) logs ["stop begun"] and waits for the file "stop", then goes on as below.
+// - name-taken: a start with --name is refused as Docker refuses a name in use.
+// - rm-fails, inspect-fails: a removal, or an inspect, gives an error.
+// - check.json, { marker, answers: [{ code, out?, err?, wait? }] }: a command in the box that begins with `marker` gets
+//   the next answer, one a call, whichever process calls. With `wait`, it logs ["check held", <wait>] and answers once
+//   the file of that name is there; stopped meanwhile, it rejects as "held-kill"'s does. A call with no answer left
+//   rejects, saying so.
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const { dockerState, HostFileError, lineSplitter, launch, ReaderStopped } =
@@ -100,10 +113,66 @@ const inBox = (args, env, opts) =>
     child.on("close", (code) => resolve({ code: code ?? 1, out, err }));
   });
 
+const failure = (code, words) => ({ code, out: "", err: `docker: Error response from daemon: ${words}\n` });
+// "Driven by files" above: the answer they give this call, or undefined for the answers below.
+const box = process.env.TACHI_TEST_STANDIN_BOX;
+const inFolder = (name) => box !== undefined && existsSync(path.join(box, name));
+const until = (name, signal) =>
+  new Promise((resolve, reject) => {
+    const look = () => {
+      if (signal?.aborted) reject(new Error("docker was stopped"));
+      else if (inFolder(name)) resolve();
+      else setTimeout(look, 20);
+    };
+    look();
+  });
+async function fromFiles(args, opts, note) {
+  const [verb] = args;
+  if (verb === "run") {
+    if (args.includes("--name") && inFolder("name-taken")) {
+      const name = args[args.indexOf("--name") + 1];
+      return failure(125, `Conflict. The container name "/${name}" is already in use by container "0123456789ab". You have to remove (or rename) that container to be able to reuse that name.`);
+    }
+    if (inFolder("hold-start")) {
+      note("start begun");
+      await until("start", opts.signal);
+      if (readFileSync(path.join(box, "start"), "utf8") === "fail") return failure(125, "made-up failure.");
+    }
+  }
+  if (verb === "rm") {
+    if (inFolder("hold-stop")) {
+      note("stop begun");
+      await until("stop", opts.signal);
+    }
+    if (inFolder("rm-fails")) return failure(1, "made-up failure to remove.");
+  }
+  if (verb === "inspect" && inFolder("inspect-fails")) return failure(1, "made-up failure to inspect.");
+  if (verb === "exec" && args[1] === "-w" && inFolder("check.json")) {
+    const { marker, answers } = JSON.parse(readFileSync(path.join(box, "check.json"), "utf8"));
+    if (!args.at(-1).startsWith(marker)) return undefined;
+    // One byte a call, so every process of the run counts on.
+    const count = path.join(box, "check-calls");
+    const n = existsSync(count) ? statSync(count).size : 0;
+    appendFileSync(count, ".");
+    const answer = answers[n];
+    if (!answer) throw new Error(`the test gave ${answers.length} answers to its check, and this is call ${n + 1}`);
+    if (answer.wait !== undefined) {
+      note("check held", answer.wait);
+      await until(answer.wait, opts.signal);
+    }
+    const { code, out = "", err = "" } = answer;
+    for (const text of [out, err]) if (text) opts.data?.(text);
+    return { code, out, err };
+  }
+}
+
 export const docker = async (args, opts = {}) => {
   const log = process.env.TACHI_TEST_STANDIN_LOG;
-  if (log) appendFileSync(log, `${JSON.stringify(args)}\n`);
+  const note = (...line) => log && appendFileSync(log, `${JSON.stringify(line)}\n`);
+  note(...args);
   const [verb] = args;
+  const driven = await fromFiles(args, opts, note);
+  if (driven) return driven;
   if (verb === "network" && args[1] === "create") network = args.at(-1);
   if (verb === "network" && args[1] === "inspect") return ok('[{"Subnet":"172.23.0.0/16"}]\n');
   if (verb === "logs" && args[1] === "--follow") {
