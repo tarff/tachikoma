@@ -7,13 +7,13 @@ import { parseArgs, styleText } from "node:util";
 import chalk from "chalk";
 import type { Instance } from "ink";
 import { accountCommand } from "./auth/chatgpt.js";
-import { withLock } from "./auth/lock.js";
 import {
   approvalQuestion,
   askServers,
   checkOffLine,
   checkpointsOf,
   chooseSession,
+  copyEnd,
   dropOnExit,
   endOnEpipe,
   exitOn,
@@ -28,7 +28,6 @@ import {
   headlessLeftOut,
   instructionsLine,
   jsonLine,
-  keptForReview,
   leadGone,
   leadOf,
   leadSession,
@@ -95,12 +94,11 @@ import { LocalServers } from "./providers/localServers.js";
 import { listModels, serverAddresses } from "./providers/models.js";
 import { createProvider } from "./providers/registry.js";
 import { startClaudeBox } from "./sandbox/claudeBox.js";
-import { boxCheck, dropIfNothing, reviewCommand } from "./sandbox/copies.js";
+import { boxCheck, reviewCommand } from "./sandbox/copies.js";
 import { docker } from "./sandbox/docker.js";
 import { sandboxCommand } from "./sandbox/image.js";
 import { ignoresCase } from "./sandbox/mounts.js";
 import { inMergeLock } from "./sandbox/mergeLock.js";
-import { copyLock } from "./sandbox/snapshot.js";
 import { startWriterBox, writerFits } from "./sandbox/writerBox.js";
 import { endWriters, keptCopies, recoverWriters } from "./sandbox/writerCopy.js";
 import { answerFor, saveAnswer } from "./search/asked.js";
@@ -127,7 +125,7 @@ import { memoryTools } from "./tools/memory.js";
 import { searchCodeTool } from "./tools/searchCode.js";
 import { skillTool } from "./tools/skill.js";
 import { todoTool } from "./tools/todo.js";
-import { MEMORY_WORDS, NAMES, NOT_GONE } from "./tui/app/constants.js";
+import { MEMORY_WORDS, NAMES } from "./tui/app/constants.js";
 import { Clipboard, runTool, systemTool } from "./tui/clipboard.js";
 import { asBlock } from "./tui/describe.js";
 import { historyFile } from "./tui/history.js";
@@ -1455,21 +1453,10 @@ if (parsed.print !== undefined) {
   }
   await servers.stopAll();
   localServers.stop(); // the local model servers too, beside the MCP servers (release 12c plan, step 24)
-  // Nobody can review here, so the copy is kept (choice 29), unless it has nothing to review: then, as at the session's
-  // end in the interface (queue.ts, leave), once the box is gone and under the copy's lock, it is removed (choice 121).
+  // Nobody can review here, so the copy is kept, or removed when it has nothing to review (clilib.ts, copyEnd).
   if (box?.copy) {
     const { folder, manifest } = box.copy;
-    let line: string | undefined;
-    try {
-      await box.box.stop();
-      if ((await boxCheck(manifest)) === "free") {
-        const read = await withLock(copyLock(folder), () => dropIfNothing({ session: sessionId, folder, manifest }, (l) => console.error(l)));
-        if (typeof read === "string") line = read;
-      } else console.error(NOT_GONE); // as leave() says it
-    } catch (err) {
-      console.error(visible(errorText(err)));
-    }
-    console.error(line ?? keptForReview(sessionId));
+    console.error(await copyEnd(box.box, { session: sessionId, folder, manifest }, { err: (l) => console.error(l) }));
   }
   // Release 12b plan, step 31: every writer has ended (waitForBackground waits for them), so this process's writer copies
   // still under their holding name are settled (writerCopy.ts, endWriters), and W88 is said when any of its copies are

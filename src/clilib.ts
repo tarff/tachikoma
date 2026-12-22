@@ -4,6 +4,7 @@ import { existsSync, readFileSync, realpathSync, renameSync, statSync } from "no
 import { constants } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { withLock } from "./auth/lock.js";
 import { privateDir } from "./auth/private.js";
 import type { Budget, LimitKind } from "./core/budget.js";
 import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts } from "./core/budgetText.js";
@@ -44,7 +45,8 @@ import { NO_RULES, type UserRules } from "./safety/rules.js";
 import { type Shell, shellOf } from "./safety/split.js";
 import { BoxWorkspace } from "./sandbox/boxWorkspace.js";
 import type { ClaudeBoxInfo } from "./sandbox/claudeBox.js";
-import { docker } from "./sandbox/docker.js";
+import { boxCheck, dropIfNothing } from "./sandbox/copies.js";
+import { docker, type DockerRun } from "./sandbox/docker.js";
 import {
   BOX_HOME, boxLimits, boxUser, CHECK_LIMIT_MS, DockerExecutor, dockerRoom, memoryText, NO_DOCKER, type Room,
   SETUP_LIMIT_MS, type SitesNet, sweepBoxes, unlimitedLine,
@@ -54,13 +56,15 @@ import { inMergeLock } from "./sandbox/mergeLock.js";
 import { CASE_REFUSED, ignoresCase, liveMounts, type Mount, sessionSettings } from "./sandbox/mounts.js";
 import type { Site } from "./sandbox/sites.js";
 import { checkSites, holdLine, leftLine, removeSitesNet, startSitesNet } from "./sandbox/sitesNet.js";
-import { MANIFEST, type Manifest, PENDING, removeCopySync, snapshot } from "./sandbox/snapshot.js";
+import { copyLock, MANIFEST, type Manifest, PENDING, removeCopySync, snapshot } from "./sandbox/snapshot.js";
 import type { SandboxLimits, Settings } from "./settings.js";
 import type { Skill } from "./skills/load.js";
 import type { ToolContext } from "./tools/tool.js";
+import { NOT_GONE } from "./tui/app/constants.js";
 import { screen } from "./tui/describe.js";
 import { gitBranch } from "./tui/git.js";
 import { Pictures } from "./tui/pictures.js";
+import type { ReviewCopy } from "./tui/Review.js";
 import { leftOut, notRemoved, removing } from "./tui/reviewWords.js";
 import { SEGMENTS } from "./tui/segments.js";
 import type { Segment } from "./tui/StatusLine.js";
@@ -499,6 +503,35 @@ export const gitUnread = (err: unknown) => visible(`git's settings could not be 
 
 // Headless copy mode's line on stderr after the answer (choice 29): the copy is kept, for `tachi review`.
 export const keptForReview = (name: string) => `Changes kept for review: tachi review ${name}`;
+
+// Nobody can review at a -p run's end, so the copy is kept (choice 29), unless it has nothing to review: then, as at the
+// session's end in the interface (queue.ts, leave), once the box is gone and under the copy's lock, it is removed (choice
+// 121). Gives the line to say last. Release 13a plan, step 16 (R4): `loop`, for a loop's copy, whose loop's lock the
+// caller holds. An unfinished loop's is always kept, as the loop goes on in it. A finished loop's is counted and removed
+// only once the box's own stop says it is known gone, as a list of Docker's that fails would read as gone (boxCheck), and
+// inside the merge lock of its work/, waited for with W78, as a merge into it is written.
+export async function copyEnd(
+  box: { stop(): Promise<boolean> },
+  copy: ReviewCopy,
+  io: { err: (line: string) => void; run?: DockerRun; data?: string },
+  loop?: "finished" | "unfinished",
+): Promise<string> {
+  let line: string | undefined;
+  try {
+    const gone = await box.stop();
+    const drop = () => dropIfNothing(copy, io.err);
+    const locked = () => inMergeLock(path.join(copy.folder, "work"), drop, { data: io.data, say: (l) => io.err(visible(l)) });
+    if (loop !== "unfinished") {
+      if (loop ? gone : (await boxCheck(copy.manifest, io.run)) === "free") {
+        const read = await withLock(copyLock(copy.folder), loop ? locked : drop);
+        if (typeof read === "string") line = read;
+      } else io.err(NOT_GONE); // as leave() says it
+    }
+  } catch (err) {
+    io.err(visible(errorText(err)));
+  }
+  return line ?? keptForReview(copy.session);
+}
 
 // The network setting acts only in the sandbox (release 7 design, "Launching"), so a --network typed for this launch
 // without it is said, and the session starts (release 7 plan, choice 22): at launch, and again in full screen (App.tsx).

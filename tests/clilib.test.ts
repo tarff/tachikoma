@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realp
 import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { privateDir } from "../src/auth/private.js";
 import { Budget, UNITS_PER_DOLLAR } from "../src/core/budget.js";
 import { Bus } from "../src/core/bus.js";
@@ -36,6 +37,7 @@ import {
   checkpointsOf,
   chooseSession,
   closeBackground,
+  copyEnd,
   exitOn,
   exitSignals,
   fullPossible,
@@ -90,7 +92,9 @@ import { finishingMerge, mergeUnderWay, NOT_MERGED, nothingMerged, WHERE } from 
 import { type Kit, mergeCopy } from "../src/core/writer.js";
 import { startClaudeBox } from "../src/sandbox/claudeBox.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
+import { atExit, DockerExecutor } from "../src/sandbox/executor.js";
 import { inMergeLock, mergeLockFile } from "../src/sandbox/mergeLock.js";
+import { snapshot } from "../src/sandbox/snapshot.js";
 import { keptCopies } from "../src/sandbox/writerCopy.js";
 import { WRITER_TOOLS } from "../src/tools/index.js";
 import { NOT_HANDED } from "../src/workers/claudeText.js";
@@ -4122,4 +4126,113 @@ describe("a named box: the launch's start", () => {
     expect(named[named.indexOf("--name") + 1]).toBe("tachikoma-loop-l1");
     expect((await start({})).includes("--name")).toBe(false);
   });
+});
+
+// Release 13a plan, step 16 (R4): what a -p run does with its session copy once the rest of its ending is over. The box is a
+// real DockerExecutor over a stand-in for Docker, so its own stop() says whether it is known gone.
+describe("the copy at a -p run's end", () => {
+  const world = async (change?: string) => {
+    const dir = realpathSync.native(tempDir("tachi-copy-end-"));
+    const root = path.join(dir, "project");
+    const data = path.join(dir, "data");
+    mkdirSync(root);
+    writeFileSync(path.join(root, "a.txt"), "a\n");
+    const { manifest, work } = await snapshot(root, "s1", data);
+    if (change !== undefined) writeFileSync(path.join(work, "a.txt"), change);
+    return { root, data, work, copy: { session: "s1", folder: path.dirname(work), manifest } };
+  };
+  type World = Awaited<ReturnType<typeof world>>;
+  const FAILS = { code: 1, out: "", err: "Error response from daemon: made-up failure\n" };
+  const ok = (out = "") => ({ code: 0, out, err: "" });
+  // The box started over the copy's work/, then the end's own calls to Docker, each by its verb, and what was said.
+  const ended = async (w: World, loop?: "finished" | "unfinished", answer: (verb: string, args: string[]) => typeof FAILS = () => ok()) => {
+    const calls: string[] = [];
+    const run: DockerRun = async (args) => (calls.push(args[0]!), args[0] === "run" ? ok("b0x\n") : answer(args[0]!, args));
+    const box = await DockerExecutor.start({ image: "i", folder: w.work, network: "off", limits: { memory: 2 ** 30, cpus: 1, pids: 64 }, mounts: [], session: "s1", user: "1000:1000" }, run);
+    calls.length = 0;
+    const said: string[] = [];
+    try {
+      const last = await copyEnd(box, w.copy, { err: (l) => said.push(l), run, data: w.data }, loop);
+      return { last, said, calls, kept: existsSync(w.copy.folder) };
+    } finally {
+      atExit.boxes.delete("b0x"); // a removal the stand-in failed is not for this process's exit to try in Docker
+    }
+  };
+  const KEPT = "Changes kept for review: tachi review s1";
+  const REMOVED = { last: "Nothing changed in the copy, so it was removed.", said: ["Removing the copy (1 file)..."], kept: false };
+  const NOT_GONE = "The box could not be removed, so the copy was not reviewed.";
+
+  it("an ordinary run removes the copy when nothing changed, and keeps it when something did, asking Docker of the box first", async () => {
+    const w = await world();
+    expect(await ended(w)).toEqual({ ...REMOVED, calls: ["rm", "ps", "ps"] });
+    expect(existsSync(path.join(w.data, "merge-locks"))).toBe(false); // that lock is a loop's alone
+    expect(await ended(await world("b\n"))).toEqual({ last: KEPT, said: [], calls: ["rm", "ps", "ps"], kept: true });
+  });
+
+  it("an ordinary run whose copy cannot be locked, or whose box is stuck, says why and keeps it", async () => {
+    const w = await world();
+    mkdirSync(`${w.copy.folder}.lock.${process.pid}`); // where the lock's own temporary file goes
+    const got = await ended(w);
+    expect(got).toEqual({ last: KEPT, said: [expect.stringMatching(/^E\w+: /)], calls: ["rm", "ps", "ps"], kept: true });
+    // Still listed, and no writer's.
+    const stuck = await ended(await world(), undefined, (verb, args) =>
+      verb === "ps" ? ok(args.some((a) => a.startsWith("label=tachikoma.subagent")) ? "" : "b0x\n") : verb === "rm" ? FAILS : ok("true\n"),
+    );
+    expect([stuck.last, stuck.said, stuck.kept]).toEqual([KEPT, [NOT_GONE], true]);
+  });
+
+  it("an unfinished loop keeps its copy with nothing changed; its box is stopped, and nothing else is asked or said", async () => {
+    expect(await ended(await world(), "unfinished")).toEqual({ last: KEPT, said: [], calls: ["rm"], kept: true });
+  });
+
+  it("a finished loop whose box's removal worked follows the ordinary rule, without Docker's list", async () => {
+    expect(await ended(await world(), "finished")).toEqual({ ...REMOVED, calls: ["rm"] });
+    expect(await ended(await world("b\n"), "finished")).toEqual({ last: KEPT, said: [], calls: ["rm"], kept: true });
+  });
+
+  it("a finished loop whose box's removal and inspect both fail keeps the copy uncounted; an ordinary run then does as today", async () => {
+    const fails = () => FAILS;
+    expect(await ended(await world(), "finished", fails)).toEqual({ last: KEPT, said: [NOT_GONE], calls: ["rm", "inspect"], kept: true });
+    expect(await ended(await world(), undefined, fails)).toEqual({ ...REMOVED, calls: ["rm", "inspect", "ps"] });
+  });
+
+  it("a finished loop whose box's removal fails but which Docker says is not running follows the ordinary rule", async () => {
+    const answer = (verb: string) => (verb === "inspect" ? ok("false\n") : FAILS);
+    expect(await ended(await world(), "finished", answer)).toEqual({ ...REMOVED, calls: ["rm", "inspect"] });
+    const running = (verb: string) => (verb === "inspect" ? ok("true\n") : FAILS);
+    expect(await ended(await world(), "finished", running)).toEqual({ last: KEPT, said: [NOT_GONE], calls: ["rm", "inspect"], kept: true });
+  });
+
+  it("a finished loop's count and removal wait while another process holds the merge lock of the copy's work folder", async () => {
+    const w = await world();
+    const go = path.join(w.data, "go");
+    const code = `import { existsSync } from "node:fs";
+      const { inMergeLock } = await import(${JSON.stringify(pathToFileURL(path.resolve("src/sandbox/mergeLock.ts")).href)});
+      process.stdin.on("close", () => process.exit()).resume();
+      await inMergeLock(${JSON.stringify(w.work)}, async () => {
+        console.log("took");
+        while (!existsSync(${JSON.stringify(go)})) await new Promise((r) => setTimeout(r, 20));
+      }, { data: ${JSON.stringify(w.data)} });
+      process.exit();`;
+    const helper = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { stdio: ["pipe", "pipe", "inherit"] });
+    const closed = new Promise<void>((resolve) => helper.on("close", () => resolve()));
+    onTestFinished(async () => {
+      helper.kill("SIGKILL");
+      await closed;
+    });
+    await new Promise<void>((resolve, reject) => {
+      helper.stdout.once("data", () => resolve());
+      void closed.then(() => reject(new Error("the helper ended before it had the lock")));
+    });
+    const said: string[] = [];
+    let waits!: () => void;
+    const waiting = new Promise<void>((resolve) => (waits = resolve));
+    const done = copyEnd({ stop: async () => true }, w.copy, { err: (l) => (said.push(l), waits()), data: w.data }, "finished");
+    await waiting;
+    // The copy's own lock is held already, and nothing was counted or removed.
+    expect([said, existsSync(`${w.copy.folder}.lock`), existsSync(w.copy.folder)]).toEqual([[mergeUnderWay(w.work)], true, true]);
+    writeFileSync(go, "");
+    expect(await done).toBe(REMOVED.last);
+    expect([said, existsSync(w.copy.folder)]).toEqual([[mergeUnderWay(w.work), ...REMOVED.said], false]);
+  }, 30_000);
 });
