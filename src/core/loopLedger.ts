@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { type Charge, chargeUnits, type ClaudeEnd, keyEndUnits } from "./budget.js";
 import type { Row } from "./loopRecord.js";
+import { type LimitsSet, onlyCost } from "./loopRules.js";
 import { conversationNotSaved, FREE_REQUEST, recordNotWritten } from "./loopText.js";
 import { errorText } from "./types.js";
 
@@ -36,6 +37,9 @@ export interface LedgerOptions {
   time: () => number; // the time used so far, in milliseconds
   // Stops the loop; called once, as the ledger is blocked, and it must not throw.
   stop: (reason: BlockedFor) => void;
+  // The loop's limits in force now, asked as each request settles, so a changed one is seen; it must not throw. Without
+  // it, a request that cost nothing never ends the loop.
+  limits?: () => LimitsSet;
 }
 
 export class Ledger {
@@ -92,9 +96,13 @@ export class Ledger {
   }
 
   // It settled with these charges, none on the ChatGPT plan. It is tried when the ledger is blocked too, as the money is
-  // spent, and never throws, so the budget is always given the charges.
+  // spent, and never throws, so the budget is always given the charges. A request that is known to have cost nothing, each
+  // of its charges zero, ends a loop with the cost limit alone, which it would never use up (R7, rule 2).
   settled(id: string, charges: Charge[]): void {
-    this.#add({ row: "settled", id, charges: charges.map(chargeUnits), time: this.time() });
+    const units = charges.map(chargeUnits);
+    this.#add({ row: "settled", id, charges: units, time: this.time() });
+    const limits = this.#o.limits?.();
+    if (limits && onlyCost(limits) && units.length > 0 && units.every((u) => u === 0)) this.block("free");
   }
 
   // A key task is about to start with this sum set aside, none with no cap: the row is written, under an id of this start's

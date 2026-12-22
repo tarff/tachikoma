@@ -9,7 +9,7 @@ import type { CompletionRequest, Turn } from "../../src/core/types.js";
 import { Meter } from "../../src/providers/metered.js";
 import { fileTempDir } from "../helpers.js";
 
-// Release 13a plan, steps 5 and 6: the ledger, on real records and with the real budget and request meter; the network is a
+// Release 13a plan, steps 5 to 7: the ledger, on real records and with the real budget and request meter; the network is a
 // stand-in function. Every limit, count, time and charge below is a test fixture, not a product setting.
 const START: Omit<StartRow, "id"> = {
   row: "start",
@@ -27,8 +27,9 @@ const LOOPS = fileTempDir("tachi-ledger-");
 let made = 0;
 
 // A running loop's record with a ready ledger on it, given to a budget. `fail`: the kinds of row whose write fails, looked
-// at for each write; `tried`: the kinds of row whose write was begun; `stops`: what the loop's stop was told.
-function running(o: { budget?: Budget; ready?: boolean } = {}) {
+// at for each write; `tried`: the kinds of row whose write was begun; `stops`: what the loop's stop was told; `rounds`: the
+// loop's rounds limit, its others being the budget's.
+function running(o: { budget?: Budget; ready?: boolean; rounds?: number } = {}) {
   const id = `loop-${++made}`;
   const folder = recordFolder(LOOPS, id);
   createRecord(LOOPS, id, { ...START, id });
@@ -47,6 +48,10 @@ function running(o: { budget?: Budget; ready?: boolean } = {}) {
     },
     time: () => budget.snapshot().time.used,
     stop: (reason) => stops.push(reason),
+    limits: () => {
+      const { time, requests, cost } = budget.snapshot();
+      return { rounds: o.rounds, time: time.max, requests: requests.max, cost: cost.max };
+    },
   });
   if (o.ready ?? true) ledger.ready();
   budget.ledger = ledger;
@@ -299,5 +304,77 @@ describe("a loop's ledger: what blocks it", () => {
     l.ledger.saveFailed = () => "no space left";
     expect(() => l.ledger.mayStart()).toThrow(conversationNotSaved("no space left"));
     expect(l.stops).toEqual(["notSaved"]);
+  });
+});
+
+// Step 7: R7's rule 2. A request that cost nothing, in a loop with the cost limit alone.
+describe("a loop's ledger: a request that cost nothing", () => {
+  const cost = 5 * UNITS_PER_DOLLAR;
+  const alone = () => new Budget({ limits: { cost } });
+
+  it("ends a loop with the cost limit alone: its row is written, its reply comes, and the next request is refused", async () => {
+    const l = running({ budget: alone() });
+    const m = model(l.budget);
+    const turn = reply({ cost: 0 });
+    expect(await m.ask(turn)).toBe(turn);
+    expect(l.rows()).toMatchObject([{ row: "sent" }, { row: "settled", charges: [0] }]);
+    expect([l.ledger.blocked, l.stops]).toEqual(["free", ["free"]]);
+    expect(await caught(m.ask(reply()))).toMatchObject({ reason: "free", message: FREE_REQUEST });
+    expect(m.sent).toHaveLength(1);
+  });
+
+  it("tells the loop once when a second such request was under way", () => {
+    const l = running({ budget: alone() });
+    const [a, b] = [l.ledger.sent(false), l.ledger.sent(false)];
+    l.ledger.settled(a, [{ usd: 0 }, { units: 0 }]); // a declined fallback's charge, and the reply's
+    l.ledger.settled(b, [{ usd: 0 }]);
+    expect([l.tried, l.stops]).toEqual([["sent", "sent", "settled", "settled"], ["free"]]);
+  });
+
+  it.each<[string, Parameters<Ledger["settled"]>[1]]>([
+    ["an unknown charge", ["unknown"]],
+    ["a charge of zero beside an unknown one", [{ usd: 0 }, "unknown"]],
+    ["a cost that is no valid figure", [{ usd: -1 }]],
+    ["no charge, on the ChatGPT plan", []],
+    ["the smallest charge there is", [{ usd: 0 }, { units: 1 }]],
+  ])("does nothing for a request with %s", (_name, charges) => {
+    const l = running({ budget: alone() });
+    l.ledger.settled(l.ledger.sent(false), charges);
+    expect([l.ledger.blocked, l.stops]).toEqual([undefined, []]);
+  });
+
+  it.each<[string, Parameters<typeof running>[0]]>([
+    ["a time limit too", { budget: new Budget({ limits: { cost, time: 3_600_000 } }) }],
+    ["a request limit too", { budget: new Budget({ limits: { cost, requests: 9 } }) }],
+    ["a rounds limit too", { budget: alone(), rounds: 3 }],
+    ["no cost limit", {}],
+  ])("does nothing in a loop with %s", async (_name, o) => {
+    const l = running(o);
+    await model(l.budget).ask(reply({ cost: 0 }));
+    expect([l.ledger.blocked, l.stops]).toEqual([undefined, []]);
+  });
+
+  it("does nothing for a key task that cost nothing, which is no request", () => {
+    const l = running({ budget: alone() });
+    l.ledger.aside("t1", 5)({ usd: 0 });
+    expect([l.ledger.blocked, l.stops]).toEqual([undefined, []]);
+  });
+
+  it("goes by the limits in force as the request settles, not by those it was sent under", () => {
+    const l = running({ budget: new Budget({ limits: { cost, requests: 9 } }) });
+    const [a, b] = [l.ledger.sent(false), l.ledger.sent(false)];
+    l.ledger.settled(a, [{ usd: 0 }]);
+    expect(l.stops).toEqual([]);
+    l.budget.set("requests", undefined);
+    l.ledger.settled(b, [{ usd: 0 }]);
+    expect(l.stops).toEqual(["free"]);
+  });
+
+  it("keeps the failed write as the reason when that request's last row cannot be written", () => {
+    const l = running({ budget: alone() });
+    const id = l.ledger.sent(false);
+    l.fail.add("settled");
+    l.ledger.settled(id, [{ usd: 0 }]);
+    expect(l.stops).toEqual(["notWritten"]);
   });
 });
