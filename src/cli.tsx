@@ -649,7 +649,17 @@ const startLoop = (until: string) => {
   budget.ledger = owner.ledger;
   // Until the loop runs, a Ctrl-C that nothing else listens for ends the launch through process.exit too, so the record goes.
   process.on("SIGINT", () => process.listenerCount("SIGINT") === 1 && quit());
-  return { until, lines, stop, owner };
+  // The other signals that end the launch (above) are a stop too, told to the owner before the exit, and so is whatever
+  // then ends the rounds, as the exit waits for the servers: "cut off" is for a crash (answers.md item 41). Not once Ctrl-C
+  // no longer counts, as the loop has then ended.
+  let ending = false;
+  const ended: NewLoop["ended"] = (how) => owner.ended(ending ? "stopped" : how);
+  const onSignal = () => {
+    ending ||= stop.counting;
+    if (ending) ended("stopped");
+  };
+  for (const sig of exitSignals(process.platform)) process.on(sig, onSignal);
+  return { until, lines, stop, owner: { ...owner, ended } };
 };
 const loop = parsed.until === undefined ? undefined : startLoop(parsed.until);
 // Copy mode's copy is removed when the launch ends before the session starts, however it ends (clilib.ts, dropOnExit).

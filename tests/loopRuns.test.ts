@@ -5,6 +5,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { exitSignals } from "../src/clilib.js";
 import { loopsDir, recordFolder } from "../src/core/loopLock.js";
 import { readLoop } from "../src/core/loopRecord.js";
 import { checkFailedPrompt, checkLine, NEEDS_LIMIT, notFinished, roundsRanOut, STILL_FAILS, stuckLine } from "../src/core/loopText.js";
@@ -55,6 +56,19 @@ const refreshes = (h: Harness) => {
     const { Search } = await import(process.env.TACHI_TEST_BUILD + "search/search.js");
     Search.prototype.refresh = () => appendFileSync(${JSON.stringify(file)}, ".");`);
   return { module, count: () => (existsSync(file) ? readFileSync(file, "utf8").length : 0) };
+};
+// Gives the process this signal's event once, when `send` is called, as hold.mjs gives Ctrl-C's: Windows cannot send a child
+// Ctrl+Break or a closed window, and its kill would run no handler.
+const signal = (h: Harness, sig: NodeJS.Signals) => {
+  const file = path.join(h.top, "signal");
+  const module = imported(`import { existsSync } from "node:fs";
+    const timer = setInterval(() => {
+      if (!existsSync(${JSON.stringify(file)})) return;
+      clearInterval(timer);
+      process.emit(${JSON.stringify(sig)}, ${JSON.stringify(sig)});
+    }, 20);
+    timer.unref();`);
+  return { module, send: () => writeFileSync(file, "") };
 };
 // The words of a request's last message.
 const lastText = (request: Request) => {
@@ -161,6 +175,54 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     answer({ text: "late" });
     const { id, state } = left(h);
     expect([state.ended, state.roundsUsed, lines(r.stderr())]).toEqual(["stopped", 0, [notFinished(id)]]);
+  });
+
+  // Any deliberate stop is recorded as one; "cut off" is for a crash (answers.md item 41).
+  it.each(exitSignals(process.platform))("until: %s while the model answers", async (sig) => {
+    const h = await harness(() => new Promise<Reply>(() => {}));
+    const { module, send } = signal(h, sig);
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "3"], { imports: [module] });
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    send();
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([128 + constants.signals[sig], "", ""]);
+    expect([left(h).state.ended, h.sent.length]).toEqual(["stopped", 1]);
+  });
+
+  // The signal's exit waits for search's close, held here; meanwhile the request fails, which ends the rounds.
+  it("until: a signal's stop stands though the rounds end while it closes", async () => {
+    let answer!: (reply: Reply) => void;
+    const h = await harness(() => new Promise<Reply>((resolve) => (answer = resolve)));
+    const sig = exitSignals(process.platform).at(-1)!;
+    const { module, send } = signal(h, sig);
+    const [closes, release] = [path.join(h.top, "closes"), path.join(h.top, "release")];
+    const held = imported(`import { appendFileSync, existsSync } from "node:fs";
+      const { Search } = await import(process.env.TACHI_TEST_BUILD + "search/search.js");
+      Search.prototype.close = async () => {
+        appendFileSync(${JSON.stringify(closes)}, ".");
+        while (!existsSync(${JSON.stringify(release)})) await new Promise((resolve) => setTimeout(resolve, 20));
+      };`);
+    const closed = (n: number) => h.until(() => expect(readFileSync(closes, "utf8")).toHaveLength(n));
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "3"], { imports: [module, held] });
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    send();
+    await closed(1); // the signal's
+    answer({ status: 400 });
+    await closed(2); // the run's own, after its rounds
+    writeFileSync(release, "");
+    expect([await r.closed, left(h).state.ended]).toEqual([128 + constants.signals[sig], "stopped"]);
+  });
+
+  it("until: a signal after the loop's end keeps what ended it", async () => {
+    const h = await harness();
+    boxCheck(h, 1);
+    h.box("hold-stop");
+    const sig = exitSignals(process.platform).at(-1)!;
+    const { module, send } = signal(h, sig);
+    const r = h.tachi([...LEAD, "--sandbox", "copy", "-p", "fix it", "--until", "CHECK it", "--max-rounds", "1"], { imports: [module] });
+    await h.until(() => expect(h.calls()).toContainEqual(["stop begun"]));
+    send();
+    expect(await r.closed).toBe(128 + constants.signals[sig]);
+    expect(left(h).state.ended).toBe("rounds");
   });
 
   // Ctrl-C comes the moment the loop's record is made, before anything of the launch listens for it with the sandbox off.
