@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { Budget, type Charge, chargeUnits, type ClaudeEnd, keyEndUnits, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
@@ -21,7 +22,8 @@ import {
   type StartRow,
   type TotalsRow,
 } from "../../src/core/loopRecord.js";
-import { tempDir } from "../helpers.js";
+import { commandEnv, system32 } from "../../src/exec/env.js";
+import { fileTempDir, tempDir } from "../helpers.js";
 
 // The real file calls, each one kept, so the test of flushing sees their order.
 vi.mock("node:fs", async (original) => {
@@ -78,7 +80,7 @@ const start = (limits: Partial<LoopLimits> = {}, more: Partial<StartRow> = {}): 
   options: BARE,
   ...more,
 });
-const timer = (limits: Partial<LoopLimits> = {}) => start(limits, { repeat: { every: { shortest: 60_000 } } });
+const timer = (limits: Partial<LoopLimits> = {}) => start(limits, { repeat: { every: { shortest: 60_000, longest: null } } });
 const handed = (more: Partial<HandedRow> = {}): HandedRow => {
   const { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts } = FULL;
   return {
@@ -106,10 +108,16 @@ const totals = (id: string, how: TotalsRow["how"], more: Partial<TotalsRow> = {}
   row: "totals", id, how, used: NOTHING, wait: null, note: null, time: 0, ...more,
 });
 
+// One folder of loops for every record that needs no project of its own, as making one private starts PowerShell on
+// Windows. Each record has its own loop's id. createRecord changes this folder's permissions, never those above it.
+const LOOPS = fileTempDir("tachi-loops-");
+let made = 0;
+const place = (first: StartRow | HandedRow, id = `loop-${++made}`) => ({ id, folder: first.row === "start" ? recordFolder(LOOPS, id) : roundFolder(LOOPS, id, first.id) });
+
 // A record of these rows, in a folder of its own.
 function record(first: StartRow | HandedRow, ...rows: Later[]): string {
-  const folder = path.join(tempDir("tachi-loop-"), "record");
-  createRecord(folder, first);
+  const { id, folder } = place(first);
+  createRecord(LOOPS, id, first);
   for (const row of rows) addRow(folder, row);
   return folder;
 }
@@ -173,7 +181,7 @@ describe("a loop's record: its rows", () => {
   it("never starts a record over one that is there, and leaves no other file", () => {
     const folder = record(start(), RUNNING);
     const before = text(folder);
-    expect(() => createRecord(folder, start())).toThrow("already there");
+    expect(() => createRecord(LOOPS, path.basename(folder), start())).toThrow("already there");
     expect([text(folder), readdirSync(folder)]).toEqual([before, ["record.jsonl"]]);
   });
 
@@ -209,12 +217,34 @@ describe("a loop's record: its rows", () => {
       const lines = text(folder).split("\n");
       put(folder, [lines[0], bad, ...lines.slice(2)].join("\n"));
       const read = () => readLoop(folder);
-      expect(read, bad).toThrow("line 2: not a row of a loop's record");
+      expect(read, bad).toThrow("line 2: not a row of this record");
       expect(read, bad).not.toThrow("secret-text");
     }
   });
 
-  // Only a line that is not JSON can be a torn one: a whole row with something missing is never passed over.
+  it("refuses a whole line that is damaged, last or before a torn one, on reading and on adding a row, and keeps it", () => {
+    for (const [bad, after] of [
+      ['{"row":"sent","id":"a","fr', ""], ['{"row":"sent","id":"a","fr', '{"row":"set'], ["", ""], ['{"row":"sent","id":"a","time":0}', ""],
+      ['{"row":"sent",\0\0\0}', '{"row":"set'], // zeros are a torn write's only in the last line, with nothing after it
+    ] as const) {
+      const folder = record(start(), RUNNING, begun(1));
+      const damaged = `${text(folder)}${bad}\n${after}`;
+      put(folder, damaged);
+      expect(() => readLoop(folder), damaged).toThrow("line 4: ");
+      expect(() => addRow(folder, CHECK), damaged).toThrow("line 4: ");
+      expect(text(folder)).toBe(damaged);
+    }
+  });
+
+  it("takes a last line with zeros in it for a torn one, as a power cut can leave a row that crosses a block", () => {
+    const folder = record(start(), RUNNING, begun(1));
+    const whole = text(folder);
+    put(folder, `${whole}\0\0\0\0"id":"a","free":false,"time":0}\n`);
+    expect(loop(folder).used.requests).toBe(0);
+    addRow(folder, CHECK);
+    expect(text(folder)).toBe(`${whole}${JSON.stringify(CHECK)}\n`);
+  });
+
   it("refuses a last line that is whole but lacks a field", () => {
     const folder = record(start(), RUNNING, begun(1));
     put(folder, `${text(folder)}{"row":"sent","id":"a","time":1}\n`);
@@ -230,6 +260,8 @@ describe("a loop's record: its rows", () => {
       [[RUNNING, { row: "aside", id: "s", task: "t", cap: 1, time: 0 }, { row: "aside", id: "s", task: "t", cap: 1, time: 0 }], 4],
       [[RUNNING, totals("r9", "finished")], 3], // a round no row names
       [[RUNNING, begun(1), checked(0)], 4], // no check was begun
+      [[RUNNING, CHECK], 3], // no round was begun, so none can be used up
+      [[RUNNING, begun(1), CHECK, checked(1), CHECK], 6], // its round's check has ended
       [[RUNNING, begun(1, "r1")], 3], // a round's id in an until-done loop
       [[begun(1)], 2], // spending is allowed only after "running"
       [[sent("a")], 2],
@@ -259,13 +291,13 @@ describe("a loop's record: its rows", () => {
   });
 
   it("leaves no record when the first row cannot be written", () => {
-    const folder = tempDir("tachi-loop-");
+    const { id, folder } = place(start());
     const write = () => {
       throw new Error("disk full");
     };
-    expect(() => createRecord(folder, start(), { write })).toThrow("disk full");
+    expect(() => createRecord(LOOPS, id, start(), { write })).toThrow("disk full");
     expect(readLoop(folder)).toBe("missing");
-    createRecord(folder, start());
+    createRecord(LOOPS, id, start());
     expect(loop(folder).state).toBe("starting");
   });
 
@@ -277,18 +309,18 @@ describe("a loop's record: its rows", () => {
       const calls = names.flatMap((n) => vi.mocked(fs[n] as () => void).mock.invocationCallOrder.map((at) => [at, n] as const));
       return calls.sort((a, b) => a[0] - b[0]).map(([, n]) => n);
     };
-    const folder = path.join(tempDir("tachi-loop-"), "record");
-    expect(order(() => createRecord(folder, start()))).toEqual(["writeSync", "fsyncSync", "closeSync", "renameSync"]);
+    const { id, folder } = place(start());
+    expect(order(() => createRecord(LOOPS, id, start()))).toEqual(["writeSync", "fsyncSync", "closeSync", "renameSync"]);
     expect(order(() => addRow(folder, RUNNING))).toEqual(["writeSync", "fsyncSync", "closeSync"]);
     put(folder, `${text(folder)}{"row"`);
     expect(order(() => addRow(folder, begun(1)))).toEqual(["ftruncateSync", "fsyncSync", "writeSync", "fsyncSync", "closeSync"]);
   });
 
   it("tells of each row once it can be read back", () => {
-    const folder = path.join(tempDir("tachi-loop-"), "record");
+    const { id, folder } = place(start());
     const seen: [string, string][] = [];
     const written = (row: Row) => seen.push([row.row, loop(folder).state]);
-    createRecord(folder, start(), { written });
+    createRecord(LOOPS, id, start(), { written });
     addRow(folder, RUNNING, { written });
     expect(seen).toEqual([["start", "starting"], ["running", "unfinished"]]);
   });
@@ -297,7 +329,8 @@ describe("a loop's record: its rows", () => {
 describe("a loop's record: the saved options", () => {
   it("holds sixteen fields, and gives back each one set, and each one with nothing chosen as none", () => {
     expect(Object.keys(FULL)).toHaveLength(16);
-    for (const options of [FULL, BARE]) expect(loop(record(start({}, { options }))).start.options).toEqual(options);
+    const some = { ...FULL, sandboxLimits: { memory: null, cpus: 1.5, pids: null } };
+    for (const options of [FULL, BARE, some]) expect(loop(record(start({}, { options }))).start.options).toEqual(options);
     const { fallback, worker, judge, effort, sandboxLimits, dangerousCommands } = loop(record(start())).start.options;
     expect([fallback, worker, judge, effort, sandboxLimits, dangerousCommands]).toEqual([null, null, null, null, null, null]);
   });
@@ -337,6 +370,10 @@ describe("a loop's record: the saved options", () => {
     }
     expect(changed((row) => delete row.options.allowedSites[0].port)).toThrow("options.allowedSites[0].port is missing");
     expect(changed((row) => (row.options.dangerousCommands.off = ["secret-text"]))).toThrow("options.dangerousCommands.off[0] is not valid");
+    for (const part of ["memory", "cpus", "pids"]) {
+      expect(changed((row) => delete row.options.sandboxLimits[part])).toThrow(`options.sandboxLimits.${part} is missing`);
+    }
+    expect(changed((row) => (row.repeat = { every: { shortest: 5 } }))).toThrow("repeat.every.longest is missing");
     expect(changed((row) => (row.options.sandboxLimits.cpus = "2"))).toThrow("options.sandboxLimits.cpus is not valid");
     for (const value of [0, -1, 1.5, "5"]) expect(changed((row) => (row.limits.rounds = value))).toThrow("limits.rounds is not valid");
   });
@@ -346,14 +383,17 @@ describe("a loop's record: the saved options", () => {
     for (const [bad, why] of [
       [{ options: { ...FULL, mcpServers: [{ headers: { Authorization: secret } }] } }, "options.mcpServers is not known"],
       [{ options: { ...FULL, memory: { use: "/opt/m", env: secret } } }, "options.memory.env is not known"],
-      [{ options: { ...FULL, sandboxLimits: { memory: "4g", token: secret } } }, "options.sandboxLimits.token is not known"],
+      [{ options: { ...FULL, sandboxLimits: { memory: "4g", cpus: null } } }, "options.sandboxLimits.pids is missing"],
+      [{ options: { ...FULL, sandboxLimits: { memory: undefined, cpus: null, pids: null } } }, "options.sandboxLimits.memory is not valid"],
+      [{ repeat: { every: { shortest: 5 } } }, "repeat.every.longest is missing"],
+      [{ options: { ...FULL, sandboxLimits: { memory: "4g", cpus: null, pids: null, token: secret } } }, "options.sandboxLimits.token is not known"],
       [{ options: { ...FULL, allowedSites: [{ name: "a.example", port: 443, key: secret }] } }, "options.allowedSites[0].key is not known"],
       [{ apiKey: secret }, "apiKey is not known"],
       [{ options: { ...FULL, worker: undefined } }, "options.worker is not valid"],
       [{ limits: { ...NO_LIMITS, cost: Number.NaN } }, "limits.cost is not valid"], // JSON would write it as none
     ] as [object, string][]) {
-      const folder = path.join(tempDir("tachi-loop-"), "record");
-      const make = () => createRecord(folder, { ...start(), ...bad } as StartRow);
+      const { id, folder } = place(start());
+      const make = () => createRecord(LOOPS, id, { ...start(), ...bad } as StartRow);
       expect(make, why).toThrow(why);
       expect(make, why).not.toThrow(secret);
       expect(existsSync(folder)).toBe(false);
@@ -581,13 +621,47 @@ describe("a round's record", () => {
   });
 });
 
+describe("a loop's record: who can read it", () => {
+  // Whether an account other than this user has an entry in a path's permissions (Windows), or any right to it.
+  const others = (p: string): boolean => {
+    if (process.platform !== "win32") return (statSync(p).mode & 0o077) !== 0;
+    const script =
+      "$ErrorActionPreference = 'Stop'; $sid = [System.Security.Principal.SecurityIdentifier]; $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; " +
+      "@((Get-Acl -LiteralPath $env:P).GetAccessRules($true, $true, $sid) | Where-Object { $_.IdentityReference.Value -ne $me }).Count";
+    const env = { ...commandEnv(), P: p };
+    return execFileSync(system32("WindowsPowerShell/v1.0/powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", env }).trim() !== "0";
+  };
+
+  it("keeps the project's loops private to the user, though a lock was made there first, and a round made by another process", () => {
+    const loops = loopsDir(tempDir("tachi-a-"), tempDir("tachi-data-"));
+    const locks = lockFolder(loops, "loop-1");
+    const lock = makeAndTake(locks);
+    if (lock === "busy") throw new Error("busy");
+    try {
+      if (process.platform !== "win32") chmodSync(loops, 0o755);
+      expect(others(loops)).toBe(true); // as Temp gives it
+      createRecord(loops, "loop-1", start());
+      createRecord(loops, "loop-1", handed());
+      const round2 = roundFolder(loops, "loop-1", "r2");
+      const make = "const fs = require('node:fs'); fs.mkdirSync(process.argv[1]); fs.writeFileSync(process.argv[1] + '/record.jsonl', '', { mode: 0o600 })";
+      execFileSync(process.execPath, ["-e", make, round2]);
+      const all = [loops, recordFile(recordFolder(loops, "loop-1")), recordFile(roundFolder(loops, "loop-1", "r1")), recordFile(round2)];
+      // The mode bits of what was made in the open folder stay, but nobody else can go through it to them.
+      if (process.platform === "win32") all.push(locks, path.join(locks, "use.lock"));
+      expect(all.filter(others)).toEqual([]);
+    } finally {
+      lock.release();
+    }
+  });
+});
+
 describe("a loop's record: finding and removing", () => {
   it("finds the record of an id in the project that holds it, damaged or not", () => {
     const data = tempDir("tachi-data-");
     const [one, two] = [loopsDir(tempDir("tachi-a-"), data), loopsDir(tempDir("tachi-b-"), data)];
     expect(findRecord("loop-1", data)).toBeUndefined(); // no loops at all
-    createRecord(recordFolder(one, "loop-1"), start());
-    createRecord(recordFolder(two, "loop-2"), start());
+    createRecord(one, "loop-1", start());
+    createRecord(two, "loop-2", start());
     expect([findRecord("loop-1", data), findRecord("loop-2", data)]).toEqual([one, two]);
     put(recordFolder(two, "loop-2"), "damaged");
     expect(findRecord("loop-2", data)).toBe(two);
@@ -596,8 +670,8 @@ describe("a loop's record: finding and removing", () => {
   it("finds none for an unknown id, a folder without a record, the locks' folder, or a name that is a path", () => {
     const data = tempDir("tachi-data-");
     const loops = loopsDir(tempDir("tachi-a-"), data);
-    createRecord(recordFolder(loops, "loop-1"), start());
-    createRecord(roundFolder(loops, "loop-1", "r1"), handed());
+    createRecord(loops, "loop-1", start());
+    createRecord(loops, "loop-1", handed());
     mkdirSync(recordFolder(loops, "empty"));
     mkdirSync(lockFolder(loops, "loop-1"), { recursive: true });
     writeFileSync(path.join(loops, "locks", "record.jsonl"), "");
@@ -611,9 +685,9 @@ describe("a loop's record: finding and removing", () => {
     const lock = makeAndTake(lockFolder(loops, "loop-1"));
     if (lock === "busy") throw new Error("busy");
     try {
-      createRecord(recordFolder(loops, "loop-1"), start());
-      createRecord(roundFolder(loops, "loop-1", "r1"), handed());
-      createRecord(roundFolder(loops, "loop-1", "r2"), handed());
+      createRecord(loops, "loop-1", start());
+      createRecord(loops, "loop-1", handed());
+      createRecord(loops, "loop-1", handed({ id: "r2" }));
       removeRecord(roundFolder(loops, "loop-1", "r1"), lock);
       expect(readdirSync(path.join(recordFolder(loops, "loop-1"), "rounds"))).toEqual(["r2"]);
       removeRecord(recordFolder(loops, "loop-1"), lock);

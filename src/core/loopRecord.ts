@@ -3,6 +3,7 @@ import {
   renameSync, rmSync, statSync, writeSync,
 } from "node:fs";
 import path from "node:path";
+import { privateDir } from "../auth/private.js";
 import type { Network, Sandbox } from "../clilib.js";
 import type { OsLock } from "../memory/oslock.js";
 import type { Effort } from "../providers/anthropic.js";
@@ -11,7 +12,8 @@ import type { Site } from "../sandbox/sites.js";
 import type { SandboxLimits } from "../settings.js";
 import { type BudgetUsed, keyEndUnits, type LimitKind, type TimeCounts } from "./budget.js";
 import { dataDir } from "./datadir.js";
-import { type Every, HOW, type LoopLimit } from "./loopText.js";
+import { recordFolder, roundFolder } from "./loopLock.js";
+import { HOW, type LoopLimit } from "./loopText.js";
 import type { Mode } from "./permissions.js";
 
 // A loop's record and a timer round's (release 13a plan, step 4; its R2, R3 and R9): record.jsonl in a folder of its own
@@ -33,7 +35,8 @@ export interface LoopOptions {
   sandbox: Sandbox;
   network: Network;
   allowedSites: Site[];
-  sandboxLimits: SandboxLimits | null; // as the settings gave them, one left out being Docker's default
+  // As the settings gave them; each part is always written, null for one they left out.
+  sandboxLimits: { [K in keyof SandboxLimits]-?: NonNullable<SandboxLimits[K]> | null } | null;
   dangerousCommands: UserRules | null;
   maxTasks: number;
   memory: "off" | "own" | { use: string };
@@ -56,13 +59,13 @@ export type LoopHow = Exclude<keyof typeof HOW, "cutOff">;
 export type RoundHow =
   | "finished" | "failed" | "stuck" | LimitKind | "unknown" | "free" | "local" | "noRequest" | "stopped" | "loopGone" | "notWritten";
 
-// `name`: the -n name. `repeat`: the kind of loop, with its check command or its interval or range.
+// `name`: the -n name. `repeat`: the kind of loop, with its check command, or its interval (`longest` null) or range.
 export interface StartRow {
   row: "start";
   id: string;
   name: string | null;
   prompt: string;
-  repeat: { until: string } | { every: Every };
+  repeat: { until: string } | { every: { shortest: number; longest: number | null } };
   limits: LoopLimits;
   options: LoopOptions;
 }
@@ -140,18 +143,16 @@ const list = (check: Check): Check => (v) => {
   }
   return undefined;
 };
-// Exactly these fields, `optional` ones only when there.
-const object = (fields: Record<string, Check>, optional: Record<string, Check> = {}): Check => (v) => {
+// Exactly these fields.
+const object = (fields: Record<string, Check>): Check => (v) => {
   if (typeof v !== "object" || v === null || Array.isArray(v)) return " is not valid";
   for (const key of Object.keys(fields)) if (!Object.hasOwn(v, key)) return `.${key} is missing`;
   for (const [key, value] of Object.entries(v)) {
-    const check = Object.hasOwn(fields, key) ? fields[key]! : Object.hasOwn(optional, key) ? orAbsent(optional[key]!) : undefined;
-    const wrong = check ? check(value) : " is not known";
+    const wrong = Object.hasOwn(fields, key) ? fields[key]!(value) : " is not known";
     if (wrong) return `.${key}${wrong}`;
   }
   return undefined;
 };
-const orAbsent = (check: Check): Check => (v) => (v === undefined ? undefined : check(v)); // JSON leaves it out
 // The first shape for a value that has the field, else the second.
 const either = (field: string, a: Check, b: Check): Check => (v) => (typeof v === "object" && v !== null && Object.hasOwn(v, field) ? a(v) : b(v));
 
@@ -161,7 +162,11 @@ const SAFETY: Checks<SafetyOptions> = {
   network: among<Network>({ off: 1, on: 1, sites: 1 }),
   allowedSites: list(object({ name: named, port: positive } satisfies Checks<Site>)),
   sandboxLimits: orNone(
-    object({}, { memory: named, cpus: is((v) => Number.isFinite(v) && (v as number) > 0), pids: positive } satisfies Checks<SandboxLimits>),
+    object({
+      memory: orNone(named),
+      cpus: orNone(is((v) => Number.isFinite(v) && (v as number) > 0)),
+      pids: orNone(positive),
+    } satisfies Checks<SandboxLimits>),
   ),
   dangerousCommands: orNone(object({ add: list(named), off: list(is((v) => KINDS.includes(v as Kind))) } satisfies Checks<UserRules>)),
   timeCounts: among<TimeCounts>({ working: 1, wall: 1 }),
@@ -201,7 +206,7 @@ const ROWS: { [K in Row["row"]]: Checks<Omit<Extract<Row, { row: K }>, "row">> }
     id: named,
     name: orNone(text),
     prompt: text,
-    repeat: either("until", object({ until: text }), object({ every: object({ shortest: positive }, { longest: positive }) })),
+    repeat: either("until", object({ until: text }), object({ every: object({ shortest: positive, longest: orNone(positive) }) })),
     limits: LIMITS,
     options: object(OPTIONS),
   },
@@ -240,7 +245,7 @@ const ROWS: { [K in Row["row"]]: Checks<Omit<Extract<Row, { row: K }>, "row">> }
 // What keeps a value from being a row, or undefined when it is one.
 function wrongWith(value: unknown): string | undefined {
   const kind = (value as Partial<Row> | null | undefined)?.row;
-  if (typeof kind !== "string" || !Object.hasOwn(ROWS, kind)) return "not a row of a loop's record";
+  if (typeof kind !== "string" || !Object.hasOwn(ROWS, kind)) return "not a row of this record";
   return object({ row: named, ...ROWS[kind] })(value)?.slice(1);
 }
 
@@ -268,12 +273,15 @@ function flushAt(fd: number, bytes: Buffer, at: number, write: NonNullable<Recor
   fsyncSync(fd);
 }
 
-// Starts a record in `folder`, made if it is not there. The first row is written and flushed under another name and then
+// Starts a loop's record, or with a round's first row that round's inside it, in the project's folder of loops (loopsDir),
+// making its folder if it is not there. The first row is written and flushed under another name and then
 // renamed into place, so a record is never there without it; one that is there already is refused. The caller holds the
 // loop's lock, so no two start one at once.
-export function createRecord(folder: string, first: StartRow | HandedRow, hooks: RecordHooks = {}): void {
+export function createRecord(loops: string, id: string, first: StartRow | HandedRow, hooks: RecordHooks = {}): void {
+  const folder = first.row === "start" ? recordFolder(loops, id) : roundFolder(loops, id, first.id);
   const file = recordFile(folder);
   const bytes = lineOf(file, first);
+  privateDir(loops); // the record holds the prompt; everything inside, a lock made there before included, inherits this
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   if (statSync(file, { throwIfNoEntry: false })) throw new Error(`${file} is already there`);
   const temp = `${file}.tmp`;
@@ -295,7 +303,7 @@ export function addRow(folder: string, row: Exclude<Row, StartRow | HandedRow>, 
   const bytes = lineOf(file, row);
   const fd = openSync(file, "r+");
   try {
-    const { end, size } = wholeEnd(fd);
+    const { end, size } = wholeEnd(fd, file);
     if (end === 0) throw noFirstRow(file);
     if (end < size) {
       ftruncateSync(fd, end);
@@ -309,8 +317,8 @@ export function addRow(folder: string, row: Exclude<Row, StartRow | HandedRow>, 
 }
 
 // Where the whole lines end, as rowsOf counts them, read back from the end a block at a time until two line breaks are
-// read or the start is reached (mergeLog.ts, wholeEnd).
-function wholeEnd(fd: number): { end: number; size: number } {
+// read or the start is reached (mergeLog.ts, wholeEnd). A last whole line that is not a row is refused, as rowsOf does.
+function wholeEnd(fd: number, file: string): { end: number; size: number } {
   const { size, blksize } = fstatSync(fd);
   const block = blksize > 0 ? blksize : size; // a file system that gives no block size has the rest read at once
   let from = size;
@@ -326,21 +334,27 @@ function wholeEnd(fd: number): { end: number; size: number } {
   const last = tail.lastIndexOf(NL);
   if (last < 0) return { end: 0, size };
   const before = last > 0 ? tail.lastIndexOf(NL, last - 1) : -1;
-  const torn = parsed(tail.subarray(before + 1, last).toString("utf8")) === TORN;
+  const line = tail.subarray(before + 1, last).toString("utf8");
+  const torn = last === tail.length - 1 && tornWhole(line);
+  if (!torn && wrongWith(parsed(line))) rowsOf(file); // throws, naming the line
   return { end: from + (torn ? before : last) + 1, size };
 }
 
-const TORN = Symbol("not JSON");
+// Whether a last line with its line break, and nothing after it, is a torn one all the same. When the power goes before
+// a row is flushed, a disk may have kept its end and not a block before that, which then reads as zeros; no row is ever
+// written with a zero byte in it. Nothing else in a whole line can be a torn write.
+const tornWhole = (line: string) => line.includes("\0");
+
 function parsed(line: string): unknown {
   try {
     return JSON.parse(line);
   } catch {
-    return TORN;
+    return undefined;
   }
 }
 
 // A record's rows, or "missing" when there is no such file. A torn last line counts as not written: what follows the last
-// line break, and a last line that is not JSON, as a crash can leave either. Any other line that is not a row is refused.
+// line break, or, with nothing there, a last line tornWhole knows. Any other line that is not a row is refused.
 function rowsOf(file: string): Row[] | "missing" {
   let lines: string[];
   try {
@@ -349,9 +363,8 @@ function rowsOf(file: string): Row[] | "missing" {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
     throw err;
   }
-  lines.pop();
+  if (lines.pop() === "" && lines.length > 0 && tornWhole(lines.at(-1)!)) lines.pop();
   const rows = lines.map(parsed);
-  if (rows.at(-1) === TORN) rows.pop();
   for (const [i, row] of rows.entries()) {
     const wrong = wrongWith(row);
     if (wrong) throw new Error(`${file}, line ${i + 1}: ${wrong}`);
@@ -447,6 +460,7 @@ export function readLoop(folder: string): LoopState | "missing" {
   const totals: TotalsRow[] = [];
   let limits = start.limits;
   let ran = false;
+  let open = false; // a round was begun and its check has not ended
   let checking = false;
   let passed = false;
   let checks = 0;
@@ -462,17 +476,18 @@ export function readLoop(folder: string): LoopState | "missing" {
       case "round":
         if ((row.id === null) !== until || (row.id !== null && begun.has(row.id))) return false;
         if (row.id !== null) begun.add(row.id);
+        open = until;
         checking = false;
         return true;
       case "check begun":
-        checking = until;
-        return until;
+        checking = open;
+        return open;
       case "check interrupted":
         checking = false;
         return until;
       case "check ended":
         if (!checking) return false;
-        checking = false;
+        open = checking = false;
         checks++;
         passed ||= "code" in row.result && row.result.code === 0;
         return true;
