@@ -835,9 +835,12 @@ describe("a -p loop cut off, or met by other commands", { timeout: 60_000 }, () 
     await h.until(() => expect(h.calls()).toContainEqual(["check held", "let-go"]));
     await kill(r);
     const { id, state } = left(h);
-    const last = rowsOf(h, id).at(-1)!;
+    const rows = rowsOf(h, id);
+    const last = rows.at(-1)!;
     expect([last.row, state.used.time]).toEqual(["check begun", last.time]);
     expect(last.time).toBeGreaterThan(0);
+    // At or after the reply's row, as both can fall in one millisecond.
+    expect(last.time).toBeGreaterThanOrEqual(rows.find((row) => row.row === "settled")!.time);
     expect(state).toMatchObject({ state: "unfinished", ended: "cutOff", roundsUsed: 0, nextRound: 1 });
     expect(underLock(h, id, () => "taken")).toBe("taken");
   });
@@ -919,7 +922,7 @@ describe("a -p loop cut off, or met by other commands", { timeout: 60_000 }, () 
     const rows = lines(list.stdout()).slice(1).map((line) => line.split("  ")); // after the heading
     expect(rows).toEqual([["", id, h.proj, expect.any(String), COPY_IN_USE]]);
     const sessions = oldSessions(h, id);
-    // With -p, as without it a launch with no terminal is refused before the session is looked at.
+    // With -p, as without it a launch with no terminal is refused before the session is opened.
     expect(await told([...LEAD, "-p", "hi", "-r", id])).toEqual([1, "", `${sessionInUse(holder)}\n`]);
     expect([sessions.kept(), records(h), copies(h)]).toEqual([[`${id}.jsonl`], [id], [id]]);
     expect(h.calls()).toEqual(calls); // none of them asked Docker anything
