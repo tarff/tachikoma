@@ -153,10 +153,10 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     settings(h, { ollamaServer: { address: `http://127.0.0.1:${(ollama.address() as AddressInfo).port}` } });
     const r = h.tachi(["--lead", "ollama:x", "--no-memory", "--sandbox", "off", "-p", "fix it", "--until", hostCheck(h, 0), "--max-cost", "1"]);
     expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${costAlone("--max-cost", "ollama:x")}\n`]);
-    expect([asked, records(h)]).toEqual([[], []]);
+    expect([asked, inFolder(loops(h))]).toEqual([[], []]); // nor a loop's lock, which a late refusal leaves
   });
 
-  // The model asks for a command, which any mode but `never` would have put to the user.
+  // The model asks for a command, which `ask` and `project` would have put to the user, and `auto` to its judge.
   it("until: nothing named", async () => {
     const h = await harness((n) => (n === 1 ? { tools: [{ name: "shell", args: { command: "echo hi" } }] } : { text: "done" }));
     boxCheck(h, 1);
