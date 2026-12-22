@@ -1,10 +1,14 @@
 // The helpers the tests of loops stand on (tests/loopHarness.ts, tests/standin/hold.mjs and docker.mjs's modes driven by
 // files), shown with ordinary -p runs, before any loop exists (release 13a plan, step 16).
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { alive } from "../src/sandbox/executor.js";
+import { Budget } from "../src/core/budget.js";
+import { Ledger } from "../src/core/loopLedger.js";
+import { runCheck } from "../src/core/untilLoop.js";
+import type { DockerRun } from "../src/sandbox/docker.js";
+import { alive, DockerExecutor } from "../src/sandbox/executor.js";
 import { harness, LEAD, type Reply } from "./loopHarness.js";
 
 const HI = [...LEAD, "--sandbox", "copy", "-p", "hi"];
@@ -34,7 +38,7 @@ describe("the loop tests' harness", { timeout: 60_000 }, () => {
     expect(h.calls().find((c) => c[0] === "run")).not.toContain("--name");
   });
 
-  it("a process of it finds no docker, git or bash, no folder outside the test's own, and nothing of the user's settings or keys", async () => {
+  it("a process of it finds no docker, git or bash on its PATH, no folder outside the test's own, and nothing of the user's settings or keys", async () => {
     vi.stubEnv("TACHI_WORKER", "openai:made-up");
     vi.stubEnv("OPENROUTER_API_KEY", "made-up");
     vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "made-up");
@@ -64,6 +68,7 @@ describe("the loop tests' harness", { timeout: 60_000 }, () => {
     const r = h.tachi(["--lead", "openrouter:lead", "--no-memory", "--sandbox", "off", "--max-cost", "1", "-p", "hi"]);
     // The first reply cost more than the limit, so no second request is sent.
     expect([await r.closed, h.sent.length]).toEqual([3, 1]);
+    expect(r.stderr()).toContain("The cost limit ran out: $2.00 of $1.00."); // a cost not reported would stop it too
     const other = h.tachi(["--lead", "kimi:lead", "--no-memory", "--sandbox", "off", "-p", "hi"], { env: { MOONSHOT_API_KEY: "x" } });
     expect(await other.closed).toBe(1);
     expect([other.stderr(), h.sent.length]).toEqual([expect.stringContaining("(tests/standin/hold.mjs: a test may not reach api.moonshot.ai)"), 1]);
@@ -121,17 +126,44 @@ describe("the loop tests' harness", { timeout: 60_000 }, () => {
     expect(end.slice(0, 3)).toEqual(["rm", "inspect", "ps"]); // an ordinary run's end asks Docker's list, as before
   });
 
-  // An ordinary run gives no name, so these answers are asked of the stand-in itself, as a loop's launch will.
+  it("a file that drives the stand-in is put in place whole, never written there", async () => {
+    const h = await harness();
+    const file = path.join(h.env.TACHI_TEST_STANDIN_BOX!, "start");
+    h.box("start");
+    const first = statSync(file, { bigint: true }).ino;
+    h.box("start", "fail");
+    expect([statSync(file, { bigint: true }).ino === first, readFileSync(file, "utf8")]).toEqual([false, "fail"]);
+  });
+
+  // The stand-in itself, in this process, for what no ordinary run asks of it: loaded anew, as it reads its
+  // folder's name once.
+  const standin = async (h: Harness) => {
+    for (const [name, value] of Object.entries(h.env)) if (name.startsWith("TACHI_TEST_")) vi.stubEnv(name, value);
+    vi.resetModules();
+    return ((await import("./standin/docker.mjs" as string)) as { docker: DockerRun }).docker;
+  };
+
+  // A loop's check reads the log the pieces fill, not the answer at the end, which the shell tool also has.
+  it("a scripted check's output arrives as it is printed, so a loop's own check has it", async () => {
+    const h = await harness();
+    h.box("check.json", JSON.stringify({ marker: "CHECK", answers: [{ code: 1, out: "one failed\n", err: "see above\n" }] }));
+    const executor = await DockerExecutor.start({ image: "i", folder: h.proj, network: "off", limits: { memory: 2 ** 30, cpus: 1, pids: 64 }, mounts: [], session: "s1", user: "1000:1000" }, await standin(h));
+    const budget = new Budget({ limits: {} });
+    const ledger = new Ledger({ add: () => {}, time: () => 0, stop: () => {}, limits: () => ({}) });
+    ledger.ready();
+    const got = await runCheck({ executor, cwd: "/work", command: "CHECK it", budget, ledger, add: () => {}, signal: new AbortController().signal });
+    await executor.stop();
+    expect(got).toEqual({ check: { code: 1 }, output: "one failed\nsee above\n" });
+  });
+
+  // An ordinary run gives no name.
   it("a name that is taken refuses a start with it, one without it going on, until the file is gone; so do the other answers", async () => {
     const h = await harness();
-    const r = h.tachi(["-v"]); // the build is there; the stand-in takes the real module's other exports from it
-    await r.closed;
-    for (const [name, value] of Object.entries(h.env)) if (name.startsWith("TACHI_TEST_")) vi.stubEnv(name, value);
-    const { docker } = (await import("./standin/docker.mjs" as string)) as { docker: (args: string[]) => Promise<{ code: number; out: string; err: string }> };
+    const docker = await standin(h);
     h.box("name-taken");
     const named = ["run", "-d", "--name", "tachikoma-loop-l1", "image"];
     const taken = await docker(named);
-    expect([taken.code, taken.out, taken.err]).toEqual([125, "", expect.stringContaining('Conflict. The container name "/tachikoma-loop-l1" is already in use')]);
+    expect(taken).toEqual({ code: 125, out: "", err: expect.stringContaining('Conflict. The container name "/tachikoma-loop-l1" is already in use') });
     expect(await docker(["run", "-d", "image"])).toEqual({ code: 0, out: "b0x\n", err: "" });
     expect(await docker(["inspect", "b0x"])).toEqual({ code: 0, out: "true\n", err: "" });
     h.box("inspect-fails");
@@ -169,27 +201,48 @@ describe("the loop tests' harness", { timeout: 60_000 }, () => {
     expect([await free.closed, waiting()]).toEqual([0, []]);
     const held = [h.tachi(["review"], { env }), h.tachi(["--help"], { env: { ...env, TACHI_LOOP_ROUND: "x" } })];
     await h.until(() => expect(waiting().sort()).toEqual(held.map((r) => r.child.pid!).sort()));
+    await meanwhile(h);
     expect(held.map((r) => [r.child.exitCode, r.stdout(), r.stderr()])).toEqual([[null, "", ""], [null, "", ""]]);
     writeFileSync(hold, "");
     expect(await Promise.all(held.map((r) => r.closed))).toEqual([0, 0]);
   });
 
-  // Two tests, in this order: what the first leaves running, held ones among them, is gone once it is over.
-  const left: { pids: number[]; top: string } = { pids: [], top: "" };
-  it("leaves a held process going that the test never started itself, once the run that started it was killed", async () => {
-    const h = await harness(() => new Promise<Reply>(() => {}));
-    // The second is started by the first's own process, with its Node options and environment, as a round will be.
-    const start = `import { spawn } from "node:child_process";
-      if (!process.env.TACHI_LOOP_ROUND) spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], { env: { ...process.env, TACHI_LOOP_ROUND: "x" }, stdio: "ignore", detached: true }).unref();`;
-    const r = h.tachi(HI, { imports: [`data:text/javascript,${encodeURIComponent(start)}`], env: { TACHI_TEST_HOLD: path.join(h.top, "never") } });
-    const pids = () => readFileSync(h.pids, "utf8").trim().split("\n").map(Number);
-    await h.until(() => expect([h.sent.length, pids().length]).toEqual([1, 2]));
-    r.child.kill("SIGKILL"); // as a "killed:" test ends a loop, by its own id
-    await r.closed;
-    Object.assign(left, { pids: pids().filter((pid) => pid !== r.child.pid), top: h.top });
-    expect(left.pids.map(alive)).toEqual([true]);
+  it("a process held before the program, or by the stand-in Docker, ends by itself once the file of ids is gone", async () => {
+    const h = await harness();
+    h.box("hold-start");
+    const hold = path.join(h.top, "hold");
+    const held = [h.tachi(["review"], { env: { TACHI_TEST_HOLD: hold, TACHI_TEST_HOLD_WORD: "review" } }), h.tachi(HI)];
+    await until(h, ["start begun"]);
+    await h.until(() => expect(existsSync(`${hold}.waiting`)).toBe(true));
+    expect(held.map((r) => r.child.exitCode)).toEqual([null, null]);
+    rmSync(h.pids);
+    await Promise.all(held.map((r) => r.closed));
+    expect([h.sent.length, held[0]!.stdout()]).toEqual([0, ""]);
   });
-  it("and the end of that test ended it and removed the test's folder", () => {
-    expect([left.pids.map(alive), existsSync(left.top)]).toEqual([[false], false]);
-  });
+
+  // Two tests, in this order: what the first leaves running, a held process, is gone once it is over. That process is
+  // started by the run's own, with its Node options and environment, as a round will be, and the run is then killed by its
+  // own id, as a "killed:" test ends a loop: once the round waits, or at once, before it wrote its id down.
+  for (const [when, waits] of [["once it waits", true], ["the moment it was started", false]] as const) {
+    const left = { pid: 0, top: "" };
+    it(`leaves a round going that the test never started itself, the run that did killed ${when}`, async () => {
+      const h = await harness();
+      const [hold, started] = [path.join(h.top, "never"), path.join(h.top, "started")];
+      const start = `import { spawn } from "node:child_process"; import { writeFileSync } from "node:fs";
+        if (!process.env.TACHI_LOOP_ROUND) writeFileSync(${JSON.stringify(started)}, String(spawn(process.execPath, [...process.execArgv, process.argv[1], "--help"],
+          { env: { ...process.env, TACHI_LOOP_ROUND: "x" }, stdio: "ignore", detached: true }).pid));`;
+      const env = { TACHI_TEST_HOLD: hold, TACHI_TEST_HOLD_WORD: "review" }; // the run itself is held too
+      const r = h.tachi(["review"], { imports: [`data:text/javascript,${encodeURIComponent(start)}`], env });
+      await h.until(() => expect(existsSync(started) && readFileSync(started, "utf8")).toMatch(/^\d+$/));
+      Object.assign(left, { pid: Number(readFileSync(started, "utf8")), top: h.top });
+      if (waits) await h.until(() => expect(readFileSync(`${hold}.waiting`, "utf8").split("\n")).toContain(String(left.pid)));
+      r.child.kill("SIGKILL");
+      await r.closed;
+      if (waits) await meanwhile(h);
+      expect(alive(left.pid)).toBe(true);
+    });
+    it(`and the end of that test ended it and removed the test's folder (${when})`, () => {
+      expect([alive(left.pid), existsSync(left.top)]).toEqual([false, false]);
+    });
+  }
 });

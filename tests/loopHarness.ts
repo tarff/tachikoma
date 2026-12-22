@@ -4,7 +4,7 @@
 // `tachi loop` included, is started with its Node options and environment, so it gets the same stand-ins and the same
 // empty PATH: none finds a docker program, the user's settings, keys or data, and all of them write inside one folder.
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -52,6 +52,7 @@ export async function harness(reply: (n: number, request: Request) => Reply | Pr
   writeFileSync(path.join(proj, "notes.txt"), "made-up notes\n");
   for (const name of ["system.gitconfig", "global.gitconfig"]) writeFileSync(at(name), "");
   const pids = at("pids");
+  writeFileSync(pids, "");
 
   const sent: Request[] = [];
   const server = http.createServer((req, res) => {
@@ -108,7 +109,7 @@ export async function harness(reply: (n: number, request: Request) => Reply | Pr
   };
   // However the test went, every process it caused is ended before its folder is removed: each command still running with
   // its tree, then whatever wrote its id down (hold.mjs), which a killed loop's round outlives. An id that is now another
-  // program's is left alone.
+  // program's is left alone. One still starting has no id there yet: it ends by itself, as the file goes with the folder.
   onTestFinished(async () => {
     for (const child of children) if (child.exitCode === null && child.signalCode === null) killTree(child);
     const running = () => (existsSync(pids) ? readFileSync(pids, "utf8").split("\n").filter(Boolean).map(Number).filter(alive) : []);
@@ -132,8 +133,11 @@ export async function harness(reply: (n: number, request: Request) => Reply | Pr
   return {
     top, proj, home, data, sent, pids, env, tachi,
     // A file that drives the stand-in Docker (tests/standin/docker.mjs, "Driven by files"): a switch, a scripted check's
-    // answers, or what lets a held call go.
-    box: (name: string, text = "") => writeFileSync(path.join(box, name), text),
+    // answers, or what lets a held call go. Renamed into place, as a call may look between a file's making and its text.
+    box: (name: string, text = "") => {
+      writeFileSync(at("box.new"), text);
+      renameSync(at("box.new"), path.join(box, name));
+    },
     // The stand-in Docker's log: each call's arguments, and what it held.
     calls: () => (existsSync(at("docker.jsonl")) ? readFileSync(at("docker.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as string[]) : []),
     ctrlC: () => writeFileSync(at("ctrl-c"), ""),
