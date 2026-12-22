@@ -649,17 +649,18 @@ const startLoop = (until: string) => {
   budget.ledger = owner.ledger;
   // Until the loop runs, a Ctrl-C that nothing else listens for ends the launch through process.exit too, so the record goes.
   process.on("SIGINT", () => process.listenerCount("SIGINT") === 1 && quit());
-  // The other signals that end the launch (above) are a stop too, told to the owner before the exit, and so is whatever
-  // then ends the rounds, as the exit waits for the servers: "cut off" is for a crash (answers.md item 41). Not once Ctrl-C
-  // no longer counts, as the loop has then ended.
-  let ending = false;
-  const ended: NewLoop["ended"] = (how) => owner.ended(ending ? "stopped" : how);
+  // The other signals that end the launch (above) are the user's stop too, while Ctrl-C counts: "cut off" is for a crash
+  // (answers.md item 41). The run is stopped, as it would go on while the signal's exit waits for the servers; that exit
+  // still comes, with the signal's own code, and a Ctrl-C after it is a first one.
+  let signalled = false;
   const onSignal = () => {
-    ending ||= stop.counting;
-    if (ending) ended("stopped");
+    if (!stop.counting) return;
+    signalled = true;
+    owner.ended("stopped");
+    stop.stop();
   };
   for (const sig of exitSignals(process.platform)) process.on(sig, onSignal);
-  return { until, lines, stop, owner: { ...owner, ended } };
+  return { until, lines, stop, owner, stopped: () => stop.pressed || signalled };
 };
 const loop = parsed.until === undefined ? undefined : startLoop(parsed.until);
 // Copy mode's copy is removed when the launch ends before the session starts, however it ends (clilib.ts, dropOnExit).
@@ -1481,7 +1482,7 @@ if (parsed.print !== undefined) {
   const ctrlC = new AbortController();
   const stop = loop?.stop ?? ctrlC;
   process.on("SIGINT", loop?.stop.press ?? (() => (ctrlC.signal.aborted ? quit() : ctrlC.abort())));
-  const stopped = () => (loop ? loop.stop.pressed : ctrlC.signal.aborted);
+  const stopped = () => (loop ? loop.stopped() : ctrlC.signal.aborted);
   // A prompt a UserPromptSubmit hook blocked, and a hook's continue: false, end the run with exit code 1, as its work was
   // cut short (release 8b plan, Task 8 and choice 9). Only the reply this turn added is printed (turnAnswer): a blocked
   // prompt, one a stop left unsent, and one stopped while it waited for SessionStart or the MCP servers add none, so a

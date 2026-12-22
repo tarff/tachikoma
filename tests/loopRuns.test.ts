@@ -188,27 +188,67 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     expect([left(h).state.ended, h.sent.length]).toEqual(["stopped", 1]);
   });
 
-  // The signal's exit waits for search's close, held here; meanwhile the request fails, which ends the rounds.
-  it("until: a signal's stop stands though the rounds end while it closes", async () => {
+  // The signal's exit waits for search's close, held here until the loop's own end has come and set its exit code, and a
+  // Ctrl-C after it, which is a first one: nothing more is sent, and the record, the last event and the exit code all have
+  // the signal's stop. The rounds are held at a reply, or have ended for the request limit, the background work then still
+  // closing, or the hooks still waited for; a timer keeps the process going, as that work would.
+  it.each([
+    ["a reply", "", []],
+    ["the closing", `const { Tasks } = await built("core/tasks.js");
+      Tasks.prototype.finishing = () => new Promise((resolve) => { process.once(sig, resolve); reached(); });`, ["--max-requests", "1"]],
+    ["the wait for hooks", `const { Hooks } = await built("hooks/hooks.js");
+      Hooks.prototype.asyncEnded = () => new Promise(reached);`, ["--max-requests", "1"]],
+  ])("until: a signal in %s stops the loop while its exit waits", async (_, hold, limit) => {
     let answer!: (reply: Reply) => void;
-    const h = await harness(() => new Promise<Reply>((resolve) => (answer = resolve)));
+    const first = new Promise<Reply>((resolve) => (answer = resolve));
+    const h = await harness((n) => (hold || n > 1 ? { text: "done" } : first));
     const sig = exitSignals(process.platform).at(-1)!;
     const { module, send } = signal(h, sig);
-    const [closes, release] = [path.join(h.top, "closes"), path.join(h.top, "release")];
-    const held = imported(`import { appendFileSync, existsSync } from "node:fs";
-      const { Search } = await import(process.env.TACHI_TEST_BUILD + "search/search.js");
-      Search.prototype.close = async () => {
-        appendFileSync(${JSON.stringify(closes)}, ".");
-        while (!existsSync(${JSON.stringify(release)})) await new Promise((resolve) => setTimeout(resolve, 20));
-      };`);
-    const closed = (n: number) => h.until(() => expect(readFileSync(closes, "utf8")).toHaveLength(n));
-    const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "3"], { imports: [module, held] });
-    await h.until(() => expect(h.sent).toHaveLength(1));
+    const reached = path.join(h.top, "reached");
+    const held = imported(`import { writeFileSync } from "node:fs";
+      const built = (name) => import(process.env.TACHI_TEST_BUILD + name);
+      const sig = ${JSON.stringify(sig)};
+      const reached = () => writeFileSync(${JSON.stringify(reached)}, "");
+      const { Search } = await built("search/search.js");
+      const { close } = Search.prototype;
+      let signals = false; // the next close is the signal's
+      process.once(sig, () => (signals = true));
+      Search.prototype.close = function () {
+        if (!signals) return close.call(this);
+        signals = false;
+        return new Promise((resolve) => process.once("SIGINT", resolve));
+      };
+      setInterval(() => {}, 1000);
+      ${hold}`);
+    const r = h.tachi([...OFF, "--json", "--until", hostCheck(h, 1, 1, 1), "--max-rounds", "3", ...limit], { imports: [module, held] });
+    await h.until(() => (hold ? expect(existsSync(reached)).toBe(true) : expect(h.sent).toHaveLength(1)));
     send();
-    await closed(1); // the signal's
-    answer({ status: 400 });
-    await closed(2); // the run's own, after its rounds
-    writeFileSync(release, "");
+    answer({ text: "late" });
+    const last = () => JSON.parse(lines(r.stdout()).at(-1)!) as unknown;
+    await h.until(() => expect(last()).toMatchObject({ event: "loop", data: { ended: expect.any(String) } }));
+    h.ctrlC();
+    const code = await r.closed;
+    const { id, state } = left(h);
+    expect([code, state.ended, h.sent.length, last()]).toEqual([128 + constants.signals[sig], "stopped", 1, { event: "loop", data: { ended: "stopped", resume: id } }]);
+  });
+
+  // Here the signal's exit comes first, the loop's own end being held at the servers' stop, which the exit waits for only
+  // so long.
+  it("until: a signal in the wait for hooks is recorded as a stop at once", async () => {
+    const h = await harness();
+    const sig = exitSignals(process.platform).at(-1)!;
+    const { module, send } = signal(h, sig);
+    const reached = path.join(h.top, "reached");
+    const held = imported(`import { writeFileSync } from "node:fs";
+      const built = (name) => import(process.env.TACHI_TEST_BUILD + name);
+      const [{ Hooks }, { Servers }] = [await built("hooks/hooks.js"), await built("mcp/servers.js")];
+      Hooks.prototype.asyncEnded = () => new Promise(() => writeFileSync(${JSON.stringify(reached)}, ""));
+      Servers.prototype.stopAll = () => new Promise(() => {});
+      setInterval(() => {}, 1000);`);
+    const loop = ["--until", hostCheck(h, 1), "--max-rounds", "3", "--max-requests", "1"];
+    const r = h.tachi([...OFF, ...loop], { imports: [module, held] });
+    await h.until(() => expect(existsSync(reached)).toBe(true));
+    send();
     expect([await r.closed, left(h).state.ended]).toEqual([128 + constants.signals[sig], "stopped"]);
   });
 
