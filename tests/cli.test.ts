@@ -91,6 +91,15 @@ function tachi(...args: (string | Record<string, string>)[]) {
   return { code: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
+// `tachi review` with no terminal, listing the copies in the data folder `data`, with Docker the stand-in (register.mjs),
+// which lists no box: the list asks Docker about each copy's box.
+function reviewList(data: string) {
+  const { argv, options } = launch(["review", { TACHI_DATA_DIR: data }]);
+  argv.splice(0, 0, "--import", pathToFileURL(path.resolve("tests/standin/register.mjs")).href); // before the program
+  const r = spawnSync(process.execPath, argv, { ...options, input: "x\n", encoding: "utf8" });
+  return { code: r.status, stdout: r.stdout };
+}
+
 // tachi(), without blocking: for a case whose model is a stand-in served by this test (release 7 plan, Task 10). A function
 // among the arguments is handed the error output so far each time more comes (release 8e plan, step 15's re-check).
 function tachiLater(...args: (string | Record<string, string> | ((stderr: string) => void))[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
@@ -1763,8 +1772,11 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
   // read_file of the kept copy's work/ file, then a write_file to it, then "done". The data folder is inside the project
   // here, as -p refuses any read outside it, a kept copy's too, before a place is looked at.
   // The data folder outside the project, so the read is one -p would refuse outside the project (step 20's review, F1).
+  // PATH is an empty folder of the test's own: the launch, finding an ended session's copy, asks Docker for leftover boxes.
   it("with -p and -r, lets the lead read a writer copy the resumed session kept earlier, and never write it", async () => {
     const { proj, data } = place();
+    const empty = path.join(path.dirname(proj), "empty");
+    mkdirSync(empty);
     write(sessionsDir(proj, data), "kept", [start("kept"), message("user", "first"), message("assistant", "one")]);
     const copy = path.join(data, "writers", "kept", "t1");
     mkdirSync(path.join(copy, "work"), { recursive: true });
@@ -1799,7 +1811,7 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
       server.closeAllConnections();
     });
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
-    const r = await tachiLater("--mode", "project", "-p", "next", "-r", "kept", where(proj, data, url));
+    const r = await tachiLater("--mode", "project", "-p", "next", "-r", "kept", { ...where(proj, data, url), PATH: empty, Path: empty });
     expect(r.code).toBe(0);
     expect(results[0]).toContain("from the writer");
     expect(results[1]).toContain("is in a subagent's kept copy, which the file tools read but never write.");
@@ -3903,7 +3915,7 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     expect(existsSync(path.join(r.copies, session!, "manifest.json"))).toBe(true);
     expect(readdirSync(r.proj)).toEqual(["notes.txt"]);
     // The plan's test: `tachi review` lists the copy kept.
-    expect(tachi("review", { TACHI_DATA_DIR: path.dirname(r.copies) }).stdout).toContain(`  ${session}  ${r.proj}  `);
+    expect(reviewList(path.dirname(r.copies)).stdout).toContain(`  ${session}  ${r.proj}  `);
   });
 
   // Release 12a plan, step 26: the same as a run on the host is told (W58, W59), in the box, whose shell tool is
@@ -4423,7 +4435,7 @@ describe("tachi handing a task to Claude Code, with the stand-in claude and Dock
 
 // Task 21: `tachi review` run as the real command, with no terminal, so the list and what refuses without one; opening and
 // discarding are tested in-process (tests/sandbox/copies.test.ts), and with real Docker (tests/sandbox/copy.test.ts).
-// Nothing here reaches Docker: the list never asks it, and the rest stop before.
+// Nothing here reaches a real Docker: listing or opening a copy asks the stand-in (register.mjs), and the rest stop before.
 describe("tachi review", { timeout: 15_000 }, () => {
   // A data folder holding one copy, s1, of a made-up project, made by hand as the snapshot leaves one, and none private.
   function dataWithCopy() {
@@ -4446,7 +4458,7 @@ describe("tachi review", { timeout: 15_000 }, () => {
 
   it("lists the copies waiting", () => {
     const w = dataWithCopy();
-    const r = tachi("review", { TACHI_DATA_DIR: w.data });
+    const r = reviewList(w.data);
     expect(r.code).toBe(0);
     const lines = r.stdout.trimEnd().split("\n");
     expect(lines[0]).toBe("Copies waiting for review (tachi review <name> opens one):");
