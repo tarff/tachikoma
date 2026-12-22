@@ -1,7 +1,7 @@
 // `tachi -p "<prompt>" --until "<command>"` as a user runs it (release 13a plan, step 17), through tests/loopHarness.ts: the
 // real command, a stand-in model, and either the sandbox off with a check command of the test's own, or the stand-in Docker's
 // scripted check.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { constants } from "node:os";
@@ -9,10 +9,11 @@ import path from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { exitSignals } from "../src/clilib.js";
 import { SETTINGS, settingsDir } from "../src/core/datadir.js";
-import { loopsDir, recordFolder } from "../src/core/loopLock.js";
-import { readLoop } from "../src/core/loopRecord.js";
+import { lockFolder, loopsDir, readHolder, recordFolder, take } from "../src/core/loopLock.js";
+import { readLoop, recordFile } from "../src/core/loopRecord.js";
 import {
-  checkFailedPrompt, checkLine, costAlone, NEEDS_COMMAND, NEEDS_LIMIT, notFinished, ONLY_WITH_PRINT, roundsRanOut, STARTS_NEW, STILL_FAILS, stuckLine,
+  checkFailedPrompt, checkLine, costAlone, loopNotStarted, NEEDS_COMMAND, NEEDS_LIMIT, notFinished, ONLY_WITH_PRINT, recordNotWritten, roundsRanOut,
+  STARTS_NEW, STILL_FAILS, stuckLine,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
 import { sessionsDir } from "../src/core/sessions.js";
@@ -85,6 +86,18 @@ const signal = (h: Harness, sig: NodeJS.Signals) => {
     }, 20);
     timer.unref();`);
   return { module, send: () => writeFileSync(file, "") };
+};
+// A file where this folder should be, so nothing can be made in it.
+const blocked = (folder: string) => {
+  mkdirSync(path.dirname(folder), { recursive: true });
+  writeFileSync(folder, "in the way");
+};
+// The error an approved line gives, once the rest of the text is found to be that line.
+const errorIn = (text: string | undefined, line: (error: string) => string) => {
+  const [before, after] = line("|").split("|") as [string, string];
+  const error = text?.slice(before.length, -after.length) ?? "";
+  expect(text).toBe(line(error));
+  return error;
 };
 // The words of a request's last message.
 const lastText = (request: Request) => {
@@ -385,5 +398,97 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "3"], { imports: [press] });
     expect([await r.closed, r.stdout(), r.stderr()]).toEqual([CTRL_C, "", ""]);
     expect([h.sent.length, records(h), locks(h).length]).toEqual([0, [], 1]);
+  });
+
+  // The merge repair's first step, the listing of the writers' copies, is held for good (R4: the loop's lock and record
+  // come before it).
+  it("until: the record is there when the merge repair begins", async () => {
+    const h = await harness();
+    const reached = path.join(h.top, "reached");
+    const held = imported(`import { writeFileSync } from "node:fs"; import fs from "node:fs/promises"; import { syncBuiltinESMExports } from "node:module";
+      const { readdir } = fs;
+      fs.readdir = (folder, ...rest) => {
+        if (folder !== ${JSON.stringify(path.join(h.data, "writers"))}) return readdir(folder, ...rest);
+        writeFileSync(${JSON.stringify(reached)}, "");
+        return new Promise(() => setInterval(() => {}, 1000));
+      };
+      syncBuiltinESMExports();`);
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "1"], { imports: [held] });
+    await h.until(() => expect(existsSync(reached)).toBe(true));
+    expect(left(h).state.state).toBe("starting");
+    h.ctrlC();
+    expect([await r.closed, records(h)]).toEqual([CTRL_C, []]);
+  });
+
+  // Seen while the box's start is held, which then fails.
+  it("until: the record comes before the session's file", async () => {
+    const h = await harness();
+    h.box("hold-start");
+    const r = h.tachi([...LEAD, "--sandbox", "copy", "-p", "fix it", "--until", "CHECK it", "--max-rounds", "1"]);
+    await h.until(() => expect(h.calls()).toContainEqual(["start begun"]));
+    const { id } = left(h);
+    const rows = lines(readFileSync(recordFile(recordFolder(loops(h), id)), "utf8")).map((line) => (JSON.parse(line) as { row: string }).row);
+    expect([rows, inFolder(sessionsDir(h.proj, h.data)), copies(h)]).toEqual([["start"], [], [id]]);
+    const lock = take(lockFolder(loops(h), id)); // tried by this process, which is not the loop's
+    if (typeof lock !== "string") lock.release();
+    expect([lock, readHolder(lockFolder(loops(h), id))]).toEqual(["busy", { pid: r.child.pid, what: "a running loop" }]);
+    h.box("start", "fail");
+    expect(await r.closed).toBe(1);
+    expect(r.stderr()).toContain("The sandbox could not start: docker: Error response from daemon: made-up failure.");
+    expect([h.sent.length, records(h), locks(h), copies(h)]).toEqual([0, [], [id], []]);
+  });
+
+  it("until: the sessions folder cannot be written", async () => {
+    const h = await harness();
+    const sessions = sessionsDir(h.proj, h.data);
+    blocked(sessions);
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "1"]);
+    expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+    expect(errorIn(r.stderr().trimEnd(), loopNotStarted)).toContain(sessions);
+    expect([h.sent.length, records(h), locks(h).length]).toEqual([0, [], 1]);
+  });
+
+  // The session's id is new at each launch, so its lock's place is taken, by a folder, the moment the loop's record is made.
+  it("until: the session's lock cannot be taken", async () => {
+    const h = await harness();
+    const sessions = sessionsDir(h.proj, h.data);
+    const taken = imported(`import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; import path from "node:path";
+      const { renameSync } = fs;
+      fs.renameSync = (from, to) => {
+        renameSync(from, to);
+        if (String(to).endsWith("record.jsonl"))
+          fs.mkdirSync(path.join(${JSON.stringify(sessions)}, path.basename(path.dirname(to)) + ".lock"), { recursive: true });
+      };
+      syncBuiltinESMExports();`);
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "1"], { imports: [taken] });
+    expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+    expect(errorIn(r.stderr().trimEnd(), loopNotStarted)).toContain("EISDIR");
+    expect([h.sent.length, records(h), locks(h).length]).toEqual([0, [], 1]);
+  });
+
+  it("until: the record cannot be made", async () => {
+    const h = await harness();
+    boxCheck(h, 0);
+    blocked(loops(h));
+    const r = h.tachi([...LEAD, "--sandbox", "copy", "-p", "fix it", "--until", "CHECK it", "--max-rounds", "1"]);
+    expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+    expect(errorIn(r.stderr().trimEnd(), recordNotWritten)).toContain(loops(h));
+    expect([h.sent.length, copies(h), inFolder(sessionsDir(h.proj, h.data)), h.calls()]).toEqual([0, [], [], []]);
+    expect(readFileSync(loops(h), "utf8")).toBe("in the way");
+  });
+
+  it("until: the running row cannot be written", async () => {
+    const h = await harness();
+    boxCheck(h, 0);
+    h.box("hold-start");
+    const r = h.tachi([...LEAD, "--sandbox", "copy", "-p", "fix it", "--until", "CHECK it", "--max-rounds", "1"]);
+    await h.until(() => expect(h.calls()).toContainEqual(["start begun"]));
+    const file = recordFile(recordFolder(loops(h), left(h).id));
+    chmodSync(file, 0o444);
+    onTestFinished(() => void (existsSync(file) && chmodSync(file, 0o666)));
+    h.box("start");
+    expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+    expect(errorIn(lines(r.stderr()).at(-1), recordNotWritten)).toContain(file);
+    expect([h.sent.length, records(h)]).toEqual([0, []]);
   });
 });
