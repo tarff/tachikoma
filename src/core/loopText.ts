@@ -2,8 +2,9 @@ import type { LimitKind } from "./budget.js";
 import { FLAG_NAMES, parseRequests, parseTime, timeText } from "./budgetText.js";
 
 // The words of the loops (release 13a plan, step 1): every line of the plan's section 4 that is not a README sentence,
-// W1 to W59, W68 to W73, W78, W79 and W81, approved by the user with stage 1 on 2026-12-22 (answers.md item 17), copied
-// as written; and the parsers of --max-rounds and --every. W74 is in src/core/writerText.ts. As with the spending
+// W1 to W59, W68 to W73, W78, W79 and W81, copied as written; and the parsers of --max-rounds and --every. The lines
+// stage 1 shows (section 4 lists them) were approved by the user on 2026-12-22 (answers.md item 17); the others wait
+// for the approval of the stage that first shows them. W74 is in src/core/writerText.ts. As with the spending
 // limits' words (src/core/budgetText.ts), nothing here is escaped: the caller passes a line it shows through visible().
 
 // What can run out for a loop: the budget's three limits, and the rounds.
