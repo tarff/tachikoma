@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { FIGURES } from "../memory/hub.js";
@@ -24,12 +24,27 @@ export const roundFolder = (loops: string, id: string, round: string) => path.jo
 export const lockFolder = (loops: string, id: string) => path.join(loops, "locks", id);
 export const roundLockFolder = (loops: string, id: string, round: string) => path.join(lockFolder(loops, id), "rounds", round);
 
+// One try. SQLite opens a read-only file for reading only, and two processes would then each be given the lock, so a lock
+// whose file cannot be written is let go and that error thrown. The file is only asked about, never opened: a close() of
+// it would cancel the lock on Linux and macOS (src/memory/oslock.ts).
+function tryUse(folder: string): OsLock | "busy" {
+  const lock = tryLock(folder, "use");
+  if (!lock) return "busy";
+  try {
+    accessSync(path.join(folder, "use.lock"), constants.W_OK);
+  } catch (err) {
+    lock.release();
+    throw err;
+  }
+  return lock;
+}
+
 // Tries the lock in `folder` once: the lock, "busy" when another holds it, or "missing" when the folder is not there,
 // which tells a round it must not run. Any other error is thrown as it is. Two processes never both take a lock, but two
 // that try a free one at the same instant are now and then both told "busy", so nothing may rely on one of them winning.
 export function take(folder: string): OsLock | "busy" | "missing" {
   try {
-    return tryLock(folder, "use") ?? "busy";
+    return tryUse(folder);
   } catch (err) {
     if (!statSync(folder, { throwIfNoEntry: false })) return "missing";
     throw err;
@@ -39,7 +54,7 @@ export function take(folder: string): OsLock | "busy" | "missing" {
 // The same for everyone but a round, making the folder first, which is safe because nothing removes one.
 export function makeAndTake(folder: string): OsLock | "busy" {
   mkdirSync(folder, { recursive: true, mode: 0o700 });
-  return tryLock(folder, "use") ?? "busy";
+  return tryUse(folder);
 }
 
 // Waits for a round's lock, as the loop's process does before it closes the round's record; "stopped" once the signal
@@ -62,19 +77,20 @@ const NOTE = "holder.json";
 const KINDS: Holder["what"][] = ["a running loop", "an open session", "a review"];
 
 // Written by the process that holds the lock, once it has it, under a temporary name and renamed, so no reader sees half
-// of it. It only makes a refusal clearer, so one that cannot be written stops nobody.
-export function writeHolder(folder: string, what: Holder["what"]): void {
+// of it. A holder that lets go and stays running empties its note first, by giving no kind, while it still holds the lock:
+// a later holder may write none. A note only makes a refusal clearer, so one that cannot be written stops nobody.
+export function writeHolder(folder: string, what?: Holder["what"]): void {
   const file = path.join(folder, NOTE);
   try {
-    writeFileSync(`${file}.tmp`, JSON.stringify({ pid: process.pid, what } satisfies Holder), { mode: 0o600 });
+    writeFileSync(`${file}.tmp`, JSON.stringify(what ? ({ pid: process.pid, what } satisfies Holder) : {}), { mode: 0o600 });
     renameSync(`${file}.tmp`, file);
   } catch {
-    // the refusal then says "another Tachikoma process"
+    // the refusal then says "another Tachikoma process", or names the last holder that left a note and still runs
   }
 }
 
-// Who holds a lock that was busy, when its note says so and that process is alive; a note is left behind by a holder
-// that has ended.
+// Who holds a lock that was busy, when its note says so and that process is alive. A holder that ended leaves
+// its note behind, and one that stays running does too unless it emptied it.
 export function readHolder(folder: string): Holder | undefined {
   let note: Partial<Holder> | null;
   try {

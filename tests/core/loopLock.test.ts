@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -178,6 +178,37 @@ describe("taking a loop's lock", () => {
   });
 });
 
+describe("a lock's file that is read-only", () => {
+  // SQLite then opens it for reading only, and two processes would each be given the lock.
+  it("gives the lock to nobody, throwing the file's own error, and leaves it free", async () => {
+    const folder = newFolder();
+    (makeAndTake(folder) as OsLock).release();
+    const file = path.join(folder, "use.lock");
+    const mode = statSync(file).mode;
+    const said = (err: unknown) => String(err);
+    const attempt = (how: typeof take) => {
+      try {
+        return word(how(folder));
+      } catch (err) {
+        return said(err);
+      }
+    };
+    chmodSync(file, 0o444);
+    try {
+      const go = path.join(tempDir("tachi-looplock-go-"), "go");
+      writeFileSync(go, "");
+      const other = start("take", folder, go);
+      expect(await other.next()).toBe("ready");
+      const answers = [await other.next().catch(said), attempt(take), attempt(makeAndTake)];
+      const refused = expect.stringMatching(/(EPERM|EACCES).*access/);
+      expect(answers).toEqual([refused, refused, refused]);
+    } finally {
+      chmodSync(file, mode);
+    }
+    expect(word(take(folder))).toBe("took");
+  });
+});
+
 describe("waiting for a round's lock", () => {
   it("takes it once the holder exits, trying again at the lock's own interval", async () => {
     const folder = newFolder();
@@ -244,6 +275,20 @@ describe("the holder's note", () => {
     writeHolder(folder, "a review");
     expect(readHolder(folder)).toEqual({ pid: process.pid, what: "a review" });
     expect(readdirSync(folder)).toEqual(["holder.json"]);
+  });
+
+  it("is emptied by a holder that lets go and stays running, so the next one is not taken for it", async () => {
+    const folder = newFolder();
+    const lock = makeAndTake(folder);
+    expect(word(lock)).toBe("took");
+    writeHolder(folder, "an open session");
+    expect(readHolder(folder)).toEqual({ pid: process.pid, what: "an open session" });
+    writeHolder(folder);
+    (lock as OsLock).release();
+    await holder(folder); // it leaves no note
+    expect(word(take(folder))).toBe("busy");
+    expect(inUse(readHolder(folder))).toBe("in use by another Tachikoma process");
+    expect(readFileSync(path.join(folder, "holder.json"), "utf8")).toBe("{}");
   });
 
   it.each(["", "{", "null", '{"pid":0,"what":"a review"}', `{"pid":${process.pid},"what":"something else"}`])(
