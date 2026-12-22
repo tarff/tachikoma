@@ -1,15 +1,18 @@
 import type { ExecResult, Executor, Running } from "../exec/executor.js";
 import { type CommandLog, droppedNote } from "../exec/log.js";
-import { type Budget, BudgetRefusal, type LimitKind } from "./budget.js";
-import { type Ledger, LedgerBlocked } from "./loopLedger.js";
-import type { Row } from "./loopRecord.js";
-import type { CheckResult } from "./loopText.js";
+import { type Budget, BudgetRefusal, type LimitKind, type Reason } from "./budget.js";
+import { type BlockedFor, type Ledger, LedgerBlocked } from "./loopLedger.js";
+import type { LoopHow, Row } from "./loopRecord.js";
+import { checkEvent, checkFailedPrompt, checkLine, type CheckResult, roundsRanOut, STILL_FAILS, stuckLine } from "./loopText.js";
+import { visible } from "./permissions.js";
+import type { Ended } from "./session.js";
 import { errorText } from "./types.js";
 
 // The until-done loop (release 13a plan). Step 10: its check, the user's own command, run where the model's commands run
 // but never through the shell tool: the permission gate is not asked, and it has no time limit of its own. A hard limit
-// or the caller's stop ends it, and however it ends its time is in the record.
+// or the caller's stop ends it, and however it ends its time is in the record. Step 12: its rounds (runUntil, below).
 
+type RoundRow = Extract<Row, { row: "round" }>;
 type CheckRow = Extract<Row, { row: "check begun" | "check interrupted" | "check ended" }>;
 type Interrupted = Extract<Row, { row: "check interrupted" }>["how"];
 
@@ -32,15 +35,7 @@ export type CheckOutcome = { check: CheckResult; output: string } | { interrupte
 // row; a row that cannot be written blocks the ledger, which stops the loop, and its refusal comes out.
 export async function runCheck(o: CheckOptions): Promise<CheckOutcome> {
   const { budget, ledger, signal } = o;
-  const write = (row: CheckRow) => {
-    try {
-      o.add(row);
-    } catch (err) {
-      const error = errorText(err);
-      ledger.block("notWritten", error);
-      throw new LedgerBlocked("notWritten", error);
-    }
-  };
+  const write = (row: CheckRow) => written(ledger, () => o.add(row));
   const interrupted = (how: Interrupted) => {
     write({ row: "check interrupted", how, time: ledger.time() });
     return { interrupted: how };
@@ -93,6 +88,17 @@ export async function runCheck(o: CheckOptions): Promise<CheckOutcome> {
   }
 }
 
+// Writes a row, or blocks the ledger, which stops the loop, and throws its refusal.
+function written(ledger: Ledger, add: () => void): void {
+  try {
+    add();
+  } catch (err) {
+    const error = errorText(err);
+    ledger.block("notWritten", error);
+    throw new LedgerBlocked("notWritten", error);
+  }
+}
+
 // The hard limit behind a stop, time first as the budget names them, unless it named the cost first. The budget's own
 // name can also be the request limit, which stops no command.
 function ranOut(budget: Budget): LimitKind {
@@ -108,4 +114,131 @@ function outputOf(log: CommandLog): string {
   const text = log.kept();
   const dropped = log.total - text.length;
   return dropped > 0 ? `${droppedNote(dropped)}\n${text}` : text;
+}
+
+export interface UntilOptions extends CheckOptions {
+  add: (row: RoundRow | CheckRow) => void;
+  // `signal`, from CheckOptions, is also the one `send` and `wait` stop at, and the one the ledger's own stop aborts.
+  prompt: string; // the first round's
+  round: number; // the first round's number: those before it are used
+  max?: number; // the rounds limit
+  send: (prompt: string) => Promise<Ended | void>; // one turn (Session.send)
+  // The wait for background commands, `first` the turn's ending; `drainOnly`: no turn starts (waitForBackground, with
+  // keepOpen, clilib.ts).
+  wait: (first: Ended | void, drainOnly: boolean) => Promise<Ended | void>;
+  failed: () => boolean; // whether a request failed
+  // Whether the loop's own limit rules (loopRules.ts, the first two) stop the next round: the line to say, and the ending.
+  rules: () => { line: string; how: LoopHow } | undefined;
+  say: (line: string) => void; // a line as it is shown, escaped already
+  emit: (data: ReturnType<typeof checkEvent>) => void; // --json's "loop" event
+  // Told how the loop ends as soon as it is known, a stop at the moment it comes, as a second Ctrl-C can end the process
+  // before this function is back; the last one told counts. Told nothing when the check passed, which the record's rows
+  // say, or when something threw, so that the loop reads as cut off (answers.md item 41).
+  ended: (how: LoopHow) => void;
+  close: () => Promise<void>; // stops what is left in the background (closeBackground), once, however the loop ends
+}
+
+// Runs the rounds: the prompt, the wait for background commands, the check, and again with the check's output, until one
+// passes. A round is used once its "check ended" row is written; one cut short before that runs again on a resume. Gives
+// how the loop ended, before what the caller's shutdown still spends. It says each round's line, W17 and W19; the budget
+// says a limit's own line, once, as it refuses; and the ledger's line is the caller's to say, as a refused request may
+// have said it already.
+export async function runUntil(o: UntilOptions): Promise<"passed" | LoopHow> {
+  const { ledger, signal } = o;
+  // The caller's stop came; the ledger's, by the same signal, is known by its having been blocked just before.
+  let stopped = false;
+  const onStop = () => {
+    const how = endingOf(ledger.blocked);
+    stopped = how === undefined;
+    o.ended(how ?? "stopped");
+  };
+  if (signal.aborted) onStop();
+  else signal.addEventListener("abort", onStop, { once: true });
+  try {
+    const how = await rounds(o, () => stopped).catch((err: unknown) => {
+      const blocked = err instanceof LedgerBlocked ? endingOf(err.reason) : undefined;
+      if (blocked === undefined) throw err;
+      return stopped ? "stopped" : blocked;
+    });
+    if (how !== "passed") o.ended(how);
+    return how;
+  } finally {
+    await o.close();
+    signal.removeEventListener("abort", onStop);
+  }
+}
+
+// Its rounds. A blocked ledger comes out as its refusal.
+async function rounds(o: UntilOptions, stopped: () => boolean): Promise<"passed" | LoopHow> {
+  const { budget, ledger, max } = o;
+  // What has ended the loop, if anything, asked after everything that was waited for and before a round, in the order the
+  // final result has them: the caller's stop; the ledger, which looks whether the conversation is still saved; the limit
+  // that cut the work short; a failed request.
+  const over = (limit?: Reason): LoopHow | undefined => {
+    if (stopped()) return "stopped";
+    ledger.mayStart();
+    return limit !== undefined ? limitEnding(limit) : o.failed() ? "failed" : undefined;
+  };
+  // Whether another round may start. A limit of the budget's is named before the rounds, so one line alone is said.
+  const noMore = (n: number): LoopHow | undefined => {
+    const how = over() ?? refusedBy(budget, "subagent"); // refused by every limit, as a request is
+    if (how !== undefined) return how;
+    if (max !== undefined && n > max) {
+      o.say(roundsRanOut(max));
+      return "rounds";
+    }
+    const rule = o.rules();
+    if (rule) o.say(rule.line);
+    return rule?.how;
+  };
+  for (let n = o.round, prompt = o.prompt; ; n++) {
+    const before = noMore(n);
+    if (before !== undefined) return before;
+    written(ledger, () => o.add({ row: "round", n, id: null, time: ledger.time() }));
+    const turn = await o.wait(await o.send(prompt), false);
+    const stuck = turn && "stuck" in turn;
+    if (stuck) {
+      o.say(stuckLine(visible(turn.stuck)));
+      await o.wait(turn, true);
+    }
+    const cut = over(turn && "limit" in turn ? turn.limit : undefined);
+    if (cut !== undefined) return cut;
+    if (turn && !stuck) return "failed"; // a hook ended it, or its prompt was not sent
+    const got = await runCheck(o).catch((error: unknown): CheckOutcome => {
+      if (error instanceof LedgerBlocked) throw error;
+      return { interrupted: "failed", error };
+    });
+    if ("interrupted" in got) {
+      const { interrupted: how, error } = got;
+      if (error !== undefined) o.say(visible(errorText(error)));
+      return over(how === "stopped" || how === "failed" ? undefined : how) ?? "failed";
+    }
+    o.say(checkLine(n, max, got.check));
+    o.emit(checkEvent(n, max, got.check));
+    if (got.check === "passed") return "passed";
+    if (stuck) {
+      const how = over() ?? refusedBy(budget, "command"); // a limit that stopped the work meanwhile, not a request limit
+      if (how !== undefined) return how;
+      o.say(STILL_FAILS);
+      return "stuck";
+    }
+    prompt = checkFailedPrompt(visible(o.command), got.check, got.output);
+  }
+}
+
+// The ledger's reason as a loop's ending. A runner starts once the ledger is ready, and only a round's loop can be gone.
+const endingOf = (reason: BlockedFor | undefined) => (reason === "notReady" || reason === "loopGone" ? undefined : reason);
+
+// Money set aside for a running task ends a loop as the cost limit does (answers.md item 28).
+const limitEnding = (reason: Reason): LoopHow => (reason === "aside" ? "cost" : reason);
+
+// Asks the budget, which says a limit's line unless it has been said; the ending when it refuses.
+function refusedBy(budget: Budget, what: "subagent" | "command"): LoopHow | undefined {
+  try {
+    budget.admit(what);
+    return undefined;
+  } catch (err) {
+    if (!(err instanceof BudgetRefusal)) throw err;
+    return limitEnding(err.reason);
+  }
 }
