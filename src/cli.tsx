@@ -13,7 +13,9 @@ import {
   checkOffLine,
   checkpointsOf,
   chooseSession,
+  closeBackground,
   copyEnd,
+  costAloneRefusal,
   dropOnExit,
   endOnEpipe,
   exitOn,
@@ -31,6 +33,11 @@ import {
   leadGone,
   leadOf,
   leadSession,
+  loopEnd,
+  loopLines,
+  loopRefusal,
+  type LoopResult,
+  loopStop,
   MAX_TASKS,
   mcpLines,
   networkLine,
@@ -47,6 +54,7 @@ import {
   type Saved,
   sandboxReady,
   sandboxStart,
+  savedOptions,
   screenMode,
   setupOf,
   type Started,
@@ -65,6 +73,12 @@ import { Bus } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
+import { loopsDir } from "./core/loopLock.js";
+import { type NewLoop, ownNewLoop } from "./core/loopOwner.js";
+import { addRow } from "./core/loopRecord.js";
+import {
+  HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse, loopNotStarted, recordNotWritten,
+} from "./core/loopText.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
 import { sessionsDir, sweep } from "./core/sessions.js";
@@ -73,7 +87,8 @@ import { Stats } from "./core/stats.js";
 import { Tasks } from "./core/tasks.js";
 import { type Kit, keptPlaces, leadKept, mergeCopy } from "./core/writer.js";
 import { keptCopies as keptLine, WHERE } from "./core/writerText.js";
-import { errorText, type Message, type Provider, type Setup } from "./core/types.js";
+import { errorText, type Message, type Part, type Provider, type Setup } from "./core/types.js";
+import { runUntil } from "./core/untilLoop.js";
 import { gitBash } from "./exec/env.js";
 import { LocalExecutor, LocalWorkspace, shellFor } from "./exec/local.js";
 import { Hooks } from "./hooks/hooks.js";
@@ -121,6 +136,7 @@ import { delegateTool } from "./tools/delegate.js";
 import { editFileTool } from "./tools/files.js";
 import type { Place } from "./tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS, WRITER_TOOLS } from "./tools/index.js";
+import { reportStuckTool } from "./tools/loop.js";
 import { memoryTools } from "./tools/memory.js";
 import { searchCodeTool } from "./tools/searchCode.js";
 import { skillTool } from "./tools/skill.js";
@@ -147,6 +163,7 @@ const HELP = `tachi: a coding agent for your terminal
 Usage:
   tachi [--lead <provider:model>] [options]          interactive session
   tachi [--lead <provider:model>] -p "<prompt>"      run one prompt, print the answer, exit
+${HELP_UNTIL_USAGE}
   tachi login chatgpt [--new | --account <number>]   sign in to use your ChatGPT plan;
                       [--keychain]                   --keychain seals the tokens with a key in the keychain
   tachi logout chatgpt                               sign out of ChatGPT
@@ -185,6 +202,9 @@ sites allows only the settings' "allowedSites"
                       (default: 3; or set TACHI_SCROLL_SPEED)
   --no-memory       run this launch without long-term memory (to keep it off, set "memory": false)
 ${HELP_FLAGS}
+${HELP_UNTIL}
+${HELP_MAX_ROUNDS}
+${HELP_LOOP_DEFAULTS}
   -p, --print <prompt>  run without the interface
   --json            with -p, print every event as one JSON line
   --raw             with -p, print the answer exactly as written, control codes and all
@@ -373,6 +393,9 @@ try {
       "max-requests": { type: "string" },
       "max-cost": { type: "string" },
       "time-counts": { type: "string" },
+      // A loop's check command and its rounds limit (release 13a plan, step 17).
+      until: { type: "string" },
+      "max-rounds": { type: "string" },
       print: { type: "string", short: "p" },
       json: { type: "boolean" },
       raw: { type: "boolean" },
@@ -414,6 +437,8 @@ try {
 } catch (err) {
   fail(errorText(err));
 }
+const refusal = loopRefusal(parsed, options); // release 13a plan, step 17
+if (refusal !== undefined) fail(refusal);
 const { mode, effort, maxTasks, segments, speed, sandbox } = options;
 // Checked once the options are resolved, so the flag and the file are caught alike, each named as its source.
 // `never` only with copy mode, where nothing written reaches the folder before the user has reviewed it; live link is not
@@ -555,6 +580,16 @@ try {
 // included), the fallback, the worker or the judge.
 const noPrice = budget.unpriced([lead, fallback, worker, judgeProvider].flatMap((p) => (p ? [p.id] : [])));
 if (noPrice !== undefined) fail(visible(noPriceAtLaunch(noPrice)));
+// A loop with the cost limit alone, and a model taking part that costs nothing (release 13a plan, step 17; W16): asked now,
+// and again before each round (below).
+const costRule = () => {
+  const line = costAloneRefusal(options.limits, options.maxRounds, [lead.id, fallback?.id, worker?.id, judgeProvider?.id]);
+  return line === undefined ? undefined : visible(line);
+};
+if (parsed.until !== undefined) {
+  const line = costRule();
+  if (line !== undefined) fail(line);
+}
 
 // Before the instruction files are read, so nothing is asked with no terminal to answer.
 if (interactive && !process.stdin.isTTY) fail(NO_TERMINAL);
@@ -584,6 +619,39 @@ const stopServers = () => {
     .finally(() => memoryKilled?.());
 };
 for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning, stopServers));
+// A -p loop (release 13a plan, step 17), `tachi -p "<prompt>" --until "<command>"`: its one stop, its own lines, and its owner
+// (core/loopOwner.ts), which takes the loop's lock and writes the first row of its record before the copy is listed, before
+// any other lock is taken and before its session's file is made (R4). From here each of the loop's requests passes the
+// owner's ledger, which refuses them until the loop runs, and an exit before that removes the record. Undefined in every
+// other launch, and each line for a loop below asks that first.
+const startLoop = (until: string) => {
+  const lines = loopLines((line) => console.error(line));
+  const stop = loopStop({ stopped: () => owner.ended("stopped"), quit: () => quit() });
+  const { time, requests, cost } = options.limits;
+  let owner: NewLoop;
+  try {
+    owner = ownNewLoop(
+      loopsDir(root, data),
+      {
+        row: "start",
+        id: sessionId,
+        name: parsed.name?.trim() || null,
+        prompt: parsed.print!,
+        repeat: { until },
+        limits: { rounds: options.maxRounds ?? null, time: time ?? null, requests: requests ?? null, cost: cost ?? null },
+        options: savedOptions(options, leadSpec, loaded.settings),
+      },
+      { time: () => budget.snapshot().time.used, stop: stop.stop, say: lines.say },
+    );
+  } catch (err) {
+    fail(visible(recordNotWritten(errorText(err))));
+  }
+  budget.ledger = owner.ledger;
+  // Until the loop runs, a Ctrl-C that nothing else listens for ends the launch through process.exit too, so the record goes.
+  process.on("SIGINT", () => process.listenerCount("SIGINT") === 1 && quit());
+  return { until, lines, stop, owner };
+};
+const loop = parsed.until === undefined ? undefined : startLoop(parsed.until);
 // Copy mode's copy is removed when the launch ends before the session starts, however it ends (clilib.ts, dropOnExit).
 // From the image's steps until the box has started, Ctrl-C, with raw mode off, ends the launch through process.exit, so
 // the exit handlers remove the copy and any box already started (executor.ts); at the instruction files' question, it
@@ -829,6 +897,7 @@ if (ready) {
     session: sessionId,
     memory: memoryOn,
     data,
+    ...(loop && sandbox === "copy" && { name: `tachikoma-loop-${sessionId}` }), // one box at a time over a loop's copy (R4)
   };
   // The box starts inside its folder's merge lock (release 12b plan, step 31): W78 grey while another process holds it.
   const started = await sandboxStart(root, ready, startOpts, {
@@ -1144,6 +1213,7 @@ const tools = [
   ...(remembering ? [remembering.search, remembering.save, remembering.lesson] : []), // last, on at the launch (Q1)
   // SearchCode whenever the setting is on, the lead's alone (release 11 plan, step 16; 2b item 11).
   ...(options.search ? [searchCodeTool({ search, copy: copyMode })] : []),
+  ...(loop ? [reportStuckTool] : []), // release 13a plan, step 17
 ];
 // Whether one of Tachikoma's own tools is offered now (release 11 plan, step 15; 2b item 12): SearchCode as the service
 // says once it has decided at its start, and as the launch decided until then.
@@ -1169,9 +1239,23 @@ const name = parsed.name?.trim() || undefined;
 // The launch's prompt and the setup it was built under, which a resume compares with the saved one's (system prompt
 // plan, Task 6).
 const launchPrompt = { setup: launchSetup, full: system };
+// A loop that could not be carried on later does not start: its session's file and lock must both be there (release 13a
+// plan, step 17; W71). From then on the ledger looks at each start of spending whether it is still being saved.
+const newSession: typeof newSaved = (...args) => {
+  if (!loop) return newSaved(...args);
+  try {
+    const made = newSaved(...args);
+    const { transcript } = made.conversation;
+    if (!made.locked) fail(visible(loopNotStarted(transcript?.failed ?? inUse())));
+    loop.owner.ledger.saveFailed = () => transcript?.failed ?? null;
+    return made;
+  } catch (err) {
+    fail(visible(loopNotStarted(errorText(err))));
+  }
+};
 const opened = saved
   ? resumed(saved, { tools: specs, lead: lead.id, ...(name ? { name } : {}), prompt: launchPrompt, interactive })
-  : newSaved(
+  : newSession(
       sessions,
       {
         id: sessionId,
@@ -1339,6 +1423,7 @@ if (parsed.print !== undefined) {
       // A hook's line is escaped whole, as the window escapes it (App.tsx): it carries the hook's own words and its command.
       else if (e.kind === "hook") console.error(`hook: ${visible(e.message, { tabs: true })}`);
       else if (e.kind !== "tool") console.error(prose(`${e.kind}: ${e.message}`));
+      if (e.kind !== "tool") loop?.lines.heard(e.message); // a loop's line in it is not said again
     });
     // A hook's grey lines, as a fallback's note is written (release 8b plan, choice 23), escaped whole, so a line break in
     // the hook's own words cannot pass for a line of Tachikoma's (Task 6's review).
@@ -1372,12 +1457,21 @@ if (parsed.print !== undefined) {
   // The launch's instruction files, when the conversation's prompt is the one just built from them (release 8e plan, step
   // 15; Q26), before SessionStart, so their mcp_tool hooks are skipped as the launch's SessionStart's are (Q14).
   if (opened.built) session.instructionsLoaded(instructions.read, "session_start");
+  // The loop runs from here: its record says so, and its ledger lets requests go.
+  try {
+    loop?.owner.running();
+  } catch (err) {
+    fail(visible(recordNotWritten(errorText(err))));
+  }
   session.start(source);
   // On macOS and Linux the running command is in its own process group, so Ctrl-C reaches only us. The first Ctrl-C stops
   // the turn, or the wait for background commands; a second ends at once through process.exit, so the exit handlers still
   // stop the commands and the box (background commands plan, choice 22; design, "How the wait ends").
-  const stop = new AbortController();
-  process.on("SIGINT", () => (stop.signal.aborted ? quit() : stop.abort()));
+  // A loop's stop knows Ctrl-C from its ledger's own stop, which aborts the same signal (release 13a plan, step 17).
+  const ctrlC = new AbortController();
+  const stop = loop?.stop ?? ctrlC;
+  process.on("SIGINT", loop?.stop.press ?? (() => (ctrlC.signal.aborted ? quit() : ctrlC.abort())));
+  const stopped = () => (loop ? loop.stop.pressed : ctrlC.signal.aborted);
   // A prompt a UserPromptSubmit hook blocked, and a hook's continue: false, end the run with exit code 1, as its work was
   // cut short (release 8b plan, Task 8 and choice 9). Only the reply this turn added is printed (turnAnswer): a blocked
   // prompt, one a stop left unsent, and one stopped while it waited for SessionStart or the MCP servers add none, so a
@@ -1391,39 +1485,90 @@ if (parsed.print !== undefined) {
     console.log(out);
     if (note) console.error(note);
   };
-  const before = session.messages.at(-1);
   // -p's first word (release 10 plan, step 18; Q3 (a)): `/new-skill` is refused with its line and fails the run. A
   // skill the user may type runs through the window's path with no way to ask: a model of another provider stays
   // unasked (skills/models.ts), and a command the gate would ask about reaches the launch's ask, which declines it. A
   // skill that did not run says its one line, as the window does, and the run fails, as at a blocked prompt. A skill's
   // typed line is the text trimmed, as the window's is; any other text goes as it is.
-  const typed = typedInPrint(parsed.print, (spelling) => registry.find(spelling));
-  if (typed === "new-skill") {
-    console.error(NEW_SKILL_IN_PRINT);
-    failed = true;
-  }
-  const typedSkill = typed && typed !== "new-skill" ? skill.typed(typed.skill, typed.args) : undefined;
-  const text = typed && typed !== "new-skill" ? typed.line : parsed.print;
-  const first =
-    typed === "new-skill" ? undefined : await session.send(text, stop.signal, undefined, undefined, typedSkill);
-  if (first && "unexpanded" in first) console.error(prose(first.unexpanded));
-  printAnswer(before);
+  const sendPrompt = async (prompt: string) => {
+    const before = session.messages.at(-1);
+    const typed = typedInPrint(prompt, (spelling) => registry.find(spelling));
+    if (typed === "new-skill") {
+      console.error(NEW_SKILL_IN_PRINT);
+      failed = true;
+    }
+    const typedSkill = typed && typed !== "new-skill" ? skill.typed(typed.skill, typed.args) : undefined;
+    const text = typed && typed !== "new-skill" ? typed.line : prompt;
+    const first =
+      typed === "new-skill" ? undefined : await session.send(text, stop.signal, undefined, undefined, typedSkill);
+    if (first && "unexpanded" in first) console.error(prose(first.unexpanded));
+    printAnswer(before);
+    return first;
+  };
   // Then the wait while background commands run, a turn for each ending, unless the first turn ended the run; either way
   // what is left stops as the window's close stops it (background commands design, "With -p"; plan, choices 25 and 29).
   // The waiting line only on a terminal, grey as the launch's lines. A limit changes the wait (release 12a plan, step
   // 19): at a hard stop the budget's stop of the tasks is waited for before they are closed; at a soft block no turn
   // starts once something was refused, and the commands running end by themselves.
-  const waitingLine = process.stderr.isTTY ? { waitingLine: (line: string) => console.error(gray(line)) } : {};
-  const ended = await waitForBackground(first, session, tasks, stop.signal, {
-    bus, failed: () => failed, answer: printAnswer, ...waitingLine, budget, budgetStopped: () => budgetStopped,
-  });
+  const waiting = {
+    bus, failed: () => failed, answer: printAnswer,
+    ...(process.stderr.isTTY ? { waitingLine: (line: string) => console.error(gray(line)) } : {}),
+    budget, budgetStopped: () => budgetStopped,
+  };
+  // A loop's rounds instead (core/untilLoop.ts), each a turn, that wait and the check (release 13a plan, step 17). A later
+  // round's prompt is Tachikoma's note, handed to the session as it is. What this gives is not the loop's end yet: the
+  // shutdown below can still spend, and loopEnd decides at the very last.
+  const untilDone = ({ until, lines, owner }: NonNullable<typeof loop>): Promise<LoopResult> =>
+    runUntil({
+      executor: {
+        // The check may have changed files, as any command that ended (above); not the project's in copy mode.
+        start(command, cwd) {
+          const run = executor.start(command, cwd);
+          const told = () => session.filesMayHaveChanged();
+          if (!copyMode) run.done.then(told, told);
+          return run;
+        },
+      },
+      cwd: where.root,
+      command: until,
+      budget,
+      ledger: owner.ledger,
+      add: (row) => addRow(owner.folder, row),
+      signal: stop.signal,
+      prompt: parsed.print!,
+      round: 1,
+      ...(options.maxRounds !== undefined && { max: options.maxRounds }),
+      async send(prompt: string | Part[]) {
+        if (typeof prompt === "string") return sendPrompt(prompt);
+        const before = session.messages.at(-1);
+        const ended = await session.send(prompt, stop.signal);
+        printAnswer(before);
+        return ended;
+      },
+      wait: (first, drainOnly) => waitForBackground(first, session, tasks, stop.signal, { ...waiting, keepOpen: true, drainOnly }),
+      failed: () => failed,
+      rules: () => {
+        const line = costRule();
+        return line === undefined ? undefined : { line, how: "local" };
+      },
+      say: lines.say,
+      emit: loopEvent,
+      ended: owner.ended,
+      // Its error is said, and changes nothing of how the loop ended: a passed check stays passed.
+      close: () => closeBackground(tasks, () => budgetStopped).catch((err: unknown) => console.error(visible(errorText(err)))),
+    });
+  const loopEvent = (data: unknown) => void (parsed.json && console.log(jsonLine("loop", data)));
+  const rounds = loop && (await untilDone(loop));
+  if (loop && rounds === "passed") loop.lines.hushed = true; // a record that then fails undoes nothing, so nothing says it does
+  const ended = loop ? undefined : await waitForBackground(await sendPrompt(parsed.print), session, tasks, stop.signal, waiting);
   // Then memory closes (8d plan, step 27; Q16): the lesson requests still running are waited for, each storing its
   // lesson; then the saver's last chance; then the hub is left. The first Ctrl-C ends the wait and cancels them, and
   // the run is a stopped one; a second quits, as ever.
   if (saveLast) await memory.close({ lessons: "wait", save: saveLast, signal: stop.signal });
   // Read now: a Ctrl-C during SessionEnd or copy mode's step below comes after the run's work, so it does not mark the run
   // stopped (Task 10's code review).
-  let aborted = stop.signal.aborted;
+  let aborted = stopped();
+  if (loop) loop.stop.counting = false;
   // The run's session ends here, after its answer, however its turn ended, a stop by Ctrl-C too (release 8b plan, Task 10).
   // Then the MCP servers stop, after SessionEnd, whose mcp_tool hooks call them (release 8c plan, Task 8's code review).
   await session.end("other");
@@ -1445,18 +1590,23 @@ if (parsed.print !== undefined) {
   if (limited !== undefined && !budget.signal.aborted && !stop.signal.aborted) {
     // The Ctrl-C listener is taken off again when the hooks end first (final review, answers.md item 55).
     let pressed!: () => void;
-    const ctrlC = new Promise<void>((r) => (pressed = r));
+    const cut = new Promise<void>((r) => (pressed = r));
+    if (loop) loop.stop.counting = true;
     stop.signal.addEventListener("abort", pressed, { once: true });
-    await Promise.race([hooks.asyncEnded(), ctrlC]);
+    await Promise.race([hooks.asyncEnded(), cut]);
     stop.signal.removeEventListener("abort", pressed);
-    aborted ||= stop.signal.aborted;
+    if (loop) loop.stop.counting = false;
+    aborted ||= stopped();
   }
   await servers.stopAll();
   localServers.stop(); // the local model servers too, beside the MCP servers (release 12c plan, step 24)
   // Nobody can review here, so the copy is kept, or removed when it has nothing to review (clilib.ts, copyEnd).
   if (box?.copy) {
     const { folder, manifest } = box.copy;
-    console.error(await copyEnd(box.box, { session: sessionId, folder, manifest }, { err: (l) => console.error(l) }));
+    // An unfinished loop's is always kept, as the loop goes on in it (release 13a plan, step 17).
+    const finished = loop && (rounds === "passed" ? "finished" : "unfinished");
+    const io = { err: (l: string) => console.error(l), ...(loop && { data }) };
+    console.error(await copyEnd(box.box, { session: sessionId, folder, manifest }, io, finished));
   }
   // Release 12b plan, step 31: every writer has ended (waitForBackground waits for them), so this process's writer copies
   // still under their holding name are settled (writerCopy.ts, endWriters), and W88 is said when any of its copies are
@@ -1469,10 +1619,18 @@ if (parsed.print !== undefined) {
   // (the user's choice, 2026-11-10; final review).
   hooks.stopAsync();
   if (limited !== undefined) for (const line of budgetLines(budget.snapshot(), budget.counts)) console.error(line);
-  // A run that ended with the limit's ending was stopped by a limit too when no hit was reported, as at a hard stop a
-  // quiet ask carried out: no line then (answers.md items 40 and 42).
-  const limitedRun = limited !== undefined || (!!ended && "limit" in ended);
-  process.exitCode = headlessExit({ aborted, limited: limitedRun, failed: failed || ended !== undefined, declined });
+  // A loop's end, the last thing its process does, its lock still held (release 13a plan, step 17; R6).
+  if (loop && rounds !== undefined) {
+    const { owner, lines } = loop;
+    process.exitCode = loopEnd({
+      candidate: rounds, pressed: aborted, ledger: owner.ledger, limit: limited, owner, id: sessionId, lines, emit: loopEvent,
+    });
+  } else {
+    // A run that ended with the limit's ending was stopped by a limit too when no hit was reported, as at a hard stop a
+    // quiet ask carried out: no line then (answers.md items 40 and 42).
+    const limitedRun = limited !== undefined || (!!ended && "limit" in ended);
+    process.exitCode = headlessExit({ aborted, limited: limitedRun, failed: failed || ended !== undefined, declined });
+  }
 } else {
   // Ctrl-C reaches the interface as a key, as raw mode is on, so a SIGINT here came from outside (`kill -INT`), or from
   // Ctrl-C typed while the editor has the terminal, with raw mode off: that one is ignored, as Git ignores it, and the

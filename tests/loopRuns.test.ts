@@ -1,0 +1,180 @@
+// `tachi -p "<prompt>" --until "<command>"` as a user runs it (release 13a plan, step 17), through tests/loopHarness.ts: the
+// real command, a stand-in model, and either the sandbox off with a check command of the test's own, or the stand-in Docker's
+// scripted check.
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { constants } from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { loopsDir, recordFolder } from "../src/core/loopLock.js";
+import { readLoop } from "../src/core/loopRecord.js";
+import { checkFailedPrompt, checkLine, NEEDS_LIMIT, notFinished, roundsRanOut, STILL_FAILS, stuckLine } from "../src/core/loopText.js";
+import { visible } from "../src/core/permissions.js";
+import { harness, LEAD, type Reply, type Request } from "./loopHarness.js";
+
+const OFF = [...LEAD, "--sandbox", "off", "-p", "fix it"];
+const CTRL_C = 128 + constants.signals.SIGINT;
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+const inFolder = (folder: string) => (existsSync(folder) ? readdirSync(folder) : []);
+const loops = (h: Harness) => loopsDir(h.proj, h.data);
+const records = (h: Harness) => inFolder(loops(h)).filter((name) => name !== "locks");
+const locks = (h: Harness) => inFolder(path.join(loops(h), "locks"));
+const copies = (h: Harness) => inFolder(path.join(h.data, "copies")).filter((name) => !name.endsWith(".lock"));
+// The one loop a run left, as its record reads.
+const left = (h: Harness) => {
+  expect(records(h)).toHaveLength(1);
+  const id = records(h)[0]!;
+  const state = readLoop(recordFolder(loops(h), id));
+  if (state === "missing") throw new Error("no record");
+  return { id, state };
+};
+const lines = (text: string) => text.split("\n").filter(Boolean);
+const failed = (n: number, max: number, code: number) => checkLine(n, max, { code });
+
+// A check command of this computer's own, for the sandbox off: its Nth run prints its number and ends with the Nth of these
+// codes. Node is named by its full path, as the harness gives an empty PATH.
+function hostCheck(h: Harness, ...codes: number[]): string {
+  const [script, ran] = [path.join(h.top, "check.mjs"), path.join(h.top, "check-runs")];
+  writeFileSync(script, `import { appendFileSync, statSync } from "node:fs";
+    appendFileSync(${JSON.stringify(ran)}, ".");
+    const n = statSync(${JSON.stringify(ran)}).size;
+    console.log("check " + n + " has run");
+    process.exitCode = ${JSON.stringify(codes)}[n - 1];`);
+  const words = `"${process.execPath}" "${script}"`;
+  return process.platform === "win32" ? `& ${words}` : words; // PowerShell's way to run a quoted program
+}
+const boxCheck = (h: Harness, ...codes: number[]) =>
+  h.box("check.json", JSON.stringify({ marker: "CHECK", answers: codes.map((code, i) => ({ code, out: `check ${i + 1} has run\n` })) }));
+
+// A module loaded before the program, from its text.
+const imported = (text: string) => `data:text/javascript,${encodeURIComponent(text)}`;
+// Writes down each time search is told that files may have changed.
+const refreshes = (h: Harness) => {
+  const file = path.join(h.top, "refreshes");
+  const module = imported(`import { appendFileSync } from "node:fs";
+    const { Search } = await import(process.env.TACHI_TEST_BUILD + "search/search.js");
+    Search.prototype.refresh = () => appendFileSync(${JSON.stringify(file)}, ".");`);
+  return { module, count: () => (existsSync(file) ? readFileSync(file, "utf8").length : 0) };
+};
+// The words of a request's last message.
+const lastText = (request: Request) => {
+  const { content } = request.messages.at(-1)!;
+  return typeof content === "string" ? content : (content as { text?: string }[]).map((p) => p.text ?? "").join("\n");
+};
+
+describe("a -p loop", { timeout: 60_000 }, () => {
+  it("until: the check passes after the second round", async () => {
+    const h = await harness();
+    const check = hostCheck(h, 3, 0);
+    const told = refreshes(h);
+    const r = h.tachi([...OFF, "--until", check, "--max-rounds", "5"], { imports: [told.module] });
+    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([0, "done\ndone\n", [failed(1, 5, 3), checkLine(2, 5, "passed")]]);
+    expect(h.sent).toHaveLength(2);
+    expect(lastText(h.sent[0]!)).toContain("fix it");
+    expect(lastText(h.sent[1]!).replaceAll("\r\n", "\n")).toContain(checkFailedPrompt(visible(check), { code: 3 }, "check 1 has run\n"));
+    expect([records(h), locks(h).length]).toEqual([[], 1]);
+    expect(told.count()).toBe(2); // the check is a command, and may have changed files
+  });
+
+  it("until: no limit", async () => {
+    const h = await harness();
+    const r = h.tachi([...LEAD, "--until", "CHECK it", "-p", "fix it"]);
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${NEEDS_LIMIT}\n`]);
+    expect([h.sent.length, records(h), copies(h)]).toEqual([0, [], []]);
+  });
+
+  it("until: the rounds limit", async () => {
+    const h = await harness();
+    boxCheck(h, 1, 1);
+    const told = refreshes(h);
+    const r = h.tachi([...LEAD, "--sandbox", "copy", "-n", " mine ", "-p", "fix it", "--until", "CHECK it", "--max-rounds", "2"], { imports: [told.module] });
+    expect([await r.closed, r.stdout()]).toEqual([3, "done\ndone\n"]);
+    const { id, state } = left(h);
+    expect(lines(r.stderr()).slice(-5)).toEqual([
+      failed(1, 2, 1), failed(2, 2, 1), roundsRanOut(2), `Changes kept for review: tachi review ${id}`, notFinished(id, "rounds"),
+    ]);
+    expect(copies(h)).toEqual([id]); // though nothing changed in it
+    expect(state).toMatchObject({ state: "unfinished", ended: "rounds", roundsUsed: 2, used: { requests: 2 } });
+    expect(state.start).toMatchObject({
+      name: "mine", prompt: "fix it", repeat: { until: "CHECK it" }, limits: { rounds: 2, time: null, requests: null, cost: null },
+      options: { lead: "openai:lead", mode: "never", sandbox: "copy", memory: "off" },
+    });
+    const starts = h.calls().filter((c) => c[0] === "run");
+    expect(starts).toHaveLength(1);
+    expect(starts[0]![starts[0]!.indexOf("--name") + 1]).toBe(`tachikoma-loop-${id}`);
+    const checks = h.calls().filter((c) => c[0] === "exec" && c.at(-1) === "CHECK it");
+    expect(checks.map((c) => c[c.indexOf("-w") + 1])).toEqual(["/work", "/work"]); // in the box's folder, the copy
+    expect(told.count()).toBe(0); // the index never follows the copy
+  });
+
+  it("until: the model reports it is stuck and the check still fails", async () => {
+    const h = await harness(() => ({ tools: [{ name: "report_stuck", args: { reason: "no way in" } }] }));
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 1), "--max-rounds", "3"]);
+    expect(await r.closed).toBe(4);
+    const { id, state } = left(h);
+    expect(lines(r.stderr())).toEqual([stuckLine("no way in"), failed(1, 3, 1), STILL_FAILS, notFinished(id)]);
+    expect([h.sent.length, state.ended]).toEqual([1, "stuck"]);
+  });
+
+  it("until: a request fails", async () => {
+    const h = await harness(() => ({ status: 400 }));
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "3"]);
+    expect(await r.closed).toBe(1);
+    const { id, state } = left(h);
+    expect(lines(r.stderr())).toEqual([expect.stringContaining("the stand-in refused"), notFinished(id)]);
+    expect([h.sent.length, state.ended, existsSync(path.join(h.top, "check-runs"))]).toEqual([1, "failed", false]);
+  });
+
+  // A step of the shutdown fails after the check passed (answers.md item 57: it must not undo the pass).
+  it("until: an error at the closing leaves a passed check passed", async () => {
+    const h = await harness();
+    const fails = imported(`const { Tasks } = await import(process.env.TACHI_TEST_BUILD + "core/tasks.js");
+      Tasks.prototype.finishing = () => Promise.reject(new Error("the closing failed"));`);
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "3"], { imports: [fails] });
+    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([0, "done\n", [checkLine(1, 3, "passed"), "the closing failed"]]);
+    expect(records(h)).toEqual([]);
+  });
+
+  it("until: --json", async () => {
+    const h = await harness();
+    const r = h.tachi([...OFF, "--json", "--until", hostCheck(h, 1, 2), "--max-rounds", "2"]);
+    expect(await r.closed).toBe(3);
+    const { id } = left(h);
+    const events = lines(r.stdout()).map((line) => JSON.parse(line) as { event: string; data: unknown });
+    expect(events.filter((e) => e.event === "loop").map((e) => e.data)).toEqual([
+      { round: 1, of: 2, check: "failed", code: 1 },
+      { round: 2, of: 2, check: "failed", code: 2 },
+      { ended: "rounds", resume: id },
+    ]);
+    expect(events.at(-1)!.event).toBe("loop");
+    expect(lines(r.stderr())).toEqual([failed(1, 2, 1), failed(2, 2, 2), roundsRanOut(2), notFinished(id, "rounds")]);
+  });
+
+  it("until: Ctrl-C while the model answers", async () => {
+    let answer!: (reply: Reply) => void;
+    const held = new Promise<Reply>((resolve) => (answer = resolve));
+    const h = await harness(() => held);
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "3"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    h.ctrlC();
+    expect([await r.closed, r.stdout()]).toEqual([CTRL_C, ""]);
+    answer({ text: "late" });
+    const { id, state } = left(h);
+    expect([state.ended, state.roundsUsed, lines(r.stderr())]).toEqual(["stopped", 0, [notFinished(id)]]);
+  });
+
+  // Ctrl-C comes the moment the loop's record is made, before anything of the launch listens for it with the sandbox off.
+  it("until: Ctrl-C before the loop runs", async () => {
+    const h = await harness();
+    const press = imported(`import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+      const { renameSync } = fs;
+      fs.renameSync = (from, to) => {
+        renameSync(from, to);
+        if (String(to).endsWith("record.jsonl")) setImmediate(() => process.emit("SIGINT", "SIGINT"));
+      };
+      syncBuiltinESMExports();`);
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "3"], { imports: [press] });
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([CTRL_C, "", ""]);
+    expect([h.sent.length, records(h), locks(h).length]).toEqual([0, [], 1]);
+  });
+});

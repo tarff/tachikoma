@@ -220,6 +220,7 @@ tachi: a coding agent for your terminal
 Usage:
   tachi [--lead <provider:model>] [options]          interactive session
   tachi [--lead <provider:model>] -p "<prompt>"      run one prompt, print the answer, exit
+  tachi -p "<prompt>" --until "<command>"           run the prompt again until the command passes
   tachi login chatgpt [--new | --account <number>]   sign in to use your ChatGPT plan;
                       [--keychain]                   --keychain seals the tokens with a key in the keychain
   tachi logout chatgpt                               sign out of ChatGPT
@@ -261,6 +262,13 @@ Options:
                         with a model that has no price it needs --max-time or --max-requests too
   --time-counts <kind>  working | wall (default: working): whether --max-time counts only the time Tachikoma
                         is working, or all the time since launch (to keep it, set "timeLimitCounts")
+  --until <command>     with -p: run the prompt, then this command, and the prompt again with the command's
+                        output until it exits with 0; the command runs without asking, where the model's
+                        commands run. A loop needs a limit: --max-rounds, --max-time, --max-requests or --max-cost
+  --max-rounds <n>      stop a loop after this many rounds (no limit unless set)
+                        A -p loop that names no mode runs in never when its sandbox is copy, and one that names
+                        no sandbox runs in copy; a timer loop's --max-time counts all the time since it started
+                        unless --time-counts or "timeLimitCounts" says otherwise
   -p, --print <prompt>  run without the interface
   --json            with -p, print every event as one JSON line
   --raw             with -p, print the answer exactly as written, control codes and all
