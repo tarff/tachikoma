@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { type Charge, chargeUnits } from "./budget.js";
+import { type Charge, chargeUnits, type ClaudeEnd, keyEndUnits } from "./budget.js";
 import type { Row } from "./loopRecord.js";
 import { conversationNotSaved, FREE_REQUEST, recordNotWritten } from "./loopText.js";
 import { errorText } from "./types.js";
 
 // A loop's ledger (release 13a plan, step 5; its R2 and R7): what every request of a loop, or of a timer round, passes on
 // its way to the network. The budget carries it to the request meters (src/providers/metered.ts). A request's first row
-// is on disk before it is sent, and its last row, with all its charges, before the budget is given them. Once blocked,
+// is on disk before it is sent, and its last row, with all its charges, before the budget is given them. A Claude Code
+// task asks it too before it starts, and one on the API key has two rows the same way (step 6; tasks.ts). Once blocked,
 // it lets nothing more be spent, and stays so.
 
 // Why nothing may be spent: not ready (the loop's "running" row is not written yet), or, by the names a loop's ending has
@@ -31,7 +32,7 @@ export class LedgerBlocked extends Error {
 
 export interface LedgerOptions {
   // Writes one row to the record and flushes it, or throws.
-  add: (row: Extract<Row, { row: "sent" | "settled" }>) => void;
+  add: (row: Extract<Row, { row: "sent" | "settled" | "aside" | "outcome" }>) => void;
   time: () => number; // the time used so far, in milliseconds
   // Stops the loop; called once, as the ledger is blocked, and it must not throw.
   stop: (reason: BlockedFor) => void;
@@ -94,6 +95,21 @@ export class Ledger {
   // spent, and never throws, so the budget is always given the charges.
   settled(id: string, charges: Charge[]): void {
     this.#add({ row: "settled", id, charges: charges.map(chargeUnits), time: this.time() });
+  }
+
+  // A key task is about to start with this sum set aside, none with no cap: the row is written, under an id of this start's
+  // own, as `task`, its id, can repeat, or the refusal is thrown. The call given back writes its outcome, the first time
+  // only, whether or not that write succeeds; it is tried when the ledger is blocked too and never throws, as `settled`.
+  aside(task: string, cap: number | undefined): (how: ClaudeEnd) => void {
+    this.mayStart();
+    const id = randomUUID();
+    if (!this.#add({ row: "aside", id, task, cap: cap ?? null, time: this.time() })) throw this.#refusal!;
+    let open = true;
+    return (how) => {
+      if (!open) return;
+      open = false;
+      this.#add({ row: "outcome", id, end: keyEndUnits(how, cap) ?? "never started", time: this.time() });
+    };
   }
 
   #add(row: Parameters<LedgerOptions["add"]>[0]): boolean {

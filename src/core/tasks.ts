@@ -24,6 +24,7 @@ import { readWorker } from "../workers/names.js";
 import { type Budget, BudgetRefusal, type ClaudeEnd, type ClaudeStart, type Reason, UNITS_PER_DOLLAR } from "./budget.js";
 import { backgroundKillFailed, backgroundStopped, subagentNotStarted, subagentStopped } from "./budgetText.js";
 import { Bus, type ErrorEvent, type Events } from "./bus.js";
+import { LedgerBlocked } from "./loopLedger.js";
 import type { Own, Owner, PermissionGate } from "./permissions.js";
 import { subagentPrompt, writerSubagentPrompt } from "./prompt.js";
 import { type Ended, Session, truncate, truncateLeaving } from "./session.js";
@@ -41,8 +42,8 @@ export interface Result {
   // A hook's stop after the answer: `text` is the answer, then the stop's line, apart here so a cut of the answer leaves
   // the line whole (release 8b plan, Task 9's re-check).
   stop?: { answer: string; line: string };
-  // A Claude Code task's that was not started, its text the "was not started" frame, so the hand-off can tell it from a
-  // failure (release 12c plan, step 9).
+  // A Claude Code task's that was not started, its text the "was not started" frame, or the loop's ledger's reason
+  // (release 13a plan, step 6), so the hand-off can tell it from a failure (release 12c plan, step 9).
   notStarted?: true;
 }
 
@@ -676,14 +677,18 @@ export class Tasks {
     takenAway: readonly string[] | undefined,
   ): Promise<(Result & { hook?: string }) | null> {
     // With its place, the controller is asked again, as it may have waited: refused, it ends as failed with W31b, having
-    // sent nothing (release 12a plan, step 16), a Claude Code task's marked as not started (release 12c plan, step 9).
+    // sent nothing (release 12a plan, step 16), a Claude Code task's marked as not started (release 12c plan, step 9). In
+    // a loop, a Claude Code task's ledger is asked too, before anything of it runs; blocked, it ends with the ledger's
+    // reason (release 13a plan, step 6). A subagent's own requests ask it (metered.ts).
     try {
       this.#admit(t.claude);
+      if (t.claude) this.opts.budget?.ledger?.mayStart();
     } catch (err) {
       this.#unroom(t.id);
       this.#release();
       const mark = t.claude ? { notStarted: true as const } : {};
       if (err instanceof BudgetRefusal) return Promise.resolve({ state: "failed", text: subagentNotStarted(t.id, err.reason), ...mark });
+      if (err instanceof LedgerBlocked) return Promise.resolve({ state: "failed", text: err.message, ...mark });
       throw err;
     }
     if (t.writes) return this.#writer(t, provider, fallback, signal, own, takenAway);
@@ -1169,6 +1174,9 @@ export class Tasks {
   // no program looked for on the host. However it ends, the box is stopped after its run, whose stop kills the run's
   // group in the box first; its room is given back once the box is known gone, before its place. A writer's `boxed`
   // says whether it is, for #writer, which reads the copy only then.
+  // Release 13a plan, step 6: in a loop, the ledger is asked again right before the budget's start, as the check was
+  // waited for, and a key task's sum set aside is on disk before its run starts, its outcome before the budget's end; a
+  // refusal ends it as not started with the ledger's reason, nothing left set aside.
   async #claude(t: SubagentTask, signal: AbortSignal, own: Transcript | undefined, copy?: WriterCopy, boxed?: { gone: boolean }): Promise<Result | null> {
     const { form, model } = readWorker(t.model)!;
     const notStarted = (text: string): Result => ({ state: "failed", text, notStarted: true });
@@ -1226,14 +1234,28 @@ export class Tasks {
       if (signal.aborted) return null;
       if (refused !== undefined) return notStarted(writerNotStarted(t.id, refused));
       let start: ClaudeStart = { cap: undefined, end: () => {} };
+      const ledger = this.opts.budget?.ledger;
       try {
+        ledger?.mayStart();
         if (this.opts.budget) start = this.opts.budget.startClaude(t.id, form);
       } catch (err) {
         if (err instanceof BudgetRefusal) return notStarted(subagentNotStarted(t.id, err.reason));
+        if (err instanceof LedgerBlocked) return notStarted(err.message);
         throw err;
       }
       if ("refused" in start) {
         return notStarted(writerNotStarted(t.id, start.refused === "time" ? NOT_HANDED.timeNeeded : nothingLeft(start.spent, start.aside, start.tasks)));
+      }
+      if (ledger && form === "key") {
+        const { cap, end: letGo } = start;
+        try {
+          const outcome = ledger.aside(t.id, cap);
+          start = { cap, end: (how) => (outcome(how), letGo(how)) };
+        } catch (err) {
+          letGo("never started");
+          if (err instanceof LedgerBlocked) return notStarted(err.message);
+          throw err;
+        }
       }
       held = start;
       const run = { task: t.task, ...(model === undefined ? {} : { model }), ...(start.cap === undefined ? {} : { cap: start.cap }) };

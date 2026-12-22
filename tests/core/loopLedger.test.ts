@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { Budget, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
+import { Budget, type ClaudeEnd, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { type BlockedFor, Ledger, LedgerBlocked } from "../../src/core/loopLedger.js";
 import { recordFolder } from "../../src/core/loopLock.js";
 import { addRow, createRecord, readLoop, recordFile, type StartRow } from "../../src/core/loopRecord.js";
@@ -9,7 +9,7 @@ import type { CompletionRequest, Turn } from "../../src/core/types.js";
 import { Meter } from "../../src/providers/metered.js";
 import { fileTempDir } from "../helpers.js";
 
-// Release 13a plan, step 5: the ledger, on real records and with the real budget and request meter; the network is a
+// Release 13a plan, steps 5 and 6: the ledger, on real records and with the real budget and request meter; the network is a
 // stand-in function. Every limit, count, time and charge below is a test fixture, not a product setting.
 const START: Omit<StartRow, "id"> = {
   row: "start",
@@ -170,6 +170,80 @@ describe("a loop's ledger: a row that cannot be written", () => {
     await first;
     expect(l.used()).toMatchObject({ requests: 1, units: UNITS_PER_DOLLAR / 2, unknown: 0 });
     expect(l.stops).toEqual(["notWritten"]);
+  });
+});
+
+// Step 6: a Claude Code task on the API key. The tasks themselves are in claudeTasks.test.ts.
+describe("a loop's ledger: a key task's rows", () => {
+  const U = UNITS_PER_DOLLAR;
+
+  it.each<[string, number | undefined, ClaudeEnd, unknown, object]>([
+    ["with its cost", 6 * U, { usd: 0.5 }, { units: U / 2, counted: false }, { units: U / 2, unknown: 0, counted: [] }],
+    ["whose cost was lost", 6 * U, "lost", { units: 6 * U, counted: true }, { units: 6 * U, unknown: 0, counted: [{ id: "t1", units: 6 * U }] }],
+    ["whose cost was lost, with no cap", undefined, "lost", "unknown", { units: 0, unknown: 1, counted: [] }],
+    ["that never started", 6 * U, "never started", "never started", { units: 0, unknown: 0, counted: [] }],
+  ])("writes the sum set aside, then the outcome, of one %s", (_name, cap, how, end, used) => {
+    const l = running();
+    const outcome = l.ledger.aside("t1", cap);
+    const id = l.rows()[0]!.id;
+    expect(l.rows()).toEqual([{ row: "aside", id, task: "t1", cap: cap ?? null, time: expect.any(Number) }]);
+    expect(l.used()).toMatchObject(cap === undefined ? { units: 0, unknown: 1 } : { units: cap, unknown: 0, counted: [{ id: "t1", units: cap }] });
+    outcome(how);
+    expect(l.rows().slice(1)).toEqual([{ row: "outcome", id, end, time: expect.any(Number) }]);
+    expect(l.used()).toMatchObject({ requests: 0, ...used });
+  });
+
+  it("gives two starts of the same task id an id each, and each its own outcome", () => {
+    const l = running();
+    const [first, second] = [l.ledger.aside("t1", 5), l.ledger.aside("t1", 7)];
+    first({ usd: 0 });
+    expect(l.used()).toMatchObject({ units: 7, counted: [{ id: "t1", units: 7 }] });
+    second("lost");
+    expect(new Set(l.rows().map((r) => r.id)).size).toBe(2);
+    expect(l.used()).toMatchObject({ units: 7, counted: [{ id: "t1", units: 7 }] });
+  });
+
+  it("writes an outcome once, whatever it is told again", () => {
+    const l = running();
+    const outcome = l.ledger.aside("t1", 5);
+    outcome({ usd: 0 });
+    outcome("lost");
+    expect(l.tried).toEqual(["aside", "outcome"]);
+    expect(l.used()).toMatchObject({ units: 0, counted: [] });
+  });
+
+  it("throws, and stops the loop, when the sum set aside cannot be written", () => {
+    const l = running();
+    l.fail.add("aside");
+    expect(() => l.ledger.aside("t1", 5)).toThrow(recordNotWritten("disk full at aside"));
+    expect([l.tried, l.stops, l.ledger.blocked]).toEqual([["aside"], ["notWritten"], "notWritten"]);
+    expect(l.used()).toMatchObject({ units: 0, counted: [] });
+  });
+
+  it("never throws for an outcome that cannot be written: it stops the loop, tries no second one, and the whole sum counts", () => {
+    const l = running();
+    const outcome = l.ledger.aside("t1", 5);
+    l.fail.add("outcome");
+    outcome({ usd: 0 });
+    l.fail.clear(); // the disk has room again
+    outcome({ usd: 0 });
+    expect([l.tried, l.stops, l.ledger.blocked]).toEqual([["aside", "outcome"], ["notWritten"], "notWritten"]);
+    expect(l.used()).toMatchObject({ units: 5, counted: [{ id: "t1", units: 5 }] });
+  });
+
+  it("still writes the outcome of a task under way when the ledger was blocked", () => {
+    const l = running();
+    const outcome = l.ledger.aside("t1", 5);
+    l.ledger.block("loopGone");
+    outcome({ usd: 0 });
+    expect(l.used()).toMatchObject({ units: 0, counted: [] });
+  });
+
+  it("sets nothing aside once the lead's conversation is no longer saved", () => {
+    const l = running();
+    l.ledger.saveFailed = () => "no space left";
+    expect(() => l.ledger.aside("t1", 5)).toThrow(conversationNotSaved("no space left"));
+    expect([l.tried, l.stops]).toEqual([[], ["notSaved"]]);
   });
 });
 

@@ -3,6 +3,10 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { Budget, BudgetRefusal, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
+import { type BlockedFor, Ledger } from "../../src/core/loopLedger.js";
+import { recordFolder } from "../../src/core/loopLock.js";
+import { addRow, createRecord, readLoop, recordFile, type Row } from "../../src/core/loopRecord.js";
+import { conversationNotSaved, recordNotWritten } from "../../src/core/loopText.js";
 import { PermissionGate } from "../../src/core/permissions.js";
 import { Stats } from "../../src/core/stats.js";
 import { type Result, type SubagentTask, Tasks } from "../../src/core/tasks.js";
@@ -774,6 +778,181 @@ describe("a Claude Code task's money", () => {
     expect((await t.done).text).toMatch(after(workerName("plan"), RUN_COST.plan));
     expect(t.cost).toBe(0);
     expect(t.listReported).toBeUndefined();
+  });
+});
+
+// Release 13a plan, step 6: in a loop, the ledger the budget carries is asked before a task starts anything, and a key task
+// has a row on disk with the sum set aside before its run starts and one with its outcome when it ends. The record is a real
+// one, the program the stand-in.
+describe("a Claude Code task in a loop", () => {
+  const LOOPS = fileTempDir("tachi-claude-ledger-");
+  let made = 0;
+  // A running loop's record and its ready ledger, carried by a budget with these limits. `fail`: the kinds of row whose
+  // write fails; `tried`: the kinds of row whose write was begun, `before` called at each first.
+  function loop(limits: { cost?: number; time?: number } = {}) {
+    const id = `loop-${++made}`;
+    const folder = recordFolder(LOOPS, id);
+    createRecord(LOOPS, id, {
+      row: "start", id, name: null, prompt: "fix the tests", repeat: { until: "npm test" },
+      limits: { rounds: 5, time: null, requests: null, cost: null },
+      options: {
+        lead: "openai:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "never", sandbox: "off",
+        network: "off", allowedSites: [], sandboxLimits: null, dangerousCommands: null, maxTasks: 1, memory: "off", search: false,
+        timeCounts: "wall",
+      },
+    });
+    addRow(folder, { row: "running", time: 0 });
+    const budget = new Budget({ limits });
+    const fail = new Set<Row["row"]>();
+    const tried: string[] = [];
+    const stops: BlockedFor[] = [];
+    const s = { before: (_row: string) => {} };
+    const write = (): number => {
+      throw new Error("disk full");
+    };
+    const ledger = new Ledger({
+      add: (row) => {
+        s.before(row.row);
+        tried.push(row.row);
+        addRow(folder, row, fail.has(row.row) ? { write } : {});
+      },
+      time: () => budget.snapshot().time.used,
+      stop: (reason) => stops.push(reason),
+    });
+    ledger.ready();
+    budget.ledger = ledger;
+    const rows = () => readFileSync(recordFile(folder), "utf8").split("\n").slice(2, -1).map((l) => JSON.parse(l) as Record<string, unknown>);
+    const used = () => {
+      const got = readLoop(folder);
+      if (got === "missing") throw new Error("the record is missing");
+      return got.used;
+    };
+    return Object.assign(s, { budget, ledger, fail, tried, stops, rows, used });
+  }
+  const LIMITED = { cost: 10 * U, time: HOUR };
+  const W21 = recordNotWritten("disk full");
+
+  it("writes a key task's sum set aside before its run starts, and one outcome with its cost when it ends", async () => {
+    const l = loop(LIMITED);
+    const w = world({ mode: "wait-file", budget: l.budget });
+    const runs: number[] = [];
+    l.before = () => runs.push(w.runs().length);
+    const t = reader(w, key);
+    await until(w.bus, () => t.messages.length > 0);
+    // What a process that died here leaves: the whole sum counts.
+    expect(l.rows()).toEqual([{ row: "aside", id: expect.any(String), task: "t1", cap: 10 * U, time: expect.any(Number) }]);
+    expect(l.used()).toMatchObject({ units: 10 * U, unknown: 0, counted: [{ id: "t1", units: 10 * U }] });
+    writeFileSync(w.file, "");
+    expect((await t.done).state).toBe("done");
+    expect(runs).toEqual([0, 1]);
+    expect(l.rows().slice(1)).toEqual([{ row: "outcome", id: l.rows()[0]!.id, end: { units: COST, counted: false }, time: expect.any(Number) }]);
+    expect(l.used()).toMatchObject({ requests: 0, units: COST, unknown: 0, counted: [] });
+    expect(l.budget.snapshot()).toMatchObject({ cost: { used: COST }, aside: [], keyRunning: false });
+    expect(l.stops).toEqual([]);
+  });
+
+  it("counts one unknown charge for a key task with no cap, while it runs and when its cost is lost", async () => {
+    const l = loop();
+    const w = world({ mode: "wait-file", budget: l.budget });
+    const t = reader(w, key);
+    await until(w.bus, () => t.messages.length > 0);
+    expect(l.used()).toMatchObject({ units: 0, unknown: 1 });
+    w.tasks.stop(t.id);
+    await t.done;
+    expect(l.rows()).toMatchObject([{ row: "aside", cap: null }, { row: "outcome", end: "unknown" }]);
+    expect(l.used()).toMatchObject({ units: 0, unknown: 1 });
+    expect(l.budget.snapshot().unknown).toBe(1);
+  });
+
+  it("writes that a key task never started when its program could not be started", async () => {
+    const l = loop(LIMITED);
+    await reader(world({ budget: l.budget }), key, { task: `Read${ZERO}a.txt` }).done;
+    expect(l.rows()).toMatchObject([{ row: "aside" }, { row: "outcome", end: "never started" }]);
+    expect(l.used()).toMatchObject({ units: 0, unknown: 0, counted: [] });
+  });
+
+  it("runs nothing and leaves nothing set aside when the sum set aside cannot be written", async () => {
+    const l = loop(LIMITED);
+    l.fail.add("aside");
+    const w = world({ budget: l.budget });
+    expect(await reader(w, key).done).toEqual({ state: "failed", text: W21, notStarted: true });
+    expect(w.runs()).toEqual([]);
+    expect(l.budget.snapshot()).toMatchObject({ cost: { used: 0 }, aside: [], counted: [], unknown: 0, keyRunning: false });
+    expect([l.tried, l.stops, w.usage]).toEqual([["aside"], ["notWritten"], []]);
+    expect(l.used()).toMatchObject({ units: 0, unknown: 0 });
+  });
+
+  it("leaves nothing set aside when the outcome cannot be written, and the record counts the whole sum", async () => {
+    const l = loop(LIMITED);
+    l.fail.add("outcome");
+    const w = world({ budget: l.budget });
+    expect((await reader(w, key).done).state).toBe("done"); // its answer came and is paid for
+    expect(l.budget.snapshot()).toMatchObject({ cost: { used: COST }, aside: [], counted: [], keyRunning: false });
+    expect([l.tried, l.stops, l.ledger.blocked]).toEqual([["aside", "outcome"], ["notWritten"], "notWritten"]);
+    expect(l.used()).toMatchObject({ units: 10 * U, counted: [{ id: "t1", units: 10 * U }] });
+    expect(await reader(w, key).done).toEqual({ state: "failed", text: W21, notStarted: true });
+    expect(w.runs()).toHaveLength(1);
+  });
+
+  it.each([
+    ["written", false],
+    ["that could not be written", true],
+  ])("tries no second outcome after one %s, when ending the hold throws and it is ended again on the way out", async (_name, fails) => {
+    const l = loop(LIMITED);
+    if (fails) l.fail.add("outcome");
+    const start = l.budget.startClaude.bind(l.budget);
+    let ends = 0;
+    l.budget.startClaude = (id, form): ReturnType<Budget["startClaude"]> => {
+      const s = start(id, form);
+      if ("refused" in s) return s;
+      return {
+        cap: s.cap,
+        end: (how): void => {
+          if (ends++ === 0) throw new Error("made-up end failure");
+          s.end(how);
+        },
+      };
+    };
+    expect(await reader(world({ budget: l.budget }), key).done).toEqual({ state: "failed", text: "made-up end failure" });
+    expect([ends, l.tried]).toEqual([2, ["aside", "outcome"]]);
+    expect(l.budget.snapshot()).toMatchObject({ cost: { used: COST }, aside: [], keyRunning: false });
+    expect(l.used().units).toBe(fails ? 10 * U : COST);
+  });
+
+  it("writes no row for a plan task", async () => {
+    const l = loop(LIMITED);
+    expect((await reader(world({ budget: l.budget }), plan).done).state).toBe("done");
+    expect(l.tried).toEqual([]);
+  });
+
+  it.each([
+    ["a key task", key],
+    ["a plan task", plan],
+  ] as const)("starts no program for %s once the ledger is blocked, not the sign-in check either", async (_name, worker) => {
+    const l = loop(LIMITED);
+    l.ledger.block("notWritten", "disk full");
+    const w = world({ budget: l.budget });
+    expect(await reader(w, worker).done).toEqual({ state: "failed", text: W21, notStarted: true });
+    expect([w.lines(), l.tried]).toEqual([[], []]);
+    expect(l.budget.snapshot()).toMatchObject({ aside: [], keyRunning: false, cost: { used: 0 } });
+  });
+
+  it.each([
+    ["a key task", key],
+    ["a plan task", plan],
+  ] as const)("starts no run for %s when the lead's conversation stopped being saved during its sign-in check", async (_name, worker) => {
+    const l = loop(LIMITED);
+    let failed: string | null = null;
+    l.ledger.saveFailed = () => failed;
+    const hold = path.join(tempDir("tachi-claude-hold-"), "hold");
+    const w = world({ budget: l.budget, env: { TACHI_TEST_TASKS_HOLD: hold } });
+    const t = reader(w, worker);
+    await appears(`${hold}.seen`);
+    failed = "no space left";
+    writeFileSync(hold, "");
+    expect(await t.done).toEqual({ state: "failed", text: conversationNotSaved("no space left"), notStarted: true });
+    expect([w.runs(), l.tried, l.stops]).toEqual([[], [], ["notSaved"]]);
+    expect(l.budget.snapshot()).toMatchObject({ aside: [], keyRunning: false, cost: { used: 0 } });
   });
 });
 

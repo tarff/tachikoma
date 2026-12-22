@@ -1,9 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { privateDir } from "../../src/auth/private.js";
 import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import { limitsText } from "../../src/core/budgetText.js";
+import { Ledger } from "../../src/core/loopLedger.js";
+import { conversationNotSaved } from "../../src/core/loopText.js";
 import { type Ask, type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { Session } from "../../src/core/session.js";
 import { Stats } from "../../src/core/stats.js";
@@ -17,11 +20,13 @@ import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import type { ServerConfig } from "../../src/mcp/config.js";
 import { Servers } from "../../src/mcp/servers.js";
+import { Meter } from "../../src/providers/metered.js";
 import { OpenAIProvider } from "../../src/providers/openai.js";
 import { BoxState } from "../../src/sandbox/executor.js";
 import { firstLine } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { readFileTool } from "../../src/tools/files.js";
+import type { Program } from "../../src/workers/claudeProgram.js";
 import { Bus, FakeProvider, Held, callTool, collectErrors, fileTempDir, reply, tempContext, tempDir, texts, usage } from "../helpers.js";
 import { fakeServer, readLog } from "../mcp/fake.js";
 
@@ -32,6 +37,7 @@ async function setup(
     limits?: { started: number; moved: number; most: number };
     commandEnded?: () => void;
     budget?: Budget; fallback?: Provider; interactive?: boolean; kit?: Kit;
+    claudeProgram?: () => Program; env?: NodeJS.ProcessEnv;
   } = {},
 ) {
   const bus = new Bus();
@@ -51,6 +57,8 @@ async function setup(
     ...(opts.fallback && { fallback: opts.fallback }),
     ...(opts.interactive !== undefined && { interactive: opts.interactive }),
     ...(opts.kit && { kit: opts.kit }),
+    ...(opts.claudeProgram && { claudeProgram: opts.claudeProgram }),
+    ...(opts.env && { env: opts.env }),
   });
   return { bus, tasks, ctx, errors: collectErrors(bus) };
 }
@@ -1348,6 +1356,71 @@ describe("Tasks and the budget (release 12a plan, step 16)", () => {
 
 // Release 12a plan, step 17 (answers.md item 35): the budget's stop takes background commands too, and each background
 // command counts as work.
+// Release 13a plan, step 6: with a loop's ledger, no subagent or Claude Code task starts spending once the lead's
+// conversation has stopped being saved. The subagent's provider is a real metered one over a stand-in fetch, as a fake
+// provider never passes the meter; the Claude Code program is the stand-in, answering the sign-in check for the form it was
+// started as.
+describe("Tasks and a loop's ledger (release 13a plan, step 6)", () => {
+  // `file`: the lead's saved session, whose first line is the task manager's, naming the subagent or task it starts.
+  async function inLoop(file: string) {
+    const dir = fileTempDir("tachi-tasks-ledger-");
+    const lead = new Transcript(path.join(dir, file), path.join(dir, "pictures"), { inherits: true });
+    const budget = new Budget();
+    const rows: string[] = [];
+    const ledger = new Ledger({ add: (row) => rows.push(row.row), time: () => 0, stop: () => {} });
+    ledger.saveFailed = () => lead.failed;
+    ledger.ready();
+    budget.ledger = ledger;
+    const sent: string[] = [];
+    const meter = new Meter(budget, "openrouter:some/model", (async (url: string) => (sent.push(url), new Response("{}"))) as unknown as typeof fetch);
+    const worker: Provider = {
+      id: meter.provider,
+      complete: (req) => meter.run(req, async (r) => (await meter.fetch("https://api.test/v1", { signal: r.signal! }), reply("found it"))),
+    };
+    const program = path.join(dir, "claude.mjs");
+    const standin = pathToFileURL(path.resolve("tests/standin/claude.mjs")).href;
+    writeFileSync(program, `if (process.argv[2] === "auth" && process.env.ANTHROPIC_API_KEY) process.env.TACHI_TEST_STANDIN_CLAUDE_AUTH = "auth-api-key";\nawait import(${JSON.stringify(standin)});\n`);
+    const log = path.join(dir, "log.jsonl");
+    const { tasks } = await setup(worker, {
+      transcript: () => lead,
+      budget,
+      claudeProgram: () => ({ file: process.execPath, args: [program] }),
+      env: { ...process.env, ANTHROPIC_API_KEY: "made-up-key-for-the-claude-stand-in", TACHI_TEST_STANDIN_CLAUDE_LOG: log },
+    });
+    const programs = () => (existsSync(log) ? readFileSync(log, "utf8").trimEnd().split("\n").length : 0);
+    return { tasks, lead, rows, sent, programs, dir };
+  }
+  const key = { worker: { form: "key" as const } };
+  const plan = { worker: { form: "plan" as const } };
+
+  it("loop ledger: a subagent sends no request, and fails, when the line naming it cannot be saved", async () => {
+    const l = await inLoop("."); // the saved session's path is a folder, so its first line fails
+    expect(l.lead.failed).toBeNull();
+    const r = await l.tasks.start("find x", { background: false }).done;
+    expect(l.lead.failed).not.toBeNull();
+    expect(r).toEqual({ state: "failed", text: conversationNotSaved(l.lead.failed!) });
+    expect([l.sent, l.rows]).toEqual([[], []]);
+  });
+
+  it("loop ledger: a Claude Code key task and a plan task run no program when the line naming them cannot be saved", async () => {
+    for (const form of [key, plan]) {
+      const l = await inLoop(".");
+      const r = await l.tasks.start("find x", { background: false, ...form }).done;
+      expect(r).toEqual({ state: "failed", text: conversationNotSaved(l.lead.failed!), notStarted: true });
+      expect([l.programs(), l.rows]).toEqual([0, []]);
+    }
+  });
+
+  it("loop ledger: a subagent, a key task and a plan task run as before while the conversation is saved", async () => {
+    const l = await inLoop("s1.jsonl");
+    expect(await l.tasks.start("find x", { background: false }).done).toEqual({ state: "done", text: "found it" });
+    expect((await l.tasks.start("find x", { background: false, ...key }).done).state).toBe("done");
+    expect((await l.tasks.start("find x", { background: false, ...plan }).done).state).toBe("done");
+    expect([l.sent.length, l.programs(), l.lead.failed]).toEqual([1, 4, null]); // each program: its sign-in check and its run
+    expect(l.rows).toEqual(["sent", "settled", "aside", "outcome"]);
+  });
+});
+
 describe("Tasks, commands and the budget (release 12a plan, step 17)", () => {
   // A command whose stop only starts its kill (`box`, as in the sandbox) or ends it at once; `kill` settles its run as a
   // kill, and `fail` rejects it, as a box kill that failed does.
