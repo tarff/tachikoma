@@ -1381,6 +1381,18 @@ describe("Budget: starting from amounts already used", () => {
     }
   });
 
+  it("stops by its timer when started at its time limit, with no ask made and nothing reported", () => {
+    for (const counts of ["working", "wall"] as const) {
+      const t = fakeTime();
+      const { b, hits } = watched({ counts, limits: { time: 1000 }, used: used({ time: 1000 }), ...clock(t) });
+      let stopped = 0;
+      b.addStopper(() => stopped++);
+      expect([counts, stopped, b.signal.aborted]).toEqual([counts, 0, false]);
+      t.advance(1); // the timer armed for no wait (taken as 1 ms, as Node does)
+      expect([counts, stopped, b.signal.aborted, hits]).toEqual([counts, 1, true, []]);
+    }
+  });
+
   it("is on the unknown path when started with one unknown charge and a dollar limit alone", () => {
     const b = new Budget({ limits: { cost: D }, used: used({ unknown: 1 }) });
     expect(b.snapshot().blocked).toBe("unknown");
