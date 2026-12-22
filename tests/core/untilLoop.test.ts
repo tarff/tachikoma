@@ -1,5 +1,5 @@
-import { getEventListeners } from "node:events";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { Budget, type LimitKind } from "../../src/core/budget.js";
 import { type BlockedFor, Ledger, LedgerBlocked } from "../../src/core/loopLedger.js";
@@ -7,10 +7,12 @@ import { recordFolder } from "../../src/core/loopLock.js";
 import { addRow, createRecord, readLoop, recordFile, type StartRow } from "../../src/core/loopRecord.js";
 import { runCheck } from "../../src/core/untilLoop.js";
 import { type ExecResult, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
+import { LocalExecutor } from "../../src/exec/local.js";
+import { CommandLog, droppedNote } from "../../src/exec/log.js";
 import { fileTempDir } from "../helpers.js";
 
 // Release 13a plan, step 10: the user's check, on real records and with the real budget and ledger; the executor is
-// scripted, so no command runs. Every limit, count and time below is a test fixture, not a product setting.
+// scripted, with the real log, except in the tests of real output, which run node. Every limit, count and time below is a test fixture, not a product setting.
 const START: Omit<StartRow, "id"> = {
   row: "start",
   name: null,
@@ -26,12 +28,13 @@ const START: Omit<StartRow, "id"> = {
 const LOOPS = fileTempDir("tachi-check-");
 let made = 0;
 const ended = (r: Partial<ExecResult>): ExecResult => ({ code: 0, signal: null, stdout: "", stderr: "", ...r });
+const KILLED = ended({ code: null, signal: "SIGKILL" }); // what both executors' `done` gives once a stop has worked
 
 // A loop in round 1, its record on disk, and one check of it, started by run(). `clock` is the budget's; tick() moves it
-// on and fires the budget's timer when it is due. The check's command stays open until end() or fail(); an abort leaves
-// it open too, as a box's kill takes a while, unless `killed` gives what it then rejects with, at once. `fail`: the kinds
-// of row whose write fails.
-function loop(o: { limits?: Partial<Record<LimitKind, number>>; killed?: Error } = {}) {
+// on and fires the budget's timer when it is due. The check's command stays open until end() or fail(); a stop, counted
+// in `stopped`, leaves it open too, as a box's kill takes a while, unless `onStop` is what it then ends with, or its
+// error, at once. `fail`: the kinds of row whose write fails.
+function loop(o: { limits?: Partial<Record<LimitKind, number>>; onStop?: ExecResult | Error; starting?: () => void } = {}) {
   const id = `loop-${++made}`;
   const folder = recordFolder(LOOPS, id);
   createRecord(LOOPS, id, { ...START, id });
@@ -61,19 +64,23 @@ function loop(o: { limits?: Partial<Record<LimitKind, number>>; killed?: Error }
     limits: () => ({ rounds: 5, ...o.limits }),
   });
   ledger.ready();
-  const execs: { command: string; cwd: string; signal: AbortSignal | undefined; end: (r: ExecResult) => void; fail: (e: Error) => void }[] = [];
+  const execs: { command: string; cwd: string; log: CommandLog; stopped: number; end: (r: ExecResult) => void; fail: (e: Error) => void }[] = [];
   const executor = {
-    exec: (command: string, cwd: string, signal?: AbortSignal) =>
-      new Promise<ExecResult>((end, reject) => {
-        execs.push({ command, cwd, signal, end, fail: reject });
-        const { killed } = o;
-        if (killed) signal?.addEventListener("abort", () => reject(killed));
-      }),
-    start: () => {
-      throw new Error("the check goes through exec alone");
+    start: (command: string, cwd: string) => {
+      o.starting?.();
+      const log = new CommandLog();
+      let ran!: (typeof execs)[number];
+      const done = new Promise<ExecResult>((end, fail) => execs.push((ran = { command, cwd, log, stopped: 0, end, fail })));
+      const stop = () => {
+        ran.stopped++;
+        if (o.onStop instanceof Error) ran.fail(o.onStop);
+        else if (o.onStop) ran.end(o.onStop);
+      };
+      return { log, done, stop };
     },
   };
-  const run = (command = "npm test") => runCheck({ executor, cwd: "/project", command, budget, ledger, add, signal: stop.signal });
+  const run = (command = "npm test", by: Parameters<typeof runCheck>[0]["executor"] = executor) =>
+    runCheck({ executor: by, cwd: by === executor ? "/project" : process.cwd(), command, budget, ledger, add, signal: stop.signal });
   const tick = (ms: number) => {
     clock.now += ms;
     if (timer && clock.now >= timer.at) {
@@ -91,43 +98,34 @@ function loop(o: { limits?: Partial<Record<LimitKind, number>>; killed?: Error }
   return { clock, budget, ledger, stop, stops, hits, fail, execs, run, tick, rows, state };
 }
 
-const CANCELLED = new Error("Cancelled"); // what both executors reject with once a stop has worked
-
 describe("the user's check: how it ends", () => {
   it("passes with exit code 0, and the record then reads as finished", async () => {
     const l = loop();
     const check = l.run();
-    l.execs[0]!.end(ended({ stdout: "all good" }));
+    l.execs[0]!.log.add("all good");
+    l.execs[0]!.end(ended({}));
     expect(await check).toEqual({ check: "passed", output: "all good" });
     expect(l.rows()).toEqual([{ row: "check begun", time: 0 }, { row: "check ended", result: { code: 0 }, time: 0 }]);
     expect(l.state().state).toBe("finished");
   });
 
-  it("gives a failed one's exit code and output, the error output first and on lines of its own", async () => {
-    for (const stderr of ["2 failed", "2 failed\n"]) {
-      const l = loop();
-      const check = l.run();
-      l.execs[0]!.end(ended({ code: 2, stdout: "1 passed\n", stderr }));
-      expect(await check).toEqual({ check: { code: 2 }, output: "2 failed\n1 passed\n" });
-      expect(l.rows().at(-1)).toEqual({ row: "check ended", result: { code: 2 }, time: 0 });
-      expect(l.state()).toMatchObject({ state: "unfinished", roundsUsed: 1 });
-    }
-  });
-
-  it("cuts a long output as a shell command's is", async () => {
+  it("gives a failed one's exit code and its output, which is not told to be cut, and uses the round", async () => {
     const l = loop();
     const check = l.run();
-    l.execs[0]!.end(ended({ code: 1, stdout: "x".repeat(MAX_TOOL_OUTPUT + 7) }));
-    expect(await check).toEqual({ check: { code: 1 }, output: `${"x".repeat(MAX_TOOL_OUTPUT)}\n[cut: 7 more characters]` });
+    l.execs[0]!.log.add("2 failed\n");
+    l.execs[0]!.end(ended({ code: 2, stdout: "not read from here" }));
+    expect(await check).toEqual({ check: { code: 2 }, output: "2 failed\n" });
+    expect(l.rows().at(-1)).toEqual({ row: "check ended", result: { code: 2 }, time: 0 });
+    expect(l.state()).toMatchObject({ state: "unfinished", roundsUsed: 1 });
   });
 
   it("does not pass when a signal ended it, whatever the code", async () => {
-    for (const code of [null, 0]) {
+    for (const [code, signal] of [[null, "SIGTERM"], [0, "SIGTERM"], [null, "SIGKILL"]] as const) {
       const l = loop();
       const check = l.run();
-      l.execs[0]!.end(ended({ code, signal: "SIGTERM" }));
-      expect(await check).toEqual({ check: { signal: "SIGTERM" }, output: "" });
-      expect(l.rows().at(-1)).toEqual({ row: "check ended", result: { signal: "SIGTERM" }, time: 0 });
+      l.execs[0]!.end(ended({ code, signal }));
+      expect(await check).toEqual({ check: { signal }, output: "" });
+      expect(l.rows().at(-1)).toEqual({ row: "check ended", result: { signal }, time: 0 });
       expect(l.state().state).toBe("unfinished");
     }
   });
@@ -149,6 +147,81 @@ describe("the user's check: how it ends", () => {
     expect(l.rows()).toEqual([{ row: "check begun", time: 0 }, { row: "check interrupted", how: "failed", time: 0 }]);
     expect(l.ledger.blocked).toBeUndefined();
   });
+
+  it("closes its row when the command cannot even be started", async () => {
+    const l = loop({ starting: () => { throw new Error("it holds a NUL character"); } });
+    await expect(l.run()).rejects.toThrow("it holds a NUL character");
+    expect(l.rows()).toEqual([{ row: "check begun", time: 0 }, { row: "check interrupted", how: "failed", time: 0 }]);
+    expect(l.budget.clockRunning).toBe(false);
+  });
+});
+
+describe("the user's check: its output", () => {
+  // What the check gives back for a command that printed these pieces in this order and failed.
+  async function outputOf(...pieces: string[]) {
+    const l = loop();
+    const check = l.run();
+    for (const piece of pieces) l.execs[0]!.log.add(piece);
+    l.execs[0]!.end(ended({ code: 1 }));
+    const got = await check;
+    if (!("output" in got)) throw new Error("the check did not end");
+    return got.output;
+  }
+  // The number in the note, and what follows the note's line.
+  const parts = (output: string) => {
+    const [, n, text] = /^\[(\d+) earlier characters were dropped\]\n([^]*)$/.exec(output)!;
+    return { dropped: Number(n), text };
+  };
+  const LAST = "\nFAIL: the last one\n";
+
+  it("keeps its end, saying first how much was dropped", async () => {
+    const { dropped, text } = parts(await outputOf("x".repeat(100_000) + LAST));
+    expect(dropped).toBe(100_000 + LAST.length - MAX_TOOL_OUTPUT);
+    expect(text).toBe("x".repeat(MAX_TOOL_OUTPUT - LAST.length) + LAST);
+  });
+
+  it("keeps the end of many pieces, in the order they came, with one count for them all", async () => {
+    const pieces = Array.from({ length: 5000 }, (_, i) => `line ${i}\n`);
+    const whole = pieces.join("");
+    const { dropped, text } = parts(await outputOf(...pieces));
+    expect(dropped).toBe(whole.length - MAX_TOOL_OUTPUT);
+    expect(text).toBe(whole.slice(-MAX_TOOL_OUTPUT));
+  });
+
+  it("gives exactly the limit whole, with no note, and one more with a note of 1", async () => {
+    const full = `a${"b".repeat(MAX_TOOL_OUTPUT - 1)}`;
+    expect(await outputOf(full)).toBe(full);
+    expect(await outputOf(full, "c")).toBe(`${droppedNote(1)}\n${full.slice(1)}c`);
+    expect(await outputOf()).toBe("");
+  });
+
+  // Real commands, node alone, so that what a real executor's log holds is covered.
+  const node = (code: string, arg = "") => `${process.platform === "win32" ? "& " : ""}'${process.execPath}' -e '${code}' '${arg}'`;
+
+  it("keeps a real command's last line after 40,000 characters of errors", async () => {
+    const l = loop();
+    const go = path.join(LOOPS, "errors-are-in-the-log"); // the last line waits for this file
+    const code =
+      "process.stderr.write(String.fromCharCode(119).repeat(40000)); const t = setInterval(() => { if (!require(`fs`).existsSync(process.argv[1])) return; " +
+      "clearInterval(t); process.stdout.write(`FAIL`); process.exitCode = 3 }, 20)";
+    let log: CommandLog | undefined;
+    const real = new LocalExecutor();
+    const check = l.run(node(code, go), { start: (...args) => ((r) => ((log = r.log), r))(real.start(...args)) });
+    await vi.waitFor(() => expect(log!.total).toBe(40_000), { timeout: 10_000 });
+    writeFileSync(go, "");
+    const got = await check;
+    if (!("output" in got)) throw new Error("the check did not end");
+    expect(got.check).toEqual({ code: 3 });
+    expect(parts(got.output)).toEqual({ dropped: 10_004, text: `${"w".repeat(MAX_TOOL_OUTPUT - 4)}FAIL` });
+  });
+
+  it("stops a real command, which is then not taken for one that a signal ended", async () => {
+    const l = loop();
+    const check = l.run(node("setInterval(() => {}, 1000)"), new LocalExecutor());
+    l.stop.abort();
+    expect(await check).toEqual({ interrupted: "stopped" });
+    expect(l.rows().map((r) => r.row)).toEqual(["check begun", "check interrupted"]);
+  });
 });
 
 describe("the user's check: how it is run", () => {
@@ -164,16 +237,16 @@ describe("the user's check: how it is run", () => {
   it("has no timer of its own: a check that hangs goes on until something else stops it", async () => {
     vi.useFakeTimers();
     onTestFinished(() => void vi.useRealTimers());
-    const l = loop({ killed: CANCELLED });
+    const l = loop({ onStop: KILLED });
     const check = l.run();
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(7 * 24 * 60 * 60 * 1000);
-    expect(l.execs[0]!.signal!.aborted).toBe(false);
+    expect(l.execs[0]!.stopped).toBe(0);
     l.stop.abort();
     expect(await check).toEqual({ interrupted: "stopped" });
   });
 
-  it("counts its time as working time, once, and leaves neither it nor a listener on the budget behind", async () => {
+  it("counts its time as working time, once, and leaves none running", async () => {
     const l = loop();
     const check = l.run();
     l.tick(400);
@@ -182,9 +255,18 @@ describe("the user's check: how it is run", () => {
     await check;
     expect(l.rows().map((r) => r.time)).toEqual([0, 400]);
     expect(l.budget.clockRunning).toBe(false);
-    expect(getEventListeners(l.budget.signal, "abort")).toEqual([]);
     l.tick(1000);
     expect(l.budget.snapshot().time.used).toBe(400);
+  });
+
+  it("stops nothing once it has ended, as the process id may be another program's by then", async () => {
+    const l = loop({ limits: { cost: 100 } });
+    const check = l.run();
+    l.execs[0]!.end(ended({ code: 1 }));
+    await check;
+    l.budget.settle({ units: 100 });
+    l.stop.abort();
+    expect(l.execs[0]!.stopped).toBe(0);
   });
 });
 
@@ -217,17 +299,17 @@ describe("the user's check: the limits", () => {
   });
 
   it("is cut short when the time runs out, its row holding the time at that moment", async () => {
-    const l = loop({ limits: { time: 100 }, killed: CANCELLED });
+    const l = loop({ limits: { time: 100 }, onStop: KILLED });
     const check = l.run();
     l.tick(100);
-    expect(l.execs[0]!.signal!.aborted).toBe(true);
+    expect(l.execs[0]!.stopped).toBe(1);
     expect(await check).toEqual({ interrupted: "time" });
     expect(l.rows()).toEqual([{ row: "check begun", time: 0 }, { row: "check interrupted", how: "time", time: 100 }]);
     expect(l.budget.clockRunning).toBe(false);
   });
 
   it("names the limit that stopped it, not a request limit that ran out before", async () => {
-    const l = loop({ limits: { requests: 1, cost: 100 }, killed: CANCELLED });
+    const l = loop({ limits: { requests: 1, cost: 100 }, onStop: KILLED });
     l.budget.takeRequest();
     expect(() => l.budget.takeRequest()).toThrow(); // the budget names the requests from here on
     const check = l.run();
@@ -242,7 +324,7 @@ describe("the user's check: the limits", () => {
     const check = l.run();
     l.budget.settle({ units: 100 });
     l.tick(100);
-    l.execs[0]!.fail(CANCELLED);
+    l.execs[0]!.end(KILLED);
     expect(await check).toEqual({ interrupted: "cost" });
     expect(l.rows().at(-1)).toEqual({ row: "check interrupted", how: "cost", time: 100 });
 
@@ -250,10 +332,10 @@ describe("the user's check: the limits", () => {
     const again = raised.run();
     raised.budget.settle({ units: 100 });
     raised.budget.set("cost", 500);
-    raised.execs[0]!.fail(CANCELLED);
+    raised.execs[0]!.end(KILLED);
     expect(await again).toEqual({ interrupted: "cost" });
 
-    const late = loop({ limits: { time: 100, cost: 100 }, killed: CANCELLED });
+    const late = loop({ limits: { time: 100, cost: 100 }, onStop: KILLED });
     late.budget.addStopper(() => (late.clock.now = 100)); // the time runs out while the cost's stop is carried out
     const last = late.run();
     late.budget.settle({ units: 100 });
@@ -262,8 +344,27 @@ describe("the user's check: the limits", () => {
 });
 
 describe("the user's check: the caller's stop", () => {
+  it("does not come back before the command is gone, and stops it once", async () => {
+    const l = loop({ limits: { time: 100 } });
+    let back = false;
+    const check = l.run().finally(() => (back = true));
+    l.stop.abort();
+    l.tick(100);
+    await new Promise((r) => setImmediate(r));
+    expect([back, l.execs[0]!.stopped, l.rows().length]).toEqual([false, 1, 1]);
+    l.execs[0]!.end(KILLED);
+    expect(await check).toEqual({ interrupted: "stopped" });
+    expect(l.rows().map((r) => r.row)).toEqual(["check begun", "check interrupted"]);
+  });
+
+  it("stops the command too when it comes while that is being started", async () => {
+    const l = loop({ onStop: KILLED, starting: () => l.stop.abort() });
+    expect(await l.run()).toEqual({ interrupted: "stopped" });
+    expect(l.execs[0]!.stopped).toBe(1);
+  });
+
   it("cuts it short as stopped, its row holding the time at that moment", async () => {
-    const l = loop({ limits: { time: 100 }, killed: CANCELLED });
+    const l = loop({ limits: { time: 100 }, onStop: KILLED });
     const check = l.run();
     l.tick(60);
     l.stop.abort();
@@ -280,7 +381,7 @@ describe("the user's check: the caller's stop", () => {
       if (stopFirst) l.stop.abort();
       l.tick(100);
       l.stop.abort();
-      l.execs[0]!.fail(CANCELLED);
+      l.execs[0]!.end(KILLED);
       expect(await check).toEqual({ interrupted: "stopped" });
     }
   });
@@ -297,7 +398,7 @@ describe("the user's check: the caller's stop", () => {
 
   it("does not undo a check that had ended: its own result counts, a pass or not", async () => {
     for (const code of [0, 1]) {
-      const l = loop({ limits: { time: 100 }, killed: CANCELLED });
+      const l = loop({ limits: { time: 100 }, onStop: KILLED });
       const check = l.run();
       l.execs[0]!.end(ended({ code }));
       l.tick(100);
@@ -308,9 +409,20 @@ describe("the user's check: the caller's stop", () => {
     }
   });
 
+  it("counts the command's own end though the box gives it only after the stop", async () => {
+    for (const code of [0, 1]) {
+      const l = loop();
+      const check = l.run();
+      l.stop.abort();
+      l.execs[0]!.end(ended({ code }));
+      expect(await check).toMatchObject({ check: code === 0 ? "passed" : { code } });
+      expect(l.rows().at(-1)).toEqual({ row: "check ended", result: { code }, time: 0 });
+    }
+  });
+
   it("gives the error too when the command could not be stopped", async () => {
     const unreached = new Error("The stop could not reach the box (no answer)");
-    const l = loop({ killed: unreached });
+    const l = loop({ onStop: unreached });
     const check = l.run();
     l.stop.abort();
     expect(await check).toEqual({ interrupted: "stopped", error: unreached });
@@ -348,7 +460,7 @@ describe("the user's check: a row that cannot be written", () => {
   });
 
   it("stops the loop when it is an interrupted check's", async () => {
-    const l = loop({ limits: { time: 100 }, killed: CANCELLED });
+    const l = loop({ limits: { time: 100 }, onStop: KILLED });
     l.fail.add("check interrupted");
     const check = l.run();
     l.tick(100);

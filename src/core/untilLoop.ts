@@ -1,9 +1,9 @@
-import type { ExecResult, Executor } from "../exec/executor.js";
+import type { ExecResult, Executor, Running } from "../exec/executor.js";
+import { type CommandLog, droppedNote } from "../exec/log.js";
 import { type Budget, BudgetRefusal, type LimitKind } from "./budget.js";
 import { type Ledger, LedgerBlocked } from "./loopLedger.js";
 import type { Row } from "./loopRecord.js";
 import type { CheckResult } from "./loopText.js";
-import { truncate } from "./session.js";
 import { errorText } from "./types.js";
 
 // The until-done loop (release 13a plan). Step 10: its check, the user's own command, run where the model's commands run
@@ -14,7 +14,7 @@ type CheckRow = Extract<Row, { row: "check begun" | "check interrupted" | "check
 type Interrupted = Extract<Row, { row: "check interrupted" }>["how"];
 
 export interface CheckOptions {
-  executor: Pick<Executor, "exec">; // with `cwd`, the lead's own
+  executor: Pick<Executor, "start">; // with `cwd`, the lead's own
   cwd: string;
   command: string; // as the user gave it
   budget: Budget;
@@ -54,33 +54,42 @@ export async function runCheck(o: CheckOptions): Promise<CheckOutcome> {
   }
   write({ row: "check begun", time: ledger.time() });
   const worked = budget.work();
-  // Read as the stop comes: by the time a box's kill has run, another limit may have run out, or this one been raised.
-  const hardStop = budget.signal;
+  // The command is started, not run by the executor's exec, which keeps only the start of a long output; so its stop is
+  // passed on here. The limit is read as the stop comes: by the time a box's kill has run, another limit may have run
+  // out, or this one been raised.
+  const stopping = AbortSignal.any([signal, budget.signal]);
+  let run: Running | undefined;
   let limit: LimitKind | undefined;
-  const onHardStop = () => (limit = ranOut(budget));
-  hardStop.addEventListener("abort", onHardStop, { once: true });
+  const onStop = () => {
+    limit = ranOut(budget);
+    run?.stop();
+  };
+  // What cut the command short, if anything did. The caller's stop goes before a limit, as it does in how the loop ends.
+  const cutBy = () => (signal.aborted ? "stopped" : limit);
+  stopping.addEventListener("abort", onStop, { once: true });
   try {
     let ran: ExecResult;
     try {
-      ran = await o.executor.exec(o.command, o.cwd, AbortSignal.any([signal, hardStop]));
+      run = o.executor.start(o.command, o.cwd);
+      if (stopping.aborted) run.stop(); // stopped during start, before there was anything to stop (sandbox/executor.ts, exec)
+      ran = await run.done; // once a box's kill has run there, or its error when that failed
     } catch (err) {
-      // The caller's stop goes before a limit, as it does in how the loop ends.
-      const how = signal.aborted ? "stopped" : limit;
-      if (how === undefined) {
-        interrupted("failed");
-        throw err;
-      }
-      const cut = interrupted(how);
-      return errorText(err) === "Cancelled" ? cut : { ...cut, error: err };
+      const how = cutBy();
+      if (how !== undefined) return { ...interrupted(how), error: err };
+      interrupted("failed");
+      throw err;
     }
-    // A result is the command's own end, so it counts though a stop came at the same moment: a pass stays passed.
+    // A stopped command's `done` gives a kill (Running, exec/executor.ts). Any other result is the command's own end, so
+    // it counts though a stop came at the same moment: a pass stays passed.
+    const how = cutBy();
+    if (how !== undefined && ran.code === null && ran.signal === "SIGKILL") return interrupted(how);
     const result = ran.signal !== null ? { signal: ran.signal } : ran.code !== null ? { code: ran.code } : undefined;
     if (!result) return interrupted("failed");
     write({ row: "check ended", result, time: ledger.time() });
-    return { check: "code" in result && result.code === 0 ? "passed" : result, output: outputOf(ran) };
+    return { check: "code" in result && result.code === 0 ? "passed" : result, output: outputOf(run.log) };
   } finally {
     worked();
-    hardStop.removeEventListener("abort", onHardStop);
+    stopping.removeEventListener("abort", onStop);
   }
 }
 
@@ -93,8 +102,10 @@ function ranOut(budget: Budget): LimitKind {
   return out(cost) && !out(time) ? "cost" : "time";
 }
 
-// What it printed, cut as a shell command's output is. The error output goes first, as in the shell tool's result
-// (tools/shell.ts), since a cut keeps the start.
-function outputOf({ stdout, stderr }: ExecResult): string {
-  return truncate(stderr && stdout && !stderr.endsWith("\n") ? `${stderr}\n${stdout}` : stderr + stdout);
+// The end of what it printed, both streams in the order they arrived, as failures often come last (the user's choice,
+// answers.md item 49); a line before it says how much was dropped, if any was.
+function outputOf(log: CommandLog): string {
+  const text = log.kept();
+  const dropped = log.total - text.length;
+  return dropped > 0 ? `${droppedNote(dropped)}\n${text}` : text;
 }
