@@ -110,7 +110,7 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     const h = await harness();
     const r = h.tachi([...LEAD, "--until", "CHECK it", "-p", "fix it"]);
     expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${NEEDS_LIMIT}\n`]);
-    expect([h.sent.length, records(h), copies(h)]).toEqual([0, [], []]);
+    expect([h.sent.length, inFolder(loops(h)), copies(h)]).toEqual([0, [], []]);
   });
 
   it("until: without -p", async () => {
