@@ -177,7 +177,7 @@ describe("a loop's ledger: what blocks it", () => {
   it("refuses every request, and a task, until it is ready, without stopping the loop", async () => {
     const l = running({ ready: false });
     const m = model(l.budget);
-    expect(await caught(m.ask(reply()))).toMatchObject({ reason: "notReady" });
+    expect(await caught(m.ask(reply()))).toMatchObject({ reason: "notReady", message: "The loop has not started yet, so nothing was sent." });
     expect(() => l.ledger.mayStart()).toThrow(LedgerBlocked);
     expect([m.sent, l.tried, l.stops, l.ledger.blocked]).toEqual([[], [], [], "notReady"]);
     l.ledger.ready();
@@ -185,15 +185,16 @@ describe("a loop's ledger: what blocks it", () => {
     expect([m.sent.length, l.ledger.blocked]).toEqual([1, undefined]);
   });
 
-  it.each<[Exclude<BlockedFor, "notReady">, string | undefined]>([
-    ["notWritten", recordNotWritten("why")], ["notSaved", conversationNotSaved("why")], ["free", FREE_REQUEST], ["loopGone", undefined],
+  it.each<[Exclude<BlockedFor, "notReady">, string]>([
+    ["notWritten", recordNotWritten("why")], ["notSaved", conversationNotSaved("why")], ["free", FREE_REQUEST],
+    ["loopGone", "The round stopped: the process running its loop has ended. Nothing more is spent."],
   ])("refuses the first request, and a task, once blocked for %s, and stops the loop once", async (reason, message) => {
     const l = running();
     const m = model(l.budget);
     l.ledger.block(reason, "why");
     l.ledger.block(reason === "free" ? "loopGone" : "free"); // the first reason stands
     const err = await caught(m.ask(reply()));
-    expect(err).toMatchObject({ reason, ...(message === undefined ? {} : { message }) });
+    expect(err).toMatchObject({ reason, message });
     expect(() => l.ledger.mayStart()).toThrow(LedgerBlocked);
     expect([m.sent, l.tried, l.stops]).toEqual([[], [], [reason]]);
   });
