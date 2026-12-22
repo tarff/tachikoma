@@ -77,17 +77,19 @@ const refreshes = (h: Harness) => {
   return { module, count: () => (existsSync(file) ? readFileSync(file, "utf8").length : 0) };
 };
 // Gives the process this signal's event once, when `send` is called, as hold.mjs gives Ctrl-C's: Windows cannot send a child
-// Ctrl+Break or a closed window, and its kill would run no handler.
+// Ctrl+Break or a closed window, and its kill would run no handler. With SIGINT it is a press beside the harness's one.
+// `outlived`: the signal's handlers have all run, and none ended the process.
 const signal = (h: Harness, sig: NodeJS.Signals) => {
-  const file = path.join(h.top, "signal");
-  const module = imported(`import { existsSync } from "node:fs";
+  const [file, after] = [path.join(h.top, "signal"), path.join(h.top, "signal-outlived")];
+  const module = imported(`import { existsSync, writeFileSync } from "node:fs";
     const timer = setInterval(() => {
       if (!existsSync(${JSON.stringify(file)})) return;
       clearInterval(timer);
       process.emit(${JSON.stringify(sig)}, ${JSON.stringify(sig)});
+      writeFileSync(${JSON.stringify(after)}, "");
     }, 20);
     timer.unref();`);
-  return { module, send: () => writeFileSync(file, "") };
+  return { module, send: () => writeFileSync(file, ""), outlived: () => existsSync(after) };
 };
 // A file where this folder should be, so nothing can be made in it.
 const blocked = (folder: string) => {
@@ -612,5 +614,106 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     expect(lines(readFileSync(prompts, "utf8")).map((line) => JSON.parse(line) as string)).toEqual(["fix it"]);
     expect(h.sent).toHaveLength(2);
     expect(lastText(h.sent[1]!).replaceAll("\r\n", "\n")).toContain(checkFailedPrompt(visible(check), { code: 3 }, "check 1 has run\n"));
+  });
+
+  // The command never ends by itself; the turn that started it is over once its answer is printed, and only the wait is left.
+  it("until: Ctrl-C in the wait for a background command", async () => {
+    const h = await harness((n) => (n === 1 ? { tools: [{ name: "shell", args: { command: "sleep 600", background: true } }] } : { text: "started" }));
+    boxCheck(h, 0);
+    const release = path.join(h.top, "release"); // there from the start, so the kill in the box is not held
+    writeFileSync(release, "");
+    const r = h.tachi([...LEAD, "-p", "fix it", "--until", "CHECK it", "--max-rounds", "3"],
+      { env: { TACHI_TEST_STANDIN_DOCKER: "held-kill", TACHI_TEST_STANDIN_RELEASE: release } });
+    await h.until(() => expect(r.stdout()).toBe("started\n"));
+    h.ctrlC();
+    expect(await r.closed).toBe(CTRL_C);
+    const { id, state } = left(h);
+    expect(lines(r.stderr()).slice(3)).toEqual([`Changes kept for review: tachi review ${id}`, notFinished(id)]); // after the launch's three
+    expect([h.sent.length, state.ended, state.roundsUsed]).toEqual([2, "stopped", 0]);
+    expect(h.calls()).toContainEqual(["released"]); // the command's kill ran
+  });
+
+  // The ledger's stop is no press (answers.md item 55): the first Ctrl-C, in the shutdown, is not taken for a second one,
+  // and changes nothing; a second ends the process at once, and the record still says what ended the loop.
+  it.each([["once", 3], ["twice", CTRL_C]])("until: Ctrl-C after the loop was stopped for another reason, %s", async (times, code) => {
+    const h = await harness(() => ({ text: "done", cost: 0 }));
+    h.box("hold-stop");
+    const { module, send, outlived } = signal(h, "SIGINT");
+    const args = ["--lead", "openrouter:lead", "--no-memory", "-p", "fix it", "--until", "CHECK it", "--max-cost", "1"];
+    const r = h.tachi(args, { imports: [module] });
+    await h.until(() => expect(h.calls()).toContainEqual(["stop begun"]));
+    send();
+    await h.until(() => expect(outlived()).toBe(true));
+    if (times === "twice") h.ctrlC();
+    else h.box("stop");
+    expect(await r.closed).toBe(code);
+    const { id, state } = left(h);
+    expect([state.ended, copies(h)]).toEqual(["free", [id]]);
+    const end = [`Changes kept for review: tachi review ${id}`, FREE_REQUEST, notFinished(id)];
+    expect(lines(r.stderr()).slice(3)).toEqual(times === "twice" ? [] : end);
+  });
+
+  it("until: Ctrl-C twice after the check passed", async () => {
+    const h = await harness();
+    boxCheck(h, 0);
+    h.box("hold-stop");
+    const { module, send, outlived } = signal(h, "SIGINT");
+    const r = h.tachi([...LEAD, "-p", "fix it", "--until", "CHECK it", "--max-rounds", "3"], { imports: [module] });
+    await h.until(() => expect(h.calls()).toContainEqual(["stop begun"]));
+    send();
+    await h.until(() => expect(outlived()).toBe(true));
+    h.ctrlC();
+    expect([await r.closed, lines(r.stderr()).slice(3)]).toEqual([CTRL_C, [checkLine(1, 3, "passed")]]);
+    expect([records(h), locks(h).length]).toEqual([[], 1]);
+  });
+
+  // The hook runs until it is killed, or its script is gone with the test's folder. The press comes once the hooks are
+  // waited for.
+  it("until: Ctrl-C in the wait for hooks after a limit", async () => {
+    const h = await harness();
+    const [script, reached] = [path.join(h.top, "hook.mjs"), path.join(h.top, "reached")];
+    writeFileSync(script, `import { existsSync } from "node:fs";
+      setInterval(() => existsSync(${JSON.stringify(script)}) || process.exit(), 20);`);
+    settings(h, { hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: process.execPath, args: [script], async: true }] }] } });
+    const waited = imported(`import { writeFileSync } from "node:fs";
+      const { Hooks } = await import(process.env.TACHI_TEST_BUILD + "hooks/hooks.js");
+      const { asyncEnded } = Hooks.prototype;
+      Hooks.prototype.asyncEnded = function () {
+        writeFileSync(${JSON.stringify(reached)}, "");
+        return asyncEnded.call(this);
+      };`);
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 1), "--max-rounds", "3", "--max-requests", "1"], { imports: [waited] });
+    await h.until(() => expect(existsSync(reached)).toBe(true));
+    h.ctrlC();
+    expect(await r.closed).toBe(CTRL_C);
+    const { id, state } = left(h);
+    expect(lines(r.stderr())).toEqual([failed(1, 3, 1), requestsRanOut(1), ...TOTALS, notFinished(id)]);
+    expect([h.sent.length, state.ended]).toEqual([1, "stopped"]);
+  });
+
+  it("until: a passed loop with nothing to review", async () => {
+    const h = await harness();
+    boxCheck(h, 0);
+    const r = h.tachi([...LEAD, "-p", "fix it", "--until", "CHECK it", "--max-rounds", "3"]);
+    expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
+    expect(lines(r.stderr()).slice(3)).toEqual([
+      checkLine(1, 3, "passed"), "Removing the copy (1 file)...", "Nothing changed in the copy, so it was removed.",
+    ]);
+    expect([copies(h), records(h)]).toEqual([[], []]);
+  });
+
+  // The test writes the file in the model's place, as the stand-in Docker keeps none.
+  it("until: a passed loop with changes", async () => {
+    const work = (id: string) => path.join(h.data, "copies", id, "work", "new.txt");
+    const h: Harness = await harness(() => {
+      for (const id of copies(h)) writeFileSync(work(id), "made-up\n");
+      return { text: "done" };
+    });
+    boxCheck(h, 0);
+    const r = h.tachi([...LEAD, "-p", "fix it", "--until", "CHECK it", "--max-rounds", "3"]);
+    expect([await r.closed, r.stdout(), copies(h).length]).toEqual([0, "done\n", 1]);
+    const id = copies(h)[0]!;
+    expect(lines(r.stderr()).slice(3)).toEqual([checkLine(1, 3, "passed"), `Changes kept for review: tachi review ${id}`]);
+    expect([readFileSync(work(id), "utf8"), readdirSync(h.proj), records(h)]).toEqual(["made-up\n", ["notes.txt"], []]);
   });
 });
