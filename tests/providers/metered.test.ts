@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Budget, BudgetRefusal, UNITS_PER_DOLLAR, usageUnits } from "../../src/core/budget.js";
+import { Ledger, LedgerBlocked } from "../../src/core/loopLedger.js";
 import type { CompletionRequest, Turn } from "../../src/core/types.js";
 import { Meter, type Meterable } from "../../src/providers/metered.js";
 import { PRICES } from "../../src/providers/pricing.js";
@@ -446,5 +447,76 @@ describe("Meter: working time", () => {
     resume();
     await call;
     expect(log).toEqual(["take", "work", 'settle "unknown"', "end", "take", "work", `settle {"units":${priced(OPUS, reply().usage)}}`, "end"]);
+  });
+});
+
+// Release 13a plan, step 5: a budget that carries a loop's ledger. The ledger's rows go into the controller's own log.
+describe("Meter: a loop's ledger", () => {
+  function ledgered() {
+    const { m, log } = recorded(new Budget());
+    const ledger = new Ledger({
+      add: (row) => log.push(row.row === "settled" ? `settled ${JSON.stringify(row.charges)}` : row.row),
+      time: () => 0,
+      stop: () => {},
+    });
+    ledger.ready();
+    m.ledger = ledger;
+    const meter = (answers: Answer[], id = OPUS) => {
+      const f = fakeFetch({ [URL1]: answers });
+      return new Meter(m, id, (input, init) => (log.push("fetch"), f.fetch(input, init)));
+    };
+    return { m, log, ledger, meter };
+  }
+
+  it("has the first row written before the request is sent, and the last one before the budget is given the charge", async () => {
+    const { log, meter } = ledgered();
+    const mt = meter([reply()]);
+    await mt.run(req, sdk(mt.fetch));
+    const units = priced(OPUS, reply().usage);
+    expect(log).toEqual(["take", "work", "sent", "fetch", `settled [${units}]`, `settle {"units":${units}}`, "end"]);
+  });
+
+  it("gives a reply with a declined attempt and its own cost one last row with two charges", async () => {
+    const { log, meter } = ledgered();
+    const d = usage(500, 30);
+    const mt = meter([reply({ cost: 0.5, declined: [{ provider: SONNET, usage: d, priceKnown: true }] })]);
+    await mt.run(req, sdk(mt.fetch));
+    expect(log.filter((l) => l.startsWith("settled"))).toEqual([`settled [${priced(SONNET, d)},${UNITS_PER_DOLLAR / 2}]`]);
+  });
+
+  it("gives a failed attempt and its retry two rows each", async () => {
+    const { log, meter } = ledgered();
+    const mt = meter([new Error("dropped"), 529, reply()]);
+    await mt.run(req, sdk(mt.fetch));
+    const units = priced(OPUS, reply().usage);
+    expect(log.filter((l) => l.startsWith("se") && !l.startsWith("settle "))).toEqual([
+      "sent", 'settled ["unknown"]', "sent", 'settled ["unknown"]', "sent", `settled [${units}]`,
+    ]);
+  });
+
+  it("writes no row for a request the budget refuses, nor for one that belongs to no call", async () => {
+    const { m, log, meter } = ledgered();
+    const mt = meter([reply()]);
+    await mt.fetch(URL1);
+    m.takeRequest = () => {
+      throw new BudgetRefusal("requests", "request");
+    };
+    expect(await mt.run(req, sdk(mt.fetch)).catch((e: unknown) => e)).toBeInstanceOf(BudgetRefusal);
+    expect(log).toEqual(["fetch"]);
+  });
+
+  it("does not send or retry a request its ledger refuses, and gives the working time back", async () => {
+    const { log, ledger, meter } = ledgered();
+    ledger.block("loopGone");
+    const mt = meter([reply()]);
+    expect(await mt.run(req, sdk(mt.fetch)).catch((e: unknown) => e)).toBeInstanceOf(LedgerBlocked);
+    expect(log).toEqual(["take", "work", "end"]);
+  });
+
+  it("writes a request's last row with the ledger its first was written with, whatever the budget carries by then", async () => {
+    const { m, log, meter } = ledgered();
+    const mt = meter([reply()]);
+    await mt.run(req, sdk(mt.fetch, { read: async (res) => ((m.ledger = undefined), JSON.parse(await res.text()) as Turn) }));
+    expect(log.filter((l) => l.startsWith("settled"))).toHaveLength(1);
   });
 });

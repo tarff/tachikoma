@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type Budget, BudgetRefusal, usageUnits } from "../core/budget.js";
+import type { Ledger } from "../core/loopLedger.js";
 import type { CompletionRequest, Turn, Usage } from "../core/types.js";
 import { ratesFor } from "./pricing.js";
 
@@ -16,14 +17,16 @@ import { ratesFor } from "./pricing.js";
 const FREE_STATUSES: Readonly<Record<string, readonly number[]>> = { anthropic: [], openrouter: [] };
 
 // What the meter asks of the budget; a test can hand in a controller that records what it is told.
-export type Meterable = Pick<Budget, "signal" | "takeRequest" | "work" | "settle" | "snapshot" | "stopRefusal">;
+export type Meterable = Pick<Budget, "signal" | "takeRequest" | "work" | "settle" | "snapshot" | "stopRefusal" | "ledger">;
 
 type Charge = Parameters<Budget["settle"]>[0];
 
-// One attempt, from its sending: the call that ends its working time, and whether it is settled.
+// One attempt, from its sending: the call that ends its working time, whether it is settled, and, in a loop, its row in
+// the ledger that wrote it.
 interface Attempt {
   settled: boolean;
   end: () => void;
+  row?: { ledger: Ledger; id: string };
 }
 
 // One complete() call: its own abort, the first error the budget gave it (a refusal, or a clock's error), and the
@@ -108,6 +111,18 @@ export class Meter {
       this.#fail(call, e);
       throw e;
     }
+    // In a loop, its first row is on disk before it is sent (release 13a plan, step 5). Refused, it is not sent, and only
+    // its working time is ended: it has no row and no charge.
+    const ledger = this.#budget.ledger;
+    if (ledger) {
+      try {
+        attempt.row = { ledger, id: ledger.sent(this.#kind === "chatgpt" || this.#local()) };
+      } catch (e) {
+        this.#fail(call, e);
+        this.#settleIn(call, attempt, []);
+        throw e;
+      }
+    }
     let res: Response;
     try {
       res = await base(input, init);
@@ -153,11 +168,12 @@ export class Meter {
 
   // Settles an attempt once and ends its working time; a second settle of it does nothing. Every charge is recorded
   // before an error the budget threw (a clock's, after it recorded the charge; answers.md item 26 (b)) ends the call,
-  // and the attempt is never settled again for it.
+  // and the attempt is never settled again for it. In a loop its last row is written before the budget is given them.
   #settleIn(call: Call, attempt: Attempt, charges: Charge[]): void {
     if (attempt.settled) return;
     attempt.settled = true;
     if (call.open === attempt) call.open = undefined;
+    attempt.row?.ledger.settled(attempt.row.id, charges);
     for (const c of charges) {
       try {
         this.#budget.settle(c);

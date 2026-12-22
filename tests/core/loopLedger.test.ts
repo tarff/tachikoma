@@ -1,0 +1,228 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { Budget, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
+import { type BlockedFor, Ledger, LedgerBlocked } from "../../src/core/loopLedger.js";
+import { recordFolder } from "../../src/core/loopLock.js";
+import { addRow, createRecord, readLoop, recordFile, type StartRow } from "../../src/core/loopRecord.js";
+import { conversationNotSaved, FREE_REQUEST, recordNotWritten } from "../../src/core/loopText.js";
+import type { CompletionRequest, Turn } from "../../src/core/types.js";
+import { Meter } from "../../src/providers/metered.js";
+import { fileTempDir } from "../helpers.js";
+
+// Release 13a plan, step 5: the ledger, on real records and with the real budget and request meter; the network is a
+// stand-in function. Every limit, count, time and charge below is a test fixture, not a product setting.
+const START: Omit<StartRow, "id"> = {
+  row: "start",
+  name: null,
+  prompt: "fix the tests",
+  repeat: { until: "npm test" },
+  limits: { rounds: 5, time: null, requests: null, cost: null },
+  options: {
+    lead: "openai:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "never", sandbox: "copy",
+    network: "off", allowedSites: [], sandboxLimits: null, dangerousCommands: null, maxTasks: 1, memory: "off", search: false,
+    timeCounts: "wall",
+  },
+};
+const LOOPS = fileTempDir("tachi-ledger-");
+let made = 0;
+
+// A running loop's record with a ready ledger on it, given to a budget. `fail`: the kinds of row whose write fails, looked
+// at for each write; `tried`: the kinds of row whose write was begun; `stops`: what the loop's stop was told.
+function running(o: { budget?: Budget; ready?: boolean } = {}) {
+  const id = `loop-${++made}`;
+  const folder = recordFolder(LOOPS, id);
+  createRecord(LOOPS, id, { ...START, id });
+  addRow(folder, { row: "running", time: 0 });
+  const budget = o.budget ?? new Budget();
+  const fail = new Set<string>();
+  const tried: string[] = [];
+  const stops: BlockedFor[] = [];
+  const write = (_fd: number, bytes: Buffer): number => {
+    throw new Error(`disk full at ${(JSON.parse(bytes.toString("utf8")) as { row: string }).row}`);
+  };
+  const ledger = new Ledger({
+    add: (row) => {
+      tried.push(row.row);
+      addRow(folder, row, fail.has(row.row) ? { write } : {});
+    },
+    time: () => budget.snapshot().time.used,
+    stop: (reason) => stops.push(reason),
+  });
+  if (o.ready ?? true) ledger.ready();
+  budget.ledger = ledger;
+  const rows = () => readFileSync(recordFile(folder), "utf8").split("\n").slice(2, -1).map((l) => JSON.parse(l) as Record<string, unknown>);
+  const used = () => {
+    const got = readLoop(folder);
+    if (got === "missing") throw new Error("the record is missing");
+    return got.used;
+  };
+  return { ledger, budget, fail, tried, stops, rows, used };
+}
+
+const req: CompletionRequest = { system: "s", messages: [], tools: [] };
+const reply = (extra: Partial<Turn> = {}): Turn => ({ parts: [{ type: "text", text: "hi" }], usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, ...extra });
+
+// A model's requests through the real meter: each call sends once and answers with `turn`.
+function model(budget: Budget, id = "openrouter:some/model") {
+  const sent: string[] = [];
+  const meter = new Meter(budget, id, (async (url: string) => (sent.push(url), new Response("{}"))) as unknown as typeof fetch);
+  const ask = (turn: Turn, hold?: Promise<void>) =>
+    meter.run(req, async (r) => (await meter.fetch("https://api.test/v1", { signal: r.signal! }), await hold, turn));
+  return { ask, sent };
+}
+const caught = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => e);
+
+describe("a loop's ledger: its rows", () => {
+  it("writes a request's two rows, under one id of its own, with its charges as the budget counts them", async () => {
+    const l = running();
+    const m = model(l.budget);
+    await m.ask(reply({ cost: 0.5 }));
+    await m.ask(reply({ cost: -1 }));
+    const [a, b] = [l.rows()[0]!.id, l.rows()[2]!.id];
+    expect(a).not.toBe(b);
+    expect(l.rows()).toEqual([
+      { row: "sent", id: a, free: false, time: expect.any(Number) },
+      { row: "settled", id: a, charges: [UNITS_PER_DOLLAR / 2], time: expect.any(Number) },
+      { row: "sent", id: b, free: false, time: expect.any(Number) },
+      { row: "settled", id: b, charges: ["unknown"], time: expect.any(Number) },
+    ]);
+    const { requests, cost, unknown } = l.budget.snapshot();
+    expect(l.used()).toMatchObject({ requests: requests.used, units: cost.used, unknown });
+  });
+
+  it("tells a reply with no charge, on the ChatGPT plan, from one with a known charge of zero", async () => {
+    const l = running();
+    await model(l.budget, "chatgpt:gpt-5").ask(reply());
+    await model(l.budget).ask(reply({ cost: 0 }));
+    expect(l.rows().filter((r) => r.row === "settled").map((r) => r.charges)).toEqual([[], [0]]);
+    expect(l.used()).toMatchObject({ requests: 2, units: 0, unknown: 0 });
+  });
+
+  it.each([
+    ["ollama:llama3", true], ["llamacpp", true], ["llamacpp:qwen3.gguf", true], ["chatgpt:gpt-5", true],
+    ["anthropic:claude-opus-5-5", false], ["openai:gpt-5", false], ["openrouter:some/model", false],
+  ])("says whether a request of %s that never settles counts an unknown charge", async (id, free) => {
+    const l = running();
+    let answer!: () => void;
+    const call = model(l.budget, id).ask(reply({ cost: 0 }), new Promise<void>((r) => (answer = r)));
+    expect(l.rows()).toMatchObject([{ row: "sent", free }]);
+    expect(l.used()).toMatchObject({ requests: 1, unknown: free ? 0 : 1 });
+    answer();
+    await call;
+  });
+
+  it("gives each row the time used at that moment, and 0 when the computer's clock was set back", async () => {
+    let now = 1000;
+    const l = running({ budget: new Budget({ counts: "wall", now: () => now }) });
+    now = 1700;
+    l.ledger.sent(false);
+    now = 400;
+    l.ledger.sent(false);
+    expect(l.rows().map((r) => r.time)).toEqual([700, 0]);
+    expect([l.ledger.time(), l.ledger.blocked, l.stops]).toEqual([0, undefined, []]);
+  });
+});
+
+describe("a loop's ledger: a row that cannot be written", () => {
+  it("sends nothing when the request's first row fails, stops the loop once, and tries no further row", async () => {
+    const l = running();
+    const m = model(l.budget);
+    l.fail.add("sent");
+    const err = await caught(m.ask(reply()));
+    expect(err).toBeInstanceOf(LedgerBlocked);
+    expect(err).toMatchObject({ reason: "notWritten", message: recordNotWritten("disk full at sent") });
+    l.fail.clear(); // it stays blocked though the disk has room again
+    expect(await caught(m.ask(reply()))).toMatchObject({ reason: "notWritten", message: recordNotWritten("disk full at sent") });
+    expect([m.sent, l.tried, l.stops, l.ledger.blocked]).toEqual([[], ["sent"], ["notWritten"], "notWritten"]);
+    expect(l.used()).toMatchObject({ requests: 0, unknown: 0 });
+  });
+
+  it("leaves no working time running after a request that was not sent", async () => {
+    let now = 0;
+    const l = running({ budget: new Budget({ now: () => now }) });
+    l.fail.add("sent");
+    await caught(model(l.budget).ask(reply()));
+    now = 5000;
+    expect([l.budget.clockRunning, l.budget.snapshot().time.used]).toEqual([false, 0]);
+  });
+
+  it("counts the charge in the budget when the request's last row fails, stops the loop, and refuses the next request", async () => {
+    const l = running();
+    const m = model(l.budget);
+    l.fail.add("settled");
+    const turn = reply({ cost: 0.5 });
+    expect(await m.ask(turn)).toBe(turn); // the reply came and is paid for
+    expect(l.budget.snapshot()).toMatchObject({ requests: { used: 1 }, cost: { used: UNITS_PER_DOLLAR / 2 }, unknown: 0 });
+    expect(l.stops).toEqual(["notWritten"]);
+    expect(await caught(m.ask(reply()))).toMatchObject({ reason: "notWritten" });
+    expect(m.sent).toHaveLength(1);
+    expect(l.used()).toMatchObject({ requests: 1, units: 0, unknown: 1 });
+  });
+
+  it("still writes the last row of a request that was under way when another's row failed", async () => {
+    const l = running();
+    const m = model(l.budget);
+    let answer!: () => void;
+    const first = m.ask(reply({ cost: 0.5 }), new Promise<void>((r) => (answer = r)));
+    l.fail.add("sent");
+    await caught(m.ask(reply()));
+    answer();
+    await first;
+    expect(l.used()).toMatchObject({ requests: 1, units: UNITS_PER_DOLLAR / 2, unknown: 0 });
+    expect(l.stops).toEqual(["notWritten"]);
+  });
+});
+
+describe("a loop's ledger: what blocks it", () => {
+  it("refuses every request, and a task, until it is ready, without stopping the loop", async () => {
+    const l = running({ ready: false });
+    const m = model(l.budget);
+    expect(await caught(m.ask(reply()))).toMatchObject({ reason: "notReady" });
+    expect(() => l.ledger.mayStart()).toThrow(LedgerBlocked);
+    expect([m.sent, l.tried, l.stops, l.ledger.blocked]).toEqual([[], [], [], "notReady"]);
+    l.ledger.ready();
+    await m.ask(reply());
+    expect([m.sent.length, l.ledger.blocked]).toEqual([1, undefined]);
+  });
+
+  it.each<[Exclude<BlockedFor, "notReady">, string | undefined]>([
+    ["notWritten", recordNotWritten("why")], ["notSaved", conversationNotSaved("why")], ["free", FREE_REQUEST], ["loopGone", undefined],
+  ])("refuses the first request, and a task, once blocked for %s, and stops the loop once", async (reason, message) => {
+    const l = running();
+    const m = model(l.budget);
+    l.ledger.block(reason, "why");
+    l.ledger.block(reason === "free" ? "loopGone" : "free"); // the first reason stands
+    const err = await caught(m.ask(reply()));
+    expect(err).toMatchObject({ reason, ...(message === undefined ? {} : { message }) });
+    expect(() => l.ledger.mayStart()).toThrow(LedgerBlocked);
+    expect([m.sent, l.tried, l.stops]).toEqual([[], [], [reason]]);
+  });
+
+  it("stays blocked when it is made ready after its loop's process went away", () => {
+    const l = running({ ready: false });
+    l.ledger.block("loopGone");
+    l.ledger.ready();
+    expect(() => l.ledger.sent(false)).toThrow(LedgerBlocked);
+    expect([l.tried, l.ledger.blocked]).toEqual([[], "loopGone"]);
+  });
+
+  it("looks at the lead's saved session before each request and task, and refuses once saving has failed", async () => {
+    const l = running();
+    let failed: string | null = null;
+    l.ledger.saveFailed = () => failed;
+    const m = model(l.budget);
+    await m.ask(reply());
+    l.ledger.mayStart();
+    failed = "no space left";
+    expect(await caught(m.ask(reply()))).toMatchObject({ reason: "notSaved", message: conversationNotSaved("no space left") });
+    expect([m.sent.length, l.tried, l.stops]).toEqual([1, ["sent", "settled"], ["notSaved"]]);
+    expect(() => l.ledger.mayStart()).toThrow(LedgerBlocked);
+  });
+
+  it("looks at the saved session before a task too", () => {
+    const l = running();
+    l.ledger.saveFailed = () => "no space left";
+    expect(() => l.ledger.mayStart()).toThrow(conversationNotSaved("no space left"));
+    expect(l.stops).toEqual(["notSaved"]);
+  });
+});

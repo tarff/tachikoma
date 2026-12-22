@@ -1,4 +1,5 @@
 import { hasPrice, PRICES, PRICES_BY_PROMPT, type Rates } from "../providers/pricing.js";
+import type { Ledger } from "./loopLedger.js";
 import type { Usage } from "./types.js";
 
 // The budget controller (release 12a plan, step 5; the plan's section 5): one per launch. It holds the limits on time,
@@ -177,6 +178,7 @@ const sum = (a: { units: number }[]) => a.reduce((n, x) => n + x.units, 0);
 
 export class Budget {
   readonly counts: TimeCounts;
+  ledger?: Ledger; // a loop's, for every request meter (release 13a plan, step 5); the budget itself never asks it
   #limits: Partial<Record<LimitKind, number>>;
   #now: () => number;
   #setTimer: (fn: () => void, ms: number) => unknown;
